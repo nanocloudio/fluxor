@@ -3,7 +3,7 @@
 //!
 //! Pull-based by design: the ledger never keeps its own usage counters.
 //! Each pool's `cur`/`cap` is sampled from the subsystem that owns the
-//! allocation (`loader::arena_usage`, the channel/event/timer slot tables,
+//! allocation (the arenas' `usage`, the channel/event/timer slot tables,
 //! …), so the ledger cannot drift from the allocators it reports on. The
 //! ledger owns only what the allocators don't: cumulative `denials` per
 //! pool and the sampled high-water `peak`.
@@ -39,7 +39,8 @@
 
 use crate::abi::contracts::resource as res;
 use crate::abi::contracts::telemetry as tlm;
-use portable_atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::kernel::mem::arena;
 
 /// Ledger rows: the kernel pools, then the module-served pools.
 const ROWS: usize = res::KERNEL_POOL_COUNT + res::MODULE_POOL_COUNT;
@@ -123,8 +124,9 @@ fn sample_cur(pool: u16) -> u64 {
         }
     }
     match pool {
-        res::POOL_STATE_ARENA => crate::kernel::module::loader::arena_usage().0 as u64,
-        res::POOL_BUFFER_ARENA => crate::kernel::ipc::buffer_pool::arena_usage().0 as u64,
+        res::POOL_STATE_ARENA => arena::STATE.usage().0 as u64,
+        res::POOL_BUFFER_ARENA => arena::BUFFER.usage().0 as u64,
+        res::POOL_CODE_REGION => arena::CODE.usage().0 as u64,
         // Module params are borrowed from the config blob in place, so the
         // pool reports the params the graph carries against the blob's
         // mapped length; nothing is allocated from it.
@@ -136,30 +138,27 @@ fn sample_cur(pool: u16) -> u64 {
             crate::kernel::exec::scheduler::ownership::owners().active_workload_count() as u64
         }
         res::POOL_MODULE_SLOTS => crate::kernel::exec::scheduler::active_module_count() as u64,
-        res::POOL_ELASTIC_REGION => crate::kernel::mem::elastic::region_usage().0 as u64,
+        res::POOL_ELASTIC_REGION => arena::STATE.granted_to_modules().0 as u64,
+        res::POOL_ELASTIC_GRANTS => arena::STATE.granted_to_modules().1 as u64,
         res::POOL_HANDLES => crate::kernel::module::provider::routed_handles_in_use() as u64,
         res::POOL_LENDS => crate::kernel::ipc::lend::in_use() as u64,
         #[cfg(feature = "chip-bcm2712")]
         res::POOL_ISOLATED_SLOTS => crate::arch::aarch64::isolation::slots_in_use() as u64,
-        res::POOL_STATE_FREE_LIST => {
-            crate::kernel::module::loader::state_free_list_usage().0 as u64
-        }
+        res::POOL_STATE_FREE_LIST => arena::STATE.free_list_usage().0 as u64,
+        res::POOL_BUFFER_FREE_LIST => arena::BUFFER.free_list_usage().0 as u64,
         _ => 0,
     }
 }
 
 /// The pool's capacity where it is not a plan: the config blob's mapped
 /// length for the config arena, which is observed and never allocated from,
-/// and on aarch64 bare metal and RP the state arena the platform placed.
+/// and the state arena the zone's split placed — what the zone holds beside
+/// the tables and the other arenas, not the planning figure.
 fn observed_cap(pool: u16) -> Option<u64> {
     match pool {
         res::POOL_CONFIG_ARENA => Some(crate::kernel::boot::config::config_params_usage().1 as u64),
-        // aarch64's arena is what the machine's DRAM zone holds after the
-        // kernel's tables are carved from it, RP's what the static pool holds
-        // beside the graph's tables and buffer arena — not the planning
-        // figure.
-        #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-        res::POOL_STATE_ARENA => Some(crate::kernel::module::loader::arena_cap() as u64),
+        // Before a split has placed it, the arena is its plan's ceiling.
+        res::POOL_STATE_ARENA => Some(arena::STATE.usage().1 as u64).filter(|&n| n > 0),
         _ => None,
     }
 }
@@ -177,7 +176,7 @@ fn update_peak(i: usize, cur: u64) -> u64 {
 /// made. Called from the boot-config parse, for each ENVL entry.
 pub fn set_reserve(pool: u16, n: u32) {
     let Some(i) = idx(pool) else {
-        log::warn!("[ledger] envelope names unknown pool {pool}; ignored");
+        crate::warn!("[ledger] envelope names unknown pool {pool}; ignored");
         return;
     };
     ENTRY[i].store(res::decode_entry(pool, n), Ordering::Relaxed);
@@ -189,7 +188,7 @@ pub fn set_reserve(pool: u16, n: u32) {
 /// [`set_reserve`] decodes).
 pub fn set_declared(pool: u16, n: u32) {
     let Some(i) = idx(pool) else {
-        log::warn!("[ledger] declared demand names unknown pool {pool}; ignored");
+        crate::warn!("[ledger] declared demand names unknown pool {pool}; ignored");
         return;
     };
     DECLARED[i].store(res::decode_entry(pool, n), Ordering::Relaxed);
@@ -236,14 +235,20 @@ pub fn plan_parts_wide(pool: u16) -> (u64, u64) {
 /// compiled profile's: the same plan, over what the config derived and the
 /// envelope carries, for a profile this kernel was not built with.
 pub fn plan_parts_in(profile: &crate::kernel::config::CapacityProfile, pool: u16) -> (u64, u64) {
+    // What every graph's structure fixes, planned or not: the node owner,
+    // and the arenas' bookkeeping (`structural`).
+    parts(profile, pool, structural(profile, pool))
+}
+
+/// `pool`'s plan with a derived part of at least `floor`. Out of line: the
+/// structural floors read it for four pools.
+#[inline(never)]
+fn parts(profile: &crate::kernel::config::CapacityProfile, pool: u16, floor: u64) -> (u64, u64) {
     let Some(i) = idx(pool) else { return (0, 0) };
-    let mut derived = DERIVED[i]
+    let derived = DERIVED[i]
         .load(Ordering::Relaxed)
-        .saturating_add(DECLARED[i].load(Ordering::Relaxed));
-    // The node owner is structural in every graph, planned or not.
-    if pool == res::POOL_OWNERS {
-        derived = derived.max(1);
-    }
+        .saturating_add(DECLARED[i].load(Ordering::Relaxed))
+        .max(floor);
     let reserve = if HAS_ENTRY[i].load(Ordering::Relaxed) {
         // The deployment's own figure, never clamped: one past the pool's
         // domain is refused at boot naming the pool.
@@ -266,6 +271,50 @@ pub fn plan_parts_in(profile: &crate::kernel::config::CapacityProfile, pool: u16
         }
     };
     (derived, reserve)
+}
+
+/// What `pool`'s ceiling is at least whatever the graph: the node owner's
+/// slot, and the rows the arenas' bookkeeping needs for the ceilings beside
+/// it. Elastic grants are whole quanta, so the elastic ceiling bounds how many
+/// can be live at once. Disjoint free extents number at most one more than
+/// the live allocations between them: in the state arena a module's state,
+/// heap arena and heap segments, the live elastic grants and an isolated
+/// module's EL0 stack; in the buffer arena one buffer per channel. A static
+/// profile's lists are their fixed size, and a free past one is leaked until
+/// the arena is reset.
+///
+/// Not recursive (the kernel's stack bound refuses an unbounded depth): each
+/// pool it reads has no structural part of its own, but the grants, whose
+/// floor is computed here in place.
+fn structural(profile: &crate::kernel::config::CapacityProfile, pool: u16) -> u64 {
+    let ceiling = |p: u16, floor: u64| {
+        let (d, r) = parts(profile, p, floor);
+        d.saturating_add(r)
+    };
+    let grants_floor = || {
+        ceiling(res::POOL_ELASTIC_REGION, 0) / crate::kernel::config::ELASTIC_QUANTUM.max(1) as u64
+    };
+    let planned = profile.static_pool(pool).is_none();
+    match pool {
+        res::POOL_OWNERS => 1,
+        // The live update image and one being streamed, beside the packs the
+        // reserve holds.
+        res::POOL_CODE_REGION if planned => {
+            crate::kernel::module::code_region::UPDATE_IMAGES as u64
+                * crate::kernel::module::code_region::IMAGE_BYTES as u64
+        }
+        res::POOL_ELASTIC_GRANTS => grants_floor(),
+        res::POOL_STATE_FREE_LIST if planned => {
+            let per_module = 2 + crate::kernel::config::HEAP_SEGMENTS as u64;
+            ceiling(res::POOL_MODULE_SLOTS, 0)
+                .saturating_mul(per_module)
+                .saturating_add(ceiling(res::POOL_ELASTIC_GRANTS, grants_floor()))
+                .saturating_add(ceiling(res::POOL_ISOLATED_SLOTS, 0))
+                .saturating_add(1)
+        }
+        res::POOL_BUFFER_FREE_LIST if planned => ceiling(res::POOL_CHANNELS, 0).saturating_add(1),
+        _ => 0,
+    }
 }
 
 /// The index range `pool`'s table is held within: what an index into it may
@@ -318,7 +367,7 @@ pub fn refuse(pool: u16, why: &str) {
 /// [`refuse`], stating the plan `profile` makes.
 fn refuse_in(profile: &crate::kernel::config::CapacityProfile, pool: u16, why: &str) {
     let (derived, reserve) = plan_parts_in(profile, pool);
-    log::error!(
+    crate::error!(
         "[capacity] pool '{}' refused at boot: ceiling {} (derived {derived} + reserve {reserve}) — \
          {why}",
         pool_name(pool),
@@ -595,13 +644,13 @@ fn resident_demand(config: &crate::kernel::boot::config::Config) -> (usize, usiz
 
 /// The cross-core edges of the config last planned ([`plan`]).
 #[cfg(feature = "smp")]
-static CROSSINGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static CROSSINGS: crate::arch::atomic::AtomicU32 = crate::arch::atomic::AtomicU32::new(0);
 
 /// How many edges of the config last planned cross cores: one bridge ring
 /// each.
 #[cfg(feature = "smp")]
 pub fn crossings() -> usize {
-    CROSSINGS.load(core::sync::atomic::Ordering::Relaxed) as usize
+    CROSSINGS.load(crate::arch::atomic::Ordering::Relaxed) as usize
 }
 
 /// Edges of the node graph that cross cores: their modules sit in domains
@@ -648,7 +697,7 @@ pub fn plan(config: &crate::kernel::boot::config::Config) {
     #[cfg(feature = "smp")]
     let crossings = cross_domain_edges(config);
     #[cfg(feature = "smp")]
-    CROSSINGS.store(crossings as u32, core::sync::atomic::Ordering::Relaxed);
+    CROSSINGS.store(crossings as u32, crate::arch::atomic::Ordering::Relaxed);
     #[cfg(feature = "smp")]
     let channels = edges + fans + 2 * wl_edges + crossings;
     #[cfg(not(feature = "smp"))]
@@ -656,15 +705,4 @@ pub fn plan(config: &crate::kernel::boot::config::Config) {
     set_derived(res::POOL_MODULE_SLOTS, module_slots as u32);
     set_derived(res::POOL_CHANNELS, channels as u32);
     set_derived(res::POOL_OWNERS, 1 + workloads as u32);
-    // Holes below the bump mark number at most the live allocations plus
-    // one, and a module holds its state, its arena and its heap segments. A
-    // static profile's list is its fixed size, and a free past it is leaked
-    // until the arena is reset.
-    if crate::kernel::config::static_pool(res::POOL_STATE_FREE_LIST).is_none() {
-        let per_module = 2 + crate::kernel::config::HEAP_SEGMENTS;
-        set_derived(
-            res::POOL_STATE_FREE_LIST,
-            (ceiling(res::POOL_MODULE_SLOTS) as usize * per_module + 1) as u32,
-        );
-    }
 }

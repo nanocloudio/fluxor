@@ -1164,6 +1164,11 @@ pub struct QuicConnection {
     /// A PING is owed in the Initial / Handshake space, for a probe with
     /// nothing else to carry.
     pub hs_ping_pending: [bool; 2],
+    /// Probe passes still owed in the Initial / Handshake space after a
+    /// timeout. Each pass sends the space's unacknowledged CRYPTO (or a
+    /// PING) again, so one lost datagram does not cost a doubled timeout
+    /// (RFC 9002 §6.2.4).
+    pub hs_probes: [u8; 2],
 
     /// Highest contiguous offset received from the peer; bytes up to
     /// this point have either been forwarded to clear_out or are
@@ -2024,6 +2029,7 @@ impl QuicConnection {
         self.crypto_send[i] = SendHalf::empty();
         self.hs_crypto_frames[i] = [CryptoChunk::empty(); SENT_PACKET_RING];
         self.hs_ping_pending[i] = false;
+        self.hs_probes[i] = 0;
     }
 
     /// Anti-amplification allowance toward `dest` (RFC 9000 §8, §9.3.1):
@@ -2155,6 +2161,7 @@ impl QuicConnection {
             crypto_send: [SendHalf::empty(); 3],
             hs_crypto_frames: [[CryptoChunk::empty(); SENT_PACKET_RING]; 2],
             hs_ping_pending: [false; 2],
+            hs_probes: [0; 2],
             stream_recv_off: 0,
             stream_recv_fin: false,
             stream_recv_buf: [0; 1500],

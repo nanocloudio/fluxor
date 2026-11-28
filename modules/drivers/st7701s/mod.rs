@@ -68,7 +68,7 @@ use abi::platform::rp::dma_raw::{self, fd as dma_fd};
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
-mod init_seq;
+pub mod init_seq;
 mod pio_programs;
 
 use fluxor_rt::asset::{self, Asset};
@@ -177,6 +177,13 @@ const fn set_pindirs(mask: u8) -> u16 {
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
+    /// The panel's reset line high, then low, then released: 20 ms, 20 ms
+    /// and 200 ms.
+    ResetHigh,
+    ResetLow,
+    ResetRelease,
+    /// The register program, a word a step (`State::spi9`).
+    Registers,
     /// SLEEP_OUT has been sent; its 120 ms run.
     SleepOut,
     /// DISPLAY_ON has been sent; its 120 ms run.
@@ -235,6 +242,7 @@ pub struct State {
     dma_fd: i32,
     phase: Phase,
     start_part: Part,
+    spi9: Spi9,
     /// Program origins: HSYNC, VSYNC, DE, pixels.
     origins: [u8; 4],
 
@@ -550,63 +558,108 @@ pub fn gpio_window(data0: u8, de: u8) -> Option<u8> {
 }
 
 // ============================================================================
-// Panel registers: 9-bit SPI through the kernel
+// Panel registers: 9-bit SPI on four GPIO claims
 // ============================================================================
+//
+// A word is nine bits, MSB first, the ninth (bit 8) 0 for a command and 1
+// for data; the panel samples on the clock's rising edge, the clock idles
+// low and chip select frames a command with its data. Every level is a
+// kernel call of its own, so each half period lasts at least a call, far
+// above the panel's serial timing minimums, and the program runs a word a
+// step: nothing waits.
 
-/// Send one command and its data. With `hold`, chip select stays low after
-/// it, as the panel wants across the delay that follows SLEEP_OUT and
-/// DISPLAY_ON.
-unsafe fn spi9_send(s: &State, cmd: u8, data: &[u8], hold: bool) {
-    let sys = &*s.syscalls;
-    let mut arg = [0u8; 6 + init_seq::MAX_DATA];
-    arg[0] = s.cs_pin;
-    arg[1] = s.sck_pin;
-    arg[2] = s.sda_pin;
-    arg[3] = cmd;
-    let n = data.len().min(init_seq::MAX_DATA);
-    arg[4] = n as u8;
-    for (dst, src) in arg[5..].iter_mut().zip(data.iter().take(n)) {
-        *dst = *src;
-    }
-    let mut total = 5 + n;
-    if hold {
-        arg[total] = 1;
-        total += 1;
-    }
-    (sys.provider_call)(
-        -1,
-        abi::registry::rp_raw::SPI9_SEND,
-        arg.as_mut_ptr(),
-        total,
-        core::ptr::null_mut(),
-        0,
-    );
+/// The register interface's GPIO claims and how far the register program
+/// has gone: the command under way (`INIT_SEQ`, then `MIRROR_SEQ` when the
+/// scan is mirrored) and its next word (0 the command, then its data).
+#[repr(C)]
+struct Spi9 {
+    cs: i32,
+    sck: i32,
+    sda: i32,
+    rst: i32,
+    command: u8,
+    word: u8,
 }
 
-unsafe fn spi9_reset(s: &State) {
+/// Claim the register interface's pins, idle: chip select high, clock and
+/// data low, reset high. A claimed output starts high, so chip select is
+/// claimed first and no clock edge of the setup falls inside a frame.
+unsafe fn spi9_claim(s: &mut State) -> Result<(), i32> {
     let sys = &*s.syscalls;
-    let mut arg = [s.rst_pin, s.cs_pin, s.sck_pin, s.sda_pin];
-    (sys.provider_call)(
-        -1,
-        abi::registry::rp_raw::SPI9_RESET,
-        arg.as_mut_ptr(),
-        arg.len(),
-        core::ptr::null_mut(),
-        0,
-    );
+    let claim = |pin: u8| {
+        let h = gpio_output(sys, pin);
+        if h < 0 {
+            Err(h)
+        } else {
+            Ok(h)
+        }
+    };
+    s.spi9.cs = claim(s.cs_pin)?;
+    s.spi9.rst = claim(s.rst_pin)?;
+    s.spi9.sck = claim(s.sck_pin)?;
+    gpio_set(sys, s.spi9.sck, 0);
+    s.spi9.sda = claim(s.sda_pin)?;
+    gpio_set(sys, s.spi9.sda, 0);
+    Ok(())
 }
 
-unsafe fn spi9_cs(s: &State, level: u8) {
+/// Clock one 9-bit word out.
+unsafe fn spi9_word(sys: &SyscallTable, p: &Spi9, word: u16) {
+    let mut bit = 9;
+    while bit > 0 {
+        bit -= 1;
+        gpio_set(sys, p.sda, ((word >> bit) & 1) as u8);
+        gpio_set(sys, p.sck, 1);
+        gpio_set(sys, p.sck, 0);
+    }
+}
+
+/// Send a command with no data and leave chip select low, as the panel
+/// wants across the delay that follows SLEEP_OUT and DISPLAY_ON.
+unsafe fn spi9_command_held(s: &State, cmd: u8) {
     let sys = &*s.syscalls;
-    let mut arg = [s.cs_pin, level];
-    (sys.provider_call)(
-        -1,
-        abi::registry::rp_raw::SPI9_CS_SET,
-        arg.as_mut_ptr(),
-        arg.len(),
-        core::ptr::null_mut(),
-        0,
-    );
+    gpio_set(sys, s.spi9.cs, 0);
+    spi9_word(sys, &s.spi9, u16::from(cmd));
+}
+
+/// Send the register program's next word. `false` once every command has
+/// gone, with nothing sent.
+unsafe fn spi9_program_word(s: &mut State) -> bool {
+    let commands = init_seq::INIT_SEQ_LEN
+        + if s.mirror_x != 0 {
+            init_seq::MIRROR_SEQ_LEN
+        } else {
+            0
+        };
+    let i = usize::from(s.spi9.command);
+    if i >= commands {
+        return false;
+    }
+    // SAFETY: `i` is inside the table it names.
+    let c = if i < init_seq::INIT_SEQ_LEN {
+        &*init_seq::INIT_SEQ.as_ptr().add(i)
+    } else {
+        &*init_seq::MIRROR_SEQ
+            .as_ptr()
+            .add(i - init_seq::INIT_SEQ_LEN)
+    };
+    let sys = &*s.syscalls;
+    let w = usize::from(s.spi9.word);
+    if w == 0 {
+        gpio_set(sys, s.spi9.cs, 0);
+        spi9_word(sys, &s.spi9, u16::from(c.cmd));
+    } else {
+        let data = c.data.get(w - 1).copied().unwrap_or(0);
+        spi9_word(sys, &s.spi9, 0x100 | u16::from(data));
+    }
+    if w >= usize::from(c.len) {
+        gpio_set(sys, s.spi9.cs, 1);
+        s.spi9.command += 1;
+        s.spi9.word = 0;
+    } else {
+        s.spi9.word += 1;
+    }
+    true
 }
 
 // ============================================================================
@@ -856,6 +909,14 @@ pub unsafe extern "C" fn module_new(
     s.draw = in_chan;
     s.timer_fd = -1;
     s.bl_handle = -1;
+    s.spi9 = Spi9 {
+        cs: -1,
+        sck: -1,
+        sda: -1,
+        rst: -1,
+        command: 0,
+        word: 0,
+    };
     s.dma_fd = -1;
 
     // Geometry.
@@ -1097,7 +1158,8 @@ pub unsafe extern "C" fn module_new(
         write_own_frame(s);
     }
 
-    // The panel: reset, registers, SLEEP_OUT.
+    // The panel: its timer and backlight, then its register interface; the
+    // reset pulse, the registers and SLEEP_OUT run in the steps.
     s.timer_fd = (sys.provider_open)(
         abi::registry::timer::ID as u32,
         abi::registry::timer::CREATE,
@@ -1115,21 +1177,11 @@ pub unsafe extern "C" fn module_new(
         // The backlight is active low: dark until the scan runs.
         gpio_set(sys, s.bl_handle, 1);
     }
-    spi9_reset(s);
-    for i in 0..init_seq::INIT_SEQ_LEN {
-        // SAFETY: `i` is inside the table.
-        let cmd = &*init_seq::INIT_SEQ.as_ptr().add(i);
-        spi9_send(s, cmd.cmd, &cmd.data[..usize::from(cmd.len)], false);
+    if let Err(rc) = spi9_claim(s) {
+        return rc;
     }
-    if s.mirror_x != 0 {
-        // Command bank 0, source scan direction reversed, command bank off.
-        spi9_send(s, 0xFF, &[0x77, 0x01, 0x00, 0x00, 0x10], false);
-        spi9_send(s, 0xC7, &[0x04], false);
-        spi9_send(s, 0xFF, &[0x77, 0x01, 0x00, 0x00, 0x00], false);
-    }
-    spi9_send(s, init_seq::CMD_SLEEP_OUT, &[], true);
-    timer_set(sys, s.timer_fd, 120);
-    s.phase = Phase::SleepOut;
+    timer_set(sys, s.timer_fd, 20);
+    s.phase = Phase::ResetHigh;
     0
 }
 
@@ -1793,10 +1845,40 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut State);
     let sys = &*s.syscalls;
     match s.phase {
+        Phase::ResetHigh => {
+            if timer_expired(sys, s.timer_fd) {
+                gpio_set(sys, s.spi9.rst, 0);
+                timer_set(sys, s.timer_fd, 20);
+                s.phase = Phase::ResetLow;
+            }
+            StepReturn::Continue
+        }
+        Phase::ResetLow => {
+            if timer_expired(sys, s.timer_fd) {
+                gpio_set(sys, s.spi9.rst, 1);
+                timer_set(sys, s.timer_fd, 200);
+                s.phase = Phase::ResetRelease;
+            }
+            StepReturn::Continue
+        }
+        Phase::ResetRelease => {
+            if timer_expired(sys, s.timer_fd) {
+                s.phase = Phase::Registers;
+            }
+            StepReturn::Continue
+        }
+        Phase::Registers => {
+            if !spi9_program_word(s) {
+                spi9_command_held(s, init_seq::CMD_SLEEP_OUT);
+                timer_set(sys, s.timer_fd, 120);
+                s.phase = Phase::SleepOut;
+            }
+            StepReturn::Continue
+        }
         Phase::SleepOut => {
             if timer_expired(sys, s.timer_fd) {
-                spi9_cs(s, 1);
-                spi9_send(s, init_seq::CMD_DISPLAY_ON, &[], true);
+                gpio_set(sys, s.spi9.cs, 1);
+                spi9_command_held(s, init_seq::CMD_DISPLAY_ON);
                 timer_set(sys, s.timer_fd, 120);
                 s.phase = Phase::DisplayOn;
             }
@@ -1804,7 +1886,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         Phase::DisplayOn => {
             if timer_expired(sys, s.timer_fd) {
-                spi9_cs(s, 1);
+                gpio_set(sys, s.spi9.cs, 1);
                 s.phase = Phase::Start;
                 s.start_part = Part::HsyncProgram;
             }

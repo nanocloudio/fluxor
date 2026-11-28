@@ -47,11 +47,9 @@ use crate::abi::kernel_abi::lane;
 use crate::kernel::mem::table::Table as BootTable;
 use crate::kernel::sys::errno;
 use crate::kernel::workload::owner::OwnerHandle;
-// `portable_atomic`, not `core::sync::atomic`: the lane lock's
-// compare-exchange does not exist on ARMv6-M (RP2040), which has no
-// LDREX/STREX; `portable_atomic` provides it there over a critical section
-// and compiles to the native instruction everywhere else.
-use portable_atomic::{AtomicBool, Ordering};
+// The lane lock's compare-exchange: ARMv6-M (RP2040) has no LDREX/STREX, and
+// `arch::atomic` supplies it there over a critical section.
+use crate::arch::atomic::{AtomicBool, Ordering};
 
 /// The most lanes one target can declare: a lane key is a `u8`.
 pub const LANE_CEILING: usize = 255;
@@ -415,7 +413,7 @@ fn queue_for_held(l: &mut Lanes<'_>, owner: OwnerHandle, op: u8) {
         });
         debug_assert!(pushed, "the queue holds a change for every held lane");
         if !pushed {
-            log::error!(
+            crate::error!(
                 "[lanes] queue full: owner slot {} change {op} lost",
                 owner.slot
             );

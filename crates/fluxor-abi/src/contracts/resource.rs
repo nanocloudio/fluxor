@@ -26,8 +26,9 @@ pub const CLASS_UNIT: u8 = 3;
 // dense.
 
 pub use super::super::registry::pool::{
-    BUFFER_ARENA as POOL_BUFFER_ARENA, CHANNELS as POOL_CHANNELS,
-    CONFIG_ARENA as POOL_CONFIG_ARENA, ELASTIC_REGION as POOL_ELASTIC_REGION,
+    BUFFER_ARENA as POOL_BUFFER_ARENA, BUFFER_FREE_LIST as POOL_BUFFER_FREE_LIST,
+    CHANNELS as POOL_CHANNELS, CODE_REGION as POOL_CODE_REGION, CONFIG_ARENA as POOL_CONFIG_ARENA,
+    ELASTIC_GRANTS as POOL_ELASTIC_GRANTS, ELASTIC_REGION as POOL_ELASTIC_REGION,
     EVENTS as POOL_EVENTS, HANDLES as POOL_HANDLES, ISOLATED_SLOTS as POOL_ISOLATED_SLOTS,
     KERNEL_COUNT as KERNEL_POOL_COUNT, LENDS as POOL_LENDS, MODULE_BASE as POOL_MODULE_BASE,
     MODULE_COUNT as MODULE_POOL_COUNT, MODULE_SLOTS as POOL_MODULE_SLOTS, OWNERS as POOL_OWNERS,
@@ -67,23 +68,25 @@ pub const fn decode_entry(pool: u16, n: u32) -> u64 {
     }
 }
 
-// ── Elastic-region chunk grants ─
+// ── Elastic grants ─
 //
-// A module whose manifest pool supports elastic-region grants grows it at runtime in
-// whole chunks taken from the kernel's composer-reservable elastic
-// region — module state and heap arenas are committed at load, so
-// runtime elasticity has to come from a kernel-owned region.
+// A module whose manifest pool supports elastic grants grows it at runtime in
+// whole chunks of the kernel's state arena — module state and heap arenas are
+// committed at load, so runtime elasticity takes chunks beside them, up to
+// the composer-reservable `elastic_region` ceiling.
 
-/// Request a chunk from the kernel elastic region. handle = -1.
+/// Request a chunk of the state arena, zeroed. handle = -1.
 /// arg in: `[bytes u32 LE]`; the kernel rounds the grant up to the
 /// elastic quantum. arg out (same buffer, 12 bytes):
 /// `[addr u64 LE][len u32 LE]`, `len` the granted byte count.
-/// Returns 0, or `errno::ENOSPC` — an
-/// accounted denial against `POOL_ELASTIC_REGION` (region exhausted,
-/// chunk table full, or a zero-sized region on targets without one).
+/// Returns 0, `errno::EINVAL` for 0 bytes, or `errno::ENOSPC` — an
+/// accounted denial against `POOL_ELASTIC_REGION` (the live grants would pass
+/// its ceiling, 0 on targets without grants) or `POOL_STATE_ARENA` (the
+/// arena cannot hold the chunk).
 ///
 /// Grants are monotonic-to-teardown: there is no individual free; every
-/// chunk a module holds is reclaimed when its owner is torn down.
+/// chunk a module holds is released when the module is torn down, and its
+/// bytes serve any later grant or allocation from then on.
 /// EL0-isolated modules are denied: their page tables map state, heap and
 /// channels only, and a grant lies outside all three.
 pub use super::super::registry::resource::ELASTIC_ALLOC;

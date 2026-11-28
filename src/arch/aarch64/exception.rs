@@ -30,12 +30,11 @@
     reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
 )]
 
+use crate::arch::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::cpu::current_core_id;
 use super::gic::{self, EVENT_HANDLE_MUX, IRQ_BINDINGS, IRQ_BINDING_COUNT};
-use super::mmio;
 use super::timer;
 
 /// How many cores the per-core latches cover.
@@ -248,7 +247,7 @@ pub fn report_core_faults() {
             Some(_) => "kernel-stack-overflow",
             None => "kernel",
         };
-        log::error!(
+        crate::error!(
             "[fault] core={} kind={} vector={} far=0x{:x} esr=0x{:x} elr=0x{:x} spsr=0x{:x}",
             c,
             kind,
@@ -546,7 +545,7 @@ pub unsafe extern "C" fn irq_handler() {
         core::arch::asm!("mrs {}, elr_el1", out(reg) elr, options(nomem, nostack));
         CORE_LAST_ELR[core_id].store(elr, Ordering::Relaxed);
     } else {
-        // Every binding for this INTID (virtio, MSI mux, `irq`, ...).
+        // Every binding for this INTID (an event, the MSI mux, `irq`, ...).
         let n = IRQ_BINDING_COUNT;
         let mut i = 0;
         while i < n {
@@ -567,14 +566,10 @@ pub unsafe extern "C" fn irq_handler() {
                         mux();
                     }
                 } else if binding.event_handle >= 0 {
-                    // Acknowledge a virtio-mmio device: InterruptStatus
-                    // (0x60) written back to InterruptACK (0x64), registers a
-                    // hypervisor emulates.
-                    if binding.mmio_base != 0 {
-                        let isr = mmio::read32(binding.mmio_base + 0x60);
-                        if isr != 0 {
-                            mmio::write32(binding.mmio_base + 0x64, isr);
-                        }
+                    // A level line stays asserted until its driver quiets the
+                    // device in a step: masked here, re-armed by the driver.
+                    if binding.level {
+                        gic::irq_mask(irq_id, true);
                     }
                     crate::kernel::ipc::event::event_signal_from_isr(binding.event_handle);
                 }

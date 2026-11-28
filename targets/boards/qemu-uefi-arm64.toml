@@ -11,10 +11,15 @@ id = "qemu-uefi-arm64"
 host = "uefi"
 description = "QEMU aarch64 virt machine with UEFI firmware"
 
-# `board-qemu-uefi` scales the step deadline to an emulated machine; the image is
-# otherwise the one a cloud instance boots.
-[build]
-cargo_features = ["board-qemu-uefi"]
+# The step deadline scaled to an emulated machine, ten times the target's: the
+# guard reads the virtual counter, which runs on while the guest waits on its
+# emulator (every access to an emulated device, and the user network's own
+# work, holds the vCPU for as long as QEMU's event loop takes), so a step that
+# is quick on silicon can measure milliseconds here. A deadline is a fault
+# threshold, not a budget, scaled to the machine so that it stays one. The
+# image is otherwise the one a cloud instance boots.
+[kernel]
+step_deadline_us = 20000
 
 [rig]
 artifact = "uefi_disk"

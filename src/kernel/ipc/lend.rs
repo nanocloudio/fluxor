@@ -29,7 +29,7 @@
 
 use core::cell::UnsafeCell;
 
-use portable_atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::abi::contracts::resource::POOL_LENDS;
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
@@ -407,7 +407,7 @@ pub fn quarantine(module: usize, memory: ModuleMemory) {
             // More torn-down lenders waiting than the ledger tracks: the
             // memory stays lent and unowned, which is safe and is lost.
             // `ModuleMemory` releases nothing on drop.
-            log::error!(
+            crate::error!(
                 "[lend] module {module} torn down with memory borrowed and no room to wait; \
                  its memory is not released"
             );
@@ -459,7 +459,7 @@ pub fn pump() {
             if lends.iter().any(|l| l.live && l.lender == q.module) {
                 if !q.reported && now.saturating_sub(q.since_ms) > OVERDUE_MS {
                     q.reported = true;
-                    log::warn!(
+                    crate::warn!(
                         "[lend] module {} is torn down and its memory is still borrowed after \
                          {OVERDUE_MS} ms; its memory is held",
                         q.module
@@ -473,7 +473,8 @@ pub fn pump() {
         }
     });
     for (module, memory) in done.into_iter().flatten() {
-        crate::kernel::mem::elastic::reclaim_module(module);
+        crate::kernel::mem::arena::STATE
+            .release_owner(crate::kernel::mem::arena::Owner::Module(module), |_, _| {});
         // SAFETY: no lend rides on this module's memory, the module was torn
         // down before it was quarantined and is not stepped, and its slot has
         // not been handed out since (`slot_quarantined`).

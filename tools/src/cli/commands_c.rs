@@ -1205,15 +1205,12 @@ mod scenario_readiness_probe {
 }
 
 fn cmd_run(
-    config_path: &PathBuf,
+    config_path: &Path,
     ca: Option<&Path>,
     module_root: Option<&Path>,
     app_args: &[String],
     verbose: bool,
 ) -> Result<()> {
-    const QEMU_CONFIG_BLOB_ADDR: u64 = 0x6100_0000;
-    const QEMU_MODULES_BLOB_ADDR: u64 = 0x6200_0000;
-
     // Synced fmods and the runtime binary live under `target/`, which
     // `cargo clean` wipes; refill lockfile-recorded holes before running.
     let project_root = crate::project::root_for_config(config_path);
@@ -1307,138 +1304,10 @@ fn cmd_run(
             }
         }
         "bcm" => {
-            // Check if this is qemu-virt board
-            let is_qemu = result
-                .board_id
-                .as_deref()
-                .map(|b| b == "qemu-virt")
-                .unwrap_or(false);
-
-            if is_qemu {
-                let elf_path = PathBuf::from("target/aarch64-unknown-none/release/fluxor");
-                if !elf_path.exists() {
-                    return Err(Error::Config(format!(
-                        "Firmware ELF not found at {}. Run 'make firmware TARGET=qemu-virt' first.",
-                        elf_path.display()
-                    )));
-                }
-
-                let out_dir = result.output_path.parent().unwrap();
-                let config_blob = out_dir.join("config.bin");
-                let modules_blob = out_dir.join("modules.bin");
-
-                let (config, target_desc, r) =
-                    load_config_with_defaults(config_path, module_root, verbose)?;
-                if let Some(shelf) = r.spec().shelf.as_ref().filter(|d| !d.exists()) {
-                    return Err(Error::Config(format!(
-                        "Modules not found at {}. Run 'fluxor modules build --target {}' first.",
-                        shelf.display(),
-                        target_desc.id
-                    )));
-                }
-                let (modules_data, config_data) =
-                    build_packaged_blobs(&config, &r, &target_desc, verbose)?;
-                let modules_data = modules_data.ok_or_else(|| {
-                    Error::Config("QEMU bare-metal run requires at least one module blob".into())
-                })?;
-                // The kernel bounds its config parse by the gap QEMU leaves
-                // the config before the module blob; refuse a config that
-                // would overlap the modules here, by name.
-                let config_window = (QEMU_MODULES_BLOB_ADDR - QEMU_CONFIG_BLOB_ADDR) as usize;
-                if config_data.len() > config_window {
-                    return Err(Error::Config(format!(
-                        "config blob is {} bytes; QEMU side-loads it at {QEMU_CONFIG_BLOB_ADDR:#x} \
-                         with {config_window} bytes before the module blob",
-                        config_data.len()
-                    )));
-                }
-                std::fs::write(&config_blob, &config_data)?;
-                std::fs::write(&modules_blob, &modules_data)?;
-
-                // Forward every TCP port a module in the graph listens on —
-                // a `port` given directly on the module or under its
-                // `params` — not just the `http` module's: `conn_sink`,
-                // `tls` or any other listener is reachable from the host the
-                // same way. A port below 1024 is forwarded from 18000 above
-                // it, so the host side needs no privilege. A graph naming no
-                // port is forwarded guest 80 from host 18080.
-                let yaml_text = std::fs::read_to_string(config_path)?;
-                let yaml: serde_yaml::Value = serde_yaml::from_str(&yaml_text)
-                    .map_err(|e| Error::Config(format!("YAML parse: {e}")))?;
-                let guest_ports = qemu_guest_ports(&yaml);
-                let mut hostfwd = String::from("user,id=net0");
-                for guest_port in &guest_ports {
-                    let host_port = if *guest_port < 1024 {
-                        guest_port + 18000
-                    } else {
-                        *guest_port
-                    };
-                    hostfwd.push_str(&format!(",hostfwd=tcp::{host_port}-:{guest_port}"));
-                    eprintln!("  Forwarding host tcp {host_port} -> guest {guest_port}");
-                }
-
-                eprintln!(
-                    "Running: qemu-system-aarch64 -kernel {}",
-                    elf_path.display()
-                );
-                eprintln!(
-                    "  Side-load: config={} @ 0x{:08x}, modules={} @ 0x{:08x}",
-                    config_blob.display(),
-                    QEMU_CONFIG_BLOB_ADDR,
-                    modules_blob.display(),
-                    QEMU_MODULES_BLOB_ADDR
-                );
-
-                let mut qemu_args: Vec<&str> = vec![
-                    "-machine",
-                    "virt",
-                    "-cpu",
-                    "cortex-a76",
-                    "-smp",
-                    "1",
-                    "-m",
-                    "2G",
-                    "-nographic",
-                ];
-                qemu_args.extend_from_slice(&[
-                    "-device",
-                    "virtio-net-device,netdev=net0,mac=52:54:00:12:34:56",
-                ]);
-                let hostfwd_ref: &str = &hostfwd;
-                let config_loader = format!(
-                    "loader,file={},addr=0x{:x},force-raw=on",
-                    config_blob.display(),
-                    QEMU_CONFIG_BLOB_ADDR
-                );
-                let modules_loader = format!(
-                    "loader,file={},addr=0x{:x},force-raw=on",
-                    modules_blob.display(),
-                    QEMU_MODULES_BLOB_ADDR
-                );
-                qemu_args.extend_from_slice(&[
-                    "-netdev",
-                    hostfwd_ref,
-                    "-device",
-                    config_loader.as_str(),
-                    "-device",
-                    modules_loader.as_str(),
-                    "-kernel",
-                ]);
-
-                let status = std::process::Command::new("qemu-system-aarch64")
-                    .args(&qemu_args)
-                    .arg(&elf_path)
-                    .status()?;
-
-                if !status.success() {
-                    return Err(Error::Config(format!("QEMU exited with status {status}")));
-                }
-            } else {
-                eprintln!("Use 'fluxor flash' for hardware targets");
-                return Err(Error::Config(
-                    "Cannot run BCM hardware targets directly. Use 'fluxor flash' instead.".into(),
-                ));
-            }
+            eprintln!("Use 'fluxor flash' for hardware targets");
+            return Err(Error::Config(
+                "Cannot run BCM hardware targets directly. Use 'fluxor flash' instead.".into(),
+            ));
         }
         "rp2" => {
             eprintln!("Use 'fluxor flash' for hardware targets");
@@ -1572,9 +1441,7 @@ fn cmd_flash(config_path: &Path, module_root: Option<&Path>, verbose: bool) -> R
                 std::fs::copy(&result.output_path, &dest)?;
                 println!("\x1b[1;32mFlashed\x1b[0m kernel8.img — reboot to apply");
             } else {
-                return Err(Error::Config(
-                    "Only pi5 targets support flash. Use 'fluxor run' for QEMU targets.".into(),
-                ));
+                return Err(Error::Config("Only pi5 targets support flash.".into()));
             }
         }
         "linux" => {
@@ -2441,58 +2308,6 @@ fn cmd_id_table(yaml_path: &Path, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// The TCP ports a graph's modules listen on, in order, without repeats:
-/// each module's `port`, given directly or under `params`. `[80]` when none
-/// names one.
-fn qemu_guest_ports(yaml: &serde_yaml::Value) -> Vec<u64> {
-    let mut ports: Vec<u64> = Vec::new();
-    if let Some(modules) = yaml.get("modules").and_then(|m| m.as_sequence()) {
-        for module in modules {
-            let port = module
-                .get("port")
-                .or_else(|| module.get("params").and_then(|p| p.get("port")))
-                .and_then(serde_yaml::Value::as_u64);
-            if let Some(port) = port.filter(|p| (1..=65535).contains(p)) {
-                if !ports.contains(&port) {
-                    ports.push(port);
-                }
-            }
-        }
-    }
-    if ports.is_empty() {
-        ports.push(80);
-    }
-    ports
-}
-
-#[cfg(test)]
-mod qemu_port_tests {
-    use super::qemu_guest_ports;
-
-    fn ports(text: &str) -> Vec<u64> {
-        qemu_guest_ports(&serde_yaml::from_str(text).unwrap())
-    }
-
-    #[test]
-    fn a_listener_not_named_http_is_forwarded() {
-        assert_eq!(
-            ports("modules:\n  - name: conn_sink\n    port: 9000\n"),
-            vec![9000]
-        );
-    }
-
-    #[test]
-    fn a_port_under_params_counts_and_repeats_collapse() {
-        let text = "modules:\n  - name: http\n    params:\n      port: 80\n  - name: tls\n    port: 443\n  - name: other\n    port: 80\n";
-        assert_eq!(ports(text), vec![80, 443]);
-    }
-
-    #[test]
-    fn a_graph_without_a_port_keeps_the_old_default() {
-        assert_eq!(ports("modules:\n  - name: debug\n"), vec![80]);
-    }
-}
-
 /// `fluxor vault import|identity`.
 fn cmd_vault(action: VaultAction) -> Result<()> {
     use fluxor_tools::vault;
@@ -2521,12 +2336,13 @@ fn cmd_vault(action: VaultAction) -> Result<()> {
                 key_hex: &key_hex,
                 wrap,
             };
-            vault::import(&at.image, &geometry(&at), &seal, &module, &label, &key).map_err(lib_err)?;
+            vault::import(&at.image, &geometry(&at), &seal, &module, &label, &key)
+                .map_err(lib_err)?;
             println!("vault import: {label} ({suite}) sealed");
         }
         VaultAction::Identity { at, module, label } => {
-            let public =
-                vault::identity(&at.image, &geometry(&at), &seal, &module, &label).map_err(lib_err)?;
+            let public = vault::identity(&at.image, &geometry(&at), &seal, &module, &label)
+                .map_err(lib_err)?;
             let hex: String = public.iter().map(|b| format!("{b:02x}")).collect();
             println!("vault identity: {label} {hex}");
         }

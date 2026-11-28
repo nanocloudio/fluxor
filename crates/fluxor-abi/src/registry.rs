@@ -15,7 +15,7 @@ pub const CONTRACTS_ASSIGNED: usize = 45;
 /// Accounted pools: kernel pools `1..=KERNEL_COUNT`, module-served pools
 /// `MODULE_BASE..MODULE_BASE + MODULE_COUNT`, each dense.
 pub mod pool {
-    /// Per-module state arena (bytes; backs `loader::alloc_state`).
+    /// Module state arena (bytes): module state, heaps, isolated modules' pages and elastic grants.
     pub const STATE_ARENA: u16 = 0x0001;
     /// Shared channel buffer-pool arena (bytes).
     pub const BUFFER_ARENA: u16 = 0x0002;
@@ -31,7 +31,7 @@ pub mod pool {
     pub const OWNERS: u16 = 0x0007;
     /// Scheduler module slot table (slots).
     pub const MODULE_SLOTS: u16 = 0x0008;
-    /// Kernel elastic region (bytes): chunk grants (`ELASTIC_ALLOC`).
+    /// Elastic grants (bytes): the state-arena bytes modules may hold in `ELASTIC_ALLOC` chunks at once.
     pub const ELASTIC_REGION: u16 = 0x0009;
     /// Host-process sandboxes held at once, finished ones included (slots).
     pub const SANDBOXES: u16 = 0x000a;
@@ -45,13 +45,19 @@ pub mod pool {
     pub const LENDS: u16 = 0x000e;
     /// Isolation slots (slots): modules a node runs under their own translation regime at once; a gated workload module takes one for its life.
     pub const ISOLATED_SLOTS: u16 = 0x000f;
+    /// Code region (bytes): workload packs and update images, in 64 KiB granules.
+    pub const CODE_REGION: u16 = 0x0010;
+    /// Buffer-arena free extents (slots): the holes closed channels leave below the bump mark.
+    pub const BUFFER_FREE_LIST: u16 = 0x0011;
+    /// Elastic grants live at once (slots): rows of the state arena's grant table.
+    pub const ELASTIC_GRANTS: u16 = 0x0012;
     /// Store subscriptions (slots): one per watched prefix per module, held in the heap of the graph's `storage.namespace` providers, which the composer sizes from what the graph's store consumers declare.
     ///
     /// Served by `storage.namespace` providers.
     pub const STORE_SUBS: u16 = 0x0100;
 
     /// Kernel pools: ids `1..=KERNEL_COUNT`.
-    pub const KERNEL_COUNT: usize = 15;
+    pub const KERNEL_COUNT: usize = 18;
     /// First module-served pool id.
     pub const MODULE_BASE: u16 = 0x0100;
     /// Module-served pools: ids `MODULE_BASE..MODULE_BASE + MODULE_COUNT`.
@@ -59,7 +65,10 @@ pub mod pool {
 
     /// Whether a pool's figures are bytes (an envelope entry may be in KiB).
     pub const fn is_arena(id: u16) -> bool {
-        matches!(id, STATE_ARENA | BUFFER_ARENA | ELASTIC_REGION)
+        matches!(
+            id,
+            STATE_ARENA | BUFFER_ARENA | ELASTIC_REGION | CODE_REGION
+        )
     }
 
     /// The contract whose module providers serve `id`; `None` for a kernel
@@ -89,6 +98,9 @@ pub mod pool {
             STATE_FREE_LIST => Some("state_free_list"),
             LENDS => Some("lends"),
             ISOLATED_SLOTS => Some("isolated_slots"),
+            CODE_REGION => Some("code_region"),
+            BUFFER_FREE_LIST => Some("buffer_free_list"),
+            ELASTIC_GRANTS => Some("elastic_grants"),
             STORE_SUBS => Some("store_subs"),
             _ => None,
         }
@@ -112,13 +124,16 @@ pub mod pool {
             "state_free_list" => Some(STATE_FREE_LIST),
             "lends" => Some(LENDS),
             "isolated_slots" => Some(ISOLATED_SLOTS),
+            "code_region" => Some(CODE_REGION),
+            "buffer_free_list" => Some(BUFFER_FREE_LIST),
+            "elastic_grants" => Some(ELASTIC_GRANTS),
             "store_subs" => Some(STORE_SUBS),
             _ => None,
         }
     }
 
     /// Every pool id, kernel pools first, ascending.
-    pub const ALL: [u16; 16] = [
+    pub const ALL: [u16; 19] = [
         STATE_ARENA,
         BUFFER_ARENA,
         CONFIG_ARENA,
@@ -134,6 +149,9 @@ pub mod pool {
         STATE_FREE_LIST,
         LENDS,
         ISOLATED_SLOTS,
+        CODE_REGION,
+        BUFFER_FREE_LIST,
+        ELASTIC_GRANTS,
         STORE_SUBS,
     ];
 }
@@ -715,7 +733,6 @@ pub mod platform_dma {
     pub const START: u32 = 0x1e82;
     pub const BUSY: u32 = 0x1e83;
     pub const ABORT: u32 = 0x1e84;
-    pub const CHANNEL: u32 = 0x1e85;
 }
 
 pub mod platform_dma_fd {
@@ -804,12 +821,7 @@ pub mod rp_raw {
     pub const PIO_FSTAT_READ: u32 = 0x277a;
     pub const PIO_SM_RESTART: u32 = 0x277b;
     pub const PIO_INPUT_SYNC_BYPASS: u32 = 0x277c;
-    pub const PIO_CMD_TRANSFER: u32 = 0x277d;
-    pub const PIO_CMD_POLL: u32 = 0x277e;
     pub const PIO_PIN_LEVEL: u32 = 0x277f;
-    pub const SPI9_SEND: u32 = 0x2790;
-    pub const SPI9_RESET: u32 = 0x2791;
-    pub const SPI9_CS_SET: u32 = 0x2792;
     pub const SPI_REG_WRITE: u32 = 0x27a0;
     pub const SPI_REG_READ: u32 = 0x27a1;
     pub const SPI_BUS_INFO: u32 = 0x27a2;
@@ -1726,7 +1738,6 @@ pub fn op_grant(op: u32) -> Option<OpGrant> {
         0x1e82 => Some(OpGrant::Contract(0x001e)),
         0x1e83 => Some(OpGrant::Contract(0x001e)),
         0x1e84 => Some(OpGrant::Contract(0x001e)),
-        0x1e85 => Some(OpGrant::Contract(0x001e)),
         0x1f85 => Some(OpGrant::Contract(0x001f)),
         0x1f86 => Some(OpGrant::Contract(0x001f)),
         0x1f87 => Some(OpGrant::Contract(0x001f)),
@@ -1804,12 +1815,7 @@ pub fn op_grant(op: u32) -> Option<OpGrant> {
         0x277a => Some(OpGrant::Contract(0x0027)),
         0x277b => Some(OpGrant::Contract(0x0027)),
         0x277c => Some(OpGrant::Contract(0x0027)),
-        0x277d => Some(OpGrant::Contract(0x0027)),
-        0x277e => Some(OpGrant::Contract(0x0027)),
         0x277f => Some(OpGrant::Contract(0x0027)),
-        0x2790 => Some(OpGrant::Contract(0x0027)),
-        0x2791 => Some(OpGrant::Contract(0x0027)),
-        0x2792 => Some(OpGrant::Contract(0x0027)),
         0x27a0 => Some(OpGrant::Contract(0x0027)),
         0x27a1 => Some(OpGrant::Contract(0x0027)),
         0x27a2 => Some(OpGrant::Contract(0x0027)),
@@ -4652,16 +4658,6 @@ pub mod gate {
                 addr_answer: false,
                 signals: false,
             }),
-            0x1e85 => Some(OpRule {
-                handle: HandleUse::Minted,
-                arg: Dir::Out,
-                arg_max: 1,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
             0x1f85 => Some(OpRule {
                 handle: HandleUse::Mints,
                 arg: Dir::None,
@@ -5422,60 +5418,10 @@ pub mod gate {
                 addr_answer: false,
                 signals: false,
             }),
-            0x277d => Some(OpRule {
-                handle: HandleUse::Minted,
-                arg: Dir::In,
-                arg_max: 32,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x277e => Some(OpRule {
-                handle: HandleUse::Global,
-                arg: Dir::In,
-                arg_max: 2,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
             0x277f => Some(OpRule {
                 handle: HandleUse::Global,
                 arg: Dir::In,
                 arg_max: 1,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x2790 => Some(OpRule {
-                handle: HandleUse::Global,
-                arg: Dir::In,
-                arg_max: 261,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x2791 => Some(OpRule {
-                handle: HandleUse::Global,
-                arg: Dir::In,
-                arg_max: 4,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x2792 => Some(OpRule {
-                handle: HandleUse::Global,
-                arg: Dir::In,
-                arg_max: 2,
                 data: Dir::None,
                 data_max: Bound::Bytes(0),
                 closes: false,

@@ -247,7 +247,7 @@ fn route_owner_ok(r: &Route, h: i32, syscall: &str) -> bool {
     if caller == minted_by {
         return true;
     }
-    log::warn!(
+    crate::warn!(
         "[provider] {syscall}: owner slot {} denied handle {h:#x} (minted by owner slot {})",
         caller.slot,
         minted_by.slot,
@@ -276,7 +276,7 @@ pub fn provider_open(contract: ContractId, open_op: u32, config: &[u8]) -> i32 {
     let owner = crate::kernel::exec::scheduler::caller_owner();
     if !owner.is_node() && !crate::kernel::exec::scheduler::owners_mut().authorize_own_admit(owner)
     {
-        log::warn!(
+        crate::warn!(
             "[provider] open refused: owner slot {} draining/revoked",
             owner.slot
         );
@@ -392,7 +392,7 @@ fn call_by_handle(h: i32, op: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     // nothing, before any provider sees it. The fence query is every
     // storage contract's own (`fence::QUERY_OP`), forwarded by the kernel.
     if c != class && op != crate::abi::fence::QUERY_OP {
-        log::warn!("[provider] op {op:#06x} through a handle of contract {c:#06x}; refusing");
+        crate::warn!("[provider] op {op:#06x} through a handle of contract {c:#06x}; refusing");
         return EBADF;
     }
     let (idx, generation, r) = match route_of(h) {
@@ -849,14 +849,14 @@ fn dispatch_in_code(module_idx: ModuleId, dispatch: ModuleProviderDispatchFn) ->
     }
     let code_end = code_base + code_size as usize;
     if fn_addr < code_base || fn_addr >= code_end {
-        log::error!(
+        crate::error!(
             "[provider] module {module_idx} fn_ptr 0x{fn_addr:08x} outside code region 0x{code_base:08x}..0x{code_end:08x}"
         );
         return false;
     }
     #[cfg(target_arch = "arm")]
     if fn_addr & 1 == 0 {
-        log::error!("[provider] module {module_idx} fn_ptr 0x{fn_addr:08x} missing Thumb bit");
+        crate::error!("[provider] module {module_idx} fn_ptr 0x{fn_addr:08x} missing Thumb bit");
         return false;
     }
     true
@@ -914,11 +914,11 @@ fn register_edge_server(
                 state,
                 contracts: bit,
             });
-            log::info!("[provider] module {module_idx} serves edge contract 0x{contract:04x}");
+            crate::info!("[provider] module {module_idx} serves edge contract 0x{contract:04x}");
             0
         }
         None => {
-            log::error!(
+            crate::error!(
                 "[provider] module {module_idx}: {MAX_EDGE_SERVERS} modules already serve edge \
                  contracts (the per-target `MAX_EDGE_SERVERS`)"
             );
@@ -990,7 +990,7 @@ pub fn register_module_provider(
         return errno::EINVAL;
     }
     if !is_module_providable(contract) {
-        log::error!(
+        crate::error!(
             "[provider] module {module_idx} tried to register for non-providable contract 0x{contract:04x}",
         );
         return errno::EACCES;
@@ -1003,14 +1003,14 @@ pub fn register_module_provider(
     // the node may stand one up, and only of a contract the registry lets a
     // workload layer serve.
     if scope == LayerScope::Workloads && !crate::abi::registry::workload_servable(contract) {
-        log::error!(
+        crate::error!(
             "[provider] module {module_idx} registers a workload-scoped layer for contract \
              0x{contract:04x}, which no workload layer serves"
         );
         return errno::EACCES;
     }
     if scope == LayerScope::Workloads && !owner.is_node() {
-        log::error!(
+        crate::error!(
             "[provider] module {module_idx} (owner slot {}) registers a workload-scoped layer \
              for contract 0x{contract:04x}; only a node-owned module serves workloads",
             owner.slot
@@ -1026,7 +1026,7 @@ pub fn register_module_provider(
     // would make a bind to `platform` reach the module, and the
     // one path that names the platform beneath a graph would stop doing so.
     if selector == PLATFORM_SELECTOR {
-        log::error!(
+        crate::error!(
             "[provider] module {module_idx} registers the reserved selector `platform` for \
              contract 0x{contract:04x}; that name reaches the platform's own provider"
         );
@@ -1049,7 +1049,7 @@ pub fn register_module_provider(
 
         // Check chain capacity
         if entry.depth as usize >= MAX_CHAIN_DEPTH {
-            log::error!(
+            crate::error!(
                 "[provider] module {module_idx}: contract 0x{contract:04x} already has {MAX_CHAIN_DEPTH} layers (the per-target `MAX_CHAIN_DEPTH`); one is the default provider and the rest are instance-keyed backends, so this graph names more volumes than this target can register"
             );
             return errno::EBUSY;
@@ -1079,7 +1079,7 @@ pub fn register_module_provider(
                     } else {
                         "a duplicate instance selector"
                     };
-                    log::error!(
+                    crate::error!(
                         "[provider] module {module_idx} registers {which} (0x{selector:08x}) for contract 0x{contract:04x}; it would shadow module {} — give each backend a distinct `volume:`",
                         layer.module_idx
                     );
@@ -1099,7 +1099,7 @@ pub fn register_module_provider(
             selector,
         });
         entry.depth += 1;
-        log::info!(
+        crate::info!(
             "[provider] module {} registered for contract 0x{:04x} at depth {} (selector 0x{:08x})",
             module_idx,
             contract,
@@ -1218,7 +1218,7 @@ pub fn register_owner_release_observer(module_idx: ModuleId) -> i32 {
         return errno::EINVAL;
     }
     if !module_has_provider_layer(module_idx) {
-        log::warn!(
+        crate::warn!(
             "[provider] module {module_idx} observes owner release but \
              provides no contract; nothing to notify"
         );
@@ -1274,7 +1274,7 @@ pub fn register_pool_sampler(module_idx: ModuleId) -> i32 {
         return errno::EINVAL;
     }
     if !module_has_provider_layer(module_idx) {
-        log::warn!(
+        crate::warn!(
             "[provider] module {module_idx} samples a pool but provides no \
              contract; nothing to ask"
         );
@@ -1632,7 +1632,7 @@ pub fn dispatch(
         // reader looking for a missing module when the real fault is a missing
         // router.
         Err((depth, None, _)) if depth > 0 => {
-            log::error!(
+            crate::error!(
                 "[provider] contract 0x{contract:04x} op 0x{opcode:04x}: {depth} instance-keyed provider(s) registered but no default (unkeyed) one — a `handle == -1` op has no router. Add a policy module (e.g. `mount`) that registers unkeyed and routes to the keyed backends.",
             );
             errno::ENOSYS
@@ -1640,14 +1640,14 @@ pub fn dispatch(
         Err((_, Some(handler), node_only)) => {
             let rc = call_kernel(handler, node_only, handle, opcode, arg, data);
             if rc == errno::ENOSYS {
-                log::debug!(
+                crate::debug!(
                     "[provider] contract 0x{contract:04x} op 0x{opcode:04x}: kernel handler returned ENOSYS"
                 );
             }
             rc
         }
         Err((_, None, _)) => {
-            log::warn!("[provider] contract 0x{contract:04x} op 0x{opcode:04x}: no provider");
+            crate::warn!("[provider] contract 0x{contract:04x} op 0x{opcode:04x}: no provider");
             errno::ENOSYS
         }
     }
@@ -2116,7 +2116,7 @@ fn mint(m: Mint) -> i32 {
         route.event = doorbell;
     }
     let Some((idx, generation)) = routes_mut().claim(route) else {
-        log::error!(
+        crate::error!(
             "[provider] pool 'handles' at its ceiling of {} routes; handle of contract \
              {:#x} refused",
             routes().capacity(),

@@ -21,7 +21,7 @@
 //! cycle counter and no cache counters; a counter a target lacks answers
 //! with its bit clear and its counts zero.
 
-use portable_atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::abi::contracts::counters as wire;
 use crate::kernel::sys::errno;

@@ -1674,24 +1674,47 @@ mod tests {
     /// The RP kernels' per-silicon sizes come from the silicon TOML, through
     /// `platform::chip`, and nowhere else: profile_rp re-exports them rather
     /// than restating a number that could drift from the die it describes.
+    /// Every profile takes its arena sizes the same way, from its target
+    /// TOML's `[kernel]` section, and states no arena size of its own.
     #[test]
-    fn rp_kernel_profile_takes_silicon_sizes_from_the_toml() {
+    fn kernel_profiles_take_their_sizes_from_the_toml() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let src = std::fs::read_to_string(repo.join("src/kernel/config.rs"))
             .expect("src/kernel/config.rs");
+        let chip =
+            |konst: &str| format!("pub const {konst}: usize = crate::platform::chip::{konst};");
         let body = kernel_profile(&src, "profile_rp");
         for konst in [
-            "STATE_ARENA_SIZE",
-            "BUFFER_ARENA_SIZE",
             "MAX_MODULE_CONFIG_SIZE",
             "LOG_RING_CAPACITY",
             "TELEMETRY_RING_CAPACITY",
         ] {
-            let decl = format!("pub const {konst}: usize = crate::platform::chip::{konst};");
             assert!(
-                body.contains(&decl),
-                "profile_rp must take {konst} from the silicon TOML (`{decl}`)"
+                body.contains(&chip(konst)),
+                "profile_rp must take {konst} from the silicon TOML (`{}`)",
+                chip(konst)
             );
+        }
+        for profile in [
+            "profile_linux",
+            "profile_bcm2712",
+            "profile_uefi",
+            "profile_wasm",
+            "profile_rp",
+        ] {
+            let body = kernel_profile(&src, profile);
+            for konst in [
+                "STATE_ARENA_SIZE",
+                "BUFFER_ARENA_SIZE",
+                "ELASTIC_REGION_SIZE",
+                "CODE_REGION_SIZE",
+            ] {
+                assert!(
+                    body.contains(&chip(konst)),
+                    "{profile} must take {konst} from its target TOML (`{}`)",
+                    chip(konst)
+                );
+            }
         }
     }
 
@@ -1736,37 +1759,6 @@ mod tests {
         }
     }
 
-    /// The bcm2712 silicon TOML states the arena the bcm2712 kernel allocates:
-    /// `kernel::config::profile_bcm2712`'s `STATE_ARENA_SIZE`. The graph builder
-    /// admits against the TOML figure and the composer against
-    /// `capacity_for_profile`, so all three are one number.
-    #[test]
-    fn bcm2712_state_arena_is_the_bcm2712_kernel_arena() {
-        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let toml = std::fs::read_to_string(repo.join("targets/silicon/bcm2712.toml"))
-            .expect("bcm2712 silicon toml");
-        let kb: u64 = toml
-            .lines()
-            .find(|l| l.trim_start().starts_with("state_arena_kb"))
-            .expect("bcm2712: no state_arena_kb")
-            .split('=')
-            .nth(1)
-            .expect("value")
-            .trim()
-            .parse()
-            .expect("integer");
-        let src = std::fs::read_to_string(repo.join("src/kernel/config.rs"))
-            .expect("src/kernel/config.rs");
-        let kernel = kernel_const(&src, "profile_bcm2712", "STATE_ARENA_SIZE", "bcm2712");
-        assert_eq!(
-            kb * 1024,
-            kernel,
-            "bcm2712 state_arena_kb is not the bcm2712 kernel's arena"
-        );
-        let cap = capacity_for_profile("bcm2712").expect("bcm2712 capacity row");
-        assert_eq!(cap.state_bytes as u64, kernel);
-    }
-
     /// Cross-check: `capacity.rs` reads kernel constants it cannot import
     /// (they live behind kernel platform features) out of the kernel's source
     /// as profile data, and `capacity_for_profile` takes them from there. An
@@ -1808,7 +1800,7 @@ mod tests {
             kernel_max_modules("linux") as u64,
             k("profile_linux", "MAX_MODULES", "linux")
         );
-        for t in ["pi5", "bcm2712", "cm5", "qemu-virt"] {
+        for t in ["pi5", "bcm2712", "cm5"] {
             assert_eq!(
                 kernel_max_modules(t) as u64,
                 k("profile_bcm2712", "MAX_MODULES", t)
@@ -1825,31 +1817,46 @@ mod tests {
             );
         }
 
-        // Every arena the composer admits against, per profile.
-        for (target, profile) in [
-            ("linux", "profile_linux"),
-            ("bcm2712", "profile_bcm2712"),
-            ("wasm", "profile_wasm"),
+        // Every arena the composer admits against, per profile: the target
+        // TOML's `[kernel]` figure the profile's constant is generated from,
+        // read here as text.
+        let toml_kb = |path: &str, key: &str| -> u64 {
+            read(path)
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{key} =")))
+                .unwrap_or_else(|| panic!("{path}: no {key}"))
+                .split('=')
+                .nth(1)
+                .expect("value")
+                .trim()
+                .parse::<u64>()
+                .expect("integer")
+                * 1024
+        };
+        for (target, toml) in [
+            ("linux", "targets/host/linux.toml"),
+            ("bcm2712", "targets/silicon/bcm2712.toml"),
+            ("uefi", "targets/host/uefi.toml"),
+            ("wasm", "targets/host/wasm.toml"),
         ] {
-            for (pool_name, konst) in [
-                ("state_arena", "STATE_ARENA_SIZE"),
-                ("buffer_arena", "BUFFER_ARENA_SIZE"),
-                ("elastic_region", "ELASTIC_REGION_SIZE"),
+            for (pool_name, key) in [
+                ("state_arena", "state_arena_kb"),
+                ("buffer_arena", "buffer_arena_kb"),
+                ("elastic_region", "elastic_region_kb"),
+                ("code_region", "code_region_kb"),
             ] {
                 assert_eq!(
                     pool(target, pool_name),
-                    Some(k(profile, konst, target)),
-                    "{target} {pool_name} profile data disagrees with {profile}::{konst}"
+                    Some(toml_kb(toml, key)),
+                    "{target} {pool_name} profile data disagrees with {toml} {key}"
                 );
             }
         }
         for t in ["rp2040", "rp2350"] {
-            assert_eq!(
-                pool(t, "elastic_region"),
-                Some(k("profile_rp", "ELASTIC_REGION_SIZE", t))
-            );
             // The RP arenas are per-silicon: the profile names no figure.
-            assert_eq!(pool(t, "state_arena"), None, "{t} state_arena");
+            for pool_name in ["state_arena", "elastic_region", "code_region"] {
+                assert_eq!(pool(t, pool_name), None, "{t} {pool_name}");
+            }
         }
         // No profile compiles a config arena: params are borrowed in place.
         for t in ["linux", "bcm2712", "wasm", "rp2040", "rp2350"] {
@@ -1877,14 +1884,13 @@ mod tests {
             let cap = capacity_for_profile(target).expect(target);
             assert_eq!(cap.max_owners as u64, extract(&owner, "MAX_OWNERS"));
             assert_eq!(cap.max_modules as u64, k(profile, "MAX_MODULES", target));
-            assert_eq!(
-                cap.state_bytes as u64,
-                k(profile, "STATE_ARENA_SIZE", target)
-            );
-            assert_eq!(
-                cap.buffer_bytes as u64,
-                k(profile, "BUFFER_ARENA_SIZE", target)
-            );
+            let toml = if profile == "profile_linux" {
+                "targets/host/linux.toml"
+            } else {
+                "targets/silicon/bcm2712.toml"
+            };
+            assert_eq!(cap.state_bytes as u64, toml_kb(toml, "state_arena_kb"));
+            assert_eq!(cap.buffer_bytes as u64, toml_kb(toml, "buffer_arena_kb"));
             // Both size their edge tables at boot, within the kernel's bound.
             assert_eq!(
                 cap.max_edges as u64,

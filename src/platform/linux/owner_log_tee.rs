@@ -1,9 +1,9 @@
 // Per-owner log tee — the Linux realization of the owner-scoped log
 // surface.
 //
-// The global `log::Log`. Each record is (1) delegated to an env_logger `Logger`
-// for stderr formatting + env-filter behaviour, and (2), when emitted on the
-// scheduler (main) thread, owner-attributed and pushed into the kernel
+// The kernel log facade's sink on Linux. Each record passes the `FLUXOR_LOG`
+// filter, goes to stderr (or an applet run's file), and, when emitted on the
+// scheduler (main) thread, is owner-attributed and pushed into the kernel
 // per-owner ring for `fluxor agent logs`.
 //
 // Single-writer discipline: the kernel rings are written only by the
@@ -18,8 +18,95 @@
 // imports (`OnceLock`, `thread`, `std::io::Write`). Other paths are fully
 // qualified to avoid colliding with them.
 
-/// The env_logger backend the tee delegates stderr to.
-static INNER: OnceLock<env_logger::Logger> = OnceLock::new();
+#![allow(
+    clippy::print_stderr,
+    reason = "the Linux log sink writes each record to the process's stderr"
+)]
+
+use std::io::Write;
+
+use std::sync::OnceLock;
+
+use crate::kernel::sys::log::Level;
+
+/// `FLUXOR_LOG=<level>[,<target>[=<level>]]*`: a default level and per-target
+/// levels, where a target is a module-path prefix and the longest matching
+/// one decides; `off` admits nothing, and a target named without a level (or
+/// with an empty one) admits everything from it; a target named twice takes
+/// its last level. Unset or empty, the default is `info`; set, a spec with
+/// no bare level admits only the targets it names.
+struct LogFilter {
+    /// `None` is `off`.
+    default: Option<Level>,
+    /// Longest prefix first.
+    targets: Vec<(String, Option<Level>)>,
+}
+
+impl LogFilter {
+    fn parse(spec: &str) -> LogFilter {
+        let spec = spec.trim();
+        let mut filter = LogFilter {
+            default: if spec.is_empty() {
+                Some(Level::Info)
+            } else {
+                None
+            },
+            targets: Vec::new(),
+        };
+        let level = |s: &str| -> Option<Option<Level>> {
+            if s.is_empty() {
+                Some(Some(Level::Trace))
+            } else if s.eq_ignore_ascii_case("off") {
+                Some(None)
+            } else {
+                Level::parse(s).map(Some)
+            }
+        };
+        let named = |filter: &mut LogFilter, target: &str, l: Option<Level>| {
+            filter.targets.retain(|(t, _)| t != target);
+            filter.targets.push((target.to_string(), l));
+        };
+        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            match part.split_once('=') {
+                Some((target, l)) => match level(l.trim()) {
+                    Some(l) => named(&mut filter, target.trim(), l),
+                    None => {
+                        eprintln!("FLUXOR_LOG: {l:?} is not a level; directive {part:?} ignored")
+                    }
+                },
+                None => match level(part) {
+                    Some(l) => filter.default = l,
+                    None => named(&mut filter, part, Some(Level::Trace)),
+                },
+            }
+        }
+        filter.targets.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        filter
+    }
+
+    fn admits(&self, level: Level, target: &str) -> bool {
+        let floor = self
+            .targets
+            .iter()
+            .find(|(t, _)| target.starts_with(t.as_str()))
+            .map_or(self.default, |(_, l)| *l);
+        floor.is_some_and(|f| level <= f)
+    }
+
+    /// The most verbose level any directive admits: the facade's run-time
+    /// level, so a record no directive admits is never formatted.
+    fn max(&self) -> Option<Level> {
+        self.targets
+            .iter()
+            .map(|(_, l)| *l)
+            .chain([self.default])
+            .max()
+            .flatten()
+    }
+}
+
+/// The filter the sink applies; set once by [`install_owner_log_tee`].
+static FILTER: OnceLock<LogFilter> = OnceLock::new();
 /// Whether the process that writes `path` is still running.
 ///
 /// The pid is the filename's second field (`<ms>-<pid>.log`). A name that
@@ -44,105 +131,82 @@ fn writer_is_live(path: &std::path::Path) -> bool {
 /// mode, or when the file could not be made.
 static EXEC_SINK: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
 /// Exec mode: mirror every record to stderr as well (`fluxor exec -v`).
-static EXEC_MIRROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXEC_MIRROR: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
 /// The scheduler (main) thread id — only records emitted here reach the rings.
 static SCHED_TID: OnceLock<std::thread::ThreadId> = OnceLock::new();
 /// Owner attribution consults the scheduler (`current_module_index` → HAL),
 /// which is only legal once the runtime is initialized. Until then every
 /// record is a platform/boot record → owner 0, no scheduler access. Set by
 /// [`enable_owner_log_attribution`] right before the domain loop.
-static ATTRIBUTION_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ATTRIBUTION_READY: crate::arch::atomic::AtomicBool =
+    crate::arch::atomic::AtomicBool::new(false);
 
-struct TeeLogger;
-
-impl log::Log for TeeLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        INNER.get().map(|l| l.enabled(metadata)).unwrap_or(false)
+/// The facade's sink on Linux: filter, stderr or the run's file, and the
+/// owner ring for a record on the scheduler thread.
+fn tee_sink(level: Level, target: &str, args: core::fmt::Arguments<'_>) {
+    let Some(filter) = FILTER.get() else { return };
+    if !filter.admits(level, target) {
+        return;
     }
-
-    fn log(&self, record: &log::Record<'_>) {
-        let Some(inner) = INNER.get() else { return };
-        match EXEC_SINK.get().and_then(|sink| sink.as_ref()) {
-            // An applet run: the record goes to the run's file, and reaches
-            // stderr only when it explains a non-zero status — an error —
-            // or when the person asked to see everything.
-            Some(file) => {
-                if !inner.enabled(record.metadata()) {
-                    return;
-                }
-                if let Ok(mut file) = file.lock() {
-                    use std::io::Write as _;
-                    let _ = writeln!(file, "{}", format_record(record));
-                }
-                if record.level() <= log::Level::Error
-                    || EXEC_MIRROR.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    inner.log(record);
-                }
-            }
-            None => {
-                inner.log(record);
-                if !inner.enabled(record.metadata()) {
-                    return;
-                }
-            }
-        }
-        // Ring routing is scheduler-thread-only (single writer). Off-thread
-        // records are on stderr only; they are not ringed.
-        if SCHED_TID.get() != Some(&std::thread::current().id()) {
-            return;
-        }
-        let (uid, slot, generation) =
-            if ATTRIBUTION_READY.load(std::sync::atomic::Ordering::Relaxed) {
-                on_step_attribution()
-            } else {
-                // Boot-phase record: the scheduler/HAL is not up yet; this is a
-                // platform log → owner 0.
-                ([0u8; 16], 0, 0)
-            };
-        let ts_ms = now_unix_ms();
-        let message = format!("{}", record.args());
-        // The committed plan generation at emit — the join key between a
-        // log record and the rollout it ran under. A plain static read on the
-        // scheduler thread (we are on it: the SCHED_TID gate above), safe even
-        // before HAL init; 0 until the first plan applies.
-        let plan_generation = fluxor::kernel::workload::owner_plan::last_applied_generation();
-        // `module` is left empty: the message text already carries the module's
-        // own "[name] …" convention, and the graph module name is populated from
-        // the module-scoped logger (never by parsing).
-        fluxor::kernel::workload::owner_log::push_on_slot(
-            slot as usize,
-            uid,
-            generation,
-            plan_generation,
-            ts_ms,
-            &[],
-            message.as_bytes(),
-        );
-    }
-
-    fn flush(&self) {
-        if let Some(inner) = INNER.get() {
-            inner.flush();
-        }
-        if let Some(Some(file)) = EXEC_SINK.get() {
+    let line = format_record(level, target, args);
+    match EXEC_SINK.get().and_then(|sink| sink.as_ref()) {
+        // An applet run: the record goes to the run's file, and reaches
+        // stderr only when it explains a non-zero status — an error —
+        // or when the person asked to see everything.
+        Some(file) => {
             if let Ok(mut file) = file.lock() {
                 use std::io::Write as _;
-                let _ = file.flush();
+                let _ = writeln!(file, "{line}");
+            }
+            if level <= Level::Error || EXEC_MIRROR.load(crate::arch::atomic::Ordering::Relaxed) {
+                eprintln!("{line}");
             }
         }
+        None => eprintln!("{line}"),
     }
+    // Ring routing is scheduler-thread-only (single writer). Off-thread
+    // records are on stderr only; they are not ringed.
+    if SCHED_TID.get() != Some(&std::thread::current().id()) {
+        return;
+    }
+    let (uid, slot, generation) = if ATTRIBUTION_READY.load(crate::arch::atomic::Ordering::Relaxed)
+    {
+        on_step_attribution()
+    } else {
+        // Boot-phase record: the scheduler/HAL is not up yet; this is a
+        // platform log → owner 0.
+        ([0u8; 16], 0, 0)
+    };
+    let ts_ms = now_unix_ms();
+    let message = format!("{args}");
+    // The committed plan generation at emit — the join key between a
+    // log record and the rollout it ran under. A plain static read on the
+    // scheduler thread (we are on it: the SCHED_TID gate above), safe even
+    // before HAL init; 0 until the first plan applies.
+    let plan_generation = crate::kernel::workload::owner_plan::last_applied_generation();
+    // `module` is left empty: the message text already carries the module's
+    // own "[name] …" convention, and the graph module name is populated from
+    // the module-scoped logger (never by parsing).
+    crate::platform::linux::owner_log::push_on_slot(
+        slot as usize,
+        uid,
+        generation,
+        plan_generation,
+        ts_ms,
+        &[],
+        message.as_bytes(),
+    );
 }
 
 /// One record as a line: the shape stderr has always had, so a run's file
 /// reads the same as a dev run's terminal.
-fn format_record(record: &log::Record<'_>) -> String {
+fn format_record(level: Level, target: &str, args: core::fmt::Arguments<'_>) -> String {
     format!(
         "[{} {:<5} {}] {}",
         now_unix_ms(),
-        record.level(),
-        record.target(),
-        record.args()
+        level.name(),
+        target,
+        args
     )
 }
 
@@ -218,23 +282,15 @@ fn open_exec_sink(applet: &str) -> Option<std::sync::Mutex<std::fs::File>> {
     Some(std::sync::Mutex::new(file))
 }
 
-static TEE: TeeLogger = TeeLogger;
-
-/// Install the tee as the global logger, replacing the direct env_logger init.
-/// Must run before the first `log!` call (`log::set_logger` is once-per-process).
-fn install_owner_log_tee() {
-    // Own the timestamp (unix ms, matching the ring records) so env_logger's
-    // `humantime`/jiff timestamp backend isn't needed. Level + module filtering
-    // still comes from `env_filter` via `RUST_LOG`.
-    let logger =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-            .format(|buf, record| {
-                use std::io::Write;
-                writeln!(buf, "{}", format_record(record))
-            })
-            .build();
-    log::set_max_level(logger.filter());
-    let _ = INNER.set(logger);
+/// Install the tee as the facade's sink, with the `FLUXOR_LOG` filter.
+/// Runs before the first record a run cares about.
+pub(super) fn install_owner_log_tee() {
+    let filter = LogFilter::parse(&std::env::var("FLUXOR_LOG").unwrap_or_default());
+    match filter.max() {
+        Some(level) => crate::kernel::sys::log::set_level(level),
+        None => crate::kernel::sys::log::set_level(Level::Error),
+    }
+    let _ = FILTER.set(filter);
     // Exec mode: `fluxor exec` names the applet; its records are filed
     // under that name and fd 2 is left to the program.
     let sink = std::env::var("FLUXOR_EXEC")
@@ -242,33 +298,31 @@ fn install_owner_log_tee() {
         .filter(|name| !name.is_empty())
         .and_then(|name| open_exec_sink(&name));
     if std::env::var_os("FLUXOR_EXEC_LOG_STDERR").is_some_and(|v| !v.is_empty()) {
-        EXEC_MIRROR.store(true, std::sync::atomic::Ordering::Relaxed);
+        EXEC_MIRROR.store(true, crate::arch::atomic::Ordering::Relaxed);
     }
     let _ = EXEC_SINK.set(sink);
-    // If another logger was already installed (e.g. a test harness), keep it and
-    // fall back to plain stderr formatting rather than panicking.
-    let _ = log::set_logger(&TEE);
+    crate::kernel::sys::log::set_sink(tee_sink);
 }
 
 /// Record the calling thread as the scheduler thread (domain loop). Called once,
 /// on the main thread, before the step loop.
-fn register_scheduler_thread() {
+pub(super) fn register_scheduler_thread() {
     let _ = SCHED_TID.set(std::thread::current().id());
 }
 
 /// Enable owner attribution: called once the scheduler and HAL are fully
 /// initialized (right before the domain loop). Records emitted earlier were
 /// attributed to owner 0 without consulting the scheduler.
-fn enable_owner_log_attribution() {
-    ATTRIBUTION_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+pub(super) fn enable_owner_log_attribution() {
+    ATTRIBUTION_READY.store(true, crate::arch::atomic::Ordering::Relaxed);
 }
 
 /// On-step owner attribution: the module the scheduler is currently stepping →
 /// its owner `(uid, slot, generation)`, or owner 0 (the node owner) when the current
 /// module is node-owned. Valid only on the scheduler thread.
 fn on_step_attribution() -> ([u8; 16], u16, u32) {
-    let idx = fluxor::kernel::exec::scheduler::current_module_index();
-    fluxor::kernel::exec::scheduler::module_owner_attribution(idx).unwrap_or_default()
+    let idx = crate::kernel::exec::scheduler::current_module_index();
+    crate::kernel::exec::scheduler::module_owner_attribution(idx).unwrap_or_default()
 }
 
 fn now_unix_ms() -> u64 {
@@ -282,7 +336,7 @@ fn now_unix_ms() -> u64 {
 /// (`<uid>.<slot>.<generation>.ring`). Called on the scheduler thread on the
 /// same ~100 ms tick as the status writer. Only slots with new records since the
 /// last flush are rewritten. Scheduler thread only.
-fn flush_owner_rings(logs_dir: &std::path::Path) {
+pub(super) fn flush_owner_rings(logs_dir: &std::path::Path) {
     // Per-slot high-water mark of the last flushed record position, keyed by
     // the owner IDENTITY `(uid, generation, next_seq)` — not `next_seq` alone.
     // `install_slot` resets a slot's ring to seq 0 for a new owner, so a bare
@@ -293,9 +347,9 @@ fn flush_owner_rings(logs_dir: &std::path::Path) {
     static mut LAST_FLUSHED: Vec<([u8; 16], u32, u64)> = Vec::new();
     // A ring whose owner was freed is detached from its slot at the release,
     // written once more here, then freed.
-    fluxor::kernel::workload::owner_log::set_flusher(true);
+    crate::platform::linux::owner_log::set_flusher(true);
 
-    let slots = fluxor::kernel::workload::owner_log::slots();
+    let slots = crate::platform::linux::owner_log::slots();
     // SAFETY: scheduler-thread-only access to the flush high-water table.
     unsafe {
         let hw = &mut *core::ptr::addr_of_mut!(LAST_FLUSHED);
@@ -305,11 +359,11 @@ fn flush_owner_rings(logs_dir: &std::path::Path) {
     }
     let mut created_dir = false;
     for slot in 0..slots {
-        let next = fluxor::kernel::workload::owner_log::next_seq(slot);
+        let next = crate::platform::linux::owner_log::next_seq(slot);
         if next == 0 {
             continue; // never written
         }
-        let (uid, generation) = fluxor::kernel::workload::owner_log::installed_identity(slot);
+        let (uid, generation) = crate::platform::linux::owner_log::installed_identity(slot);
         // SAFETY: scheduler-thread-only access to the flush high-water table.
         let already_flushed = unsafe {
             let hw = &*core::ptr::addr_of!(LAST_FLUSHED);
@@ -319,7 +373,7 @@ fn flush_owner_rings(logs_dir: &std::path::Path) {
             continue; // nothing new since last flush
         }
 
-        let Some((header, buffer)) = fluxor::kernel::workload::owner_log::snapshot_slot_bytes(slot)
+        let Some((header, buffer)) = crate::platform::linux::owner_log::snapshot_slot_bytes(slot)
         else {
             continue;
         };
@@ -349,7 +403,7 @@ fn flush_owner_rings(logs_dir: &std::path::Path) {
     // Rings released since the last flush: each is written to its own file
     // once more, unless that flush already wrote everything it holds, and
     // then freed. A failed write keeps the ring for the next tick.
-    fluxor::kernel::workload::owner_log::flush_detached(|ring| {
+    crate::platform::linux::owner_log::flush_detached(|ring| {
         if ring.next_seq == 0 {
             return true; // never written
         }

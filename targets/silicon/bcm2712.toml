@@ -5,10 +5,8 @@
 # modules and the kernel are compiled with `+aes,+sha2,+neon` and the SDK's
 # AES and SHA-256 select their instruction paths on those features.
 #
-# Silicon-level facts only. The concrete memory map is a board/emulator fact
-# and lives in the board overlay (`targets/boards/qemu-virt.toml` carries the
-# QEMU virt RAM map; a real board's RAM origin is selected by its `board-*`
-# cargo feature at link time), not here.
+# Silicon-level facts only. Where the firmware loads the kernel and which
+# memory it leaves it are the board's (`[kernel.memory]` of a board file).
 
 [target]
 id = "bcm2712"
@@ -37,6 +35,11 @@ pio_state_machines = 0
 dma_channels = 16
 
 [kernel]
+# The kernel log facade's compile-time floor: a record below it contributes
+# no format string to the image.
+log_level = "info"
+# The step guard's default deadline on the Cortex-A76.
+step_deadline_us = 2000
 # The EL1 stack each core runs on: the primary's `__stack_start..__stack_end`
 # (`linker/memory-bcm2712.x`) and each secondary's `CORE_STACK_SIZE`
 # (`multicore.rs`), each above an unmapped guard page. A module that is not
@@ -46,11 +49,32 @@ kernel_stack_kb = 1024
 # syscall from the module runs (a key-vault signature, a flash write). A
 # non-isolated module is admitted against the stack less this.
 kernel_stack_reserve_kb = 256
-# The pool every loaded module's state and arena come from: the bcm2712
-# kernel's `STATE_ARENA_SIZE` (`src/kernel/config.rs::profile_bcm2712`), 1 GiB. The kernel
-# allocates that constant; this states it for the graph builder, which admits a
-# graph against the sum of its modules' published state sizes.
-state_arena_kb = 1048576
+# The module state arena the graph builder admits a graph against: what the
+# smallest board's zone (a 2 GB Pi 5's DRAM above 1 GB) holds beside the
+# kernel's tables and the arenas below. The kernel places the arena at boot,
+# the zone's remainder, which a larger board makes larger.
+state_arena_kb = 983040
+# Per-channel buffer arena: every channel ring of the node graph and of the
+# workload subgraphs it admits. `fluxor build` adds a graph's rings up and
+# refuses one that does not fit, printing its share and the slack left.
+buffer_arena_kb = 16384
+# Elastic grants (`ELASTIC_ALLOC`): the bytes of state arena that modules may
+# hold in runtime-grown chunks at once, a ceiling inside the state arena
+# rather than memory of its own. Deliberately oversubscribable: modules' pool
+# maxima may add up to more, and contention is a counted denial.
+elastic_region_kb = 16384
+# The code region's room for workload packs, in 64 KiB granules. Where the
+# kernel takes update images, the plan adds room for two of them (the live
+# one and one being streamed) on top.
+code_region_kb = 16384
+# The DMA arenas, `.bss` statics below `RAM_CEILING` because their physical
+# placement is fixed: PCIe1 reaches only bus addresses under 4 GiB with an
+# identity mapping, and the boot tables flip each whole 2 MB block of the
+# coherent ones non-cacheable. Each is a whole number of 2 MB blocks: the NIC
+# rings', PCIe1's coherent one and PCIe1's streaming (cacheable) one.
+dma_arena_kb = 2048
+pcie1_dma_arena_kb = 2048
+pcie1_stream_arena_kb = 2048
 
 [isolation]
 # What the kernel implements here (`kernel-vm`, EL0 under a per-module page
@@ -77,14 +101,41 @@ isolated_stack_kb = 64
 # pool at boot from the node graph's isolated modules plus this reserve.
 isolated_slots = 32
 
-# Kernel capacity for BCM2712 lives in `src/kernel/config.rs::profile_bcm2712`,
-# selected by the `chip-bcm2712` feature. build.rs does not emit a
-# `chip_generated.rs` for BCM, so a [kernel] section here would have no
-# effect (state_arena_kb above restates the arena for the graph builder and
-# is pinned to the kernel by `compose::bcm2712_state_arena_is_the_bcm2712_kernel_arena`).
+# The interrupt controller, the tick and the cores, as the die and its
+# Trusted Firmware present them: a GIC-400 (GICv2), the physical generic
+# timer (no hypervisor below the kernel), PSCI by `smc` to EL3, and the core
+# number in MPIDR's Aff1 (Cortex-A76).
+[interrupts]
+gicd = "0x107fff9000"
+gicc = "0x107fffa000"
+timer_ppi = 30
+timer_counter = "physical"
+psci_conduit = "smc"
+mpidr_core_shift = 8
 
-# NOTE: no [memory] here — the memory map is a board/emulator fact, declared in
-# the board overlay (see the header). BCM2712 silicon does not fix RAM origin.
+# The SoC blocks the kernel drives, at their CPU physical addresses: the
+# die's own debug UART, the AVS temperature monitor's status word, the
+# VideoCore mailbox, the iproc-rng200 TRNG and the DMA40 engine.
+[soc]
+debug_uart = "0x107d001000"
+avs_temp_status = "0x107d542200"
+vc_mbox = "0x107c013880"
+rng200 = "0x107d208000"
+dma40 = "0x1000e000"
+
+# NOTE: no [memory] here — the memory map is the board's (see the header).
+
+# The kernel clock. `drift_ppm`: the oscillator drift the wall clock admits
+# per elapsed time, for the 54 MHz crystal behind the generic timer.
+# `tick_granularity_ns`: the smallest step the monotonic clock's readings move
+# by (`now_micros` reads in whole microseconds). `wall`: the strongest source
+# class the kernel vouches for the calendar clock with (`time.wall` `source`):
+# `network_sync` once a time client in the graph anchors it, or the host's own
+# synchronised clock.
+[clock]
+drift_ppm = 100
+tick_granularity_ns = 1000
+wall = "network_sync"
 
 # Which core runs each execution domain: domain d on core d.
 [smp]

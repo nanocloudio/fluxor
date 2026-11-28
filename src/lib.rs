@@ -38,13 +38,6 @@ pub mod platform;
 #[cfg(feature = "host-uefi")]
 pub use fluxor_contracts::boot;
 
-// WASM platform exports + host imports. Included as part of the
-// `cdylib` build under `host-wasm` so `kernel_init` / `kernel_step` /
-// etc. surface as WASM exports. See `src/platform/wasm.rs`.
-#[cfg(feature = "host-wasm")]
-#[path = "platform/wasm.rs"]
-pub mod wasm_entry;
-
 // Top-level re-export so kernel call sites can reach the canonical
 // FNV-1a hash as `crate::fnv1a32`. Implementation lives in `abi::wire`.
 #[cfg(any(

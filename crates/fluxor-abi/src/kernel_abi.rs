@@ -604,21 +604,22 @@ pub mod timer {
 // ─────────────────────────────────────────────────────────────────────
 pub mod event {
     /// Bind an event handle to a hardware IRQ number.
-    /// handle=event_handle, arg=[irq_number:u32 LE][ack:u8] (5 bytes). The
-    /// kernel signals the event
-    /// when the IRQ fires (ISR-safe), first acknowledging the device behind
-    /// the line when `ack` says how. `EINVAL` for an `ack` the machine has no
-    /// such device behind `irq` for.
+    /// handle=event_handle, arg=[irq_number:u32 LE][line:u8] (5 bytes). The
+    /// kernel signals the event when the IRQ fires (ISR-safe); `line` says
+    /// how the line behaves (`line::EDGE`, `line::LEVEL`). Binding the same
+    /// event to the same line again re-arms a `LEVEL` line.
     pub use super::super::registry::event::BIND_IRQ;
-    /// How the kernel quiets the device behind a [`BIND_IRQ`] line before it
-    /// signals the event.
-    pub mod ack {
-        /// The driver acknowledges the device itself.
-        pub const NONE: u8 = 0;
-        /// The line is a virtio-mmio transport's: the kernel writes its
-        /// `InterruptStatus` back to `InterruptACK`. Which transport raises
-        /// the line is the machine's fact, not the caller's.
-        pub const VIRTIO_MMIO: u8 = 1;
+    /// How a [`BIND_IRQ`] line behaves. The kernel never touches the device
+    /// behind it: quieting the device is the driver's.
+    pub mod line {
+        /// The line fires once per event (an edge, or a message-signalled
+        /// interrupt): the kernel signals the event every time.
+        pub const EDGE: u8 = 0;
+        /// The line stays asserted until the driver quiets the device: the
+        /// kernel masks it as it signals the event, and the driver, having
+        /// acknowledged the device in its step, re-arms it by binding the
+        /// same event to the same line again.
+        pub const LEVEL: u8 = 1;
     }
     /// Create event. handle=-1, arg=unused. Returns event handle (>=0) or <0 on error.
     pub use super::super::registry::event::CREATE;

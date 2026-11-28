@@ -6,11 +6,10 @@
 //! domain 0. The platform starts its cores and enters [`run`] on each
 //! secondary; everything that decides what a pass does is here, so every
 //! platform with more than one core steps a graph the same way. What differs
-//! is passed in as a [`Platform`]: how a core waits, wakes and parks, which
-//! domains have a core, and the housekeeping a platform does after each pass
-//! and after a domain's modules step.
+//! is the HAL's `Smp` table: how a core waits, wakes and parks, which
+//! domains have a core, and the housekeeping a platform does after each pass.
 //!
-//! Boot, on the primary: [`install`], `prepare_graph`, then
+//! Boot, on the primary: `prepare_graph`, then
 //! [`cross::bridge_edges`], then [`instantiate`] (or the platform's own
 //! instantiation and [`record_module_counts`]), then [`coreless_domain`] (a
 //! graph with a domain no core runs is refused), then [`release`] (the
@@ -52,3 +51,14 @@ pub const fn core_domains(core: usize) -> u8 {
 /// runs domains on more than one core.
 #[cfg(all(feature = "smp", target_os = "none"))]
 mod smp;
+
+/// Park every other core for a structural change: on a kernel that runs
+/// every domain on core 0 there is none, and nothing is parked.
+#[cfg(not(all(feature = "smp", target_os = "none")))]
+pub fn quiesce_peers() -> bool {
+    false
+}
+
+/// Release the cores [`quiesce_peers`] parked: none on a one-core kernel.
+#[cfg(not(all(feature = "smp", target_os = "none")))]
+pub fn release_quiesce() {}

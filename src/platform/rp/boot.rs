@@ -50,7 +50,7 @@ unsafe extern "C" {
 #[unsafe(link_section = ".boot2")]
 #[used]
 #[no_mangle]
-pub static BOOT2: [u8; 256] = rp2040_boot2::BOOT_LOADER_W25Q080;
+pub static BOOT2: [u8; 256] = include!(concat!(env!("OUT_DIR"), "/boot2.rs"));
 
 /// The reset handler.
 ///
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn Reset() -> ! {
     // are about to be initialised again. Reset it into the bootrom's wait
     // before anything else.
     #[cfg(feature = "smp")]
-    crate::platform::rp_core1::reset();
+    crate::platform::rp::core1::reset();
     // SAFETY: the linker's own region symbols, and this runs once, before
     // anything reads a static.
     let initialised = unsafe {
@@ -97,9 +97,9 @@ pub unsafe extern "C" fn Reset() -> ! {
     // The stack grows down from the end of RAM towards the statics. Without
     // a limit an overflow overwrites whatever static sits highest and the
     // board goes quiet; with one, the core takes a fault the trampoline
-    // reports with its status registers. ARMv8-M only: RP2040's M0+ has no
+    // reports with its status registers. ARMv8-M only: ARMv6-M has no
     // stack-limit register.
-    #[cfg(not(feature = "chip-rp2040"))]
+    #[cfg(not(armv6m))]
     // SAFETY: MSPLIM is written once, before any deep call; the limit is the
     // linker's own symbol, 8-byte aligned as the register requires.
     unsafe {
@@ -202,7 +202,7 @@ const FENCE_WORDS: usize = 32;
 fn this_stack() -> (usize, usize, usize, usize) {
     #[cfg(feature = "smp")]
     if crate::platform::chip::core_id() != 0 {
-        let (floor, top) = crate::platform::rp_core1::stack_bounds();
+        let (floor, top) = crate::platform::rp::core1::stack_bounds();
         return (
             1,
             floor,
@@ -333,14 +333,11 @@ core::arch::global_asm!(
 
 #[cfg(feature = "rp")]
 unsafe extern "C" {
-    /// The fault entry, in assembly above. With module protection compiled
-    /// in, its trap reaches this by name for the kernel's own faults.
-    #[cfg_attr(
-        feature = "kernel-mpu",
-        allow(
-            dead_code,
-            reason = "reached from the protection trap's assembly by name"
-        )
+    /// The fault entry, in assembly above. The protection trap reaches it by
+    /// name for the kernel's own faults.
+    #[allow(
+        dead_code,
+        reason = "reached from the protection trap's assembly by name"
     )]
     fn FaultTrampoline() -> !;
     /// Where a fault goes once decoded. Defined by the runtime, which owns
@@ -396,7 +393,7 @@ pub unsafe extern "C" fn fluxor_fault_report(frame: *const u32) -> ! {
     #[cfg(feature = "smp")]
     if crate::platform::chip::core_id() != 0 {
         // SAFETY: the assembly entry in `rp_core1`; it does not return.
-        unsafe { crate::platform::rp_core1::fluxor_rp_core1_fault(pc, lr, cfsr, bfar) }
+        unsafe { crate::platform::rp::core1::fluxor_rp_core1_fault(pc, lr, cfsr, bfar) }
     }
     // SAFETY: the runtime defines it; the linker enforces that.
     unsafe { fluxor_fault_park(pc, lr, cfsr, hfsr, bfar) }
@@ -471,23 +468,17 @@ pub static EXCEPTIONS: [Vector; 14] = [
     Vector::handler(DefaultExceptionHandler),     // 15 SysTick
 ];
 
-/// Where faults, SVCs and PendSV go. With module protection compiled in, all
-/// three enter its trap, which serves a gated module's trap and hands
-/// anything else — the kernel's own fault — to `FaultTrampoline` as before.
-#[cfg(all(feature = "rp", feature = "kernel-mpu"))]
+/// Where faults, SVCs and PendSV go: all three enter the module-protection
+/// trap, which serves a gated module's trap and hands anything else — the
+/// kernel's own fault — to `FaultTrampoline`.
+#[cfg(feature = "rp")]
 const FAULT: unsafe extern "C" fn() -> ! = fluxor_rp_trap;
-#[cfg(all(feature = "rp", not(feature = "kernel-mpu")))]
-const FAULT: unsafe extern "C" fn() -> ! = FaultTrampoline;
-#[cfg(all(feature = "rp", feature = "kernel-mpu"))]
+#[cfg(feature = "rp")]
 const SVCALL: unsafe extern "C" fn() -> ! = fluxor_rp_trap;
-#[cfg(all(feature = "rp", not(feature = "kernel-mpu")))]
-const SVCALL: unsafe extern "C" fn() -> ! = DefaultExceptionHandler;
-#[cfg(all(feature = "rp", feature = "kernel-mpu"))]
+#[cfg(feature = "rp")]
 const PENDSV: unsafe extern "C" fn() -> ! = fluxor_rp_trap;
-#[cfg(all(feature = "rp", not(feature = "kernel-mpu")))]
-const PENDSV: unsafe extern "C" fn() -> ! = DefaultExceptionHandler;
 
-#[cfg(all(feature = "rp", feature = "kernel-mpu"))]
+#[cfg(feature = "rp")]
 unsafe extern "C" {
     /// The module-protection trap (`platform/rp/protection.rs`). Typed as
     /// diverging to fit the table; it returns only by exception return.
@@ -531,7 +522,7 @@ pub unsafe extern "C" fn DefaultInterruptHandler() {
         let irq = (active - 16) as u16;
         #[cfg(feature = "smp")]
         if crate::platform::chip::core_id() != 0 {
-            crate::platform::rp_core1::count_interrupt();
+            crate::platform::rp::core1::count_interrupt();
         }
         if crate::kernel::exec::irq::irq_trampoline(irq) < 0 {
             crate::arch::cortex_m::nvic_mask(irq);
@@ -566,18 +557,12 @@ const fn interrupt_table() -> [Vector; crate::platform::chip::IRQ_COUNT] {
 
     let mut t = [Vector::isr(DefaultInterruptHandler); crate::platform::chip::IRQ_COUNT];
 
-    // The three timer alarms this kernel owns. Their IRQ numbers are
-    // generated from the silicon TOML rather than written here, because they
-    // differ between the chips — and so do the handler names, which is why
-    // each is selected by cfg rather than by a shared alias.
-    #[cfg(not(feature = "chip-rp2040"))]
-    {
-        t[TIMER_IRQ_STEP_GUARD as usize] =
-            Vector::isr(crate::platform::rp_step_guard::TIMER1_IRQ_0);
-        t[TIMER_IRQ_MODULE_TIMER as usize] =
-            Vector::isr(crate::platform::rp_step_guard::TIMER1_IRQ_1);
-        t[TIMER_IRQ_SCHEDULER as usize] = Vector::isr(crate::platform::rp_timer::TIMER1_IRQ_2);
-    }
+    // The three timer alarms this kernel owns, each on the line the silicon
+    // TOML generates for it.
+    t[TIMER_IRQ_STEP_GUARD as usize] = Vector::isr(crate::platform::rp::step_guard::step_guard_irq);
+    t[TIMER_IRQ_MODULE_TIMER as usize] =
+        Vector::isr(crate::platform::rp::step_guard::module_timer_irq);
+    t[TIMER_IRQ_SCHEDULER as usize] = Vector::isr(crate::platform::rp::timer::scheduler_alarm_irq);
     // Core 1's three alarms, on its own instance. The table is shared by
     // both cores; these lines are enabled in core 1's NVIC alone.
     #[cfg(feature = "smp")]
@@ -587,25 +572,18 @@ const fn interrupt_table() -> [Vector; crate::platform::chip::IRQ_COUNT] {
             SECONDARY_TIMER_IRQ_STEP_GUARD,
         };
         t[SECONDARY_TIMER_IRQ_STEP_GUARD as usize] =
-            Vector::isr(crate::platform::rp_step_guard::TIMER0_IRQ_1);
+            Vector::isr(crate::platform::rp::step_guard::TIMER0_IRQ_1);
         t[SECONDARY_TIMER_IRQ_SCHEDULER as usize] =
-            Vector::isr(crate::platform::rp_core1::TIMER0_IRQ_2);
+            Vector::isr(crate::platform::rp::core1::TIMER0_IRQ_2);
         t[SECONDARY_TIMER_IRQ_MODULE_TIMER as usize] =
-            Vector::isr(crate::platform::rp_step_guard::TIMER0_IRQ_3);
+            Vector::isr(crate::platform::rp::step_guard::TIMER0_IRQ_3);
     }
     // The DMA's two lines: the scan lists' completion interrupt, on core 0
     // and on a second core.
     {
-        use crate::platform::rp_dma::IRQ_LINES;
-        t[IRQ_LINES[0] as usize] = Vector::isr(crate::platform::rp_providers::DMA_IRQ_0);
-        t[IRQ_LINES[1] as usize] = Vector::isr(crate::platform::rp_providers::DMA_IRQ_1);
-    }
-    #[cfg(feature = "chip-rp2040")]
-    {
-        t[TIMER_IRQ_STEP_GUARD as usize] = Vector::isr(crate::platform::rp_step_guard::TIMER_IRQ_3);
-        t[TIMER_IRQ_MODULE_TIMER as usize] =
-            Vector::isr(crate::platform::rp_step_guard::TIMER_IRQ_2);
-        t[TIMER_IRQ_SCHEDULER as usize] = Vector::isr(crate::platform::rp_timer::TIMER_IRQ_1);
+        use crate::platform::rp::dma::IRQ_LINES;
+        t[IRQ_LINES[0] as usize] = Vector::isr(crate::platform::rp::providers::DMA_IRQ_0);
+        t[IRQ_LINES[1] as usize] = Vector::isr(crate::platform::rp::providers::DMA_IRQ_1);
     }
 
     t

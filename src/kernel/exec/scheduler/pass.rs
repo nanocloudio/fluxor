@@ -320,7 +320,7 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
         let mut inbound = ModuleMask::new();
         let inbound_ready = !base_runnable && graph_inbound_readable(sched, &e.mask, &mut inbound);
         if inbound_ready {
-            log::debug!(
+            crate::debug!(
                 "MON_GRAPH_INBOUND slot={} gen={} domain={domain}",
                 e.slot,
                 e.generation
@@ -385,7 +385,7 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
         };
         if cx.deferred > 0 {
             if let Some(sup) = sched.domains[domain].mon_throttle(MonLine::WakeDefer) {
-                log::info!(
+                crate::info!(
                     "MON_WAKE_BUDGET_DEFER domain={domain} count={} suppressed={sup}",
                     cx.deferred
                 );
@@ -406,7 +406,7 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
     crate::kernel::ipc::lend::pump();
     let limit = u64::from(sched.domains[domain].budget_limit_us);
     if limit > 0 {
-        crate::kernel::module::loader::zero_in_slack(
+        crate::kernel::mem::arena::zero_in_slack(
             limit.saturating_sub(sched.domains[domain].budget_consumed_us),
         );
     }
@@ -616,7 +616,7 @@ pub(crate) fn record_domain_budget_overrun(
     };
     let (a, b, c) = (cell(top[0]), cell(top[1]), cell(top[2]));
     let ds = &sched.domains[domain_id];
-    log::warn!(
+    crate::warn!(
         "MON_BUDGET_OVERRUN domain={} consumed_us={} limit_us={} \
          last_mod={} top={}:{}/{},{}:{}/{},{}:{}/{} overrun_count={} tick={} suppressed={}",
         domain_id,
@@ -743,7 +743,7 @@ fn step_domain_pre_pass(
         let used = ds.budget_consumed_us.saturating_sub(baseline);
         if used > budget {
             ds.pre_pass_overruns = ds.pre_pass_overruns.saturating_add(1);
-            log::warn!(
+            crate::warn!(
                 "MON_PRE_PASS_OVERRUN domain={} elapsed_us={} budget_us={} last_mod={} tick={}",
                 domain_id,
                 used,
@@ -887,7 +887,7 @@ fn step_domain_post_tick_flush(
         run_pre_pass_hook(modules, sched, module_idx, PrePassHook::Flush, active_count);
         let used = crate::kernel::sys::hal::now_micros().wrapping_sub(t0);
         if used > budget {
-            log::warn!(
+            crate::warn!(
                 "MON_POST_TICK_FLUSH_OVERRUN domain={domain_id} elapsed_us={used} budget_us={budget} last_mod={module_idx} tick={}",
                 sched.domains[domain_id].passes()
             );
@@ -949,7 +949,7 @@ fn readiness_starvation_sweep(
             .next()
             .and_then(|u| modules.get(u))
             .map_or("?", |s| s.type_name());
-        log::warn!(
+        crate::warn!(
             "[ready] {held_name} not stepped for at least {}s: waiting on {wait_name}, which \
              has not reported Ready",
             STARVATION_REPORT_MS / 1000
@@ -1133,7 +1133,7 @@ pub(crate) fn step_one_module(
                 );
             } else if !sched.ready[module_idx] {
                 sched.ready[module_idx] = true;
-                log::info!("{}: ready", modules[module_idx].type_name());
+                crate::info!("{}: ready", modules[module_idx].type_name());
             }
         }
         Ok(StepOutcome::Done) => {
@@ -1186,7 +1186,7 @@ pub(crate) fn step_one_module(
     }
     if elapsed > MOD_STEP_HEAVY_US {
         if let Some(sup) = ds.mon_throttle(MonLine::HeavyStep) {
-            log::warn!(
+            crate::warn!(
                 "MON_HEAVY_STEP module={} domain={} elapsed_us={} tick={} suppressed={}",
                 module_idx,
                 domain,
@@ -1257,7 +1257,7 @@ fn step_burst(
                 );
                 if ds.budget_consumed_us.saturating_add(elapsed_now) > limit {
                     if let Some(sup) = ds.mon_throttle(MonLine::BurstAbort) {
-                        log::warn!(
+                        crate::warn!(
                             "MON_BURST_BUDGET_ABORT module={} domain={} \
                              elapsed_us={} consumed_us={} limit_us={} suppressed={}",
                             module_idx,
@@ -1292,7 +1292,7 @@ fn step_burst(
             Ok(StepOutcome::Ready) => {
                 if !sched.ready[module_idx] {
                     sched.ready[module_idx] = true;
-                    log::info!("{}: ready", modules[module_idx].type_name());
+                    crate::info!("{}: ready", modules[module_idx].type_name());
                 }
                 break;
             }
@@ -1352,7 +1352,7 @@ const MAX_BURST_STEPS: usize = 16384;
 /// a protection fault on the module that was running, reported once.
 fn note_stack_fence(module_idx: usize) {
     if !crate::kernel::sys::hal::stack_fence_intact() {
-        log::error!("[stack] module {module_idx} ran past its admitted stack");
+        crate::error!("[stack] module {module_idx} ran past its admitted stack");
         crate::kernel::sys::hal::stack_fence_arm(0);
         step_guard::record_mpu_fault(module_idx);
     }

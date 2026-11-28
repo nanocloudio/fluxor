@@ -8565,8 +8565,10 @@ mod boot_plan_tests {
     #[test]
     fn the_free_list_follows_the_module_slots() {
         let plan = plan_pool("linux", "state_free_list", &shape(10, 0), NONE, NONE);
-        // (10 + 256 module slots) × (state + arena + 8 heap segments) + 1.
-        assert_eq!(plan.derived, 266 * 10 + 1);
+        // (10 + 256 module slots) × (state + arena + 8 heap segments), the
+        // elastic grants (16 MiB in 64 KiB quanta), the isolated slots (none
+        // on Linux), + 1.
+        assert_eq!(plan.derived, 266 * 10 + 256 + 1);
         let wasm = plan_pool("wasm", "state_free_list", &shape(10, 0), NONE, NONE);
         assert_eq!((wasm.derived, wasm.ceiling()), (0, 32));
     }
@@ -9788,5 +9790,84 @@ mod pinned_variant_tests {
             .to_string();
         assert_ne!(instance, "http", "the include renames the instance");
         builds_whole(&config, &r, &instance);
+    }
+}
+
+/// On RP the kernel brings up only the SPI buses `hardware: spi:` declares,
+/// so the composer refuses a graph whose module names (by `spi_bus`, set or
+/// its schema default) a bus the graph does not declare.
+#[cfg(test)]
+mod spi_bus_declared_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn compose(config: &Value) -> Result<Vec<u8>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("repo root")
+            .to_path_buf();
+        let dir = root.join("target/fluxor/thumbv8m/modules");
+        let r = crate::module_resolver::ModuleResolver::for_project(
+            &root,
+            crate::module_resolver::Abi::Module("thumbv8m".into()),
+            Some(dir),
+        )?;
+        // The Pico 2 W's 30 GPIO, so the declared pins are in range.
+        generate_config_ext(
+            config,
+            &ConfigBuilder::new(),
+            &[],
+            &r,
+            30,
+            3,
+            Some("pico2w"),
+        )
+    }
+
+    /// The `sd_test` graph on the Pico 2 W, with `sd`'s entry and the
+    /// graph's `hardware:` as given.
+    fn graph(sd: Value, hardware: Option<Value>) -> Value {
+        let mut g = json!({
+            "target": "pico2w",
+            "modules": [{"name": "spi_pl022"}, sd, {"name": "debug"}],
+            "wiring": [{"from": "sd.blocks", "to": "debug.data"}],
+        });
+        if let Some(hw) = hardware {
+            g["hardware"] = hw;
+        }
+        g
+    }
+
+    fn spi(bus: u64) -> Value {
+        json!({"spi": [{"bus": bus, "sck": 10, "mosi": 11, "miso": 12}]})
+    }
+
+    #[test]
+    fn a_module_naming_an_undeclared_bus_is_refused_naming_module_and_bus() {
+        let sd = json!({"name": "sd", "spi_bus": 1, "cs_pin": 15});
+        let msg = format!("{:?}", compose(&graph(sd, Some(spi(0)))).unwrap_err());
+        assert!(
+            msg.contains("module `sd`") && msg.contains("SPI bus 1"),
+            "got: {msg}"
+        );
+    }
+
+    #[test]
+    fn the_same_graph_declaring_the_bus_is_admitted() {
+        let sd = json!({"name": "sd", "spi_bus": 1, "cs_pin": 15});
+        compose(&graph(sd, Some(spi(1)))).expect("bus 1 declared");
+    }
+
+    /// `sd` left at its schema default names bus 0: refused with no
+    /// `hardware:`, admitted when the graph declares bus 0.
+    #[test]
+    fn the_schema_default_bus_must_be_declared_too() {
+        let sd = json!({"name": "sd", "cs_pin": 15});
+        let msg = format!("{:?}", compose(&graph(sd.clone(), None)).unwrap_err());
+        assert!(
+            msg.contains("module `sd`") && msg.contains("SPI bus 0"),
+            "got: {msg}"
+        );
+        compose(&graph(sd, Some(spi(0)))).expect("bus 0 declared");
     }
 }

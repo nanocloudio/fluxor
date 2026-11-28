@@ -38,14 +38,14 @@ mod on_chip {
     use crate::abi::contracts::counters as wire;
     use crate::kernel::sys::counters::Source;
     use crate::platform::chip;
-    use crate::platform::rp_regs::{read32, write32};
+    use crate::platform::rp::regs::{read32, write32};
 
     /// The system clock in megahertz.
     const SYS_MHZ: u32 = chip::SYS_CLK_HZ / 1_000_000;
 
     /// Enable the calling core's cycle counter, where the core has one.
     pub fn enable_cycle_counter() {
-        #[cfg(not(feature = "chip-rp2040"))]
+        #[cfg(not(armv6m))]
         // SAFETY: DEMCR (TRCENA) and DWT_CTRL (CYCCNTENA), this core's own
         // debug registers.
         unsafe {
@@ -60,33 +60,33 @@ mod on_chip {
     /// subtracts two reads of.
     #[inline]
     pub fn cycle_count() -> u32 {
-        #[cfg(not(feature = "chip-rp2040"))]
+        #[cfg(not(armv6m))]
         // SAFETY: DWT CYCCNT, this core's own, enabled at boot.
         unsafe {
             core::ptr::read_volatile(0xE000_1004 as *const u32)
         }
-        #[cfg(feature = "chip-rp2040")]
-        cycles_from_timer(crate::platform::rp_timer::alarm::now_raw_lo(), SYS_MHZ)
+        #[cfg(armv6m)]
+        cycles_from_timer(crate::platform::rp::timer::alarm::now_raw_lo(), SYS_MHZ)
     }
 
     /// The contract's `cycles` on the calling core: the core's cycle counter
     /// where it has one, the 1 MHz timer where it has none.
     fn contract_cycles() -> u32 {
-        #[cfg(not(feature = "chip-rp2040"))]
+        #[cfg(not(armv6m))]
         {
             cycle_count()
         }
-        #[cfg(feature = "chip-rp2040")]
-        crate::platform::rp_timer::alarm::now_raw_lo()
+        #[cfg(armv6m)]
+        crate::platform::rp::timer::alarm::now_raw_lo()
     }
 
     /// The rate of [`contract_cycles`].
     fn contract_cycles_hz() -> u32 {
-        #[cfg(not(feature = "chip-rp2040"))]
+        #[cfg(not(armv6m))]
         {
             chip::SYS_CLK_HZ
         }
-        #[cfg(feature = "chip-rp2040")]
+        #[cfg(armv6m)]
         1_000_000
     }
 
@@ -110,7 +110,7 @@ mod on_chip {
 
     /// The RP counters.
     pub static SOURCE: Source = Source {
-        cycles_clock: if cfg!(feature = "chip-rp2040") {
+        cycles_clock: if cfg!(armv6m) {
             wire::CLOCK_SYSTEM
         } else {
             wire::CLOCK_CORE

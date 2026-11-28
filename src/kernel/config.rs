@@ -1,12 +1,14 @@
-//! Kernel capacity: the sizes of the kernel's static arenas and tables, per
-//! kernel platform.
+//! Kernel capacity: the sizes of the kernel's arenas and tables, per kernel
+//! platform.
 //!
-//! A no_std kernel sizes its static arenas at compile time, and the sizes are
-//! platform-specific (rp2040's 264 KiB SRAM and a Pi 5's gigabytes cannot share
-//! one figure). This module is where they are stated, and the one place the
-//! kernel reaches into `platform::chip` for the per-silicon figures the RP
-//! build generates from `targets/silicon/*.toml`. Every other kernel site
-//! consumes the constants from here.
+//! The sizes are platform-specific (rp2040's 264 KiB SRAM and a Pi 5's
+//! gigabytes cannot share one figure). This module is where the kernel reads
+//! them, and the one place it reaches into `platform::chip` for the figures
+//! build.rs generates from the target TOMLs: every arena's default ceiling is
+//! the target's `[kernel]` section (`targets/silicon/*.toml`,
+//! `targets/host/*.toml`), and the profiles below state only the index
+//! domains, granules and reserves the kernel's own structure fixes. Every
+//! other kernel site consumes the constants from here.
 //!
 //! **Kernel capacity is not ABI.** Nothing here is part of the module ABI, and
 //! nothing in `fluxor-abi` restates it: that crate is hashed into the
@@ -51,21 +53,14 @@ pub use self::profile_rp::*;
 
 #[cfg(feature = "host-linux")]
 mod profile_linux {
-    /// Pool used by `loader::alloc_state` to back every loaded module's
-    /// `module_state` and `module_arena`. It must hold every module of the
-    /// busiest graph at once. A node hosts workload subgraphs beside its own
-    /// graph, and they draw on the same pool: a node's control plane seats
-    /// ~253 MiB on its own, and one key-value workload's state worker asks
-    /// 15-23 MiB. 1 GiB holds the node plane and several such workloads. It
-    /// is never zeroed whole: it starts zero, and the loader returns each
-    /// freed region to zero as it is freed.
-    pub const STATE_ARENA_SIZE: usize = 1024 * 1024 * 1024;
-    /// Per-channel buffer pool. A node's own graph and the workload
-    /// subgraphs it hosts share it, and a stateful workload adds two
-    /// 128 KiB block edges. `fluxor build` adds a graph's rings up and
-    /// refuses one that does not fit, printing its share and the slack left
-    /// for the workloads the node will admit.
-    pub const BUFFER_ARENA_SIZE: usize = 16 * 1024 * 1024;
+    /// The arenas the zone's split places at the plan's ceilings, whose
+    /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
+    /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
+    /// into `platform::chip`.
+    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
     /// The module-index RANGE, not a table size: the scheduler's per-module
     /// tables are sized at boot from the graph (`resource_ledger::plan`), its
     /// module count, fans and resident workloads plus the module-slot
@@ -88,13 +83,6 @@ mod profile_linux {
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
-    /// Kernel elastic region backing elastic chunk grants
-    /// (`resource::ELASTIC_ALLOC`). 16 MiB: room for TLS-session growth to
-    /// its compiled maximum (~7.9 MiB at `tls::MAX_SESSIONS`, once 104 KiB
-    /// chunks round up to the quantum below) plus several workloads' worth
-    /// of headroom, and deliberately oversubscribable — Σ of pool maxima MAY
-    /// exceed it; contention is a counted denial, mins are load-time.
-    pub const ELASTIC_REGION_SIZE: usize = 16 * 1024 * 1024;
     /// Grant granularity: chunks are rounded up to this quantum (the 64 KiB
     /// platform quantum).
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
@@ -141,6 +129,9 @@ mod profile_linux {
         (res::POOL_STATE_ARENA, STATE_ARENA_SIZE),
         (res::POOL_BUFFER_ARENA, BUFFER_ARENA_SIZE),
         (res::POOL_ELASTIC_REGION, ELASTIC_REGION_SIZE),
+        (res::POOL_CODE_REGION, CODE_REGION_SIZE),
+        (res::POOL_BUFFER_FREE_LIST, 0),
+        (res::POOL_ELASTIC_GRANTS, 0),
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
@@ -151,24 +142,22 @@ mod profile_linux {
 //
 // No heap on bare metal. The kernel's tables are sized at boot from the graph
 // (`resource_ledger::plan`), as on Linux, and carved from the DRAM zone the
-// device tree describes above the firmware image (`kernel::mem::carve`,
-// `platform/bcm2712/memmap.rs`); the module state arena takes what the carves
-// leave of that zone. Kernel `.bss` holds the fixed arenas only, and must
-// stay below the firmware's reservation (`linker/memory-bcm2712.x` asserts
-// it).
+// device tree describes above the firmware image (`kernel::mem::zone`,
+// `platform/bcm2712/memmap.rs`); the plan places the arenas below them, the
+// module state arena the zone's remainder. Kernel `.bss` holds the DMA arenas
+// only, and must stay below the firmware's reservation
+// (`linker/memory-bcm2712.x` asserts it).
 
 #[cfg(feature = "chip-bcm2712")]
 mod profile_bcm2712 {
-    /// Module state pool the graph builder plans against: the smallest zone a
-    /// supported board leaves (a 2 GB Pi 5's DRAM above 1 GB, QEMU virt's
-    /// upper GB at `-m 2G`). The arena itself is sized at boot from the device
-    /// tree — the zone above the firmware image, less the tables carved from its
-    /// top — and is never zeroed whole. `targets/silicon/bcm2712.toml` states
-    /// the same figure (`state_arena_kb`) for the graph builder.
-    pub const STATE_ARENA_SIZE: usize = 1024 * 1024 * 1024;
-    /// Per-channel buffer pool (see the Linux profile); zero-initialised
-    /// `.bss`.
-    pub const BUFFER_ARENA_SIZE: usize = 16 * 1024 * 1024;
+    /// The arenas the zone's split places at the plan's ceilings, whose
+    /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
+    /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
+    /// into `platform::chip`.
+    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
     /// The module-index RANGE (see the Linux profile), not a table size: the
     /// scheduler's per-module tables are sized at boot from the graph plus the
     /// module-slot reserve. A bare-metal node's control plane and image plane
@@ -186,9 +175,6 @@ mod profile_bcm2712 {
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
-    /// elastic region (see the Linux profile). Zero-initialised, so
-    /// the size costs kernel `.bss` rather than image.
-    pub const ELASTIC_REGION_SIZE: usize = 16 * 1024 * 1024;
     /// Grant granularity: the 64 KiB platform quantum.
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
     /// Segments one module heap may carve (see the Linux profile): elastic
@@ -227,6 +213,9 @@ mod profile_bcm2712 {
         (res::POOL_STATE_ARENA, STATE_ARENA_SIZE),
         (res::POOL_BUFFER_ARENA, BUFFER_ARENA_SIZE),
         (res::POOL_ELASTIC_REGION, ELASTIC_REGION_SIZE),
+        (res::POOL_CODE_REGION, CODE_REGION_SIZE),
+        (res::POOL_BUFFER_FREE_LIST, 0),
+        (res::POOL_ELASTIC_GRANTS, 0),
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
@@ -237,21 +226,21 @@ mod profile_bcm2712 {
 //
 // No heap, as on bcm2712. The kernel's tables are sized at boot from the graph
 // and carved from the largest free stretch of the firmware's memory map
-// (`kernel::mem::carve`, `platform/uefi.rs`); the module state arena takes
-// what the carves leave of it. The image, its `.bss` (the fixed arenas) and
-// its boot stack lie in the span `targets/host/uefi.toml` reserves
+// (`kernel::mem::zone`, `platform/uefi.rs`); the plan places the arenas below
+// them, the module state arena the zone's remainder. The image, its `.bss`
+// and its boot stack lie in the span `targets/host/uefi.toml` reserves
 // (`[memory]`).
 
 #[cfg(feature = "host-uefi")]
 mod profile_uefi {
-    /// Module state pool the graph builder plans against: what a 2 GiB cloud
-    /// instance can spare beside the firmware and the kernel. The arena is
-    /// placed at boot from the firmware's memory map, never at a fixed
-    /// address, and is never zeroed whole. `targets/host/uefi.toml` states the
-    /// same figure (`state_arena_kb`) for the graph builder.
-    pub const STATE_ARENA_SIZE: usize = 512 * 1024 * 1024;
-    /// Per-channel buffer pool (see the Linux profile).
-    pub const BUFFER_ARENA_SIZE: usize = 16 * 1024 * 1024;
+    /// The arenas the zone's split places at the plan's ceilings, whose
+    /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
+    /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
+    /// into `platform::chip`.
+    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
     /// The module-index RANGE (see the Linux profile), not a table size.
     pub const MAX_MODULES: usize = 1024;
     /// interrupt-mode bridge slots (see the Linux profile).
@@ -264,8 +253,6 @@ mod profile_uefi {
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
-    /// elastic region (see the Linux profile).
-    pub const ELASTIC_REGION_SIZE: usize = 16 * 1024 * 1024;
     /// Grant granularity: the 64 KiB platform quantum.
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
     /// Segments one module heap may carve (see the Linux profile).
@@ -294,6 +281,9 @@ mod profile_uefi {
         (res::POOL_STATE_ARENA, STATE_ARENA_SIZE),
         (res::POOL_BUFFER_ARENA, BUFFER_ARENA_SIZE),
         (res::POOL_ELASTIC_REGION, ELASTIC_REGION_SIZE),
+        (res::POOL_CODE_REGION, CODE_REGION_SIZE),
+        (res::POOL_BUFFER_FREE_LIST, 0),
+        (res::POOL_ELASTIC_GRANTS, 0),
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];
@@ -307,23 +297,17 @@ mod profile_uefi {
 
 #[cfg(feature = "host-wasm")]
 mod profile_wasm {
-    /// Sized to hold a console-emulator graph at a 32 MiB cartridge ceiling:
-    /// the core streams the ROM straight into its emulated bus (~32 MiB ROM +
-    /// machine RAM, no second full-ROM copy) and a file loader stages one
-    /// framed copy (~32 MiB) to emit the load command — ~72 MiB of live state
-    /// at peak, plus the small video / audio / mapper modules. 96 MiB covers
-    /// it with margin. The arena is paged in lazily by `memory.grow`.
-    pub const STATE_ARENA_SIZE: usize = 96 * 1024 * 1024;
+    /// The arenas the zone's split places at the plan's ceilings, whose
+    /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
+    /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
+    /// into `platform::chip`.
+    pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
+    pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
     /// Loader sanity ceiling for a single module's code segment (see the
     /// Linux profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
-    /// Holds ALL channel ring buffers for the live graph. GPU-offload graphs
-    /// wire multi-MiB frame channels (a whole serialized frame — up to
-    /// ~1.57 MiB dense — must cross child->kernel in one ring fill) plus the
-    /// small audio/input/command channels. 8 MiB is sized for chunk's GPU
-    /// command ring, which wants a 4 MiB channel and alone fills a 4 MiB
-    /// arena. Lazily paged by memory.grow, so it costs nothing until used.
-    pub const BUFFER_ARENA_SIZE: usize = 8 * 1024 * 1024;
     /// 48: a multi-emulator browser graph (music + Game Boy + Spectrum
     /// chains) declares ~22 modules and the kernel inserts an internal
     /// tee/merge per fan, which 32 cannot hold.
@@ -335,9 +319,6 @@ mod profile_wasm {
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
-    /// elastic region. Browser tabs page lazily, but the region is
-    /// still budgeted small.
-    pub const ELASTIC_REGION_SIZE: usize = 2 * 1024 * 1024;
     /// Grant granularity: the wasm page.
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
     /// One segment per module heap: every heap is committed whole at
@@ -367,6 +348,12 @@ mod profile_wasm {
     /// in-flight syscalls per step.
     pub const MODULE_HOST_SCRATCH_BYTES: usize = 256 * 1024;
 
+    /// The buffer arena's free extents: one more than the channels whose
+    /// buffers can lie between them.
+    pub const BUFFER_FREE_EXTENTS: usize = GRAPH_EDGES + 1;
+    /// Elastic grants live at once: the ceiling in whole quanta.
+    pub const ELASTIC_GRANTS: usize = ELASTIC_REGION_SIZE / ELASTIC_QUANTUM;
+
     /// The pools this profile holds as static tables, `(pool, size)`: the
     /// ceiling every boot plan must fit. The composer reads this table as the
     /// profile's data (`tools/src/capacity.rs`).
@@ -383,6 +370,9 @@ mod profile_wasm {
         (res::POOL_STATE_ARENA, STATE_ARENA_SIZE),
         (res::POOL_BUFFER_ARENA, BUFFER_ARENA_SIZE),
         (res::POOL_ELASTIC_REGION, ELASTIC_REGION_SIZE),
+        (res::POOL_CODE_REGION, CODE_REGION_SIZE),
+        (res::POOL_BUFFER_FREE_LIST, BUFFER_FREE_EXTENTS),
+        (res::POOL_ELASTIC_GRANTS, ELASTIC_GRANTS),
     ];
     /// Static tables have no reserve.
     pub const DEFAULT_RESERVES: &[(u16, usize)] = &[];
@@ -391,12 +381,12 @@ mod profile_wasm {
 
 // ── RP (rp2040, rp2350) ────────────────────────────────────────────────────
 //
-// 256-512 KiB SRAM. The kernel's tables and its two arenas share one static
-// pool (`kernel::mem::carve::POOL`, `KERNEL_POOL_SIZE`), which each graph's
-// plan splits at boot: the tables are sized from what
-// the graph derives plus the reserves below and carved off the pool's top,
-// the channel buffer arena takes its ceiling below them, and the module state
-// arena gets the rest. The pool, the default arena figures, the config sizes
+// 256-512 KiB SRAM. The kernel's tables and its arenas share one static pool
+// (`kernel::mem::zone`, `KERNEL_POOL_SIZE`), which each graph's plan splits
+// at boot: the tables are sized from what the graph derives plus the reserves
+// below and carved off the pool's top, the channel buffer arena takes its
+// ceiling below them (the code region's is 0), and the module state arena
+// gets the rest. The pool, the default arena figures, the config sizes
 // and the log ring are per-silicon facts that `build.rs` generates from
 // `targets/silicon/*.toml` into `platform::chip`; the rest are stated here.
 // What stays compile-time is the domains: module ids within `MAX_MODULES`,
@@ -409,15 +399,14 @@ mod profile_rp {
     /// kernel's fixed statics. Every table the plan sizes, the buffer arena
     /// and the state arena come from it.
     pub const KERNEL_POOL_SIZE: usize = crate::platform::chip::KERNEL_POOL_SIZE;
-    /// The module state arena a graph that states no `state_arena` envelope
-    /// entry is planned against, from `[kernel] state_arena_kb`: the composer
-    /// admits a graph's module state against it. The arena itself is what the
-    /// pool holds beside the graph's tables and buffer arena, at least this
-    /// for any graph the composer admits.
+    /// The arenas the zone's split places at the plan's ceilings, whose
+    /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
+    /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
+    /// into `platform::chip`.
     pub const STATE_ARENA_SIZE: usize = crate::platform::chip::STATE_ARENA_SIZE;
-    /// Channel buffer arena a graph gets without a `buffer_arena` envelope
-    /// entry, from `[kernel] buffer_arena_kb`.
     pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
+    pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
+    pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
     /// The buffer a module's compiled params and its stored runtime
     /// overrides are merged in, from `[kernel] config_buffer_kb`. Only an
     /// instance the flash parameter store holds an override for is copied
@@ -446,10 +435,7 @@ mod profile_rp {
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
     #[cfg(fluxor_abi = "thumbv6m")]
     pub const MAX_MODULE_CODE_SIZE: usize = 384 * 1024;
-    /// No elastic region on MCU-class targets: elasticity compiles out —
-    /// `ELASTIC_ALLOC` denies.
-    pub const ELASTIC_REGION_SIZE: usize = 0;
-    /// Grant granularity (unused while the region is empty).
+    /// Grant granularity (unused while the elastic ceiling is 0).
     pub const ELASTIC_QUANTUM: usize = 1024;
     /// One segment per module heap: every heap is committed whole at
     /// instantiation, as the silicon TOML's state-arena budget plans it.
@@ -487,6 +473,9 @@ mod profile_rp {
         (res::POOL_STATE_ARENA, STATE_ARENA_SIZE),
         (res::POOL_BUFFER_ARENA, BUFFER_ARENA_SIZE),
         (res::POOL_ELASTIC_REGION, ELASTIC_REGION_SIZE),
+        (res::POOL_CODE_REGION, CODE_REGION_SIZE),
+        (res::POOL_BUFFER_FREE_LIST, 0),
+        (res::POOL_ELASTIC_GRANTS, 0),
     ];
     /// No pool is a static table here.
     pub const STATIC_POOLS: &[(u16, usize)] = &[];

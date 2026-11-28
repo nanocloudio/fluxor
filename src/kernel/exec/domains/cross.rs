@@ -20,7 +20,7 @@
 //! interrupt takes the frame on its next pass, so its tick bounds the
 //! delivery latency.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 use crate::kernel::boot::config::EdgeClass;
 use crate::kernel::exec::scheduler::{self, MAX_DOMAINS};
@@ -65,14 +65,14 @@ pub const SLOT_DATA_SIZE: usize = crate::abi::CHANNEL_BUFFER_SIZE;
 // `cross_domain_stats()` reads both and `cross_domain_stats_reset()` zeroes
 // them.
 
-use portable_atomic::AtomicU64;
+use crate::arch::atomic::AtomicU64;
 
 pub static CROSS_DOMAIN_DROPS: AtomicU64 = AtomicU64::new(0);
 pub static CROSS_DOMAIN_BACKPRESSURE: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot the cross-domain counters: `(drops, backpressure)`.
 pub fn cross_domain_stats() -> (u64, u64) {
-    use portable_atomic::Ordering;
+    use crate::arch::atomic::Ordering;
     (
         CROSS_DOMAIN_DROPS.load(Ordering::Relaxed),
         CROSS_DOMAIN_BACKPRESSURE.load(Ordering::Relaxed),
@@ -81,7 +81,7 @@ pub fn cross_domain_stats() -> (u64, u64) {
 
 /// Zero the cross-domain counters, for a diagnostic window.
 pub fn cross_domain_stats_reset() {
-    use portable_atomic::Ordering;
+    use crate::arch::atomic::Ordering;
     CROSS_DOMAIN_DROPS.store(0, Ordering::Relaxed);
     CROSS_DOMAIN_BACKPRESSURE.store(0, Ordering::Relaxed);
 }
@@ -251,7 +251,7 @@ impl CrossDomainChannel {
     /// SPSC enforcement: the first core to produce claims the ring, and a
     /// send from any other core is refused.
     fn claim_producer(&self) -> bool {
-        let my_core = super::core_id() as u32;
+        let my_core = crate::kernel::sys::hal::core_id() as u32;
         match self.producer_core.compare_exchange(
             PRODUCER_NONE,
             my_core,
@@ -661,7 +661,7 @@ pub fn bridge_edges() -> Result<usize, &'static str> {
                 in_ch,
                 edge_snapshot.to_module as i32,
             );
-            log::info!(
+            crate::info!(
                 "[wake] cross-domain edge {}→{} consumer chan={} delivery-wake bound",
                 edge_snapshot.from_module,
                 edge_snapshot.to_module,

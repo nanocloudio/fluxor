@@ -26,11 +26,21 @@
 // close-on-exec, so no host-process workload the runtime starts inherits
 // it. Included into `linux.rs`; shares its imports.
 
-use fluxor::abi::platform::native::linux::linux_eth as eth_tags;
-use fluxor::abi::platform::native::linux::linux_eth::{
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_str;
+use crate::platform::linux::native_params::tlv_u8;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+
+use crate::abi::platform::native::linux::linux_eth as eth_tags;
+use crate::abi::platform::native::linux::linux_eth::{
     TAG_IFNAME as ETH_TAG_IFNAME, TAG_MAC as ETH_TAG_MAC, TAG_MODE as ETH_TAG_MODE,
 };
-
 
 /// The largest frame either direction carries (no FCS, one VLAN tag).
 const ETH_FRAME_MAX: usize = 1518;
@@ -230,7 +240,7 @@ unsafe extern "C" fn linux_eth_step(state: *mut u8) -> i32 {
         // SAFETY: a stack record of the length given.
         if unsafe { channel::channel_write(st.rx_out, rec.as_ptr(), rec.len()) } == 16 {
             st.announced = true;
-            log::info!(
+            crate::info!(
                 "[linux_eth] {} up mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                 st.ifname,
                 st.mac[0],
@@ -253,7 +263,7 @@ unsafe extern "C" fn linux_eth_step(state: *mut u8) -> i32 {
         if n > ETH_FRAME_MAX {
             st.rx_oversize += 1;
             if st.rx_oversize.is_power_of_two() {
-                log::warn!("[linux_eth] {} rx oversize n={}", st.ifname, st.rx_oversize);
+                crate::warn!("[linux_eth] {} rx oversize n={}", st.ifname, st.rx_oversize);
             }
             continue;
         }
@@ -265,7 +275,7 @@ unsafe extern "C" fn linux_eth_step(state: *mut u8) -> i32 {
         } else {
             st.rx_dropped += 1;
             if st.rx_dropped.is_power_of_two() {
-                log::warn!("[linux_eth] {} rx dropped n={}", st.ifname, st.rx_dropped);
+                crate::warn!("[linux_eth] {} rx dropped n={}", st.ifname, st.rx_dropped);
             }
         }
     }
@@ -285,7 +295,7 @@ unsafe extern "C" fn linux_eth_step(state: *mut u8) -> i32 {
             channel::channel_discard(st.tx_in, 2 + want);
             st.tx_malformed += 1;
             if st.tx_malformed.is_power_of_two() {
-                log::warn!(
+                crate::warn!(
                     "[linux_eth] {} tx frame of {want} bytes refused n={}",
                     st.ifname,
                     st.tx_malformed
@@ -294,7 +304,9 @@ unsafe extern "C" fn linux_eth_step(state: *mut u8) -> i32 {
             continue;
         }
         // SAFETY: `2 + want <= rec.len()` bytes into the record buffer.
-        if unsafe { channel::channel_peek(st.tx_in, rec.as_mut_ptr(), 2 + want) } != (2 + want) as i32 {
+        if unsafe { channel::channel_peek(st.tx_in, rec.as_mut_ptr(), 2 + want) }
+            != (2 + want) as i32
+        {
             break;
         }
         channel::channel_discard(st.tx_in, 2 + want);
@@ -307,7 +319,7 @@ unsafe extern "C" fn linux_eth_step(state: *mut u8) -> i32 {
             // as on a NIC whose ring is full; the transport recovers it.
             st.tx_dropped += 1;
             if st.tx_dropped.is_power_of_two() {
-                log::warn!("[linux_eth] {} tx dropped n={}", st.ifname, st.tx_dropped);
+                crate::warn!("[linux_eth] {} tx dropped n={}", st.ifname, st.tx_dropped);
             }
         }
     }
@@ -329,7 +341,7 @@ fn build_linux_eth(module_idx: usize, params: &[u8]) -> Result<Box<LinuxEthState
     let tx_in = scheduler::module_port(module_idx, eth_tags::PORT_FRAMES_TX);
     let packet = mode != ETH_MODE_TAP;
     let derived = {
-        let h = fluxor::abi::wire::fnv1a32(ifname.as_bytes());
+        let h = crate::abi::wire::fnv1a32(ifname.as_bytes());
         [
             0x02,
             0xF1,
@@ -349,30 +361,30 @@ fn build_linux_eth(module_idx: usize, params: &[u8]) -> Result<Box<LinuxEthState
     let (fd, own_mac) = match opened {
         Ok(v) => v,
         Err(e) => {
-            log::error!("[linux_eth] open '{ifname}' failed: errno {e}");
+            crate::error!("[linux_eth] open '{ifname}' failed: errno {e}");
             (-1, derived)
         }
     };
     let mac = eth_parse_mac(&mac).unwrap_or(own_mac);
-    log::info!(
+    crate::info!(
         "[inst] module {module_idx} = linux_eth (native) ifname='{ifname}' mode={} fd={fd} rx={rx_out} tx={tx_in}",
         if packet { "packet" } else { "tap" }
     );
     let st = Box::new(LinuxEthState {
-            fd,
-            packet,
-            rx_out,
-            tx_in,
-            mac,
-            announced: false,
-            ifname,
-            rx_frames: 0,
-            tx_frames: 0,
-            rx_dropped: 0,
-            rx_oversize: 0,
-            tx_dropped: 0,
-            tx_malformed: 0,
-        });
+        fd,
+        packet,
+        rx_out,
+        tx_in,
+        mac,
+        announced: false,
+        ifname,
+        rx_frames: 0,
+        tx_frames: 0,
+        rx_dropped: 0,
+        rx_oversize: 0,
+        tx_dropped: 0,
+        tx_malformed: 0,
+    });
     Ok(st)
 }
 
@@ -383,4 +395,5 @@ impl HostNative for LinuxEthState {
 }
 
 /// The `linux_eth` native module.
-pub static LINUX_ETH: NativeVtable = host_vtable::<LinuxEthState>(linux_eth_step, native::linux_eth::STATE_BYTES);
+pub static LINUX_ETH: NativeVtable =
+    host_vtable::<LinuxEthState>(linux_eth_step, native::linux_eth::STATE_BYTES);

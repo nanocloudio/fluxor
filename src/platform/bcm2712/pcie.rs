@@ -8,15 +8,13 @@
 //! cycles go through the root complex's index/data register pair, so every
 //! access and every rescan holds [`CFG_LOCK`]: two cores interleaving an
 //! index write with another's data access would reach the wrong register.
-//! QEMU virt has no root complex here: its table holds a stand-in RP1 and
-//! answers no config access.
 
 #![allow(
     dead_code,
     reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
 )]
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::arch::atomic::{AtomicBool, Ordering};
 
 // ============================================================================
 // Constants
@@ -41,11 +39,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 //
 // Neither controller has a flat ECAM window: config cycles go through each
 // root complex's registers (below). 0xFD50_0000, the BCM2711's root complex,
-// is not a device on the BCM2712 (`platform::memmap`).
-
-/// QEMU virt: where the stand-in RP1's BAR0 is reported.
-#[cfg(not(feature = "board-pi5"))]
-const PCIE_MMIO_BASE: usize = 0x4000_0000;
+// is not a device on the BCM2712 (`platform::bcm2712::memmap`).
 
 /// BCM2712 PCIe2 (RP1, x4) controller base — the device tree's
 /// `pcie@1000120000`.
@@ -167,7 +161,7 @@ static mut BAR_MAPS: [BarMap; MAX_BAR_MAPS] = [const { BarMap::empty() }; MAX_BA
 /// and the device and BAR-map tables a rescan rebuilds. Config accesses,
 /// binds, BAR maps and rescans arrive from whichever core's module asks.
 /// Held only after the MMU is on: an exclusive access before it never
-/// completes (`platform::memmap::build`).
+/// completes (`platform::bcm2712::memmap::build`).
 static CFG_LOCK: AtomicBool = AtomicBool::new(false);
 
 struct CfgGuard;
@@ -222,21 +216,14 @@ fn lock_cfg() -> CfgGuard {
 // For brcm,brcmstb-reset id=43: bank=id>>5=1, bit=id&0x1f=11. SW_INIT_SET
 // at +0x18+0x00, SW_INIT_CLEAR at +0x18+0x04, STATUS at +0x18+0x08.
 
-#[cfg(feature = "board-pi5")]
 const RESCAL_BASE: u64 = 0x10_0011_9500;
-#[cfg(feature = "board-pi5")]
 const RESCAL_START: u64 = 0x00;
-#[cfg(feature = "board-pi5")]
 const RESCAL_STATUS: u64 = 0x08;
 
-#[cfg(feature = "board-pi5")]
 const BCM_RESET_BASE: u64 = 0x10_0150_4318;
-#[cfg(feature = "board-pi5")]
 const BCM_RESET_PCIE1_BANK_OFF: u64 = 0x18;
-#[cfg(feature = "board-pi5")]
 const BCM_RESET_PCIE1_BIT: u32 = 1 << 11;
 
-#[cfg(feature = "board-pi5")]
 mod brcm {
     pub const EXT_CFG_DATA: u64 = 0x8000;
     pub const EXT_CFG_INDEX: u64 = 0x9000;
@@ -354,7 +341,6 @@ mod brcm {
 /// `brcm_pcie_probe` on a Pi 5, read back from the running controller.
 /// Bring-up writes them verbatim so the controller ends in the state Linux
 /// leaves it in.
-#[cfg(feature = "board-pi5")]
 mod post_probe {
     pub const MISC_CTRL: u32 = 0x00263480;
     pub const RC_CFG_RETRY: u32 = 0x0ABA0000;
@@ -371,12 +357,10 @@ mod post_probe {
     pub const UBUS_BAR2_REMAP_HI: u32 = 0x00000010;
 }
 
-#[cfg(feature = "board-pi5")]
 unsafe fn rc_r32(rc: u64, off: u64) -> u32 {
     core::ptr::read_volatile((rc + off) as *const u32)
 }
 
-#[cfg(feature = "board-pi5")]
 unsafe fn rc_w32(rc: u64, off: u64, val: u32) {
     core::ptr::write_volatile((rc + off) as *mut u32, val);
 }
@@ -384,7 +368,6 @@ unsafe fn rc_w32(rc: u64, off: u64, val: u32) {
 /// Program the EXT_CFG_INDEX for the target BDF, then return the CPU
 /// virtual address to access the requested `reg` via EXT_CFG_DATA.
 /// Bus 0 is the RC root bridge, accessed directly.
-#[cfg(feature = "board-pi5")]
 unsafe fn cfg_r32(rc: u64, bus: u8, dev: u8, func: u8, reg: u16) -> u32 {
     if bus == 0 {
         return rc_r32(rc, (reg & 0xFFC) as u64);
@@ -396,7 +379,6 @@ unsafe fn cfg_r32(rc: u64, bus: u8, dev: u8, func: u8, reg: u16) -> u32 {
     rc_r32(rc, brcm::EXT_CFG_DATA + (reg & 0xFFC) as u64)
 }
 
-#[cfg(feature = "board-pi5")]
 unsafe fn cfg_w32(rc: u64, bus: u8, dev: u8, func: u8, reg: u16, val: u32) {
     if bus == 0 {
         rc_w32(rc, (reg & 0xFFC) as u64, val);
@@ -412,7 +394,6 @@ unsafe fn cfg_w32(rc: u64, bus: u8, dev: u8, func: u8, reg: u16, val: u32) {
 /// Finish the PCIe1 outbound window programming that VPU started. After
 /// this runs, CPU reads in `PCIE1_OUTBOUND_CPU_BASE..PCIE1_OUTBOUND_CPU_LIMIT`
 /// reach PCI bus addresses `PCIE1_OUTBOUND_PCI_BASE..`.
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_program_outbound() {
     let rc = BCM2712_PCIE1_RC_BASE;
 
@@ -440,7 +421,6 @@ unsafe fn pcie1_program_outbound() {
 ///
 /// Returns (is_mem, is_64bit, size_bytes). `size_bytes == 0` means
 /// the BAR is unimplemented or wasn't probeable.
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_probe_bar0(rc: u64, bus: u8, dev: u8) -> (bool, bool, u64) {
     let original_lo = cfg_r32(rc, bus, dev, 0, 0x10);
     if original_lo == 0xFFFF_FFFF || original_lo == 0 {
@@ -505,7 +485,6 @@ unsafe fn pcie1_probe_bar0(rc: u64, bus: u8, dev: u8) -> (bool, bool, u64) {
 /// up to its natural alignment. Capped at
 /// `PCIE1_OUTBOUND_PCI_LIMIT`; devices past that are logged but not
 /// registered.
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_enumerate_bus1() {
     let rc = BCM2712_PCIE1_RC_BASE;
 
@@ -547,7 +526,7 @@ unsafe fn pcie1_enumerate_bus1() {
         // to program; skip the BAR assignment but still record the
         // device so downstream tools can see it.
         if header_type != 0 {
-            log::info!(
+            crate::info!(
                 "[pcie1] bus1 dev{dev_num} vid={vendor_id:04x} did={device_id:04x} (bridge, htype={header_type})"
             );
             cfg_w32(rc, 1, dev_num, 0, 0x04, cmd_before | 0x0006);
@@ -565,7 +544,9 @@ unsafe fn pcie1_enumerate_bus1() {
             // just `(cursor + size - 1) & !(size - 1)`.
             let aligned = (cursor + size - 1) & !(size - 1);
             if aligned + size > limit {
-                log::warn!("[pcie1] bus1 dev{dev_num} BAR0 size={size:#x} exceeds outbound window");
+                crate::warn!(
+                    "[pcie1] bus1 dev{dev_num} BAR0 size={size:#x} exceeds outbound window"
+                );
             } else {
                 let bar_lo_flags = cfg_r32(rc, 1, dev_num, 0, 0x10) & 0xF;
                 let low = ((aligned & 0xFFFF_FFF0) as u32) | bar_lo_flags;
@@ -583,7 +564,7 @@ unsafe fn pcie1_enumerate_bus1() {
         // Re-enable MEM + BusMaster.
         cfg_w32(rc, 1, dev_num, 0, 0x04, cmd_before | 0x0006);
 
-        log::info!(
+        crate::info!(
             "[pcie1] bus1 dev{} vid={:04x} did={:04x} bar0_cpu={:#x} size={:#x}",
             dev_num,
             vendor_id,
@@ -602,7 +583,6 @@ unsafe fn pcie1_enumerate_bus1() {
 /// Append `pdev` to the global DEVICES table if there's room.
 /// Uses raw pointer writes so each call site avoids tripping the
 /// Rust 2024 static_mut_refs lint individually.
-#[cfg(feature = "board-pi5")]
 unsafe fn record_device(pdev: PcieDevice) {
     let count = *core::ptr::addr_of!(DEVICE_COUNT);
     if count >= MAX_SCAN_DEVS {
@@ -621,7 +601,6 @@ unsafe fn record_device(pdev: PcieDevice) {
 ///
 /// PCI CFG offset 0x18: [31:24] SEC_LAT | [23:16] SUB | [15:8] SEC | [7:0] PRI.
 /// PCI CFG offset 0x20 (MEM_BASE/LIMIT): [15:4] base[31:20], [31:20] limit[31:20].
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_program_bus_numbers() {
     let rc = BCM2712_PCIE1_RC_BASE;
     let cur = rc_r32(rc, 0x18);
@@ -651,7 +630,6 @@ unsafe fn pcie1_program_bus_numbers() {
 /// Busy-wait for the PCIe1 link to train. Uses the ARM generic timer
 /// `CNTPCT_EL0` counter instead of `now_millis()` because this runs
 /// before IRQs are enabled (the HAL `now_millis` is IRQ-driven).
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_wait_link_up(max_ms: u64) -> u32 {
     let rc = BCM2712_PCIE1_RC_BASE;
     let want = brcm::STATUS_PHYLINKUP | brcm::STATUS_DL_ACTIVE;
@@ -672,7 +650,6 @@ unsafe fn pcie1_wait_link_up(max_ms: u64) -> u32 {
 }
 
 /// Busy-wait for `us` microseconds via the generic timer counter.
-#[cfg(feature = "board-pi5")]
 unsafe fn busy_wait_us(us: u64) {
     let freq = timer_freq_hz();
     let target_ticks = (us * freq) / 1_000_000;
@@ -680,14 +657,12 @@ unsafe fn busy_wait_us(us: u64) {
     while read_cntpct().wrapping_sub(start) < target_ticks {}
 }
 
-#[cfg(feature = "board-pi5")]
 unsafe fn read_cntpct() -> u64 {
     let v: u64;
     core::arch::asm!("mrs {}, cntpct_el0", out(reg) v, options(nomem, nostack));
     v
 }
 
-#[cfg(feature = "board-pi5")]
 unsafe fn timer_freq_hz() -> u64 {
     let v: u64;
     core::arch::asm!("mrs {}, cntfrq_el0", out(reg) v, options(nomem, nostack));
@@ -697,7 +672,6 @@ unsafe fn timer_freq_hz() -> u64 {
 /// MDIO write via the PCIe RC's indirect-access registers (brcm-pcie
 /// `brcm_pcie_mdio_write`). `port=0` is the sole port on 2712.
 /// Returns true on success; failure is logged by the caller.
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_mdio_write(port: u8, regad: u8, wrdata: u16) -> bool {
     let rc = BCM2712_PCIE1_RC_BASE;
     let pkt = (((port as u32 >> 4) & 1) << 21) | (((port as u32) & 0xf) << 16) | (regad as u32);
@@ -727,7 +701,6 @@ unsafe fn pcie1_mdio_write(port: u8, regad: u8, wrdata: u16) -> bool {
 /// (idempotent: if already deasserted, the write is a no-op).
 /// The RESCAL sequence matches `brcm_rescal_reset_set`: set start bit,
 /// poll status bit (≤ 1 ms per driver), clear start bit.
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_pre_init() -> bool {
     // 1. Deassert the PCIe1 bridge SW reset.
     let clr = BCM_RESET_BASE + BCM_RESET_PCIE1_BANK_OFF + 0x04;
@@ -762,13 +735,11 @@ unsafe fn pcie1_pre_init() -> bool {
 /// Track whether we've completed the one-shot bring-up (reset/RESCAL +
 /// MISC_CTRL + MDIO + SerDes). Re-running those after the link is
 /// already up would put the controller back into training.
-#[cfg(feature = "board-pi5")]
 static mut PCIE1_BRINGUP_DONE: bool = false;
 
 /// Fast path: program outbound window + bridge bus numbers and
 /// enumerate bus 1. Safe to call repeatedly — the register writes are
 /// idempotent and `DEVICE_COUNT` is reset each call.
-#[cfg(feature = "board-pi5")]
 unsafe fn pcie1_populate_devices() {
     DEVICE_COUNT = 0;
     pcie1_program_outbound();
@@ -778,7 +749,6 @@ unsafe fn pcie1_populate_devices() {
 
 /// Bring PCIe1 up (the first call) or re-scan bus 1 (every later one),
 /// and return the device count. Called at boot and by `PCIE_RESCAN`.
-#[cfg(feature = "board-pi5")]
 pub fn enumerate() -> usize {
     let _cfg = lock_cfg();
     // SAFETY: PCIe RC + outbound aperture MMIO accesses target fixed
@@ -801,7 +771,7 @@ pub fn enumerate() -> usize {
         // registers do not decode.
         let rescal_ok = pcie1_pre_init();
         if !rescal_ok {
-            log::warn!("[pcie] RESCAL calibration timed out; aborting PCIe1");
+            crate::warn!("[pcie] RESCAL calibration timed out; aborting PCIe1");
             return 0;
         }
 
@@ -876,7 +846,7 @@ pub fn enumerate() -> usize {
             mdio_all_ok &= pcie1_mdio_write(0, r, d);
         }
         if !mdio_all_ok {
-            log::warn!("[pcie1] MDIO tuning failed");
+            crate::warn!("[pcie1] MDIO tuning failed");
         }
         busy_wait_us(200);
 
@@ -907,28 +877,8 @@ pub fn enumerate() -> usize {
         // nvme module retries `PCIE_RESCAN` on fault until the device
         // appears. We flag bring-up done so the rescan fast-path runs.
         PCIE1_BRINGUP_DONE = true;
-        log::info!("[pcie1] bring-up done");
+        crate::info!("[pcie1] bring-up done");
         0
-    }
-}
-
-/// QEMU virt: publish the stand-in RP1 and return the device count.
-#[cfg(not(feature = "board-pi5"))]
-pub fn enumerate() -> usize {
-    let _cfg = lock_cfg();
-    // SAFETY: DEVICES / DEVICE_COUNT are written only here, under CFG_LOCK.
-    unsafe {
-        DEVICE_COUNT = 0;
-        let mut rp1 = PcieDevice::empty();
-        rp1.vendor_id = 0x1de4;
-        rp1.device_id = 0x0001;
-        rp1.class = 0x020000;
-        rp1.bars[0] = PCIE_MMIO_BASE as u64;
-        rp1.bar_sizes[0] = 0x0040_0000;
-        rp1.nic_type = PcieNicType::Rp1Gem;
-        DEVICES[0] = rp1;
-        DEVICE_COUNT = 1;
-        1
     }
 }
 
@@ -971,7 +921,6 @@ pub fn device_count() -> usize {
 /// config space (must be 4-byte aligned; low 2 bits are ignored).
 /// Returns 0xFFFFFFFF on out-of-range arguments (same sentinel a real
 /// PCIe controller returns for a missing responder).
-#[cfg(feature = "board-pi5")]
 pub fn device_cfg_read32(dev_idx: usize, offset: u16) -> u32 {
     let _cfg = lock_cfg();
     // SAFETY: DEVICE_COUNT bounds the `DEVICES` slot we read; `dev_idx`
@@ -988,15 +937,9 @@ pub fn device_cfg_read32(dev_idx: usize, offset: u16) -> u32 {
     }
 }
 
-#[cfg(not(feature = "board-pi5"))]
-pub fn device_cfg_read32(_dev_idx: usize, _offset: u16) -> u32 {
-    0xFFFF_FFFF
-}
-
 /// Write a 32-bit value into a discovered device's PCI configuration
 /// space. Returns 0 on success or `-EINVAL` for an out-of-range
 /// `dev_idx`.
-#[cfg(feature = "board-pi5")]
 pub fn device_cfg_write32(dev_idx: usize, offset: u16, val: u32) -> i32 {
     let _cfg = lock_cfg();
     // SAFETY: DEVICE_COUNT bounds the `DEVICES` slot we read; `dev_idx`
@@ -1012,11 +955,6 @@ pub fn device_cfg_write32(dev_idx: usize, offset: u16, val: u32) -> i32 {
         cfg_w32(rc, dev.bus, dev.dev, dev.func, offset & 0xFFC, val);
         0
     }
-}
-
-#[cfg(not(feature = "board-pi5"))]
-pub fn device_cfg_write32(_dev_idx: usize, _offset: u16, _val: u32) -> i32 {
-    crate::kernel::sys::errno::ENOSYS
 }
 
 /// Syscall handler for `PCIE_CFG_READ32`. Arg layout:
@@ -1064,7 +1002,7 @@ pub fn bar_map(dev_idx: usize, bar_idx: usize) -> Option<(u64, u64)> {
         // &static-mut reference (Rust 2024 static_mut_refs).
         let count = *core::ptr::addr_of!(DEVICE_COUNT);
         if dev_idx >= count || bar_idx >= MAX_BARS {
-            log::warn!(
+            crate::warn!(
                 "[pcie] bar_map: dev_idx={dev_idx} count={count} bar_idx={bar_idx} out of range"
             );
             return None;
@@ -1073,7 +1011,7 @@ pub fn bar_map(dev_idx: usize, bar_idx: usize) -> Option<(u64, u64)> {
         let phys = dev.bars[bar_idx];
         let size = dev.bar_sizes[bar_idx];
         if phys == 0 || size == 0 {
-            log::warn!("[pcie] bar_map: dev{dev_idx} bar{bar_idx} phys={phys:#x} size={size:#x}");
+            crate::warn!("[pcie] bar_map: dev{dev_idx} bar{bar_idx} phys={phys:#x} size={size:#x}");
             return None;
         }
         let bdf = dev.bdf();
@@ -1174,37 +1112,33 @@ pub fn syscall_bar_unmap(arg: &[u8]) -> i32 {
 // complex, alias string for INFO) lives in `BOUND_DEVICES`, indexed
 // alongside `DEVICES`.
 
-#[cfg(feature = "board-pi5")]
 #[derive(Clone, Copy)]
 struct BoundDevice {
     active: bool,
     /// Root complex the device sits behind — selects the MSI mux in
     /// `MSI_ALLOC`.
-    root: crate::platform::pcie_aliases::PcieRoot,
+    root: crate::platform::bcm2712::pcie_aliases::PcieRoot,
     /// Alias used at BIND (empty when bound by class). Echoed back
     /// through `INFO` so the driver can log what it got.
     alias: [u8; 20],
     alias_len: u8,
 }
 
-#[cfg(feature = "board-pi5")]
 impl BoundDevice {
     const fn empty() -> Self {
         Self {
             active: false,
-            root: crate::platform::pcie_aliases::PcieRoot::Pcie1,
+            root: crate::platform::bcm2712::pcie_aliases::PcieRoot::Pcie1,
             alias: [0u8; 20],
             alias_len: 0,
         }
     }
 }
 
-#[cfg(feature = "board-pi5")]
 static mut BOUND_DEVICES: [BoundDevice; MAX_SCAN_DEVS] =
     [const { BoundDevice::empty() }; MAX_SCAN_DEVS];
 
 /// Whether a bind has already reported an alias absent from enumeration.
-#[cfg(feature = "board-pi5")]
 static mut ALIAS_ABSENCE_REPORTED: bool = false;
 
 /// Parse a selector and return the bound device handle, or a negative
@@ -1214,7 +1148,6 @@ static mut ALIAS_ABSENCE_REPORTED: bool = false;
 /// `sel` must be a valid byte slice readable for the duration of the call.
 /// On match, the caller takes ownership of the returned device handle and
 /// is responsible for releasing it via `PCIE_DEVICE::CLOSE`.
-#[cfg(feature = "board-pi5")]
 pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
     let s = match core::str::from_utf8(sel) {
         Ok(s) => s.trim_end_matches('\0').trim(),
@@ -1228,10 +1161,10 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
 
     // "@class=<name>" — PCI-class match, must resolve uniquely.
     if let Some(rest) = s.strip_prefix("@class=") {
-        let code = match crate::platform::pcie_aliases::class_code(rest) {
+        let code = match crate::platform::bcm2712::pcie_aliases::class_code(rest) {
             Some(c) => c,
             None => {
-                log::warn!("[pcie_device] unknown class selector '{rest}'");
+                crate::warn!("[pcie_device] unknown class selector '{rest}'");
                 return crate::kernel::sys::errno::EINVAL;
             }
         };
@@ -1241,7 +1174,7 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
         for (i, d) in (*devs).iter().take(count).enumerate() {
             if d.class == code {
                 if hit.is_some() {
-                    log::warn!(
+                    crate::warn!(
                         "[pcie_device] class selector '@class={rest}' matches multiple devices"
                     );
                     return crate::kernel::sys::errno::EBUSY;
@@ -1250,21 +1183,25 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
             }
         }
         return match hit {
-            Some(idx) => finalize_bind(idx, crate::platform::pcie_aliases::PcieRoot::Pcie1, ""),
+            Some(idx) => finalize_bind(
+                idx,
+                crate::platform::bcm2712::pcie_aliases::PcieRoot::Pcie1,
+                "",
+            ),
             None => crate::kernel::sys::errno::ENODEV,
         };
     }
 
     // Otherwise it's a board-local alias. Resolve via the alias table.
-    let alias = match crate::platform::pcie_aliases::resolve(s) {
+    let alias = match crate::platform::bcm2712::pcie_aliases::resolve(s) {
         Some(a) => a,
         None => {
-            log::warn!("[pcie_device] unknown alias '{s}'");
+            crate::warn!("[pcie_device] unknown alias '{s}'");
             return crate::kernel::sys::errno::ENODEV;
         }
     };
     match alias.root {
-        crate::platform::pcie_aliases::PcieRoot::Pcie1 => {
+        crate::platform::bcm2712::pcie_aliases::PcieRoot::Pcie1 => {
             let count = *core::ptr::addr_of!(DEVICE_COUNT);
             let devs = &raw const DEVICES;
             for (i, d) in (*devs).iter().take(count).enumerate() {
@@ -1278,7 +1215,7 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
             // it, and the ring drops what is written after.
             if !*core::ptr::addr_of!(ALIAS_ABSENCE_REPORTED) {
                 *core::ptr::addr_of_mut!(ALIAS_ABSENCE_REPORTED) = true;
-                log::warn!(
+                crate::warn!(
                     "[pcie_device] alias '{}' ({}:{}.{}) not present in enumeration",
                     s,
                     alias.bus,
@@ -1288,18 +1225,17 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
             }
             crate::kernel::sys::errno::ENODEV
         }
-        crate::platform::pcie_aliases::PcieRoot::Pcie2 => {
+        crate::platform::bcm2712::pcie_aliases::PcieRoot::Pcie2 => {
             // PCIe2 (RP1) is not brought up by the bare-metal kernel.
-            log::warn!("[pcie_device] alias '{s}' resolves to PCIe2; not supported");
+            crate::warn!("[pcie_device] alias '{s}' resolves to PCIe2; not supported");
             crate::kernel::sys::errno::ENODEV
         }
     }
 }
 
-#[cfg(feature = "board-pi5")]
 unsafe fn finalize_bind(
     dev_idx: usize,
-    root: crate::platform::pcie_aliases::PcieRoot,
+    root: crate::platform::bcm2712::pcie_aliases::PcieRoot,
     alias: &str,
 ) -> i32 {
     if dev_idx >= MAX_SCAN_DEVS {
@@ -1327,7 +1263,6 @@ pub const MAX_BOUND_HANDLES: usize = MAX_SCAN_DEVS + 32;
 pub const VECTOR_BASE: i32 = 0x1000;
 
 /// The device index a PCIE_DEVICE handle's index names, if it is one.
-#[cfg(feature = "board-pi5")]
 fn decode_handle(handle: i32) -> Option<usize> {
     usize::try_from(handle).ok().filter(|&i| i < MAX_SCAN_DEVS)
 }
@@ -1335,20 +1270,6 @@ fn decode_handle(handle: i32) -> Option<usize> {
 /// The MSI vector an index names, if it is one.
 pub fn vector_of(handle: i32) -> Option<u8> {
     u8::try_from(handle.checked_sub(VECTOR_BASE)?).ok()
-}
-
-#[cfg(not(feature = "board-pi5"))]
-fn decode_handle(_handle: i32) -> Option<usize> {
-    None
-}
-
-/// PCIE_DEVICE `BIND` (QEMU stub). Always reports ENOSYS.
-///
-/// # Safety
-/// `_sel` is a valid byte slice; this stub does not touch hardware.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn bind_selector(_sel: &[u8]) -> i32 {
-    crate::kernel::sys::errno::ENOSYS
 }
 
 /// PCIE_DEVICE `CLOSE`: release per-handle bookkeeping. BAR maps
@@ -1359,7 +1280,6 @@ pub unsafe fn bind_selector(_sel: &[u8]) -> i32 {
 /// `handle` must be a value previously returned from `bind_selector` or
 /// `MSI_ALLOC`. Touches global `BOUND_DEVICES`; caller must not run
 /// concurrently with another close on the same handle.
-#[cfg(feature = "board-pi5")]
 pub unsafe fn syscall_device_close(handle: i32) -> i32 {
     if let Some(vec) = vector_of(handle) {
         return pcie1_msi_free(vec);
@@ -1371,16 +1291,6 @@ pub unsafe fn syscall_device_close(handle: i32) -> i32 {
     let slot = &mut *core::ptr::addr_of_mut!(BOUND_DEVICES[idx]);
     slot.active = false;
     slot.alias_len = 0;
-    0
-}
-
-/// PCIE_DEVICE `CLOSE` (QEMU stub). No-op.
-///
-/// # Safety
-/// No invariants beyond receiving an i32 — the stub does not touch
-/// hardware or globals.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn syscall_device_close(_handle: i32) -> i32 {
     0
 }
 
@@ -1438,8 +1348,9 @@ pub fn syscall_device_bar_map(handle: i32, arg: &mut [u8]) -> i32 {
 /// `handle` must be a value returned by `bind_selector`. Reads from
 /// global `BOUND_DEVICES`; caller must not concurrently mutate that
 /// slot via `syscall_device_close`.
-#[cfg(feature = "board-pi5")]
-pub unsafe fn bound_device_root(handle: i32) -> Option<crate::platform::pcie_aliases::PcieRoot> {
+pub unsafe fn bound_device_root(
+    handle: i32,
+) -> Option<crate::platform::bcm2712::pcie_aliases::PcieRoot> {
     let idx = decode_handle(handle)?;
     let slot = &*core::ptr::addr_of!(BOUND_DEVICES[idx]);
     if !slot.active {
@@ -1447,15 +1358,6 @@ pub unsafe fn bound_device_root(handle: i32) -> Option<crate::platform::pcie_ali
     } else {
         Some(slot.root)
     }
-}
-
-/// QEMU stub — no PCIe enumeration table available, always returns None.
-///
-/// # Safety
-/// No invariants; this stub does not dereference any state.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn bound_device_root(_handle: i32) -> Option<crate::platform::pcie_aliases::PcieRoot> {
-    None
 }
 
 /// PCIE_DEVICE `INFO`. arg is a 32-byte output record. Writes:
@@ -1486,15 +1388,12 @@ pub fn syscall_device_info(handle: i32, arg: &mut [u8]) -> i32 {
     out[9] = dev.dev;
     out[10] = dev.func;
     out[11] = 0;
-    #[cfg(feature = "board-pi5")]
     {
         // SAFETY: BOUND_DEVICES is touched only on the scheduler thread,
         // which runs every provider call.
         let slot = unsafe { &*core::ptr::addr_of!(BOUND_DEVICES[idx]) };
         out[12..32].copy_from_slice(&slot.alias[..20]);
     }
-    #[cfg(not(feature = "board-pi5"))]
-    out[12..32].fill(0);
     32
 }
 
@@ -1523,10 +1422,8 @@ pub const BCM2712_PCIE1_MSI_SPI_IRQ: u32 = 237;
 // Nothing here runs unless a driver opts in via `PCIE1_MSI_INIT` +
 // `PCIE1_MSI_ALLOC_VECTOR` syscalls (e.g. nvme with `irq_mode=1`).
 
-#[cfg(feature = "board-pi5")]
 pub const PCIE1_MSI_VECTORS: usize = 32;
 
-#[cfg(feature = "board-pi5")]
 #[derive(Clone, Copy)]
 struct MsiVector {
     /// The doorbell the vector rings, once the kernel bound it; -1 before.
@@ -1534,7 +1431,6 @@ struct MsiVector {
     active: bool,
 }
 
-#[cfg(feature = "board-pi5")]
 impl MsiVector {
     const fn empty() -> Self {
         Self {
@@ -1544,11 +1440,9 @@ impl MsiVector {
     }
 }
 
-#[cfg(feature = "board-pi5")]
 static mut PCIE1_MSI_VECTORS_TAB: [MsiVector; PCIE1_MSI_VECTORS] =
     [const { MsiVector::empty() }; PCIE1_MSI_VECTORS];
 
-#[cfg(feature = "board-pi5")]
 static mut PCIE1_MSI_INITIALISED: bool = false;
 
 /// Program the brcmstb PCIe1 MSI controller. Idempotent.
@@ -1564,7 +1458,6 @@ static mut PCIE1_MSI_INITIALISED: bool = false;
 /// have MISC_CTRL programmed (done by `enumerate()`). Mutates
 /// `PCIE1_MSI_INITIALISED` and the RC MSI registers; must run from a
 /// single core during init or while interrupts are masked.
-#[cfg(feature = "board-pi5")]
 pub unsafe fn pcie1_msi_init() -> bool {
     if PCIE1_MSI_INITIALISED {
         return true;
@@ -1622,7 +1515,6 @@ pub unsafe fn pcie1_msi_init() -> bool {
 /// # Safety
 /// Mutates `PCIE1_MSI_VECTORS_TAB`; caller must serialize with other
 /// allocators on the same root.
-#[cfg(feature = "board-pi5")]
 pub unsafe fn pcie1_msi_alloc_vector() -> Option<(u8, u64, u32)> {
     if !PCIE1_MSI_INITIALISED && !pcie1_msi_init() {
         return None;
@@ -1648,7 +1540,6 @@ pub unsafe fn pcie1_msi_alloc_vector() -> Option<(u8, u64, u32)> {
 /// on allocators not freeing slots concurrently. Acks the MSI snapshot
 /// before fanning out so writes to STATUS during dispatch accumulate
 /// instead of being lost.
-#[cfg(feature = "board-pi5")]
 pub unsafe fn pcie1_msi_dispatch() -> u32 {
     if !PCIE1_MSI_INITIALISED {
         return 0;
@@ -1687,7 +1578,6 @@ pub unsafe fn pcie1_msi_dispatch() -> u32 {
 /// # Safety
 /// Scheduler thread; serialised with the allocator. The interrupt handler
 /// reads the slot.
-#[cfg(feature = "board-pi5")]
 pub unsafe fn pcie1_msi_bind_doorbell(vec: u8, doorbell: i32) -> i32 {
     let tab = &raw mut PCIE1_MSI_VECTORS_TAB;
     match (*tab).get_mut(usize::from(vec)) {
@@ -1703,7 +1593,6 @@ pub unsafe fn pcie1_msi_bind_doorbell(vec: u8, doorbell: i32) -> i32 {
 ///
 /// # Safety
 /// As [`pcie1_msi_bind_doorbell`].
-#[cfg(feature = "board-pi5")]
 pub unsafe fn pcie1_msi_free(vec: u8) -> i32 {
     let tab = &raw mut PCIE1_MSI_VECTORS_TAB;
     match (*tab).get_mut(usize::from(vec)) {
@@ -1713,37 +1602,4 @@ pub unsafe fn pcie1_msi_free(vec: u8) -> i32 {
         }
         _ => crate::kernel::sys::errno::EBADF,
     }
-}
-
-/// QEMU stub — no PCIe RC, MSI init always reports unsupported.
-///
-/// # Safety
-/// No invariants; this stub does not touch hardware or globals.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn pcie1_msi_init() -> bool {
-    false
-}
-/// QEMU stub — no PCIe MSI vector pool, allocation always fails.
-///
-/// # Safety
-/// No invariants; this stub does not touch hardware or globals.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn pcie1_msi_alloc_vector() -> Option<(u8, u64, u32)> {
-    None
-}
-/// QEMU stub — no vectors to bind.
-///
-/// # Safety
-/// No invariants; this stub does not touch hardware or globals.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn pcie1_msi_bind_doorbell(_vec: u8, _doorbell: i32) -> i32 {
-    crate::kernel::sys::errno::EBADF
-}
-/// QEMU stub — no PCIe MSI mux, dispatch always reports zero events.
-///
-/// # Safety
-/// No invariants; this stub does not touch hardware or globals.
-#[cfg(not(feature = "board-pi5"))]
-pub unsafe fn pcie1_msi_dispatch() -> u32 {
-    0
 }

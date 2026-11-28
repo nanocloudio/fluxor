@@ -19,9 +19,23 @@
 // `host_asset_source.rs` `include!()` in `linux.rs`; both files share
 // the parent module's namespace.
 
+use crate::abi::platform::native::linux as native;
+use std::io::Read;
 
-use fluxor::abi::platform::native::linux::host_asset_index as asset_index_tags;
-use fluxor::abi::platform::native::linux::host_asset_index::TAG_PATHS as ASSET_INDEX_TAG_PATHS;
+use crate::platform::linux::host_asset_source::CHUNK_SIZE;
+
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_str;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+use std::fs::File;
+
+use crate::abi::platform::native::linux::host_asset_index as asset_index_tags;
+use crate::abi::platform::native::linux::host_asset_index::TAG_PATHS as ASSET_INDEX_TAG_PATHS;
 
 struct HostAssetIndexState {
     out_chan: i32,
@@ -74,7 +88,7 @@ unsafe extern "C" fn host_asset_index_step(state: *mut u8) -> i32 {
         if idx < st.paths.len() {
             match File::open(&st.paths[idx]) {
                 Ok(f) => {
-                    log::info!(
+                    crate::info!(
                         "[host_asset_index] streaming idx={} path={}",
                         idx,
                         st.paths[idx]
@@ -82,7 +96,7 @@ unsafe extern "C" fn host_asset_index_step(state: *mut u8) -> i32 {
                     st.current = Some(f);
                 }
                 Err(e) => {
-                    log::warn!("[host_asset_index] open '{}' failed: {}", st.paths[idx], e);
+                    crate::warn!("[host_asset_index] open '{}' failed: {}", st.paths[idx], e);
                     st.current = None;
                     // Signal HUP so the consumer doesn't block forever.
                     channel::channel_set_hup(st.out_chan);
@@ -108,7 +122,7 @@ unsafe extern "C" fn host_asset_index_step(state: *mut u8) -> i32 {
         }
         Ok(n) => n,
         Err(e) => {
-            log::warn!("[host_asset_index] read error: {e}");
+            crate::warn!("[host_asset_index] read error: {e}");
             channel::channel_set_hup(st.out_chan);
             st.current = None;
             return 0;
@@ -146,12 +160,12 @@ unsafe extern "C" fn host_asset_index_select(
     _data: *mut u8,
     _data_len: usize,
 ) -> i32 {
-    use fluxor::abi::contracts::stream_select;
+    use crate::abi::contracts::stream_select;
     if op != stream_select::SELECT {
-        return fluxor::abi::errno::ENOSYS;
+        return crate::abi::errno::ENOSYS;
     }
     if state.is_null() || arg.is_null() {
-        return fluxor::abi::errno::EINVAL;
+        return crate::abi::errno::EINVAL;
     }
     // SAFETY: the caller hands back the state pointer registered with this
     // dispatch, the instance's leaked heap block, and `arg_len` bytes at
@@ -171,7 +185,7 @@ unsafe extern "C" fn host_asset_index_select(
             st.pending_pos = 0;
             0
         }
-        _ => fluxor::abi::errno::EINVAL,
+        _ => crate::abi::errno::EINVAL,
     }
 }
 
@@ -179,7 +193,10 @@ unsafe extern "C" fn host_asset_index_select(
 /// splits the newline-separated paths string, and stashes per-instance
 /// state so multiple `host_asset_index` modules in the same graph keep
 /// separate state.
-fn build_host_asset_index(module_idx: usize, params: &[u8]) -> Result<Box<HostAssetIndexState>, i32> {
+fn build_host_asset_index(
+    module_idx: usize,
+    params: &[u8],
+) -> Result<Box<HostAssetIndexState>, i32> {
     let mut paths_str = String::new();
     walk_tlv(params, |tag, value| {
         if tag == ASSET_INDEX_TAG_PATHS {
@@ -207,16 +224,16 @@ fn build_host_asset_index(module_idx: usize, params: &[u8]) -> Result<Box<HostAs
     // drops it after the graph's provider layers are reset), so the edge
     // server's state pointer stays valid.
     let state = (&mut *st as *mut HostAssetIndexState).cast::<u8>();
-    let rc = fluxor::kernel::module::provider::register_native_edge_server(
-        fluxor::abi::registry::stream_select::ID,
+    let rc = crate::kernel::module::provider::register_native_edge_server(
+        crate::abi::registry::stream_select::ID,
         module_idx as scheduler::ModuleId,
         host_asset_index_select,
         state,
     );
     if rc < 0 {
-        log::warn!("[host_asset_index] module {module_idx}: stream_select not served: {rc}");
+        crate::warn!("[host_asset_index] module {module_idx}: stream_select not served: {rc}");
     }
-    log::info!(
+    crate::info!(
         "[inst] module {module_idx} = host_asset_index (native) out={out_chan} paths={paths:?}"
     );
     Ok(st)
@@ -229,4 +246,7 @@ impl HostNative for HostAssetIndexState {
 }
 
 /// The `host_asset_index` native module.
-pub static HOST_ASSET_INDEX: NativeVtable = host_vtable::<HostAssetIndexState>(host_asset_index_step, native::host_asset_index::STATE_BYTES);
+pub static HOST_ASSET_INDEX: NativeVtable = host_vtable::<HostAssetIndexState>(
+    host_asset_index_step,
+    native::host_asset_index::STATE_BYTES,
+);

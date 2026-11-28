@@ -2,7 +2,7 @@
 //! `module_isr_entry` run from that interrupt under the interrupt contract
 //! ([`super::interrupt`]).
 
-use portable_atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 use super::interrupt::{
     bridge_row, claim_slot, enter, leave, InterruptMetrics, SlotLatch, MAX_BRIDGES,
@@ -106,7 +106,7 @@ pub fn register_module(reg: IrqRegistration<'_>) -> i32 {
         let count = &mut *count_ptr;
         let held_by = |s: &IrqSlot| (!s.latch.is_active()).then_some(s.module_index);
         let Some(idx) = claim_slot(slots, count, held_by, reg.module_index) else {
-            log::error!("[irq] full ({MAX_IRQ_MODULES} slots)");
+            crate::error!("[irq] full ({MAX_IRQ_MODULES} slots)");
             return -1;
         };
         let slot = &mut slots[idx];
@@ -122,7 +122,7 @@ pub fn register_module(reg: IrqRegistration<'_>) -> i32 {
         slot.out_bridges = bridge_row(reg.out_bridges);
         slot.latch.arm(reg.module_index);
 
-        log::info!(
+        crate::info!(
             "[irq] registered slot={} mod={} irq={} budget={}cy",
             idx,
             reg.module_index,

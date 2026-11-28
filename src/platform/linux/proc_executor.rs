@@ -21,10 +21,10 @@
 //! SIGTERM → bounded drain deadline → SIGKILL), and `Drop` force-kills as the
 //! last line of defence.
 
+use crate::arch::atomic::{AtomicBool, Ordering};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};

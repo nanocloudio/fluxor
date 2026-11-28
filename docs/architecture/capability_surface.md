@@ -703,7 +703,7 @@ whose `[[variant]]` is selected by matching the board and target, and whose
 matching `[[overlay]]` blocks are applied on top. The selected variant
 injects concrete modules, wiring, params and services before the ordinary
 generation pipeline runs, so one node graph runs unchanged over
-`virtio_net + ip` on qemu-virt and `rp1_gem + conn_guard + ip` on a Pi 5.
+`virtio_net + conn_guard + ip` on qemu-uefi-arm64 and `rp1_gem + conn_guard + ip` on a Pi 5.
 [stacks.md](stacks.md) describes platform stacks in full, beside the
 published stacks a graph includes by name.
 

@@ -61,6 +61,18 @@ sink = "host"
 [platform.display]
 sink = "host"
 
+# The kernel clock. `drift_ppm`: the oscillator drift the wall clock admits
+# per elapsed time, for the host's monotonic clock, which a time daemon may
+# slew by up to 500 ppm. `tick_granularity_ns`: the smallest step the
+# monotonic clock's readings move by (`now_micros` reads in whole
+# microseconds). `wall`: the strongest source class the kernel vouches for the
+# calendar clock with (`time.wall` `source`): `network_sync` once a time
+# client in the graph anchors it, or the host's own synchronised clock.
+[clock]
+drift_ppm = 500
+tick_granularity_ns = 1000
+wall = "network_sync"
+
 # Which core runs each execution domain: every domain on the one thread.
 [smp]
 cores = 1
@@ -84,3 +96,26 @@ cycles = "system"
 # reaches node storage through the node graph's workload layer (`owner_fs`).
 platform = ["fs", "host_mount", "trust", "workload"]
 workload = ["host_mount", "trust", "workload"]
+
+[kernel]
+# The kernel log facade's compile-time floor. Every level is compiled in on
+# Linux; `FLUXOR_LOG` filters at run time.
+log_level = "trace"
+# The module state arena: every loaded module's state and heap, and the
+# elastic grants below. A node's control plane seats some 250 MiB and hosts
+# workload subgraphs beside it from the same arena. Never zeroed whole: it is
+# fresh anonymous memory, and each freed region is returned to zero.
+state_arena_kb = 1048576
+# Per-channel buffer arena: every channel ring of the node graph and of the
+# workload subgraphs it admits. `fluxor build` adds a graph's rings up and
+# refuses one that does not fit, printing its share and the slack left.
+buffer_arena_kb = 16384
+# Elastic grants (`ELASTIC_ALLOC`): the bytes of state arena that modules may
+# hold in runtime-grown chunks at once, a ceiling inside the state arena
+# rather than memory of its own. Deliberately oversubscribable: modules' pool
+# maxima may add up to more, and contention is a counted denial.
+elastic_region_kb = 16384
+# The code region's room for workload packs, in 64 KiB granules. Where the
+# kernel takes update images, the plan adds room for two of them (the live
+# one and one being streamed) on top.
+code_region_kb = 16384

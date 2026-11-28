@@ -567,7 +567,7 @@ fn validate_adaptive_tick(
     // platform contract proves it safe). The declaration
     // forces the deployment to acknowledge "bounded idle polling", not
     // "event-driven idle". rp/Linux/wasm are event-driven and exempt.
-    // Registry-resolved: bcm2712 silicon (pi5, qemu-virt, raw bcm2712),
+    // Registry-resolved: bcm2712 silicon (pi5, raw bcm2712),
     // NOT the linux host (event-driven, exempt) — no substring matching.
     let is_bcm = silicon
         .and_then(|s| crate::target::load_target(s, project).ok())

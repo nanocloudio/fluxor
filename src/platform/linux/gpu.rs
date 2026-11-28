@@ -359,7 +359,7 @@ mod worker {
         // reason a wgpu failure is debuggable at all; the fence that caused
         // one still fails through the normal path.
         device.on_uncaptured_error(Box::new(|e| {
-            log::error!("[linux_gpu] wgpu: {e}");
+            crate::error!("[linux_gpu] wgpu: {e}");
         }));
 
         // The DEVICE's limits, not the adapter's. They are not the same
@@ -532,7 +532,7 @@ mod worker {
                         // A shader that does not compile is a graph-visible
                         // outcome, never a silently skipped dispatch or draw.
                         if let Some(e) = err {
-                            log::error!("[linux_gpu] pipeline {slot}: {e}");
+                            crate::error!("[linux_gpu] pipeline {slot}: {e}");
                         }
                         let _ = out.send(Done::Failed {
                             fence,
@@ -625,7 +625,7 @@ mod worker {
                                     });
                                 }
                                 Some(e) => {
-                                    log::error!("[linux_gpu] submission {fence}: {e}");
+                                    crate::error!("[linux_gpu] submission {fence}: {e}");
                                     let _ = out.send(Done::Failed {
                                         fence,
                                         reason: w::REASON_MALFORMED,
@@ -1483,7 +1483,7 @@ impl GpuProvider {
                 .name("fluxor-gpu".into())
                 .spawn(move || worker::run(jobs, results, resident_bytes, staging_bytes))
             {
-                log::error!("[linux_gpu] cannot spawn the device thread: {e}");
+                crate::error!("[linux_gpu] cannot spawn the device thread: {e}");
             }
         }
         #[cfg(not(feature = "host-gpu"))]
@@ -1610,7 +1610,7 @@ impl GpuProvider {
         loop {
             match st.from_worker.try_recv() {
                 Ok(Done::Ready(facts)) => {
-                    log::info!(
+                    crate::info!(
                         "[linux_gpu] {} via {} — align {} B, workgroup {}x{}x{}, {} bindings, \
                      f16 {}, timestamps {}",
                         facts.name,
@@ -1627,7 +1627,7 @@ impl GpuProvider {
                     st.live = true;
                 }
                 Ok(Done::Unavailable(why)) => {
-                    log::warn!("[linux_gpu] no GPU: {why}");
+                    crate::warn!("[linux_gpu] no GPU: {why}");
                     st.unavailable = true;
                     return;
                 }
@@ -1635,7 +1635,7 @@ impl GpuProvider {
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !st.unavailable && !st.live {
-                        log::error!(
+                        crate::error!(
                             "[linux_gpu] the device thread ended before opening an adapter"
                         );
                         st.unavailable = true;

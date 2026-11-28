@@ -7,10 +7,10 @@
 //! counted in passes would stretch and shrink with the adaptive tick and stop
 //! while a domain idles.
 use super::*;
+use crate::arch::atomic::{AtomicU32, Ordering};
 use crate::kernel::exec::interrupt::{self, IsrOutcome};
 use crate::kernel::exec::irq;
 use crate::kernel::exec::step_guard::PostedFault;
-use portable_atomic::{AtomicU32, Ordering};
 
 /// What went wrong with a module's step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +118,7 @@ fn posts_to_primary(domain: usize) -> bool {
 
 /// Set once a module has something posted; the primary's pass looks only
 /// then.
-static ANY_POSTED: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+static ANY_POSTED: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
 
 /// Leave `what` on `module_idx` for the primary.
 fn post(sched: &mut SchedulerState, module_idx: usize, what: PostedFault, rc: i32) {
@@ -135,7 +135,7 @@ pub(crate) fn apply_posted(sched: &mut SchedulerState, modules: &mut [ModuleSlot
     if !ANY_POSTED.swap(false, Ordering::AcqRel) {
         return;
     }
-    let parked = crate::kernel::sys::hal::smp_quiesce_peers();
+    let parked = crate::kernel::exec::domains::quiesce_peers();
     let count = sched.active_module_count;
     let mut active = (0..count).filter(|&i| !sched.finished[i]).count();
     for idx in 0..count {
@@ -181,7 +181,7 @@ pub(crate) fn apply_posted(sched: &mut SchedulerState, modules: &mut [ModuleSlot
         }
     }
     if parked {
-        crate::kernel::sys::hal::smp_release_peers();
+        crate::kernel::exec::domains::release_quiesce();
     }
 }
 
@@ -278,19 +278,19 @@ fn fault_now(
     let fi = &mut sched.fault_info[module_idx];
     fi.record_fault(kind.wire(), pass);
     match kind {
-        FaultKind::Timeout => log::warn!(
+        FaultKind::Timeout => crate::warn!(
             "[guard] module {module_idx} ({name}) step timeout (fault #{})",
             fi.fault_count
         ),
-        FaultKind::ForcedOut => log::warn!(
+        FaultKind::ForcedOut => crate::warn!(
             "[guard] module {module_idx} ({name}) step timeout, forced out (fault #{})",
             fi.fault_count
         ),
-        FaultKind::Protection => log::warn!(
+        FaultKind::Protection => crate::warn!(
             "[mpu] module {module_idx} ({name}) protection fault (fault #{})",
             fi.fault_count
         ),
-        FaultKind::Error(rc) if fi.can_restart() => log::warn!(
+        FaultKind::Error(rc) if fi.can_restart() => crate::warn!(
             "[guard] module {module_idx} ({name}) error rc={rc} — will restart (fault #{})",
             fi.fault_count
         ),
@@ -435,7 +435,7 @@ pub(crate) fn restart(
 ) -> bool {
     sched.fault_info[module_idx].state = FaultState::Recovering;
     sched.fault_info[module_idx].restart_count += 1;
-    log::info!(
+    crate::info!(
         "[guard] restarting module {} ({}) (restart #{})",
         module_idx,
         modules[module_idx].type_name(),
@@ -529,7 +529,7 @@ pub(crate) fn apply_quarantine(
         return;
     }
     let target_count = targets.iter_set().count();
-    log::warn!(
+    crate::warn!(
         "MON_QUARANTINE module={module_idx} partner_count={target_count} now_ms={now_ms} window_ms={QUARANTINE_WINDOW_MS}",
     );
     targets.set(module_idx);
@@ -566,7 +566,7 @@ pub(crate) fn enforce_drain_timeout(
         return false;
     }
     let surviving = (0..count).filter(|i| !sched.finished[*i]).count();
-    log::warn!(
+    crate::warn!(
         "MON_DRAIN_FORCED ms_elapsed={} ceiling_ms={} — force-terminating \
          {} still-running modules",
         now_ms.wrapping_sub(start),
@@ -624,7 +624,8 @@ static ISR_FAULTED_DOMAINS: AtomicU32 = AtomicU32::new(0);
 /// ([`retire_isr_lines`]).
 static RETIRING: [AtomicU32; irq::MAX_IRQ_MODULES] =
     [const { AtomicU32::new(u32::MAX) }; irq::MAX_IRQ_MODULES];
-static RETIRE_PENDING: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
+static RETIRE_PENDING: crate::arch::atomic::AtomicBool =
+    crate::arch::atomic::AtomicBool::new(false);
 
 /// Queue `irq` for [`retire_isr_lines`].
 fn retire_line(irq: u16) {
@@ -650,7 +651,7 @@ pub(crate) fn retire_isr_lines() {
     if !RETIRE_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
-    let parked = crate::kernel::sys::hal::smp_quiesce_peers();
+    let parked = crate::kernel::exec::domains::quiesce_peers();
     for r in RETIRING.iter() {
         let irq = r.swap(u32::MAX, Ordering::AcqRel);
         if irq != u32::MAX {
@@ -658,7 +659,7 @@ pub(crate) fn retire_isr_lines() {
         }
     }
     if parked {
-        crate::kernel::sys::hal::smp_release_peers();
+        crate::kernel::exec::domains::release_quiesce();
     }
 }
 

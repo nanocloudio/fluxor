@@ -3254,7 +3254,7 @@ registerProcessor('pcm-ring', PcmRing);
           // Resolve relative URLs against the page origin so a graph
           // can declare `url: /ws` and have it work regardless of
           // host / port at runtime (split scenarios on different
-          // ports, qemu-virt port-forwards, future static-site
+          // ports, QEMU port-forwards, future static-site
           // deployments, etc.). The `WebSocket` constructor itself
           // only accepts absolute ws:/wss: URLs.
           if (url.startsWith('/')) {

@@ -3,9 +3,11 @@
 //! `src/kernel/config.rs`, which this crate embeds at build time. Nothing here
 //! restates a kernel figure: a profile's static pool sizes are its
 //! `STATIC_POOLS` table, its default reserves its `DEFAULT_RESERVES`, and the
-//! arenas and module range the constants those tables name; the owner-slot
-//! range is read the same way from `src/kernel/workload/owner.rs`. A kernel
-//! change is therefore a tools rebuild, never an edit here.
+//! module range the constants those tables name; the arena sizes those
+//! constants take from `platform::chip` are the target TOML's `[kernel]`
+//! section, which build.rs generates them from and this crate embeds too; the
+//! owner-slot range is read the same way from `src/kernel/workload/owner.rs`.
+//! A kernel change is therefore a tools rebuild, never an edit here.
 //!
 //! With those figures the composer runs the kernel's boot plan
 //! ([`check_boot_plan`]): each pool's ceiling is what the config derives for
@@ -28,7 +30,7 @@ const KERNEL_OWNER: &str = include_str!("../../src/kernel/workload/owner.rs");
 
 /// Targets whose kernel compiles `profile_bcm2712` (`src/kernel/config.rs`).
 fn is_bcm2712(target: &str) -> bool {
-    matches!(target, "pi5" | "bcm2712" | "cm5" | "qemu-virt")
+    matches!(target, "pi5" | "bcm2712" | "cm5")
 }
 
 /// Targets whose kernel compiles `profile_uefi` (`src/kernel/config.rs`).
@@ -58,12 +60,39 @@ fn profile_body(profile: &str) -> &'static str {
     &rest[..end]
 }
 
+/// The target TOML a kernel profile's `platform::chip` sizes are generated
+/// from (build.rs `emit_capacity`), where the profile has one: every profile
+/// but RP's, whose sizes are per die and which the target descriptor carries.
+fn profile_toml(profile: &str) -> Option<&'static str> {
+    Some(match profile {
+        "profile_linux" => include_str!("../../targets/host/linux.toml"),
+        "profile_wasm" => include_str!("../../targets/host/wasm.toml"),
+        "profile_uefi" => include_str!("../../targets/host/uefi.toml"),
+        "profile_bcm2712" => include_str!("../../targets/silicon/bcm2712.toml"),
+        _ => return None,
+    })
+}
+
+/// `crate::platform::chip::<NAME>_SIZE` of `profile`: its TOML's `[kernel]
+/// <name>_kb`, in bytes, as build.rs generates it.
+fn chip_size(profile: &str, konst: &str) -> Option<u64> {
+    let key = format!("{}_kb", konst.strip_suffix("_SIZE")?.to_ascii_lowercase());
+    let doc: toml::Table = toml::from_str(profile_toml(profile)?).ok()?;
+    let kb = doc.get("kernel")?.get(&key)?.as_integer()?;
+    u64::try_from(kb).ok().map(|kb| kb * 1024)
+}
+
 /// Evaluate a profile's integer expression: a literal product (`16 * 1024`),
-/// or the name of another constant of the same profile. `None` for anything
-/// else (profile_rp's per-silicon `crate::platform::chip::…` sizes, which the
-/// silicon TOML carries).
+/// the name of another constant of the same profile, or a size the profile
+/// takes from `platform::chip` ([`chip_size`]). `None` for anything else
+/// (profile_rp's per-silicon `crate::platform::chip::…` sizes, which the
+/// silicon TOML carries and the target descriptor reads).
 fn eval(body: &str, expr: &str) -> Option<u64> {
     let expr = expr.trim();
+    if let Some(konst) = expr.strip_prefix("crate::platform::chip::") {
+        let profile = body.strip_prefix("mod ")?.split_whitespace().next()?;
+        return chip_size(profile, konst);
+    }
     if let Some(v) = expr
         .split('*')
         .map(|f| f.trim().replace('_', "").parse::<u64>().ok())
@@ -230,13 +259,18 @@ pub fn kernel_buffer_arena(runtime: &str) -> Option<u64> {
     }
 }
 
-/// Whether `runtime`'s kernel places its arenas per graph, at the sizes the
-/// plan gives them (RP, splitting its static pool), so an arena envelope
-/// entry is the arena's size, larger or smaller than the default. Elsewhere
-/// the arenas are fixed (a `.bss` array, or on bcm2712 and uefi the DRAM zone
-/// the machine describes), and an entry only lowers the figure an allocation
-/// is admitted against.
-pub fn kernel_places_arenas(runtime: &str) -> bool {
+/// Whether `runtime`'s kernel places its arenas at the sizes the plan gives
+/// them, so an arena envelope entry is the arena's size, larger or smaller
+/// than the default (a zone that cannot hold it is refused at boot). Every
+/// kernel splits its one zone per plan (`kernel::mem::zone`).
+pub fn kernel_places_arenas(_runtime: &str) -> bool {
+    true
+}
+
+/// Whether `runtime`'s arenas share one fixed pool, so an arena's entry moves
+/// bytes from its neighbours (RP's static pool). Elsewhere the zone is the
+/// machine's memory, or the plan's sum on a hosted kernel.
+pub fn kernel_shares_pool(runtime: &str) -> bool {
     kernel_profile(runtime) == "profile_rp"
 }
 
@@ -262,26 +296,8 @@ pub fn kernel_module_host(runtime: &str) -> Option<(u64, u64)> {
     ))
 }
 
-/// The kernel's module loader, embedded for its isolated-module arena.
-const KERNEL_LOADER: &str = include_str!("../../src/kernel/module/loader.rs");
-
-/// The isolated-module arena of `runtime`'s kernel (`ISO_ARENA_SIZE`, kernels
-/// with page-table virtual memory): where an isolated module's state and heap
-/// are carved, each by `fluxor_contracts::state_arena::iso_carve_bytes`, in
-/// place of the state arena. `None` for a kernel without one.
-pub fn kernel_iso_arena(runtime: &str) -> Option<u64> {
-    match kernel_profile(runtime) {
-        "profile_bcm2712" | "profile_uefi" => cfg_const(
-            KERNEL_LOADER,
-            Some("feature = \"kernel-vm\""),
-            "ISO_ARENA_SIZE",
-        ),
-        _ => None,
-    }
-}
-
-/// Bytes of the isolated-module arena the kernel carves for an allocation of
-/// `n` bytes.
+/// Bytes of the state arena the kernel takes for an isolated module's
+/// allocation of `n` bytes: whole pages of its own, the guard word included.
 pub fn iso_carve(n: u64) -> u64 {
     usize::try_from(n)
         .ok()
@@ -341,15 +357,12 @@ pub fn kernel_commits_heaps(target: &str) -> bool {
 /// `default_buffer` are the target's planning figures (`state_arena_kb`,
 /// `buffer_arena_kb`).
 ///
-/// Where the kernel places its arenas per graph (RP), the state arena is what
-/// the static pool holds beside the tables and the buffer arena. A
-/// `state_arena` entry is then a size the kernel guarantees (a pool that
-/// cannot seat it is refused at boot), so it is the figure, larger or smaller
-/// than the default. Without one, the default split holds `default_state`
-/// beside `default_buffer`, and a `buffer_arena` entry moves the difference
-/// between the two arenas: a larger buffer arena takes it from the state
-/// arena, a smaller one gives it back. Elsewhere the state arena is fixed, and
-/// an entry only lowers the figure an allocation is admitted against.
+/// A `state_arena` entry is a size the kernel guarantees (a zone that cannot
+/// seat it is refused at boot), so it is the figure, larger or smaller than
+/// the default. Without one, where the arenas share one fixed pool (RP) the
+/// default split holds `default_state` beside `default_buffer`, and a
+/// `buffer_arena` entry moves the difference between the two arenas: a larger
+/// buffer arena takes it from the state arena, a smaller one gives it back.
 pub fn planned_state_arena(
     runtime: &str,
     default_state: u64,
@@ -361,15 +374,11 @@ pub fn planned_state_arena(
             .and_then(|c| c.get(pool))
             .and_then(serde_json::Value::as_u64)
     };
-    let state = entry("state_arena");
-    if !kernel_places_arenas(runtime) {
-        return match state {
-            Some(n) if n < default_state => (n, true),
-            _ => (default_state, false),
-        };
-    }
-    if let Some(n) = state {
+    if let Some(n) = entry("state_arena") {
         return (n, true);
+    }
+    if !kernel_shares_pool(runtime) {
+        return (default_state, false);
     }
     match (entry("buffer_arena"), default_buffer) {
         (Some(b), Some(d)) => ((default_state + d).saturating_sub(b), true),
@@ -617,10 +626,26 @@ pub fn plan_pool(
                 .ceiling()
                 .saturating_sub(1)
         }
+        // Whole quanta under the elastic ceiling.
+        "elastic_grants" => {
+            let quantum = eval(profile_body(profile), "ELASTIC_QUANTUM")
+                .unwrap_or(1)
+                .max(1);
+            plan_pool(target, "elastic_region", shape, declared, entries).ceiling() / quantum
+        }
+        // One more than the live allocations between the holes: a module's
+        // state, heap arena and segments, the elastic grants, an isolated
+        // module's stack.
         "state_free_list" if static_size.is_none() => {
             let segments = eval(profile_body(profile), "HEAP_SEGMENTS").unwrap_or(1);
             plan_pool(target, "module_slots", shape, declared, entries).ceiling() * (2 + segments)
+                + plan_pool(target, "elastic_grants", shape, declared, entries).ceiling()
+                + plan_pool(target, "isolated_slots", shape, declared, entries).ceiling()
                 + 1
+        }
+        // One more than the channels whose buffers lie between the holes.
+        "buffer_free_list" if static_size.is_none() => {
+            plan_pool(target, "channels", shape, declared, entries).ceiling() + 1
         }
         _ => 0,
     };

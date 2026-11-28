@@ -22,7 +22,7 @@
     reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
 )]
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::arch::atomic::{AtomicUsize, Ordering};
 
 /// EL0 stack usable size per isolated module (grows down toward the guard
 /// page). The composer admits a module's declared depth against it.
@@ -372,7 +372,7 @@ pub mod el0 {
     };
     use crate::arch::aarch64::exception::MAX_CORES;
     use crate::arch::aarch64::{cpu, timer};
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::arch::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // `DEVICE_RANGES`: the blocks a device window may be granted in,
     // generated at build time from the silicon's `[isolation]` section.
@@ -546,10 +546,10 @@ pub mod el0 {
     //
     // A slot holds one isolated module's translation tables. The slots are
     // the `isolated_slots` pool: sized at boot from the plan and carved from
-    // DRAM (`kernel::mem::carve`), never a compiled array. The tables may sit
+    // DRAM (`kernel::mem::zone`), never a compiled array. The tables may sit
     // anywhere the kernel maps — the walker reads them by address — but a
     // module's EL0 memory must lie in the kernel base its table maps, so its
-    // stack comes from the isolated page pool (`loader::alloc_isolated_pages`)
+    // stack is pages of the state arena of its own (`kernel::mem::arena`)
     // for as long as it holds the slot.
     #[repr(C, align(4096))]
     struct IsoL2([u64; TABLE_ENTRIES]);
@@ -633,22 +633,22 @@ pub mod el0 {
         let tb = n * core::mem::size_of::<IsoTables>();
         let ib = n * core::mem::size_of::<IsoSlot>();
         use crate::kernel::mem::table::TableError;
-        let t = crate::kernel::mem::carve::carve(tb, core::mem::align_of::<IsoTables>())
+        let t = crate::kernel::mem::zone::carve(tb, core::mem::align_of::<IsoTables>())
             .ok_or(TableError::NoMemory)?;
-        let Some(i) = crate::kernel::mem::carve::carve(ib, core::mem::align_of::<IsoSlot>()) else {
+        let Some(i) = crate::kernel::mem::zone::carve(ib, core::mem::align_of::<IsoSlot>()) else {
             // SAFETY: the block just carved, unused.
-            unsafe { crate::kernel::mem::carve::retire(t, tb) };
+            unsafe { crate::kernel::mem::zone::retire(t, tb) };
             return Err(TableError::NoMemory);
         };
         let old = slot_count();
         // SAFETY: the caller's contract; the old blocks are unused.
         unsafe {
             if old > 0 {
-                crate::kernel::mem::carve::retire(
+                crate::kernel::mem::zone::retire(
                     SLOT_TABLES.cast(),
                     old * core::mem::size_of::<IsoTables>(),
                 );
-                crate::kernel::mem::carve::retire(
+                crate::kernel::mem::zone::retire(
                     SLOT_INFO.cast(),
                     old * core::mem::size_of::<IsoSlot>(),
                 );
@@ -763,8 +763,8 @@ pub mod el0 {
             for i in 0..super::MAX_MODULES {
                 (*m)[i] = usize::MAX;
             }
-            // Every slot free: the isolated page pool is emptied by the same
-            // rebuild (`loader::reset_state_arena`), stacks with it.
+            // Every slot free: the state arena the stacks came from is
+            // emptied by the same rebuild (`loader::reset_state_arena`).
             for k in 0..slot_count() {
                 let slot = info(k);
                 slot.built = false;
@@ -908,7 +908,9 @@ pub mod el0 {
             ensure_trampoline();
             let r = MODULE_REGION_INFO[module_idx];
             if r.code_size == 0 || r.state_size == 0 {
-                log::warn!("[el0] module {module_idx}: code/state region missing; cannot isolate");
+                crate::warn!(
+                    "[el0] module {module_idx}: code/state region missing; cannot isolate"
+                );
                 return false;
             }
             // Page-isolation invariant: every mapping rounds out to whole
@@ -921,7 +923,7 @@ pub mod el0 {
                 size == 0 || (base & (PAGE - 1) == 0 && size & (PAGE - 1) == 0)
             };
             if !page_clean(r.state_base, r.state_size) || !page_clean(r.heap_base, r.heap_size) {
-                log::error!(
+                crate::error!(
                     "[el0] module {module_idx}: REFUSING isolation — an EL0-RW region is not \
                      page-aligned/page-sized (state 0x{:x}+{} heap 0x{:x}+{})",
                     r.state_base,
@@ -934,7 +936,7 @@ pub mod el0 {
             // Code is EL0-RO; a region that is not page-aligned exposes
             // neighbouring module code read-only, never writable.
             if !page_clean(r.code_base, r.code_size) {
-                log::warn!(
+                crate::warn!(
                     "[el0] module {module_idx}: code region 0x{:x}+{} not page-aligned — \
                      adjacent module code is EL0-readable (RO)",
                     r.code_base,
@@ -942,7 +944,7 @@ pub mod el0 {
                 );
             }
             if module_asid(module_idx) > super::max_asid() {
-                log::error!(
+                crate::error!(
                     "[el0] module {module_idx}: ASID {} exceeds the part's ASID width; \
                      cannot isolate",
                     module_asid(module_idx)
@@ -955,17 +957,20 @@ pub mod el0 {
                     .compare_exchange(usize::MAX, module_idx, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             }) else {
-                log::warn!(
+                crate::warn!(
                     "[el0] module {module_idx}: no isolated slot free ({} slots)",
                     slot_count()
                 );
                 return false;
             };
-            // The stack: fresh zeroed pages of the isolated pool, so none of
-            // a previous module's frames survive into it.
-            let Some(slab) = crate::kernel::module::loader::alloc_isolated_pages(STACK_SLAB_PAGES)
-            else {
-                log::warn!("[el0] module {module_idx}: no isolated pages for its stack");
+            // The stack: zeroed pages of the state arena of its own, so none
+            // of a previous module's frames survive into it.
+            let Some(slab) = crate::kernel::mem::arena::STATE.alloc(
+                STACK_SLAB_PAGES * crate::kernel::mem::arena::PAGE,
+                crate::kernel::mem::arena::PAGE,
+                crate::kernel::mem::arena::Owner::Kernel,
+            ) else {
+                crate::warn!("[el0] module {module_idx}: no isolated pages for its stack");
                 info(slot).owner.store(usize::MAX, Ordering::Release);
                 return false;
             };
@@ -1011,7 +1016,7 @@ pub mod el0 {
             {
                 let base = base as usize as u64;
                 if base & (PAGE - 1) != 0 {
-                    log::error!(
+                    crate::error!(
                         "[el0] module {module_idx}: program region 0x{base:x} is not page-aligned"
                     );
                     mapped = false;
@@ -1036,7 +1041,7 @@ pub mod el0 {
             }
 
             if !mapped {
-                log::error!(
+                crate::error!(
                     "[el0] module {module_idx}: page-table build INCOMPLETE (region out of \
                      window or L3 pool exhausted) — refusing to publish (fail closed)"
                 );
@@ -1061,11 +1066,11 @@ pub mod el0 {
             info(slot).built = true;
             info(slot).ok_count = 0;
             let level = if crate::kernel::exec::scheduler::module_owner(module_idx).is_node() {
-                log::Level::Info
+                crate::kernel::sys::log::Level::Info
             } else {
-                log::Level::Debug
+                crate::kernel::sys::log::Level::Debug
             };
-            log::log!(
+            crate::log!(
                 level,
                 "[el0] module {module_idx} isolated slot={slot} \
                  code=0x{:x}+{} state=0x{:x}+{} sp_top=0x{:x}",
@@ -1123,10 +1128,11 @@ pub mod el0 {
         let s = unsafe { info(slot) };
         s.built = false;
         if !s.stack.is_null() {
-            // SAFETY: the slab `alloc_isolated_pages` gave this slot,
-            // referenced by nothing once the module is out.
+            // SAFETY: the slab the state arena gave this slot, referenced by
+            // nothing once the module is out.
             unsafe {
-                crate::kernel::module::loader::free_isolated_pages(s.stack, STACK_SLAB_PAGES)
+                crate::kernel::mem::arena::STATE
+                    .free(s.stack, STACK_SLAB_PAGES * crate::kernel::mem::arena::PAGE)
             };
             s.stack = core::ptr::null_mut();
         }
@@ -1270,7 +1276,7 @@ pub mod el0 {
             .iter()
             .any(|&(rb, rz)| base >= rb && base + size <= rb + rz);
         if !grantable || base & (PAGE - 1) != 0 || size & (PAGE - 1) != 0 || size == 0 {
-            log::error!(
+            crate::error!(
                 "[el0] module {module_idx}: device window 0x{base:x}+{size} is not whole \
                  pages inside a grantable block — refusing"
             );
@@ -1284,7 +1290,7 @@ pub mod el0 {
             *entry = make_page_desc(va, ATTR_IDX_DEVICE, AP_EL0_RW, true, true);
             va += PAGE;
         }
-        log::info!("[el0] module {module_idx} device window 0x{base:x}+{size}");
+        crate::info!("[el0] module {module_idx} device window 0x{base:x}+{size}");
         true
     }
 
@@ -1321,12 +1327,14 @@ pub mod el0 {
                 info(slot).dev_gb = l1i;
             }
             if info(slot).dev_gb != l1i {
-                log::warn!("[el0] slot {slot}: device va 0x{va:x} in a second gigabyte — skipped");
+                crate::warn!(
+                    "[el0] slot {slot}: device va 0x{va:x} in a second gigabyte — skipped"
+                );
                 return None;
             }
             core::ptr::addr_of_mut!(tables(slot).dev_l2)
         } else {
-            log::warn!(
+            crate::warn!(
                 "[el0] slot {slot}: va 0x{va:x} above {} GB base — skipped",
                 kernel_base_gb()
             );
@@ -1371,7 +1379,7 @@ pub mod el0 {
         }
         if l3slot == usize::MAX {
             if used >= MAX_L3 {
-                log::warn!("[el0] slot {slot}: out of L3 tables mapping va 0x{va:x}");
+                crate::warn!("[el0] slot {slot}: out of L3 tables mapping va 0x{va:x}");
                 return None;
             }
             l3slot = used;
@@ -1481,12 +1489,14 @@ pub mod el0 {
                 // A workload's modules come and go by the thousand: their
                 // confirmations would flood the log a node reports on.
                 if crate::kernel::exec::scheduler::module_owner(module_idx).is_node() {
-                    log::info!(
+                    crate::info!(
                         "[el0] module {module_idx} el0 step ok outcome={outcome} step={n} \
                          (lower-EL SVC return confirms EL0 execution)"
                     );
                 } else {
-                    log::debug!("[el0] module {module_idx} el0 step ok outcome={outcome} step={n}");
+                    crate::debug!(
+                        "[el0] module {module_idx} el0 step ok outcome={outcome} step={n}"
+                    );
                 }
             }
             return outcome;
@@ -1496,11 +1506,11 @@ pub mod el0 {
         let far = core::ptr::read_volatile(core::ptr::addr_of!((*cb).fault_far));
         let elr = core::ptr::read_volatile(core::ptr::addr_of!((*cb).fault_elr));
         match fp {
-            2 => log::error!(
+            2 => crate::error!(
                 "[el0] module {module_idx} illegal SVC (ESR=0x{esr:016x}) at \
                  ELR=0x{elr:016x} — protection fault"
             ),
-            3 => log::error!(
+            3 => crate::error!(
                 "[el0] module {module_idx} forced out at ELR=0x{elr:016x}: ran past its \
                  {deadline_us} us deadline"
             ),
@@ -1510,7 +1520,7 @@ pub mod el0 {
                 let sp_top = info(slot).sp_top;
                 let stack_lo = sp_top.saturating_sub(EL0_STACK_BYTES);
                 let (d1, d2, d3) = walk_descriptors(slot, far);
-                log::error!(
+                crate::error!(
                     "[el0] module {module_idx} EL0 abort EC=0x{ec:02x} ESR=0x{esr:016x} \
                      FAR=0x{far:016x} ELR=0x{elr:016x} — protection fault \
                      [state=0x{state_base:x}+{state_size} heap=0x{heap_base:x}+{heap_size} \

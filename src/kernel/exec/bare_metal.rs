@@ -60,8 +60,7 @@ impl PendingBudget {
     /// The shared default: 100 polls.
     ///
     /// The wait *between* polls is the platform's — RP sleeps a
-    /// millisecond, BCM spins — so this is a poll count and not a duration
-    /// until `sleep_until` is the primitive on both.
+    /// millisecond, BCM spins — so this is a poll count and not a duration.
     pub const DEFAULT: Self = Self { max_polls: 100 };
 
     /// Whether a poll count has exhausted the budget.
@@ -77,12 +76,10 @@ impl Default for PendingBudget {
     }
 }
 
-// `portable_atomic`, not `core::sync::atomic`: ARMv6-M (Cortex-M0+, RP2040)
-// has no LDREX/STREX, so `core`'s `AtomicBool` offers no read-modify-write
-// there and `swap` does not exist. `portable_atomic` provides it over a
-// critical section on those parts and compiles to the native instruction on
-// ARMv8-M and AArch64 — the same source, honestly implemented per target.
-use portable_atomic::{AtomicBool, Ordering};
+// ARMv6-M (Cortex-M0+, RP2040) has no LDREX/STREX; `arch::atomic` supplies
+// `swap` there over a critical section and is the native instruction on
+// ARMv8-M and AArch64.
+use crate::arch::atomic::{AtomicBool, Ordering};
 
 /// A producer-set, consumer-cleared wake flag.
 ///
@@ -119,7 +116,7 @@ impl WakeLatch {
     ///
     /// `Release` pairs with `take`'s `Acquire`, so whatever the producer
     /// wrote before signalling is visible to the woken consumer. On ARMv6-M
-    /// the pairing is provided by `portable_atomic`'s critical section
+    /// the pairing is provided by `arch::atomic`'s critical section
     /// rather than by the barrier, which is stronger, not weaker.
     #[inline]
     pub fn signal(&self) {
@@ -147,10 +144,17 @@ impl Default for WakeLatch {
     }
 }
 
+/// [`wait_for_wake`] returned because its deadline passed. The wake reasons
+/// are bit flags: a deadline and an event can land in the same instant, and
+/// neither may be swallowed by the other.
+pub const WOKEN_DEADLINE: u32 = 1 << 0;
+/// [`wait_for_wake`] returned because the latch was set.
+pub const WOKEN_EVENT: u32 = 1 << 1;
+
 /// Wait until `deadline_us` or a wake, whichever comes first.
 ///
-/// Returns the `hal::WOKEN_*` flags: `WOKEN_EVENT` when the latch was set,
-/// `WOKEN_DEADLINE` when the deadline passed, and both when they coincide.
+/// Returns the wake flags: [`WOKEN_EVENT`] when the latch was set,
+/// [`WOKEN_DEADLINE`] when the deadline passed, and both when they coincide.
 ///
 /// `now` reads the monotonic clock and `wait` parks the core until *any*
 /// event (`WFE`). Both are injected so the ordering hazards this function
@@ -166,7 +170,6 @@ pub fn wait_for_wake(
     mut now: impl FnMut() -> u64,
     mut wait: impl FnMut(),
 ) -> u32 {
-    use crate::kernel::sys::hal::{WOKEN_DEADLINE, WOKEN_EVENT};
     loop {
         // Latch first: a wake that arrived while we were getting here must
         // be reported even if the deadline has also passed, or a busy

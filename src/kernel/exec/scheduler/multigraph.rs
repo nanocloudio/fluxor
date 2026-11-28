@@ -132,7 +132,7 @@ pub fn rebuild_resident_graph_index() {
                 // entry per owner slot and domain, which no set of live
                 // owners exceeds. Fail closed if it ever does.
                 if count >= table.len() && table.grow(count + 1).is_err() {
-                    log::error!(
+                    crate::error!(
                         "[multigraph] resident-graph index full ({}); module {idx} owner \
                          slot={} not indexed",
                         table.len(),
@@ -228,7 +228,7 @@ pub fn admit_resident_workloads_from_config() {
     let mut failed = false;
     for workload in workloads.iter() {
         if workload.blob.is_empty() {
-            log::error!("[multigraph] resident workload with an empty blob; rolling back");
+            crate::error!("[multigraph] resident workload with an empty blob; rolling back");
             failed = true;
             break;
         }
@@ -247,7 +247,7 @@ pub fn admit_resident_workloads_from_config() {
                     false,
                     crate::kernel::workload::endpoints::listed(workload.endpoints),
                 ) {
-                    log::error!(
+                    crate::error!(
                         "[multigraph] resident workload endpoints refused rc={rc}; rolling back"
                     );
                     failed = true;
@@ -259,7 +259,7 @@ pub fn admit_resident_workloads_from_config() {
                 set_owner_idle_safe(handle, workload.idle_safe);
             }
             Err(rc) => {
-                log::error!("[multigraph] resident workload admit failed rc={rc}; rolling back");
+                crate::error!("[multigraph] resident workload admit failed rc={rc}; rolling back");
                 failed = true;
                 break;
             }
@@ -277,14 +277,14 @@ pub fn admit_resident_workloads_from_config() {
                 });
             }
         }
-        log::error!(
+        crate::error!(
             "[multigraph] resident workload admission aborted; rolled back {admitted} workload(s) — \
              none active (single-graph boot)"
         );
         return;
     }
     if admitted > 0 {
-        log::info!("[multigraph] admitted {admitted} resident workload(s) from config");
+        crate::info!("[multigraph] admitted {admitted} resident workload(s) from config");
         rebuild_resident_graph_index();
     }
 }
@@ -439,7 +439,7 @@ pub(crate) fn log_pacer_line(
         return;
     };
     let tick = pass_count(domain);
-    log::info!(
+    crate::info!(
         "MON_GRAPH_PACER slot={slot} gen={generation} domain={domain} state={} stepped={} \
          tick={tick} transitions={transitions}",
         if busy { "busy" } else { "idle" },
@@ -497,7 +497,7 @@ pub fn deny_interrupt_mode_syscall(op: &'static str) -> bool {
     }
     // SAFETY: scheduler-thread read; module_idx already bounded.
     let domain = unsafe { SCHED.domain_id[module_idx] };
-    log::warn!(
+    crate::warn!(
         "MON_PERM_DENIED domain={domain} mod={module_idx} op={op} tick={tick}",
         tick = pass_count(domain as usize),
     );
@@ -1110,7 +1110,7 @@ pub fn arena_get() -> (*mut u8, u32) {
         match crate::kernel::mem::heap::committed_whole(cm) {
             Some((p, n)) => (p, n as u32),
             None => {
-                log::warn!(
+                crate::warn!(
                     "[heap] module {cm}: ARENA_GET on a heap that declared no raw arena use \
                      (`heap.raw_arena` / `[capacities] raw_arena`); no arena"
                 );

@@ -107,11 +107,27 @@ pub fn delay(cycles: u32) {
 
 /// Read PRIMASK. `true` means interrupts are currently masked.
 #[inline(always)]
-pub fn primask_is_active() -> bool {
+pub fn interrupts_masked() -> bool {
     let primask: u32;
     // SAFETY: reads an architected special register into a local.
     unsafe { asm!("mrs {}, PRIMASK", out(reg) primask, options(nomem, nostack, preserves_flags)) }
     primask & 1 == 1
+}
+
+/// PRIMASK, as the mask the barrier after a module call reads and clears.
+pub struct Primask;
+
+impl super::pic_barrier::InterruptMask for Primask {
+    #[inline(always)]
+    fn masked(&self) -> bool {
+        interrupts_masked()
+    }
+    #[inline(always)]
+    fn unmask(&self) {
+        // SAFETY: the barrier unmasks only after a module call, which the
+        // step loop makes with interrupts enabled.
+        unsafe { enable_interrupts() }
+    }
 }
 
 /// Whether the core runs an exception handler (`IPSR` names an exception)
@@ -156,7 +172,7 @@ pub unsafe fn disable_interrupts() {
 /// where an unconditional `cpsie i` would silently open the outer section.
 #[inline]
 pub fn interrupt_free<R>(f: impl FnOnce() -> R) -> R {
-    let was_active = primask_is_active();
+    let was_active = interrupts_masked();
     // SAFETY: the matching restore below is unconditional — `f` cannot
     // return early without passing through it, and a panic in a no_std
     // kernel does not unwind.

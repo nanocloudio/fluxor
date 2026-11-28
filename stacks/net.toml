@@ -2,22 +2,6 @@
 name = "net"
 
 [[variant]]
-match = { board = "qemu-virt", phy = "ethernet", nic = "virtio" }
-# A NIC and the IP stack exchange frames in both directions, which the
-# scheduler sees as a cycle. Without this the graph is rejected at
-# `prepare_graph` and the board boots with no network — silently, since
-# the netconsole that would have reported it is on that network.
-accept_cycles = true
-modules = [
-  { name = "virtio_net" },
-  { name = "ip", params = { use_dhcp = "user:use_dhcp|1", static_ip = "user:static_ip|0", static_netmask = "user:static_netmask|0", static_gateway = "user:static_gateway|0", trace_sample_permille = "user:trace_sample_permille|host:observability.sample_permille" } },
-]
-wiring = [
-  "virtio_net.frames_rx -> ip.frames_rx",
-  "ip.frames_tx -> virtio_net.frames_tx",
-]
-
-[[variant]]
 match = { board = "qemu-uefi-arm64", phy = "ethernet", nic = "virtio" }
 # A NIC and the IP stack exchange frames in both directions, which the
 # scheduler sees as a cycle. Without this the graph is rejected at

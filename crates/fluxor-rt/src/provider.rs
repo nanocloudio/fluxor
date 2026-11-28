@@ -204,12 +204,13 @@ pub unsafe fn dev_event_poll(sys: &SyscallTable, handle: i32) -> i32 {
 }
 
 /// Bind an event to a hardware IRQ (kernel primitive BIND_IRQ, opcode `event::BIND_IRQ`).
-/// `irq`: GIC interrupt number. `ack`: how the kernel quiets the device
-/// behind the line before it signals (`abi::kernel_abi::event::ack`).
-pub unsafe fn dev_irq_bind(sys: &SyscallTable, event_handle: i32, irq: u32, ack: u8) -> i32 {
+/// `irq`: GIC interrupt number. `line`: how the line behaves
+/// (`abi::kernel_abi::event::line`); binding the same event and line again
+/// re-arms a level line.
+pub unsafe fn dev_irq_bind(sys: &SyscallTable, event_handle: i32, irq: u32, line: u8) -> i32 {
     let mut arg = [0u8; 5];
     arg[0..4].copy_from_slice(&irq.to_le_bytes());
-    arg[4] = ack;
+    arg[4] = line;
     (sys.provider_call)(
         event_handle,
         abi::registry::event::BIND_IRQ,

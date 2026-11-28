@@ -24,6 +24,12 @@ baud = 115200
 [hardware.xosc]
 hz = 12000000
 
+# The console's reset interface reboots the board on a host's request (into
+# BOOTSEL, or to flash) with no further check: the development posture
+# picotool's `load -f` against a running board needs.
+[console]
+bootsel_reset = "open"
+
 [gpio]
 reserved_pins = []
 

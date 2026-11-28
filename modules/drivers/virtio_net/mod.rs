@@ -63,6 +63,8 @@ const QUEUE_ALIGN_REG: usize = 0x03c;
 const QUEUE_PFN: usize = 0x040;
 const QUEUE_READY: usize = 0x044;
 const QUEUE_NOTIFY: usize = 0x050;
+const INTERRUPT_STATUS: usize = 0x060;
+const INTERRUPT_ACK: usize = 0x064;
 const STATUS_REG: usize = 0x070;
 const QUEUE_DESC_LOW: usize = 0x080;
 const QUEUE_DESC_HIGH: usize = 0x084;
@@ -136,8 +138,9 @@ struct VirtioNetState {
     rx_bufs_ptr: usize,
     tx_buf_ptr: usize,
     step_count: u32,
-    // Interrupt-driven RX event (bound to virtio SPI via IRQ_BIND)
+    // Interrupt-driven RX event, bound to the transport's level line.
     irq_event: i32,
+    irq_line: u32,
 }
 
 // ============================================================================
@@ -614,18 +617,18 @@ pub unsafe extern "C" fn module_new(
         let sys = &*s.syscalls;
 
         // Create an event and bind it to the transport's IRQ: QEMU virt's
-        // transport `i` raises SPI 16 + `i` (GIC INTID 48 + `i`). The kernel's
-        // ISR acknowledges the transport it knows behind that line and
-        // signals this event.
+        // transport `i` raises SPI 16 + `i` (GIC INTID 48 + `i`), a level
+        // line the kernel masks as it signals the event; the step
+        // acknowledges the transport and re-arms it.
         s.irq_event = dev_event_create(sys);
         if s.irq_event >= 0 {
             let transport = (s.device_base - VIRTIO_MMIO_BASE) / VIRTIO_MMIO_STRIDE;
-            let intid = VIRTIO_MMIO_FIRST_INTID + transport as u32;
+            s.irq_line = VIRTIO_MMIO_FIRST_INTID + transport as u32;
             dev_irq_bind(
                 sys,
                 s.irq_event,
-                intid,
-                abi::kernel_abi::event::ack::VIRTIO_MMIO,
+                s.irq_line,
+                abi::kernel_abi::event::line::LEVEL,
             );
         }
 
@@ -643,9 +646,25 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut VirtioNetState);
     s.step_count = s.step_count.wrapping_add(1);
 
-    // No per-step read of the interrupt status: the rings are polled in memory,
-    // and the kernel acknowledges the interrupt it is bound to. Every register
-    // access is an exit to the device's emulator, which may be busy.
+    // The rings are polled in memory; the interrupt status is read only when
+    // the line fired, since every register access is an exit to the device's
+    // emulator, which may be busy. The kernel masked the line as it signalled
+    // the event: acknowledge the transport, then re-arm the line.
+    if s.irq_event >= 0 {
+        let sys = &*s.syscalls;
+        if dev_event_poll(sys, s.irq_event) > 0 {
+            let isr = mmio_read(s.device_base, INTERRUPT_STATUS);
+            if isr != 0 {
+                mmio_write(s.device_base, INTERRUPT_ACK, isr);
+            }
+            dev_irq_bind(
+                sys,
+                s.irq_event,
+                s.irq_line,
+                abi::kernel_abi::event::line::LEVEL,
+            );
+        }
+    }
 
     // Send MAC announcement once after init; that step reports Ready.
     let mut ready = false;

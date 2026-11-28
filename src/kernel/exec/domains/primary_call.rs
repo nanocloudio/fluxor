@@ -27,8 +27,8 @@
 //! Pure atomics and a cell per slot, with the platform's waits and the
 //! scheduler's context passed in, so a host test runs both sides on threads.
 
+use crate::arch::atomic::{AtomicI32, AtomicU32, Ordering};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use super::quiesce::MAX_CORES;
 

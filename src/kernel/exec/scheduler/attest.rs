@@ -41,11 +41,11 @@
 //!   (`live::instantiate_pic`), goes through `instantiate_one_module`, which
 //!   validates before any export of the module runs, and `start_new`
 //!   validates again before its init.
-//! - A workload's code pack is admitted through `code_pack::admitted_with`,
+//! - A workload's code pack is admitted through `code_region::admitted_with`,
 //!   which validates every pack module before its region is sealed
 //!   executable.
 //! - What else reads a listed blob reads bytes, never code: this record and
-//!   the node's module digests (`code_pack::node_digests`) hash the table
+//!   the node's module digests (`code_region::node_digests`) hash the table
 //!   entry; the hints pass (`collect_one_module_hints`) validates before it
 //!   reads the manifest; an add's grant pre-check (`live::module_grants`)
 //!   reads manifest fields only. Those reads stay inside the entry's footprint, which the table's

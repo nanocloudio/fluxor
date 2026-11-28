@@ -43,6 +43,12 @@ hz = 12000000
 [hardware.flash]
 size = "0x400000"
 
+# The console's reset interface reboots the board on a host's request (into
+# BOOTSEL, or to flash) with no further check: the development posture
+# picotool's `load -f` against a running board needs.
+[console]
+bootsel_reset = "open"
+
 [gpio]
 # QFN-60 package: GPIO 0-29 only (silicon pin tables are QFN-80).
 max_pin = 29

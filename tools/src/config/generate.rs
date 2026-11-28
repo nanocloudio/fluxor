@@ -661,9 +661,10 @@ fn generate_config_impl(
         },
     )?;
     let node_claims = instance_claims_of(
-        module_names.iter().zip(&module_entries).map(|(n, e)| {
-            (n.as_str(), e.name_hash, e.params.as_slice())
-        }),
+        module_names
+            .iter()
+            .zip(&module_entries)
+            .map(|(n, e)| (n.as_str(), e.name_hash, e.params.as_slice())),
         modules_ref.as_array().map(Vec::as_slice).unwrap_or(&[]),
         &manifests,
         r,
@@ -1031,6 +1032,9 @@ fn generate_config_impl(
     let rp_target = runtime_owned
         .as_deref()
         .is_some_and(|r| r == "rp2040" || r == "rp2350");
+    if rp_target {
+        check_spi_buses_declared(config, r)?;
+    }
     let hardware = if rp_target {
         Some(hw_section.as_slice())
     } else if hw_section.len() > HARDWARE_HEADER_LEN {
@@ -1048,8 +1052,7 @@ fn generate_config_impl(
     let workload_blobs: Vec<(bool, Vec<u8>, Vec<u8>)> = workloads
         .iter()
         .map(|w| {
-            crate::add_subgraph::encode_workload(w)
-                .map(|b| (w.idle_safe, w.endpoints.concat(), b))
+            crate::add_subgraph::encode_workload(w).map(|b| (w.idle_safe, w.endpoints.concat(), b))
         })
         .collect::<std::result::Result<_, String>>()
         .map_err(Error::Config)?;
@@ -1091,18 +1094,22 @@ fn generate_config_impl(
     // A lane is never split across cores.
     let crossings = crate::capacity::crossing_count(
         &smp,
-        composition.edges.iter().filter(|e| !is_lane_edge(e)).map(|e| {
-            let domain = |end: graph::Endpoint| {
-                end.new_index()
-                    .and_then(|i| composition.modules.get(i))
-                    .map(|m| m.domain)
-            };
-            (
-                domain(e.from),
-                domain(e.to),
-                e.class == graph::EdgeClass::CrossCore,
-            )
-        }),
+        composition
+            .edges
+            .iter()
+            .filter(|e| !is_lane_edge(e))
+            .map(|e| {
+                let domain = |end: graph::Endpoint| {
+                    end.new_index()
+                        .and_then(|i| composition.modules.get(i))
+                        .map(|m| m.domain)
+                };
+                (
+                    domain(e.from),
+                    domain(e.to),
+                    e.class == graph::EdgeClass::CrossCore,
+                )
+            }),
     );
     let shape = crate::capacity::GraphShape {
         modules: composition.modules.len() as u64,
@@ -1605,7 +1612,9 @@ fn declared_demand(demand: &[InstanceDemand]) -> Result<Vec<(&'static str, u16, 
         })?;
         match crate::capacity::module_pool_contract(pool) {
             Some(contract) => {
-                println!("Declared demand: {pool} {n}, served by the graph's `{contract}` providers")
+                println!(
+                    "Declared demand: {pool} {n}, served by the graph's `{contract}` providers"
+                )
             }
             None => println!("Declared demand: {pool} {n}"),
         }
@@ -1954,7 +1963,11 @@ fn place(
 /// `cycle` (each module with the contract its predecessor calls it
 /// through), closed by `via`, the contract its last module calls the first
 /// through.
-fn construction_cycle(names: &[String], cycle: &[(usize, &'static str)], via: &'static str) -> String {
+fn construction_cycle(
+    names: &[String],
+    cycle: &[(usize, &'static str)],
+    via: &'static str,
+) -> String {
     let mut steps: Vec<String> = Vec::new();
     for (k, &(m, _)) in cycle.iter().enumerate() {
         let contract = cycle.get(k + 1).map_or(via, |&(_, c)| c);
@@ -1994,6 +2007,32 @@ fn bound_param_value(entry: &Value, param: &str, r: &ModuleResolver) -> Result<B
         return Ok(BoundParam::NoSchema);
     };
     Ok(bound_param_in(entry, &ps, param))
+}
+
+/// On RP the kernel brings up only the SPI buses `hardware: spi:` declares
+/// (pins and clock are the graph's or the board's, never a default): a
+/// module whose `spi_bus` (set, or its schema default) names a bus the graph
+/// does not declare would find it absent at run time, so the graph is
+/// refused here, naming the module and the bus.
+fn check_spi_buses_declared(config: &Value, r: &ModuleResolver) -> Result<()> {
+    let declared: Vec<u64> = config["hardware"]["spi"]
+        .as_array()
+        .map(|a| a.iter().map(|s| s["bus"].as_u64().unwrap_or(0)).collect())
+        .unwrap_or_default();
+    for entry in config["modules"].as_array().into_iter().flatten() {
+        let BoundParam::Value(bus) = bound_param_value(entry, "spi_bus", r)? else {
+            continue;
+        };
+        if !declared.contains(&u64::from(bus)) {
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("?");
+            return Err(Error::Config(format!(
+                "module `{name}` uses SPI bus {bus} (`spi_bus`), which the graph's \
+                 `hardware: spi:` does not declare: declare it with its pins, e.g. \
+                 `hardware: {{ spi: [{{ bus: {bus}, sck: …, mosi: …, miso: … }}] }}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// [`bound_param_value`] against a schema at hand.
@@ -2699,12 +2738,8 @@ fn workload_edges(
             (WireEnd::Module(f, fp, _), WireEnd::Module(t, tp, ctrl)) => {
                 (local(f), fp, local(t), tp, ctrl)
             }
-            (WireEnd::Net(n), WireEnd::Module(t, tp, ctrl)) => {
-                (lane(t, n)?, 0, local(t), tp, ctrl)
-            }
-            (WireEnd::Module(f, fp, _), WireEnd::Net(n)) => {
-                (local(f), fp, lane(f, n)?, 0, false)
-            }
+            (WireEnd::Net(n), WireEnd::Module(t, tp, ctrl)) => (lane(t, n)?, 0, local(t), tp, ctrl),
+            (WireEnd::Module(f, fp, _), WireEnd::Net(n)) => (local(f), fp, lane(f, n)?, 0, false),
             (WireEnd::Net(_), WireEnd::Net(_)) => {
                 return Err(at(
                     "the node's network connects to a module of the workload, not to itself".into(),
@@ -2775,13 +2810,15 @@ fn owner_key_lanes(
         if seal != "owner" {
             continue;
         }
-        let (_, _, port) = resolve_port_spec(&format!("{name}.seal_in"), false, manifests, local_names)
-            .map_err(|why| {
-                Error::Config(format!(
-                    "workload {pi}: `{name}` keeps its records under its owner's key, and \
+        let (_, _, port) =
+            resolve_port_spec(&format!("{name}.seal_in"), false, manifests, local_names).map_err(
+                |why| {
+                    Error::Config(format!(
+                        "workload {pi}: `{name}` keeps its records under its owner's key, and \
                      its build has no `seal_in` port to take the key on: {why}"
-                ))
-            })?;
+                    ))
+                },
+            )?;
         let Some(k) = (0..=7u8).rev().find(|k| !held.contains(k)) else {
             return Err(Error::Config(format!(
                 "workload {pi}: more vaults kept under their owner's key than the creator's \

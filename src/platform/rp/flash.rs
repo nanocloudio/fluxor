@@ -182,7 +182,7 @@ pub mod store {
 
             let version = *STORE_XIP.add(4);
             if version != flash_layout::PARAM_STORE_VERSION {
-                log::warn!("[flash_store] unknown version {version}");
+                crate::warn!("[flash_store] unknown version {version}");
                 return;
             }
 
@@ -203,7 +203,7 @@ pub mod store {
                 let value_len = *sector.add(off + 3) as usize;
 
                 if off + ENTRY_HEADER_SIZE + value_len > SECTOR_SIZE {
-                    log::warn!("[flash_store] truncated entry at offset {off}");
+                    crate::warn!("[flash_store] truncated entry at offset {off}");
                     break;
                 }
 
@@ -237,7 +237,7 @@ pub mod store {
                 (*p).count
             };
             if count > 0 {
-                log::info!(
+                crate::info!(
                     "[flash_store] {} active overrides, free={}",
                     count,
                     SECTOR_SIZE - FREE_OFFSET
@@ -283,7 +283,7 @@ pub mod store {
 
         // Allocate from arena
         if OVERRIDE_ARENA_OFFSET + len > OVERRIDE_ARENA_SIZE {
-            log::warn!("[flash_store] override arena full, dropping override");
+            crate::warn!("[flash_store] override arena full, dropping override");
             return;
         }
         let dest = (&raw mut OVERRIDE_ARENA)
@@ -402,7 +402,7 @@ pub mod store {
         false
     }
 
-    use crate::platform::rp_bootrom as bootrom;
+    use crate::platform::rp::bootrom;
 
     /// Erase a 4KB sector. Validates the offset is sector-aligned and falls
     /// within a known writable region (`is_writable_sector`).
@@ -512,7 +512,7 @@ pub mod store {
     #[inline(never)]
     unsafe fn detached(flushes_cache: bool, op: &mut dyn FnMut()) -> Result<(), i32> {
         use crate::kernel::sys::errno;
-        use crate::platform::rp_dma::{quiesce_flash_readers, QUIESCE_LIMIT};
+        use crate::platform::rp::dma::{quiesce_flash_readers, QUIESCE_LIMIT};
 
         // An interrupt handler would wait on a pass.
         if crate::arch::cortex_m::in_handler_mode() {
@@ -533,9 +533,9 @@ pub mod store {
             return if rc == 0 { Ok(()) } else { Err(rc) };
         }
         let outcome = crate::arch::cortex_m::interrupt_free(|| {
-            let started = crate::platform::rp_timer::alarm::now_raw_lo();
+            let started = crate::platform::rp::timer::alarm::now_raw_lo();
             #[cfg(feature = "smp")]
-            let parked = match crate::platform::rp_core1::park_for_xip_detach() {
+            let parked = match crate::platform::rp::core1::park_for_xip_detach() {
                 Ok(parked) => parked,
                 Err(_) => return Err(Refusal::OtherCore),
             };
@@ -548,7 +548,7 @@ pub mod store {
                 // go back to fill first, so none is sent twice. The lists
                 // read RAM, so nothing above waited on them.
                 if flushes_cache {
-                    crate::platform::rp_providers::dma_lists_disarm_all();
+                    crate::platform::rp::providers::dma_lists_disarm_all();
                 }
                 op();
                 Ok(())
@@ -557,23 +557,23 @@ pub mod store {
             };
             #[cfg(feature = "smp")]
             if parked {
-                crate::platform::rp_core1::release_after_xip_detach();
+                crate::platform::rp::core1::release_after_xip_detach();
             }
-            let took = crate::platform::rp_timer::alarm::now_raw_lo().wrapping_sub(started);
-            crate::platform::rp_step_guard::rp_step_guard_defer(took);
+            let took = crate::platform::rp::timer::alarm::now_raw_lo().wrapping_sub(started);
+            crate::platform::rp::step_guard::rp_step_guard_defer(took);
             if r.is_ok() && flushes_cache {
-                crate::platform::rp_step_guard::xip_cache_flushed();
+                crate::platform::rp::step_guard::xip_cache_flushed();
             }
             r
         });
         outcome.map_err(|why| {
             match why {
                 #[cfg(feature = "smp")]
-                Refusal::OtherCore => log::warn!(
+                Refusal::OtherCore => crate::warn!(
                     "[flash] core 1 did not park within its step deadline; XIP detach refused"
                 ),
                 Refusal::DmaReader => {
-                    log::warn!("[flash] a DMA channel is still reading flash; XIP detach refused")
+                    crate::warn!("[flash] a DMA channel is still reading flash; XIP detach refused")
                 }
             }
             errno::EBUSY
@@ -617,7 +617,7 @@ pub mod store {
         // RP2350 reads it from BOOTRAM. Either way it happens first.
         let boot2_fn = unsafe { copy_boot2(&mut boot2) };
 
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::atomic::compiler_fence(crate::arch::atomic::Ordering::SeqCst);
 
         // SAFETY: every pointer here was resolved before flash was
         // disconnected, and this function is in RAM (`.data.ram_func`), so it
@@ -654,7 +654,7 @@ pub mod store {
         // SAFETY: as `flash_erase_sector`.
         let boot2_fn = unsafe { copy_boot2(&mut boot2) };
 
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::atomic::compiler_fence(crate::arch::atomic::Ordering::SeqCst);
 
         // SAFETY: as `flash_erase_sector`; `data` is a caller-validated
         // PAGE_SIZE buffer in SRAM, which it must be — it cannot be in flash.
@@ -693,9 +693,9 @@ pub mod xip_lock {
     //! interrupts disabled, release. The QSPI CS read technique follows the
     //! same approach as the pico-sdk.
 
+    use crate::arch::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
     use crate::kernel::exec::scheduler::{ModuleId, MAX_MODULES, NO_MODULE};
     use crate::kernel::sys::errno;
-    use portable_atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 
     /// Maximum number of lockable resources.
     const MAX_RESOURCES: usize = 4;
@@ -924,7 +924,7 @@ pub mod xip_lock {
 #[cfg(feature = "chip-rp2040")]
 pub mod unique_id {
     use crate::platform::chip;
-    use crate::platform::rp_bootrom as bootrom;
+    use crate::platform::rp::bootrom;
 
     const ID_BYTES: usize = 8;
     /// Command, dummy bytes, then the ID: one byte in for every byte out.
@@ -940,7 +940,7 @@ pub mod unique_id {
     /// Call before anything else can be reading flash through DMA or the
     /// second core: once at boot, before the device stack and the graph.
     pub fn read() -> Option<u64> {
-        use crate::platform::rp_dma::{quiesce_flash_readers, QUIESCE_LIMIT};
+        use crate::platform::rp::dma::{quiesce_flash_readers, QUIESCE_LIMIT};
 
         let rom = bootrom::FlashRom::resolve()?;
         let mut rx = [0u8; FRAME];
@@ -979,7 +979,7 @@ pub mod unique_id {
         // SAFETY: boot2 is copied out of flash before flash goes away.
         let boot2_fn = unsafe { super::store::copy_boot2(&mut boot2) };
 
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        crate::arch::atomic::compiler_fence(crate::arch::atomic::Ordering::SeqCst);
 
         let dr0 = chip::FLASH_UID_SSI_DR0_ADDR as *mut u32;
         let sr = chip::FLASH_UID_SSI_SR_ADDR as *const u32;

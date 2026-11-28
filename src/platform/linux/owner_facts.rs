@@ -49,7 +49,7 @@ impl OwnerFactsWriter {
         }
         let n = crate::kernel::workload::owner_plan::owners_answer(&mut self.buf);
         let Ok(n) = usize::try_from(n) else {
-            log::warn!("[owner] owner facts read failed: {n}");
+            crate::warn!("[owner] owner facts read failed: {n}");
             return;
         };
         if self.last == self.buf[..n] {
@@ -66,7 +66,7 @@ impl OwnerFactsWriter {
             Err(e) => {
                 // Non-fatal: the runtime keeps stepping when the volume
                 // misbehaves; the next change retries.
-                log::warn!(
+                crate::warn!(
                     "[owner] owner facts write to {} failed: {e}",
                     self.path.display()
                 );

@@ -217,14 +217,14 @@ fn domain_bit(domain_id: u8) -> u32 {
 /// node graph, which lives on domain 0).
 #[inline]
 fn quiesce_peers() -> bool {
-    crate::kernel::sys::hal::smp_quiesce_peers()
+    crate::kernel::exec::domains::quiesce_peers()
 }
 
 /// Release a quiesce taken by [`quiesce_peers`]. No-op when `parked` is false.
 #[inline]
 fn release_peers(parked: bool) {
     if parked {
-        crate::kernel::sys::hal::smp_release_peers();
+        crate::kernel::exec::domains::release_quiesce();
     }
 }
 
@@ -398,7 +398,7 @@ pub fn free_owner(handle: OwnerHandle) -> Result<(), FreeError> {
     // owner runs any more (its modules are unspliced, their handles and
     // provider layers released), and a module whose state is quarantined
     // for a lend keeps only that state.
-    crate::kernel::workload::code_pack::release_owner(handle.slot);
+    crate::kernel::module::code_region::release_owner(handle.slot);
     // Drop the freed owner from the resident-graph index. A later slot reuse
     // bumps the generation, so its pacer instance resets and the re-added
     // entry is re-primed.

@@ -18,19 +18,13 @@
 //! Two quiesces exist ([`STRUCTURAL`], [`STEP`]); they differ only in where
 //! a core looks for the request.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 /// Cores a quiesce covers: the scheduler's `MAX_DOMAINS`, since no target
 /// runs more domain loops than domains.
 pub const MAX_CORES: usize = 4;
 
-/// How a core parks: called with the generation word, the core's parked
-/// word and the generation in flight, it stores the generation into the
-/// parked word (which is what tells the primary the core is parked) and
-/// returns once the generation word has moved. A platform whose parked core
-/// must not fetch from a memory the primary is about to take away supplies a
-/// wait that stores and waits from RAM.
-pub type ParkWait = fn(generation_word: &AtomicU32, parked_word: &AtomicU32, generation: u32);
+pub use crate::kernel::sys::hal::ParkWait;
 
 /// One quiesce: its generation, the cores in their loops, and where each
 /// last parked.

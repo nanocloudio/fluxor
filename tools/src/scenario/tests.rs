@@ -973,7 +973,6 @@ components:
         // A board resolves to its silicon's runtime; the board id itself is
         // NOT a legal `hardware_targets` token.
         assert_eq!(aliases("pi5"), vec!["bcm2712".to_string()]);
-        assert_eq!(aliases("qemu-virt"), vec!["bcm2712".to_string()]);
         assert_eq!(aliases("pico2w"), vec!["rp2350".to_string()]);
         assert_eq!(aliases("wasm"), vec!["wasm".to_string()]);
         // Unknown target → empty (no aliases means strict

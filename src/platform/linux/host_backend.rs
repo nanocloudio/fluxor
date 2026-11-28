@@ -550,11 +550,11 @@ fn read_in_root(root: &str, rel: &core::ffi::CStr) -> Result<Vec<u8>, i32> {
     // whatever its size claimed when it was opened.
     let mut bytes = Vec::new();
     if let Err(e) = file.take(USER_DB_MAX + 1).read_to_end(&mut bytes) {
-        log::warn!("[host_process] {root}/{what} cannot be read ({e}); user resolution refused");
+        crate::warn!("[host_process] {root}/{what} cannot be read ({e}); user resolution refused");
         return Err(-e.raw_os_error().unwrap_or(libc::EIO));
     }
     if bytes.len() as u64 > USER_DB_MAX {
-        log::warn!(
+        crate::warn!(
             "[host_process] {root}/{what} is larger than {USER_DB_MAX} bytes; user resolution \
              refused rather than read in part"
         );
@@ -579,7 +579,7 @@ fn user_db_lines<'a>(root: &str, what: &str, bytes: &'a [u8]) -> Vec<&'a str> {
         })
         .collect();
     if skipped > 0 {
-        log::warn!("[host_process] {root}/{what}: {skipped} line(s) that are not UTF-8 skipped");
+        crate::warn!("[host_process] {root}/{what}: {skipped} line(s) that are not UTF-8 skipped");
     }
     lines
 }

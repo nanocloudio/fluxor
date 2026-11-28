@@ -7,8 +7,8 @@
 // uses: `boot_nvme`, the first NVMe controller, and `scratch_nvme`, the second,
 // which a test may write to without touching the disk it booted from.
 
-use fluxor::arch::aarch64::mmio;
-use fluxor::kernel::sys::errno;
+use crate::arch::aarch64::mmio;
+use crate::kernel::sys::errno;
 
 const MAX_DEVICES: usize = 32;
 const MAX_BUSES: usize = 16;
@@ -260,7 +260,7 @@ pub fn bind(selector: &[u8]) -> i32 {
         CFG_COMMAND,
         command | CMD_MEMORY | CMD_BUS_MASTER,
     );
-    log::info!(
+    crate::info!(
         "[pcie_device] bound '{selector}' {:02x}:{:02x}.{:x} vid={:04x} did={:04x}",
         d.bus,
         d.dev,
@@ -380,10 +380,10 @@ fn reachable(address: u64, len: u64) -> Option<u64> {
             None => {
                 let slot = aliased.iter().position(|&g| g == u64::MAX)?;
                 aliased[slot] = gb;
-                fluxor::arch::aarch64::boot_mmu::alias_gb(
+                crate::arch::aarch64::boot_mmu::alias_gb(
                     511 - slot,
                     gb,
-                    fluxor::arch::aarch64::boot_mmu::Kind::Device,
+                    crate::arch::aarch64::boot_mmu::Kind::Device,
                 );
                 slot
             }

@@ -1,9 +1,18 @@
-//! The shared domain loop's view of an AArch64 machine: how a core names
-//! itself, waits, wakes the others, parks, counts time and keeps its tick.
-//! Every AArch64 bare-metal platform hands these to
-//! `kernel::exec::domains::Platform`.
+//! The other cores of an AArch64 machine: bringing them up, and the shared
+//! domain loop's view of them (how a core names itself, waits, wakes the
+//! others, parks, counts time and keeps its tick), which every AArch64
+//! bare-metal platform hands to the HAL's `Smp` table.
+//!
+//! Bring-up is one path for every machine: PSCI `CPU_ON` drops a core at
+//! [`trampoline`] with its MMU off and its number in `x0`; the trampoline
+//! drops it to EL1 (`drop_to_el1`, as the boot core's `_start` does),
+//! installs the boot core's translation (so the core takes part in
+//! inner-shareable coherency and sees the kernel's statics as the others
+//! do), opens FP/SIMD, puts it on its own stack above an unmapped guard page
+//! and calls the platform's entry with its number. The platform supplies
+//! only each core's MPIDR, from its device tree, ACPI tables or board data.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 use super::{cpu, exception, timer};
 
@@ -57,4 +66,197 @@ pub fn interrupts(core_id: usize) -> u32 {
 pub fn set_tick(core_id: usize, period_us: u32) {
     let slot = core_id.min(exception::NEXT_DEADLINE_TICKS.len() - 1);
     exception::NEXT_DEADLINE_TICKS[slot].store(timer::us_to_ticks(period_us), Ordering::Relaxed);
+}
+
+// ── Bring-up ─────────────────────────────────────────────────────────────
+
+/// Cores beyond the boot core a kernel brings up.
+pub const MAX_SECONDARIES: usize = 3;
+/// The unmapped page below every secondary's stack.
+pub const GUARD_BYTES: usize = 4096;
+/// A secondary's stack: the boot stack's size, because a module in a
+/// secondary domain runs the same deep call chains (a TLS handshake nests
+/// several P-256 frames under its record and key-schedule frames).
+pub const STACK_BYTES: usize = 1024 * 1024;
+const SLAB_BYTES: usize = GUARD_BYTES + STACK_BYTES;
+
+#[repr(C, align(4096))]
+struct Slab {
+    guard: [u8; GUARD_BYTES],
+    stack: [u8; STACK_BYTES],
+}
+
+const _: () = assert!(core::mem::size_of::<Slab>() == SLAB_BYTES);
+
+#[repr(C, align(4096))]
+struct Slabs([Slab; MAX_SECONDARIES]);
+
+static mut STACKS: Slabs = Slabs(
+    [const {
+        Slab {
+            guard: [0; GUARD_BYTES],
+            stack: [0; STACK_BYTES],
+        }
+    }; MAX_SECONDARIES],
+);
+
+/// What each secondary runs once it is up, by number (slot 0 unused).
+static mut ENTRY: [Option<fn(usize) -> !>; MAX_SECONDARIES + 1] = [None; MAX_SECONDARIES + 1];
+/// Set by each secondary as it reaches the kernel.
+static ONLINE: [AtomicU32; MAX_SECONDARIES + 1] =
+    [const { AtomicU32::new(0) }; MAX_SECONDARIES + 1];
+
+/// Whether secondary `n` (1-based) came up.
+pub fn online(n: usize) -> bool {
+    (1..=MAX_SECONDARIES).contains(&n) && ONLINE[n].load(Ordering::Acquire) != 0
+}
+
+/// The guard page under each secondary's stack, for the boot page tables
+/// and every isolated module's table to leave unmapped.
+pub fn guards() -> [u64; MAX_SECONDARIES] {
+    let base = core::ptr::addr_of!(STACKS) as u64;
+    core::array::from_fn(|i| base + (i * SLAB_BYTES) as u64)
+}
+
+/// Which secondary's guard page `addr` is in (1-based).
+pub fn guard_core(addr: u64) -> Option<usize> {
+    guards()
+        .iter()
+        .position(|&g| addr >= g && addr < g + GUARD_BYTES as u64)
+        .map(|i| i + 1)
+}
+
+/// Why a secondary did not come up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+    /// `n` is not a secondary this kernel brings up, or is up already.
+    NoSlot,
+    /// PSCI refused `CPU_ON` with this return code.
+    Refused(i32),
+    /// The core was started but did not reach the kernel in time.
+    Silent,
+}
+
+/// Start secondary `n` (1..=[`MAX_SECONDARIES`]), the core `mpidr` names,
+/// into `entry(n)` on its own stack, and wait up to `wait_us` for it to
+/// reach the kernel.
+///
+/// # Safety
+/// The boot core, after its MMU, interrupt controller and timer are up and
+/// `boot_mmu`'s secondary translation is captured; once per `n`.
+pub unsafe fn start(
+    n: usize,
+    mpidr: u64,
+    entry: fn(usize) -> !,
+    wait_us: u64,
+) -> Result<(), StartError> {
+    if !(1..=MAX_SECONDARIES).contains(&n) || online(n) {
+        return Err(StartError::NoSlot);
+    }
+    // SAFETY: the boot core alone writes the slot, before the core it names
+    // is started; the barrier below publishes it.
+    unsafe { ENTRY[n] = Some(entry) };
+    // Not `nomem`: the barrier must also keep the compiler from moving the
+    // store past it.
+    // SAFETY: an architectural barrier.
+    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    // SAFETY: the trampoline is cold-core entry code; the slot is published.
+    let rc = unsafe { super::psci::cpu_on(mpidr, trampoline as usize as u64, n as u64) };
+    if rc != 0 {
+        return Err(StartError::Refused(rc));
+    }
+    let ticks = wait_us * super::timer::timer_freq() / 1_000_000;
+    let until = super::timer::read_timer_count_64() + ticks;
+    while !online(n) && super::timer::read_timer_count_64() < until {
+        core::hint::spin_loop();
+    }
+    if online(n) {
+        Ok(())
+    } else {
+        Err(StartError::Silent)
+    }
+}
+
+/// Where PSCI drops a secondary: MMU off, `x0` its number, at the level the
+/// firmware hands cores over at.
+#[unsafe(naked)]
+unsafe extern "C" fn trampoline() -> ! {
+    core::arch::naked_asm!(
+        "mov x19, x0",
+        crate::drop_to_el1!("x9", "x10", "2f"),
+        "2:",
+        // Clear any residual EL1 MMU and cache state before installing the
+        // boot core's.
+        "mrs x9, sctlr_el1",
+        "bic x9, x9, #(1 << 0)",
+        "bic x9, x9, #(1 << 2)",
+        "bic x9, x9, #(1 << 12)",
+        "msr sctlr_el1, x9",
+        "isb",
+        "ic iallu",
+        "tlbi vmalle1",
+        "dsb sy",
+        "isb",
+        "ldr x1, ={mair}",
+        "ldr x1, [x1]",
+        "msr mair_el1, x1",
+        "ldr x1, ={tcr}",
+        "ldr x1, [x1]",
+        "msr tcr_el1, x1",
+        "ldr x1, ={ttbr}",
+        "ldr x1, [x1]",
+        "msr ttbr0_el1, x1",
+        "dsb ish",
+        "isb",
+        "mrs x1, sctlr_el1",
+        "bic x1, x1, #(1 << 1)",  // A: as the boot core (boot_mmu::enable)
+        "bic x1, x1, #(1 << 19)", // WXN: as the boot core
+        "orr x1, x1, #(1 << 0)",  // M
+        "orr x1, x1, #(1 << 2)",  // C
+        "orr x1, x1, #(1 << 12)", // I
+        "msr sctlr_el1, x1",
+        "isb",
+        // CPACR_EL1.FPEN = 0b11: FP/SIMD at EL0 and EL1.
+        "mov x1, #(3 << 20)",
+        "msr cpacr_el1, x1",
+        "isb",
+        "msr SPSel, #1",
+        "isb",
+        // SP: the top of this core's slab, above its guard page and stack.
+        // A slab (1 MiB + 4 KiB) is not a `mov` immediate; it is loaded.
+        "sub x1, x19, #1",
+        "ldr x2, ={stacks}",
+        "ldr x3, ={slab}",
+        "madd x2, x1, x3, x2",
+        "add sp, x2, x3",
+        "adr x4, exception_vectors",
+        "msr vbar_el1, x4",
+        "mov x0, x19",
+        "bl {entry}",
+        "1: wfe",
+        "b 1b",
+        stacks = sym STACKS,
+        slab = const SLAB_BYTES,
+        entry = sym secondary_entry,
+        mair = sym super::boot_mmu::SECONDARY_MMU_MAIR,
+        tcr = sym super::boot_mmu::SECONDARY_MMU_TCR,
+        ttbr = sym super::boot_mmu::SECONDARY_MMU_TTBR0,
+    );
+}
+
+/// A secondary, on its own stack under the boot core's translation: report
+/// it reached the kernel and run what the boot core named for it.
+extern "C" fn secondary_entry(n: u64) -> ! {
+    let n = n as usize;
+    if (1..=MAX_SECONDARIES).contains(&n) {
+        ONLINE[n].store(1, Ordering::Release);
+        // SAFETY: written by the boot core before this core was started and
+        // published by its barrier.
+        if let Some(entry) = unsafe { ENTRY[n] } {
+            entry(n)
+        }
+    }
+    loop {
+        cpu::wait_for_event();
+    }
 }

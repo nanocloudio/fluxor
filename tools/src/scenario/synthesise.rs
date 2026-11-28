@@ -543,7 +543,7 @@ pub fn render_synthesised_host(
 
 /// Load a component's graph YAML as the run builds it: its
 /// `runtime_override:`, if any, sets its target, and a silicon graph
-/// overridden to linux or qemu-virt has its wiring to `ip` moved onto
+/// overridden to linux has its wiring to `ip` moved onto
 /// `linux_net`. A scenario adds nothing else to a component's graph; a
 /// component that serves its own routes writes them in that graph.
 pub fn component_config(
@@ -597,7 +597,7 @@ pub fn component_config(
         // `ip`; the two expose the same `net_in` / `net_out` ports carrying
         // `NetProto`, so a name-level rewrite of the graph's own edges keeps
         // the config self-consistent.
-        if target == "linux" || target == "qemu-virt" {
+        if target == "linux" {
             rewrite_wiring_module(&mut config, "ip", "linux_net");
         }
     }
@@ -747,7 +747,7 @@ pub fn wasm_bundle_target_path(
 /// Effective target for a component: the `runtime_override:` (if set)
 /// wins, otherwise the graph's declared `target:`. The spawn path uses
 /// it to classify components as wasm (passive, build-bundle-only) vs.
-/// linux/qemu-virt/pi5 (active, spawn-a-kernel).
+/// linux/pi5 (active, spawn-a-kernel).
 pub fn effective_target(scenario_path: &Path, comp: &ComponentSpec) -> String {
     if let Some(ovr) = &comp.runtime_override {
         return ovr.clone();

@@ -1,198 +1,206 @@
-//! Hardware Abstraction Layer — function-pointer dispatch table.
+//! The hardware the kernel runs on, as one table of function pointers per
+//! platform.
 //!
-//! Kernel code calls `hal::now_millis()`, `hal::disable_interrupts()`, etc.
-//! Each platform (RP, BCM2712) provides a static `HalOps` table and registers
-//! it at boot via `hal::init()`. This eliminates all `#[cfg]` blocks from
-//! kernel code — platform differences are resolved through a single function
-//! pointer indirection.
+//! A platform builds one `static HalOps` and hands it to `kernel::boot`,
+//! which installs it with [`init`] on core 0 before any other core is
+//! released; every core then reads the same `&'static HalOps`
+//! (`docs/architecture/concurrency.md`). The table is grouped by what a port
+//! supplies: interrupts, time, the memory model, the seal, the console and
+//! the boot hooks every platform has; the step guard, the other cores,
+//! module protection and device access only where the machine has them,
+//! each `None` otherwise with the kernel's answer for its absence.
 //!
-//! ## Concurrency
-//!
-//! `HAL_OPS` is assigned once during `kernel::boot(...)` on core 0
-//! before any secondary core is released. Subsequent reads from any
-//! core see the same `&'static HalOps`. See
-//! `docs/architecture/concurrency.md`.
+//! The HAL carries hardware only. What the kernel can compute from it (the
+//! millisecond clock, the wall clock and its synchronisation) is derived in
+//! the kernel ([`now_millis`], `sys::clock`).
 
-/// Function-pointer table for all platform-specific operations.
-///
-/// Each platform constructs a `static HalOps` and passes it to `hal::init()`.
-/// Zero-cost at rest (single pointer dereference per call).
-#[repr(C)]
+use super::seal_provenance::SealProvenance;
+use crate::arch::atomic::AtomicU32;
+
+/// One platform's hardware.
+#[derive(Clone, Copy)]
 pub struct HalOps {
-    // ── Interrupt control ─────────────────────────────────────────────
-    /// Disable interrupts and return saved state (PRIMASK / DAIF).
-    pub disable_interrupts: fn() -> u32,
-    /// Restore interrupt state from a previous `disable_interrupts`.
-    pub restore_interrupts: fn(u32),
-    /// Wake the scheduler from its idle sleep (SEV).
+    pub irq: Irq,
+    pub time: Time,
+    pub mem: Mem,
+    pub seal: Seal,
+    pub console: Console,
+    pub boot: Boot,
+    /// The step guard and the module timer; `None` where a module step is
+    /// not interruptible (a hosted runtime): nothing arms, nothing fires.
+    pub guard: Option<&'static Guard>,
+    /// The other cores; `None` on a machine that runs every domain on core 0.
+    pub smp: Option<&'static Smp>,
+    /// Module protection; `None` where no backend is compiled in, and the
+    /// loader refuses a gated module there.
+    pub protection: Option<&'static Protection>,
+    /// Device registers, DMA memory and the scan-before-bind PCI table for
+    /// `metal_device`; `None` where the machine serves no such contract.
+    pub metal_device: Option<&'static crate::kernel::module::metal_device::MetalDeviceOps>,
+}
+
+/// The interrupt controller and the scheduler's wake.
+#[derive(Clone, Copy)]
+pub struct Irq {
+    /// Mask interrupts on this core and return the previous state
+    /// (PRIMASK / DAIF).
+    pub disable: fn() -> u32,
+    /// Restore the state a `disable` returned.
+    pub restore: fn(u32),
+    /// End the scheduler's idle wait (an event, an unpark).
     pub wake_scheduler: fn(),
+    /// Bind `event_handle` to line `irq`. `ack` says how the interrupt path
+    /// quiets the device behind the line before it signals; `target_core`
+    /// is the core of the owning domain, which takes the line. Returns 0 or
+    /// a negative errno.
+    pub bind: fn(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> i32,
+    /// Undo `bind`: mask the line and drop its binding. Returns 0 or a
+    /// negative errno.
+    pub unbind: fn(irq: u32) -> i32,
+    /// Mask (`true`) or unmask (`false`) line `irq` at the controller and
+    /// nothing else; callable from interrupt context, so the dispatcher can
+    /// hold a level-triggered line whose module latched an outcome.
+    pub mask: fn(irq: u32, masked: bool),
+}
 
-    // ── Timer ─────────────────────────────────────────────────────────
-    /// Current time in milliseconds since boot.
-    pub now_millis: fn() -> u64,
-    /// Current time in microseconds since boot.
+/// The clocks.
+#[derive(Clone, Copy)]
+pub struct Time {
+    /// Microseconds since boot, monotonic, on every core.
     pub now_micros: fn() -> u64,
-    /// Wall-clock time in milliseconds since the Unix epoch, or 0 if the platform has no
-    /// real-time clock. Distinct from `now_millis` (monotonic uptime); needed for absolute-
-    /// time checks like certificate validity and JWT `exp` (see docs/surface-auth.md).
-    pub now_unix_millis: fn() -> u64,
-    /// What the platform knows about its own wall clock, beyond the reading.
-    ///
-    /// `(synchronised, max_error_us)`, or `None` when the platform has no
-    /// way to tell — which is the honest answer on a board with a bare RTC
-    /// and no time protocol.
-    ///
-    /// This exists because `now_unix_millis` alone genuinely cannot answer
-    /// it: a nonzero reading from a clock nobody ever synchronised looks
-    /// exactly like a good one. An operating system that runs a time
-    /// protocol DOES know, and asking it is the difference between a
-    /// provider that claims `RTC` forever and one that can honestly say
-    /// `NETWORK_SYNC` — which is what every credential-validity decision in
-    /// the ecosystem is waiting on.
-    ///
-    /// `synchronised: false` is a real answer, not a failure: it says the
-    /// platform can tell, and the answer is no.
-    pub clock_sync_status: fn() -> Option<(bool, u64)>,
-
-    // ── Key sealing ───────────────────────────────────────────────────
-    /// Where this platform's sealing key comes from, and therefore what
-    /// sealing is WORTH here. See [`SealProvenance`].
-    ///
-    /// Separate from [`seal_key`](HalOps::seal_key) on purpose: a platform
-    /// that has a key without the key protecting anything (a host secret
-    /// any root process reads) must be able to say so.
-    pub seal_provenance: fn() -> SealProvenance,
-    /// The platform's sealing key, `None` when it has none. Read only by
-    /// `security::seal`, which hands a module a key derived from it and
-    /// never the key itself.
-    pub seal_key: fn() -> Option<[u8; 32]>,
-    /// The signing root modules and node images are verified against:
-    /// every platform answers with the root written into its kernel image
-    /// (`security::root::image_root`).
-    pub signing_root: fn() -> Option<[u8; 32]>,
-    /// Monotonic tick count (wrapping).
-    pub tick_count: fn() -> u32,
-
-    // ── Memory model ──────────────────────────────────────────────────
-    /// Flash base address (0x10000000 on RP, 0 on aarch64).
-    pub flash_base: fn() -> usize,
-    /// Flash end address.
-    pub flash_end: fn() -> usize,
-    /// Apply code bit (Thumb bit on Cortex-M, identity on aarch64).
-    pub apply_code_bit: fn(usize) -> usize,
-    /// Validate a function address (Thumb+flash check / non-null check).
-    pub validate_fn_addr: fn(usize) -> bool,
-    /// Validate module base address (within flash / non-null).
-    pub validate_module_base: fn(usize) -> bool,
-    /// Validate that a function address is within a code region.
-    pub validate_fn_in_code: fn(addr: usize, code_base: usize, code_size: u32) -> bool,
-    /// Verify integrity of module code (SHA-256 on RP, skip on aarch64).
-    pub verify_integrity: fn(computed: &[u8], expected: &[u8]) -> bool,
-    /// Transition an OTA staging region between writable (staging) and
-    /// executable (committed): cache maintenance to the point of
-    /// unification on bare-metal aarch64, page-permission flips on
-    /// hosted targets. Returns `false` on targets without a RAM
-    /// staging surface (RP delivers OTA through flash graph slots).
-    /// `region` is the caller's own, held exclusively across the flip.
-    pub ota_stage_protect: fn(region: &mut [u8], executable: bool) -> bool,
-    /// Pipeline barrier after PIC call (DSB+ISB + interrupt restore check).
-    pub pic_barrier: fn(),
-
-    // ── Step guard ────────────────────────────────────────────────────
-    /// Initialize step guard hardware.
-    pub step_guard_init: fn(),
-    /// Arm step guard with deadline in microseconds.
-    pub step_guard_arm: fn(u32),
-    /// Disarm step guard (normal return).
-    pub step_guard_disarm: fn(),
-    /// Post-step elapsed check (aarch64 advisory; no-op on Cortex-M).
-    pub step_guard_post_check: fn(),
-
-    // ── Interrupt modes ─────────────────────────────────────────────────────
-    /// Read hardware cycle counter (DWT CYCCNT / CNTPCT_EL0).
+    /// The core's cycle counter (DWT `CYCCNT`, `CNTPCT_EL0`), for the
+    /// interrupt modes' budgets.
     pub read_cycle_count: fn() -> u32,
-    /// Initialize the cycle counter the interrupt modes budget with (DWT, ...).
-    pub module_timer_init: fn(),
-    /// Start the module timer (the `timer` mode's cadence), period in µs.
-    pub module_timer_start: fn(u32),
-    /// Stop the module timer.
-    pub module_timer_stop: fn(),
-    /// Poll the module timer from a domain loop (aarch64 only; no-op on
-    /// Cortex-M, whose alarm interrupt fires it).
-    pub module_timer_poll: fn(),
+    /// A calendar clock the host keeps: `(unix_ms, sync)`, where `sync` is
+    /// `(synchronised, max_error_us)` or `None` when the host cannot tell.
+    /// `None` on a machine with none, where the wall clock is the anchored
+    /// one (`sys::clock`).
+    pub wall: Option<WallClock>,
+}
 
-    // ── Platform dispatch ─────────────────────────────────────────────
-    /// Platform-specific provider initialization (GPIO, SPI, etc.).
-    pub init_providers: fn(),
-    /// Release platform-specific handles for a module.
-    pub release_module_handles: fn(crate::kernel::exec::scheduler::ModuleId),
-    /// Boot-time scan of flash parameter store (no-op on aarch64).
-    pub boot_scan: fn(),
-    /// The params one module instance is handed: its compiled params in
-    /// place, or those params with the platform's stored runtime overrides
-    /// merged over them (see [`RuntimeParams`]).
-    pub runtime_params: fn(module_id: u16, compiled: &[u8]) -> RuntimeParams,
-    /// Initialize GPIO pins from config. Returns count of pins initialized.
-    pub init_gpio: fn(gpio: &[Option<crate::kernel::boot::config::GpioConfig>]) -> usize,
-
-    /// Fill buffer with cryptographically secure random bytes.
-    /// Returns 0 on success, negative errno on failure.
+/// The memory model: where module code may live and how it becomes
+/// executable, the barrier after a call into it, and entropy.
+#[derive(Clone, Copy)]
+pub struct Mem {
+    /// The execute-in-place flash window (`0..0` where there is none).
+    pub flash_base: fn() -> usize,
+    pub flash_end: fn() -> usize,
+    /// The address a call to code at `addr` takes (the Thumb bit on
+    /// Cortex-M, the address itself on AArch64).
+    pub apply_code_bit: fn(usize) -> usize,
+    /// Whether `addr` may be a function entry at all.
+    pub validate_fn_addr: fn(usize) -> bool,
+    /// Whether `addr` may be a module's code base.
+    pub validate_module_base: fn(usize) -> bool,
+    /// Whether function `addr` lies inside the code `[code_base, +code_size)`.
+    pub validate_fn_in_code: fn(addr: usize, code_base: usize, code_size: u32) -> bool,
+    /// Turn a region of the code region (`kernel::module::code_region`)
+    /// writable (being staged) or executable (sealed): cache maintenance on
+    /// bare-metal AArch64, page permissions on a host. `false` where there
+    /// is no code region (RP updates through flash graph slots). `region` is
+    /// the caller's own, held exclusively across the flip.
+    pub code_region_protect: fn(region: &mut [u8], executable: bool) -> bool,
+    /// The pipeline barrier after a call into module code, with the
+    /// interrupt mask it may have left restored.
+    pub pic_barrier: fn(),
+    /// Fill `buf` from the platform's entropy source. 0, or a negative errno.
     pub csprng_fill: fn(buf: &mut [u8]) -> i32,
+}
 
-    /// Return the current CPU core ID (0-3). Returns 0 on single-core platforms.
+/// A reading of a host's calendar clock: Unix milliseconds, and
+/// `(synchronised, max_error_us)` or `None` when the host cannot tell.
+pub type WallReading = (u64, Option<(bool, u64)>);
+
+/// A host's calendar clock.
+pub type WallClock = fn() -> WallReading;
+
+/// The step guard and the module timer.
+#[derive(Clone, Copy)]
+pub struct Guard {
+    /// Bring up the step guard's timer.
+    pub step_init: fn(),
+    /// Arm the guard `deadline_us` from now.
+    pub step_arm: fn(u32),
+    /// Disarm it (the step returned).
+    pub step_disarm: fn(),
+    /// Check the step's elapsed time after it returned, where the guard is
+    /// advisory (AArch64).
+    pub step_post_check: fn(),
+    /// Move the armed deadline `us` later: time the kernel held this core
+    /// (a wait for another core, a call served for it) is not the step's.
+    pub step_defer: fn(us: u32),
+    /// Bring up the module timer (the `timer` mode's cadence).
+    pub timer_init: fn(),
+    /// Start it at `period_us`.
+    pub timer_start: fn(period_us: u32),
+    /// Stop it.
+    pub timer_stop: fn(),
+    /// Fire it from a domain loop where no interrupt does (AArch64).
+    pub timer_poll: fn(),
+}
+
+/// How a core parks for a quiesce: called with the generation word, the
+/// core's parked word and the generation in flight, it stores the
+/// generation into the parked word (which tells the primary the core is
+/// parked) and returns once the generation word has moved. A platform whose
+/// parked core must not fetch from a memory the primary is about to take
+/// away waits from RAM.
+pub type ParkWait = fn(generation_word: &AtomicU32, parked_word: &AtomicU32, generation: u32);
+
+/// The other cores, as the shared domain loop (`exec::domains`) drives them.
+/// Which core runs which domain is the target's `[smp] domain_cores`.
+#[derive(Clone, Copy)]
+pub struct Smp {
+    /// The core this is called on.
     pub core_id: fn() -> usize,
+    /// Make this core's earlier stores visible to the other cores and end
+    /// every core's wait for an event.
+    pub signal: fn(),
+    /// Wait for an event: a `signal`, an interrupt taken on this core, or
+    /// nothing at all. The caller re-checks what it waits for.
+    pub wait_event: fn(),
+    /// Wait for an interrupt taken on this core. May return early.
+    pub wait_interrupt: fn(),
+    /// Park this core for a quiesce.
+    pub park: ParkWait,
+    /// While core 0 waits for the others to park: notice a core that will
+    /// never park (one stopped on a fault).
+    pub watch: fn(),
+    /// A free-running counter, for durations.
+    pub counter: fn() -> u64,
+    /// Microseconds as ticks of `counter`.
+    pub us_to_ticks: fn(us: u32) -> u32,
+    /// Interrupts core `core_id` has taken, read on that core.
+    pub interrupts: fn(core_id: usize) -> u32,
+    /// Set the period of core `core_id`'s tick, on that core: the interrupt
+    /// a `tick` domain's loop waits for.
+    pub set_tick: fn(core_id: usize, period_us: u32),
+    /// Whether a core runs domain `domain_id`'s loop once the domain has
+    /// modules (domains 1 and up; the boot core runs domain 0).
+    pub has_core: fn(domain_id: usize) -> bool,
+    /// After each pass of a domain's loop, on the domain's core, with the
+    /// passes the loop has made: the console drain, periodic reports, the
+    /// uptime limit, and on the core that runs domain 0 from the shared loop,
+    /// `domains::primary_upkeep`.
+    pub after_pass: fn(
+        domain_id: usize,
+        core_id: usize,
+        mode: fluxor_contracts::boot_config::ExecMode,
+        passes: u32,
+    ),
+}
 
-    /// Bind an event handle to a hardware IRQ. Platform-specific.
-    /// `ack` says how the interrupt path quiets the device behind the line
-    /// before it signals. `target_core` is the core that should take the IRQ
-    /// (the core running the owning domain — on the multi-core platform
-    /// domain id == core id). On single-core / no-IRQ platforms it is ignored.
-    /// Returns 0 on success, negative errno on failure.
-    pub irq_bind: fn(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i32,
-
-    /// Undo [`irq_bind`](Self::irq_bind) for `irq`: mask the line and drop
-    /// its binding, so the interrupt path no longer dispatches it. A no-op
-    /// where `irq_bind` is one. Returns 0, or a negative errno.
-    pub irq_unbind: fn(irq: u32) -> i32,
-
-    /// Mask (`true`) or unmask (`false`) the line `irq` at the interrupt
-    /// controller and nothing else: one register write, no binding table,
-    /// no log. Callable from interrupt context: the dispatcher masks a line
-    /// whose module latched an outcome, so a level-triggered line cannot
-    /// refire before thread context retires it. A no-op where `irq_bind` is
-    /// one.
-    pub irq_mask: fn(irq: u32, masked: bool),
-
-    /// Block until the absolute `deadline_us` (microseconds since boot) OR an
-    /// event/IRQ wakes the scheduler, whichever comes first; returns a
-    /// `WOKEN_*` reason. The portable unification of the per-platform split
-    /// wake arms: platform loops may keep using their own arms (
-    /// select, thread park, WFI/WFE), and this field provides the single
-    /// portable primitive a loop can adopt instead, without per-platform
-    /// `#[cfg]` branching. Supplied on every platform.
-    pub sleep_until: fn(deadline_us: u64) -> u32,
-
-    /// Park every online secondary core at a safe point for a structural graph
-    /// mutation. Returns `true` if peers were actually parked (the caller must
-    /// then call [`HalOps::smp_release_peers`]); `false` on single-core
-    /// platforms or before SMP is online.
-    pub smp_quiesce_peers: fn() -> bool,
-    /// Release peers parked by [`HalOps::smp_quiesce_peers`].
-    pub smp_release_peers: fn(),
-    /// Number of execution domains the platform can actually run in parallel
-    /// (cores). Kernel-side domain masks clamp to this.
-    pub smp_max_domains: fn() -> usize,
-
-    // ── Module protection (MPU / MMU / none) ─────────────────────────
-    /// Enable module protection after the first gated module is admitted
-    /// (MPU regions on Cortex-M, EL0 page tables on aarch64).
-    pub protection_set_enabled: fn(bool),
-    /// Drop all per-module protection state for a graph reconfigure.
-    pub protection_reset: fn(),
-    /// Build a gated module's isolation region from its code/state/heap
-    /// footprints, before any of its code runs. `false` fails the load
-    /// closed: the module is never run privileged instead.
-    pub protection_register_module: fn(
+/// Module protection: the MPU on Cortex-M, EL0 page tables on AArch64.
+#[derive(Clone, Copy)]
+pub struct Protection {
+    /// Turn protection on once the first gated module is admitted.
+    pub set_enabled: fn(bool),
+    /// Drop every module's protection state for a graph rebuild.
+    pub reset: fn(),
+    /// Build a gated module's region from its code, state and heap before
+    /// any of its code runs. `false` fails the load closed: the module never
+    /// runs privileged instead.
+    pub register_module: fn(
         module_idx: usize,
         code_base: usize,
         code_size: usize,
@@ -201,18 +209,15 @@ pub struct HalOps {
         heap_ptr: *mut u8,
         heap_size: usize,
     ) -> bool,
-    /// Release a gated module's isolation region (its slot, tables and
-    /// stack) at teardown.
-    pub protection_release_module: fn(module_idx: usize),
-    /// The `SyscallTable` a gated module is handed: every entry a veneer that
-    /// traps into the gateway. Null where no backend is compiled in.
-    pub protection_gateway_table: fn() -> *const crate::abi::SyscallTable,
-    /// Call one entry point of gated module `module_idx` unprivileged, with
-    /// `args` in its first argument registers and `params` copied onto its
-    /// own stack (their address replacing `args[3]`), forced out if it runs
-    /// past `deadline_us`. Platforms with no backend install
-    /// [`protected_call_unavailable`]; the loader refuses gated modules there
-    /// before this is reached.
+    /// Release a gated module's region (its slot, tables and stack).
+    pub release_module: fn(module_idx: usize),
+    /// The `SyscallTable` a gated module is handed: every entry a veneer
+    /// that traps into the gateway.
+    pub gateway_table: fn() -> *const crate::abi::SyscallTable,
+    /// Call entry point `entry` of gated module `module_idx` unprivileged,
+    /// with `args` in its argument registers and `params` copied onto its
+    /// own stack (their address replacing `args[3]`), forced out past
+    /// `deadline_us`.
     pub protected_call: unsafe fn(
         module_idx: usize,
         entry: usize,
@@ -221,157 +226,61 @@ pub struct HalOps {
         deadline_us: u32,
     ) -> i32,
     /// Arm the stack fence for the module about to be called: `depth` is the
-    /// stack the composer admitted it, in bytes, below the kernel's own
-    /// reserve; 0 disarms. Platforms whose modules do not step on the kernel
-    /// stack install a no-op.
+    /// stack the composer admitted it, below the kernel's reserve; 0
+    /// disarms.
     pub stack_fence_arm: fn(depth: usize),
-    /// Whether the stack stayed inside the armed fence. `true` when disarmed.
+    /// Whether the stack stayed inside the armed fence.
     pub stack_fence_intact: fn() -> bool,
-    /// Write raw bytes to the platform's debug serial sink (the same UART / USB
-    /// CDC the log ring drains to). Binary-safe (no UTF-8 filtering, unlike the
-    /// log path), so a telemetry `transport_buffer` can push framed records to a host
-    /// collector on network-less targets. Returns bytes accepted; `0` if the sink
-    /// isn't ready or the target has none.
+}
+
+/// The sealing key and the signing root.
+#[derive(Clone, Copy)]
+pub struct Seal {
+    /// Where the sealing key comes from, and therefore what sealing is worth
+    /// here ([`SealProvenance`]). Separate from `key`: a platform with a key
+    /// that protects nothing from the host must be able to say so.
+    pub provenance: fn() -> SealProvenance,
+    /// The sealing key, `None` when there is none. Read only by
+    /// `security::seal`, which hands a module a key derived from it.
+    pub key: fn() -> Option<[u8; 32]>,
+    /// The root modules and node images are verified against: the root
+    /// written into the kernel image (`security::root::image_root`).
+    pub signing_root: fn() -> Option<[u8; 32]>,
+}
+
+/// The console.
+#[derive(Clone, Copy)]
+pub struct Console {
+    /// Write raw bytes to the debug serial sink the log ring drains to
+    /// (UART, USB CDC), binary-safe. Returns the bytes accepted; 0 where the
+    /// sink is not ready or there is none.
     pub serial_write: fn(bytes: &[u8]) -> usize,
-    /// Device registers, DMA memory and the scan-before-bind PCI table for
-    /// `metal_device`; `None` where the machine serves no such contract.
-    pub metal_device: Option<&'static crate::kernel::module::metal_device::MetalDeviceOps>,
+}
+
+/// What the kernel asks of the platform while it builds and tears down a
+/// graph.
+#[derive(Clone, Copy)]
+pub struct Boot {
+    /// Register the platform's providers.
+    pub init_providers: fn(),
+    /// Release the platform handles a module held.
+    pub release_module_handles: fn(crate::kernel::exec::scheduler::ModuleId),
+    /// The params one module instance is handed ([`RuntimeParams`]).
+    pub runtime_params: fn(module_id: u16, compiled: &[u8]) -> RuntimeParams,
 }
 
 /// The result of a protected call that could not be made: a fault, so the
 /// scheduler applies the module's fault policy. The module never runs.
 pub const PROTECTED_CALL_REFUSED: i32 = -14;
 
-/// `protected_call` for platforms with no protection backend. The loader
-/// refuses gated modules on them, so this is a backstop that fails closed
-/// rather than running the module privileged.
-///
-/// # Safety
-/// None required; it calls nothing.
-pub unsafe fn protected_call_unavailable(
-    _module_idx: usize,
-    _entry: usize,
-    _args: &[usize; 8],
-    _params: &[u8],
-    _deadline_us: u32,
-) -> i32 {
-    PROTECTED_CALL_REFUSED
-}
-
-/// `protection_gateway_table` for platforms with no protection backend.
-pub fn no_gateway_table() -> *const crate::abi::SyscallTable {
-    core::ptr::null()
-}
-
-/// Park every online secondary core for a structural mutation. `true` iff
-/// parked — pair with [`smp_release_peers`].
-#[inline]
-pub fn smp_quiesce_peers() -> bool {
-    (ops().smp_quiesce_peers)()
-}
-
-/// Release cores parked by [`smp_quiesce_peers`].
-#[inline]
-pub fn smp_release_peers() {
-    (ops().smp_release_peers)()
-}
-
-/// Parallel-domain (core) count for domain-mask clamping.
-#[inline]
-pub fn smp_max_domains() -> usize {
-    (ops().smp_max_domains)()
-}
-
-#[inline]
-pub fn protection_set_enabled(enabled: bool) {
-    (ops().protection_set_enabled)(enabled)
-}
-#[inline]
-pub fn protection_reset() {
-    (ops().protection_reset)()
-}
-#[inline]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors the HalOps protection_register_module field signature"
-)]
-pub fn protection_register_module(
-    module_idx: usize,
-    code_base: usize,
-    code_size: usize,
-    state_ptr: *mut u8,
-    state_size: usize,
-    heap_ptr: *mut u8,
-    heap_size: usize,
-) -> bool {
-    (ops().protection_register_module)(
-        module_idx, code_base, code_size, state_ptr, state_size, heap_ptr, heap_size,
-    )
-}
-#[inline]
-pub fn protection_release_module(module_idx: usize) {
-    (ops().protection_release_module)(module_idx)
-}
-#[inline]
-pub fn protection_gateway_table() -> *const crate::abi::SyscallTable {
-    (ops().protection_gateway_table)()
-}
-/// # Safety
-/// `entry` is a validated export of gated module `module_idx`, and `args`
-/// are what that entry point takes; scheduler-thread.
-#[inline]
-pub unsafe fn protected_call(
-    module_idx: usize,
-    entry: usize,
-    args: &[usize; 8],
-    params: &[u8],
-    deadline_us: u32,
-) -> i32 {
-    (ops().protected_call)(module_idx, entry, args, params, deadline_us)
-}
-/// The platform's `metal_device` table, where it serves one.
-#[inline]
-pub fn metal_device() -> Option<&'static crate::kernel::module::metal_device::MetalDeviceOps> {
-    ops().metal_device
-}
-#[inline]
-pub fn stack_fence_intact() -> bool {
-    (ops().stack_fence_intact)()
-}
-#[inline]
-pub fn stack_fence_arm(depth: usize) {
-    (ops().stack_fence_arm)(depth)
-}
-
-// `sleep_until`'s wake reason. **Bit flags, not an enumeration**: a deadline
-// and an event can land in the same instant, and a platform that can tell
-// them apart should be able to say so. An enumeration cannot express the
-// combination — the two would have to collapse into one, and whichever lost
-// would vanish silently.
-
-/// `sleep_until` returned because its programmed deadline elapsed.
-pub const WOKEN_DEADLINE: u32 = 1 << 0;
-/// `sleep_until` returned because an event/IRQ woke the scheduler early.
-pub const WOKEN_EVENT: u32 = 1 << 1;
-/// `sleep_until` returned for an indeterminate reason (e.g. a bare WFI that
-/// cannot distinguish the wake source). The caller must re-check its own
-/// wake/work state — `sleep_until` is a hint, never an authority on readiness.
-///
-/// Deliberately its own bit rather than the absence of the others: "I do not
-/// know" and "neither happened" are different claims, and a caller that
-/// cannot tell them apart will treat a broken platform as an idle one.
-pub const WOKEN_UNKNOWN: u32 = 1 << 2;
-
-/// Global HAL operations table. Set once at boot by `init()`.
+/// The installed table. Set once at boot by [`init`].
 static mut HAL_OPS: Option<&'static HalOps> = None;
 
-/// Register the platform's HAL operations table. Must be called once at boot.
-///
-/// # Safety
-/// Must be called exactly once before any kernel code runs.
+/// Install the platform's table. Called once, by `kernel::boot`, before any
+/// other kernel code runs.
 pub fn init(ops: &'static HalOps) {
-    // SAFETY: `init` is documented as call-once before any kernel code
-    // runs; at that point no other thread observes `HAL_OPS`.
+    // SAFETY: called once before any kernel code runs; at that point no
+    // other thread observes `HAL_OPS`.
     unsafe {
         HAL_OPS = Some(ops);
     }
@@ -385,14 +294,11 @@ pub fn is_initialised() -> bool {
     unsafe { (*core::ptr::addr_of!(HAL_OPS)).is_some() }
 }
 
-/// Get the HAL ops table. Boot order guarantees `init()` runs before any
-/// kernel code that touches the HAL; calling `ops()` before `init()` panics
-/// with a diagnostic, so an ordering mistake fails loudly instead of trapping
-/// as undefined behaviour.
+/// The installed table. Calling it before [`init`] panics with a
+/// diagnostic, so an ordering mistake fails loudly.
 #[inline(always)]
 fn ops() -> &'static HalOps {
-    // SAFETY: `HAL_OPS` is set once at boot by `init`; the panic-on-None
-    // branch catches the boot-ordering bug if a caller jumps the gun.
+    // SAFETY: `HAL_OPS` is set once at boot by `init`.
     unsafe {
         match HAL_OPS {
             Some(ops) => ops,
@@ -401,269 +307,343 @@ fn ops() -> &'static HalOps {
     }
 }
 
-// ── Interrupt control ─────────────────────────────────────────────────
+// ── Interrupts ────────────────────────────────────────────────────────
 
 #[inline(always)]
 pub fn disable_interrupts() -> u32 {
-    (ops().disable_interrupts)()
+    (ops().irq.disable)()
 }
 
 #[inline(always)]
 pub fn restore_interrupts(state: u32) {
-    (ops().restore_interrupts)(state)
+    (ops().irq.restore)(state)
 }
 
 #[inline(always)]
 pub fn wake_scheduler() {
-    (ops().wake_scheduler)()
+    (ops().irq.wake_scheduler)()
 }
 
-// ── Timer ─────────────────────────────────────────────────────────────
+/// How a bound line behaves (`event::line` on the wire). The kernel never
+/// touches the device behind it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IrqLine {
+    /// The line fires once per event: signal the event every time.
+    Edge,
+    /// The line stays asserted until the driver quiets the device: mask it
+    /// as the event is signalled; binding the same event again re-arms it.
+    Level,
+}
 
+/// Bind an event handle to a hardware IRQ.
 #[inline(always)]
-pub fn now_millis() -> u64 {
-    (ops().now_millis)()
+pub fn irq_bind(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> i32 {
+    (ops().irq.bind)(irq, event_handle, line, target_core)
 }
+
+/// Mask `irq` and drop its binding.
+#[inline(always)]
+pub fn irq_unbind(irq: u32) -> i32 {
+    (ops().irq.unbind)(irq)
+}
+
+/// Mask or unmask `irq` at the interrupt controller; interrupt-safe.
+#[inline(always)]
+pub fn irq_mask(irq: u32, masked: bool) {
+    (ops().irq.mask)(irq, masked)
+}
+
+// ── Time ──────────────────────────────────────────────────────────────
 
 #[inline(always)]
 pub fn now_micros() -> u64 {
-    (ops().now_micros)()
+    (ops().time.now_micros)()
 }
 
-/// Write raw bytes to the platform debug serial sink (binary-safe). Returns the
-/// number of bytes accepted.
+/// Milliseconds since boot, from the same clock as [`now_micros`].
 #[inline(always)]
-pub fn serial_write(bytes: &[u8]) -> usize {
-    (ops().serial_write)(bytes)
-}
-
-/// Wall-clock milliseconds since the Unix epoch (0 = no RTC on this platform).
-#[inline(always)]
-pub fn now_unix_millis() -> u64 {
-    (ops().now_unix_millis)()
-}
-
-/// What the platform knows about its wall clock. See
-/// [`HalOps::clock_sync_status`].
-#[inline(always)]
-pub fn clock_sync_status() -> Option<(bool, u64)> {
-    (ops().clock_sync_status)()
-}
-
-// The device-key provenance rule lives in its own file so a HOST test can
-// reach it. The kernel crate cannot build on the host (`[ci.cargo]
-// host_tools_crate = "tools"`), and this is the one decision here where
-// being wrong is expensive enough that "tested on the board only" means
-// "not tested" — no bare-metal board runs in CI.
-//
-// Beside the kernel, NOT in `fluxor-abi`: anything in that crate is part
-// of the ABI surface, and putting this there would advance the surface
-// digest and force every consumer through a rebuild for a rule no module
-// calls.
-// Placement is an interface decision, not a filing one.
-include!("seal_provenance.rs");
-
-// The VideoCore property-mailbox MESSAGE format, mounted beside the
-// provenance rule for the same reason: both are the decidable half of
-// something whose other half only runs on a board.
-include!("vc_mailbox.rs");
-
-/// See [`HalOps::seal_provenance`].
-#[inline(always)]
-pub fn seal_provenance() -> SealProvenance {
-    (ops().seal_provenance)()
-}
-
-/// See [`HalOps::signing_root`].
-pub fn signing_root() -> Option<[u8; 32]> {
-    (ops().signing_root)()
-}
-
-/// See [`HalOps::seal_key`].
-pub fn seal_key() -> Option<[u8; 32]> {
-    (ops().seal_key)()
+pub fn now_millis() -> u64 {
+    now_micros() / 1_000
 }
 
 #[inline(always)]
-pub fn tick_count() -> u32 {
-    (ops().tick_count)()
+pub fn read_cycle_count() -> u32 {
+    (ops().time.read_cycle_count)()
 }
 
-/// Block until `deadline_us` (µs since boot) or an event/IRQ wakes the
-/// scheduler. Returns a `WOKEN_*` reason; treat it as a hint and re-check
-/// work state regardless.
-#[inline(always)]
-pub fn sleep_until(deadline_us: u64) -> u32 {
-    (ops().sleep_until)(deadline_us)
+/// The host's calendar clock, where it keeps one (see [`Time::wall`]).
+#[inline]
+pub fn wall_clock() -> Option<WallClock> {
+    ops().time.wall
 }
 
 // ── Memory model ──────────────────────────────────────────────────────
 
 #[inline(always)]
 pub fn flash_base() -> usize {
-    (ops().flash_base)()
+    (ops().mem.flash_base)()
 }
 
 #[inline(always)]
 pub fn flash_end() -> usize {
-    (ops().flash_end)()
+    (ops().mem.flash_end)()
 }
 
 #[inline(always)]
 pub fn apply_code_bit(addr: usize) -> usize {
-    (ops().apply_code_bit)(addr)
+    (ops().mem.apply_code_bit)(addr)
 }
 
 #[inline(always)]
 pub fn validate_fn_addr(addr: usize) -> bool {
-    (ops().validate_fn_addr)(addr)
+    (ops().mem.validate_fn_addr)(addr)
 }
 
 #[inline(always)]
 pub fn validate_module_base(addr: usize) -> bool {
-    (ops().validate_module_base)(addr)
+    (ops().mem.validate_module_base)(addr)
 }
 
 #[inline(always)]
 pub fn validate_fn_in_code(addr: usize, code_base: usize, code_size: u32) -> bool {
-    (ops().validate_fn_in_code)(addr, code_base, code_size)
+    (ops().mem.validate_fn_in_code)(addr, code_base, code_size)
 }
 
-#[inline(always)]
-pub fn verify_integrity(computed: &[u8], expected: &[u8]) -> bool {
-    (ops().verify_integrity)(computed, expected)
-}
-
-/// See [`HalOps::ota_stage_protect`].
-pub fn ota_stage_protect(region: &mut [u8], executable: bool) -> bool {
-    (ops().ota_stage_protect)(region, executable)
+/// See [`Mem::code_region_protect`].
+pub fn code_region_protect(region: &mut [u8], executable: bool) -> bool {
+    (ops().mem.code_region_protect)(region, executable)
 }
 
 #[inline(always)]
 pub fn pic_barrier() {
-    (ops().pic_barrier)()
+    (ops().mem.pic_barrier)()
 }
 
-/// Full barrier between a CPU-side write to a DMA buffer and the
-/// register write that arms the controller. Call immediately before
-/// any MMIO that hands a descriptor or queue index to a device — the
-/// `dsb sy` on aarch64 covers the system shareability domain that
-/// `dmb ish` does not (PCIe-attached devices sit outside the inner
-/// shareable). Cortex-M relies on the strongly-ordered system bus
-/// plus a compiler fence against reordering.
 #[inline(always)]
-pub fn dma_kick_barrier() {
-    // SAFETY: DSB is a system-control hint; no register or memory
-    // side-effects beyond the architectural ordering barrier.
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    }
+pub fn csprng_fill(buf: &mut [u8]) -> i32 {
+    (ops().mem.csprng_fill)(buf)
 }
 
-/// Minimum measurable wall-clock increment from `now_micros()` on
-/// this target, in nanoseconds. Reports the **API's** resolution,
-/// not the underlying counter — `now_micros()` returns integer
-/// microseconds everywhere except WASM, where browsers clamp
-/// `performance.now()` to 100 µs as a Spectre mitigation. Modules
-/// that depend on sub-µs timing should query this and adjust their
-/// math (or refuse to run on coarse platforms).
-#[inline(always)]
-pub fn tick_us_granularity_ns() -> u32 {
-    #[cfg(target_arch = "wasm32")]
-    {
-        100_000
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        1_000
-    }
-}
-
-/// `true` when the running target's scheduler tick is coarsened by
-/// an external constraint — currently only WASM. `step_period_ticks`
-/// counts scheduler returns, not wall-clock microseconds; on a
-/// coarsened platform a `step_period_ticks == 1` module may not run
-/// more often than the platform's tick floor. Modules that need
-/// sub-millisecond `tick_us` deltas (audio resampling, control
-/// loops) gate themselves out via this query.
-#[inline(always)]
-pub fn is_tick_coarsened() -> bool {
-    cfg!(target_arch = "wasm32")
-}
-
-// ── Step guard ────────────────────────────────────────────────────────
+// ── Step guard and module timer ───────────────────────────────────────
 
 #[inline(always)]
 pub fn step_guard_init() {
-    (ops().step_guard_init)()
+    if let Some(g) = ops().guard {
+        (g.step_init)()
+    }
 }
 
 #[inline(always)]
 pub fn step_guard_arm(deadline_us: u32) {
-    (ops().step_guard_arm)(deadline_us)
+    if let Some(g) = ops().guard {
+        (g.step_arm)(deadline_us)
+    }
 }
 
 #[inline(always)]
 pub fn step_guard_disarm() {
-    (ops().step_guard_disarm)()
+    if let Some(g) = ops().guard {
+        (g.step_disarm)()
+    }
 }
 
 #[inline(always)]
 pub fn step_guard_post_check() {
-    (ops().step_guard_post_check)()
+    if let Some(g) = ops().guard {
+        (g.step_post_check)()
+    }
 }
 
-// ── Interrupt modes ─────────────────────────────────────────────────────────
-
+/// See [`Guard::step_defer`].
 #[inline(always)]
-pub fn read_cycle_count() -> u32 {
-    (ops().read_cycle_count)()
+pub fn step_guard_defer(us: u32) {
+    if let Some(g) = ops().guard {
+        (g.step_defer)(us)
+    }
 }
 
 #[inline(always)]
 pub fn module_timer_init() {
-    (ops().module_timer_init)()
+    if let Some(g) = ops().guard {
+        (g.timer_init)()
+    }
 }
 
 #[inline(always)]
 pub fn module_timer_start(period_us: u32) {
-    (ops().module_timer_start)(period_us)
+    if let Some(g) = ops().guard {
+        (g.timer_start)(period_us)
+    }
 }
 
 #[inline(always)]
 pub fn module_timer_stop() {
-    (ops().module_timer_stop)()
+    if let Some(g) = ops().guard {
+        (g.timer_stop)()
+    }
 }
 
 #[inline(always)]
 pub fn module_timer_poll() {
-    (ops().module_timer_poll)()
+    if let Some(g) = ops().guard {
+        (g.timer_poll)()
+    }
 }
 
-// ── Platform dispatch ─────────────────────────────────────────────────
+// ── Cores ─────────────────────────────────────────────────────────────
+
+/// The other cores, where the machine runs any.
+#[inline(always)]
+pub fn smp() -> Option<&'static Smp> {
+    if is_initialised() {
+        ops().smp
+    } else {
+        None
+    }
+}
+
+/// The core this is called on: 0 on a machine with one.
+#[inline(always)]
+pub fn core_id() -> usize {
+    smp().map_or(0, |s| (s.core_id)())
+}
+
+// ── Module protection ─────────────────────────────────────────────────
+
+#[inline]
+pub fn protection_set_enabled(enabled: bool) {
+    if let Some(p) = ops().protection {
+        (p.set_enabled)(enabled)
+    }
+}
+
+#[inline]
+pub fn protection_reset() {
+    if let Some(p) = ops().protection {
+        (p.reset)()
+    }
+}
+
+/// See [`Protection::register_module`]; `false` where there is no backend.
+#[inline]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the Protection::register_module field signature"
+)]
+pub fn protection_register_module(
+    module_idx: usize,
+    code_base: usize,
+    code_size: usize,
+    state_ptr: *mut u8,
+    state_size: usize,
+    heap_ptr: *mut u8,
+    heap_size: usize,
+) -> bool {
+    ops().protection.is_some_and(|p| {
+        (p.register_module)(
+            module_idx, code_base, code_size, state_ptr, state_size, heap_ptr, heap_size,
+        )
+    })
+}
+
+#[inline]
+pub fn protection_release_module(module_idx: usize) {
+    if let Some(p) = ops().protection {
+        (p.release_module)(module_idx)
+    }
+}
+
+/// The gated modules' syscall table; null where there is no backend.
+#[inline]
+pub fn protection_gateway_table() -> *const crate::abi::SyscallTable {
+    ops()
+        .protection
+        .map_or(core::ptr::null(), |p| (p.gateway_table)())
+}
+
+/// Call a gated module's entry point; refused (a fault) where there is no
+/// backend, which the loader refuses gated modules on before this is
+/// reached.
+///
+/// # Safety
+/// `entry` is a validated export of gated module `module_idx`, and `args`
+/// are what that entry point takes; scheduler-thread.
+#[inline]
+pub unsafe fn protected_call(
+    module_idx: usize,
+    entry: usize,
+    args: &[usize; 8],
+    params: &[u8],
+    deadline_us: u32,
+) -> i32 {
+    match ops().protection {
+        // SAFETY: forwarded from this function's contract.
+        Some(p) => unsafe { (p.protected_call)(module_idx, entry, args, params, deadline_us) },
+        None => PROTECTED_CALL_REFUSED,
+    }
+}
+
+#[inline]
+pub fn stack_fence_arm(depth: usize) {
+    if let Some(p) = ops().protection {
+        (p.stack_fence_arm)(depth)
+    }
+}
+
+/// Whether the stack stayed inside the armed fence; `true` where none is
+/// armed.
+#[inline]
+pub fn stack_fence_intact() -> bool {
+    ops().protection.is_none_or(|p| (p.stack_fence_intact)())
+}
+
+/// The platform's `metal_device` table, where it serves one.
+#[inline]
+pub fn metal_device() -> Option<&'static crate::kernel::module::metal_device::MetalDeviceOps> {
+    ops().metal_device
+}
+
+// ── Seal ──────────────────────────────────────────────────────────────
+
+/// See [`Seal::provenance`].
+#[inline(always)]
+pub fn seal_provenance() -> SealProvenance {
+    (ops().seal.provenance)()
+}
+
+/// See [`Seal::signing_root`].
+pub fn signing_root() -> Option<[u8; 32]> {
+    (ops().seal.signing_root)()
+}
+
+/// See [`Seal::key`].
+pub fn seal_key() -> Option<[u8; 32]> {
+    (ops().seal.key)()
+}
+
+// ── Console ───────────────────────────────────────────────────────────
+
+/// Write raw bytes to the platform debug serial sink (binary-safe). Returns
+/// the number of bytes accepted.
+#[inline(always)]
+pub fn serial_write(bytes: &[u8]) -> usize {
+    (ops().console.serial_write)(bytes)
+}
+
+// ── Boot ──────────────────────────────────────────────────────────────
 
 #[inline(always)]
 pub fn init_providers() {
-    (ops().init_providers)()
+    (ops().boot.init_providers)()
 }
 
 #[inline(always)]
 pub fn release_platform_handles(module_idx: crate::kernel::exec::scheduler::ModuleId) {
-    (ops().release_module_handles)(module_idx)
-}
-
-#[inline(always)]
-pub fn boot_scan() {
-    (ops().boot_scan)()
+    (ops().boot.release_module_handles)(module_idx)
 }
 
 /// What a platform answers when the kernel asks for one module instance's
-/// params ([`HalOps::runtime_params`]).
+/// params ([`Boot::runtime_params`]).
 ///
 /// Compiled params are never copied: the kernel hands a module a pointer into
 /// the resident config blob. Only an instance with stored runtime overrides
@@ -686,50 +666,5 @@ pub enum RuntimeParams {
 
 #[inline(always)]
 pub fn runtime_params(module_id: u16, compiled: &[u8]) -> RuntimeParams {
-    (ops().runtime_params)(module_id, compiled)
-}
-
-#[inline(always)]
-pub fn init_gpio(gpio: &[Option<crate::kernel::boot::config::GpioConfig>]) -> usize {
-    (ops().init_gpio)(gpio)
-}
-
-#[inline(always)]
-pub fn csprng_fill(buf: &mut [u8]) -> i32 {
-    (ops().csprng_fill)(buf)
-}
-
-/// Return the current CPU core ID (0-3). Returns 0 on single-core platforms.
-#[inline(always)]
-pub fn core_id() -> usize {
-    (ops().core_id)()
-}
-
-/// How the interrupt path quiets the device behind a bound line before it
-/// signals the event (`event::ack` on the wire).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IrqAck {
-    /// The driver acknowledges the device itself.
-    None,
-    /// The line is the machine's virtio-mmio transport's; the kernel
-    /// acknowledges it.
-    VirtioMmio,
-}
-
-/// Bind an event handle to a hardware IRQ.
-#[inline(always)]
-pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i32 {
-    (ops().irq_bind)(irq, event_handle, ack, target_core)
-}
-
-/// Mask `irq` and drop its binding.
-#[inline(always)]
-pub fn irq_unbind(irq: u32) -> i32 {
-    (ops().irq_unbind)(irq)
-}
-
-/// Mask or unmask `irq` at the interrupt controller; interrupt-safe.
-#[inline(always)]
-pub fn irq_mask(irq: u32, masked: bool) {
-    (ops().irq_mask)(irq, masked)
+    (ops().boot.runtime_params)(module_id, compiled)
 }

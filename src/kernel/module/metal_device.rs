@@ -14,7 +14,7 @@
 //! machine has no hardware for is `ENOSYS` (the semantics text is
 //! `crates/fluxor-abi/src/contracts/hal/metal_device.rs`).
 
-use portable_atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use crate::arch::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::abi::contracts::hal::metal_device as op;
 use crate::kernel::exec::scheduler::{self, ModuleId};
@@ -29,6 +29,19 @@ pub enum DmaKind {
     Coherent,
     /// Cacheable memory the caller keeps coherent.
     Streaming,
+}
+
+/// The base of the `n`th gigabyte of a machine's device apertures
+/// (`[first, end)` gigabytes, in address order): the register aperture an
+/// `MMIO_OPEN` of index `n` names. `None` past the last gigabyte, so an index
+/// reaches registers and nothing else — never DRAM, firmware memory or a
+/// hole with nothing behind it.
+pub fn aperture_gigabyte(apertures: &[(usize, usize)], n: u8) -> Option<u64> {
+    apertures
+        .iter()
+        .flat_map(|&(first, end)| first..end)
+        .nth(usize::from(n))
+        .map(|gb| (gb as u64) << 30)
 }
 
 /// The table-index PCI operations a machine with a scan-before-bind bus

@@ -36,14 +36,14 @@
 //! ``
 //!
 //! An RP board boots the graph of one of its flash A/B slots when it has an
-//! admissible one (`platform::planner::choose_slot`). A Linux runtime is handed
+//! admissible one (`platform::rp::config::choose_slot`). A Linux runtime is handed
 //! its image as a file and admits it itself; wasm embeds its blobs.
 
 use fluxor_contracts::boot_config::{self, BootConfig, Workloads};
 use fluxor_contracts::graph::{self, ComposedGraph};
 
 // ============================================================================
-// GPIO pin configuration (the HAL's `init_gpio` input)
+// GPIO pin configuration, which a board's entry applies at boot
 // ============================================================================
 
 /// GPIO direction
@@ -214,12 +214,12 @@ fn firmware_image_addr() -> u32 {
 ///   before `main`: the window ends at `__bss_start` (`linker/memory-bcm2712.x`,
 ///   `linker/memory-uefi.x`).
 /// - An RP image executes in place from flash, and the platform states the
-///   window below its graph slots (`platform::planner::firmware_image_window`).
+///   window below its graph slots (`platform::rp::config::firmware_image_window`).
 #[cfg(any(feature = "rp", all(target_arch = "aarch64", target_os = "none")))]
 fn firmware_image_window(at: u32) -> u32 {
     #[cfg(feature = "rp")]
     {
-        crate::platform::planner::firmware_image_window(at)
+        crate::platform::rp::config::firmware_image_window(at)
     }
     #[cfg(not(feature = "rp"))]
     {
@@ -235,7 +235,7 @@ fn firmware_image_layout(own_pin: &[u8; 32]) -> Option<FlashLayout> {
     let at = firmware_image_addr();
     let window = firmware_image_window(at);
     if window == 0 {
-        log::error!("[config] no room for a node image at 0x{at:08x}");
+        crate::error!("[config] no room for a node image at 0x{at:08x}");
         return None;
     }
     // SAFETY: `[at, at + window)` is mapped for the life of the kernel: it
@@ -245,7 +245,7 @@ fn firmware_image_layout(own_pin: &[u8; 32]) -> Option<FlashLayout> {
     match super::node_image::admit(image, own_pin) {
         Ok(header) => Some(FlashLayout::of(at, &header)),
         Err(why) => {
-            log::error!(
+            crate::error!(
                 "[config] node image at 0x{at:08x} refused: {}",
                 why.reason()
             );
@@ -257,7 +257,7 @@ fn firmware_image_layout(own_pin: &[u8; 32]) -> Option<FlashLayout> {
 /// The layout chosen this boot, held so the image is admitted (and its
 /// payload hashed) once: boot asks for it more than once. 0 = not yet
 /// chosen, 1 = chosen.
-static LAYOUT_CHOSEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static LAYOUT_CHOSEN: crate::arch::atomic::AtomicU8 = crate::arch::atomic::AtomicU8::new(0);
 static mut LAYOUT: Option<FlashLayout> = None;
 
 /// The node image this kernel boots: on RP the admitted flash slot with the
@@ -265,7 +265,7 @@ static mut LAYOUT: Option<FlashLayout> = None;
 /// kernel. `None` where no image is admitted, and on targets whose graph is
 /// handed over another way (Linux, wasm).
 pub fn read_layout() -> Option<FlashLayout> {
-    use core::sync::atomic::Ordering;
+    use crate::arch::atomic::Ordering;
     if LAYOUT_CHOSEN.load(Ordering::Acquire) == 1 {
         // SAFETY: written once below before the flag is released, and never
         // again; the Acquire load orders this read after that write.
@@ -284,7 +284,7 @@ fn choose_layout() -> Option<FlashLayout> {
     {
         let own_pin = super::node_image::own_abi_pin();
         #[cfg(feature = "rp")]
-        if let Some(layout) = crate::platform::planner::choose_slot(&own_pin) {
+        if let Some(layout) = crate::platform::rp::config::choose_slot(&own_pin) {
             return Some(layout);
         }
         firmware_image_layout(&own_pin)
@@ -363,13 +363,14 @@ const _: () = assert!(
 /// `scheduler::log_arena_usage` and the resource ledger
 /// (`POOL_CONFIG_ARENA`). Params are not copied anywhere, so the pair is an
 /// observation of the graph, not a pool that can run out.
-static CONFIG_PARAMS_BYTES: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
-static CONFIG_BLOB_LEN: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
+static CONFIG_PARAMS_BYTES: crate::arch::atomic::AtomicUsize =
+    crate::arch::atomic::AtomicUsize::new(0);
+static CONFIG_BLOB_LEN: crate::arch::atomic::AtomicUsize = crate::arch::atomic::AtomicUsize::new(0);
 
 /// `(params_bytes, blob_len)` of the config last parsed: the module params
 /// borrowed in place from the blob, against the blob's length.
 pub fn config_params_usage() -> (usize, usize) {
-    use portable_atomic::Ordering;
+    use crate::arch::atomic::Ordering;
     (
         CONFIG_PARAMS_BYTES.load(Ordering::Relaxed),
         CONFIG_BLOB_LEN.load(Ordering::Relaxed),
@@ -635,7 +636,7 @@ pub fn read_config_into(dest: &mut Config) -> bool {
     match layout_config_window() {
         Some(blob) => read_config_from_slice(blob, dest),
         None => {
-            log::error!("[config] no config window in the flash layout");
+            crate::error!("[config] no config window in the flash layout");
             false
         }
     }
@@ -657,7 +658,7 @@ pub unsafe fn read_config_from_ptr_with_len(
     config: &mut Config,
 ) -> bool {
     if flash_ptr.is_null() || len == 0 {
-        log::error!("[config] null pointer or zero length");
+        crate::error!("[config] null pointer or zero length");
         return false;
     }
     // SAFETY: caller's `# Safety` contract — `flash_ptr` covers `len`
@@ -732,8 +733,8 @@ fn bounded(
 /// lives as long as the kernel does.
 pub fn read_config_from_slice(blob: &[u8], config: &mut Config) -> bool {
     *config = Config::empty();
-    CONFIG_PARAMS_BYTES.store(0, portable_atomic::Ordering::Relaxed);
-    CONFIG_BLOB_LEN.store(0, portable_atomic::Ordering::Relaxed);
+    CONFIG_PARAMS_BYTES.store(0, crate::arch::atomic::Ordering::Relaxed);
+    CONFIG_BLOB_LEN.store(0, crate::arch::atomic::Ordering::Relaxed);
     // SAFETY: the caller keeps `blob` mapped and unchanged for as long as
     // `config` is used (this function's contract, as for every module's
     // borrowed params); the views `config` keeps into it live no longer.
@@ -741,7 +742,7 @@ pub fn read_config_from_slice(blob: &[u8], config: &mut Config) -> bool {
     match fill(blob, config) {
         Ok(()) => true,
         Err(why) => {
-            log::error!("[config] refused: {why}");
+            crate::error!("[config] refused: {why}");
             *config = Config::empty();
             false
         }
@@ -865,8 +866,8 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
         resource_ledger::set_declared(e.pool, e.n);
     }
 
-    CONFIG_PARAMS_BYTES.store(graph.params_bytes(), portable_atomic::Ordering::Relaxed);
-    CONFIG_BLOB_LEN.store(bc.total_len(), portable_atomic::Ordering::Relaxed);
+    CONFIG_PARAMS_BYTES.store(graph.params_bytes(), crate::arch::atomic::Ordering::Relaxed);
+    CONFIG_BLOB_LEN.store(bc.total_len(), crate::arch::atomic::Ordering::Relaxed);
     Ok(())
 }
 
@@ -879,7 +880,7 @@ fn check_hardware(bc: &BootConfig<'_>) -> Result<(), Refusal> {
         let hw = bc
             .hardware()
             .ok_or(Refusal::Hardware("this platform needs one"))?;
-        crate::platform::planner::decode_hardware(hw)
+        crate::platform::rp::config::decode_hardware(hw)
             .map(|_| ())
             .map_err(Refusal::Hardware)
     }

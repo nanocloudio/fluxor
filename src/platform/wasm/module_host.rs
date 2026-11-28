@@ -9,7 +9,7 @@
 use super::{host_destroy_module, host_instantiate_module, host_invoke_module};
 use crate::abi::wire::fmod::header::{self as fmod_header, flag};
 use crate::kernel::exec::scheduler::{self, NativeInit, NativeVtable};
-use crate::kernel::module::loader::{self, LoadedModule, ModuleHeader};
+use crate::kernel::module::loader::{LoadedModule, ModuleHeader};
 use crate::kernel::sys::errno;
 
 /// Kernel-side scratch heap each hosted module gets (the profile's
@@ -69,12 +69,14 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
         return errno::EINVAL;
     };
     if module.header.flags & flag::WASM_PAYLOAD == 0 {
-        log::error!("[wasm-kernel] module {slot}: .fmod is not a wasm payload");
+        crate::error!("[wasm-kernel] module {slot}: .fmod is not a wasm payload");
         return errno::ENOEXEC;
     }
 
-    let Ok(scratch) = loader::alloc_state(KERNEL_SCRATCH_BYTES) else {
-        log::error!("[wasm-kernel] module {slot}: no state arena for its scratch heap");
+    let Some(scratch) = crate::kernel::mem::arena::STATE
+        .alloc_guarded(KERNEL_SCRATCH_BYTES, crate::kernel::mem::arena::STATE_ALIGN)
+    else {
+        crate::error!("[wasm-kernel] module {slot}: no state arena for its scratch heap");
         return errno::ENOMEM;
     };
     crate::kernel::mem::heap::init_module_heap(slot, scratch, KERNEL_SCRATCH_BYTES);
@@ -87,7 +89,7 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
         }
         crate::kernel::mem::heap::reset_module_heap(slot);
         // SAFETY: the range allocated above; nothing kept a pointer into it.
-        unsafe { loader::free_state_range(scratch, KERNEL_SCRATCH_BYTES) };
+        unsafe { crate::kernel::mem::arena::STATE.free_guarded(scratch, KERNEL_SCRATCH_BYTES) };
         rc
     };
 
@@ -95,7 +97,7 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
     // payload, which the loader keeps mapped.
     let handle = unsafe { host_instantiate_module(code, code_size, core::ptr::null(), 0) };
     if handle < 0 {
-        log::error!("[wasm-kernel] module {slot}: host_instantiate_module failed ({handle})");
+        crate::error!("[wasm-kernel] module {slot}: host_instantiate_module failed ({handle})");
         return refuse(-1, handle);
     }
 
@@ -105,7 +107,7 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
     let in_chan = scheduler::get_module_port(slot, 0, 0);
     let out_chan = scheduler::get_module_port(slot, 1, 0);
     let ctrl_chan = scheduler::get_module_port(slot, 2, 0);
-    log::info!(
+    crate::info!(
         "[wasm-kernel] ports idx={slot} in0={in_chan} in1={} out0={out_chan} out1={} ctrl0={ctrl_chan}",
         scheduler::get_module_port(slot, 0, 1),
         scheduler::get_module_port(slot, 1, 1),
@@ -147,12 +149,12 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
         )
     };
     if n < 0 {
-        log::error!("[wasm-kernel] module {slot}: module_init_wasm failed ({n})");
+        crate::error!("[wasm-kernel] module {slot}: module_init_wasm failed ({n})");
         return refuse(handle, n);
     }
     let rc = if n >= 4 { i32::from_le_bytes(ret) } else { 0 };
     if rc != 0 {
-        log::error!("[wasm-kernel] module {slot}: module_init_wasm returned {rc}");
+        crate::error!("[wasm-kernel] module {slot}: module_init_wasm returned {rc}");
         return refuse(handle, if rc < 0 { rc } else { errno::EINVAL });
     }
 
@@ -205,5 +207,5 @@ unsafe fn release(state: *mut u8) {
     // SAFETY: a wasm import; the instance is never invoked again.
     unsafe { host_destroy_module(hosted.handle) };
     // SAFETY: the scratch arena `new` allocated; nothing steps on it again.
-    unsafe { loader::free_state_range(hosted.scratch, KERNEL_SCRATCH_BYTES) };
+    unsafe { crate::kernel::mem::arena::STATE.free_guarded(hosted.scratch, KERNEL_SCRATCH_BYTES) };
 }

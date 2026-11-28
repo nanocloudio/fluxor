@@ -83,8 +83,8 @@ pub mod well_known {
     /// Pointer to `rom_table_lookup` on RP2040.
     pub const TABLE_LOOKUP_RP2040: usize = 0x18;
 
-    /// One past the last address the bootrom occupies: 16 KiB on RP2040,
-    /// 32 KiB on RP2350, both mapped from zero.
+    /// One past the last address the bootrom occupies, mapped from zero: the
+    /// silicon's `rom_size` (16 KiB on RP2040, 32 KiB on RP2350).
     ///
     /// Every pointer read out of the header below is a bootrom function, so
     /// it lies inside this window. Checking that is what makes a header read
@@ -92,11 +92,8 @@ pub mod well_known {
     /// publishes neither — a `None` instead of a `blx` into whatever the
     /// bytes happened to be, which faults before any handler is installed to
     /// report it.
-    #[cfg(feature = "chip-rp2040")]
-    pub const ROM_END: usize = 16 * 1024;
-    /// One past the last address the bootrom occupies.
-    #[cfg(not(feature = "chip-rp2040"))]
-    pub const ROM_END: usize = 32 * 1024;
+    #[cfg(feature = "rp")]
+    pub const ROM_END: usize = crate::platform::chip::ROM_SIZE as usize;
 }
 
 /// Whether `addr` could be a bootrom entry point.
@@ -348,7 +345,7 @@ mod bootsel {
     /// arguments to a real function pointer.
     pub fn enter_bootsel(disable_msd: bool) -> Result<core::convert::Infallible, BootselError> {
         // A deliberate reboot is not a wedge.
-        crate::platform::rp_watchdog::disarm();
+        crate::platform::rp::watchdog::disarm();
         let interface_flags = if disable_msd {
             bootsel_flags::DISABLE_MSD
         } else {
@@ -395,7 +392,7 @@ mod bootsel {
                 )
             };
             // Still running: the liveness watchdog goes back on.
-            crate::platform::rp_watchdog::arm();
+            crate::platform::rp::watchdog::arm();
             Err(BootselError::Refused(rc))
         }
     }
@@ -408,11 +405,11 @@ mod bootsel {
     /// triggered — the SDK's `watchdog_reboot(0, 0, ..)`.
     pub fn reboot_to_flash() -> Result<core::convert::Infallible, BootselError> {
         // A deliberate reboot is not a wedge.
-        crate::platform::rp_watchdog::disarm();
+        crate::platform::rp::watchdog::disarm();
         #[cfg(feature = "chip-rp2040")]
         {
             use crate::platform::chip::{PSM_WDSEL, PSM_WDSEL_MASK, WATCHDOG_CTRL};
-            use crate::platform::rp_regs::{modify32, write32};
+            use crate::platform::rp::regs::{modify32, write32};
             const TRIGGER: u32 = 1 << 31;
             // SAFETY: fixed MMIO registers generated from the silicon TOML;
             // single boot thread. Selecting every block but the oscillators
@@ -443,7 +440,7 @@ mod bootsel {
                 )
             };
             // Still running: the liveness watchdog goes back on.
-            crate::platform::rp_watchdog::arm();
+            crate::platform::rp::watchdog::arm();
             Err(BootselError::Refused(rc))
         }
     }
@@ -465,7 +462,7 @@ mod bootsel {
     pub fn unique_id() -> Option<u64> {
         #[cfg(feature = "chip-rp2040")]
         {
-            crate::platform::rp_flash::unique_id::read()
+            crate::platform::rp::flash::unique_id::read()
         }
         #[cfg(not(feature = "chip-rp2040"))]
         {

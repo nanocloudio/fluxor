@@ -24,8 +24,15 @@
 // realistic MIDI rates and bounds the CPU a runaway producer can
 // steal from other modules in the same domain.
 
-use fluxor::abi::platform::native::linux::linux_alsa_midi as alsa_midi_tags;
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::HostNative;
 
+use crate::abi::platform::native::linux::linux_alsa_midi as alsa_midi_tags;
 
 struct LinuxAlsaMidiState {
     /// `events_in` channel handle (input port). `-1` when no
@@ -51,11 +58,14 @@ unsafe extern "C" fn linux_alsa_midi_step(state: *mut u8) -> i32 {
     0
 }
 
-fn build_linux_alsa_midi(module_idx: usize, _params: &[u8]) -> Result<Box<LinuxAlsaMidiState>, i32> {
+fn build_linux_alsa_midi(
+    module_idx: usize,
+    _params: &[u8],
+) -> Result<Box<LinuxAlsaMidiState>, i32> {
     // Unbound in mode=in graphs, where the handle is -1.
     let events_in = scheduler::module_port(module_idx, alsa_midi_tags::PORT_EVENTS_IN);
     let st = Box::new(LinuxAlsaMidiState { events_in });
-    log::warn!(
+    crate::warn!(
         "[inst] module {module_idx} = linux_alsa_midi (native, STUB — ALSA seq integration not yet implemented; \
          events_in={events_in} drains to /dev/null)"
     );
@@ -69,4 +79,5 @@ impl HostNative for LinuxAlsaMidiState {
 }
 
 /// The `linux_alsa_midi` native module.
-pub static LINUX_ALSA_MIDI: NativeVtable = host_vtable::<LinuxAlsaMidiState>(linux_alsa_midi_step, native::linux_alsa_midi::STATE_BYTES);
+pub static LINUX_ALSA_MIDI: NativeVtable =
+    host_vtable::<LinuxAlsaMidiState>(linux_alsa_midi_step, native::linux_alsa_midi::STATE_BYTES);

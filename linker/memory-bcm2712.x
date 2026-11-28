@@ -1,11 +1,8 @@
 /* BCM2712 / aarch64 bare-metal linker script
  *
- * RAM origin is board-dependent:
- *   QEMU virt: 0x4008_0000 (default -kernel load address)
- *   Pi 5: 0x8_0000 (GPU firmware loads kernel8.img here)
- *
- * Origin is set by build.rs via: -DRAM_ORIGIN=0x... (cargo:rustc-link-arg)
- * Default: QEMU virt address if not overridden.
+ * RAM_ORIGIN and RAM_CEILING are the board's (`[kernel.memory]` of its board
+ * file), set by build.rs with --defsym: on the Pi 5, 0x8_0000, where the GPU
+ * firmware loads kernel8.img.
  */
 
 ENTRY(_start)
@@ -24,8 +21,7 @@ EXTERN(_start)
  * and 0x4000_0000 up: the top 4 MiB of the first GB is the firmware's (its
  * nvram copy sits at 0x3FD2_xxxx), and the firmware places the DTB and
  * initramfs near 0x2E00_0000. A boot that writes over either never comes up,
- * so RAM stays below them and the zone starts at 1 GB. QEMU virt's zone
- * starts at 2 GB, above this region. */
+ * so RAM stays below them and the zone starts at 1 GB. */
 MEMORY {
     RAM : ORIGIN = RAM_ORIGIN, LENGTH = 512M
 }
@@ -114,9 +110,8 @@ SECTIONS {
 __start_block_addr = 0;
 
 /* Everything the kernel reserves in RAM — image, .bss, the stack — must end
- * below RAM_CEILING (build.rs: 0x2E00_0000 on the Pi 5, where the firmware
- * places the DTB and initramfs; 0x8000_0000 on QEMU virt, where the zone
- * starts). On the Pi 5 a
+ * below RAM_CEILING (the board's: 0x2E00_0000 on the Pi 5, where the
+ * firmware places the DTB and initramfs). On the Pi 5 a
  * .bss grown past it does not fail: the boot writes over the firmware's
  * region and the board stays dark with nothing on any console. A kernel
  * capacity raise that would do that fails the link here instead. */

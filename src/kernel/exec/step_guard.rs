@@ -22,10 +22,10 @@
 //! not observed at all. The forced-return trampoline that rewrites a stacked
 //! PC belongs to the memory-protection fault path, not to this timer.
 
+use crate::arch::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::sys::hal;
 use core::cell::UnsafeCell;
-use portable_atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 
 // ============================================================================
 // Fault state machine
@@ -406,8 +406,8 @@ static MPU_FAULT_PENDING: [AtomicBool; MAX_STEP_GUARD_CORES] = [
 /// step it is running: time that is not the module's (a masked flash
 /// operation, a park for another core's). Cleared when a step starts; the
 /// scheduler takes it out of the time it records for the step.
-static EXCLUDED_US: [portable_atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
-    [const { portable_atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
+static EXCLUDED_US: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
 
 /// A step starts on this core: nothing is excluded from it yet.
 #[inline]
@@ -684,7 +684,7 @@ pub fn push_fault(rec: FaultRecord) {
     // parse faults without a second channel — operators see the cascade
     // origin alongside the regular counters without decoding the binary
     // FaultRecord stream separately.
-    log::info!(
+    crate::info!(
         "MON_FAULT mod={} kind={} fault_count={} restart_count={} caused_by={} tick={}",
         rec.module_idx,
         rec.fault_kind,

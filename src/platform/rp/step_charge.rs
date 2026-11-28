@@ -21,7 +21,7 @@
 //!
 //! Pure arithmetic and atomics, so a host test drives it.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 /// Lines in the execute-in-place cache: 16 kB of 8-byte lines, on both
 /// chips.

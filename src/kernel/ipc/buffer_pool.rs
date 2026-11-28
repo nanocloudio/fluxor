@@ -9,17 +9,18 @@
 //!
 //! ## Concurrency
 //!
-//! The arena allocator (`alloc_buffer` / `release_buffer`) runs under one
-//! spin lock: channels open and close at graph build, on live graph changes
-//! and from module calls on any core. Each `BUFFER_REGISTRY` slot is touched
+//! Buffers come from the buffer arena (`kernel::mem::arena::BUFFER`), whose
+//! one spin lock serialises them: channels open and close at graph build, on
+//! live graph changes and from module calls on any core. Each `BUFFER_REGISTRY` slot is touched
 //! on every step from any core, so its fields are atomic. See
 //! `docs/architecture/concurrency.md`.
 //!
 //! ## Arena reuse
 //!
 //! Closing a channel returns its buffer to the arena: the region is merged
-//! with any free neighbours and either lowers the high-water mark or joins a
-//! bounded free list that later allocations take from (best fit, split). A
+//! with any free neighbours and either lowers the high-water mark or joins
+//! the arena's free extents, which later allocations take from (best fit,
+//! split) and the plan sizes one per channel. A
 //! node that admits and reaps workloads indefinitely therefore holds its
 //! buffer arena at a fixed point instead of exhausting it.
 //!
@@ -57,11 +58,12 @@
 //!
 //! Both modes use the same arena-allocated buffer.
 
-use portable_atomic::{
+use crate::arch::atomic::{
     AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering,
 };
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
+use crate::kernel::mem::arena::{Owner, BUFFER};
 
 use crate::kernel::ipc::channel::MAX_CHANNELS;
 use crate::kernel::sys::errno;
@@ -99,269 +101,44 @@ const _: () = assert!(
 pub const BUFFER_SIZE: usize = crate::abi::CHANNEL_BUFFER_SIZE;
 const _: () = assert!(BUFFER_SIZE == fluxor_contracts::ring_size::DEFAULT_RING_BYTES as usize);
 
-/// Buffer arena size: the kernel profile's (`kernel::config`). On the RP parts
-/// the arena is no static: each graph's plan carves it from the kernel's
-/// static pool at the plan's `buffer_arena` ceiling (the silicon TOML's
-/// `[kernel] buffer_arena_kb` by default), [`install_arena`].
-#[cfg(not(feature = "rp"))]
-const BUFFER_ARENA_SIZE: usize = crate::kernel::config::BUFFER_ARENA_SIZE;
-
 // ============================================================================
-// Buffer Arena (separate from module state arena)
+// The buffer arena
 // ============================================================================
 
 /// Alignment of every channel buffer: one cache line (`ring_size::RING_ALIGN`,
-/// the alignment the composer charges each ring at). Capacities are powers of
-/// two of at least 64 bytes (`channel_open`), so every buffer starts and ends
-/// on a line boundary: two channels never share a line, and cache maintenance
-/// on one buffer (a DMA-owned edge) never touches its neighbour.
-const BUFFER_ALIGN: usize = fluxor_contracts::ring_size::RING_ALIGN as usize;
+/// the alignment the composer charges each ring at, and the buffer arena's
+/// grain). Capacities are powers of two of at least 64 bytes
+/// (`channel_open`), so every buffer starts and ends on a line boundary: two
+/// channels never share a line, and cache maintenance on one buffer (a
+/// DMA-owned edge) never touches its neighbour.
+const BUFFER_ALIGN: usize = crate::kernel::mem::zone::BUFFER_ALIGN;
 
-#[cfg(not(feature = "rp"))]
-#[repr(C, align(64))]
-struct AlignedBufferArena([u8; BUFFER_ARENA_SIZE]);
-#[cfg(not(feature = "rp"))]
-const _: () = assert!(core::mem::align_of::<AlignedBufferArena>() == BUFFER_ALIGN);
-#[cfg(not(feature = "rp"))]
-static mut BUFFER_ARENA: AlignedBufferArena = AlignedBufferArena([0; BUFFER_ARENA_SIZE]);
+/// Bytes of buffers written off because they were still lent out when their
+/// channel closed: held until the next [`reset_buffer_arena`].
+static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 
-/// RP: the arena the graph's plan carved, `[base, base + cap)`; `(0, 0)` while
-/// a plan is in progress, when no buffer can be handed out.
-#[cfg(feature = "rp")]
-static ARENA_BASE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "rp")]
-static ARENA_CAP: AtomicUsize = AtomicUsize::new(0);
-
-/// The arena's first byte.
-#[inline]
-fn arena_base() -> *mut u8 {
-    #[cfg(feature = "rp")]
-    {
-        ARENA_BASE.load(Ordering::Acquire) as *mut u8
-    }
-    #[cfg(not(feature = "rp"))]
-    // SAFETY: an address computation on the arena static; nothing is read or
-    // written through it here.
-    unsafe {
-        core::ptr::addr_of_mut!(BUFFER_ARENA.0).cast::<u8>()
-    }
-}
-
-/// The arena's capacity in bytes.
-#[inline]
-fn arena_cap() -> usize {
-    #[cfg(feature = "rp")]
-    {
-        ARENA_CAP.load(Ordering::Acquire)
-    }
-    #[cfg(not(feature = "rp"))]
-    {
-        BUFFER_ARENA_SIZE
-    }
-}
-
-/// RP: give the arena the block the graph's plan carved for it
-/// (`kernel::mem::carve::place_arenas`), empty.
-#[cfg(feature = "rp")]
-pub fn install_arena(base: *mut u8, cap: usize) {
-    with_arena(|l| {
-        l.count = 0;
-        l.leaked = 0;
-        BUFFER_ARENA_OFFSET.store(0, Ordering::Relaxed);
-        ARENA_BASE.store(base as usize, Ordering::Release);
-        ARENA_CAP.store(cap, Ordering::Release);
-    });
-}
-
-/// RP: the plan starts over (`kernel::mem::carve::begin_plan`); nothing in
-/// the arena is live at a rebuild.
-#[cfg(feature = "rp")]
-pub fn uninstall_arena() {
-    with_arena(|l| {
-        l.count = 0;
-        l.leaked = 0;
-        BUFFER_ARENA_OFFSET.store(0, Ordering::Relaxed);
-        ARENA_BASE.store(0, Ordering::Release);
-        ARENA_CAP.store(0, Ordering::Release);
-    });
-}
-
-/// Bump high-water mark: `[0, offset)` has been handed out at some point;
-/// the returned regions inside it are on the free list. Written only under
-/// `ARENA_LOCK`; read without it by `arena_usage`.
-static BUFFER_ARENA_OFFSET: AtomicUsize = AtomicUsize::new(0);
-
-/// Serialises the arena allocator. A buffer is allocated when a channel
-/// opens and returned when it closes; both happen at graph build, on a live
-/// graph change, when the kernel closes a channel whose block lends came back
-/// (core 0, peers running), and on a module's own `channel::OPEN` / `CLOSE`
-/// from whichever core steps it.
-static ARENA_LOCK: AtomicBool = AtomicBool::new(false);
-
-/// A returned region of the arena, below the high-water mark.
-#[derive(Clone, Copy)]
-struct FreeRegion {
-    offset: u32,
-    size: u32,
-}
-
-/// Bounded free list of returned regions, kept coalesced: no two entries are
-/// adjacent, and none ends at the high-water mark (that region lowers the
-/// mark instead). A node that admits and reaps workloads for its whole life
-/// closes channels for its whole life; the free list is what lets each reaped
-/// workload's buffers serve the next one, whatever its capacities. A region
-/// returned while the list is full is leaked (counted in `leaked`) until the
-/// next `reset_buffer_arena`.
-const MAX_FREE_REGIONS: usize = 128;
-
-struct FreeList {
-    regions: [FreeRegion; MAX_FREE_REGIONS],
-    count: usize,
-    leaked: usize,
-}
-
-static mut FREE_LIST: FreeList = FreeList {
-    regions: [FreeRegion { offset: 0, size: 0 }; MAX_FREE_REGIONS],
-    count: 0,
-    leaked: 0,
-};
-
-/// Run `f` on the free list with `ARENA_LOCK` held.
-fn with_arena<R>(f: impl FnOnce(&mut FreeList) -> R) -> R {
-    while ARENA_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    // SAFETY: `ARENA_LOCK` is held, so this is the only reference.
-    let r = f(unsafe { &mut *core::ptr::addr_of_mut!(FREE_LIST) });
-    ARENA_LOCK.store(false, Ordering::Release);
-    r
-}
-
-/// Bytes an allocation of `size` occupies in the arena.
-fn arena_need(size: usize) -> Option<usize> {
-    size.checked_add(BUFFER_ALIGN - 1)
-        .map(|n| n & !(BUFFER_ALIGN - 1))
-}
-
-impl FreeList {
-    fn remove(&mut self, i: usize) {
-        self.regions[i] = self.regions[self.count - 1];
-        self.count -= 1;
-    }
-
-    /// Best fit: the smallest region that holds `need`, split if larger.
-    /// Returns its offset.
-    fn take(&mut self, need: usize) -> Option<usize> {
-        let i = (0..self.count)
-            .filter(|&i| self.regions[i].size as usize >= need)
-            .min_by_key(|&i| self.regions[i].size)?;
-        let r = self.regions[i];
-        if r.size as usize == need {
-            self.remove(i);
-        } else {
-            self.regions[i] = FreeRegion {
-                offset: r.offset + need as u32,
-                size: r.size - need as u32,
-            };
-        }
-        Some(r.offset as usize)
-    }
-
-    /// Return `[offset, offset + need)`: merge it with the free neighbours on
-    /// either side, then either lower the high-water mark (the region reaches
-    /// it) or record it.
-    fn give(&mut self, offset: usize, need: usize) {
-        let mut start = offset;
-        let mut end = offset + need;
-        let mut i = 0;
-        while i < self.count {
-            let r = self.regions[i];
-            let (r_start, r_end) = (r.offset as usize, (r.offset + r.size) as usize);
-            if r_end == start {
-                start = r_start;
-                self.remove(i);
-            } else if r_start == end {
-                end = r_end;
-                self.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        if end == BUFFER_ARENA_OFFSET.load(Ordering::Relaxed) {
-            BUFFER_ARENA_OFFSET.store(start, Ordering::Relaxed);
-        } else if self.count < MAX_FREE_REGIONS {
-            self.regions[self.count] = FreeRegion {
-                offset: start as u32,
-                size: (end - start) as u32,
-            };
-            self.count += 1;
-        } else {
-            self.leaked += end - start;
-        }
-    }
-}
-
-/// Bump high-water mark: `(used_bytes, total_bytes)` — resource-ledger
-/// sample for `POOL_BUFFER_ARENA`. Regions on the free list are inside
-/// `used_bytes`; `buffer_free_list_usage` reports them.
+/// `(used_bytes, total_bytes)`: the buffer arena's bump mark — returned
+/// buffers below it included, [`buffer_free_list_usage`] reports them — and
+/// its capacity.
 pub fn arena_usage() -> (usize, usize) {
-    (BUFFER_ARENA_OFFSET.load(Ordering::Relaxed), arena_cap())
+    (BUFFER.mark(), BUFFER.usage().1)
 }
 
-/// Returned-region occupancy: `(regions, region_bytes, leaked_bytes)`.
+/// Returned-buffer occupancy: `(extents, extent_bytes, leaked_bytes)`, where
+/// leaked is what the free extents dropped plus what was written off lent.
 pub fn buffer_free_list_usage() -> (usize, usize, usize) {
-    with_arena(|l| {
-        let bytes = l.regions[..l.count].iter().map(|r| r.size as usize).sum();
-        (l.count, bytes, l.leaked)
-    })
+    let (n, bytes, dropped) = BUFFER.free_list_usage();
+    (n, bytes, dropped + ABANDONED.load(Ordering::Relaxed))
 }
 
-/// Allocate a zeroed, `BUFFER_ALIGN`-aligned buffer of `size` bytes: the best
-/// fitting returned region if one holds it, otherwise from the high-water
-/// mark.
+/// Allocate a zeroed, `BUFFER_ALIGN`-aligned buffer of `size` bytes from the
+/// buffer arena (`kernel::mem::arena::BUFFER`): the smallest returned extent
+/// that holds it, otherwise the bump mark.
 fn alloc_buffer(size: usize) -> Option<*mut u8> {
-    let need = arena_need(size)?;
-    let got = with_arena(|l| {
-        if let Some(off) = l.take(need) {
-            return Ok(off);
-        }
-        let off = BUFFER_ARENA_OFFSET.load(Ordering::Relaxed);
-        if off + need > arena_cap()
-            || !crate::kernel::sys::resource_ledger::enforced_allows(
-                crate::abi::contracts::resource::POOL_BUFFER_ARENA,
-                (off + need) as u64,
-            )
-        {
-            return Err(off);
-        }
-        BUFFER_ARENA_OFFSET.store(off + need, Ordering::Relaxed);
-        Ok(off)
-    });
-    match got {
-        Ok(off) => {
-            // SAFETY: `off + need <= arena_cap()` (checked at the bump, and
-            // every free region lies below the mark), and the range is this
-            // caller's alone once it left the allocator.
-            unsafe {
-                let ptr = arena_base().add(off);
-                core::ptr::write_bytes(ptr, 0, size);
-                Some(ptr)
-            }
-        }
-        Err(used) => {
-            log::error!(
-                "[buf] arena full need={need} used={used} cap={}",
-                arena_cap()
-            );
-            crate::kernel::sys::resource_ledger::deny(
-                crate::abi::contracts::resource::POOL_BUFFER_ARENA,
-            );
-            None
-        }
-    }
+    let ptr = BUFFER.alloc(size, BUFFER_ALIGN, Owner::Kernel)?;
+    // SAFETY: the arena handed `size` bytes at `ptr` to this caller alone.
+    unsafe { core::ptr::write_bytes(ptr, 0, size) };
+    Some(ptr)
 }
 
 /// Return a buffer `alloc_buffer` handed out for `size` bytes.
@@ -370,30 +147,22 @@ fn alloc_buffer(size: usize) -> Option<*mut u8> {
 /// `ptr` came from `alloc_buffer(size)` and nothing reaches it any more: no
 /// registry slot names it and no lend of it is outstanding.
 unsafe fn release_buffer(ptr: *mut u8, size: usize) {
-    let base = arena_base() as usize;
-    let addr = ptr as usize;
-    let Some(need) = arena_need(size) else { return };
-    if size == 0 || base == 0 || addr < base || addr + need > base + arena_cap() {
-        return;
-    }
-    with_arena(|l| l.give(addr - base, need));
+    // SAFETY: the caller's contract.
+    unsafe { BUFFER.free(ptr, size) };
 }
 
 /// Account a buffer that cannot be returned (it is still lent out) as leaked
 /// until the next `reset_buffer_arena`.
 fn abandon_buffer(size: usize) {
-    if let Some(need) = arena_need(size) {
-        with_arena(|l| l.leaked += need);
+    if let Some(need) = crate::kernel::mem::arena::footprint(size, BUFFER_ALIGN) {
+        ABANDONED.fetch_add(need, Ordering::Relaxed);
     }
 }
 
 /// Reset the buffer arena for a new graph configuration.
 pub fn reset_buffer_arena() {
-    with_arena(|l| {
-        l.count = 0;
-        l.leaked = 0;
-        BUFFER_ARENA_OFFSET.store(0, Ordering::Relaxed);
-    });
+    BUFFER.reset();
+    ABANDONED.store(0, Ordering::Relaxed);
 }
 
 // ============================================================================
@@ -602,13 +371,13 @@ pub fn alloc_streaming(channel: i16, capacity: usize) -> i32 {
                     // Roll back the slot claim so it can be retried for a
                     // smaller capacity.
                     slot.state.store(STATE_FREE, Ordering::Release);
-                    log::warn!("[buf] arena exhausted size={capacity}");
+                    crate::warn!("[buf] arena exhausted size={capacity}");
                     return -1;
                 }
             }
         }
     }
-    log::warn!("[buf] no free slots ch={channel}");
+    crate::warn!("[buf] no free slots ch={channel}");
     -1
 }
 

@@ -8,6 +8,22 @@
 // Params are declared in `modules/platform/linux/linux_audio/manifest.toml`
 // and packed into the kernel's TLV stream by the config tool.
 
+use crate::abi::platform::native::linux as native;
+use crate::platform::linux::hal::linux_now_micros;
+
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::linux_surface_traits_scan::SURFACE_AUDIO;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_str;
+use crate::platform::linux::native_params::tlv_u32;
+use crate::platform::linux::native_params::tlv_u8;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+use std::path::Path;
+
 #[cfg(feature = "host-playback")]
 mod playback_backend {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -38,7 +54,7 @@ mod playback_backend {
                 (sample_rate as usize * channels as usize) / 4,
             )));
             let queue_for_cb = Arc::clone(&queue);
-            let underrun_logged = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let underrun_logged = Arc::new(crate::arch::atomic::AtomicU32::new(0));
             let underrun_for_cb = Arc::clone(&underrun_logged);
             let stream = device
                 .build_output_stream(
@@ -59,10 +75,10 @@ mod playback_backend {
                             for s in &mut out[filled..] {
                                 *s = 0;
                             }
-                            let prev =
-                                underrun_for_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let prev = underrun_for_cb
+                                .fetch_add(1, crate::arch::atomic::Ordering::Relaxed);
                             if prev == 0 || prev.is_multiple_of(1000) {
-                                log::warn!(
+                                crate::warn!(
                                     "[linux_audio] underrun (silenced {} sample(s); count={})",
                                     out.len() - filled,
                                     prev + 1
@@ -70,12 +86,12 @@ mod playback_backend {
                             }
                         }
                     },
-                    move |e| log::warn!("[linux_audio] cpal stream error: {e}"),
+                    move |e| crate::warn!("[linux_audio] cpal stream error: {e}"),
                     None,
                 )
                 .map_err(|e| format!("cpal build_output_stream: {e}"))?;
             stream.play().map_err(|e| format!("cpal play: {e}"))?;
-            log::info!(
+            crate::info!(
                 "[linux_audio] cpal stream started ({}Hz {}ch on '{}')",
                 sample_rate,
                 channels,
@@ -104,7 +120,7 @@ mod playback_backend {
 
 use std::io::{Seek, SeekFrom, Write};
 
-use fluxor::abi::registry::stream_clock::QUERY as STREAM_CLOCK_QUERY;
+use crate::abi::registry::stream_clock::QUERY as STREAM_CLOCK_QUERY;
 
 struct LinuxAudioClock {
     started: bool,
@@ -151,8 +167,8 @@ struct LinuxAudioState {
 // Param TLV tags come from the module's `manifest.toml` `[[params]]` table,
 // generated into `abi::platform::native`. `mode` selects wav=0, raw=1, null=2,
 // playback=3.
-use fluxor::abi::platform::native::linux::linux_audio as audio_tags;
-use fluxor::abi::platform::native::linux::linux_audio::{
+use crate::abi::platform::native::linux::linux_audio as audio_tags;
+use crate::abi::platform::native::linux::linux_audio::{
     TAG_CHANNELS as AUDIO_TAG_CHANNELS, TAG_MODE as AUDIO_TAG_MODE, TAG_PATH as AUDIO_TAG_PATH,
     TAG_SAMPLE_RATE as AUDIO_TAG_SAMPLE_RATE,
 };
@@ -179,7 +195,7 @@ fn resolve_audio_mode(raw: u8) -> AudioMode {
             AUDIO_MODE_RAW => AudioMode::Raw,
             AUDIO_MODE_NULL => AudioMode::Null,
             AUDIO_MODE_PLAYBACK => {
-                log::warn!(
+                crate::warn!(
                     "[linux_audio] mode='playback' requires --features host-playback; using wav"
                 );
                 AudioMode::Wav
@@ -215,27 +231,27 @@ fn write_wav_header(
     Ok(())
 }
 
-fn linux_stream_time_dispatch(
+pub(super) fn linux_stream_time_dispatch(
     handle: i32,
     opcode: u32,
     arg: &mut [u8],
-    _data: fluxor::kernel::module::user_span::UserSpan<'_>,
+    _data: crate::kernel::module::user_span::UserSpan<'_>,
 ) -> i32 {
     if opcode != STREAM_CLOCK_QUERY {
-        return fluxor::kernel::sys::errno::ENOSYS;
+        return crate::kernel::sys::errno::ENOSYS;
     }
     if handle >= 0 {
-        return fluxor::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::errno::EINVAL;
     }
     let Some(out) = arg.get_mut(..24) else {
-        return fluxor::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::errno::EINVAL;
     };
 
     // SAFETY: the audio clock is written only by the audio step on the
     // scheduler thread, which is the thread running this call.
     let clock = unsafe { &*core::ptr::addr_of!(LINUX_AUDIO_CLOCK) };
     if !clock.started || clock.sample_rate == 0 || clock.channels == 0 {
-        return fluxor::kernel::sys::errno::ENODEV;
+        return crate::kernel::sys::errno::ENODEV;
     }
 
     let bytes_per_frame = clock.channels as u64 * 2;
@@ -325,7 +341,7 @@ unsafe extern "C" fn linux_audio_step(state: *mut u8) -> i32 {
         AudioMode::Raw | AudioMode::Wav => {
             if let Some(f) = st.file.as_mut() {
                 if let Err(e) = f.write_all(&buf[..n]) {
-                    log::warn!("[linux_audio] write failed: {e}");
+                    crate::warn!("[linux_audio] write failed: {e}");
                     st.failed = true;
                     return 0;
                 }
@@ -342,7 +358,7 @@ unsafe extern "C" fn linux_audio_step(state: *mut u8) -> i32 {
                     let sr = st.sample_rate;
                     let ch = st.channels;
                     if let Err(e) = write_wav_header(f, sr, ch, total) {
-                        log::warn!("[linux_audio] header refresh failed: {e}");
+                        crate::warn!("[linux_audio] header refresh failed: {e}");
                     }
                     let _ = f.seek(SeekFrom::End(0));
                     st.bytes_since_flush = 0;
@@ -379,7 +395,7 @@ fn build_linux_audio(module_idx: usize, params: &[u8]) -> Result<Box<LinuxAudioS
         if let Some(parent) = Path::new(&path).parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
-                    log::warn!("[linux_audio] mkdir '{}' failed: {}", parent.display(), e);
+                    crate::warn!("[linux_audio] mkdir '{}' failed: {}", parent.display(), e);
                     failed = true;
                 }
             }
@@ -388,14 +404,14 @@ fn build_linux_audio(module_idx: usize, params: &[u8]) -> Result<Box<LinuxAudioS
             Ok(mut f) => {
                 if matches!(mode, AudioMode::Wav) {
                     if let Err(e) = write_wav_header(&mut f, sample_rate, channels, 0) {
-                        log::warn!("[linux_audio] header write failed: {e}");
+                        crate::warn!("[linux_audio] header write failed: {e}");
                         failed = true;
                     }
                 }
                 file = Some(f);
             }
             Err(e) => {
-                log::warn!("[linux_audio] open '{path}' failed: {e}");
+                crate::warn!("[linux_audio] open '{path}' failed: {e}");
                 failed = true;
             }
         }
@@ -407,7 +423,7 @@ fn build_linux_audio(module_idx: usize, params: &[u8]) -> Result<Box<LinuxAudioS
         #[cfg(feature = "host-playback")]
         AudioMode::Playback => "playback",
     };
-    log::info!("[linux_audio] mode={mode_str} {sample_rate}Hz {channels}ch path='{path}'",);
+    crate::info!("[linux_audio] mode={mode_str} {sample_rate}Hz {channels}ch path='{path}'",);
     // SAFETY: module construction; no other thread observes
     // `LINUX_AUDIO_CLOCK` until step starts running.
     unsafe {
@@ -423,7 +439,7 @@ fn build_linux_audio(module_idx: usize, params: &[u8]) -> Result<Box<LinuxAudioS
     // packed (channels << 24) | (rate & 0x00FF_FFFF).
     SURFACE_AUDIO.store(
         ((channels as u32) << 24) | (sample_rate & 0x00FF_FFFF),
-        std::sync::atomic::Ordering::Relaxed,
+        crate::arch::atomic::Ordering::Relaxed,
     );
 
     #[cfg(feature = "host-playback")]
@@ -434,7 +450,7 @@ fn build_linux_audio(module_idx: usize, params: &[u8]) -> Result<Box<LinuxAudioS
         match playback_backend::PlaybackBackend::spawn(sample_rate, channels) {
             Ok(p) => (Some(p), cap),
             Err(e) => {
-                log::warn!("[linux_audio] playback init failed: {e}; muting");
+                crate::warn!("[linux_audio] playback init failed: {e}; muting");
                 failed = true;
                 (None, 0)
             }
@@ -444,22 +460,22 @@ fn build_linux_audio(module_idx: usize, params: &[u8]) -> Result<Box<LinuxAudioS
     };
     let in_chan = scheduler::module_port(module_idx, audio_tags::PORT_AUDIO);
     let st = Box::new(LinuxAudioState {
-            in_chan,
-            failed,
-            mode,
-            file,
-            start_micros,
-            sample_rate,
-            channels,
-            bytes_written: 0,
-            bytes_since_flush: 0,
-            flush_interval,
-            #[cfg(feature = "host-playback")]
-            playback,
-            #[cfg(feature = "host-playback")]
-            playback_cap_samples,
-        });
-    log::info!("[inst] module {module_idx} = linux_audio (native) in={in_chan}");
+        in_chan,
+        failed,
+        mode,
+        file,
+        start_micros,
+        sample_rate,
+        channels,
+        bytes_written: 0,
+        bytes_since_flush: 0,
+        flush_interval,
+        #[cfg(feature = "host-playback")]
+        playback,
+        #[cfg(feature = "host-playback")]
+        playback_cap_samples,
+    });
+    crate::info!("[inst] module {module_idx} = linux_audio (native) in={in_chan}");
     Ok(st)
 }
 
@@ -470,4 +486,5 @@ impl HostNative for LinuxAudioState {
 }
 
 /// The `linux_audio` native module.
-pub static LINUX_AUDIO: NativeVtable = host_vtable::<LinuxAudioState>(linux_audio_step, native::linux_audio::STATE_BYTES);
+pub static LINUX_AUDIO: NativeVtable =
+    host_vtable::<LinuxAudioState>(linux_audio_step, native::linux_audio::STATE_BYTES);

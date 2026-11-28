@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build one kernel image for a board (or host) and emit its raw boot image.
 #
-#   tools/firmware.sh [pico|picow|pico2w|waveshare-lcd4|qemu-virt|pi5|wasm]
+#   tools/firmware.sh [pico|picow|pico2w|waveshare-lcd4|pi5|qemu-uefi-arm64|uefi|wasm]
 #
 # The Makefile's `firmware` target calls this. It lives here rather than
 # in a recipe because per-target dispatch is a conditional, and
@@ -23,9 +23,9 @@
 #   board → targets/boards/<id>.toml   [board] silicon → targets/silicon/<s>.toml
 #   host  → targets/host/<id>.toml     (no silicon; it is not a chip)
 #
-# Cargo features come from the board's own [build] cargo_features when it
-# declares them (pi5 does: `board-pi5` selects board-specific platform code
-# over the plain chip feature) and from its silicon's otherwise.
+# Cargo features come from the silicon's (or host's) [build] cargo_features:
+# they pick the die, never the board. What a board changes is data the
+# kernel build reads from the board's own file (FLUXOR_BOARD, below).
 set -euo pipefail
 
 TARGET="${1:-${TARGET:-pico2w}}"
@@ -34,7 +34,7 @@ BOARD_TOML="targets/boards/$TARGET.toml"
 HOST_TOML="targets/host/$TARGET.toml"
 
 # Read `key = value` from within `[section]` of a target TOML. Values are
-# either a bare string ("rp2350") or a single-line array (["board-pi5"]);
+# either a bare string ("rp2350") or a single-line array (["chip-rp2350b"]);
 # both reduce to a comma-separated scalar, which is what cargo wants for
 # --features anyway.
 toml_get() {
@@ -61,8 +61,7 @@ if [[ -f "$BOARD_TOML" && -n "$(toml_get board host "$BOARD_TOML")" ]]; then
     }
     SILICON=""
     RUST_TARGET="$(toml_get build rust_target "$HOST_TOML")"
-    FEATURES="$(toml_get build cargo_features "$BOARD_TOML")"
-    [[ -n "$FEATURES" ]] || FEATURES="$(toml_get build cargo_features "$HOST_TOML")"
+    FEATURES="$(toml_get build cargo_features "$HOST_TOML")"
 elif [[ -f "$BOARD_TOML" ]]; then
     SILICON="$(toml_get board silicon "$BOARD_TOML")"
     SILICON_TOML="targets/silicon/$SILICON.toml"
@@ -71,9 +70,7 @@ elif [[ -f "$BOARD_TOML" ]]; then
         exit 2
     }
     RUST_TARGET="$(toml_get build rust_target "$SILICON_TOML")"
-    # Board features win over silicon features when declared; see above.
-    FEATURES="$(toml_get build cargo_features "$BOARD_TOML")"
-    [[ -n "$FEATURES" ]] || FEATURES="$(toml_get build cargo_features "$SILICON_TOML")"
+    FEATURES="$(toml_get build cargo_features "$SILICON_TOML")"
 elif [[ -f "$HOST_TOML" ]]; then
     SILICON=""
     RUST_TARGET="$(toml_get build rust_target "$HOST_TOML")"
@@ -116,10 +113,11 @@ if [[ -n "${FIRMWARE_PLAN_ONLY:-}" ]]; then
     exit 0
 fi
 
-# Board facts the kernel compiles in (the crystal frequency, for one) come
-# from the board TOML, so build.rs has to know which board this is. The
-# silicon alone cannot answer it: two boards over one die fit different
-# crystals, and one of them would silently get the other's clock.
+# Board facts the kernel compiles in (the crystal, the load address, the
+# console, the step deadline on an emulator) come from the board TOML
+# (`board_generated.rs`), so build.rs has to know which board this is. The
+# silicon alone cannot answer it: two boards over one die differ, and one of
+# them would silently get the other's facts.
 export FLUXOR_BOARD="$TARGET"
 
 RELEASE_DIR="target/$RUST_TARGET/release"
@@ -154,11 +152,10 @@ esac
 # Keep a board-scoped copy of the ELF beside the raw image.
 #
 # cargo writes the ELF per *triple*, so two boards over one triple overwrite
-# each other there: pi5 (board-pi5) and qemu-virt (chip-bcm2712) are the same
-# aarch64-unknown-none, and whichever built last wins. The failure is silent
-# rather than an error — a pi5 kernel run under QEMU drives the RP1 UART over
-# PCIe, which QEMU does not have, so it boots and says nothing — indistinguishable
-# from an image that never started.
+# each other there: pi5 and qemu-uefi-arm64 are both aarch64-unknown-none, and
+# whichever built last wins — and two RP boards over one die differ by their
+# board facts. The failure is silent rather than an error: an image built for
+# another board boots with that board's facts.
 #
 # Anything wanting "the ELF for this board" should read this copy. The
 # per-triple path remains whatever was built last and cannot be trusted to
@@ -309,7 +306,7 @@ case "$SILICON" in
         --dispatch-from "kernel::module::syscalls::syscall_provider_"
         --dispatch-from "kernel::module::syscalls::release_module_handles"
         --dispatch-table "kernel::module::syscalls::init_providers"
-        --dispatch-table "platform::rp_providers::init"
+        --dispatch-table "platform::rp::providers::init"
         --dispatch-depth 1
     )
     SYSCALL_ENTRIES=(
@@ -320,11 +317,11 @@ case "$SILICON" in
         --entry syscall_provider_open --entry syscall_provider_call
         --entry syscall_provider_query --entry syscall_provider_close
     )
-    if [[ "$SILICON" == "rp2350" ]]; then
-        CORE0_LINES=(--interrupt TIMER1_IRQ_0 --interrupt TIMER1_IRQ_1 --interrupt TIMER1_IRQ_2)
-    else
-        CORE0_LINES=(--interrupt TIMER_IRQ_1 --interrupt TIMER_IRQ_2 --interrupt TIMER_IRQ_3)
-    fi
+    CORE0_LINES=(
+        --interrupt "rp::step_guard::step_guard_irq"
+        --interrupt "rp::step_guard::module_timer_irq"
+        --interrupt "rp::timer::scheduler_alarm_irq"
+    )
     python3 tools/img/kernel_stack_bound.py "target/$TARGET/firmware.elf" \
         --root fluxor_rp_main \
         --limit $(( RAM_BYTES - STATIC_MAX_KB * 1024 - KERNEL_HEADROOM )) \
@@ -346,7 +343,7 @@ case "$SILICON" in
             exit 6
         }
         python3 tools/img/kernel_stack_bound.py "target/$TARGET/firmware.elf" \
-            --root fluxor::platform::rp_core1::core1_entry \
+            --root fluxor::platform::rp::core1::core1_entry \
             --limit $((STACK_KB * 1024 - KERNEL_HEADROOM)) \
             "${WHERE_CALLS_LEAD[@]}" \
             --leaf "kernel::module::syscalls::primary_" \

@@ -93,9 +93,13 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
     // one entry per owner slot and execution domain.
     super::pacer::size_graph_pacers(owners).map_err(|e| refused(res::POOL_OWNERS, e))?;
     super::multigraph::size_resident_graphs(owners).map_err(|e| refused(res::POOL_OWNERS, e))?;
-    #[cfg(feature = "host-linux")]
-    crate::kernel::workload::owner_log::size(owners).map_err(|e| refused(res::POOL_OWNERS, e))?;
-    crate::kernel::workload::code_pack::size(owners).map_err(|e| refused(res::POOL_OWNERS, e))?;
+    if let Some(side) = crate::kernel::workload::owner::side_table() {
+        // SAFETY: graph preparation, as the caller's contract.
+        unsafe { (side.size)(owners) }.map_err(|e| refused(res::POOL_OWNERS, e))?;
+    }
+    // SAFETY: graph preparation, as the caller's contract.
+    unsafe { crate::kernel::module::code_region::size(owners) }
+        .map_err(|e| refused(res::POOL_OWNERS, e))?;
     crate::kernel::workload::workload_graph::size(owners)
         .map_err(|e| refused(res::POOL_OWNERS, e))?;
     crate::kernel::workload::endpoints::size(owners).map_err(|e| refused(res::POOL_OWNERS, e))?;
@@ -106,8 +110,6 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
         .map_err(|e| refused(res::POOL_HANDLES, e))?;
     crate::kernel::ipc::lend::size(whole(res::POOL_LENDS))
         .map_err(|e| refused(res::POOL_LENDS, e))?;
-    crate::kernel::module::loader::size_free_list(whole(res::POOL_STATE_FREE_LIST))
-        .map_err(|e| refused(res::POOL_STATE_FREE_LIST, e))?;
     // The isolation slots: the node graph's isolated modules, plus the
     // reserve workloads' gated modules take theirs from.
     #[cfg(feature = "chip-bcm2712")]
@@ -126,6 +128,23 @@ unsafe fn size_tables(config: &Config) -> Result<(), crate::kernel::sys::resourc
             );
             return Err(ledger::Refused);
         }
+    }
+    // The arenas' free extents and grant rows, after the isolation slots:
+    // an isolated module's page-padded memory takes a grant row.
+    {
+        use crate::kernel::mem::arena;
+        // SAFETY: graph preparation, as the caller's contract: no allocation
+        // is in flight and no domain zeroes in its slack.
+        unsafe {
+            arena::STATE.size_lists(whole(res::POOL_STATE_FREE_LIST), arena::state_grant_rows())
+        }
+        .map_err(|e| refused(res::POOL_STATE_FREE_LIST, e))?;
+        // SAFETY: as above.
+        unsafe { arena::BUFFER.size_lists(whole(res::POOL_BUFFER_FREE_LIST), 0) }
+            .map_err(|e| refused(res::POOL_BUFFER_FREE_LIST, e))?;
+        // SAFETY: as above.
+        unsafe { arena::CODE.size_lists(arena::code_rows(), arena::code_rows()) }
+            .map_err(|e| refused(res::POOL_CODE_REGION, e))?;
     }
     // A ring per edge with an interrupt-mode end; past the profile's rings
     // an edge loses its routing, logged when it is wired.
@@ -195,12 +214,9 @@ pub fn setup() -> bool {
     }
 
     if !read_config_into(config) {
-        log::error!("[config] not found");
+        crate::error!("[config] not found");
         return false;
     }
-    // Scan runtime parameter store (flash sector with persistent overrides)
-    hal::boot_scan();
-
     // Initialize step guard timer hardware
     step_guard::init();
 
@@ -221,17 +237,19 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // SAFETY: prepare_graph runs single-threaded during graph bring-up.
     let config: &'static Config = unsafe { &*core::ptr::addr_of!(STATIC_CONFIG) };
     let Some(composed) = config.composed() else {
-        log::error!("[graph] no composed graph");
+        crate::error!("[graph] no composed graph");
         return Err(crate::kernel::sys::errno::EINVAL);
     };
     let module_count = usize::from(composed.module_count());
     let edge_count = usize::from(composed.edge_count());
     if module_count == 0 {
-        log::error!("[graph] no modules");
+        crate::error!("[graph] no modules");
         return Err(crate::kernel::sys::errno::EINVAL);
     }
     if module_count > MAX_MODULES || edge_count > MAX_CHANNELS {
-        log::error!("[graph] {module_count} modules / {edge_count} edges past the kernel's domain");
+        crate::error!(
+            "[graph] {module_count} modules / {edge_count} edges past the kernel's domain"
+        );
         return Err(crate::kernel::sys::errno::E2BIG);
     }
 
@@ -239,7 +257,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // composition record cached for the last one stands.
     super::attest::forget_blob_digests();
 
-    log::info!("[graph] modules={module_count} edges={edge_count}");
+    crate::info!("[graph] modules={module_count} edges={edge_count}");
 
     // SAFETY: prepare_graph is the single mutator of SCHED until
     // graph stepping resumes; this `&mut` is exclusive.
@@ -290,7 +308,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // A rebuild drops every workload, and with them the code packs they
     // brought.
     crate::kernel::workload::workload_graph::reset_pending();
-    crate::kernel::workload::code_pack::reset();
+    crate::kernel::module::code_region::reset();
     // Drop any EL0-isolation page tables from a previous graph so a
     // reconfigure rebuilds them from the new graph's regions. No-op on
     // non-BCM2712 platforms.
@@ -324,7 +342,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // Store graph-level sample rate from config header
     sched.graph_sample_rate = config.header.graph_sample_rate;
     if sched.graph_sample_rate != 0 {
-        log::info!("[graph] sample_rate={}", sched.graph_sample_rate);
+        crate::info!("[graph] sample_rate={}", sched.graph_sample_rate);
     }
 
     // Store tick_us from config header (0 = default 1000us)
@@ -335,7 +353,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
         raw_tick_us
     };
     if raw_tick_us != 0 {
-        log::info!("[graph] tick_us={}", sched.tick_us);
+        crate::info!("[graph] tick_us={}", sched.tick_us);
     }
 
     // The node runs every domain its graph declares, occupied or not (a
@@ -381,7 +399,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     }
 
     super::splice::admit_boot(composed, usize::from(config.domain_count)).map_err(|why| {
-        log::error!("[graph] node graph refused: {}", why.name());
+        crate::error!("[graph] node graph refused: {}", why.name());
         why.code()
     })
 }
@@ -403,7 +421,7 @@ pub fn instantiate_graph(
         match super::splice::instantiate_batch(&mut st, 1) {
             Ok(_) if st.loading() => {
                 if !walk.record_poll() {
-                    log::error!(
+                    crate::error!(
                         "[inst] module {} still loading after {} polls",
                         walk.next_entry(),
                         walk.polls()
@@ -418,7 +436,7 @@ pub fn instantiate_graph(
                 walk.advance_instantiated();
             }
             Err(why) => {
-                log::error!(
+                crate::error!(
                     "[inst] module {} refused the graph: {}",
                     walk.next_entry(),
                     why.name()
@@ -428,7 +446,7 @@ pub fn instantiate_graph(
         }
     }
     super::splice::finish(st).map_err(|why| {
-        log::error!("[graph] node graph not published: {}", why.name());
+        crate::error!("[graph] node graph not published: {}", why.name());
         why.code()
     })?;
     Ok(n)
@@ -559,7 +577,7 @@ pub(crate) fn wire_isr_bridges(edges: &mut [Edge]) {
             edge.from_module as ModuleId,
             edge.to_module as ModuleId,
         ) else {
-            log::error!(
+            crate::error!(
                 "[isr] no ring left for edge {}->{}: the boot plan sized none for it",
                 edge.from_module,
                 edge.to_module,
@@ -568,7 +586,7 @@ pub(crate) fn wire_isr_bridges(edges: &mut [Edge]) {
         };
         edge.bridge_slot = slot_idx as i8;
         wired += 1;
-        log::info!(
+        crate::info!(
             "[isr] bridge slot {slot_idx} wired for edge {}->{} (from_isr={from_isr} to_isr={to_isr})",
             edge.from_module,
             edge.to_module,
@@ -658,7 +676,7 @@ pub fn pump_isr_bridges() {
                     // scheduler thread; no concurrent producer
                     // races here in single-core builds). Log if it
                     // ever happens.
-                    log::warn!(
+                    crate::warn!(
                         "[isr] bridge ring overflow on edge {}->{} after is_full check; \
                          {} bytes lost",
                         edge.from_module,
@@ -773,7 +791,7 @@ pub(crate) fn register_isr_module(
 
     if exec_mode == ExecMode::Irq {
         let Some(irq) = module_irq(module_idx) else {
-            log::error!("[isr] irq-domain module {module_idx} has no IRQ assigned — skipping");
+            crate::error!("[isr] irq-domain module {module_idx} has no IRQ assigned — skipping");
             return None;
         };
         let entry = match &modules[module_idx] {
@@ -782,7 +800,7 @@ pub(crate) fn register_isr_module(
             ModuleSlot::Empty => return None,
         };
         let Some((isr_entry, state_ptr)) = entry else {
-            log::error!(
+            crate::error!(
                 "[isr] irq-domain module {module_idx} has no interrupt entry — refusing to \
                  dispatch its cooperative step from IRQ context"
             );
@@ -798,7 +816,7 @@ pub(crate) fn register_isr_module(
             out_bridges,
         });
         if rc < 0 {
-            log::error!("[isr] failed to register irq-domain module {module_idx}");
+            crate::error!("[isr] failed to register irq-domain module {module_idx}");
             return None;
         }
         if !bind {
@@ -810,11 +828,11 @@ pub(crate) fn register_isr_module(
         let bind_rc = crate::kernel::sys::hal::irq_bind(
             irq as u32,
             irq::IRQ_MODULE_EVENT,
-            crate::kernel::sys::hal::IrqAck::None,
+            crate::kernel::sys::hal::IrqLine::Edge,
             crate::kernel::exec::domains::domain_core(domain) as u8,
         );
         if bind_rc < 0 {
-            log::warn!(
+            crate::warn!(
                 "[isr] hal::irq_bind(irq={irq}) returned {bind_rc} — interrupt dispatch may \
                  not fire on this platform"
             );
@@ -848,7 +866,9 @@ pub(crate) fn register_isr_module(
         out_bridges,
     );
     if rc < 0 {
-        log::error!("[isr] failed to register timer-domain module {module_idx} (domain {domain})");
+        crate::error!(
+            "[isr] failed to register timer-domain module {module_idx} (domain {domain})"
+        );
         return None;
     }
     Some(IsrRegistration::Timer { period_us, core })
@@ -857,14 +877,15 @@ pub(crate) fn register_isr_module(
 /// Log the arenas the node's graph and its workloads drew: the one-line
 /// `[arena]` summary each platform writes once its graph is up.
 pub fn log_arena_usage() {
-    let (state_used, state_cap) = crate::kernel::module::loader::arena_usage();
+    let state = &crate::kernel::mem::arena::STATE;
+    let (state_used, state_cap) = (state.mark(), state.usage().1);
     let (cfg_used, cfg_cap) = crate::kernel::boot::config::config_params_usage();
     let (buf_used, buf_cap) = crate::kernel::ipc::buffer_pool::arena_usage();
     // `cfg` is the params the graph borrows in place against its blob's
     // length; `heap` is what module heaps have committed against their caps
     // (an elastic heap commits as it allocates).
     let (heaps, heap_committed, heap_cap, _) = crate::kernel::mem::heap::heaps_usage();
-    log::info!(
+    crate::info!(
         "[arena] state={state_used}/{state_cap} cfg={cfg_used}/{cfg_cap} buf={buf_used}/{buf_cap} \
          heap={heap_committed}/{heap_cap} heaps={heaps}"
     );

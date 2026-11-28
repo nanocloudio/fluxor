@@ -122,6 +122,17 @@ pub static INIT_SEQ: [InitCmd; INIT_SEQ_LEN] = [
     cmd(0x3A, &[0x60]), // COLMOD: RGB666 (18-bit, 16-pin bus with EPF=1)
 ];
 
+/// Commands in [`MIRROR_SEQ`].
+pub const MIRROR_SEQ_LEN: usize = 3;
+
+/// Sent after [`INIT_SEQ`] when the panel's source scan is reversed:
+/// command bank 0, the reversed direction, command bank off.
+pub static MIRROR_SEQ: [InitCmd; MIRROR_SEQ_LEN] = [
+    cmd(0xFF, &[0x77, 0x01, 0x00, 0x00, 0x10]),
+    cmd(0xC7, &[0x04]),
+    cmd(0xFF, &[0x77, 0x01, 0x00, 0x00, 0x00]),
+];
+
 /// SLEEP_OUT command (requires 120ms delay after)
 pub const CMD_SLEEP_OUT: u8 = 0x11;
 

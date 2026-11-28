@@ -10,15 +10,21 @@
 //! live in [`aarch64`], parameterised by the platform at boot; the Cortex-M
 //! primitives are the modules below.
 
+/// The atomics `src/` names: the core library's where the processor has
+/// them, a critical-section shim for the widths a Cortex-M lacks.
+pub mod atomic;
+/// The barrier before a register write that hands memory to a DMA engine.
+/// Always compiled: one instruction per architecture.
+pub mod barrier;
 /// A lock between cores over the exclusive accesses. Compiled wherever the
 /// processor has compare-and-swap, hosts included: it is plain atomics, so a
 /// host test contends for it from two threads. A target without it
 /// (ARMv6-M) has no second core to exclude.
 #[cfg(target_has_atomic = "32")]
 pub mod core_lock;
-/// Critical-section implementation for builds that do not link one.
-#[cfg(feature = "rp-critical-section")]
-pub mod critical_section_impl;
+/// The Cortex-M critical section the atomic shim and the RP providers run in.
+#[cfg(target_arch = "arm")]
+pub mod critical;
 /// The EL2 to EL1 drop of an AArch64 entry path, as assembly text, and the
 /// entry level it records. Always compiled: text and arithmetic, so a host
 /// test reads the drop the kernels assemble.
@@ -26,6 +32,9 @@ pub mod el2_drop;
 /// NVIC addressing arithmetic. Always compiled — it is pure arithmetic with
 /// no asm, so a host `cargo test` exercises it on every architecture.
 pub mod nvic;
+/// The interrupt half of the barrier after a call into module code. Always
+/// compiled: generic over the mask, so a host test drives it.
+pub mod pic_barrier;
 /// The Cortex-M vector table and reset path.
 pub mod vector;
 

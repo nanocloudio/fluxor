@@ -28,7 +28,7 @@
 //! rather than spinning — so `module_step` is never blocked. `no_std`,
 //! allocation-free.
 
-use portable_atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// What the bridge does when a push does not fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

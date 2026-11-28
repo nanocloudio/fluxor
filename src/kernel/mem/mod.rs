@@ -1,10 +1,8 @@
-//! Memory — allocation.
+//! Memory: the zone, its arenas, module heaps and kernel tables.
 
-#[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-pub mod carve;
-pub mod elastic;
+pub mod arena;
+pub mod extents;
 pub mod handles;
 pub mod heap;
-pub mod page_map;
-pub mod pool_plan;
 pub mod table;
+pub mod zone;

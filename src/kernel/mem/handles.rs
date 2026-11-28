@@ -11,7 +11,7 @@
 //! (`boot_table!`); a claim past its ceiling is `None`, and the caller
 //! refuses with `ENOSPC`.
 
-use portable_atomic::{AtomicUsize, Ordering};
+use crate::arch::atomic::{AtomicUsize, Ordering};
 
 use crate::abi::kernel_abi::handle;
 use crate::kernel::mem::table::{Table, TableError};

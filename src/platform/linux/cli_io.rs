@@ -23,12 +23,21 @@
 // branch then exits the process with CLI_EXIT_CODE, so nothing the applet
 // printed is still in flight when the process ends.
 
-use fluxor::kernel::workload::extbridge::{ExtBridge, OverloadPolicy, PushOutcome};
-use fluxor::abi::platform::native::linux::cli_in as cli_in_tags;
-use fluxor::abi::platform::native::linux::cli_out as cli_out_tags;
-use portable_atomic::AtomicI32;
-use std::sync::Arc;
+use crate::abi::platform::native::linux as native;
+use crate::arch::atomic::Ordering;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::HostNative;
+use std::time::Duration;
 
+use crate::abi::platform::native::linux::cli_in as cli_in_tags;
+use crate::abi::platform::native::linux::cli_out as cli_out_tags;
+use crate::arch::atomic::AtomicI32;
+use crate::kernel::workload::extbridge::{ExtBridge, OverloadPolicy, PushOutcome};
+use std::sync::Arc;
 
 /// Ring capacity per stream. Power of two, > frame header, several channel
 /// buffers deep so a slow consumer doesn't immediately stall the pump.
@@ -44,8 +53,8 @@ pub(crate) static CLI_EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 /// Set once the applet latches its exit code (via cli_out's `exit_in`). cli_in
 /// keys off this to stop pumping stdin — otherwise a live-TTY stdin (no EOF)
 /// would keep the graph from ever completing after the applet is done.
-pub(crate) static CLI_EXIT_LATCHED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+pub(crate) static CLI_EXIT_LATCHED: crate::arch::atomic::AtomicBool =
+    crate::arch::atomic::AtomicBool::new(false);
 
 /// Set once cli_out itself has retired: the applet is finished and its last
 /// bytes are on the fd. A plain run ends there.
@@ -60,17 +69,17 @@ pub(crate) static CLI_EXIT_LATCHED: core::sync::atomic::AtomicBool =
 /// Set by a wired sink only. `cli` is a platform stanza, so a graph that names
 /// it for its stdin alone still gets a `cli_out`; one that nothing feeds never
 /// retires, having no output that could be over.
-pub(crate) static CLI_RUN_COMPLETE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+pub(crate) static CLI_RUN_COMPLETE: crate::arch::atomic::AtomicBool =
+    crate::arch::atomic::AtomicBool::new(false);
 
 /// Set by the stdout sink worker when the reader has gone (`| head -1`):
 /// nothing more the applet prints can be delivered, so the run is over, as
 /// it is for any program writing to a pipe whose reader left.
-static STDOUT_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STDOUT_GONE: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
 
 /// As [`STDOUT_GONE`], for stderr: diagnostics nobody reads are dropped, and
 /// the run goes on.
-static STDERR_GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static STDERR_GONE: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
 
 /// The status a shell reports for a writer its reader left (128 + SIGPIPE).
 const EXIT_READER_GONE: i32 = 128 + libc::SIGPIPE;
@@ -83,13 +92,14 @@ const EXIT_READER_GONE: i32 = 128 + libc::SIGPIPE;
 // stays intact (so non-interactive commands print correctly even though stdin
 // is always wired), and Ctrl-C still signals. The original termios is saved in
 // a signal-safe static and restored on every exit path.
-static TERM_RAW_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TERM_RAW_ACTIVE: crate::arch::atomic::AtomicBool =
+    crate::arch::atomic::AtomicBool::new(false);
 static mut TERM_ORIG: core::mem::MaybeUninit<libc::termios> = core::mem::MaybeUninit::uninit();
 
 /// Restore the terminal saved by `enter_raw_stdin` (idempotent; signal-safe —
 /// only a static read + `tcsetattr`, both async-signal-safe).
 pub(crate) fn restore_terminal() {
-    use core::sync::atomic::Ordering;
+    use crate::arch::atomic::Ordering;
     if TERM_RAW_ACTIVE.swap(false, Ordering::AcqRel) {
         // SAFETY: the AcqRel swap on TERM_RAW_ACTIVE proves `enter_raw_stdin`
         // Release-published TERM_ORIG before setting the flag, so the static
@@ -105,7 +115,7 @@ pub(crate) fn restore_terminal() {
 /// not a terminal. Every exit path restores it, a signal's included (see
 /// `linux/stop.rs`).
 fn enter_raw_stdin() {
-    use core::sync::atomic::Ordering;
+    use crate::arch::atomic::Ordering;
     // SAFETY: single-threaded platform init is the only caller, so the
     // TERM_ORIG write cannot race; termios calls operate on a zeroed local
     // filled by tcgetattr before use, and the handler pointers are valid
@@ -153,7 +163,7 @@ struct CliInState {
     stdin_out: i32,
     args_sent: bool,
     bridge: Option<Arc<ExtBridge<CLI_BRIDGE_CAP>>>,
-    eof: Arc<portable_atomic::AtomicBool>,
+    eof: Arc<crate::arch::atomic::AtomicBool>,
     /// Frame bytes accepted from the bridge but not yet written to the
     /// channel (consumer was full). Drained before the next pop.
     pending: Vec<u8>,
@@ -216,7 +226,7 @@ unsafe extern "C" fn cli_in_step(state: *mut u8) -> i32 {
                     // graph continues, the applet reads no argv, and an
                     // applet with no arguments prints its help. A visible
                     // wrong answer beats an invisible non-answer.
-                    log::error!(
+                    crate::error!(
                         "[cli_in] argv record ({} bytes) could not be written to the \
                          args channel after {} attempts — it is most likely larger than \
                          the channel's capacity. The applet will start with NO arguments.",
@@ -289,7 +299,7 @@ fn build_cli_in(module_idx: usize, _params: &[u8]) -> Result<Box<CliInState>, i3
     let args_out = scheduler::module_port(module_idx, cli_in_tags::PORT_ARGS_OUT);
     let stdin_out = scheduler::module_port(module_idx, cli_in_tags::PORT_STDIN_OUT);
 
-    let eof = Arc::new(portable_atomic::AtomicBool::new(false));
+    let eof = Arc::new(crate::arch::atomic::AtomicBool::new(false));
     let bridge = if stdin_out >= 0 {
         // An applet may consume stdin interactively (`exec -it`); put a TTY into
         // char-at-a-time, no-echo mode (restored on exit / interrupt).
@@ -317,16 +327,16 @@ fn build_cli_in(module_idx: usize, _params: &[u8]) -> Result<Box<CliInState>, i3
         None
     };
     let st = Box::new(CliInState {
-            args_out,
-            stdin_out,
-            args_sent: false,
-            bridge,
-            eof,
-            pending: Vec::new(),
-            pending_pos: 0,
-            args_retries: 0,
-        });
-    log::info!(
+        args_out,
+        stdin_out,
+        args_sent: false,
+        bridge,
+        eof,
+        pending: Vec::new(),
+        pending_pos: 0,
+        args_retries: 0,
+    });
+    crate::info!(
         "[inst] module {module_idx} = cli_in (native) args_out={args_out} stdin_out={stdin_out}"
     );
     Ok(st)
@@ -339,7 +349,8 @@ impl HostNative for CliInState {
 }
 
 /// The `cli_in` native module.
-pub static CLI_IN: NativeVtable = host_vtable::<CliInState>(cli_in_step, native::cli_in::STATE_BYTES);
+pub static CLI_IN: NativeVtable =
+    host_vtable::<CliInState>(cli_in_step, native::cli_in::STATE_BYTES);
 
 // ── host stream I/O ─────────────────────────────────────────────────────────
 //
@@ -349,9 +360,7 @@ pub static CLI_IN: NativeVtable = host_vtable::<CliInState>(cli_in_step, native:
 // with a process that set O_NONBLOCK on it — waits for readiness instead of
 // being taken for a closed reader (stdout) or end of input (stdin).
 
-#[path = "fd_stream.rs"]
-mod fd_stream;
-use fd_stream::{read_stream, write_stream};
+use super::fd_stream::{read_stream, write_stream};
 
 // ── cli_out ─────────────────────────────────────────────────────────────────
 
@@ -366,7 +375,7 @@ use fd_stream::{read_stream, write_stream};
 struct CliSink {
     bridge: Arc<ExtBridge<CLI_BRIDGE_CAP>>,
     pushed: u64,
-    delivered: Arc<portable_atomic::AtomicU64>,
+    delivered: Arc<crate::arch::atomic::AtomicU64>,
 }
 
 impl CliSink {
@@ -445,7 +454,7 @@ unsafe extern "C" fn cli_out_step(state: *mut u8) -> i32 {
         CLI_EXIT_CODE.store(EXIT_READER_GONE, Ordering::Release);
         CLI_EXIT_LATCHED.store(true, Ordering::Release);
         CLI_RUN_COMPLETE.store(true, Ordering::Release);
-        log::info!("[cli] stdout's reader has gone; ending the run");
+        crate::info!("[cli] stdout's reader has gone; ending the run");
         return 1;
     }
     let stderr_gone = STDERR_GONE.load(Ordering::Acquire);
@@ -474,7 +483,7 @@ unsafe extern "C" fn cli_out_step(state: *mut u8) -> i32 {
             CLI_EXIT_CODE.store(code, Ordering::Release);
             CLI_EXIT_LATCHED.store(true, Ordering::Release);
             st.exited = true;
-            log::info!("[cli] exit code latched: {code}");
+            crate::info!("[cli] exit code latched: {code}");
         }
     }
 
@@ -521,9 +530,9 @@ unsafe extern "C" fn cli_out_step(state: *mut u8) -> i32 {
 
 /// Start a sink for host fd `fd`: a bridge and the worker that writes its
 /// frames out, counting each one only once the fd has taken all of it.
-fn spawn_sink(fd: i32, gone: &'static core::sync::atomic::AtomicBool) -> CliSink {
+fn spawn_sink(fd: i32, gone: &'static crate::arch::atomic::AtomicBool) -> CliSink {
     let bridge: Arc<ExtBridge<CLI_BRIDGE_CAP>> = Arc::new(ExtBridge::new(OverloadPolicy::Block));
-    let delivered = Arc::new(portable_atomic::AtomicU64::new(0));
+    let delivered = Arc::new(crate::arch::atomic::AtomicU64::new(0));
     let (b, d) = (Arc::clone(&bridge), Arc::clone(&delivered));
     std::thread::spawn(move || {
         let mut frame = [0u8; CLI_CHUNK];
@@ -558,15 +567,15 @@ fn build_cli_out(module_idx: usize, _params: &[u8]) -> Result<Box<CliOutState>, 
     let stdout_sink = (bytes_in >= 0).then(|| spawn_sink(libc::STDOUT_FILENO, &STDOUT_GONE));
     let stderr_sink = (err_in >= 0).then(|| spawn_sink(libc::STDERR_FILENO, &STDERR_GONE));
     let st = Box::new(CliOutState {
-            module_idx,
-            bytes_in,
-            err_in,
-            exit_in,
-            stdout_sink,
-            stderr_sink,
-            exited: false,
-        });
-    log::info!(
+        module_idx,
+        bytes_in,
+        err_in,
+        exit_in,
+        stdout_sink,
+        stderr_sink,
+        exited: false,
+    });
+    crate::info!(
         "[inst] module {module_idx} = cli_out (native) bytes_in={bytes_in} err_in={err_in} exit_in={exit_in}"
     );
     Ok(st)
@@ -579,4 +588,5 @@ impl HostNative for CliOutState {
 }
 
 /// The `cli_out` native module.
-pub static CLI_OUT: NativeVtable = host_vtable::<CliOutState>(cli_out_step, native::cli_out::STATE_BYTES);
+pub static CLI_OUT: NativeVtable =
+    host_vtable::<CliOutState>(cli_out_step, native::cli_out::STATE_BYTES);

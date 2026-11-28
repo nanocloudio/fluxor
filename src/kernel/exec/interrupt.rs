@@ -46,8 +46,8 @@
 //! and applies the module's fault policy there. Nothing in interrupt context
 //! logs or touches a scheduler table.
 
+use crate::arch::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use fluxor_contracts::boot_config::ExecMode;
-use portable_atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use super::{irq, timer};
 use crate::kernel::exec::scheduler::ModuleId;

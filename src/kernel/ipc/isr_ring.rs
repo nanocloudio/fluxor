@@ -14,7 +14,7 @@
 
 use core::cell::UnsafeCell;
 
-use portable_atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use crate::kernel::exec::scheduler::ModuleId;
 use crate::kernel::mem::table::{Table, TableError};

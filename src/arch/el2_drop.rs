@@ -30,7 +30,8 @@ pub const fn has_monitors(id_aa64dfr0: u64) -> bool {
 /// At EL2: disable the EL2 MMU and caches (`SCTLR_EL2.{M,C,I}`), make EL1
 /// AArch64 (`HCR_EL2.RW`), give EL1 the physical counter and timer
 /// (`CNTHCTL_EL2.{EL1PCTEN,EL1PCEN}`, with `CNTVOFF_EL2` zero so the
-/// virtual counter equals the physical one), give EL1 the performance
+/// virtual counter equals the physical one), leave FP/SIMD untrapped at EL2
+/// (`CPTR_EL2.TFP`), give EL1 the performance
 /// monitors untrapped, record the entry level ([`ENTRY_EL2`] in
 /// `TPIDR_EL1`), and `eret` to the label with DAIF masked on SP_EL1.
 ///
@@ -126,6 +127,19 @@ macro_rules! drop_to_el1 {
             $t0,
             "\n",
             "msr cntvoff_el2, xzr\n",
+            // CPTR_EL2.TFP (bit 10, with HCR_EL2.E2H clear): FP/SIMD is not
+            // trapped to EL2; EL1 opens it in CPACR_EL1.
+            "mrs ",
+            $t0,
+            ", cptr_el2\n",
+            "bic ",
+            $t0,
+            ", ",
+            $t0,
+            ", #(1 << 10)\n",
+            "msr cptr_el2, ",
+            $t0,
+            "\n",
             // MDCR_EL2: nothing trapped; HPMN = PMCR_EL0.N where the core
             // has performance monitors, else zero.
             "mrs ",

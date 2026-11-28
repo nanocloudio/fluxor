@@ -14,7 +14,7 @@
 //! mistaken for a wedge.
 
 use crate::platform::chip::{PSM_WDSEL, PSM_WDSEL_MASK, WATCHDOG_CTRL};
-use crate::platform::rp_regs::{read32, write32};
+use crate::platform::rp::regs::{read32, write32};
 
 const CTRL: usize = WATCHDOG_CTRL as usize;
 const LOAD: usize = WATCHDOG_CTRL as usize + 0x04;
@@ -43,12 +43,9 @@ const MARKER: u32 = 0x464C_5857;
 /// quickly.
 pub const TIMEOUT_US: u32 = 4_000_000;
 
-/// Counter ticks per microsecond of timeout: RP2040's watchdog decrements
-/// twice per tick (erratum RP2040-E1), RP2350's once.
-#[cfg(feature = "chip-rp2040")]
-const TICKS_PER_US: u32 = 2;
-#[cfg(not(feature = "chip-rp2040"))]
-const TICKS_PER_US: u32 = 1;
+/// Counter ticks per microsecond of timeout, the silicon's: RP2040's watchdog
+/// decrements twice per tick (erratum RP2040-E1), RP2350's once.
+const TICKS_PER_US: u32 = crate::platform::chip::WATCHDOG_TICKS_PER_US;
 
 /// Boot stages recorded in the breadcrumb.
 pub mod stage {
@@ -101,7 +98,7 @@ pub fn recover_from_wedge() {
             write32(SCRATCH0, 0);
         }
         // Mass storage hidden: a rig reflashes over PICOBOOT.
-        let _ = crate::platform::rp_bootrom::enter_bootsel(true);
+        let _ = crate::platform::rp::bootrom::enter_bootsel(true);
     }
 }
 

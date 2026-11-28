@@ -284,7 +284,7 @@ bit = 0x20
 name = "state_arena"
 id = 0x0001
 arena = true
-doc = "Per-module state arena (bytes; backs `loader::alloc_state`)."
+doc = "Module state arena (bytes): module state, heaps, isolated modules' pages and elastic grants."
 
 [[pool]]
 name = "buffer_arena"
@@ -326,7 +326,7 @@ doc = "Scheduler module slot table (slots)."
 name = "elastic_region"
 id = 0x0009
 arena = true
-doc = "Kernel elastic region (bytes): chunk grants (`ELASTIC_ALLOC`)."
+doc = "Elastic grants (bytes): the state-arena bytes modules may hold in `ELASTIC_ALLOC` chunks at once."
 
 [[pool]]
 name = "sandboxes"
@@ -357,6 +357,22 @@ doc = "Lends open at once (slots): spans a module registered for the provider of
 name = "isolated_slots"
 id = 0x000F
 doc = "Isolation slots (slots): modules a node runs under their own translation regime at once; a gated workload module takes one for its life."
+
+[[pool]]
+name = "code_region"
+id = 0x0010
+arena = true
+doc = "Code region (bytes): workload packs and update images, in 64 KiB granules."
+
+[[pool]]
+name = "buffer_free_list"
+id = 0x0011
+doc = "Buffer-arena free extents (slots): the holes closed channels leave below the bump mark."
+
+[[pool]]
+name = "elastic_grants"
+id = 0x0012
+doc = "Elastic grants live at once (slots): rows of the state arena's grant table."
 
 [[contract]]
 name = "kernel"
@@ -2082,10 +2098,6 @@ route = "class"
   op = 0x84
   gate = { handle = "minted", arg = "none", max = 0 }
 
-  [[contract.op]]
-  name = "CHANNEL"
-  op = 0x85
-  gate = { handle = "minted", arg = "out", max = 1 }
 
 [[contract]]
 name = "platform_dma_fd"
@@ -2440,35 +2452,15 @@ route = "class"
   op = 0x7C
   gate = { handle = "minted", arg = "in", max = 5 }
 
-  [[contract.op]]
-  name = "PIO_CMD_TRANSFER"
-  op = 0x7D
-  gate = { handle = "minted", arg = "in", max = 32 }
 
-  [[contract.op]]
-  name = "PIO_CMD_POLL"
-  op = 0x7E
-  gate = { handle = "global", arg = "in", max = 2 }
 
   [[contract.op]]
   name = "PIO_PIN_LEVEL"
   op = 0x7F
   gate = { handle = "global", arg = "in", max = 1 }
 
-  [[contract.op]]
-  name = "SPI9_SEND"
-  op = 0x90
-  gate = { handle = "global", arg = "in", max = 261 }
 
-  [[contract.op]]
-  name = "SPI9_RESET"
-  op = 0x91
-  gate = { handle = "global", arg = "in", max = 4 }
 
-  [[contract.op]]
-  name = "SPI9_CS_SET"
-  op = 0x92
-  gate = { handle = "global", arg = "in", max = 2 }
 
   [[contract.op]]
   name = "SPI_REG_WRITE"

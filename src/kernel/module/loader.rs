@@ -39,19 +39,6 @@ pub const MODULE_MAGIC: u32 = 0x444D5846;
 /// Bumping this requires re-validating the platform's mapped modules
 /// region against the new ceiling.
 pub const MAX_MODULES_BLOB_SIZE: usize = 8 * 1024 * 1024;
-/// The module state arena's size (`kernel::config`; on RP the silicon TOML's
-/// `[kernel] state_arena_kb`). Every module's state buffer and heap comes
-/// from it — a state buffer of the module's declared size, a heap committed
-/// whole or carved as an elastic heap grows — first fit over a bounded free
-/// list, else a bump. Reset wholesale at a rebuild.
-///
-/// Channel buffers come from a separate arena (`buffer_pool.rs`), so this
-/// whole budget is module state and heaps. On aarch64 bare metal the arena is
-/// sized at boot from the machine's DRAM instead, and on RP each graph's plan
-/// gives it what the static pool holds beside the graph's tables and buffer
-/// arena ([`arena_cap`]).
-#[cfg(not(any(feature = "aarch64-metal", feature = "rp")))]
-const STATE_ARENA_SIZE: usize = crate::kernel::config::STATE_ARENA_SIZE;
 // Module params are never copied into a loader buffer: a module, pending or
 // not, holds a pointer to its params in the resident config blob (or the
 // platform's override-merge storage), so no parameter blob is truncated to a
@@ -155,65 +142,69 @@ impl LoaderError {
     /// Log the error with appropriate level.
     pub fn log(&self, context: &str) {
         match self {
-            Self::NoLayout => log::warn!("[loader] {context}: no node image"),
-            Self::NoModules => log::info!("[loader] {context}: no modules"),
-            Self::InvalidTableMagic => log::warn!("[loader] {context}: bad table magic"),
-            Self::InvalidModuleMagic => log::warn!("[loader] {context}: bad module magic"),
-            Self::ModuleNotFound => log::warn!("[loader] {context}: not found"),
-            Self::ExportNotFound => log::warn!("[loader] {context}: export missing"),
-            Self::InvalidFnPtr => log::error!("[loader] {context}: invalid fn ptr"),
-            Self::InvalidModuleBase => log::error!("[loader] {context}: base outside flash"),
-            Self::CodeOutOfBounds => log::error!("[loader] {context}: code past flash"),
-            Self::CodeSizeTooLarge => log::error!("[loader] {context}: code too large"),
-            Self::StatePoolExhausted => log::error!("[loader] {context}: state arena full"),
-            Self::InitFailed(code) => log::error!("[loader] {context}: init failed rc={code}"),
-            Self::NewFailed(code) => log::warn!("[loader] {context}: new failed rc={code}"),
+            Self::NoLayout => crate::warn!("[loader] {context}: no node image"),
+            Self::NoModules => crate::info!("[loader] {context}: no modules"),
+            Self::InvalidTableMagic => crate::warn!("[loader] {context}: bad table magic"),
+            Self::InvalidModuleMagic => crate::warn!("[loader] {context}: bad module magic"),
+            Self::ModuleNotFound => crate::warn!("[loader] {context}: not found"),
+            Self::ExportNotFound => crate::warn!("[loader] {context}: export missing"),
+            Self::InvalidFnPtr => crate::error!("[loader] {context}: invalid fn ptr"),
+            Self::InvalidModuleBase => crate::error!("[loader] {context}: base outside flash"),
+            Self::CodeOutOfBounds => crate::error!("[loader] {context}: code past flash"),
+            Self::CodeSizeTooLarge => crate::error!("[loader] {context}: code too large"),
+            Self::StatePoolExhausted => crate::error!("[loader] {context}: state arena full"),
+            Self::InitFailed(code) => crate::error!("[loader] {context}: init failed rc={code}"),
+            Self::NewFailed(code) => crate::warn!("[loader] {context}: new failed rc={code}"),
             Self::AbiVersionMismatch { expected, found } => {
-                log::error!("[loader] {context}: abi mismatch expected={expected} found={found}")
+                crate::error!("[loader] {context}: abi mismatch expected={expected} found={found}")
             }
             Self::WrongRuntime { allowed } => {
                 let own = OWN_RUNTIME_BIT;
-                log::error!(
+                crate::error!(
                     "[loader] {context}: built for runtimes 0x{allowed:04x}, not this one (0x{own:04x})"
                 )
             }
-            Self::IntegrityMismatch => log::error!("[loader] {context}: integrity hash mismatch"),
-            Self::SignatureInvalid => log::error!("[loader] {context}: signature invalid"),
-            Self::Unattested => log::error!(
+            Self::IntegrityMismatch => crate::error!("[loader] {context}: integrity hash mismatch"),
+            Self::SignatureInvalid => crate::error!("[loader] {context}: signature invalid"),
+            Self::Unattested => crate::error!(
                 "[loader] {context}: unattested module — it carries no ABI-surface attestation \
                  (repack it with `fluxor modules build`), or this kernel has a signing root and \
                  the module, not signed by it, asked to run ungated"
             ),
-            Self::SurfaceMismatch => log::error!(
+            Self::SurfaceMismatch => crate::error!(
                 "[loader] {context}: ABI-surface mismatch — module built for a different substrate"
             ),
             Self::IsolationUnavailable => {
-                log::error!("[loader] {context}: isolation requested; this target does not isolate")
+                crate::error!(
+                    "[loader] {context}: isolation requested; this target does not isolate"
+                )
             }
             Self::StackTooSmall {
                 declared,
                 available,
-            } => log::error!(
+            } => crate::error!(
                 "[loader] {context}: declares {declared} B of stack; isolation gives {available} B"
             ),
-            Self::Undeclared(what) => log::error!(
+            Self::Undeclared(what) => crate::error!(
                 "[loader] {context}: the manifest declares no {what}; rebuild it with \
                  `fluxor_rt::module_facts!`"
             ),
             Self::BadConditions => {
-                log::error!("[loader] {context}: the manifest's claims or conditions are malformed")
+                crate::error!(
+                    "[loader] {context}: the manifest's claims or conditions are malformed"
+                )
             }
             Self::LanesRefused(rc) => {
-                log::error!("[loader] {context}: the lanes it serves are refused (rc={rc})")
+                crate::error!("[loader] {context}: the lanes it serves are refused (rc={rc})")
             }
-            Self::BadProvides => log::error!(
+            Self::BadProvides => crate::error!(
                 "[loader] {context}: the manifest's provided contracts cannot be registered \
                  (more than the limit, or no module_provider_dispatch)"
             ),
             Self::GatedRefused(why) => {
-                log::error!("[loader] {context}: cannot be gated: {why}")
+                crate::error!("[loader] {context}: cannot be gated: {why}")
             }
-            Self::ProtectionUnavailable => log::error!(
+            Self::ProtectionUnavailable => crate::error!(
                 "[loader] {context}: gated, and its isolation region could not be built \
                  (no free slot, or its memory cannot be covered) — not run privileged instead"
             ),
@@ -356,7 +347,7 @@ fn declare_lanes(idx: usize, name: &str, lanes: Option<usize>) -> i32 {
         return 0;
     };
     if !crate::kernel::exec::scheduler::module_owner(idx).is_node() {
-        log::error!("[inst] {name} declares lanes, which only a node module serves");
+        crate::error!("[inst] {name} declares lanes, which only a node module serves");
         return crate::kernel::sys::errno::EACCES;
     }
     let rc = crate::kernel::workload::lanes::declare(
@@ -365,7 +356,7 @@ fn declare_lanes(idx: usize, name: &str, lanes: Option<usize>) -> i32 {
         cap,
     );
     if rc != 0 {
-        log::error!("[inst] {name} lanes ({cap}) refused: rc={rc}");
+        crate::error!("[inst] {name} lanes ({cap}) refused: rc={rc}");
     }
     rc
 }
@@ -423,7 +414,7 @@ impl ProviderAutoRegister {
                 self.scope,
             );
             if rc != 0 {
-                log::warn!(
+                crate::warn!(
                     "[inst] {name} provider auto-register failed contract=0x{contract:04x} rc={rc}"
                 );
                 continue;
@@ -439,25 +430,15 @@ impl ProviderAutoRegister {
         if self.observes_owner_release {
             let orc = crate::kernel::module::provider::register_owner_release_observer(module_idx);
             if orc != 0 {
-                log::warn!("[inst] {name} owner-release subscribe failed rc={orc}");
+                crate::warn!("[inst] {name} owner-release subscribe failed rc={orc}");
             }
         }
         if self.samples_pool {
             let src = crate::kernel::module::provider::register_pool_sampler(module_idx);
             if src != 0 {
-                log::warn!("[inst] {name} pool-sampler mark failed rc={src}");
+                crate::warn!("[inst] {name} pool-sampler mark failed rc={src}");
             }
         }
-    }
-}
-/// Count of PIC calls that returned with interrupts disabled.
-static mut PIC_IRQ_DISABLED_COUNT: u32 = 0;
-/// Increment the IRQ-disabled counter (called by HAL pic_barrier).
-pub fn increment_irq_disabled_count() {
-    // SAFETY: single counter; the HAL only calls this from a single
-    // post-PIC barrier path on the scheduler thread.
-    unsafe {
-        PIC_IRQ_DISABLED_COUNT += 1;
     }
 }
 /// Flush pipeline, synchronize, and restore interrupts after PIC call.
@@ -546,860 +527,44 @@ unsafe fn call_drain(f: ModuleDrainFn, state: *mut u8) -> i32 {
     pic_barrier();
     r
 }
-/// Return count of PIC calls that left interrupts disabled.
-pub fn pic_irq_disabled_count() -> u32 {
-    // SAFETY: single-word read.
-    unsafe { PIC_IRQ_DISABLED_COUNT }
-}
 // ============================================================================
-// State pool
+// Module memory
 // ============================================================================
-/// Pool of state buffers for PIC modules.
-///
-/// The pool is a bump allocator with a bounded free list for granular
-/// reuse. Allocations served from the free list (first-fit over freed
-/// regions); when no free region is large enough, the pool bumps
-/// `STATE_ARENA_OFFSET` upward. `free_state_range` returns a region to
-/// the free list, coalescing with adjacent free regions. When the region
-/// being freed ends at the high-water mark, the bump offset is lowered.
-///
-/// `reset_state_arena` clears the free list and resets the bump offset,
-/// returning the entire pool to empty. This is the path taken by the
-/// atomic graph reconfigure in `prepare_graph`.
-///
-/// Must be 4-byte aligned so aligned offsets produce 4-byte-aligned
-/// pointers (ARM requires aligned access for struct fields like pointers
-/// and u32).
-///
-/// Zeroing is kept off the step path. On aarch64 bare metal the pool is no
-/// static at all: it is the DRAM zone the platform reads from the machine at
-/// boot (`platform/bcm2712/memmap.rs`, `platform/uefi.rs`), less the kernel
-/// tables carved from its top (`kernel::mem::carve`), installed at boot by
-/// [`install_arena`]. That memory is dirty — nothing zeroes it at boot — so
-/// the arena keeps a **zeroed frontier** ahead of the memory it has handed
-/// out, advanced in the execution domains' slack ([`zero_in_slack`]), and
-/// returns freed regions to zero there too before they are reused: an
-/// allocation finds zeroed memory waiting and zeroes synchronously only when
-/// none fits. Everywhere else the pool is explicitly zero-initialised, so
-/// memory above [`CLEAN_MARK`] is known zero and an allocation from it zeroes
-/// nothing. On RP the arena is no static either: it is the part of the
-/// kernel's static pool the graph's plan leaves it (`kernel::mem::carve::
-/// place_arenas`), zero-initialised `.bss` at power-on; what a previous plan
-/// gave the tables or the buffer arena is below [`CLEAN_MARK`] from then on
-/// ([`install_planned_arena`]). On Linux a freed region is returned to zero
-/// when it is freed (`rezero`: `madvise(MADV_DONTNEED)` on its whole pages,
-/// which refault as zero, and a memset of its partial edge pages), as is
-/// everything below the mark at a reset, so no allocation ever zeroes and no
-/// step pays for it.
-/// Page-aligned on Linux, so `rezero` releases whole pages of the arena only.
-#[cfg(feature = "host-linux")]
-#[repr(C, align(4096))]
-struct AlignedArena([u8; STATE_ARENA_SIZE]);
-#[cfg(not(any(feature = "aarch64-metal", feature = "host-linux", feature = "rp")))]
-#[repr(C, align(4))]
-struct AlignedArena([u8; STATE_ARENA_SIZE]);
-#[cfg(not(any(feature = "aarch64-metal", feature = "rp")))]
-static mut STATE_ARENA: AlignedArena = AlignedArena([0; STATE_ARENA_SIZE]);
-/// The aarch64 and RP arena's base and capacity: the zone [`install_arena`]
-/// (or the plan, [`install_planned_arena`]) gave it, shrunk from the top as
-/// tables are carved ([`cede_arena_above`]). Zero until installed, and an
-/// uninstalled arena refuses every allocation.
-#[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-static ARENA_BASE: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
-#[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-static ARENA_CAP: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
+// Every module's state buffer, heap and (on a protection target) isolated or
+// private memory comes from the state arena (`kernel::mem::arena::STATE`):
+// a state buffer of the module's declared size followed by a guard word, a
+// heap committed whole or carved as an elastic heap grows. The arena is
+// reset wholesale at a rebuild ([`reset_state_arena`]).
+use crate::kernel::mem::arena::{STATE, STATE_ALIGN};
 
-/// The arena's first byte.
-#[inline]
-fn arena_ptr() -> *mut u8 {
-    #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-    {
-        ARENA_BASE.load(portable_atomic::Ordering::Acquire) as *mut u8
-    }
-    #[cfg(not(any(feature = "aarch64-metal", feature = "rp")))]
-    {
-        core::ptr::addr_of_mut!(STATE_ARENA).cast::<u8>()
-    }
+/// A module state buffer of `size` bytes, zeroed, with its guard word.
+fn alloc_state(size: usize) -> Result<*mut u8, LoaderError> {
+    STATE
+        .alloc_guarded(size, STATE_ALIGN)
+        .ok_or(LoaderError::StatePoolExhausted)
 }
 
-/// The arena's capacity in bytes: the compiled size, on aarch64 what the
-/// machine's DRAM zone holds after the carves, on RP what the graph's plan
-/// left of the static pool.
-#[inline]
-pub fn arena_cap() -> usize {
-    #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-    {
-        ARENA_CAP.load(portable_atomic::Ordering::Acquire)
-    }
-    #[cfg(not(any(feature = "aarch64-metal", feature = "rp")))]
-    {
-        STATE_ARENA_SIZE
-    }
-}
-
-/// Bump offset — high-water mark. Memory at `[0, STATE_ARENA_OFFSET)`
-/// has been handed out at some point; free holes in that range are
-/// recorded in `FREE_LIST`.
-static mut STATE_ARENA_OFFSET: usize = 0;
-/// The highest arena offset ever handed out. Monotone: unlike the bump
-/// offset it never retreats (on a top-region free) and survives
-/// `reset_state_arena`. On every profile but aarch64's the arena above it has
-/// never been written, so it is zero. Touched under `STATE_LOCK`.
-static mut CLEAN_MARK: usize = 0;
-
-/// The arena's freed memory is returned to zero before it is reused (when it
-/// is freed on Linux, in a domain's slack on aarch64), so nothing on the free
-/// list is dirty and no allocation from it zeroes.
-const ZERO_ON_FREE: bool = cfg!(any(feature = "host-linux", feature = "aarch64-metal"));
-/// The arena starts zeroed, so memory above `CLEAN_MARK` needs no zeroing
-/// (every arena but aarch64's, which keeps a zeroed frontier instead).
-#[cfg(not(feature = "aarch64-metal"))]
-const ZEROED_ARENA: bool = true;
-
-/// The host page size, read once.
-#[cfg(feature = "host-linux")]
-fn page_size() -> usize {
-    static PAGE: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
-    let p = PAGE.load(portable_atomic::Ordering::Relaxed);
-    if p != 0 {
-        return p;
-    }
-    // SAFETY: `sysconf` reads a constant of the running kernel.
-    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let n = if n > 0 { n as usize } else { 4096 };
-    PAGE.store(n, portable_atomic::Ordering::Relaxed);
-    n
-}
-
-/// Return `[ptr, ptr + len)` of the arena to zero: whole pages by
-/// `madvise(MADV_DONTNEED)` — the arena is private anonymous memory, whose
-/// released pages refault as zero — and the partial pages at either edge by
-/// a memset. A free costs a syscall, not a sweep.
-///
-/// # Safety
-/// The range lies inside the arena and nothing references it.
-#[cfg(feature = "host-linux")]
-unsafe fn rezero(ptr: *mut u8, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let page = page_size();
-    let start = ptr as usize;
-    let end = start + len;
-    let first = start.next_multiple_of(page);
-    let last = end & !(page - 1);
-    if first < last {
-        // SAFETY: both edges lie inside the caller's range.
-        unsafe {
-            core::ptr::write_bytes(ptr, 0, first - start);
-            core::ptr::write_bytes(last as *mut u8, 0, end - last);
-        }
-        // SAFETY: `[first, last)` is whole pages inside the caller's range of
-        // the arena, which nothing references.
-        let rc = unsafe {
-            libc::madvise(
-                first as *mut libc::c_void,
-                last - first,
-                libc::MADV_DONTNEED,
-            )
-        };
-        if rc != 0 {
-            // SAFETY: as above.
-            unsafe { core::ptr::write_bytes(first as *mut u8, 0, last - first) };
-        }
-    } else {
-        // SAFETY: the caller's range.
-        unsafe { core::ptr::write_bytes(ptr, 0, len) };
-    }
-}
-/// Free-list entry describing a reusable hole: an offset from the arena's
-/// base and a length, both `usize` — the aarch64 arena spans the machine's
-/// whole DRAM zone, past 4 GiB on a large machine.
-#[derive(Copy, Clone)]
-struct FreeRegion {
-    offset: usize,
-    size: usize,
-}
-/// Bounded free list. Coalescing keeps fragmentation manageable in
-/// practice. Where the plan sizes it (Linux, aarch64, RP) it holds the
-/// plan's `state_free_list` ceiling: a hole for every allocation the module
-/// slots can hold, so a free never finds it full. A static profile's list is
-/// its fixed size, and when it is full a freed region is leaked until the next
-/// full `reset_state_arena`.
-const MAX_FREE_REGIONS: usize =
-    crate::kernel::config::static_slots(crate::abi::contracts::resource::POOL_STATE_FREE_LIST);
-static mut FREE_LIST: crate::kernel::mem::table::Table<FreeRegion, MAX_FREE_REGIONS> = crate::boot_table!(
-    MAX_FREE_REGIONS,
-    FreeRegion { offset: 0, size: 0 },
-    crate::abi::contracts::resource::POOL_STATE_FREE_LIST
-);
-static mut FREE_COUNT: usize = 0;
-/// aarch64: freed regions waiting to be returned to zero (the *in-zeroing*
-/// state). A region here is on neither list: no allocation
-/// can take it until a domain with slack has zeroed it ([`zero_in_slack`]),
-/// when it joins the free list. Sized with the free list.
-#[cfg(feature = "aarch64-metal")]
-static mut ZEROING: crate::kernel::mem::table::Table<FreeRegion, MAX_FREE_REGIONS> = crate::boot_table!(
-    MAX_FREE_REGIONS,
-    FreeRegion { offset: 0, size: 0 },
-    crate::abi::contracts::resource::POOL_STATE_FREE_LIST
-);
-#[cfg(feature = "aarch64-metal")]
-static mut ZEROING_COUNT: usize = 0;
-
-/// Size the free list (and, on aarch64, the in-zeroing list beside it) to `n`
-/// entries, all live.
-///
-/// # Safety
-/// Graph-preparation context: the arena is being reset and no allocation is
-/// in flight, and no domain is zeroing in its slack (preparation steps no
-/// domain).
-pub unsafe fn size_free_list(n: usize) -> Result<(), crate::kernel::mem::table::TableError> {
-    // Not under `STATE_LOCK`: a table that moves carves, and the carve
-    // asks the arena for its top ([`cede_arena_above`]).
-    let list = &*core::ptr::addr_of!(FREE_LIST);
-    list.reserve(n)?;
-    list.grow(n)?;
-    #[cfg(feature = "aarch64-metal")]
-    {
-        let z = &*core::ptr::addr_of!(ZEROING);
-        z.reserve(n)?;
-        z.grow(n)?;
-    }
-    Ok(())
-}
-
-/// The in-zeroing list, sized from the plan's defaults when no plan has sized
-/// it. Called with `STATE_LOCK` held.
-#[cfg(feature = "aarch64-metal")]
-unsafe fn zeroing_list() -> *mut crate::kernel::mem::table::Table<FreeRegion, MAX_FREE_REGIONS> {
-    let p = core::ptr::addr_of_mut!(ZEROING);
-    (*p).size_unplanned(|| {
-        crate::kernel::sys::resource_ledger::ceiling(
-            crate::abi::contracts::resource::POOL_STATE_FREE_LIST,
-        ) as usize
-    });
-    p
-}
-
-/// The free list, sized from the plan's defaults when no plan has sized it.
-/// Called with `STATE_LOCK` held.
-unsafe fn free_list() -> *mut crate::kernel::mem::table::Table<FreeRegion, MAX_FREE_REGIONS> {
-    let p = core::ptr::addr_of_mut!(FREE_LIST);
-    (*p).size_unplanned(|| {
-        crate::kernel::sys::resource_ledger::ceiling(
-            crate::abi::contracts::resource::POOL_STATE_FREE_LIST,
-        ) as usize
-    });
-    p
-}
-
-/// Serialises the state arena's bookkeeping (`STATE_ARENA_OFFSET` and the
-/// free list). Instantiation and teardown run on core 0, but an elastic
-/// module heap grows from whichever core steps its module
-/// (`kernel::mem::heap`), so the allocator is shared across cores. Held only
-/// over the bounded bookkeeping — never while bytes are zeroed.
-static STATE_LOCK: portable_atomic::AtomicBool = portable_atomic::AtomicBool::new(false);
-
-/// `STATE_LOCK` held for the guard's lifetime.
-struct StateLock;
-
-impl StateLock {
-    fn acquire() -> Self {
-        while STATE_LOCK
-            .compare_exchange_weak(
-                false,
-                true,
-                portable_atomic::Ordering::Acquire,
-                portable_atomic::Ordering::Relaxed,
-            )
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        StateLock
-    }
-}
-
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        STATE_LOCK.store(false, portable_atomic::Ordering::Release);
-    }
-}
-
-impl StateLock {
-    /// The lock if it is free now; `None` rather than waiting.
-    #[cfg(feature = "aarch64-metal")]
-    fn try_acquire() -> Option<Self> {
-        STATE_LOCK
-            .compare_exchange(
-                false,
-                true,
-                portable_atomic::Ordering::Acquire,
-                portable_atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-            .then_some(StateLock)
-    }
-}
-
-// ============================================================================
-// aarch64: the arena's zone, its zeroed frontier and slack zeroing
-// ============================================================================
-//
-// Offsets below are from `ARENA_BASE`. Invariants:
-//
-// - `[STATE_ARENA_OFFSET, FRONTIER)` is zero. A bump allocation zeroes only
-//   what it takes above `FRONTIER` and raises `FRONTIER` past it; a retreat
-//   of the bump offset happens only over a clean (zeroed) region; a reset
-//   drops `FRONTIER` to 0. So `FRONTIER >= STATE_ARENA_OFFSET` always.
-// - Every region on the free list is zero. A freed region goes to the
-//   in-zeroing list instead, and joins the free list once a domain with slack
-//   has zeroed it.
-// - One claim at a time (`CLAIM`): the frontier chunk `[FRONTIER, CLAIM_END)`
-//   or one in-zeroing chunk, owned by the domain zeroing it outside the lock.
-//   A frontier claim completes without the lock, so an allocation that needs
-//   memory under it may wait for it while holding the lock; an in-zeroing
-//   claim completes under the lock, and nothing waits for one with it held.
-// - `ARENA_HIGH` is the highest offset the arena has ever handed out or
-//   claimed. A carve lowers `ARENA_CAP` and backs off if `ARENA_HIGH` is
-//   above it; an allocation raises `ARENA_HIGH` and backs off if `ARENA_CAP`
-//   is below it. Both sequentially consistent, so one of any two racing sees
-//   the other, and neither needs `STATE_LOCK` (a carve can be asked for while
-//   it is held — a table's first use).
-
-/// No claim, a frontier claim, an in-zeroing claim.
-#[cfg(feature = "aarch64-metal")]
-const CLAIM_NONE: u8 = 0;
-#[cfg(feature = "aarch64-metal")]
-const CLAIM_FRONTIER: u8 = 1;
-#[cfg(feature = "aarch64-metal")]
-const CLAIM_ZEROING: u8 = 2;
-
-#[cfg(feature = "aarch64-metal")]
-static FRONTIER: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
-#[cfg(feature = "aarch64-metal")]
-static CLAIM: portable_atomic::AtomicU8 = portable_atomic::AtomicU8::new(CLAIM_NONE);
-#[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-static ARENA_HIGH: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
-/// Bytes the domains' slack has zeroed, and slack passes run.
-#[cfg(feature = "aarch64-metal")]
-static SLACK_ZEROED: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
-#[cfg(feature = "aarch64-metal")]
-static SLACK_PASSES: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
-/// Bytes zeroed synchronously because nothing zeroed fitted, anywhere (on a
-/// step or not): what slack did not keep up with.
-#[cfg(feature = "aarch64-metal")]
-static SYNC_ZEROED: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
-
-/// Install the arena over `[base, base + size)`: the DRAM zone the platform
-/// read from the machine (`platform/bcm2712/memmap.rs`, `platform/uefi.rs`).
-/// Called once at boot before anything allocates. Nothing in it is zeroed
-/// here.
-#[cfg(feature = "aarch64-metal")]
-pub fn install_arena(base: usize, size: usize) {
-    use portable_atomic::Ordering::SeqCst;
-    ARENA_BASE.store(base, SeqCst);
-    ARENA_CAP.store(size, SeqCst);
-    FRONTIER.store(0, SeqCst);
-    ARENA_HIGH.store(0, SeqCst);
-}
-
-/// RP: install the arena the graph's plan gives it, `[base, base + size)` of
-/// the static pool (`kernel::mem::carve::place_arenas`). `[dirty_from, size)`
-/// held the previous plan's tables or buffer arena, so it is raised under
-/// [`CLEAN_MARK`] and an allocation there zeroes what it takes; the rest is
-/// `.bss` or memory the arena itself handed out before.
-#[cfg(feature = "rp")]
-pub fn install_planned_arena(base: usize, size: usize, dirty_from: usize) {
-    use portable_atomic::Ordering::SeqCst;
-    let _lock = StateLock::acquire();
-    ARENA_BASE.store(base, SeqCst);
-    ARENA_CAP.store(size, SeqCst);
-    ARENA_HIGH.store(0, SeqCst);
-    if size > dirty_from {
-        // SAFETY: under `STATE_LOCK`.
-        unsafe { CLEAN_MARK = CLEAN_MARK.max(size) };
-    }
-}
-
-/// RP: the plan starts over (`kernel::mem::carve::begin_plan`). The arena is
-/// uninstalled — nothing in it is live at a rebuild — so the plan's carves may
-/// take any of the pool until [`install_planned_arena`] gives it its share.
-#[cfg(feature = "rp")]
-pub fn uninstall_arena() {
-    use portable_atomic::Ordering::SeqCst;
-    let _lock = StateLock::acquire();
-    ARENA_BASE.store(0, SeqCst);
-    ARENA_CAP.store(0, SeqCst);
-    ARENA_HIGH.store(0, SeqCst);
-}
-
-/// A carve asks for everything from `addr` up (`kernel::mem::carve`): shrink
-/// the arena to end there. `false` when the arena has handed out (or a domain
-/// is zeroing) memory at or above it, which the carve must not take.
-#[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-pub fn cede_arena_above(addr: usize) -> bool {
-    use portable_atomic::Ordering::SeqCst;
-    let base = ARENA_BASE.load(SeqCst);
-    if base == 0 {
-        return true;
-    }
-    let Some(new_cap) = addr.checked_sub(base) else {
-        return false;
-    };
-    let old = ARENA_CAP.load(SeqCst);
-    if new_cap >= old {
-        return true;
-    }
-    ARENA_CAP.store(new_cap, SeqCst);
-    if ARENA_HIGH.load(SeqCst) > new_cap {
-        ARENA_CAP.store(old, SeqCst);
-        return false;
-    }
-    true
-}
-
-/// Reserve `[.., end)` of the arena against carves: `false` (and nothing
-/// reserved) when a carve has taken it.
-#[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-fn hold_arena_to(end: usize) -> bool {
-    use portable_atomic::Ordering::SeqCst;
-    if end > ARENA_CAP.load(SeqCst) {
-        return false;
-    }
-    ARENA_HIGH.fetch_max(end, SeqCst);
-    end <= ARENA_CAP.load(SeqCst)
-}
-
-/// Wait for a frontier claim to complete. Its completion takes no lock, so
-/// this may be called with `STATE_LOCK` held.
-#[cfg(feature = "aarch64-metal")]
-fn wait_frontier_claim() {
-    while CLAIM.load(portable_atomic::Ordering::Acquire) == CLAIM_FRONTIER {
-        core::hint::spin_loop();
-    }
-}
-
-/// Wait for any claim to complete, then take `STATE_LOCK` with none in
-/// flight. An in-zeroing claim completes under the lock, so the wait is
-/// outside it.
-#[cfg(feature = "aarch64-metal")]
-fn lock_with_no_claim() -> StateLock {
-    loop {
-        while CLAIM.load(portable_atomic::Ordering::Acquire) != CLAIM_NONE {
-            core::hint::spin_loop();
-        }
-        let lock = StateLock::acquire();
-        if CLAIM.load(portable_atomic::Ordering::Acquire) == CLAIM_NONE {
-            return lock;
-        }
-    }
-}
-
-/// Smallest slack worth a pass: below it, checking the clock costs about
-/// what zeroing would save.
-#[cfg(feature = "aarch64-metal")]
-const MIN_SLACK_US: u64 = 20;
-
-/// Claim the next chunk to zero: an in-zeroing region's head first (it holds
-/// memory back from reuse), else the frontier while it is less than
-/// `ZERO_AHEAD_BYTES` ahead of the bump offset. `None` when there is nothing
-/// to do, another domain holds the claim or the lock is busy — a domain
-/// never waits to donate its slack.
-#[cfg(feature = "aarch64-metal")]
-fn claim_chunk() -> Option<(u8, usize, usize)> {
-    use portable_atomic::Ordering::{AcqRel, Acquire, Release};
-    let chunk = crate::kernel::config::ZERO_CHUNK_BYTES;
-    let _lock = StateLock::try_acquire()?;
-    if CLAIM.load(Acquire) != CLAIM_NONE {
-        return None;
-    }
-    // SAFETY: the arena statics and lists are touched only under the lock.
-    unsafe {
-        let list = &mut *zeroing_list();
-        if ZEROING_COUNT > 0 {
-            let i = ZEROING_COUNT - 1;
-            let r = list[i];
-            let take = r.size.min(chunk);
-            if take == r.size {
-                ZEROING_COUNT = i;
-            } else {
-                list[i] = FreeRegion {
-                    offset: r.offset + take,
-                    size: r.size - take,
-                };
-            }
-            CLAIM.store(CLAIM_ZEROING, Release);
-            return Some((CLAIM_ZEROING, r.offset, take));
-        }
-        let f = FRONTIER.load(Acquire);
-        let target = STATE_ARENA_OFFSET
-            .saturating_add(crate::kernel::config::ZERO_AHEAD_BYTES)
-            .min(arena_cap());
-        if f >= target {
-            return None;
-        }
-        let take = chunk.min(target - f);
-        if !hold_arena_to(f + take) {
-            return None;
-        }
-        if CLAIM
-            .compare_exchange(CLAIM_NONE, CLAIM_FRONTIER, AcqRel, Acquire)
-            .is_err()
-        {
-            return None;
-        }
-        Some((CLAIM_FRONTIER, f, take))
-    }
-}
-
-/// Zero the arena in this domain's slack: `slack_us` is what is left of its
-/// tick budget after its modules stepped. Bounded: at most half the slack,
-/// one `ZERO_CHUNK_BYTES` claim between clock reads. A domain with no budget
-/// (limit 0) passes 0 and donates nothing. A no-op off aarch64, whose arenas
-/// start zeroed and are returned to zero on free.
-#[inline]
-pub fn zero_in_slack(slack_us: u64) {
-    #[cfg(feature = "aarch64-metal")]
-    {
-        if slack_us < MIN_SLACK_US || arena_cap() == 0 {
-            return;
-        }
-        let start = crate::kernel::sys::hal::now_micros();
-        let budget = slack_us / 2;
-        let base = arena_ptr();
-        let mut zeroed = 0u64;
-        while let Some((kind, off, len)) = claim_chunk() {
-            // SAFETY: the claim makes `[off, off + len)` this domain's alone:
-            // above the bump offset (a frontier claim) or a freed region
-            // nothing references (an in-zeroing one).
-            unsafe { core::ptr::write_bytes(base.add(off), 0, len) };
-            zeroed += len as u64;
-            if kind == CLAIM_FRONTIER {
-                FRONTIER.store(off + len, portable_atomic::Ordering::Release);
-                CLAIM.store(CLAIM_NONE, portable_atomic::Ordering::Release);
-            } else {
-                let _lock = StateLock::acquire();
-                // SAFETY: under the lock; the region is zero now.
-                unsafe { insert_clean(off, len) };
-                CLAIM.store(CLAIM_NONE, portable_atomic::Ordering::Release);
-            }
-            if crate::kernel::sys::hal::now_micros().saturating_sub(start) >= budget {
-                break;
-            }
-        }
-        if zeroed > 0 {
-            SLACK_ZEROED.fetch_add(zeroed, portable_atomic::Ordering::Relaxed);
-        }
-        let n = SLACK_PASSES.fetch_add(1, portable_atomic::Ordering::Relaxed);
-        if n.is_multiple_of(8192) {
-            let (fr, off, zq) = zero_state();
-            log::info!(
-                "[heap] zstep={} zslack={} zsync={} fr={fr} off={off} cap={} zq={zq}",
-                crate::kernel::mem::heap::heap_zero_step_bytes_total(),
-                SLACK_ZEROED.load(portable_atomic::Ordering::Relaxed),
-                SYNC_ZEROED.load(portable_atomic::Ordering::Relaxed),
-                arena_cap()
-            );
-            // The memory map beside it: a one-shot boot line can miss the
-            // rig's capture.
-            #[cfg(feature = "chip-bcm2712")]
-            crate::platform::memmap::report();
-        }
-    }
-    #[cfg(not(feature = "aarch64-metal"))]
-    let _ = slack_us;
-}
-
-/// Run the zeroed frontier its full distance (`ZERO_AHEAD_BYTES`) ahead of
-/// the bump offset, and zero every region waiting on the in-zeroing list, now.
-/// Called when a graph has been instantiated and before it first steps — not
-/// on a step, and bounded by `ZERO_AHEAD_BYTES` plus what was freed — so the
-/// first heap growth finds zeroed memory before any domain has had slack. A
-/// no-op off aarch64.
-pub fn prime_frontier() {
-    #[cfg(feature = "aarch64-metal")]
-    {
-        let base = arena_ptr();
-        while let Some((kind, off, len)) = claim_chunk() {
-            // SAFETY: as in `zero_in_slack`: the claim makes the range ours.
-            unsafe { core::ptr::write_bytes(base.add(off), 0, len) };
-            if kind == CLAIM_FRONTIER {
-                FRONTIER.store(off + len, portable_atomic::Ordering::Release);
-            } else {
-                let _lock = StateLock::acquire();
-                // SAFETY: under the lock; the region is zero now.
-                unsafe { insert_clean(off, len) };
-            }
-            CLAIM.store(CLAIM_NONE, portable_atomic::Ordering::Release);
-        }
-    }
-}
-
-/// `(frontier, bump offset, regions waiting to be zeroed)`; the frontier is
-/// the bump offset off aarch64, where no frontier is kept.
-pub fn zero_state() -> (usize, usize, usize) {
-    // SAFETY: word reads of the arena statics, for telemetry.
-    unsafe {
-        #[cfg(feature = "aarch64-metal")]
-        {
-            (
-                FRONTIER.load(portable_atomic::Ordering::Relaxed),
-                STATE_ARENA_OFFSET,
-                ZEROING_COUNT,
-            )
-        }
-        #[cfg(not(feature = "aarch64-metal"))]
-        {
-            (STATE_ARENA_OFFSET, STATE_ARENA_OFFSET, 0)
-        }
-    }
-}
-
-/// `(slack_zeroed, sync_zeroed)` bytes since boot: what the domains' slack
-/// zeroed, and what allocations had to zero themselves. `(0, 0)` off aarch64.
-pub fn zero_totals() -> (u64, u64) {
-    #[cfg(feature = "aarch64-metal")]
-    {
-        (
-            SLACK_ZEROED.load(portable_atomic::Ordering::Relaxed),
-            SYNC_ZEROED.load(portable_atomic::Ordering::Relaxed),
-        )
-    }
-    #[cfg(not(feature = "aarch64-metal"))]
-    {
-        (0, 0)
-    }
-}
-
-// ============================================================================
-// Isolated-module arena (EL0 isolation, BCM2712)
-// ============================================================================
-//
-// State and heap for `protection: isolated` modules are carved from this
-// DEDICATED, page-aligned arena rather than `STATE_ARENA`. The EL0 page-table
-// mapping rounds every region out to whole 4 KiB pages, so an isolated
-// allocation MUST own its pages exclusively — otherwise the rounding would map
-// a neighbouring allocation (a kernel global, or a peer module's state) into
-// the module's address space, writable. Keeping isolated memory in its own
-// arena, with each allocation page-aligned and page-padded, guarantees that:
-//   * the arena base is page-aligned (so an aligned offset is an aligned addr),
-//   * no isolated allocation shares a page with a non-isolated one,
-//   * the kernel's own globals never share a page with an EL0-RW mapping.
-// The arena is a pool of pages with a bitmap: an allocation takes the first
-// run of free pages that holds it, and a free returns its pages zeroed, so a
-// workload's modules can come and go for the node's whole life and the next
-// owner of a page never reads the last one's bytes. A graph rebuild zeroes
-// whatever is still held and empties the map. `mmu::build_table`
-// independently REFUSES to map any non-page-clean region, so a sizing
-// shortfall here fails closed (the module is never run) rather than leaking.
-/// Page granule for isolated allocations (matches the EL0 4 KiB page size).
+/// An isolated module's state or heap of `size` bytes: page-aligned pages of
+/// its own, zeroed, with its guard word after `size`. Returns the allocation
+/// and the page-rounded span the MMU maps, so the EL0 mapping covers only
+/// pages this allocation owns. `mmu::build_table` independently refuses to
+/// map any region that is not page-clean, so a shortfall here fails closed.
 #[cfg(feature = "kernel-vm")]
-use fluxor_contracts::state_arena::{iso_carve_bytes, ISO_PAGE};
-/// Per-image budget for all isolated module state + heap combined. The
-/// composer charges a graph's isolated modules against it by the same carve
-/// (`iso_carve_bytes`), reading this declaration.
-#[cfg(feature = "kernel-vm")]
-const ISO_ARENA_SIZE: usize = 2 * 1024 * 1024;
-#[cfg(feature = "kernel-vm")]
-const ISO_PAGES: usize = ISO_ARENA_SIZE / ISO_PAGE;
-#[cfg(feature = "kernel-vm")]
-#[repr(C, align(4096))]
-struct IsoArena([u8; ISO_ARENA_SIZE]);
-#[cfg(feature = "kernel-vm")]
-static mut ISO_ARENA: IsoArena = IsoArena([0; ISO_ARENA_SIZE]);
-/// Which arena pages an allocation holds. Touched only under `STATE_LOCK`.
-#[cfg(feature = "kernel-vm")]
-static mut ISO_MAP: crate::kernel::mem::page_map::PageMap<{ ISO_PAGES / 64 }> =
-    crate::kernel::mem::page_map::PageMap::new();
-
-/// Allocate a page-aligned, page-padded region for an isolated module from the
-/// dedicated ISO arena. Returns `(ptr, mapped_size)` where `ptr` is
-/// page-aligned, a `STATE_CANARY` is written at `ptr + size`, and `mapped_size`
-/// is the page-rounded footprint to register with the MMU (so the EL0 mapping
-/// covers only pages this allocation owns). The caller keeps the *user* `size`
-/// for canary validation / free ([`free_isolated`]). The pages are zero: the
-/// arena starts zeroed and every free zeroes what it returns.
-#[cfg(feature = "kernel-vm")]
-pub fn alloc_isolated(size: usize) -> Result<(*mut u8, usize), LoaderError> {
-    let mapped = iso_carve_bytes(size).ok_or(LoaderError::StatePoolExhausted)?;
-    let ptr = alloc_isolated_pages(mapped / ISO_PAGE).ok_or(LoaderError::StatePoolExhausted)?;
-    // SAFETY: `mapped` covers `size` plus the canary.
-    unsafe { core::ptr::write_unaligned(ptr.add(size) as *mut u32, STATE_CANARY) };
-    Ok((ptr, mapped))
-}
-
-/// `pages` zeroed, page-aligned pages of the isolated arena, or `None` when
-/// no run of free pages holds them: an isolated module's state, heap, or its
-/// EL0 stack slab.
-#[cfg(feature = "kernel-vm")]
-pub fn alloc_isolated_pages(pages: usize) -> Option<*mut u8> {
-    // SAFETY: the page map is touched only under `STATE_LOCK`; the pages
-    // held are this caller's alone until freed.
-    unsafe {
-        let _lock = StateLock::acquire();
-        let map = &mut *core::ptr::addr_of_mut!(ISO_MAP);
-        let Some(first) = map.alloc(pages) else {
-            log::error!(
-                "[loader] ISO ARENA EXHAUSTED — need {pages} pages, {} of {ISO_PAGES} held \
-                 (isolated modules' state, heap and stacks; raise ISO_ARENA_SIZE or shrink \
-                 them). Module will FAIL CLOSED.",
-                map.in_use()
-            );
-            return None;
-        };
-        Some(
-            core::ptr::addr_of_mut!(ISO_ARENA.0)
-                .cast::<u8>()
-                .add(first * ISO_PAGE),
-        )
-    }
-}
-
-/// Return `pages` pages at `ptr` (from [`alloc_isolated_pages`]) to the
-/// isolated arena, zeroed.
-///
-/// # Safety
-/// `ptr` and `pages` are exactly an `alloc_isolated_pages` allocation, and
-/// nothing references it any more.
-#[cfg(feature = "kernel-vm")]
-pub unsafe fn free_isolated_pages(ptr: *mut u8, pages: usize) {
-    let base = core::ptr::addr_of!(ISO_ARENA.0) as usize;
-    let off = (ptr as usize).wrapping_sub(base);
-    let bytes = pages * ISO_PAGE;
-    if !off.is_multiple_of(ISO_PAGE) || off.checked_add(bytes).is_none_or(|e| e > ISO_ARENA_SIZE) {
-        log::error!(
-            "[loader] free_isolated_pages: {ptr:p}+{pages} pages is no isolated allocation"
-        );
-        return;
-    }
-    let _lock = StateLock::acquire();
-    // SAFETY: under `STATE_LOCK`.
-    let map = unsafe { &mut *core::ptr::addr_of_mut!(ISO_MAP) };
-    let first = off / ISO_PAGE;
-    if !map.holds(first, pages) {
-        log::error!("[loader] free_isolated_pages: {ptr:p}+{pages} pages is not held");
-        return;
-    }
-    // Zeroed before the pages are free again, so no later holder reads them.
-    // SAFETY: the caller's region, referenced by nothing any more.
-    unsafe { core::ptr::write_bytes(ptr, 0, bytes) };
-    map.free(first, pages);
-}
-
-/// Return an [`alloc_isolated`] region of user size `size` to the pool,
-/// zeroed.
-///
-/// # Safety
-/// `ptr` is a region `alloc_isolated(size)` returned, and nothing references
-/// it any more.
-#[cfg(feature = "kernel-vm")]
-unsafe fn free_isolated(ptr: *mut u8, size: usize) {
-    if let Some(mapped) = iso_carve_bytes(size) {
-        // SAFETY: the caller's contract.
-        unsafe { free_isolated_pages(ptr, mapped / ISO_PAGE) };
-    }
-}
-
-/// Pages of the isolated arena held now, and the arena's pages.
-#[cfg(feature = "kernel-vm")]
-pub fn isolated_pages_in_use() -> (usize, usize) {
-    let _lock = StateLock::acquire();
-    // SAFETY: under `STATE_LOCK`.
-    let map = unsafe { &*core::ptr::addr_of!(ISO_MAP) };
-    (map.in_use(), ISO_PAGES)
-}
-
-/// Empty the isolated arena for a new graph: every page still held is zeroed
-/// and the map cleared. Called with `STATE_LOCK` held.
-#[cfg(feature = "kernel-vm")]
-unsafe fn reset_isolated() {
-    // SAFETY: the caller holds `STATE_LOCK`; nothing runs from the arena
-    // while a graph is rebuilt.
-    unsafe {
-        let map = &mut *core::ptr::addr_of_mut!(ISO_MAP);
-        let base = core::ptr::addr_of_mut!(ISO_ARENA.0).cast::<u8>();
-        for page in 0..ISO_PAGES {
-            if map.held(page) {
-                core::ptr::write_bytes(base.add(page * ISO_PAGE), 0, ISO_PAGE);
-            }
-        }
-        map.clear();
-    }
+fn alloc_isolated(size: usize) -> Result<(*mut u8, usize), LoaderError> {
+    STATE
+        .alloc_guarded_pages(size)
+        .ok_or(LoaderError::StatePoolExhausted)
 }
 
 /// Allocate a gated module's private region from the state arena: `size`
-/// bytes at an `align`-aligned address (the planner's shape), zeroed. A hole
-/// on the free list that holds the aligned region is used first; otherwise
-/// the region is bumped, and the alignment pad below it goes on the free list,
-/// so a module coming and going leaves nothing behind.
+/// bytes at an `align`-aligned address (the planner's shape), zeroed. The
+/// alignment pad below it stays free in the arena, so a module coming and
+/// going leaves nothing behind.
 #[cfg(feature = "kernel-mpu")]
 pub fn alloc_private(size: usize, align: usize) -> Result<*mut u8, LoaderError> {
-    // SAFETY: allocation on the state arena under `STATE_LOCK`, with checked
-    // arithmetic against its compiled capacity and the deployment envelope.
-    unsafe {
-        let _lock = StateLock::acquire();
-        let base = arena_ptr() as usize;
-        // 1. A free hole that holds the aligned region.
-        let free_list = free_list();
-        let mut i = 0;
-        while i < FREE_COUNT {
-            let r = (&(*free_list))[i];
-            let start = (base + r.offset).next_multiple_of(align) - base;
-            if start + size <= r.offset + r.size {
-                (&mut (*free_list)).copy_within(i + 1..FREE_COUNT, i);
-                FREE_COUNT -= 1;
-                if start > r.offset {
-                    insert_clean(r.offset, start - r.offset);
-                }
-                let end = start + size;
-                if end < r.offset + r.size {
-                    insert_clean(end, r.offset + r.size - end);
-                }
-                let ptr = (base + start) as *mut u8;
-                core::ptr::write_bytes(ptr, 0, size);
-                return Ok(ptr);
-            }
-            i += 1;
-        }
-        // 2. Bump.
-        let cur = base + STATE_ARENA_OFFSET;
-        let start = cur.next_multiple_of(align);
-        let end = start
-            .checked_add(size)
-            .ok_or(LoaderError::StatePoolExhausted)?;
-        let used = end - base;
-        let cap = arena_cap();
-        let pool = crate::abi::contracts::resource::POOL_STATE_ARENA;
-        let envelope = crate::kernel::sys::resource_ledger::enforced(pool);
-        if used > cap || envelope.is_some_and(|env| used as u64 > env) {
-            log::error!(
-                "[loader] STATE ARENA EXHAUSTED for a private region — need={size} align={align} \
-                 would use={used} cap={cap}"
-            );
-            crate::kernel::sys::resource_ledger::deny(pool);
-            return Err(LoaderError::StatePoolExhausted);
-        }
-        #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-        if !hold_arena_to(used) {
-            log::error!(
-                "[loader] STATE ARENA EXHAUSTED for a private region (taken by a kernel table \
-                 carve) — need={size} would use={used}"
-            );
-            crate::kernel::sys::resource_ledger::deny(pool);
-            return Err(LoaderError::StatePoolExhausted);
-        }
-        let ptr = start as *mut u8;
-        core::ptr::write_bytes(ptr, 0, size);
-        let pad = (cur - base, start - cur);
-        STATE_ARENA_OFFSET = used;
-        CLEAN_MARK = CLEAN_MARK.max(used);
-        if pad.1 > 0 {
-            insert_clean(pad.0, pad.1);
-        }
-        Ok(ptr)
-    }
+    STATE
+        .alloc(size, align, crate::kernel::mem::arena::Owner::Kernel)
+        .ok_or(LoaderError::StatePoolExhausted)
 }
 
 /// Return a private region from [`alloc_private`] to the pool.
@@ -1409,11 +574,18 @@ pub fn alloc_private(size: usize, align: usize) -> Result<*mut u8, LoaderError> 
 /// references it any more.
 #[cfg(feature = "kernel-mpu")]
 pub unsafe fn free_private(ptr: *mut u8, size: usize) {
-    // A private region's size is a multiple of eight, so the canary-adjusted
-    // footprint `free_state_range` computes is the region itself.
-    // SAFETY: the caller's contract — `ptr` is a region `alloc_private`
-    // returned with this size, and nothing uses it any more.
-    unsafe { free_state_range(ptr, size - STATE_CANARY_BYTES) };
+    // SAFETY: the caller's contract.
+    unsafe { STATE.free(ptr, size) };
+}
+
+/// Return a state buffer or heap of `size` bytes the loader allocated.
+///
+/// # Safety
+/// `ptr` is null or an allocation the loader made for `size` bytes, not
+/// freed since, referenced by nothing any more.
+unsafe fn free_state_range(ptr: *mut u8, size: usize) {
+    // SAFETY: the caller's contract.
+    unsafe { STATE.free_guarded(ptr, size) };
 }
 
 /// The memory a torn-down module held: its state buffer, the heap arena it
@@ -1428,7 +600,7 @@ pub struct ModuleMemory {
     private: Option<(*mut u8, usize)>,
 }
 
-// SAFETY: the ranges are plain allocations from the loader's pools, owned by
+// SAFETY: the ranges are plain allocations from the state arena, owned by
 // nothing but this value until `release`; moving it between cores moves that
 // ownership.
 unsafe impl Send for ModuleMemory {}
@@ -1466,7 +638,7 @@ impl ModuleMemory {
         self
     }
 
-    /// Return every range to its pool.
+    /// Return every range to the state arena.
     ///
     /// # Safety
     /// Each range is exactly what the loader handed out for this module, and
@@ -1484,433 +656,28 @@ impl ModuleMemory {
             return;
         }
         if !self.arena.0.is_null() && self.arena.1 > 0 {
-            // SAFETY: the arena `alloc_state` returned, per the caller's contract.
+            // SAFETY: the heap arena the loader allocated, per the caller's
+            // contract.
             unsafe { free_state_range(self.arena.0, self.arena.1) };
         }
         for (ptr, size) in self.heap.iter() {
-            // SAFETY: a segment the module's elastic heap carved with
-            // `alloc_state`, per the caller's contract.
+            // SAFETY: a segment the module's elastic heap carved, per the
+            // caller's contract.
             unsafe { free_state_range(ptr, size) };
         }
-        if !self.state.0.is_null() {
-            // SAFETY: the state buffer `alloc_state` returned, per the
-            // caller's contract.
-            unsafe { free_state_range(self.state.0, self.state.1) };
-        }
+        // SAFETY: the state buffer the loader allocated, per the caller's
+        // contract.
+        unsafe { free_state_range(self.state.0, self.state.1) };
     }
 }
 
-/// True if `ptr` was handed out by [`alloc_isolated`] (lives in the ISO arena).
-/// `free_state_range` uses this to hand isolated allocations back to the
-/// arena's page map rather than the STATE_ARENA free list.
-#[cfg(feature = "kernel-vm")]
-fn is_iso_ptr(ptr: *const u8) -> bool {
-    // SAFETY: address comparison only; no dereference.
-    unsafe {
-        let base = core::ptr::addr_of!(ISO_ARENA.0) as *const u8 as usize;
-        let p = ptr as usize;
-        p >= base && p < base + ISO_ARENA_SIZE
-    }
-}
-
-use fluxor_contracts::state_arena::{carve_bytes, STATE_ALIGN, STATE_CANARY_BYTES};
-#[inline]
-fn align_up(n: usize) -> usize {
-    (n + STATE_ALIGN - 1) & !(STATE_ALIGN - 1)
-}
-
-/// 32-bit canary written at the trailing edge of every state
-/// allocation (`STATE_CANARY_BYTES` of it, inside the carve). A module
-/// that overruns its state buffer clobbers this word, and
-/// `free_state_range` (or `validate_state_canary` for ad-hoc checks)
-/// reports it. Distinct from heap's `0xDEAD_BEEF` `ALLOC_MAGIC` so a
-/// single 4-byte dump identifies which arena overflowed.
-const STATE_CANARY: u32 = 0xDEAD_C0DE;
-const _: () = assert!(core::mem::size_of::<u32>() == STATE_CANARY_BYTES);
-/// Allocate a state buffer of `size` bytes from the pool.
-///
-/// Returns a pointer to a zeroed, 8-byte-aligned buffer. Served from
-/// the free list if a region fits; otherwise bumps the high-water
-/// mark. Every arithmetic step is checked — a wrapped result would
-/// round down to a tiny chunk that the caller's first
-/// `write_bytes(ptr, 0, size)` would then overrun by the original
-/// huge `size`.
-pub fn alloc_state(size: usize) -> Result<*mut u8, LoaderError> {
-    let (ptr, dirty) = reserve_state(size)?;
-    // Outside the lock: zero the bytes the arena cannot vouch for (see
-    // `AlignedArena`) — `dirty` is `(offset, len)` from `ptr` — and stamp the
-    // canary.
-    let start = dirty.0.min(size);
-    let len = dirty.1.min(size - start);
-    // SAFETY: `reserve_state` reserved `carve_bytes(size)` bytes at
-    // `ptr` for this caller alone.
-    unsafe {
-        if len > 0 {
-            core::ptr::write_bytes(ptr.add(start), 0, len);
-        }
-        core::ptr::write_unaligned(ptr.add(size) as *mut u32, STATE_CANARY);
-    }
-    if len > 0 {
-        crate::kernel::mem::heap::note_zeroed(len);
-        #[cfg(feature = "aarch64-metal")]
-        SYNC_ZEROED.fetch_add(len as u64, portable_atomic::Ordering::Relaxed);
-    }
-    Ok(ptr)
-}
-
-/// The bookkeeping half of [`alloc_state`]: reserve `size` bytes plus the
-/// canary, from the free list or the bump mark, under `STATE_LOCK`. The
-/// bytes are not touched. Returns the region and the part of it, `(offset,
-/// len)` from its start, that may be dirty: none on Linux and from the free
-/// list on aarch64 (both return freed memory to zero), the part below
-/// `CLEAN_MARK` of a bump allocation on the other zero-initialised arenas,
-/// the part above the zeroed frontier of a bump allocation on aarch64, and
-/// all of a reused hole elsewhere.
-fn reserve_state(size: usize) -> Result<(*mut u8, (usize, usize)), LoaderError> {
-    // SAFETY: the arena statics are touched only under `STATE_LOCK`.
-    unsafe {
-        let need = carve_bytes(size).ok_or(LoaderError::StatePoolExhausted)?;
-        let _lock = StateLock::acquire();
-        // 1. Scan free list for first-fit.
-        let free_list = free_list();
-        let count = FREE_COUNT;
-        let mut i = 0;
-        while i < count {
-            let region = (&(*free_list))[i];
-            if region.size >= need {
-                let offset = region.offset;
-                let remainder = region.size - need;
-                if remainder == 0 {
-                    // Consume the whole region: compact the list.
-                    (&mut (*free_list)).copy_within(i + 1..count, i);
-                    FREE_COUNT = count - 1;
-                } else {
-                    // Shrink: advance the region past the allocation.
-                    (&mut (*free_list))[i] = FreeRegion {
-                        offset: offset + need,
-                        size: remainder,
-                    };
-                }
-                let ptr = arena_ptr().add(offset);
-                return Ok((ptr, (0, if ZERO_ON_FREE { 0 } else { need })));
-            }
-            i += 1;
-        }
-        // Bump from the high-water mark, against three separate refusals:
-        // offset overflow, the arena's capacity, and the deployment envelope.
-        // Each is kept apart from the others because each is fixed somewhere
-        // different, and a reader acting on the wrong one wastes a rebuild.
-        let aligned = align_up(STATE_ARENA_OFFSET);
-        // TWO ceilings guard this arena and they are reported apart, because
-        // they are raised in different places by different people. The arena's
-        // capacity is a platform fact: the compiled `STATE_ARENA_SIZE`
-        // (`kernel::config`, a kernel rebuild, no ABI epoch), or on aarch64
-        // the DRAM the machine gives the arena, less the kernel tables
-        // carved from its top. The envelope capacity is a PACKAGING fact,
-        // computed by the composer from the graph that was packed and
-        // installed from the boot config's ENVL section — and it is usually
-        // the lower of the two, so it is usually the one that refuses. A
-        // single message naming the platform figure sends the reader to raise
-        // a number that had nothing to do with the refusal, which is worse
-        // than no diagnostic: it looks like an answer.
-        let pool = crate::abi::contracts::resource::POOL_STATE_ARENA;
-        let envelope = crate::kernel::sys::resource_ledger::enforced(pool);
-        let cap = arena_cap();
-        let next = match aligned.checked_add(need) {
-            Some(n) if n > cap => {
-                log::error!(
-                    "[loader] STATE ARENA EXHAUSTED (platform capacity) — need={need} \
-                     used={aligned} cap={cap} (the compiled STATE_ARENA_SIZE in kernel::config, \
-                     on aarch64 bare metal the machine's DRAM zone after \
-                     the kernel's tables, on RP the static pool the graph's tables and buffer \
-                     arena leave; reduce module arena demand or give the node more \
-                     memory; modules without a heap arena will silently fail every heap_alloc \
-                     call)"
-                );
-                crate::kernel::sys::resource_ledger::deny(pool);
-                return Err(LoaderError::StatePoolExhausted);
-            }
-            Some(n) if envelope.is_some_and(|cap| n as u64 > cap) => {
-                // Unwrap-free: the guard above only fires when `envelope` is
-                // `Some`, and the value is wanted in the message.
-                let env = envelope.unwrap_or(0);
-                log::error!(
-                    "[loader] STATE ARENA EXHAUSTED (deployment envelope) — need={need} \
-                     used={aligned} cap={env} platform={cap} (the packaged capacity envelope \
-                     is the binding ceiling, not the platform's arena: repack the graph so its \
-                     `capacity:` block admits this module set, or remove a module from the \
-                     graph. Raising STATE_ARENA_SIZE changes nothing here)"
-                );
-                crate::kernel::sys::resource_ledger::deny(pool);
-                return Err(LoaderError::StatePoolExhausted);
-            }
-            Some(n) => n,
-            None => {
-                // `aligned + need` wrapped. A wrapped result that passed the
-                // cap test would let `write_bytes(ptr, 0, size)` corrupt memory
-                // past the arena, so overflow is refused on its own terms
-                // rather than folded into a capacity message that would
-                // misreport the sizes involved.
-                log::error!(
-                    "[loader] STATE ARENA EXHAUSTED (offset overflow) — need={need} \
-                     used={aligned} cap={cap}: the request is large enough that \
-                     `used + need` wraps, so it cannot be satisfied at any capacity"
-                );
-                crate::kernel::sys::resource_ledger::deny(pool);
-                return Err(LoaderError::StatePoolExhausted);
-            }
-        };
-        // aarch64 and RP: hold the memory against a carve racing for the
-        // arena's top; aarch64 also waits out a frontier claim the
-        // allocation would reach into.
-        #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
-        if !hold_arena_to(next) {
-            log::error!(
-                "[loader] STATE ARENA EXHAUSTED (taken by a kernel table carve) — \
-                 need={need} used={aligned}"
-            );
-            crate::kernel::sys::resource_ledger::deny(pool);
-            return Err(LoaderError::StatePoolExhausted);
-        }
-        #[cfg(feature = "aarch64-metal")]
-        if next > FRONTIER.load(portable_atomic::Ordering::Acquire) {
-            wait_frontier_claim();
-        }
-        let ptr = arena_ptr().add(aligned);
-        STATE_ARENA_OFFSET = next;
-        #[cfg(feature = "aarch64-metal")]
-        let dirty = {
-            // `[aligned, FRONTIER)` is zero; what lies above it is not.
-            let f = FRONTIER.load(portable_atomic::Ordering::Acquire);
-            if next > f {
-                FRONTIER.store(next, portable_atomic::Ordering::Release);
-            }
-            let clean = f.saturating_sub(aligned).min(need);
-            (clean, need - clean)
-        };
-        #[cfg(not(feature = "aarch64-metal"))]
-        let dirty = if ZERO_ON_FREE {
-            (0, 0)
-        } else if ZEROED_ARENA {
-            (0, CLEAN_MARK.saturating_sub(aligned))
-        } else {
-            (0, need)
-        };
-        CLEAN_MARK = CLEAN_MARK.max(next);
-        Ok((ptr, dirty))
-    }
-}
-
-/// Read the trailing canary for a state allocation at `ptr` of
-/// `size` user-bytes. Returns `true` if the canary matches
-/// `STATE_CANARY`, `false` if it was clobbered. The caller decides
-/// what to do on mismatch (fault the module, terminate the graph,
-/// log + continue).
-///
-/// `size` must match the original `alloc_state(size)` call.
-///
-/// # Safety
-/// `ptr` is null or was returned by `alloc_state(size)` and not freed.
-pub unsafe fn validate_state_canary(ptr: *const u8, size: usize) -> bool {
-    if ptr.is_null() {
-        return true;
-    }
-    // SAFETY: `ptr` came from `alloc_state(size)` which allocated `size + 4`
-    // bytes and wrote a `u32` canary at offset `size`; reading it back stays
-    // within the allocation. `read_unaligned` handles any alignment.
-    unsafe {
-        let canary_ptr = ptr.add(size) as *const u32;
-        core::ptr::read_unaligned(canary_ptr) == STATE_CANARY
-    }
-}
-/// State-arena occupancy: `(used_bytes, total_bytes)`, where `used_bytes` is
-/// the bump high-water mark. Holes a freed module left below it are inside
-/// that figure (`state_free_list_usage` reports them): live memory is
-/// `used − Σ holes`.
-pub fn arena_usage() -> (usize, usize) {
-    // SAFETY: word-sized read of static usize.
-    unsafe { (STATE_ARENA_OFFSET, arena_cap()) }
-}
-/// Return a previously allocated region to the pool. `size` must match
-/// the original allocation size; it is re-aligned internally. Adjacent
-/// free regions are coalesced. If the region ends at the high-water
-/// mark, the mark is lowered.
-///
-/// # Safety
-/// `ptr` must have been returned by `alloc_state` and not already freed.
-pub unsafe fn free_state_range(ptr: *mut u8, size: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    // Zero-sized allocations still consume `carve_bytes(0) = 8` bytes
-    // (canary plus alignment slack) — the free path releases the true
-    // footprint regardless
-    // of user-visible size. Validate the trailing canary first; for
-    // zero-sized regions the canary lives at `ptr + 0`.
-    // SAFETY: the caller's contract: `ptr` came from `alloc_state(size)`.
-    if !unsafe { validate_state_canary(ptr as *const u8, size) } {
-        log::error!(
-            "[loader] STATE CANARY CLOBBERED at {ptr:p} (size={size}) — \
-             module overran its state buffer",
-        );
-    }
-    // Isolated allocations live in the dedicated ISO arena, not STATE_ARENA:
-    // their pages go back to its map. Computing a STATE_ARENA offset from an
-    // ISO pointer would corrupt the free list.
-    #[cfg(feature = "kernel-vm")]
-    if is_iso_ptr(ptr as *const u8) {
-        // SAFETY: the caller's contract: an `alloc_isolated(size)` region.
-        unsafe { free_isolated(ptr, size) };
-        return;
-    }
-    let base = arena_ptr();
-    let offset = ptr as usize - base as usize;
-    // The carve `alloc_state` made, checked as it was: a wrapped size
-    // would compute a tiny `need` and leave the rest of the region claimed
-    // but unreachable.
-    let Some(need) = carve_bytes(size) else {
-        log::error!("[loader] free_state_range: size={size} overflows");
-        return;
-    };
-    // Return the region to zero before it is on the free list, so the next
-    // allocation from it needs no zeroing (Linux; see `AlignedArena`).
-    #[cfg(feature = "host-linux")]
-    // SAFETY: the caller's region (`need` covers its canary and alignment
-    // slack), referenced by nothing any more.
-    unsafe {
-        rezero(ptr, need)
-    };
-    // aarch64: the region waits on the in-zeroing list for a domain with
-    // slack to zero it. Only when that list is full is it zeroed here.
-    #[cfg(feature = "aarch64-metal")]
-    {
-        {
-            let _lock = StateLock::acquire();
-            // SAFETY: the lists are touched only under the lock.
-            unsafe {
-                let list = &mut *zeroing_list();
-                if ZEROING_COUNT < list.len() {
-                    list[ZEROING_COUNT] = FreeRegion { offset, size: need };
-                    ZEROING_COUNT += 1;
-                    return;
-                }
-            }
-        }
-        // SAFETY: the caller's region, referenced by nothing any more.
-        unsafe { core::ptr::write_bytes(ptr, 0, need) };
-        crate::kernel::mem::heap::note_zeroed(need);
-        SYNC_ZEROED.fetch_add(need as u64, portable_atomic::Ordering::Relaxed);
-    }
-    let _lock = StateLock::acquire();
-    // SAFETY: under the lock; the region is zero (Linux, aarch64) or its next
-    // allocation zeroes it.
-    unsafe { insert_clean(offset, need) };
-}
-
-/// Put `[offset, offset + size)` on the free list, coalescing with its
-/// neighbours, or retract the bump offset when it ends there. Called with
-/// `STATE_LOCK` held.
-unsafe fn insert_clean(offset: usize, size: usize) {
-    // SAFETY: the caller holds the lock.
-    unsafe {
-        let free_list = free_list();
-        let mut new_offset = offset;
-        let mut new_size = size;
-        // Coalesce with adjacent regions (walk + merge + remove merged entries).
-        let mut i = 0;
-        while i < FREE_COUNT {
-            let r = (&(*free_list))[i];
-            if r.offset + r.size == new_offset {
-                // Previous neighbour: absorb.
-                new_offset = r.offset;
-                new_size += r.size;
-                (&mut (*free_list)).copy_within(i + 1..FREE_COUNT, i);
-                FREE_COUNT -= 1;
-                continue;
-            }
-            if new_offset + new_size == r.offset {
-                // Next neighbour: absorb.
-                new_size += r.size;
-                (&mut (*free_list)).copy_within(i + 1..FREE_COUNT, i);
-                FREE_COUNT -= 1;
-                continue;
-            }
-            i += 1;
-        }
-        // If the region ends at the high-water mark, retract instead of storing.
-        if new_offset + new_size == STATE_ARENA_OFFSET {
-            STATE_ARENA_OFFSET = new_offset;
-            return;
-        }
-        // Otherwise record in the free list; if full, the region is leaked
-        // until the next full reset.
-        if FREE_COUNT < (&(*free_list)).len() {
-            (&mut (*free_list))[FREE_COUNT] = FreeRegion {
-                offset: new_offset,
-                size: new_size,
-            };
-            FREE_COUNT += 1;
-        } else {
-            log::warn!(
-                "[loader] pool 'state_free_list' full at {} entries; leaking {new_size} bytes \
-                 until reset",
-                (&(*free_list)).len()
-            );
-            crate::kernel::sys::resource_ledger::deny(
-                crate::abi::contracts::resource::POOL_STATE_FREE_LIST,
-            );
-        }
-    }
-}
-/// Reset the pool: clear the free list and drop the high-water mark to 0.
-/// Called from scheduler at the start of `prepare_graph`.
+/// Reset the module memory for a new graph: every module's memory goes at
+/// once, and the ledger of buffers lent from it with it, and every heap's
+/// segments. Called from `prepare_graph`, when no module is live.
 pub fn reset_state_arena() {
-    // Every module's memory goes at once, and the ledger of buffers lent
-    // from it with it, and every heap's segments.
     crate::kernel::ipc::lend::reset();
     crate::kernel::mem::heap::reset_all();
-    // SAFETY: at a rebuild no module is live; the lock orders this against
-    // any allocation still finishing on another core.
-    unsafe {
-        #[cfg(not(feature = "aarch64-metal"))]
-        let _lock = StateLock::acquire();
-        // aarch64: no domain may be zeroing a region the reset hands back.
-        #[cfg(feature = "aarch64-metal")]
-        let _lock = lock_with_no_claim();
-        // Everything below the mark is returned to zero at once (Linux), so
-        // the next graph's allocations need none.
-        #[cfg(feature = "host-linux")]
-        rezero(arena_ptr(), CLEAN_MARK);
-        STATE_ARENA_OFFSET = 0;
-        FREE_COUNT = 0;
-        // aarch64: everything the old graph held is dirty again; the frontier
-        // restarts at the bottom and the in-zeroing list is moot.
-        #[cfg(feature = "aarch64-metal")]
-        {
-            FRONTIER.store(0, portable_atomic::Ordering::Release);
-            ZEROING_COUNT = 0;
-        }
-        // Reclaim the isolated arena too; the next graph rebuilds its isolated
-        // tables from scratch (mmu::reset_isolation runs in the same pass).
-        #[cfg(feature = "kernel-vm")]
-        reset_isolated();
-        // Elsewhere content is not zeroed here; an allocation below the mark
-        // zeroes what it takes.
-    }
-}
-/// Free-list occupancy: `(holes, hole_bytes)` — the regions below the
-/// high-water mark a later allocation can reuse. A full list
-/// (`MAX_FREE_REGIONS`) leaks the next freed region that cannot merge into
-/// one already held, so live churn telemetry reports it beside the
-/// high-water mark.
-pub fn state_free_list_usage() -> (usize, usize) {
-    // SAFETY: scheduler-thread reads of the free-list statics.
-    unsafe {
-        let list = &*core::ptr::addr_of!(FREE_LIST);
-        let n = FREE_COUNT;
-        let bytes = list[..n].iter().map(|r| r.size).sum();
-        (n, bytes)
-    }
+    STATE.reset();
 }
 // ============================================================================
 // Table types
@@ -2258,7 +1025,7 @@ impl LoadedModule {
             if entry.hash == hash {
                 let offset = entry.offset & !1;
                 if offset >= code_size {
-                    log::error!(
+                    crate::error!(
                         "[loader] export offset {offset:#x} >= code_size {code_size:#x} (hash={hash:#x}); rejecting",
                     );
                     return Err(LoaderError::ExportNotFound);
@@ -2281,8 +1048,8 @@ impl LoadedModule {
 /// trust profiles".
 ///
 /// `Flash`     — signed flash image (RP / Pi 5 production). Integrity hash
-///               via `hal::verify_integrity`, signatures against the
-///               image's signing root (`security::root`).
+///               compared by the loader, signatures against the image's
+///               signing root (`security::root`).
 /// `Embedded`  — built-in static blob (WASM `EMBEDDED_MODULES_BLOB`, Linux
 ///               `mmap`'d `.fmod` file).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2296,9 +1063,9 @@ pub enum LoadSource {
 
 /// Module loader — reads from a flash module table or an in-memory
 /// blob. Trust is recorded as a typed `LoadSource` (Flash vs.
-/// Embedded), and integrity policy lives in two places: the
-/// platform's `hal::verify_integrity` (varies by source — see
-/// `docs/architecture/security.md`), and the image's signing root
+/// Embedded), and integrity policy lives in two places: the SHA-256 of
+/// each module's code and data against its manifest
+/// (`docs/architecture/security.md`), and the image's signing root
 /// (`security::root`), which decides the Ed25519 path.
 pub struct ModuleLoader {
     table_base: *const u8,
@@ -2489,7 +1256,7 @@ impl ModuleLoader {
         // the table's 16-byte header long (`wire::node_image::MIN_MODULES_SIZE`).
         let header = unsafe { read_table_header(self.table_base) };
         if header.magic != MODULE_TABLE_MAGIC {
-            log::warn!("[loader] bad table magic=0x{:08x}", header.magic);
+            crate::warn!("[loader] bad table magic=0x{:08x}", header.magic);
             return Err(LoaderError::InvalidTableMagic);
         }
         // The same bounded validator the embedded-blob path uses, bounded by
@@ -2498,7 +1265,7 @@ impl ModuleLoader {
         let bound = layout.modules_size as usize;
         Self::validate_table_layout(self.table_base, bound, &header)?;
         self.blob_bound = bound;
-        log::debug!(
+        crate::debug!(
             "[loader] {} modules at 0x{:08x}",
             header.module_count,
             layout.modules_addr
@@ -2564,7 +1331,7 @@ impl ModuleLoader {
         // SAFETY: module_base points to module header in flash
         let header = unsafe { read_module_header(module_base) };
         if header.magic != MODULE_MAGIC {
-            log::warn!("[loader] bad module magic offset={offset}");
+            crate::warn!("[loader] bad module magic offset={offset}");
             return Err(LoaderError::InvalidModuleMagic);
         }
         Ok(LoadedModule {
@@ -2574,11 +1341,8 @@ impl ModuleLoader {
     }
     /// Initialize from an in-memory module table blob (no flash layout needed).
     /// Embedded blobs come from the build (host-linux Vec, wasm static
-    /// `EMBEDDED_MODULES_BLOB`, …) and the platform's `hal::verify_integrity`
-    /// owns whether the SHA-256 comparison decides admission. Every platform
-    /// (RP / BCM / Linux / WASM) byte-compares the recomputed digest against
-    /// the manifest-stored value; the test harness can override the verdict
-    /// via `set_verify_integrity_mode`.
+    /// `EMBEDDED_MODULES_BLOB`, …); each module's recomputed digest is
+    /// compared with the manifest-stored value, as for a flash table.
     ///
     /// # Safety
     /// As [`init_from_blob_with_len`] with `blob_len = MAX_MODULES_BLOB_SIZE`:
@@ -2629,7 +1393,7 @@ impl ModuleLoader {
         self.header = Some(header);
         self.blob_bound = blob_len;
         self.source = LoadSource::Embedded;
-        log::info!("[loader] {} modules from blob", header.module_count);
+        crate::info!("[loader] {} modules from blob", header.module_count);
         Ok(())
     }
 
@@ -2650,7 +1414,7 @@ impl ModuleLoader {
         // Table-format envelope version: any other byte is a corrupt
         // artifact we must not parse with these field offsets.
         if header.version != EXPECTED_TABLE_VERSION {
-            log::error!(
+            crate::error!(
                 "[loader] module-table version={} expected={EXPECTED_TABLE_VERSION}",
                 header.version
             );
@@ -2658,13 +1422,13 @@ impl ModuleLoader {
         }
         let total_size = header.total_size;
         if (total_size as usize) > MAX_MODULES_BLOB_SIZE {
-            log::error!(
+            crate::error!(
                 "[loader] modules blob size {total_size} exceeds MAX_MODULES_BLOB_SIZE={MAX_MODULES_BLOB_SIZE}"
             );
             return Err(LoaderError::InvalidTableMagic);
         }
         if (total_size as usize) > blob_len {
-            log::error!(
+            crate::error!(
                 "[loader] modules blob declared total_size={total_size} > mapped blob_len={blob_len}"
             );
             return Err(LoaderError::InvalidTableMagic);
@@ -2674,7 +1438,7 @@ impl ModuleLoader {
         let table_size = fmod_table::HEADER_SIZE
             .saturating_add((header.module_count as usize) * fmod_table::ENTRY_SIZE);
         if table_size > total_size as usize {
-            log::error!("[loader] module-table size {table_size} > total_size {total_size}");
+            crate::error!("[loader] module-table size {table_size} > total_size {total_size}");
             return Err(LoaderError::InvalidTableMagic);
         }
         // Every entry's [offset, offset+size) must land inside
@@ -2695,13 +1459,13 @@ impl ModuleLoader {
             let sz = entry.size as usize;
             let end = off.saturating_add(sz);
             if off < table_size || end > total_size as usize {
-                log::error!(
+                crate::error!(
                     "[loader] entry {i} bounds offset={off} size={sz} outside table_size={table_size} total_size={total_size}"
                 );
                 return Err(LoaderError::InvalidTableMagic);
             }
             if sz < fmod_header::SIZE {
-                log::error!(
+                crate::error!(
                     "[loader] entry {} size={} < fmod_header::SIZE={}",
                     i,
                     sz,
@@ -2727,7 +1491,7 @@ impl ModuleLoader {
                 .saturating_add(mh.manifest_size as usize)
                 .saturating_add(fmod_header::SIZE);
             if inner > sz {
-                log::error!("[loader] entry {i} internal sections {inner} > entry size {sz}");
+                crate::error!("[loader] entry {i} internal sections {inner} > entry size {sz}");
                 return Err(LoaderError::InvalidTableMagic);
             }
         }
@@ -2756,7 +1520,7 @@ impl ModuleLoader {
 /// - Within flash memory range
 fn validate_fn_addr(addr: usize, name: &str) -> Result<(), LoaderError> {
     if !hal::validate_fn_addr(addr) {
-        log::error!("[loader] {name}: invalid fn addr=0x{addr:08x}");
+        crate::error!("[loader] {name}: invalid fn addr=0x{addr:08x}");
         return Err(LoaderError::InvalidFnPtr);
     }
     let _ = name;
@@ -2896,7 +1660,7 @@ pub fn validate_module(module: &LoadedModule, name: &str) -> Result<Signing, Loa
 fn check_header(module: &LoadedModule, name: &str) -> Result<(), LoaderError> {
     // Check base is in valid memory range
     if !hal::validate_module_base(module.base as usize) {
-        log::error!(
+        crate::error!(
             "[loader] {}: invalid base addr=0x{:08x}",
             name,
             module.base as usize
@@ -2905,7 +1669,7 @@ fn check_header(module: &LoadedModule, name: &str) -> Result<(), LoaderError> {
     }
     // Check ABI version
     if module.header.abi_version != MODULE_ABI_VERSION {
-        log::error!(
+        crate::error!(
             "[loader] {}: abi version={} expected={}",
             name,
             module.header.abi_version,
@@ -2921,7 +1685,7 @@ fn check_header(module: &LoadedModule, name: &str) -> Result<(), LoaderError> {
     // layout). Any other byte is a corrupt header we must not parse with
     // these field offsets.
     if module.header.version != EXPECTED_MODULE_VERSION {
-        log::error!(
+        crate::error!(
             "[loader] {}: module header version={} expected={}",
             name,
             module.header.version,
@@ -2946,7 +1710,7 @@ fn check_header(module: &LoadedModule, name: &str) -> Result<(), LoaderError> {
     // like the unified codec carry large decoder tables; protocol
     // modules may bundle firmware+NVRAM).
     if module.header.code_size as usize > crate::kernel::config::MAX_MODULE_CODE_SIZE {
-        log::error!(
+        crate::error!(
             "[loader] {}: code too large size={}",
             name,
             module.header.code_size
@@ -2959,7 +1723,7 @@ fn check_header(module: &LoadedModule, name: &str) -> Result<(), LoaderError> {
         let code_end = code_base + module.header.code_size as usize;
         let flash_end = hal::flash_end();
         if flash_end > 0 && code_end > flash_end {
-            log::error!("[loader] {name}: code past flash end=0x{code_end:08x}");
+            crate::error!("[loader] {name}: code past flash end=0x{code_end:08x}");
             return Err(LoaderError::CodeOutOfBounds);
         }
     }
@@ -3023,7 +1787,7 @@ fn check_attestation(
         }
     };
     if manifest_size != attn_offset + 32 + cond_len {
-        log::error!("[loader] {name}: attestation flag with non-canonical manifest size");
+        crate::error!("[loader] {name}: attestation flag with non-canonical manifest size");
         return Err(LoaderError::Unattested);
     }
     let attn = &manifest_data[attn_offset..attn_offset + 32];
@@ -3052,7 +1816,7 @@ fn check_integrity(
     // offset depends on those counts. If signature follows,
     // the hash is still first (signature is appended after).
     if hash_offset + 32 > manifest_size {
-        log::error!("[loader] {name}: manifest hash out of range");
+        crate::error!("[loader] {name}: manifest hash out of range");
         return Err(LoaderError::IntegrityMismatch);
     }
     let stored_hash = &manifest_data[hash_offset..hash_offset + 32];
@@ -3081,11 +1845,21 @@ fn check_integrity(
     let computed = hasher.finalize();
     let mut h = [0u8; 32];
     h.copy_from_slice(&computed);
-    if !hal::verify_integrity(&h, stored_hash) {
-        log::error!("[loader] {name}: integrity mismatch");
+    if !digest_eq(&h, stored_hash) {
+        crate::error!("[loader] {name}: integrity mismatch");
         return Err(LoaderError::IntegrityMismatch);
     }
     Ok(())
+}
+
+/// Whether two digests are equal, in time independent of where they differ.
+/// A length mismatch is unequal.
+fn digest_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    core::hint::black_box(diff) == 0
 }
 
 /// A signed manifest's signature over the signing envelope, against the
@@ -3122,7 +1896,7 @@ fn check_signature(
         // fmod_header::SIZE.
         let pre = unsafe { core::slice::from_raw_parts(module.base, manifest_offset) };
         if signing_envelope(pre, manifest_data, |b| eh.update(b)).is_err() {
-            log::error!("[loader] {name}: signed manifest is truncated or non-canonical");
+            crate::error!("[loader] {name}: signed manifest is truncated or non-canonical");
             return Err(LoaderError::SignatureInvalid);
         }
         let d = eh.finalize();
@@ -3134,7 +1908,7 @@ fn check_signature(
     // signature is either the root's or refused.
     if let Some(pubkey) = crate::kernel::security::root::signing_root() {
         if !crate::kernel::security::crypto::ed25519::ed25519_verify(&pubkey, &hash, &sig) {
-            log::error!("[loader] {name}: signature invalid");
+            crate::error!("[loader] {name}: signature invalid");
             return Err(LoaderError::SignatureInvalid);
         }
         signing = Signing::RootVerified;
@@ -3161,7 +1935,7 @@ fn validate_fn_in_code(
     _name: &str,
 ) -> Result<(), LoaderError> {
     if !hal::validate_fn_in_code(addr, code_base, code_size) {
-        log::error!("[loader] {_name}: outside code");
+        crate::error!("[loader] {_name}: outside code");
         return Err(LoaderError::InvalidFnPtr);
     }
     let _ = (_name,);
@@ -3502,7 +2276,7 @@ impl DynamicModulePending {
                 if rc != 0 {
                     return Err(LoaderError::LanesRefused(rc));
                 }
-                log::info!("[inst] loaded {}", self.name);
+                crate::info!("[inst] loaded {}", self.name);
                 self.construction.commit();
                 let state_ptr = self.construction.state;
                 if let Some(ar) = self.auto_register.as_ref() {
@@ -3611,13 +2385,11 @@ impl DynamicModule {
     ///
     /// # Safety
     /// The module must not be stepped after this call. The caller is
-    /// responsible for also freeing any heap arena recorded separately
-    /// (see `free_state_range`).
+    /// responsible for also freeing any heap arena recorded separately.
     pub unsafe fn free(self) {
-        // A stateless module still occupies `carve_bytes(0)`
-        // bytes of arena (canary + alignment slack), so the free
-        // path runs regardless of `state_size`. `free_state_range`
-        // computes the true footprint and handles `size == 0`.
+        // A stateless module still occupies `carve_bytes(0)` bytes of
+        // arena (its guard word), so the free path runs regardless of
+        // `state_size`.
         if !self.state_ptr.is_null() {
             free_state_range(self.state_ptr, self.state_size as usize);
         }
@@ -3786,14 +2558,15 @@ impl DynamicModule {
                 return Err(LoaderError::Undeclared("stack depth"));
             }
             let stack = (module.manifest_stack_bytes() as usize).next_multiple_of(8)
-                + crate::platform::rp_protection::EXCEPTION_FRAME_BYTES
+                + crate::platform::rp::protection::EXCEPTION_FRAME_BYTES
                 + params.len.next_multiple_of(8)
                 + 64;
-            let state = carve_bytes(required_size).ok_or(LoaderError::StatePoolExhausted)?;
+            let state = fluxor_contracts::state_arena::carve_bytes(required_size)
+                .ok_or(LoaderError::StatePoolExhausted)?;
             let total = (stack + state + arena.next_multiple_of(8)) as u64;
             let (size, align) = fluxor_contracts::isolation::private_region_shape(
                 total,
-                crate::platform::rp_protection::MODEL,
+                crate::platform::rp::protection::MODEL,
             );
             let base = alloc_private(size as usize, align as usize)?;
             let heap = if arena > 0 {
@@ -3812,7 +2585,7 @@ impl DynamicModule {
             // room for its canary, which the state checks expect after it.
             Some((stack, base, _, _)) => unsafe {
                 let state = (base as *mut u8).add(stack);
-                core::ptr::write_unaligned(state.add(required_size) as *mut u32, STATE_CANARY);
+                crate::kernel::mem::arena::set_guard(state, required_size);
                 (state, required_size)
             },
             None => (alloc_state(required_size)?, required_size),
@@ -3894,13 +2667,13 @@ impl DynamicModule {
                     )
                 };
                 if !committed {
-                    log::error!(
+                    crate::error!(
                         "[loader] {}: heap {} commit failed cap={arena_size} (state \
                          used={}, cap={})",
                         name,
                         if raw { "arena" } else { "declared heap" },
-                        arena_usage().0,
-                        arena_usage().1
+                        STATE.usage().0,
+                        STATE.usage().1
                     );
                     return Err(LoaderError::StatePoolExhausted);
                 }
@@ -3954,14 +2727,14 @@ impl DynamicModule {
                         iso_heap_map_size = arena_map;
                     }
                     Err(e) => {
-                        log::error!(
-                            "[loader] {}: heap arena alloc failed need={} (state used={}, cap={}); \
-                             bump STATE_ARENA_SIZE in kernel::config or shrink the module's \
-                             ARENA_WORKING_SET_CONNS",
+                        crate::error!(
+                            "[loader] {}: heap arena alloc failed need={} (state live={}, \
+                             cap={}); raise the graph's `state_arena` ceiling or shrink the \
+                             module's heap",
                             name,
                             arena_size,
-                            arena_usage().0,
-                            arena_usage().1,
+                            STATE.usage().0,
+                            STATE.usage().1,
                         );
                         return Err(e);
                     }
@@ -4061,7 +2834,7 @@ impl DynamicModule {
                 if rc != 0 {
                     return Err(LoaderError::LanesRefused(rc));
                 }
-                log::info!("[inst] loaded {name}");
+                crate::info!("[inst] loaded {name}");
                 built.commit();
                 if let Some(ar) = auto_register.as_ref() {
                     ar.register(inst_idx as ModuleId, state_ptr, name);
@@ -4103,7 +2876,7 @@ impl DynamicModule {
                     stack_bytes: module.manifest_stack_bytes(),
                     construction: built,
                 };
-                log::info!("[inst] pending {name}");
+                crate::info!("[inst] pending {name}");
                 Ok(StartNewResult::Pending(pending))
             }
         }

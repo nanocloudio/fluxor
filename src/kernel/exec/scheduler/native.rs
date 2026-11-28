@@ -88,7 +88,7 @@ pub fn register(name_hash: u32, vt: &'static NativeVtable) -> bool {
             true
         }
         None => {
-            log::error!("[native] table full; {name_hash:#010x} not registered");
+            crate::error!("[native] table full; {name_hash:#010x} not registered");
             false
         }
     }
@@ -135,16 +135,17 @@ impl NativeModule {
     /// handed to its constructor. The negative errno when the arena cannot
     /// seat it or the constructor refuses (the state is then freed).
     pub fn new(vt: &'static NativeVtable, init: &NativeInit<'_>) -> Result<Self, i32> {
-        use crate::kernel::module::loader;
         let size = vt.state_size as usize;
-        let state = loader::alloc_state(size).map_err(|_| crate::kernel::sys::errno::ENOMEM)?;
-        // SAFETY: `alloc_state` returned `size` zeroed bytes for this
+        let state = crate::kernel::mem::arena::STATE
+            .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)
+            .ok_or(crate::kernel::sys::errno::ENOMEM)?;
+        // SAFETY: the state arena returned `size` zeroed bytes for this
         // instance alone.
         let rc = unsafe { (vt.new)(state, init) };
         if rc < 0 {
             // SAFETY: the range just allocated; the constructor refused and
             // keeps nothing in it.
-            unsafe { loader::free_state_range(state, size) };
+            unsafe { crate::kernel::mem::arena::STATE.free_guarded(state, size) };
             return Err(rc);
         }
         Ok(Self { vt, state })

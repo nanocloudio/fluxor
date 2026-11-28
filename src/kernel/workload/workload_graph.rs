@@ -44,9 +44,9 @@ use crate::abi::contracts::workload as wl;
 use crate::kernel::exec::scheduler::{self, OwnerLiveStatus, OWNER_STATE_PAUSED};
 use crate::kernel::exec::scheduler::{live, splice};
 use crate::kernel::exec::step_guard::fault_type;
+use crate::kernel::module::code_region;
 use crate::kernel::module::user_span::UserSpan;
 use crate::kernel::sys::errno;
-use crate::kernel::workload::code_pack;
 use crate::kernel::workload::owner::{OwnerHandle, OWNER_NODE, OWNER_TABLE_SLOTS};
 
 /// One admitted metal workload: its owner subgraph. Mirrors the Linux
@@ -147,7 +147,7 @@ struct PendingCreate {
     /// same bytes.
     spec: [u8; 32],
     staged: splice::StagedAdd,
-    pack: Option<code_pack::Staged>,
+    pack: Option<code_region::Staged>,
     caller_edges: [splice::CallerEdge; wl::MAX_CALLER_LANES * 2],
     caller_edge_count: usize,
 }
@@ -241,7 +241,7 @@ unsafe fn abandon_pending() {
     if let Some(p) = staging().and_then(|st| st.pending.take()) {
         splice::abandon(p.staged);
         if let Some(s) = p.pack {
-            code_pack::release(s);
+            code_region::release(s);
         }
     }
 }
@@ -312,14 +312,14 @@ unsafe fn begin_create(buf: &[u8], req: &CreateSpec<'_>) -> i32 {
         Err(e) => return e,
     };
     if let Some(s) = staged {
-        code_pack::begin_staging(s);
+        code_region::begin_staging(s);
     }
     let blob = match own_subgraph(buf, req) {
         Ok(b) => b,
         Err(e) => {
-            code_pack::end_staging();
+            code_region::end_staging();
             if let Some(s) = staged {
-                code_pack::release(s);
+                code_region::release(s);
             }
             return e;
         }
@@ -331,12 +331,12 @@ unsafe fn begin_create(buf: &[u8], req: &CreateSpec<'_>) -> i32 {
     live::set_caller(Some(scheduler::current_module_index()));
     let begun = splice::begin_encoded(blob);
     live::set_caller(None);
-    code_pack::end_staging();
+    code_region::end_staging();
     match begun {
         Ok(st) => seat_pending(buf, req, staged, st),
         Err(e) => {
             if let Some(s) = staged {
-                code_pack::release(s);
+                code_region::release(s);
             }
             e
         }
@@ -351,33 +351,33 @@ unsafe fn begin_create(buf: &[u8], req: &CreateSpec<'_>) -> i32 {
 /// # Safety
 /// Scheduler thread.
 #[inline(never)]
-unsafe fn stage_pack(buf: &[u8], req: &CreateSpec<'_>) -> Result<Option<code_pack::Staged>, i32> {
+unsafe fn stage_pack(buf: &[u8], req: &CreateSpec<'_>) -> Result<Option<code_region::Staged>, i32> {
     let Some((bytes, pins)) = req.pack else {
         return Ok(None);
     };
-    let staged = code_pack::stage(bytes)?;
+    let staged = code_region::stage(bytes)?;
     let pin_bytes = &buf[req.src_start + wl::pack_ref::SIZE
         ..req.src_start + wl::pack_ref::SIZE + pins * wl::pack_ref::PIN_SIZE];
     let mut ok = true;
-    let ldr = code_pack::loader(staged);
-    code_pack::for_each_module(staged, |hash, fmod| {
+    let ldr = code_region::loader(staged);
+    code_region::for_each_module(staged, |hash, fmod| {
         let pinned = |p: &[u8; 32]| -> bool { pin_matches(pin_bytes, p) };
         let module = ldr.find_by_name_hash(hash);
         ok &= match module {
-            Ok(m) => code_pack::admitted_with(fmod, &m, pinned),
+            Ok(m) => code_region::admitted_with(fmod, &m, pinned),
             Err(_) => false,
         };
     });
     if !ok {
-        code_pack::release(staged);
+        code_region::release(staged);
         // ENOEXEC, not EACCES: the staged bytes are not the module they
         // claim to be — nothing is being denied, the payload is wrong. A
         // caller told this can fetch the code again, which is the only
         // refusal here that fetching can mend.
         return Err(errno::ENOEXEC);
     }
-    if !code_pack::seal(staged) {
-        code_pack::release(staged);
+    if !code_region::seal(staged) {
+        code_region::release(staged);
         return Err(errno::EFAULT);
     }
     Ok(Some(staged))
@@ -423,7 +423,7 @@ unsafe fn own_subgraph(buf: &[u8], req: &CreateSpec<'_>) -> Result<&'static mut 
             && provided & (1u64 << c) == 0
             && !crate::kernel::module::provider::served_to_workload(c)
         {
-            log::warn!(
+            crate::warn!(
                 "[workload] create refused: a module claims contract 0x{c:02x}, which no \
                  provider serves to a workload here and the workload does not compose"
             );
@@ -476,13 +476,13 @@ unsafe fn install_storage_line(owner: OwnerHandle, req: &CreateSpec<'_>) -> Resu
 unsafe fn seat_pending(
     buf: &[u8],
     req: &CreateSpec<'_>,
-    staged: Option<code_pack::Staged>,
+    staged: Option<code_region::Staged>,
     staged_add: splice::StagedAdd,
 ) -> i32 {
     let abandon = |staged_add: splice::StagedAdd, e: i32| {
         splice::abandon(staged_add);
         if let Some(s) = staged {
-            code_pack::release(s);
+            code_region::release(s);
         }
         e
     };
@@ -509,7 +509,7 @@ unsafe fn seat_pending(
     let Some(caller_edge_count) = splice::caller_edges(src_graph, &mut caller_edges) else {
         return abandon(staged_add, errno::EINVAL);
     };
-    log::info!(
+    crate::info!(
         "[workload] graph workload {}.{}: storage_bytes={}",
         staged_add.handle().slot,
         staged_add.handle().generation,
@@ -733,10 +733,10 @@ unsafe fn advance_create() -> i32 {
         return errno::EINVAL;
     };
     if let Some(s) = p.pack {
-        code_pack::begin_staging(s);
+        code_region::begin_staging(s);
     }
     let batch = splice::instantiate_batch(&mut p.staged, CREATE_MODULES_PER_CALL);
-    code_pack::end_staging();
+    code_region::end_staging();
     match batch {
         Ok(false) => return errno::EINPROGRESS,
         Ok(true) => {}
@@ -744,7 +744,7 @@ unsafe fn advance_create() -> i32 {
             // The add rolled itself back; its pack goes with it.
             if let Some(p) = staging().and_then(|st| st.pending.take()) {
                 if let Some(s) = p.pack {
-                    code_pack::release(s);
+                    code_region::release(s);
                 }
             }
             return e.code();
@@ -771,7 +771,7 @@ unsafe fn publish_create() -> i32 {
         Ok(owner) => owner,
         Err(e) => {
             if let Some(s) = p.pack {
-                code_pack::release(s);
+                code_region::release(s);
             }
             return e.code();
         }
@@ -779,7 +779,7 @@ unsafe fn publish_create() -> i32 {
     // The pack is the owner's now: freed with it (`live::free_owner`), so
     // every later failure's `free_owner` takes the code too.
     if let Some(s) = p.pack {
-        code_pack::bind(s, owner.slot);
+        code_region::bind(s, owner.slot);
     }
 
     // ── START barrier: stage paused. the splice set the owner Active;
@@ -903,7 +903,7 @@ fn workload_caps() -> u32 {
     // the node has code space for packs. Never a host bundle: metal has no
     // rootfs to unpack one into.
     let sources = wl::caps::SOURCE_FMOD_GRAPH
-        | if code_pack::POOL_SIZE != 0 {
+        | if code_region::available() {
             wl::caps::SOURCE_FMOD_PACK
         } else {
             0
@@ -1048,11 +1048,12 @@ unsafe fn live_stats_record(opcode: u32, rc: i32, us: u64) {
         return;
     }
     let s = scheduler::sched_mut();
-    let (state_used, state_cap) = crate::kernel::module::loader::arena_usage();
-    let (holes, hole_bytes) = crate::kernel::module::loader::state_free_list_usage();
+    use crate::kernel::mem::arena::STATE;
+    let (state_used, state_cap) = (STATE.mark(), STATE.usage().1);
+    let (holes, hole_bytes, _) = STATE.free_list_usage();
     let (buf_used, buf_cap) = crate::kernel::ipc::buffer_pool::arena_usage();
     let (bholes, bhole_bytes, bleaked) = crate::kernel::ipc::buffer_pool::buffer_free_list_usage();
-    log::info!(
+    crate::info!(
         "[live] c={} cf={} d={} rc={} mods={} edges={} owners={} state={}/{} holes={}/{} buf={}/{} bholes={}/{} bleak={} cmax_us={} dmax_us={}",
         st.creates,
         st.create_fails,
@@ -1073,16 +1074,13 @@ unsafe fn live_stats_record(opcode: u32, rc: i32, us: u64) {
         st.create_max_us,
         st.destroy_max_us,
     );
-    // What gated workload modules hold: isolated pages (state, heap, EL0
-    // stacks), isolation slots and minted gateway handles, each back to its
-    // fixed point when churn reaps cleanly.
+    // What gated workload modules hold: isolation slots and minted gateway
+    // handles, each back to its fixed point when churn reaps cleanly (their
+    // isolated pages are the state arena's, counted above).
     #[cfg(feature = "chip-bcm2712")]
     {
-        let (pages, pages_cap) = crate::kernel::module::loader::isolated_pages_in_use();
-        log::info!(
-            "[live] iso pages={}/{} slots={} free={} gate_handles={}",
-            pages,
-            pages_cap,
+        crate::info!(
+            "[live] iso slots={} free={} gate_handles={}",
             crate::arch::aarch64::isolation::slots_in_use(),
             crate::arch::aarch64::isolation::free_slots(),
             crate::kernel::module::gateway::minted_in_use(),

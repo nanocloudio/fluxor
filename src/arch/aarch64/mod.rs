@@ -18,6 +18,7 @@ pub mod counters;
 pub mod cpu;
 pub mod exception;
 pub mod gic;
+pub mod guard;
 pub mod isolation;
 pub mod mmio;
 pub mod psci;

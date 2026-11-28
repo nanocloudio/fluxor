@@ -164,9 +164,11 @@ impl Pacer {
             let d = self.domain;
             let reason = if idle { "cooldown" } else { "busy" };
             let pass = pass_count(d as usize);
-            log::info!("MON_PACER_LEVEL domain={d} tick_us={deadline} reason={reason} tick={pass}");
+            crate::info!(
+                "MON_PACER_LEVEL domain={d} tick_us={deadline} reason={reason} tick={pass}"
+            );
             if b.floor_us > b.tick_min_us {
-                log::info!(
+                crate::info!(
                     "MON_PACER_FLOOR domain={d} floor_us={} worst_step_us={} tick={pass}",
                     b.floor_us,
                     domain_worst_step_us(d as usize)
@@ -191,7 +193,7 @@ impl Pacer {
             let reported = self.idle_reported;
             self.idle_reported = idle;
             if idle && !reported {
-                log::info!(
+                crate::info!(
                     "MON_PACER_IDLE_SLEEP domain={} backstop_us={} tick={}",
                     self.domain,
                     b.tick_max_us,
@@ -233,7 +235,7 @@ fn mon_hotstart(domain: usize, floor_us: u32) {
     // SAFETY: this domain's loop is the caller; its record is its own.
     let d = unsafe { &mut (*core::ptr::addr_of_mut!(SCHED)).domains[domain] };
     if let Some(sup) = d.mon_throttle(MonLine::Hotstart) {
-        log::info!(
+        crate::info!(
             "MON_PACER_HOTSTART domain={domain} deadline_us={floor_us} passes={PACER_HOTSTART_PASSES} tick={} suppressed={sup}",
             d.passes()
         );

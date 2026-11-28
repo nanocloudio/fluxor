@@ -249,11 +249,6 @@ pub mod channel {
     /// Free a DMA channel. `handle = ch`, no arg.
     pub use super::super::super::super::registry::platform_dma::FREE;
 
-    /// The channel number the handle holds: `arg` out `[ch u8]`, which a
-    /// platform op that names its channels (`pio_raw` `CMD_TRANSFER`)
-    /// carries.
-    pub use super::super::super::super::registry::platform_dma::CHANNEL;
-
     /// Start a transfer (non-blocking). `handle = ch`, arg =
     /// [`super::start`] against a lend on `ch`.
     pub use super::super::super::super::registry::platform_dma::START;

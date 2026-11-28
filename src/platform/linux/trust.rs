@@ -1,6 +1,6 @@
-use fluxor::abi::contracts::trust as wire;
-use fluxor::kernel::module::user_span::UserSpan;
-use fluxor::kernel::sys::errno;
+use crate::abi::contracts::trust as wire;
+use crate::kernel::module::user_span::UserSpan;
+use crate::kernel::sys::errno;
 use std::sync::OnceLock;
 
 /// Where a distribution keeps the concatenated public roots, in PEM. The
@@ -56,21 +56,21 @@ fn roots() -> &'static Roots {
                         }
                     }
                 }
-                Err(e) => log::warn!("[trust] cannot read {path}: {e}"),
+                Err(e) => crate::warn!("[trust] cannot read {path}: {e}"),
             }
         } else {
-            log::warn!("[trust] no system CA bundle found; every chain will be refused");
+            crate::warn!("[trust] no system CA bundle found; every chain will be refused");
         }
         let verifier = if loaded == 0 {
             None
         } else {
             rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(store))
                 .build()
-                .map_err(|e| log::warn!("[trust] cannot build the platform verifier: {e}"))
+                .map_err(|e| crate::warn!("[trust] cannot build the platform verifier: {e}"))
                 .ok()
         };
         if let Some(path) = chosen.as_deref() {
-            log::info!("[trust] system store: {loaded} anchor(s) from {path}");
+            crate::info!("[trust] system store: {loaded} anchor(s) from {path}");
         }
         Roots {
             verifier,
@@ -166,32 +166,17 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) ->
                 // holds is a server-certificate verifier, so a CLIENT
                 // request is refused as a purpose it does not serve rather
                 // than judged under server policy.
-                answer(
-                    buffer,
-                    wire::result::REFUSED,
-                    0,
-                    wire::reason::BAD_PURPOSE,
-                );
+                answer(buffer, wire::result::REFUSED, 0, wire::reason::BAD_PURPOSE);
                 return 0;
             }
             if request.unix_seconds == 0 {
                 // No trusted time, and no clock of our own to substitute:
                 // refuse rather than verify a chain with expiry skipped.
-                answer(
-                    buffer,
-                    wire::result::REFUSED,
-                    0,
-                    wire::reason::NO_TIME,
-                );
+                answer(buffer, wire::result::REFUSED, 0, wire::reason::NO_TIME);
                 return 0;
             }
             let Some(verifier) = roots().verifier.clone() else {
-                answer(
-                    buffer,
-                    wire::result::REFUSED,
-                    0,
-                    wire::reason::UNKNOWN_CA,
-                );
+                answer(buffer, wire::result::REFUSED, 0, wire::reason::UNKNOWN_CA);
                 return 0;
             };
             // A name that is not UTF-8, or that is not a DNS name or IP
@@ -246,12 +231,7 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) ->
                 }
                 Err(e) => {
                     let reason = reason_of(&e);
-                    answer(
-                        buffer,
-                        wire::result::REFUSED,
-                        CHECKS_APPLIED,
-                        reason,
-                    );
+                    answer(buffer, wire::result::REFUSED, CHECKS_APPLIED, reason);
                     0
                 }
             }

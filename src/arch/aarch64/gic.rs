@@ -27,11 +27,11 @@
     reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
 )]
 
-use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use crate::arch::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use super::exception::MAX_CORES;
 use super::mmio;
-use crate::kernel::sys::hal::IrqAck;
+use crate::kernel::sys::hal::IrqLine;
 
 static GICD: AtomicUsize = AtomicUsize::new(0);
 static GICC: AtomicUsize = AtomicUsize::new(0);
@@ -103,39 +103,6 @@ pub fn configure_v3(gicd_base: usize, gicr_base: usize, timer_ppi: u32) {
     GICD.store(gicd_base, Ordering::Relaxed);
     GICR.store(gicr_base, Ordering::Relaxed);
     TIMER_PPI.store(timer_ppi, Ordering::Relaxed);
-}
-
-/// A machine's virtio-mmio transports: `count` register windows from `base`,
-/// `stride` apart, transport `i` raising INTID `first_intid + i` (QEMU
-/// `virt`: 32 from 0x0a00_0000, 0x200 apart, from SPI 16).
-pub struct VirtioMmio {
-    pub base: usize,
-    pub stride: usize,
-    pub first_intid: u32,
-    pub count: u32,
-}
-
-static VIRTIO_BASE: AtomicUsize = AtomicUsize::new(0);
-static VIRTIO_STRIDE: AtomicUsize = AtomicUsize::new(0);
-static VIRTIO_FIRST: AtomicU32 = AtomicU32::new(0);
-static VIRTIO_COUNT: AtomicU32 = AtomicU32::new(0);
-
-/// Name the machine's virtio-mmio transports, where it has them, so a
-/// binding that asks for [`IrqAck::VirtioMmio`] finds the transport behind
-/// its line. Called at boot, as [`configure`] is.
-pub fn configure_virtio_mmio(v: VirtioMmio) {
-    VIRTIO_BASE.store(v.base, Ordering::Relaxed);
-    VIRTIO_STRIDE.store(v.stride, Ordering::Relaxed);
-    VIRTIO_FIRST.store(v.first_intid, Ordering::Relaxed);
-    VIRTIO_COUNT.store(v.count, Ordering::Relaxed);
-}
-
-/// The register window of the virtio-mmio transport that raises `irq`.
-fn virtio_mmio_transport(irq: u32) -> Option<usize> {
-    let base = VIRTIO_BASE.load(Ordering::Relaxed);
-    let i = irq.checked_sub(VIRTIO_FIRST.load(Ordering::Relaxed))?;
-    (base != 0 && i < VIRTIO_COUNT.load(Ordering::Relaxed))
-        .then(|| base + i as usize * VIRTIO_STRIDE.load(Ordering::Relaxed))
 }
 
 #[inline(always)]
@@ -360,30 +327,30 @@ pub struct IrqBinding {
     /// The event to signal, or a sentinel ([`EVENT_HANDLE_MUX`], the
     /// `irq` dispatch handle).
     pub event_handle: i32,
-    /// A virtio-mmio device to acknowledge (`InterruptStatus` read back
-    /// into `InterruptACK`), or 0.
-    pub mmio_base: usize,
+    /// A level line: the interrupt path masks it as it signals the event,
+    /// and binding the same event again re-arms it.
+    pub level: bool,
 }
 pub static mut IRQ_BINDINGS: [IrqBinding; MAX_IRQ_BINDINGS] = [
     IrqBinding {
         irq: 0,
         event_handle: -1,
-        mmio_base: 0,
+        level: false,
     },
     IrqBinding {
         irq: 0,
         event_handle: -1,
-        mmio_base: 0,
+        level: false,
     },
     IrqBinding {
         irq: 0,
         event_handle: -1,
-        mmio_base: 0,
+        level: false,
     },
     IrqBinding {
         irq: 0,
         event_handle: -1,
-        mmio_base: 0,
+        level: false,
     },
 ];
 pub static mut IRQ_BINDING_COUNT: usize = 0;
@@ -417,9 +384,9 @@ pub(crate) fn irq_mux() -> Option<fn()> {
 }
 
 /// Bind an event to a hardware IRQ and enable it in the distributor.
-/// `ack`: [`IrqAck::VirtioMmio`] has the ISR acknowledge the virtio-mmio
-/// transport behind `irq` (its `InterruptStatus`, offset 0x60, written back
-/// to `InterruptACK`, 0x64); `EINVAL` when the machine has none there.
+/// `line`: [`IrqLine::Level`] has the interrupt path mask the line as it
+/// signals the event; binding the same event to the same line again re-arms
+/// it once the driver has quieted the device.
 /// `target_core`: the core the distributor delivers this SPI to
 /// (`GICD_ITARGETSR` on a GICv2, `GICD_IROUTER` on a GICv3) — for an `irq`
 /// IRQ the core its owning domain runs on, otherwise core 0. For an SGI or
@@ -431,7 +398,7 @@ pub(crate) fn irq_mux() -> Option<fn()> {
 ///
 /// Returns 0 on success, negative errno on failure: `EINVAL` for an INTID
 /// past the GIC's, or an SGI or PPI bound to an event.
-pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i32 {
+pub fn irq_bind(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> i32 {
     // 1020..=1023 are special IDs and must never be programmed into the
     // distributor (the validator rejects them at build time; this is the
     // runtime backstop). A larger value would also index ISENABLER,
@@ -446,13 +413,7 @@ pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i3
     if irq < 32 && event_handle >= 0 {
         return crate::kernel::sys::errno::EINVAL;
     }
-    let mmio_base = match ack {
-        IrqAck::None => 0,
-        IrqAck::VirtioMmio => match virtio_mmio_transport(irq) {
-            Some(base) => base,
-            None => return crate::kernel::sys::errno::EINVAL,
-        },
-    };
+    let level = line == IrqLine::Level;
     let gicd = gicd_base();
     // SAFETY: IRQ_BINDINGS / IRQ_BINDING_COUNT are scheduler-thread-only
     // and only grow at boot/configure time; `idx` is range-checked above.
@@ -461,6 +422,17 @@ pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i3
         let bindings_ptr = &raw mut IRQ_BINDINGS;
         let bindings = &mut *bindings_ptr;
         let count = IRQ_BINDING_COUNT;
+        // The same event on the same line again: a re-arm, not a second
+        // binding. The line is unmasked; a level line the interrupt masked
+        // fires again if the device still asserts it.
+        if event_handle >= 0
+            && bindings[..count]
+                .iter()
+                .any(|b| b.irq == irq && b.event_handle == event_handle && b.level == level)
+        {
+            irq_mask(irq, false);
+            return 0;
+        }
         match bindings[..count].iter().position(|b| b.irq == UNBOUND_IRQ) {
             Some(idx) => {
                 // A dropped entry: its line is masked, so the interrupt path
@@ -468,16 +440,16 @@ pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i3
                 // fields are rewritten with every other domain parked, so no
                 // other core's dispatch is between reading a dropped entry's
                 // INTID and its fields.
-                let parked = crate::kernel::sys::hal::smp_quiesce_peers();
+                let parked = crate::kernel::exec::domains::quiesce_peers();
                 let b = &mut bindings[idx];
                 b.event_handle = event_handle;
-                b.mmio_base = mmio_base;
+                b.level = level;
                 // An aligned u32 published with one atomic store, after the
                 // fields it guards.
-                core::sync::atomic::AtomicU32::from_ptr(&raw mut b.irq)
+                crate::arch::atomic::AtomicU32::from_ptr(&raw mut b.irq)
                     .store(irq, Ordering::Release);
                 if parked {
-                    crate::kernel::sys::hal::smp_release_peers();
+                    crate::kernel::exec::domains::release_quiesce();
                 }
             }
             None => {
@@ -487,7 +459,7 @@ pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i3
                 bindings[count] = IrqBinding {
                     irq,
                     event_handle,
-                    mmio_base,
+                    level,
                 };
                 IRQ_BINDING_COUNT = count + 1;
             }
@@ -497,7 +469,7 @@ pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i3
         let core = if event_handle >= 0 { 0 } else { target_core };
         if v3() {
             program_v3(irq, gicd, core);
-            log::info!("[irq] bind irq={irq} event={event_handle} mmio={mmio_base:#x} core={core}");
+            crate::info!("[irq] bind irq={irq} event={event_handle} level={level} core={core}");
             return 0;
         }
 
@@ -511,7 +483,7 @@ pub fn irq_bind(irq: u32, event_handle: i32, ack: IrqAck, target_core: u8) -> i3
         let target = cpu_interface_mask(core as usize);
         mmio::write8(gicd + GICD_ITARGETSR + irq as usize, target);
 
-        log::info!("[irq] bind irq={irq} event={event_handle} mmio={mmio_base:#x} core={core}");
+        crate::info!("[irq] bind irq={irq} event={event_handle} level={level} core={core}");
     }
     0
 }
@@ -549,12 +521,12 @@ pub fn irq_unbind(irq: u32) -> i32 {
         let bindings = &mut *bindings_ptr;
         for b in bindings[..IRQ_BINDING_COUNT].iter_mut() {
             if b.irq == irq {
-                core::sync::atomic::AtomicU32::from_ptr(&raw mut b.irq)
+                crate::arch::atomic::AtomicU32::from_ptr(&raw mut b.irq)
                     .store(UNBOUND_IRQ, Ordering::Release);
             }
         }
     }
-    log::info!("[irq] unbind irq={irq}");
+    crate::info!("[irq] unbind irq={irq}");
     0
 }
 
@@ -609,11 +581,11 @@ pub fn bind_lpi(intid: u32, event_handle: i32) -> i32 {
         IRQ_BINDINGS[IRQ_BINDING_COUNT] = IrqBinding {
             irq: intid,
             event_handle,
-            mmio_base: 0,
+            level: false,
         };
         IRQ_BINDING_COUNT += 1;
     }
-    log::info!("[irq] bind lpi={intid} event={event_handle}");
+    crate::info!("[irq] bind lpi={intid} event={event_handle}");
     0
 }
 

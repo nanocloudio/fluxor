@@ -2,6 +2,7 @@
 target/
 *.uf2
 *.bin
+!firmware/boot2_w25q080.bin
 vm/
 
 # Editor/IDE

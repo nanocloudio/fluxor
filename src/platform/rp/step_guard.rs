@@ -5,10 +5,10 @@
 //! `chip::TIMER_ALARM_*` / `chip::TIMER_IRQ_*`; `build.rs` rejects any
 //! overlap between owners and the timer provider.
 
+use crate::arch::atomic::{AtomicU32, Ordering};
 use crate::kernel::exec::step_guard;
-use crate::platform::rp_step_charge::{self as charge, RefillCredit};
-use crate::platform::rp_timer::alarm::Alarms;
-use portable_atomic::{AtomicU32, Ordering};
+use crate::platform::rp::step_charge::{self as charge, RefillCredit};
+use crate::platform::rp::timer::alarm::Alarms;
 
 /// Cores with a step guard of their own.
 const CORES: usize = 2;
@@ -124,13 +124,13 @@ mod guard {
         #[cfg(feature = "smp")]
         if this_core() != 0 {
             return Alarm {
-                timer: crate::platform::rp_timer::alarm::SECONDARY,
+                timer: crate::platform::rp::timer::alarm::SECONDARY,
                 idx: crate::platform::chip::SECONDARY_TIMER_ALARM_STEP_GUARD,
                 irq: crate::platform::chip::SECONDARY_TIMER_IRQ_STEP_GUARD,
             };
         }
         Alarm {
-            timer: crate::platform::rp_timer::alarm::MONOTONIC,
+            timer: crate::platform::rp::timer::alarm::MONOTONIC,
             idx: crate::platform::chip::TIMER_ALARM_STEP_GUARD,
             irq: crate::platform::chip::TIMER_IRQ_STEP_GUARD,
         }
@@ -251,9 +251,8 @@ mod guard {
         step_guard::set_armed(false);
         // A gated module can be forced out: unprivileged, it holds no kernel
         // lock the kernel could need back.
-        #[cfg(feature = "kernel-mpu")]
-        if crate::platform::rp_protection::gated_active() {
-            crate::platform::rp_protection::force_out();
+        if crate::platform::rp::protection::gated_active() {
+            crate::platform::rp::protection::force_out();
         }
     }
 }
@@ -282,20 +281,9 @@ pub fn rp_step_guard_defer(us: u32) {
 /// interrupt context with interrupts disabled at this priority; must
 /// not block, allocate, or touch non-`#[no_mangle]` cross-module
 /// state. Acks the timer interrupt and dispatches the step-guard
-/// fault path.
-#[cfg(not(feature = "chip-rp2040"))]
-#[no_mangle]
-pub unsafe extern "C" fn TIMER1_IRQ_0() {
-    guard::on_timer_irq();
-}
-
-/// # Safety
-/// ISR vector entry — invoked by the NVIC, never directly. Same
-/// constraints as the RP2350 variant: runs in interrupt context,
-/// must not block.
-#[cfg(feature = "chip-rp2040")]
-#[no_mangle]
-pub unsafe extern "C" fn TIMER_IRQ_3() {
+/// fault path. Placed on the step guard's alarm line
+/// (`chip::TIMER_IRQ_STEP_GUARD`).
+pub unsafe extern "C" fn step_guard_irq() {
     guard::on_timer_irq();
 }
 
@@ -305,7 +293,7 @@ pub unsafe extern "C" fn TIMER_IRQ_3() {
 #[cfg(feature = "smp")]
 #[no_mangle]
 pub unsafe extern "C" fn TIMER0_IRQ_1() {
-    crate::platform::rp_core1::count_interrupt();
+    crate::platform::rp::core1::count_interrupt();
     guard::on_timer_irq();
 }
 
@@ -322,13 +310,13 @@ mod module_timer {
         #[cfg(feature = "smp")]
         if this_core() != 0 {
             return Alarm {
-                timer: crate::platform::rp_timer::alarm::SECONDARY,
+                timer: crate::platform::rp::timer::alarm::SECONDARY,
                 idx: crate::platform::chip::SECONDARY_TIMER_ALARM_MODULE_TIMER,
                 irq: crate::platform::chip::SECONDARY_TIMER_IRQ_MODULE_TIMER,
             };
         }
         Alarm {
-            timer: crate::platform::rp_timer::alarm::MONOTONIC,
+            timer: crate::platform::rp::timer::alarm::MONOTONIC,
             idx: crate::platform::chip::TIMER_ALARM_MODULE_TIMER,
             irq: crate::platform::chip::TIMER_IRQ_MODULE_TIMER,
         }
@@ -339,7 +327,7 @@ mod module_timer {
     /// ([`arm_this_core`]), since only it can enable the line.
     pub fn start(period_us: u32) {
         timer::set_period_us(period_us);
-        timer::TIMER_ACTIVE.store(true, portable_atomic::Ordering::Release);
+        timer::TIMER_ACTIVE.store(true, crate::arch::atomic::Ordering::Release);
         arm_this_core();
     }
 
@@ -348,7 +336,7 @@ mod module_timer {
     pub fn arm_this_core() {
         let a = mine();
         let period = timer::core_period_us(this_core());
-        if period == 0 || !timer::TIMER_ACTIVE.load(portable_atomic::Ordering::Acquire) {
+        if period == 0 || !timer::TIMER_ACTIVE.load(crate::arch::atomic::Ordering::Acquire) {
             a.disable();
             return;
         }
@@ -364,16 +352,16 @@ mod module_timer {
     /// Stop the module timer on every core: the alarm enables are plain
     /// registers either core may clear.
     pub fn stop() {
-        timer::TIMER_ACTIVE.store(false, portable_atomic::Ordering::Release);
+        timer::TIMER_ACTIVE.store(false, crate::arch::atomic::Ordering::Release);
         let a = Alarm {
-            timer: crate::platform::rp_timer::alarm::MONOTONIC,
+            timer: crate::platform::rp::timer::alarm::MONOTONIC,
             idx: crate::platform::chip::TIMER_ALARM_MODULE_TIMER,
             irq: crate::platform::chip::TIMER_IRQ_MODULE_TIMER,
         };
         a.disable();
         #[cfg(feature = "smp")]
         Alarm {
-            timer: crate::platform::rp_timer::alarm::SECONDARY,
+            timer: crate::platform::rp::timer::alarm::SECONDARY,
             idx: crate::platform::chip::SECONDARY_TIMER_ALARM_MODULE_TIMER,
             irq: crate::platform::chip::SECONDARY_TIMER_IRQ_MODULE_TIMER,
         }
@@ -387,7 +375,7 @@ mod module_timer {
         a.timer.ack(a.idx);
         let core = this_core();
         let period = timer::core_period_us(core);
-        if period > 0 && timer::TIMER_ACTIVE.load(portable_atomic::Ordering::Acquire) {
+        if period > 0 && timer::TIMER_ACTIVE.load(crate::arch::atomic::Ordering::Acquire) {
             a.timer.set_target_from_now(a.idx, period);
         } else {
             a.timer.set_enabled(a.idx, false);
@@ -421,19 +409,9 @@ pub fn rp_isr_backend_stop() {
 /// # Safety
 /// ISR vector entry — invoked by the NVIC, never directly. Drives
 /// the `timer` periodic ISR backend; must not block or touch
-/// non-ISR-safe state.
-#[cfg(not(feature = "chip-rp2040"))]
-#[no_mangle]
-pub unsafe extern "C" fn TIMER1_IRQ_1() {
-    module_timer::on_timer_irq();
-}
-
-/// # Safety
-/// ISR vector entry — invoked by the NVIC, never directly. RP2040
-/// counterpart of `TIMER1_IRQ_1`; same ISR-context constraints.
-#[cfg(feature = "chip-rp2040")]
-#[no_mangle]
-pub unsafe extern "C" fn TIMER_IRQ_2() {
+/// non-ISR-safe state. Placed on the module timer's alarm line
+/// (`chip::TIMER_IRQ_MODULE_TIMER`).
+pub unsafe extern "C" fn module_timer_irq() {
     module_timer::on_timer_irq();
 }
 
@@ -443,6 +421,6 @@ pub unsafe extern "C" fn TIMER_IRQ_2() {
 #[cfg(feature = "smp")]
 #[no_mangle]
 pub unsafe extern "C" fn TIMER0_IRQ_3() {
-    crate::platform::rp_core1::count_interrupt();
+    crate::platform::rp::core1::count_interrupt();
     module_timer::on_timer_irq();
 }

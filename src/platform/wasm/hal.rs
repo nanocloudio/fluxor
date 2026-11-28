@@ -1,22 +1,8 @@
-//! WASM platform HAL ops.
-//!
-//! The kernel's `hal::HalOps` is a fn-pointer table the platform
-//! populates at boot — all `hal::*` calls dispatch through it. Without
-//! a registered table, `hal::ops()` calls `unwrap_unchecked()` on a
-//! `None`, which on wasm32 traps as `call_indirect to a signature
-//! that does not match` (the empty None turns into an indirect call
-//! to fn-table index 0, which has the wrong type).
-//!
-//! WASM is single-threaded, sandboxed, has no flash / interrupts /
-//! step guard / interrupt mode — most ops are no-ops. The few that matter
-//! (timers, csprng) bridge to host imports.
-//!
-//! Mirrors the Linux platform's HAL approach: same table shape, all
-//! the bare-metal-only entries stubbed out, time + crypto plumbed
-//! through the host.
+//! The wasm HAL table: time and entropy from the host, and nothing a
+//! single-threaded sandbox lacks (interrupts, a step guard, other cores,
+//! protection, flash) beyond what the table's shape requires.
 
-use crate::kernel::boot::config::GpioConfig;
-use crate::kernel::sys::hal::HalOps;
+use crate::kernel::sys::hal::{Boot, Console, HalOps, Irq, Mem, Seal, Time};
 
 extern "C" {
     fn host_now_us() -> u64;
@@ -48,14 +34,6 @@ fn wasm_now_micros() -> u64 {
     // pure clock read with no operands.
     unsafe { host_now_us() }
 }
-fn wasm_now_millis() -> u64 {
-    wasm_now_micros() / 1000
-}
-fn wasm_tick_count() -> u32 {
-    // Cheap monotonic counter shape — millis fits in u32 for ~50
-    // days of uptime, plenty for a browser tab.
-    wasm_now_millis() as u32
-}
 
 // No flash on wasm — all addresses are linear-memory pointers, which
 // the kernel's PIC checks treat as "always valid" by construction
@@ -78,37 +56,16 @@ fn wasm_validate_module_base(_base: usize) -> bool {
 fn wasm_validate_fn_in_code(_addr: usize, _code_base: usize, _code_size: u32) -> bool {
     true
 }
-/// WASM has no RAM OTA staging surface.
-fn wasm_ota_stage_protect(_region: &mut [u8], _executable: bool) -> bool {
+/// wasm has no code region.
+fn wasm_code_region_protect(_region: &mut [u8], _executable: bool) -> bool {
     false
-}
-fn wasm_verify_integrity(computed: &[u8], expected: &[u8]) -> bool {
-    if computed.len() != expected.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < computed.len() {
-        if computed[i] != expected[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
 }
 fn wasm_pic_barrier() {}
 
-fn wasm_step_guard_init() {}
-fn wasm_step_guard_arm(_us: u32) {}
-fn wasm_step_guard_disarm() {}
-fn wasm_step_guard_post_check() {}
-
+/// No cycle counter in the sandbox: milliseconds stand in for it.
 fn wasm_read_cycle_count() -> u32 {
-    wasm_tick_count()
+    (wasm_now_micros() / 1_000) as u32
 }
-fn wasm_module_timer_init() {}
-fn wasm_module_timer_start(_us: u32) {}
-fn wasm_module_timer_stop() {}
-fn wasm_module_timer_poll() {}
 
 /// The handles this platform's provider tables can hand modules at once:
 /// fetched files, objects, namespace handles and decode jobs.
@@ -158,15 +115,11 @@ fn wasm_release_module_handles(_id: crate::kernel::exec::scheduler::ModuleId) {
     // See docstring — no kernel-side resources to release on the
     // WASM target. The browser shim owns its own lifetimes.
 }
-fn wasm_boot_scan() {}
 fn wasm_runtime_params(
     _module_id: u16,
     _compiled: &[u8],
 ) -> crate::kernel::sys::hal::RuntimeParams {
     crate::kernel::sys::hal::RuntimeParams::Compiled
-}
-fn wasm_init_gpio(_gpio: &[Option<GpioConfig>]) -> usize {
-    0
 }
 fn wasm_csprng_fill(buf: &mut [u8]) -> i32 {
     // Delegate to the host. Browser shim wires this to
@@ -184,83 +137,61 @@ fn wasm_csprng_fill(buf: &mut [u8]) -> i32 {
     // `buf.len()` bytes into `buf`, a live exclusive slice.
     unsafe { host_csprng_fill(buf.as_mut_ptr(), buf.len()) }
 }
-fn wasm_core_id() -> usize {
-    0
-}
 fn wasm_irq_bind(
     _irq: u32,
     _event_handle: i32,
-    _ack: crate::kernel::sys::hal::IrqAck,
+    _line: crate::kernel::sys::hal::IrqLine,
     _target_core: u8,
 ) -> i32 {
     -38 // ENOSYS — wasm has no hardware IRQs
 }
-/// Portable `sleep_until`. wasm is a cooperative single-threaded runtime
-/// with no blocking primitive — the host event loop drives re-entry — so
-/// this returns immediately. Treated as a hint (the caller re-checks work
-/// state), it is correct: there is no idle posture to park into.
-fn wasm_sleep_until(_deadline_us: u64) -> u32 {
-    crate::kernel::sys::hal::WOKEN_DEADLINE
-}
 
 pub static WASM_HAL_OPS: HalOps = HalOps {
-    disable_interrupts: wasm_disable_interrupts,
-    restore_interrupts: wasm_restore_interrupts,
-    wake_scheduler: wasm_wake_scheduler,
-    now_millis: wasm_now_millis,
-    now_unix_millis: || 0, // no RTC on this platform
-    // No RTC, so nothing to say about its synchronisation either.
-    clock_sync_status: || None,
+    irq: Irq {
+        disable: wasm_disable_interrupts,
+        restore: wasm_restore_interrupts,
+        wake_scheduler: wasm_wake_scheduler,
+        bind: wasm_irq_bind,
+        unbind: |_| 0,
+        mask: |_, _| {},
+    },
+    // No calendar clock from the host: the wall clock is the anchored one
+    // (`sys::clock`).
+    time: Time {
+        now_micros: wasm_now_micros,
+        read_cycle_count: wasm_read_cycle_count,
+        wall: None,
+    },
+    mem: Mem {
+        flash_base: wasm_flash_base,
+        flash_end: wasm_flash_end,
+        apply_code_bit: wasm_apply_code_bit,
+        validate_fn_addr: wasm_validate_fn_addr,
+        validate_module_base: wasm_validate_module_base,
+        validate_fn_in_code: wasm_validate_fn_in_code,
+        code_region_protect: wasm_code_region_protect,
+        pic_barrier: wasm_pic_barrier,
+        csprng_fill: wasm_csprng_fill,
+    },
     // A browser holds no key it could protect: no sealing key, and a
     // provenance that says so.
-    seal_provenance: || crate::kernel::sys::hal::SealProvenance::None,
-    seal_key: || None,
-    signing_root: crate::kernel::security::root::image_root,
-    now_micros: wasm_now_micros,
-    tick_count: wasm_tick_count,
-    flash_base: wasm_flash_base,
-    flash_end: wasm_flash_end,
-    apply_code_bit: wasm_apply_code_bit,
-    validate_fn_addr: wasm_validate_fn_addr,
-    validate_module_base: wasm_validate_module_base,
-    validate_fn_in_code: wasm_validate_fn_in_code,
-    verify_integrity: wasm_verify_integrity,
-    ota_stage_protect: wasm_ota_stage_protect,
-    pic_barrier: wasm_pic_barrier,
-    step_guard_init: wasm_step_guard_init,
-    step_guard_arm: wasm_step_guard_arm,
-    step_guard_disarm: wasm_step_guard_disarm,
-    step_guard_post_check: wasm_step_guard_post_check,
-    read_cycle_count: wasm_read_cycle_count,
-    module_timer_init: wasm_module_timer_init,
-    module_timer_start: wasm_module_timer_start,
-    module_timer_stop: wasm_module_timer_stop,
-    module_timer_poll: wasm_module_timer_poll,
-    init_providers: wasm_init_providers,
-    release_module_handles: wasm_release_module_handles,
-    boot_scan: wasm_boot_scan,
-    runtime_params: wasm_runtime_params,
-    init_gpio: wasm_init_gpio,
-    csprng_fill: wasm_csprng_fill,
-    core_id: wasm_core_id,
-    irq_bind: wasm_irq_bind,
-    irq_unbind: |_| 0,
-    irq_mask: |_, _| {},
-    sleep_until: wasm_sleep_until,
-    smp_quiesce_peers: || false,
-    smp_release_peers: || {},
-    smp_max_domains: || 1,
-    protection_set_enabled: |_| {},
-    protection_reset: || {},
-    protection_register_module: |_, _, _, _, _, _, _| false,
-    protection_release_module: |_| {},
-    protection_gateway_table: crate::kernel::sys::hal::no_gateway_table,
-    protected_call: crate::kernel::sys::hal::protected_call_unavailable,
-    // The wasm runtime owns the stack and traps on its overflow.
-    stack_fence_arm: |_| {},
-    stack_fence_intact: || true,
-    // No serial sink in the browser host — telemetry export uses a network
-    // carrier on wasm. Report nothing accepted so a carrier stays dormant.
-    serial_write: |_| 0,
+    seal: Seal {
+        provenance: || crate::kernel::sys::seal_provenance::SealProvenance::None,
+        key: || None,
+        signing_root: crate::kernel::security::root::image_root,
+    },
+    // No serial sink in the browser host: telemetry export uses a network
+    // carrier on wasm. Nothing accepted, so a carrier stays dormant.
+    console: Console {
+        serial_write: |_| 0,
+    },
+    boot: Boot {
+        init_providers: wasm_init_providers,
+        release_module_handles: wasm_release_module_handles,
+        runtime_params: wasm_runtime_params,
+    },
+    guard: None,
+    smp: None,
+    protection: None,
     metal_device: None,
 };

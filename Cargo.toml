@@ -17,7 +17,7 @@ required-features = ["embedded-platform"]
 
 [[bin]]
 name = "fluxor-linux"
-path = "src/platform/linux.rs"
+path = "src/bin/fluxor-linux.rs"
 required-features = ["host-linux"]
 
 [lib]
@@ -41,28 +41,7 @@ fluxor-sdk = { path = "crates/fluxor-sdk" }
 # The host lane: the rings and control socket between this runtime and a
 # host provider process (`host_lane`). Linux only.
 fluxor-host-lane = { path = "hosts/linux/lane", optional = true }
-# RP2040's second-stage bootloader: a 256-byte SPI-flash setup blob with the
-# bootrom's checksum over it. The chip will not run an image without one.
-#
-# A data dependency rather than a runtime one: it supplies a verified blob
-# and no control flow. Writing our own would mean hand-assembling a flash
-# command sequence whose only test is a board that either boots or does not.
-rp2040-boot2 = { version = "0.3.0", optional = true }
-# Structured logging facade.
-log = "0.4.29"
-# default-features off drops jiff (timestamps — we format our own via
-# `now_unix_ms`), anstream/anstyle (color), and the regex RUST_LOG tree;
-# `env_filter` still does level + exact-module filtering.
-env_logger = { version = "0.11.10", default-features = false, optional = true }
 libc = { version = "0.2.186", optional = true }
-# Portable atomics with CAS emulation for thumbv6m (RP2040 Cortex-M0+).
-# On thumbv8m (RP2350) this is a zero-cost pass-through.
-portable-atomic = { version = "1.13.1", default-features = false, optional = true }
-# The critical-section implementation `portable_atomic::AtomicU64` needs on a
-# part with no native 64-bit atomics. Declared directly so the 64-bit atomics
-# have a named owner rather than arriving as a side effect of some other
-# dependency's feature selection.
-critical-section = { version = "1.2.0", optional = true }
 
 # ── host-window: linux_display interactive backend ─────────────────────
 # Pure-Rust window stack: winit owns the OS surface, softbuffer blits a
@@ -111,49 +90,13 @@ embedded-platform = []
 
 # RP-family silicon support: register layers, generated facts, the boot
 # artefacts, the USB device stack and the step loop that runs the graph.
-rp = [
-    "portable-atomic",
-    # `fallback` supplies AtomicU64 on a 32-bit part, which the scheduler's
-    # monotonic time and the log ring both require.
-    "portable-atomic/fallback",
-]
-
-# How `portable-atomic`'s fallback is made atomic, on ARMv8-M.
-#
-# Not in `rp`, because the two RP chips solve this differently and the
-# solutions are mutually exclusive: RP2040 sets
-# `portable_atomic_unsafe_assume_single_core` through rustflags in
-# `.cargo/config.toml`, which masks interrupts directly, and enabling
-# `critical-section` alongside it is a compile error in portable-atomic
-# itself. So ARMv8-M takes the critical section and ARMv6-M keeps the cfg it
-# already had.
-rp-critical-section = [
-    "portable-atomic/critical-section",
-    "critical-section",
-    # The restore-state width is a global property of the critical section:
-    # every crate in the build must agree on it.
-    "critical-section/restore-state-u8",
-]
+rp = []
 
 # Single binary for both RP2350A and RP2350B. Always compile with B (superset).
 # Runtime silicon detection (SYSINFO.package_sel) gates pin availability.
-chip-rp2350b = ["rp", "rp-critical-section", "embedded-platform", "kernel-mpu", "smp"]
+chip-rp2350b = ["rp", "embedded-platform", "kernel-mpu", "smp"]
 # RP2040 (Cortex-M0+, 30 GPIO, no PIO2). Requires target thumbv6m-none-eabi.
-chip-rp2040 = ["rp", "rp2040-boot2", "embedded-platform", "kernel-mpu"]
-
-# Non-production RP overclock. Selects the silicon's declared
-# `overclock_sys_hz` instead of its production `sys_hz`; a silicon that
-# declares no overclock profile fails the build rather than silently
-# running the default. Never enabled for a shipped image — the point of
-# the flag is that the overclock is opt-in and visible in the build line.
-rp-overclock = []
-
-# RP2350: program a fresh seal key into a BLANK OTP page (`rp_otp_seal`) on
-# first use, then lock the page against the bootloader. Irreversible per
-# board, and unproven on hardware: never in a shipped image, and not to be
-# enabled before the page and lock encodings are confirmed on a sacrificial
-# board. Without it a board only reads a key that is already there.
-rp-otp-provision = []
+chip-rp2040 = ["rp", "embedded-platform", "kernel-mpu"]
 
 # Kernel hardware CAPABILITIES (what a platform can do, not which chip it is).
 # The kernel branches on these, never on chip identity; a chip or host feature
@@ -172,8 +115,9 @@ kernel-mpu = []
 smp = []
 dtb = []
 
-# BCM2712 (Cortex-A76, aarch64). Requires target aarch64-unknown-none.
-# Bare-metal from scratch.
+# BCM2712 (Cortex-A76, aarch64). Requires target aarch64-unknown-none. A
+# bcm2712 image is built for a board (`FLUXOR_BOARD`, which
+# `tools/firmware.sh <board>` sets): its facts are `targets/boards/<id>.toml`.
 chip-bcm2712 = [
     "aarch64-metal",
     "smp",
@@ -184,22 +128,13 @@ chip-bcm2712 = [
 # it (a device tree on bcm2712, UEFI and ACPI on uefi): page-table virtual
 # memory and tables carved at boot from the machine's memory.
 aarch64-metal = [
-    "portable-atomic",
     "embedded-platform",
     "kernel-vm",
 ]
 
-# Board-level selection for BCM2712 targets.
-# board-pi5: Real Raspberry Pi 5 hardware (kernel loaded at 0x80000).
-# Without board-pi5: QEMU virt machine (kernel loaded at 0x40080000).
-board-pi5 = ["chip-bcm2712"]
-# board-qemu-uefi: the uefi runtime on QEMU, whose step deadline is scaled to an
-# emulated machine (`platform/uefi/chip.rs`).
-board-qemu-uefi = ["host-uefi"]
-
 # Linux hosted (aarch64 userspace). Uses std.
 # Loads real PIC .fmod modules and runs the same scheduler/graph model.
-host-linux = ["portable-atomic", "env_logger", "libc", "dep:fluxor-host-lane", "fluxor-contracts/alloc", "trust-system"]
+host-linux = ["libc", "dep:fluxor-host-lane", "fluxor-contracts/alloc", "trust-system"]
 # The `trust` contract's Linux provider. Separable from host-linux so a build
 # that does not want the verifier's dependency tree can drop it and have
 # `trust = "system"` refuse at compose instead of at runtime.
@@ -212,7 +147,7 @@ trust-system = ["rustls", "rustls-pki-types", "rustls-pemfile"]
 # This feature gates the kernel into the same code paths as
 # `host-linux` for std/no-std purposes, except `no_std` and without
 # Linux-specific deps.
-host-wasm = ["portable-atomic"]
+host-wasm = []
 # UEFI-booted bare metal (aarch64): the kernel entry the UEFI loader jumps
 # to, with the machine as the loader read it from the firmware.
 host-uefi = ["aarch64-metal", "smp"]

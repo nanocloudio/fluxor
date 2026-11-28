@@ -53,9 +53,9 @@ pub(crate) fn finalize_module(
     };
 
     if let Some(rc) = error_code {
-        log::warn!("[sched] module {module_idx} ({type_name}) error rc={rc}{context}");
+        crate::warn!("[sched] module {module_idx} ({type_name}) error rc={rc}{context}");
     } else {
-        log::info!("[sched] module {module_idx} ({type_name}) done{context}");
+        crate::info!("[sched] module {module_idx} ({type_name}) done{context}");
     }
 
     let ports = &sched.ports[module_idx];
@@ -133,13 +133,13 @@ pub fn maybe_emit_alive(tick: u64, domain_id: Option<usize>) {
     let (down, first_down) = down_module_summary();
 
     match (domain_id, down) {
-        (Some(d), 0) => log::info!("[sched] alive t={tick} elapsed_ms={ms} domain={d}"),
-        (None, 0) => log::info!("[sched] alive t={tick} elapsed_ms={ms}"),
-        (Some(d), n) => log::warn!(
+        (Some(d), 0) => crate::info!("[sched] alive t={tick} elapsed_ms={ms} domain={d}"),
+        (None, 0) => crate::info!("[sched] alive t={tick} elapsed_ms={ms}"),
+        (Some(d), n) => crate::warn!(
             "[sched] alive t={tick} elapsed_ms={ms} domain={d} DOWN={n} first={first_down}"
         ),
         (None, n) => {
-            log::warn!("[sched] alive t={tick} elapsed_ms={ms} DOWN={n} first={first_down}")
+            crate::warn!("[sched] alive t={tick} elapsed_ms={ms} DOWN={n} first={first_down}")
         }
     }
 }
@@ -201,7 +201,7 @@ pub fn sample_flow_stalls() {
                 if stalls == STALL_THRESHOLD
                     || (stalls > STALL_THRESHOLD && stalls.is_multiple_of(32))
                 {
-                    log::warn!(
+                    crate::warn!(
                         "MON_FLOW_STALL edge={} from={} port={} class={} fill={} stalled_s={}",
                         i,
                         e.from_module,
@@ -213,7 +213,7 @@ pub fn sample_flow_stalls() {
                 }
             } else {
                 if sched.flow_stalls[i] >= STALL_THRESHOLD {
-                    log::info!(
+                    crate::info!(
                         "MON_FLOW_RESUME edge={} from={} after_s={}",
                         i,
                         e.from_module,
@@ -227,14 +227,15 @@ pub fn sample_flow_stalls() {
     }
 }
 
-static LAST_FLOW_SAMPLE_MS: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+static LAST_FLOW_SAMPLE_MS: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
 
 /// Wall-clock timestamp (ms) of the last PSTATUS cadence round.
-static LAST_PSTATUS_MS: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+static LAST_PSTATUS_MS: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
 /// PSTATUS cadence interval (ms); a subscriber declares its own via the
 /// `TLM_SUBSCRIBE` interval field. Default matches the observe/monitor
 /// console cadence.
-static PSTATUS_INTERVAL_MS: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(5_000);
+static PSTATUS_INTERVAL_MS: crate::arch::atomic::AtomicU64 =
+    crate::arch::atomic::AtomicU64::new(5_000);
 
 /// Set the PSTATUS cadence interval, as declared by a `TLM_SUBSCRIBE` caller.
 /// `0` leaves the default in place.
@@ -308,8 +309,8 @@ pub fn sample_pstatus() {
 /// Per-domain wall-clock timestamp (ms) of the last `[sched] alive` heartbeat,
 /// so the cadence is driven by `now_millis()` instead of a tick count that
 /// mis-scales under variable/idle pacing.
-static LAST_ALIVE_MS: [portable_atomic::AtomicU64; MAX_DOMAINS] =
-    [const { portable_atomic::AtomicU64::new(0) }; MAX_DOMAINS];
+static LAST_ALIVE_MS: [crate::arch::atomic::AtomicU64; MAX_DOMAINS] =
+    [const { crate::arch::atomic::AtomicU64::new(0) }; MAX_DOMAINS];
 /// Wall-clock heartbeat interval for `maybe_emit_alive` (~30 s).
 const ALIVE_INTERVAL_MS: u64 = 30_000;
 /// Last module index attempted before a crash — readable by HardFault handler

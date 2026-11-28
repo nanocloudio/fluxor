@@ -213,7 +213,7 @@ impl MirrorState {
             let kept = self.check.revision().unwrap_or(0);
             let why = match reason {
                 Some(Reason::Record(fault)) => {
-                    log::warn!("[accessibility] a tree record was refused ({fault:?})");
+                    crate::warn!("[accessibility] a tree record was refused ({fault:?})");
                     "a record the contract refuses"
                 }
                 Some(Reason::TooManyNodes) => "more nodes than the mirror holds",
@@ -221,7 +221,7 @@ impl MirrorState {
                 Some(Reason::Cycle) => "a node that is its own ancestor",
                 None => "a record whose length the contract does not allow",
             };
-            log::warn!("[accessibility] batch rejected: {why}; the mirror keeps revision {kept}");
+            crate::warn!("[accessibility] batch rejected: {why}; the mirror keeps revision {kept}");
         }
         self.rejected = self.rejected.wrapping_add(1);
         // SAFETY: as this function's contract.
@@ -481,7 +481,9 @@ impl MirrorState {
                 Some(len) => self.text_out_len = len as u32,
                 None => {
                     if self.text_refused == 0 {
-                        log::warn!("[accessibility] a text edit the contract refuses was dropped");
+                        crate::warn!(
+                            "[accessibility] a text edit the contract refuses was dropped"
+                        );
                     }
                     self.text_refused = self.text_refused.wrapping_add(1);
                     self.composing.reset();

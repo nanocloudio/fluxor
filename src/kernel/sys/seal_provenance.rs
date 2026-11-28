@@ -1,14 +1,8 @@
-// Deciding whether a hardware-read sealing key may be believed.
-//
-// A shared core rather than platform code, and that placement is the point:
-// the READ is per-board MMIO that cannot run anywhere but the board, while
-// this DECISION is portable logic and is where the expensive mistake lives.
-// Splitting them means the dangerous half is tested even on platforms whose
-// driver does not exist yet — and none of the bare-metal boards run in CI,
-// so anything tested only on hardware is not tested.
-//
-// `include!`d by `src/kernel/sys/hal.rs` and by the harness test that
-// exercises it, the same way the crypto cores are shared with `tls`.
+//! Deciding whether a hardware-read sealing key may be believed.
+//!
+//! The read is per-board MMIO that runs only on the board; this decision is
+//! portable logic, and it is where the expensive mistake lives, so it is
+//! kernel code every platform shares and a host test drives.
 
 /// Where a platform's sealing key comes from — and therefore what sealing
 /// is worth on it.

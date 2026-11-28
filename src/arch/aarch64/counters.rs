@@ -15,7 +15,7 @@
 //! entered at EL1 runs under a hypervisor or firmware whose trap bits it
 //! cannot read, where the first access could fault, so it makes none.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{cpu, exception::MAX_CORES, timer};
 use crate::abi::contracts::counters as wire;

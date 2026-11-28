@@ -10,7 +10,7 @@
 //! up; a read before it has answers zero, which no consumer may treat as
 //! an incarnation.
 
-use portable_atomic::{AtomicU8, Ordering};
+use crate::arch::atomic::{AtomicU8, Ordering};
 
 static mut VALUE: [u8; 16] = [0; 16];
 static STATE: AtomicU8 = AtomicU8::new(0);

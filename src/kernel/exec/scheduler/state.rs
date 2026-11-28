@@ -651,8 +651,8 @@ pub unsafe fn sched_mut() -> &'static mut SchedulerState {
 /// Per-core current module index (supports multi-core BCM2712).
 /// On single-core platforms, only index 0 is used. Avoids data races
 /// when multiple cores step modules concurrently.
-static CURRENT_MODULE_PER_CORE: [portable_atomic::AtomicU32; MAX_DOMAINS] =
-    [const { portable_atomic::AtomicU32::new(0) }; MAX_DOMAINS];
+static CURRENT_MODULE_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DOMAINS];
 
 /// Per core: a module's `step` is on the stack. Instantiation, teardown and
 /// the scheduler's own work run with it clear, so what a step costs the
@@ -689,7 +689,7 @@ pub(crate) fn as_module_step<R>(f: impl FnOnce() -> R) -> R {
 pub fn current_module_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
     CURRENT_MODULE_PER_CORE.get(core).map_or(MAX_MODULES, |c| {
-        c.load(portable_atomic::Ordering::Relaxed) as usize
+        c.load(crate::arch::atomic::Ordering::Relaxed) as usize
     })
 }
 
@@ -713,7 +713,7 @@ pub fn module_index_on_core(core: usize) -> usize {
     if core >= MAX_DOMAINS {
         return 0;
     }
-    CURRENT_MODULE_PER_CORE[core].load(portable_atomic::Ordering::Relaxed) as usize
+    CURRENT_MODULE_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
 }
 
 /// Record the arena the loader allocated for `idx`, so `arena_get` hands
@@ -724,7 +724,7 @@ pub fn module_index_on_core(core: usize) -> usize {
 ///
 /// # Safety
 /// Scheduler-thread context during instantiation; `ptr`/`size` must be the
-/// range `loader::alloc_state` returned for this module.
+/// range the loader allocated from the state arena for this module.
 pub unsafe fn set_module_arena(idx: usize, ptr: *mut u8, size: u32) {
     // A raw pointer taken first, then dereferenced: a `&mut SCHED` would be a
     // reference to a `static mut`, which is what the raw form exists to avoid.
@@ -782,7 +782,7 @@ pub fn module_state_footprint(idx: usize) -> u32 {
 pub fn set_current_module(idx: usize) {
     let core = crate::kernel::sys::hal::core_id();
     if let Some(c) = CURRENT_MODULE_PER_CORE.get(core) {
-        c.store(idx as u32, portable_atomic::Ordering::Relaxed);
+        c.store(idx as u32, crate::arch::atomic::Ordering::Relaxed);
     }
 }
 
@@ -808,15 +808,15 @@ pub fn with_module_context<R>(idx: usize, f: impl FnOnce() -> R) -> R {
 /// widening it is a positional-ABI flag day across every module in the fleet,
 /// for a fact the kernel already holds. Publishing the caller instead costs
 /// one relaxed store per dispatch and lets a provider ask.
-static CALLER_MODULE_PER_CORE: [portable_atomic::AtomicU32; MAX_DOMAINS] =
-    [const { portable_atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
+static CALLER_MODULE_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
+    [const { crate::arch::atomic::AtomicU32::new(MAX_MODULES as u32) }; MAX_DOMAINS];
 
 /// Module index that invoked the provider frame currently running, or
 /// [`MAX_MODULES`] when nothing is on the stack (a module stepping normally
 /// rather than serving somebody's request).
 pub fn caller_module_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
-    CALLER_MODULE_PER_CORE[core].load(portable_atomic::Ordering::Relaxed) as usize
+    CALLER_MODULE_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
 }
 
 /// Publish the caller for a provider frame. Each frame saves and restores its
@@ -824,7 +824,7 @@ pub fn caller_module_index() -> usize {
 /// provider is that one's caller, not the original requester.
 pub fn set_caller_module(idx: usize) {
     let core = crate::kernel::sys::hal::core_id();
-    CALLER_MODULE_PER_CORE[core].store(idx as u32, portable_atomic::Ordering::Relaxed);
+    CALLER_MODULE_PER_CORE[core].store(idx as u32, crate::arch::atomic::Ordering::Relaxed);
 }
 
 /// Get the state pointer for a module by index.
@@ -1017,7 +1017,7 @@ pub fn store_native_module(
     let (ptr, size) = sched.modules[idx].take_state_range();
     if !ptr.is_null() {
         // SAFETY: the range the vacated instance held; it is released.
-        unsafe { crate::kernel::module::loader::free_state_range(ptr, size) };
+        unsafe { crate::kernel::mem::arena::STATE.free_guarded(ptr, size) };
     }
     let init = super::native::NativeInit {
         slot: idx,
@@ -1051,7 +1051,7 @@ pub fn store_dynamic_module(idx: usize, dm: DynamicModule) {
         let (ptr, size) = sched.modules[idx].take_state_range();
         if !ptr.is_null() {
             // The range the vacated instance held; it is released.
-            crate::kernel::module::loader::free_state_range(ptr, size);
+            crate::kernel::mem::arena::STATE.free_guarded(ptr, size);
         }
         sched.modules[idx] = ModuleSlot::Dynamic(dm);
     }

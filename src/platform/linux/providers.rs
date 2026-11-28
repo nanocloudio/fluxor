@@ -956,13 +956,13 @@ const _: () = assert!(
 );
 
 struct LinuxProcSlot {
-    exec: Option<crate::platform::proc_executor::ProcExecutor>,
+    exec: Option<crate::platform::linux::proc_executor::ProcExecutor>,
     in_use: bool,
     deadline: Option<std::time::Instant>,
     /// Stdout is a byte stream carried in frames: a frame larger than a
     /// caller's `PROC_READ` buffer is staged here and served across calls, so
     /// no read size loses bytes.
-    staged: [u8; crate::platform::proc_executor::READ_CHUNK],
+    staged: [u8; crate::platform::linux::proc_executor::READ_CHUNK],
     staged_len: usize,
     staged_off: usize,
     /// The owner that spawned the child: the slot is its alone, and the
@@ -975,7 +975,7 @@ static mut LINUX_PROCS: [LinuxProcSlot; MAX_PROCS] = [const {
         exec: None,
         in_use: false,
         deadline: None,
-        staged: [0; crate::platform::proc_executor::READ_CHUNK],
+        staged: [0; crate::platform::linux::proc_executor::READ_CHUNK],
         staged_len: 0,
         staged_off: 0,
         owner: crate::kernel::workload::owner::OWNER_NODE,
@@ -1079,7 +1079,7 @@ fn proc_grant() -> &'static ProcGrant {
 pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     use crate::kernel::sys::errno;
     use crate::kernel::workload::extbridge::OverloadPolicy;
-    use crate::platform::proc_executor::{ProcExecutor, SpawnPolicy};
+    use crate::platform::linux::proc_executor::{ProcExecutor, SpawnPolicy};
 
     // SAFETY: provider dispatch runs on the scheduler thread, the only
     // thread touching the process-slot table.

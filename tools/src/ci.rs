@@ -889,8 +889,17 @@ fn skipped(name: &'static str) -> PhaseResult {
 }
 
 pub(crate) fn cargo_in(dir: &Path, args: &[&str]) -> std::result::Result<(), String> {
+    cargo_in_env(dir, args, &[])
+}
+
+/// [`cargo_in`] with `env` set for the build.
+fn cargo_in_env(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::result::Result<(), String> {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(dir).args(args);
+    cmd.current_dir(dir).args(args).envs(env.iter().copied());
     with_running_cli(&mut cmd);
     let status = cmd
         .status()
@@ -944,6 +953,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: None,
+            env: &[],
         },
         // Rig observer backends. A crate of their own because they carry an
         // async runtime the CLI does not (see `tools/rig-observers/`), which
@@ -963,6 +973,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: Some("fluxor-rig-observers"),
+            env: &[],
         },
         // The host lane and the host providers: shipped binaries of their own
         // crates (`hosts/linux/`), each holding a third-party tree the runtime
@@ -981,6 +992,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: Some("fluxor-host-lane"),
+            env: &[],
         },
         ClippyJob {
             label: "provider-hsm",
@@ -996,6 +1008,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: Some("fluxor-provider-hsm"),
+            env: &[],
         },
         ClippyJob {
             label: "provider-net",
@@ -1011,6 +1024,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: Some("fluxor-provider-net"),
+            env: &[],
         },
         // The UEFI loader, on the firmware's PE target: its own crate, so its
         // own job, like the observers.
@@ -1028,6 +1042,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: Some("fluxor-uefi-loader"),
+            env: &[],
         },
         // UEFI-booted bare-metal kernel.
         ClippyJob {
@@ -1049,6 +1064,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: Some("host-uefi"),
             package_gate: None,
+            env: &[],
         },
         // Linux host kernel binary.
         ClippyJob {
@@ -1072,6 +1088,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: Some("host-linux"),
             package_gate: None,
+            env: &[],
         },
         // RP firmware, once per silicon.
         //
@@ -1102,6 +1119,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: Some("chip-rp2350b"),
             package_gate: None,
+            env: &[],
         },
         ClippyJob {
             label: "kernel rp2040",
@@ -1120,10 +1138,12 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: Some("chip-rp2040"),
             package_gate: None,
+            env: &[],
         },
-        // BCM2712 firmware.
+        // BCM2712 firmware: built for a board, whose facts the build reads
+        // from its board file.
         ClippyJob {
-            label: "kernel bcm2712",
+            label: "kernel bcm2712 (pi5)",
             cwd: "",
             args: &[
                 "clippy",
@@ -1141,48 +1161,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: Some("chip-bcm2712"),
             package_gate: None,
-        },
-        // Pi 5 (BCM2712 with board overlay).
-        ClippyJob {
-            label: "kernel board-pi5",
-            cwd: "",
-            args: &[
-                "clippy",
-                "--release",
-                "--target",
-                "aarch64-unknown-none",
-                "--no-default-features",
-                "--features",
-                "board-pi5",
-                "--",
-                "-D",
-                "warnings",
-                "-C",
-                "target-feature=+aes,+sha2,+neon",
-            ],
-            feature_gate: Some("board-pi5"),
-            package_gate: None,
-        },
-        // The uefi runtime's QEMU board: its emulator-scaled deadline.
-        ClippyJob {
-            label: "kernel board-qemu-uefi",
-            cwd: "",
-            args: &[
-                "clippy",
-                "--release",
-                "--target",
-                "aarch64-unknown-none",
-                "--no-default-features",
-                "--features",
-                "board-qemu-uefi",
-                "--",
-                "-D",
-                "warnings",
-                "-C",
-                "target-feature=+aes,+sha2,+neon",
-            ],
-            feature_gate: Some("board-qemu-uefi"),
-            package_gate: None,
+            env: &[("FLUXOR_BOARD", "pi5")],
         },
         // wasm.
         ClippyJob {
@@ -1202,6 +1181,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: Some("host-wasm"),
             package_gate: None,
+            env: &[],
         },
         // The harness sub-workspace `#[path]`-mounts every foundation
         // module core under the host-test feature, exercising the same
@@ -1223,6 +1203,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: None,
+            env: &[],
         },
     ];
     // Each kernel job is keyed by the feature it builds with; the
@@ -1267,7 +1248,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
         // Forcing a rebuild here would not be free. `tests/harness` reaches
         // this crate by path, so touching it makes the integration-test phase
         // rebuild the kernel and relink every integration-test binary.
-        if let Err(e) = cargo_in(&cwd, job.args) {
+        if let Err(e) = cargo_in_env(&cwd, job.args, job.env) {
             failures.push(format!("{}: {e}", job.label));
         }
     }
@@ -1325,6 +1306,9 @@ struct ClippyJob<'a> {
     /// (`-p fluxor-mod-…`) which silently no-op if the package isn't
     /// part of this workspace.
     package_gate: Option<&'a str>,
+    /// Environment the build reads: the board a board-built kernel is for
+    /// (`FLUXOR_BOARD`).
+    env: &'a [(&'a str, &'a str)],
 }
 
 /// Returns the set of workspace package names visible to `cargo
@@ -2865,9 +2849,9 @@ pub(crate) fn runs_kernel_link(project_root: &Path) -> bool {
 /// be gating a build nobody ships. Boards come from the target registry, so
 /// a new RP board is covered by adding its TOML and nothing here.
 fn run_kernel_link_budget(project_root: &Path, verbose: bool) -> std::result::Result<(), String> {
-    // Every RP board, not one per silicon. A board may carry its own
-    // `[build] cargo_features`, and a different feature set is a different
-    // image with different statics — so linking one board per die would
+    // Every RP board, not one per silicon. A board's facts (its clock, its
+    // flash, its console) make a different image with different statics —
+    // so linking one board per die would
     // leave the others unbuilt while looking like coverage. The ceiling is
     // declared per silicon; boards sharing a die are each held to it.
     let mut boards: Vec<crate::target::TargetDescriptor> =
@@ -2916,8 +2900,7 @@ fn run_kernel_link_budget(project_root: &Path, verbose: bool) -> std::result::Re
         // path: two boards over one triple overwrite each other there, so that
         // ELF belongs to whichever built last, which measures the wrong board
         // whenever two boards on one triple build different images — as RP
-        // boards sharing a die may, through `[build] cargo_features` or their
-        // board facts, and as pi5 and qemu-virt do on aarch64-unknown-none.
+        // boards sharing a die may, through their board facts.
         let elf = project_root.join(format!("target/{board}/firmware.elf"));
 
         let used = static_ram_bytes(&elf)?;

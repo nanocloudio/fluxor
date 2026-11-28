@@ -162,7 +162,7 @@ impl CanvasState {
     /// only the carry bytes that could open the next header.
     fn refuse(&mut self, fault: video_raster::Fault) {
         if self.refused == 0 || self.refused.is_power_of_two() {
-            log::warn!(
+            crate::warn!(
                 "[canvas] raster record refused ({fault:?}); {} refused so far",
                 self.refused + 1
             );

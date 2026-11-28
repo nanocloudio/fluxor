@@ -509,11 +509,9 @@ struct TomlBoardFile {
     build: Option<TomlBoardBuild>,
     gpio: Option<TomlGpioConfig>,
     hardware: Option<TomlBoardHardware>,
-    /// Board/emulator memory map. Silicon files describe the die, not where a
-    /// particular board or emulator places RAM/flash — so the concrete map is a
-    /// board-level fact and overrides any silicon default when present. (e.g.
-    /// `qemu-virt` carries the QEMU virt RAM map; a real board's RAM origin is
-    /// selected by its `board-*` cargo feature at link time.)
+    /// Board memory map. Silicon files describe the die, not where a
+    /// particular board places RAM/flash — so the concrete map is a
+    /// board-level fact and overrides any silicon default when present.
     memory: Option<TomlMemoryConfig>,
     /// What this machine's counters count, where that is not what its
     /// silicon's do: an emulated machine has no performance monitors a
@@ -525,15 +523,13 @@ struct TomlBoardFile {
         Option<std::collections::HashMap<String, std::collections::HashMap<String, toml::Value>>>,
 }
 
-/// Board-level build overrides. Only present for boards that need cargo
-/// features beyond the silicon defaults (e.g. `board-pi5` selects Pi 5
-/// RAM origin and RP1 init). Unspecified fields inherit from silicon.
+/// Board-level build overrides. Unspecified fields inherit from silicon; a
+/// board's facts are data the kernel build reads from the board file, never
+/// a cargo feature of its own.
 #[derive(Deserialize)]
 struct TomlBoardBuild {
     rust_target: Option<String>,
     module_target: Option<String>,
-    /// Cargo features to add on top of silicon's features.
-    cargo_features: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -1339,8 +1335,7 @@ fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDesc
     // the raw board TOML by build.rs, not here.
     desc.platform_defaults = platform_string_defaults(board.platform);
 
-    // Merge board-level build overrides onto silicon's build config. Only
-    // used by boards that need extra cargo features (pi5 adds `board-pi5`).
+    // Merge board-level build overrides onto silicon's build config.
     if let Some(bb) = board.build {
         if let Some(ref mut build) = desc.build {
             if let Some(rt) = bb.rust_target {
@@ -1348,13 +1343,6 @@ fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDesc
             }
             if let Some(mt) = bb.module_target {
                 build.module_target = mt;
-            }
-            if let Some(features) = bb.cargo_features {
-                for f in features {
-                    if !build.cargo_features.contains(&f) {
-                        build.cargo_features.push(f);
-                    }
-                }
             }
         }
     }
@@ -1420,14 +1408,13 @@ mod tests {
             "wasm",
             "pi5",
             "bcm2712",
-            "qemu-virt",
             "uefi",
             "qemu-uefi-arm64",
             "ec2-arm64",
         ] {
             let desc = super::load_target(target, &root).expect("target loads");
             assert!(
-                !crate::capacity::kernel_places_arenas(desc.runtime()),
+                crate::capacity::kernel_places_arenas(desc.runtime()),
                 "{target}"
             );
             let kernel = crate::capacity::kernel_pool_size(desc.runtime(), "state_arena")
@@ -1460,7 +1447,6 @@ mod tests {
             ("linux", "linux", "aarch64"),
             ("pi5", "bcm2712", "aarch64"),
             ("bcm2712", "bcm2712", "aarch64"),
-            ("qemu-virt", "bcm2712", "aarch64"),
             ("rp2350", "rp2350", "thumbv8m"),
             ("pico2w", "rp2350", "thumbv8m"),
             ("waveshare-lcd4", "rp2350", "thumbv8m"),

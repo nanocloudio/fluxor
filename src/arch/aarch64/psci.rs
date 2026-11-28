@@ -6,7 +6,7 @@
 //! which ([`configure`]) before the first call: `bcm2712.rs` from a
 //! per-board constant, `uefi.rs` from the FADT's `ARM_BOOT_ARCH` flags.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::arch::atomic::{AtomicBool, Ordering};
 
 /// How PSCI calls reach the firmware.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

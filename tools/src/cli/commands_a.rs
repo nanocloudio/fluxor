@@ -570,16 +570,11 @@ fn check_state_budget(
         natives: crate::capacity::kernel_natives(target.runtime()),
     };
     // A gated module on a page-table target is isolated: its state, heap and
-    // EL0 stack come from the isolated-module arena, page by page, not the
-    // state arena.
-    let iso_arena = match target.isolation.planner_model() {
-        Some(fluxor_contracts::isolation::RegionModel::Pages) => {
-            crate::capacity::kernel_iso_arena(target.runtime())
-        }
-        _ => None,
-    };
-    let mut iso_total = 0u64;
-    let mut iso_rows: Vec<(String, u64)> = Vec::new();
+    // EL0 stack take whole pages of their own of the state arena.
+    let pages = matches!(
+        target.isolation.planner_model(),
+        Some(fluxor_contracts::isolation::RegionModel::Pages)
+    );
     let native_names = native_names(config);
     for (hash, params) in instances {
         let Some(m) = by_hash.get(&hash) else {
@@ -611,15 +606,14 @@ fn check_state_budget(
             })
             .unwrap_or(m.manifest.arena_bytes) as u64;
         let gated = levels.get(&m.name).copied().unwrap_or(default).is_gated();
-        if gated && state != 0 && iso_arena.is_some() {
+        if gated && state != 0 && pages {
             use crate::capacity::iso_carve;
             // State and heap, and its EL0 stack slab (a guard page and the
             // stack), held while it holds an isolation slot.
             let stack_slab = 4096 + u64::from(target.isolated_stack_kb.unwrap_or(0)) * 1024;
-            let bytes =
-                iso_carve(state) + if heap > 0 { iso_carve(heap) } else { 0 } + stack_slab;
-            iso_total += bytes;
-            iso_rows.push((m.name.clone(), bytes));
+            let bytes = iso_carve(state) + if heap > 0 { iso_carve(heap) } else { 0 } + stack_slab;
+            total += bytes;
+            rows.push((format!("{} (isolated)", m.name), bytes));
             continue;
         }
         let bytes = match mpu {
@@ -645,25 +639,20 @@ fn check_state_budget(
         }
         rows.push((m.name.clone(), bytes));
     }
-    rows.sort_by(|a, b| b.1.cmp(&a.1));
-
-    if let Some(iso) = iso_arena.filter(|_| !iso_rows.is_empty()) {
-        iso_rows.sort_by(|a, b| b.1.cmp(&a.1));
-        println!("Isolated-module arena ({}): {iso} B", target.id);
-        for (name, bytes) in &iso_rows {
-            println!("  {name:<20} {bytes:>9}");
-        }
-        println!("  {:<20} {iso_total:>9}", "total");
-        if iso_total > iso {
-            return Err(Error::Config(format!(
-                "graph's isolated modules need {iso_total} B of the isolated-module arena but \
-                 {}'s is {iso} B — over by {} B. Run fewer modules isolated, or raise \
-                 ISO_ARENA_SIZE (src/kernel/module/loader.rs).",
-                target.id,
-                iso_total - iso
-            )));
-        }
+    // Elastic grants come from the state arena too, up to the plan's
+    // `elastic_region` ceiling: the graph's own entry, else the kernel's
+    // default.
+    let elastic = config
+        .get("capacity")
+        .and_then(|c| c.get("elastic_region"))
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| crate::capacity::kernel_pool_size(target.runtime(), "elastic_region"))
+        .unwrap_or(0);
+    if elastic > 0 {
+        total += elastic;
+        rows.push(("elastic grants".to_owned(), elastic));
     }
+    rows.sort_by(|a, b| b.1.cmp(&a.1));
 
     println!(
         "State arena ({}{}): {} B",
@@ -718,7 +707,7 @@ fn check_state_budget(
         } else {
             by.to_string()
         };
-        let remedy = if crate::capacity::kernel_places_arenas(target.runtime()) {
+        let remedy = if crate::capacity::kernel_shares_pool(target.runtime()) {
             format!(
                 "give the state arena more: `capacity: {{ state_arena }}`, or state_arena_kb \
                  in targets/silicon/{}.toml (either is taken from the kernel's static pool, \
@@ -726,7 +715,9 @@ fn check_state_budget(
                 target.id
             )
         } else {
-            format!("{}'s kernel fixes the size of its state arena", target.id)
+            "give the state arena more: `capacity: { state_arena }` (the kernel places it \
+             from the zone at boot, and refuses one the zone cannot hold)"
+                .to_owned()
         };
         return Err(Error::Config(format!(
             "graph needs {total} B of module state but {}'s arena is {arena} B{by} — over by \
@@ -1662,68 +1653,6 @@ fn cmd_combine(
     Ok(())
 }
 
-fn load_config_with_defaults(
-    config_path: &Path,
-    module_root: Option<&Path>,
-    verbose: bool,
-) -> Result<(
-    serde_json::Value,
-    target::TargetDescriptor,
-    crate::module_resolver::ModuleResolver,
-)> {
-    let project_root = crate::project::root_for_config(config_path);
-    let mut config = stack_expand::load_graph(config_path, &project_root)?;
-
-    // Resolve target first — stack expansion needs board_id and family
-    let target_desc = resolve_target(&config, None, &project_root)?;
-    if verbose {
-        eprintln!("Target: {}", target_desc.display_name());
-    }
-    let r = crate::module_resolver::ModuleResolver::for_graph(
-        &config,
-        config_path,
-        Some(&target_desc),
-        module_root,
-    )?;
-
-    // Expand platform: stacks (TOML-driven)
-    let stack_added = stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
-    if verbose && !stack_added.is_empty() {
-        eprintln!("Auto-added from platform: {}", stack_added.join(", "));
-    }
-
-    if let Some(ref defaults) = target_desc.hardware_defaults {
-        let hw = config
-            .get("hardware")
-            .cloned()
-            .unwrap_or(serde_json::Value::Object(Default::default()));
-        let hw_obj = hw.as_object().cloned().unwrap_or_default();
-        let def_obj = defaults.as_object().unwrap();
-        let mut merged = hw_obj;
-        for (key, val) in def_obj {
-            if !merged.contains_key(key) {
-                merged.insert(key.clone(), val.clone());
-            }
-        }
-        config["hardware"] = serde_json::Value::Object(merged);
-    }
-
-    let validation = board::validate_config(&config, &target_desc)?;
-    for warning in &validation.warnings {
-        eprintln!("  \x1b[1;33mWARNING:\x1b[0m {warning}");
-    }
-    if !validation.is_ok() {
-        for err in &validation.errors {
-            eprintln!("  \x1b[1;31mERROR:\x1b[0m {err}");
-        }
-        return Err(error::Error::Config(
-            "Config validation failed for target".into(),
-        ));
-    }
-
-    Ok((config, target_desc, r))
-}
-
 fn build_packaged_blobs(
     config: &serde_json::Value,
     r: &crate::module_resolver::ModuleResolver,
@@ -2532,6 +2461,12 @@ mod state_budget_tests {
         crate::target::load_target("wasm", &root).expect("wasm target")
     }
 
+    /// The elastic-region ceiling `target` charges to its state arena beside
+    /// the modules' carves.
+    fn elastic(target: &str) -> u64 {
+        crate::capacity::kernel_pool_size(target, "elastic_region").unwrap_or(0)
+    }
+
     /// What the kernel carves for an allocation of `n` bytes.
     fn carve(n: u32) -> u64 {
         fluxor_contracts::state_arena::carve_bytes(n as usize).expect("carves") as u64
@@ -2539,16 +2474,18 @@ mod state_budget_tests {
 
     /// A graph of natives and a module is charged exactly what the kernel
     /// carves for it: each native the state its vtable takes (its manifest's
-    /// `STATE_BYTES`), the module its state, each by the carve rule. An
-    /// envelope of exactly that admits the graph; a byte less is refused.
+    /// `STATE_BYTES`), the module its state, each by the carve rule, beside
+    /// the elastic ceiling. An envelope of exactly that admits the graph; a
+    /// byte less is refused.
     #[test]
     fn natives_and_modules_are_charged_what_the_kernel_carves() {
         use fluxor_abi::platform::native::linux::{cli_in, cli_out};
         let target = linux();
         let mods = [module("sensor", 320)];
         let graph = image(&[("cli_in", &[]), ("sensor", &[]), ("cli_out", &[])]);
-        let need = carve(cli_in::STATE_BYTES) + carve(320) + carve(cli_out::STATE_BYTES);
-        assert_eq!(need, 72 + 328 + 72);
+        let carves = carve(cli_in::STATE_BYTES) + carve(320) + carve(cli_out::STATE_BYTES);
+        assert_eq!(carves, 72 + 328 + 72);
+        let need = carves + elastic("linux");
         let cfg = json!({
             "modules": [{"name": "cli_in"}, {"name": "sensor"}, {"name": "cli_out"}],
             "capacity": {"state_arena": need},
@@ -2607,6 +2544,7 @@ mod state_budget_tests {
             (&granted, carve(128) + carve(declared)),
             (&raw, carve(128) + carve(cap)),
         ] {
+            let need = need + elastic("linux");
             let fits = json!({"capacity": {"state_arena": need}});
             check_state_budget(&mods, &fits, graph, &target).expect("fits its carves");
             let short = json!({"capacity": {"state_arena": need - 1}});
@@ -2638,14 +2576,9 @@ mod state_budget_tests {
         };
         let mut plan = crate::config::HeapPlan::default();
         plan.ceilings.insert("store_subs".into(), 10);
-        let params = crate::config::insert_heap_tags(
-            Vec::new(),
-            &json!({}),
-            "st",
-            Some(&manifest),
-            &plan,
-        )
-        .expect("heap tags");
+        let params =
+            crate::config::insert_heap_tags(Vec::new(), &json!({}), "st", Some(&manifest), &plan)
+                .expect("heap tags");
         let cap: u32 = 256 + 4 * 100 + 10 * 96;
         assert!(
             params
@@ -2704,7 +2637,7 @@ mod state_budget_tests {
             data: Vec::new(),
         }];
         let graph = image(&[("tc", &params)]);
-        let need = carve(128) + carve(cap & !7);
+        let need = carve(128) + carve(cap & !7) + elastic("linux");
         let fits = json!({"capacity": {"state_arena": need}});
         check_state_budget(&mods, &fits, &graph, &target).expect("the whole cap fits");
         let short = json!({"capacity": {"state_arena": need - 1}});
@@ -2737,34 +2670,40 @@ mod state_budget_tests {
         );
         let need = 2 * (carve(host as u32) + carve(scratch as u32))
             + carve(canvas::STATE_BYTES)
-            + carve(seat);
+            + carve(seat)
+            + elastic("wasm");
         let cfg = json!({"capacity": {"state_arena": need}});
         check_state_budget(&mods, &cfg, &graph, &target).expect("exactly the carves fits");
         let cfg = json!({"capacity": {"state_arena": need - 1}});
         check_state_budget(&mods, &cfg, &graph, &target).expect_err("a byte short");
     }
 
-    /// On a page-table target an isolated module's state and heap come from
-    /// the isolated-module arena, whole pages each, and nothing of it from
-    /// the state arena; past that arena the graph is refused.
+    /// On a page-table target an isolated module's state, heap and EL0 stack
+    /// take whole pages of their own of the state arena, charged beside every
+    /// other module and the elastic grants; past the arena the graph is
+    /// refused.
     #[test]
-    fn isolated_modules_are_charged_to_the_isolated_arena() {
+    fn isolated_modules_take_whole_pages_of_the_state_arena() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let target = crate::target::load_target("bcm2712", &root).expect("bcm2712 target");
-        let iso = crate::capacity::kernel_iso_arena("bcm2712").expect("an isolated arena");
         let mods = [module_with_heap("a", 4096, 8192), module("b", 320)];
         let graph = image(&[("a", &[]), ("b", &[])]);
-        let cfg = json!({
-            "modules": [{"name": "a", "protection": "contained"}, {"name": "b"}],
-            "capacity": {"state_arena": carve(320)},
-        });
-        check_state_budget(&mods, &cfg, &graph, &target)
-            .expect("the isolated module takes nothing of the state arena");
-        let big = [module_with_heap("a", iso, 0), module("b", 320)];
-        let e = check_state_budget(&big, &cfg, &graph, &target)
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("isolated-module arena"), "{e}");
+        let stack_slab = 4096 + u64::from(target.isolated_stack_kb.unwrap_or(0)) * 1024;
+        let elastic = crate::capacity::kernel_pool_size("bcm2712", "elastic_region").unwrap_or(0);
+        let need = crate::capacity::iso_carve(4096)
+            + crate::capacity::iso_carve(8192)
+            + stack_slab
+            + carve(320)
+            + elastic;
+        let cfg = |n: u64| {
+            json!({
+                "modules": [{"name": "a", "protection": "contained"}, {"name": "b"}],
+                "capacity": {"state_arena": n},
+            })
+        };
+        check_state_budget(&mods, &cfg(need), &graph, &target)
+            .expect("the isolated module's pages fit beside the others");
+        check_state_budget(&mods, &cfg(need - 1), &graph, &target).expect_err("a byte short");
         assert_eq!(
             crate::capacity::iso_carve(4096) + crate::capacity::iso_carve(8192),
             8192 + 12288

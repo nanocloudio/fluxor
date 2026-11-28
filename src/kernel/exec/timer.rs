@@ -8,7 +8,7 @@
 //! domain, or by a `tick` domain's loop when the `timer` domain has no core
 //! of its own, and [`handler`] steps every slot.
 
-use portable_atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::interrupt::{
     bridge_row, claim_slot, enter, leave, InterruptMetrics, SlotLatch, MAX_BRIDGES,
@@ -113,7 +113,7 @@ pub fn register_module(
         let count = &mut *count_ptr;
         let held_by = |s: &TimerSlot| (!s.latch.is_active()).then_some(s.module_index);
         let Some(idx) = claim_slot(slots, count, held_by, module_index) else {
-            log::error!("[timer] full ({MAX_TIMER_MODULES} slots)");
+            crate::error!("[timer] full ({MAX_TIMER_MODULES} slots)");
             return -1;
         };
         let slot = &mut slots[idx];
@@ -129,7 +129,7 @@ pub fn register_module(
         slot.out_bridges = bridge_row(out_bridges);
         slot.latch.arm(module_index);
 
-        log::info!(
+        crate::info!(
             "[timer] registered slot={idx} mod={module_index} core={core} budget={budget_cycles}cy"
         );
         idx as i32
@@ -310,7 +310,7 @@ pub fn start(period_us: u32) {
     hal::module_timer_init(); // Ensure cycle counter is enabled
     set_period_us(period_us);
     hal::module_timer_start(period_us);
-    log::info!("[timer] started period={period_us}us");
+    crate::info!("[timer] started period={period_us}us");
 }
 
 /// Stop the module timer.

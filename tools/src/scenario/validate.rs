@@ -16,7 +16,7 @@
 ///   - `serve:` names a defined wasm component.
 ///   - Two `serve:` bindings have distinct `prefix`es; a `list:` binding's
 ///     `path` names a directory below `/`.
-///   - `runtime_override:` is one of {linux, qemu-virt}; never on a wasm
+///   - `runtime_override:` is `linux`; never on a wasm
 ///     component.
 ///   - `port:` and `duration:` are never on a wasm component: it is served,
 ///     not spawned.
@@ -99,7 +99,7 @@ pub fn validate(scenario: &Scenario, scenario_path: &Path) -> Result<()> {
 
         if let Some(ovr) = &comp.runtime_override {
             match ovr.as_str() {
-                "linux" | "qemu-virt" => {}
+                "linux" => {}
                 "wasm" => {
                     return Err(Error::Config(format!(
                         "scenario {}: component `{}` has `runtime_override: wasm`. \
@@ -112,7 +112,7 @@ pub fn validate(scenario: &Scenario, scenario_path: &Path) -> Result<()> {
                 other => {
                     return Err(Error::Config(format!(
                         "scenario {}: component `{}` has `runtime_override: {}`. \
-                         Must be one of {{linux, qemu-virt}}.",
+                         Must be `linux`.",
                         scenario_path.display(),
                         name,
                         other

@@ -250,7 +250,6 @@ pub mod platform {
         pub mod pio_raw;
         pub mod pwm_raw;
         pub mod raw_claim;
-        pub mod spi9_raw;
         pub mod spi_raw;
         pub mod uart_raw;
     }

@@ -15,7 +15,7 @@
 //! choice is a value set at boot, not a build: `bcm2712.rs` passes the
 //! physical counter on the Pi 5 and the virtual one on QEMU `virt`.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::arch::atomic::{AtomicBool, Ordering};
 
 /// Which generic-timer counter the machine runs on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

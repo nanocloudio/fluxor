@@ -15,11 +15,43 @@ id = "pi5"
 silicon = "bcm2712"
 description = "Raspberry Pi 5 (bare-metal)"
 
-# `board-pi5` selects the RAM-origin, UART base, and RP1 init that the VPU
-# firmware leaves for a real Pi 5. Without it, the same silicon builds for
-# QEMU virt. Inherits rust_target + module_target from silicon.
-[build]
-cargo_features = ["board-pi5"]
+# Where the Pi 5's firmware loads `kernel8.img` and what memory it leaves the
+# kernel. The firmware's own map is 0..0x3FC0_0000 and 0x4000_0000 up (the top
+# 4 MiB of the first GB is the firmware's), and it places the DTB and
+# initramfs near 0x2E00_0000: the kernel's own RAM (image, .bss, stack) ends
+# below that, and the DRAM zone (tables, state arena) starts at 1 GB. The boot
+# tables map DRAM up to 16 GB, what the largest board holds (the SoC aperture
+# sits at 64 GB); a boot that cannot read the device tree takes the 2 GB
+# board's map.
+[kernel.memory]
+ram_origin = "0x80000"
+ram_ceiling = "0x2E000000"
+zone_floor = "0x40000000"
+dram_top = "0x400000000"
+fixed_zone = ["0x40000000", "0x80000000"]
+fixed_dram_gbs = [1, 5]
+
+# The device address space behind the kernel, in gigabytes. `kernel_gb`: what
+# the kernel reaches at EL1 while an isolated module's table is installed —
+# the PCIe controllers (64: the PCIe1 MSI mux the IRQ path reads), the GIC-400
+# (65: IAR/EOIR on every IRQ) and the RP1 PL011 (112: the fault dump and the
+# debug drain). `device_aperture_gbs`: the apertures the boot tables map
+# Device — the SoC peripherals (64-66), PCIe1's outbound window (96-112) and
+# the RP1 BAR where the firmware leaves PCIe2's window (112-116).
+[kernel.mmio]
+kernel_gb = [64, 65, 112]
+device_aperture_gbs = [[64, 66], [96, 112], [112, 116]]
+
+# The active cooler runs at full duty from boot: the kernel is the only thing
+# that drives the RP1 fan PWM on a bare-metal Pi 5, and a sustained load on a
+# board whose cooler stays off throttles. The kernel then reports the die
+# temperature and the fan's tachometer every ~5 s.
+[kernel.thermal]
+fan = "full"
+
+# The console: RP1's UART0 (GPIO 14/15) at its BAR address.
+[console]
+uart_base = "0x1c00030000"
 
 # GPIO 14/15 reserved for UART console, activity LED on GPIO 25 (active low via RP1)
 [gpio]

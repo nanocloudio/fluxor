@@ -582,3 +582,61 @@ pub unsafe fn memory_facts_at(ptr: *const u8) -> Option<MemoryFacts> {
     // SAFETY: the caller's contract.
     memory_facts(unsafe { blob_at(ptr) }?)
 }
+
+/// The largest stretch of `memory` in `[floor, top)` that no `reserved`
+/// range touches, its ends aligned inward to `align` (a power of two), or
+/// `None` when nothing is left. A platform's DRAM zone: what the kernel's
+/// tables and its arenas share. Uncapped, so DRAM above 4 GB is the zone's
+/// too. Keeps at most `MAX_MEMORY_RANGES + MAX_RESERVED_RANGES` candidate
+/// stretches, which is every split the reader's own limits can produce.
+pub fn largest_free_span(
+    memory: &[Range],
+    reserved: &[Range],
+    floor: u64,
+    top: u64,
+    align: u64,
+) -> Option<(u64, u64)> {
+    let mut spans = [(0u64, 0u64); MAX_MEMORY_RANGES + MAX_RESERVED_RANGES];
+    let mut n = 0usize;
+    for r in memory {
+        let lo = r.base.max(floor);
+        let hi = r.end().min(top);
+        if lo < hi {
+            if let Some(slot) = spans.get_mut(n) {
+                *slot = (lo, hi);
+                n += 1;
+            }
+        }
+    }
+    for rv in reserved {
+        let (rlo, rhi) = (rv.base, rv.end());
+        let mut i = 0;
+        while i < n {
+            let (lo, hi) = spans[i];
+            if rhi <= lo || rlo >= hi {
+                i += 1;
+                continue;
+            }
+            // Cut the reservation out: keep the parts either side.
+            let left = (lo, rlo.max(lo));
+            let right = (rhi.min(hi), hi);
+            spans[i] = left;
+            if right.0 < right.1 {
+                if let Some(slot) = spans.get_mut(n) {
+                    *slot = right;
+                    n += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    let mut best: Option<(u64, u64)> = None;
+    for &(lo, hi) in spans.iter().take(n) {
+        let lo = lo.next_multiple_of(align);
+        let hi = hi & !(align - 1);
+        if hi > lo && best.is_none_or(|(blo, bhi)| hi - lo > bhi - blo) {
+            best = Some((lo, hi));
+        }
+    }
+    best
+}

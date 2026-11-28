@@ -74,8 +74,8 @@ pub fn init(peri_hz: u32) {
             CONSOLE_UART_BAUD, CONSOLE_UART_RX_PIN, CONSOLE_UART_TX_PIN, RESETS_BASE,
             RESETS_IO_BANK0_BIT, RESETS_PADS_BANK0_BIT, RESETS_UART0_BIT, UART0_BASE,
         };
-        use crate::platform::rp_gpio_regs as gpio_regs;
-        use crate::platform::rp_regs::{clear_bits, read32, wait_until, write32};
+        use crate::platform::rp::gpio_regs;
+        use crate::platform::rp::regs::{clear_bits, read32, wait_until, write32};
 
         let base = UART0_BASE as usize;
         let resets = RESETS_BASE as usize;
@@ -137,7 +137,7 @@ pub fn init(peri_hz: u32) {
 #[cfg(feature = "rp")]
 pub fn write_byte(b: u8) {
     use crate::platform::chip::UART0_BASE;
-    use crate::platform::rp_regs::{read32, wait_until, write32};
+    use crate::platform::rp::regs::{read32, wait_until, write32};
 
     let base = UART0_BASE as usize;
     // SAFETY: the generated UART base for this silicon.
@@ -164,7 +164,7 @@ pub fn write_byte(b: u8) {
 #[must_use]
 pub fn try_write_byte(b: u8) -> bool {
     use crate::platform::chip::UART0_BASE;
-    use crate::platform::rp_regs::{read32, write32};
+    use crate::platform::rp::regs::{read32, write32};
 
     let base = UART0_BASE as usize;
     // SAFETY: the generated UART base for this silicon.
@@ -196,7 +196,7 @@ pub fn write_str(s: &str) {
 #[cfg(feature = "rp")]
 pub fn flush() {
     use crate::platform::chip::UART0_BASE;
-    use crate::platform::rp_regs::{read32, wait_until};
+    use crate::platform::rp::regs::{read32, wait_until};
     // SAFETY: the generated UART base for this silicon.
     unsafe {
         let _ = wait_until(TX_LIMIT, || {

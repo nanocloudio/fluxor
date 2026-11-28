@@ -280,7 +280,7 @@ unsafe fn decoding_step(st: &mut ImageCodecState) -> i32 {
                     st.phase = Phase::Outputting as u8;
                 }
                 None => {
-                    log::warn!(
+                    crate::warn!(
                         "[image-codec] decoded {s} bytes are not a {}x{} frame",
                         st.width,
                         st.height

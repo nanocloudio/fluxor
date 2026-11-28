@@ -19,7 +19,7 @@
 # before the switch. A missing `main`, switch symbol or call to it fails it
 # too, so a renamed or inlined boundary cannot pass silently. Secondary
 # cores turn their MMU on in their entry trampoline before any call
-# (`platform::multicore::secondary_core_trampoline`), so the boot core's
+# (`arch::aarch64::smp::trampoline`), so the boot core's
 # path is the one to check.
 #
 #   ELF      the pi5 kernel to read (default: built here with

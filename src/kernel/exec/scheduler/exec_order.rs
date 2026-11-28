@@ -49,7 +49,7 @@ pub(crate) fn gate_contract_consumers(owner: Option<OwnerHandle>) -> usize {
             n += 1;
         }
         if n > 0 {
-            log::info!(
+            crate::info!(
                 "[ready] contract 0x{contract:02x}: {n} consumer(s) wait on provider module {provider}"
             );
             gated += n;
@@ -166,7 +166,7 @@ pub fn log_dma_owned_edges(base: usize, count: usize) {
     let mut n = 0usize;
     for e in sched.edges[base..base + count].iter() {
         if let crate::kernel::boot::config::EdgeClass::DmaOwned = e.edge_class {
-            log::info!(
+            crate::info!(
                 "[sched] DmaOwned edge {}→{} (group={})",
                 e.from_module,
                 e.to_module,
@@ -176,6 +176,6 @@ pub fn log_dma_owned_edges(base: usize, count: usize) {
         }
     }
     if n > 0 {
-        log::info!("[sched] {n} DmaOwned edges declared (maintenance deferred)");
+        crate::info!("[sched] {n} DmaOwned edges declared (maintenance deferred)");
     }
 }

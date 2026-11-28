@@ -2,8 +2,8 @@
 //! core: the platform seam, which domains run, instantiation, the quiesce
 //! entry points, the live rebuild, pacing and the loop itself.
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
-use portable_atomic::AtomicU64;
+use crate::arch::atomic::AtomicU64;
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::primary_call::{Caller, PrimaryCalls};
 use super::quiesce::{self, STEP, STRUCTURAL};
@@ -12,60 +12,11 @@ use crate::kernel::exec::irq;
 use crate::kernel::exec::scheduler::{self, MAX_DOMAINS};
 use fluxor_contracts::boot_config::ExecMode;
 
-// ============================================================================
-// The platform's part
-// ============================================================================
+use crate::kernel::sys::hal::{self, Smp};
 
-/// What a platform supplies to the shared loop: how its cores wait, wake and
-/// park, and what it does around a pass.
-pub struct Platform {
-    /// The core this is called on.
-    pub core_id: fn() -> usize,
-    /// Make this core's earlier stores visible to the other cores and end
-    /// every core's wait for an event.
-    pub signal: fn(),
-    /// Wait for an event: a [`Platform::signal`], an interrupt taken on this
-    /// core, or nothing at all. The caller re-checks what it waits for.
-    pub wait_event: fn(),
-    /// Wait for an interrupt taken on this core. May return early.
-    pub wait_interrupt: fn(),
-    /// Park this core for a quiesce (see [`quiesce::ParkWait`]).
-    pub park: quiesce::ParkWait,
-    /// A free-running counter, for durations.
-    pub counter: fn() -> u64,
-    /// Microseconds as ticks of [`Platform::counter`].
-    pub us_to_ticks: fn(us: u32) -> u32,
-    /// Interrupts core `core_id` has taken, read on that core: [`run`] tells
-    /// from it whether one arrived during a pass.
-    pub interrupts: fn(core_id: usize) -> u32,
-    /// Set the period of core `core_id`'s tick, on that core: the interrupt
-    /// a `tick` domain's loop waits for.
-    pub set_tick: fn(core_id: usize, period_us: u32),
-    /// Whether a core runs domain `domain_id`'s loop once the domain has
-    /// modules (domains 1 and up; the boot core runs domain 0).
-    pub has_core: fn(domain_id: usize) -> bool,
-    /// After each pass of a domain's loop, on the domain's core, with the
-    /// passes the loop has made: the console drain, periodic reports, the
-    /// uptime limit, and on the core that runs domain 0 from this loop,
-    /// [`primary_upkeep`].
-    pub after_pass: fn(domain_id: usize, core_id: usize, mode: ExecMode, passes: u32),
-}
-
-/// The platform [`install`] named; null before it.
-static PLATFORM: AtomicPtr<Platform> = AtomicPtr::new(core::ptr::null_mut());
-
-/// Name the platform the shared loop runs on. Primary-only, at boot, before
-/// any other function here.
-pub fn install(platform: &'static Platform) {
-    PLATFORM.store(
-        platform as *const Platform as *mut Platform,
-        Ordering::Release,
-    );
-}
-
-fn platform() -> Option<&'static Platform> {
-    // SAFETY: null or the `&'static Platform` `install` stored.
-    unsafe { PLATFORM.load(Ordering::Acquire).as_ref() }
+/// The machine's other cores; `None` before the HAL is installed.
+fn platform() -> Option<&'static Smp> {
+    hal::smp()
 }
 
 /// End every core's wait for an event (the platform's `signal`).
@@ -73,11 +24,6 @@ pub fn signal() {
     if let Some(p) = platform() {
         (p.signal)();
     }
-}
-
-/// The core this is called on; 0 before [`install`].
-pub fn core_id() -> usize {
-    platform().map_or(0, |p| (p.core_id)())
 }
 
 // ============================================================================
@@ -120,7 +66,7 @@ pub fn released() -> bool {
 /// The first domain with modules that no core of `platform` runs: its
 /// modules would never step, so a graph that has one is refused. A domain
 /// the target maps to core 0 runs on the boot core's loop.
-pub fn coreless_domain(platform: &Platform) -> Option<usize> {
+pub fn coreless_domain(platform: &Smp) -> Option<usize> {
     (1..MAX_DOMAINS).find(|&d| is_active(d) && domain_core(d) != 0 && !(platform.has_core)(d))
 }
 
@@ -128,7 +74,7 @@ pub fn coreless_domain(platform: &Platform) -> Option<usize> {
 /// (a domain `tick_us`) or slower than the global tick. The platform keeps
 /// the period (`set_tick`), so the rate survives the first interrupt.
 /// Returns the period in counter ticks, for the platform to arm.
-pub fn seed_core_tick(domain_id: usize, platform: &Platform) -> u32 {
+pub fn seed_core_tick(domain_id: usize, platform: &Smp) -> u32 {
     let period_us = scheduler::domain_tick_us(domain_id);
     (platform.set_tick)((platform.core_id)(), period_us);
     (platform.us_to_ticks)(period_us)
@@ -155,7 +101,7 @@ pub enum InstantiateError {
 /// masked throughout. Returns the number of modules.
 pub fn instantiate(
     staged: scheduler::splice::StagedAdd,
-    platform: &Platform,
+    platform: &Smp,
 ) -> Result<usize, InstantiateError> {
     let guard = crate::kernel::sys::guard::KernelGuard::acquire();
 
@@ -172,7 +118,7 @@ pub fn instantiate(
 
     // Before the first step: clear the state arena's zeroed frontier its full
     // distance ahead, so the first heap growth on a step finds zeroed memory.
-    crate::kernel::module::loader::prime_frontier();
+    crate::kernel::mem::arena::prime_frontier();
     Ok(loaded)
 }
 
@@ -186,7 +132,7 @@ pub fn record_module_counts() {
         if n == 0 {
             continue;
         }
-        log::info!(
+        crate::info!(
             "[domain] {d} core={}: {n} modules, order: {}",
             domain_core(d),
             Order {
@@ -217,7 +163,7 @@ impl core::fmt::Display for Order {
     }
 }
 
-fn wait_ms(ms: u32, platform: &Platform) {
+fn wait_ms(ms: u32, platform: &Smp) {
     let until = (platform.counter)() + u64::from((platform.us_to_ticks)(ms * 1000));
     while (platform.counter)() < until {
         core::hint::spin_loop();
@@ -244,7 +190,7 @@ pub fn request_quiesce() {
 /// otherwise the core parks until the quiesce is released. A step quiesce is
 /// honoured here too, so a core whose domain has nothing to step still
 /// parks for it.
-fn park_if_requested(core_id: usize, platform: &Platform) {
+fn park_if_requested(core_id: usize, platform: &Smp) {
     STRUCTURAL.park_if_requested(core_id, platform.park);
     STEP.park_if_requested(core_id, platform.park);
 }
@@ -284,23 +230,32 @@ pub fn release_quiesce() {
     signal();
 }
 
-/// Park every other core for a structural change (the `HalOps` seam):
-/// `false`, and nothing newly parked, before [`release`], when no other core
-/// runs, and when the cores are already parked by an outer quiesce (a
-/// rebuild), whose holder releases them.
+/// Park every other core for a structural change: `false`, and nothing newly
+/// parked, before [`release`], when no other core runs, and when the cores
+/// are already parked by an outer quiesce (a rebuild), whose holder releases
+/// them. Pair a `true` with [`release_quiesce`]. While it waits, the
+/// platform watches for a core that will never park; the wait is the
+/// kernel's time, so the calling core's step deadline moves past it.
 pub fn quiesce_peers() -> bool {
-    quiesce_peers_watching(|| {})
-}
-
-/// [`quiesce_peers`], calling `waiting` on every turn of the wait (see
-/// [`wait_parked_watching`]).
-pub fn quiesce_peers_watching(waiting: impl FnMut()) -> bool {
+    let Some(p) = platform() else {
+        return false;
+    };
     if !released() || STRUCTURAL.requested() {
         return false;
     }
+    let started = hal::now_micros();
     request_quiesce();
-    wait_parked_watching(waiting);
+    wait_parked_watching(p.watch);
+    defer_step(started);
     true
+}
+
+/// Move the calling core's step deadline past the time since `started`
+/// (microseconds), which the kernel held the core for.
+fn defer_step(started: u64) {
+    let held = u32::try_from(hal::now_micros().saturating_sub(started)).unwrap_or(u32::MAX);
+    let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
+    hal::step_guard_defer(held);
 }
 
 /// Whether core `core_id` has entered its domain loop: from here both
@@ -395,8 +350,8 @@ pub fn delegate(run: &mut dyn FnMut() -> i32) -> i32 {
         generation: scheduler::module_slot_generation(module),
         requester: scheduler::caller_module_index(),
     };
-    let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
-    let started = (p.counter)();
+    let masked = crate::kernel::sys::guard::KernelGuard::acquire();
+    let started = hal::now_micros();
     let rc = PRIMARY_CALLS.delegate(
         core,
         caller,
@@ -410,14 +365,8 @@ pub fn delegate(run: &mut dyn FnMut() -> i32) -> i32 {
             (p.wait_event)();
         },
     );
-    #[cfg(feature = "rp")]
-    {
-        // The RP counter is the microsecond timer.
-        let waited = (p.counter)().wrapping_sub(started) as u32;
-        crate::platform::rp_step_guard::rp_step_guard_defer(waited);
-    }
-    #[cfg(not(feature = "rp"))]
-    let _ = started;
+    drop(masked);
+    defer_step(started);
     rc
 }
 
@@ -441,8 +390,7 @@ pub fn serve_primary_calls() {
     }
     // Served between two steps of a burst, the time is the kernel's, not the
     // bursting module's: this core's deadline moves past it.
-    #[cfg(feature = "rp")]
-    let started = (p.counter)();
+    let started = hal::now_micros();
     PRIMARY_CALLS.serve(
         |c| {
             c.module >= scheduler::module_slots()
@@ -458,12 +406,7 @@ pub fn serve_primary_calls() {
         |core, away| STRUCTURAL.set_away(core, away),
         p.signal,
     );
-    #[cfg(feature = "rp")]
-    {
-        let served = (p.counter)().wrapping_sub(started) as u32;
-        let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
-        crate::platform::rp_step_guard::rp_step_guard_defer(served);
-    }
+    defer_step(started);
 }
 
 // ============================================================================
@@ -475,7 +418,7 @@ pub fn serve_primary_calls() {
 /// heartbeat line and a pending live rebuild. A platform whose boot core
 /// runs [`run`] calls this from its `after_pass`; one whose boot core runs a
 /// loop of its own serves both there.
-pub fn primary_upkeep(domain_id: usize, passes: u32, platform: &Platform) {
+pub fn primary_upkeep(domain_id: usize, passes: u32, platform: &Smp) {
     scheduler::maybe_emit_alive(u64::from(passes), Some(domain_id));
     poll_rebuild(domain_id, platform);
 }
@@ -488,7 +431,7 @@ pub fn primary_upkeep(domain_id: usize, passes: u32, platform: &Platform) {
 /// never partly built. A parked loop resumes in the execution mode it was
 /// entered in and re-reads the module tables each pass, but not its mode, so
 /// a graph that moves a domain to another mode needs a reboot.
-fn poll_rebuild(domain_id: usize, platform: &Platform) {
+fn poll_rebuild(domain_id: usize, platform: &Smp) {
     if domain_id != 0 {
         return;
     }
@@ -498,7 +441,7 @@ fn poll_rebuild(domain_id: usize, platform: &Platform) {
     }
     request_quiesce();
     wait_parked();
-    log::warn!("[reconfigure] other domains parked; rebuilding");
+    crate::warn!("[reconfigure] other domains parked; rebuilding");
     // The bridges are reset so `cross::bridge_edges` registers from a clean
     // table, as at boot; `prepare_graph` reopens the channels they join.
     // SAFETY: every other domain is parked; a parked core neither walks the
@@ -507,14 +450,14 @@ fn poll_rebuild(domain_id: usize, platform: &Platform) {
     match rebuild(platform) {
         Ok((n, bridges)) => {
             let domains = (0..MAX_DOMAINS).filter(|&d| is_active(d)).count();
-            log::warn!(
+            crate::warn!(
                 "[reconfigure] rebuilt graph: {n} modules, {domains} domain(s), \
                  {bridges} cross-domain bridge(s)"
             );
         }
         Err(why) => {
             scheduler::hold_idle();
-            log::error!("[reconfigure] {why}; graph left idle");
+            crate::error!("[reconfigure] {why}; graph left idle");
         }
     }
     scheduler::set_reconfigure_phase(scheduler::ReconfigurePhase::Running);
@@ -523,7 +466,7 @@ fn poll_rebuild(domain_id: usize, platform: &Platform) {
 
 /// Prepare, bridge and instantiate the installed config, with every other
 /// domain parked: `(modules loaded, bridges)`, or why it could not.
-fn rebuild(platform: &Platform) -> Result<(usize, usize), &'static str> {
+fn rebuild(platform: &Smp) -> Result<(usize, usize), &'static str> {
     let staged = scheduler::prepare_graph().map_err(|_| "graph preparation failed")?;
     let bridges = match cross::bridge_edges() {
         Ok(n) => n,
@@ -586,13 +529,13 @@ static BUSY_TICKS: [AtomicU64; MAX_DOMAINS] = [const { AtomicU64::new(0) }; MAX_
 pub fn busy_ticks(domain_id: usize) -> u64 {
     BUSY_TICKS
         .get(domain_id)
-        .map_or(0, |b| b.load(portable_atomic::Ordering::Relaxed))
+        .map_or(0, |b| b.load(crate::arch::atomic::Ordering::Relaxed))
 }
 
-fn count_busy(domain_id: usize, since: u64, platform: &Platform) {
+fn count_busy(domain_id: usize, since: u64, platform: &Smp) {
     BUSY_TICKS[domain_id].fetch_add(
         (platform.counter)().wrapping_sub(since),
-        portable_atomic::Ordering::Relaxed,
+        crate::arch::atomic::Ordering::Relaxed,
     );
 }
 
@@ -604,7 +547,7 @@ fn count_busy(domain_id: usize, since: u64, platform: &Platform) {
 /// until the next tick. Either way the next pass runs at once instead. A
 /// pass therefore follows only an interrupt, so a loaded domain runs back to
 /// back and an idle one still sleeps.
-fn await_tick(core_id: usize, interrupts_before_pass: u32, platform: &Platform) {
+fn await_tick(core_id: usize, interrupts_before_pass: u32, platform: &Smp) {
     if (platform.interrupts)(core_id) == interrupts_before_pass {
         (platform.wait_interrupt)();
     }
@@ -645,7 +588,7 @@ static DOMAIN_LOOP_DEADLINE_US: [AtomicU32; MAX_DOMAINS] =
 /// period later, acceptable for a cadence pacer). A fixed domain
 /// (`adaptive_flags == 0`) gets its fixed `domain_tick_us` back, so its
 /// cadence is a plain fixed tick.
-fn arm_next_deadline(domain_id: usize, core_id: usize, platform: &Platform) {
+fn arm_next_deadline(domain_id: usize, core_id: usize, platform: &Smp) {
     let raw_us = DOMAIN_LOOP_DEADLINE_US[domain_id].load(Ordering::Relaxed);
     let next_us = if scheduler::domain_adaptive_flags(domain_id) != 0 {
         // The clamp must not undercut the pacer's floor (`max(tick_min_us,
@@ -670,7 +613,7 @@ fn arm_next_deadline(domain_id: usize, core_id: usize, platform: &Platform) {
 /// Run domain `domain_id`'s loop on this core, the core the target maps the
 /// domain to. Never returns. The primary enters it for domain 0 once the
 /// graph is released; each secondary for its own domain after [`released`].
-pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
+pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
     let mode = scheduler::domain_exec_mode(domain_id);
     let core_id = (platform.core_id)();
     let metrics = |d: usize| {
@@ -684,7 +627,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
 
     match mode {
         ExecMode::Tick => {
-            log::info!(
+            crate::info!(
                 "[domain] {} core={} exec=tick tick_us={}",
                 domain_id,
                 core_id,
@@ -715,7 +658,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
                 // Every ~10 s at the domain's rate.
                 let report_interval = 10_000_000 / tick_us.max(1);
                 if passes.is_multiple_of(report_interval.max(1)) {
-                    log::info!(
+                    crate::info!(
                         "[tick] d={} passes={} slow={} worst={}cyc",
                         domain_id,
                         passes,
@@ -728,7 +671,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
             }
         }
         ExecMode::Poll => {
-            log::info!("[domain] {domain_id} core={core_id} exec=poll");
+            crate::info!("[domain] {domain_id} core={core_id} exec=poll");
             loop {
                 park_if_requested(core_id, platform);
                 let any_burst = scheduler::pass::run(domain_id, scheduler::PassKind::Tick).burst;
@@ -744,7 +687,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
                 }
                 // Every ~1M passes.
                 if m.poll_steps & 0xFFFFF == 0 {
-                    log::info!(
+                    crate::info!(
                         "[poll] d={} passes={} idle={}% wfe={}",
                         domain_id,
                         m.poll_steps,
@@ -758,7 +701,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
         // instantiation; the loop fires it when its period has elapsed and
         // still pumps, so a cooperative sibling can deliver work into it.
         ExecMode::Timer => {
-            log::info!(
+            crate::info!(
                 "[domain] {} core={} exec=timer period_us={}",
                 domain_id,
                 core_id,
@@ -775,7 +718,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
                 // The poll above is non-blocking.
                 (platform.wait_event)();
                 if passes.is_multiple_of(1_000_000) {
-                    log::info!(
+                    crate::info!(
                         "[timer] d={} passes={} ticks={}",
                         domain_id,
                         passes,
@@ -789,7 +732,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
         // and between interrupts does what every domain core owes: pumping,
         // the rebuild bridge, parking for a reconfigure.
         ExecMode::Irq => {
-            log::info!("[domain] {domain_id} core={core_id} exec=irq");
+            crate::info!("[domain] {domain_id} core={core_id} exec=irq");
             loop {
                 // The trampoline runs in interrupt context.
                 (platform.wait_interrupt)();
@@ -800,7 +743,7 @@ pub fn run(domain_id: usize, platform: &'static Platform) -> ! {
                 let passes = scheduler::pass_count(domain_id);
                 (platform.after_pass)(domain_id, core_id, mode, passes);
                 if passes.is_multiple_of(1_000_000) {
-                    log::info!(
+                    crate::info!(
                         "[irq] d={domain_id} wakes={} irqs={}",
                         passes,
                         irq::dispatch_count(),

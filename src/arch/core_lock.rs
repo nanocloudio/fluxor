@@ -11,7 +11,7 @@
 //! Pure atomics with no architecture in it, so a host test contends for it
 //! from two threads.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 /// The word of an unheld lock.
 const FREE: u32 = 0;

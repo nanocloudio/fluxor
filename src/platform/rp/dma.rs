@@ -77,13 +77,11 @@ pub mod addr {
 /// lets it.
 pub const TREQ_PERMANENT: u8 = 0x3f;
 
-/// The NVIC lines of `DMA_IRQ_0` and `DMA_IRQ_1` (RP2040 datasheet §2.3.2;
-/// RP2350 datasheet §3.2). The kernel takes the first on core 0 and the
-/// second on a second core, for the scan lists.
-#[cfg(feature = "chip-rp2040")]
-pub const IRQ_LINES: [u16; 2] = [11, 12];
-#[cfg(not(feature = "chip-rp2040"))]
-pub const IRQ_LINES: [u16; 2] = [10, 11];
+/// The NVIC lines of `DMA_IRQ_0` and `DMA_IRQ_1`, the silicon's. The kernel
+/// takes the first on core 0 and the second on a second core, for the scan
+/// lists.
+#[cfg(feature = "rp")]
+pub const IRQ_LINES: [u16; 2] = crate::platform::chip::DMA_IRQ_LINES;
 
 /// `STREAM_CTR` within the XIP control block — the count of words the XIP
 /// stream engine has still to deliver. Same offset on both chips; the *base*
@@ -128,7 +126,7 @@ pub const QUIESCE_LIMIT: u32 = 1_000_000;
 #[must_use]
 pub fn quiesce_flash_readers(limit: u32) -> bool {
     use crate::platform::chip::{DMA_BASE, DMA_CHANNELS, DMA_CTRL_BUSY_LSB, XIP_CTRL_BASE};
-    use crate::platform::rp_regs::{read32, wait_until};
+    use crate::platform::rp::regs::{read32, wait_until};
 
     let base = DMA_BASE as usize;
     let busy = 1u32 << DMA_CTRL_BUSY_LSB;
@@ -173,7 +171,7 @@ pub enum DataSize {
 
 /// A channel's `CTRL_TRIG` value, built field by field.
 ///
-/// Every setter goes through [`set_field`](crate::platform::rp_regs::set_field)
+/// Every setter goes through [`set_field`](crate::platform::rp::regs::set_field)
 /// with a generated position, so a field can only ever be written where this
 /// silicon actually has it. Values wider than their field are masked rather
 /// than allowed to spill into a neighbour.
@@ -186,7 +184,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn enable(self, on: bool) -> Self {
         use crate::platform::chip::{DMA_CTRL_EN_LSB, DMA_CTRL_EN_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_EN_LSB,
             DMA_CTRL_EN_WIDTH,
@@ -198,7 +196,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn data_size(self, size: DataSize) -> Self {
         use crate::platform::chip::{DMA_CTRL_DATA_SIZE_LSB, DMA_CTRL_DATA_SIZE_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_DATA_SIZE_LSB,
             DMA_CTRL_DATA_SIZE_WIDTH,
@@ -210,7 +208,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn incr_read(self, on: bool) -> Self {
         use crate::platform::chip::{DMA_CTRL_INCR_READ_LSB, DMA_CTRL_INCR_READ_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_INCR_READ_LSB,
             DMA_CTRL_INCR_READ_WIDTH,
@@ -222,7 +220,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn incr_write(self, on: bool) -> Self {
         use crate::platform::chip::{DMA_CTRL_INCR_WRITE_LSB, DMA_CTRL_INCR_WRITE_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_INCR_WRITE_LSB,
             DMA_CTRL_INCR_WRITE_WIDTH,
@@ -234,7 +232,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn treq_sel(self, dreq: u8) -> Self {
         use crate::platform::chip::{DMA_CTRL_TREQ_SEL_LSB, DMA_CTRL_TREQ_SEL_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_TREQ_SEL_LSB,
             DMA_CTRL_TREQ_SEL_WIDTH,
@@ -247,7 +245,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn chain_to(self, ch: u8) -> Self {
         use crate::platform::chip::{DMA_CTRL_CHAIN_TO_LSB, DMA_CTRL_CHAIN_TO_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_CHAIN_TO_LSB,
             DMA_CTRL_CHAIN_TO_WIDTH,
@@ -264,13 +262,13 @@ impl CtrlTrig {
             DMA_CTRL_RING_SEL_LSB, DMA_CTRL_RING_SEL_WIDTH, DMA_CTRL_RING_SIZE_LSB,
             DMA_CTRL_RING_SIZE_WIDTH,
         };
-        let v = crate::platform::rp_regs::set_field(
+        let v = crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_RING_SIZE_LSB,
             DMA_CTRL_RING_SIZE_WIDTH,
             log2_bytes,
         );
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             v,
             DMA_CTRL_RING_SEL_LSB,
             DMA_CTRL_RING_SEL_WIDTH,
@@ -282,7 +280,7 @@ impl CtrlTrig {
     #[must_use]
     pub const fn irq_quiet(self, on: bool) -> Self {
         use crate::platform::chip::{DMA_CTRL_IRQ_QUIET_LSB, DMA_CTRL_IRQ_QUIET_WIDTH};
-        Self(crate::platform::rp_regs::set_field(
+        Self(crate::platform::rp::regs::set_field(
             self.0,
             DMA_CTRL_IRQ_QUIET_LSB,
             DMA_CTRL_IRQ_QUIET_WIDTH,
@@ -321,7 +319,7 @@ pub const fn trans_count(count: u32) -> u32 {
     #[cfg(not(feature = "chip-rp2040"))]
     {
         use crate::platform::chip::{DMA_TRANS_COUNT_MODE_LSB, DMA_TRANS_COUNT_MODE_WIDTH};
-        crate::platform::rp_regs::set_field(
+        crate::platform::rp::regs::set_field(
             count,
             DMA_TRANS_COUNT_MODE_LSB,
             DMA_TRANS_COUNT_MODE_WIDTH,
@@ -343,7 +341,7 @@ pub const fn trans_count(count: u32) -> u32 {
 #[must_use]
 pub fn abort(ch: u8, limit: u32) -> bool {
     use crate::platform::chip::{DMA_BASE, DMA_CHAN_ABORT_OFFSET};
-    use crate::platform::rp_regs::{read32, wait_until, write32};
+    use crate::platform::rp::regs::{read32, wait_until, write32};
 
     let base = DMA_BASE as usize;
     // SAFETY: caller has checked `ch` against `is_implemented`; the abort

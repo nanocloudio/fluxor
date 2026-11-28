@@ -5,7 +5,7 @@
 // `events` output, so an application that draws its own interface can
 // hit-test a touchscreen or a mouse and scroll with its wheel.
 //
-// The decoding is `fluxor::platform::linux::evdev_pointer`: touch and mouse
+// The decoding is `crate::platform::linux::evdev_pointer`: touch and mouse
 // fold into down, move and up records scaled to the surface, and the wheel
 // into `KIND_WHEEL` records in 1/120 detent. This file reads the device
 // and writes the channel. Records wait in a bounded queue: one the channel
@@ -13,13 +13,24 @@
 // the device is not read, so a slow consumer delays input and loses none.
 // Included into `linux.rs`; shares its imports.
 
-use fluxor::abi::platform::native::linux::linux_pointer as pointer_tags;
-use fluxor::abi::platform::native::linux::linux_pointer::{
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_str;
+use crate::platform::linux::native_params::tlv_u32;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+
+use crate::abi::platform::native::linux::linux_pointer as pointer_tags;
+use crate::abi::platform::native::linux::linux_pointer::{
     TAG_HEIGHT as POINTER_TAG_HEIGHT, TAG_PATH as POINTER_TAG_PATH, TAG_WIDTH as POINTER_TAG_WIDTH,
     TAG_X_MAX as POINTER_TAG_X_MAX, TAG_Y_MAX as POINTER_TAG_Y_MAX,
 };
-use fluxor::platform::linux::evdev_pointer::{EvdevPointer, EVENT_SIZE as EVDEV_EVENT_SIZE};
-use fluxor::platform::linux::input_queue::RecordQueue;
+use crate::platform::linux::evdev_pointer::{EvdevPointer, EVENT_SIZE as EVDEV_EVENT_SIZE};
+use crate::platform::linux::input_queue::RecordQueue;
 
 struct LinuxPointerState {
     fd: i32,
@@ -58,12 +69,12 @@ unsafe extern "C" fn linux_pointer_step(state: *mut u8) -> i32 {
                 };
                 st.fd = fd;
                 if fd < 0 {
-                    log::warn!(
+                    crate::warn!(
                         "[linux_pointer] open '{}' failed: no input this run (attach a device or point `path` at an evdev node or a FIFO)",
                         st.path
                     );
                 } else {
-                    log::info!("[linux_pointer] reading '{}'", st.path);
+                    crate::info!("[linux_pointer] reading '{}'", st.path);
                 }
             }
             Err(_) => st.fd = -1,
@@ -132,8 +143,8 @@ fn build_linux_pointer(module_idx: usize, params: &[u8]) -> Result<Box<LinuxPoin
         rbuf: [0u8; EVDEV_EVENT_SIZE * 64],
         rbuf_len: 0,
     });
-    log::info!("[linux_pointer] surface {width}x{height} (x_max={x_max} y_max={y_max})");
-    log::info!("[inst] module {module_idx} = linux_pointer (native) out_chan={out_chan}");
+    crate::info!("[linux_pointer] surface {width}x{height} (x_max={x_max} y_max={y_max})");
+    crate::info!("[inst] module {module_idx} = linux_pointer (native) out_chan={out_chan}");
     Ok(st)
 }
 

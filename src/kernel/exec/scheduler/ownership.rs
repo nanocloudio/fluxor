@@ -423,9 +423,12 @@ pub fn free_module_state(module_idx: usize) {
     if crate::kernel::ipc::lend::lent_out(module_idx) {
         crate::kernel::ipc::lend::quarantine(module_idx, memory);
     } else {
-        // Elastic-region chunks the module grew into: teardown IS the reclaim
-        // path — release them before the slot is reused.
-        crate::kernel::mem::elastic::reclaim_module(module_idx as ModuleId);
+        // The elastic grants the module took go with it, before the slot is
+        // reused.
+        crate::kernel::mem::arena::STATE.release_owner(
+            crate::kernel::mem::arena::Owner::Module(module_idx as ModuleId),
+            |_, _| {},
+        );
         // SAFETY: the module is unspliced and never stepped again, and no
         // provider holds a borrow of its memory.
         unsafe { memory.release() };

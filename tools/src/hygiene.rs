@@ -1653,16 +1653,11 @@ const RETIRED_WORDS: &[(&str, &str)] = &[
     ("all-builtin", "native-only"),
 ];
 
-/// `tier` in any sense but the USB hub tier: an execution mode is `tick`,
-/// `poll`, `timer` or `irq`, and every other tier the tree once named has a
-/// name of its own (elastic region, trust class, module layer, surface,
-/// custody). The USB hub tier is the USB specification's word and is
-/// allowed in the one file that speaks it; the retired `tier:` key the
+/// `tier`: an execution mode is `tick`, `poll`, `timer` or `irq`, and every
+/// other tier the tree once named has a name of its own (elastic region,
+/// trust class, module layer, surface, custody). The retired `tier:` key the
 /// composer refuses is allowed where it is quoted as a key.
 const TIER_WORDS: &[&str] = &["tier", "tiers", "tiered"];
-
-/// Files that speak the USB hub tier.
-const USB_HUB_TIER_FILES: &[&str] = &["src/kernel/usb/xhci_topology.rs"];
 
 /// The retired `tier` key, quoted where the composer refuses it by name.
 const QUOTED_TIER_KEY: &[&str] = &["`tier`", "\"tier\"", "`tier:`"];
@@ -1716,8 +1711,6 @@ fn scan_retired_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
     }
     let mut out = Vec::new();
     let mut exempt = false;
-    let path = rel.to_string_lossy().replace('\\', "/");
-    let usb_hub = USB_HUB_TIER_FILES.contains(&path.as_str());
     for (i, line) in src.lines().enumerate() {
         if line.contains(VOCABULARY_EXEMPT_END) {
             exempt = false;
@@ -1753,7 +1746,7 @@ fn scan_retired_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
                 "the execution mode (`tick`, `poll`, `timer`, `irq`) or pre-pass; a workload \
                  CREATE's parts are its header and its options",
             );
-        } else if !usb_hub {
+        } else {
             let mut bare = lower.clone();
             for key in QUOTED_TIER_KEY {
                 bare = bare.replace(key, "");
@@ -1848,7 +1841,7 @@ fn call_args(src: &str, open: usize) -> &str {
 /// seen.
 fn scan_descriptor_hygiene(rel: &Path, src: &str) -> Vec<Violation> {
     let p = rel.to_string_lossy().replace('\\', "/");
-    if !(p.starts_with("src/platform/linux/") || p == "src/platform/linux.rs")
+    if !p.starts_with("src/platform/linux/")
         || DESCRIPTOR_HYGIENE_EXEMPT.iter().any(|(f, _)| *f == p)
     {
         return Vec::new();
@@ -2792,11 +2785,6 @@ mod tests {
         assert!(v[1].message.contains("`--emit=firmware`"));
         assert!(v[2].message.contains("`node.img`"));
         assert!(v[4].message.contains("`node_id`"));
-        assert!(scan_retired_vocabulary(
-            Path::new("src/kernel/usb/xhci_topology.rs"),
-            "// five hub tiers\n"
-        )
-        .is_empty());
         let md = "A tenant.\n<!-- vocabulary-exempt-begin: the retired words -->\n| tenant | owner |\n<!-- vocabulary-exempt-end -->\n";
         let v = scan_retired_vocabulary(Path::new("docs/guides/x.md"), md);
         assert_eq!(v.iter().map(|v| v.line).collect::<Vec<_>>(), vec![1]);

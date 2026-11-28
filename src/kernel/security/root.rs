@@ -47,13 +47,13 @@ pub fn signing_root() -> Option<[u8; 32]> {
 /// Say once, at boot, what this kernel verifies.
 pub fn log_signing_root() {
     match signing_root() {
-        Some(k) => log::info!(
+        Some(k) => crate::info!(
             "signing: root {:02x}{:02x}{:02x}{:02x}",
             k[0],
             k[1],
             k[2],
             k[3]
         ),
-        None => log::warn!("signing: no root; modules unverified"),
+        None => crate::warn!("signing: no root; modules unverified"),
     }
 }

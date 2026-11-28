@@ -4,5 +4,6 @@
 
 pub mod crypto;
 pub mod image_signature;
+pub mod rng;
 pub mod root;
 pub mod seal;

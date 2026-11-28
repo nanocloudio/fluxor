@@ -1,14 +1,15 @@
 //! Access probe — the bounds on register access through a `metal_device`
 //! aperture and on the DMA cache-maintenance opcodes, from a PIC module
-//! holding `metal_device` with its `mmio` and `dma` grants, on QEMU virt.
+//! holding `metal_device` with its `mmio` and `dma` grants, on the uefi
+//! runtime under QEMU (aperture 0 is the first memory BAR of the machine's
+//! first PCI device: the boot disk's NVMe controller).
 //!
 //! On its first step it checks, in order (the case number is what a failure
 //! names):
 //!   1. opening an aperture past the machine's last is refused ENOENT, and a
 //!      read through a handle naming none is refused EBADF;
-//!   2. a read of the PL011's PeriphID0 (offset 0x0900_0FE0 in aperture 0,
-//!      the first gigabyte) is served;
-//!   3. an unaligned read (offset 0x0900_0FE1) is refused EFAULT;
+//!   2. a read of aperture 0's first register (offset 0) is served;
+//!   3. an unaligned read (offset 1) is refused EFAULT;
 //!   4. a read past the aperture's end is refused EFAULT;
 //!   5. a cache flush naming no allocation of its own is refused EBADF;
 //!   6. a flush of a streaming DMA buffer it was given is served;
@@ -80,16 +81,16 @@ unsafe fn mmio_read(sys: &SyscallTable, aperture: i32, offset: u32) -> i32 {
 /// The first failing case, or 0 when every case holds.
 unsafe fn run_cases(sys: &SyscallTable) -> u8 {
     let forged = abi::kernel_abi::handle::encode(abi::registry::metal_device::ID, 0, 0x3FFF);
-    if mmio_open(sys, 0xFF) != Err(ENOENT) || mmio_read(sys, forged, 0x0900_0FE0) != EBADF {
+    if mmio_open(sys, 0xFF) != Err(ENOENT) || mmio_read(sys, forged, 0) != EBADF {
         return 1;
     }
     let Ok((ap, len)) = mmio_open(sys, 0) else {
         return 2;
     };
-    if mmio_read(sys, ap, 0x0900_0FE0) != 0 {
+    if mmio_read(sys, ap, 0) != 0 {
         return 2;
     }
-    if mmio_read(sys, ap, 0x0900_0FE1) != EFAULT {
+    if mmio_read(sys, ap, 1) != EFAULT {
         return 3;
     }
     if mmio_read(sys, ap, len) != EFAULT {

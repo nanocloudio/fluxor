@@ -16,7 +16,7 @@
 //! The scheduler checks `EVENT_WAKE_PENDING` and steps only the affected
 //! modules via a wake pass (`pass::run`), providing intra-tick wake response.
 
-use portable_atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
@@ -147,7 +147,8 @@ static PAUSED_MODULES: [AtomicU64; MODULE_MASK_WORDS] =
 static PAUSED_DEFERRED_WAKES: [AtomicU64; MODULE_MASK_WORDS] =
     [const { AtomicU64::new(0) }; MODULE_MASK_WORDS];
 /// Number of currently paused owners — the default-off guard.
-static PAUSED_OWNER_COUNT: portable_atomic::AtomicUsize = portable_atomic::AtomicUsize::new(0);
+static PAUSED_OWNER_COUNT: crate::arch::atomic::AtomicUsize =
+    crate::arch::atomic::AtomicUsize::new(0);
 
 /// Default-off guard: true iff at least one owner is paused. One relaxed
 /// load; every pause-aware check short-circuits on it.

@@ -190,7 +190,7 @@ unsafe extern "C" fn display_capture_step(state: *mut u8) -> i32 {
                 let Some(_) = header.and_then(|h| h.write(head)) else {
                     // Pixels that do not make the frame their extent names
                     // describe nothing a consumer could present.
-                    log::warn!(
+                    crate::warn!(
                         "[display-capture] dropped a {pixel_bytes}-byte frame reported as {}x{}",
                         extent[0],
                         extent[1]

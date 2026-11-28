@@ -96,14 +96,49 @@ struct MemoryToml {
     /// region to the first, and `flash_rp`'s data store serves blocks of it.
     flash_erase_size: Option<String>,
     flash_program_size: Option<String>,
+    /// The bootrom's size, mapped from zero.
+    rom_size: Option<String>,
 }
 
-// Board TOML — the board facts this script generates.
+// Board TOML — the board facts this script generates (`board_generated.rs`).
 #[derive(Deserialize)]
 struct BoardToml {
+    board: BoardMeta,
     platform: Option<BoardPlatform>,
     hardware: Option<BoardHardware>,
     kernel: Option<BoardKernel>,
+    console: Option<BoardConsole>,
+    seal: Option<BoardSeal>,
+}
+
+/// `[seal]`: what the image does about the board's sealing key.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardSeal {
+    /// A provisioning image: a blank OTP seal page gets a fresh key and its
+    /// permanent lock at first use. Irreversible per board; a runtime image
+    /// only reads the key.
+    provision_otp: bool,
+}
+
+/// `[board]`: which die (or host runtime) the board stands on.
+#[derive(Deserialize)]
+struct BoardMeta {
+    silicon: Option<String>,
+    host: Option<String>,
+}
+
+/// `[console]` in a board TOML: the board's console and what it admits.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardConsole {
+    /// `"open"`: a host's reset-interface request reboots the board (into
+    /// BOOTSEL or to flash) with no further check, the development posture
+    /// picotool needs. `"closed"`, or absent: such a request is refused.
+    bootsel_reset: Option<String>,
+    /// The console UART's register block, where the board wires one the
+    /// kernel drives (the Pi 5's RP1 UART0).
+    uart_base: Option<String>,
 }
 
 /// `[kernel]` in a board TOML: kernel behaviour the board fixes.
@@ -111,6 +146,54 @@ struct BoardToml {
 #[serde(deny_unknown_fields)]
 struct BoardKernel {
     tick: Option<BoardTick>,
+    /// The step deadline on this machine, where it differs from its
+    /// target's (an emulator runs guest code an order of magnitude slower
+    /// than the silicon the target's figure is sized for).
+    step_deadline_us: Option<u32>,
+    memory: Option<BoardKernelMemory>,
+    mmio: Option<BoardKernelMmio>,
+    thermal: Option<BoardThermal>,
+}
+
+/// `[kernel.memory]`: where the board's firmware loads the kernel and which
+/// DRAM the kernel may take, as a bcm2712 board's firmware leaves it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardKernelMemory {
+    /// The link and load address of the kernel image.
+    ram_origin: String,
+    /// Where the kernel's own RAM (image, `.bss`, stack) must end.
+    ram_ceiling: String,
+    /// The lowest address the DRAM zone may start at.
+    zone_floor: String,
+    /// One past the highest address the boot tables map as DRAM.
+    dram_top: String,
+    /// The zone, and the DRAM gigabytes, of the fixed map a boot falls back
+    /// to when the device tree cannot be read.
+    fixed_zone: [String; 2],
+    fixed_dram_gbs: [u32; 2],
+}
+
+/// `[kernel.mmio]`: the gigabytes of device address space the board puts
+/// behind the kernel.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardKernelMmio {
+    /// Gigabytes the kernel reaches at EL1 while an isolated module's table
+    /// is installed.
+    kernel_gb: Vec<u32>,
+    /// The device apertures (`[first, end)` gigabytes) the boot tables map.
+    device_aperture_gbs: Vec<[u32; 2]>,
+}
+
+/// `[kernel.thermal]`: the board's cooling at boot.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardThermal {
+    /// `"full"`: the active cooler runs at full duty from boot, so a
+    /// sustained load is not confounded by thermal throttling. `"off"`, or
+    /// absent: the kernel leaves the cooler as the firmware left it.
+    fan: String,
 }
 
 /// `[kernel.tick]`: the bcm2712 tick's optional wake mechanisms, both off
@@ -133,6 +216,15 @@ struct BoardHardware {
     xosc: Option<BoardXosc>,
     console_uart: Option<BoardConsoleUart>,
     flash: Option<BoardFlash>,
+    clock: Option<BoardClock>,
+}
+
+/// `[hardware.clock]`: the system clock the board runs its die at, within
+/// the range the silicon admits (`sys_hz` up to `overclock_sys_hz`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoardClock {
+    sys_hz: u32,
 }
 
 /// The flash a board fits: the die has none of its own, and boards over one
@@ -201,6 +293,7 @@ struct PeripheralConfig {
     resets_base: Option<String>,
     resets_usbctrl_bit: Option<u32>,
     irq_count: Option<u32>,
+    dma_irq_lines: Option<[u16; 2]>,
     resets_release_mask: Option<String>,
     resets_required_mask: Option<String>,
     resets_pll_sys_bit: Option<u32>,
@@ -244,6 +337,10 @@ struct KernelConfig {
     sys_hz: u32,
     overclock_sys_hz: Option<u32>,
     usb_hz: u32,
+    /// The fastest system clock the default core voltage supports.
+    default_voltage_max_hz: u32,
+    /// Watchdog counter ticks per microsecond of timeout.
+    watchdog_ticks_per_us: u32,
     timers: TimerLedger,
     flash_erase_block_size: String,
     flash_erase_cmd: String,
@@ -419,18 +516,6 @@ fn generate_chip_rs(
     );
     emit_const(
         &mut g,
-        "STATE_ARENA_SIZE",
-        "usize",
-        &format!("{}", k.state_arena_kb * 1024),
-    );
-    emit_const(
-        &mut g,
-        "BUFFER_ARENA_SIZE",
-        "usize",
-        &format!("{}", k.buffer_arena_kb * 1024),
-    );
-    emit_const(
-        &mut g,
         "MAX_MODULE_CONFIG_SIZE",
         "usize",
         &format!("{}", k.config_buffer_kb * 1024),
@@ -473,47 +558,35 @@ fn generate_chip_rs(
         &format!("{reserve}"),
     );
 
-    // Clock profile. SYS_CLK_HZ is the production system clock; the
-    // `rp-overclock` feature substitutes the silicon's declared
-    // non-production profile, and a silicon that declares none cannot
-    // be overclocked by a feature flag alone.
-    // Build scripts see features through CARGO_FEATURE_*, never `cfg!`
-    // — `cfg!` here would report the build script's own cfg and silently
-    // evaluate false for every consumer.
-    let overclock = std::env::var_os("CARGO_FEATURE_RP_OVERCLOCK").is_some();
-    let sys_hz = if overclock {
-        k.overclock_sys_hz.unwrap_or_else(|| {
-            panic!(
-                "rp-overclock is enabled but this silicon declares no \
-                 overclock_sys_hz — an overclock has to be a published \
-                 fact, not an implied one"
-            )
-        })
-    } else {
-        k.sys_hz
-    };
-
-    // Range checks: a clock fact that is out of range should fail the
-    // build that declared it, not the silicon that runs it.
-    assert!(
-        (1_000_000..=400_000_000).contains(&sys_hz),
-        "sys clock {sys_hz} Hz is outside any plausible RP range"
-    );
     assert_eq!(
         k.usb_hz, 48_000_000,
         "USB requires exactly 48 MHz; this silicon declares {} Hz",
         k.usb_hz
     );
-    if let Some(oc) = k.overclock_sys_hz {
-        assert!(
-            oc > k.sys_hz,
-            "overclock_sys_hz ({oc}) must exceed the production sys_hz ({})",
-            k.sys_hz
-        );
-    }
-
-    emit_const(&mut g, "SYS_CLK_HZ", "u32", &format!("{sys_hz}"));
     emit_const(&mut g, "USB_CLK_HZ", "u32", &format!("{}", k.usb_hz));
+    assert!(
+        k.default_voltage_max_hz >= k.sys_hz,
+        "default_voltage_max_hz ({}) is below the production sys_hz ({})",
+        k.default_voltage_max_hz,
+        k.sys_hz
+    );
+    emit_const(
+        &mut g,
+        "DEFAULT_VOLTAGE_MAX_HZ",
+        "u32",
+        &format!("{}", k.default_voltage_max_hz),
+    );
+    assert!(
+        matches!(k.watchdog_ticks_per_us, 1 | 2),
+        "watchdog_ticks_per_us {} is not an RP watchdog's",
+        k.watchdog_ticks_per_us
+    );
+    emit_const(
+        &mut g,
+        "WATCHDOG_TICKS_PER_US",
+        "u32",
+        &format!("{}", k.watchdog_ticks_per_us),
+    );
 
     // ── Timer ownership ledger ───────────────────────────────────────
     // The build rejects overlap. An alarm with two owners is a fault that
@@ -757,66 +830,6 @@ fn generate_chip_rs(
         );
     }
 
-    // The crystal is a BOARD fact: the die takes whatever crystal the board
-    // fits, and two boards over one silicon can differ. Resolved from the
-    // active board TOML when one is named.
-    //
-    // Absent a board (a plain `cargo build`, or clippy), this falls back to
-    // the 12 MHz every RP board in this tree fits. That is a convenience for
-    // tooling, not a silicon fact — a firmware build always names its board,
-    // because tools/firmware.sh exports it.
-    const FALLBACK_XOSC_HZ: u32 = 12_000_000;
-    let xosc_hz = std::env::var("FLUXOR_BOARD")
-        .ok()
-        .and_then(|board| {
-            let path = format!("targets/boards/{board}.toml");
-            println!("cargo:rerun-if-changed={path}");
-            let text = fs::read_to_string(&path).ok()?;
-            let parsed: BoardToml = toml::from_str(&text).ok()?;
-            parsed.hardware?.xosc.map(|x| x.hz)
-        })
-        .unwrap_or(FALLBACK_XOSC_HZ);
-    assert!(
-        (1_000_000..=50_000_000).contains(&xosc_hz),
-        "xosc {xosc_hz} Hz is not a plausible RP crystal"
-    );
-    emit_const(&mut g, "XOSC_HZ", "u32", &format!("{xosc_hz}"));
-
-    // Which header pins carry the fallback console is board wiring, not
-    // silicon. Absent when a board has no such header, so a build for one
-    // cannot quietly drive two arbitrary pins.
-    let console = std::env::var("FLUXOR_BOARD").ok().and_then(|board| {
-        let text = fs::read_to_string(format!("targets/boards/{board}.toml")).ok()?;
-        toml::from_str::<BoardToml>(&text)
-            .ok()?
-            .hardware?
-            .console_uart
-    });
-    if let Some(c) = console {
-        emit_const(
-            &mut g,
-            "CONSOLE_UART_TX_PIN",
-            "u8",
-            &format!("{}", c.tx_pin),
-        );
-        emit_const(
-            &mut g,
-            "CONSOLE_UART_RX_PIN",
-            "u8",
-            &format!("{}", c.rx_pin),
-        );
-        assert!(
-            (300..=4_000_000).contains(&c.baud),
-            "console baud {} is outside any plausible range",
-            c.baud
-        );
-        emit_const(&mut g, "CONSOLE_UART_BAUD", "u32", &format!("{}", c.baud));
-        // The consts above exist only on this path, so the code that reads
-        // them must be gated on the same condition rather than on the RP
-        // feature — a silicon-level build has no board and no header.
-        println!("cargo:rustc-cfg=console_uart");
-    }
-    println!("cargo:rerun-if-env-changed=FLUXOR_BOARD");
     // A label for the built image, surfaced by the RP runtime's USB
     // report. Flashing is manual; without it, a drag-and-drop that did not
     // take is indistinguishable from a change that did not work.
@@ -876,6 +889,19 @@ fn generate_chip_rs(
         "irq_count {irqs} is outside the NVIC range architected for {target}"
     );
     emit_const(&mut g, "IRQ_COUNT", "usize", &format!("{irqs}"));
+    let dma_lines = p
+        .dma_irq_lines
+        .unwrap_or_else(|| panic!("[peripherals] dma_irq_lines is required"));
+    assert!(
+        dma_lines.iter().all(|&l| u32::from(l) < irqs),
+        "dma_irq_lines {dma_lines:?} lie past irq_count {irqs}"
+    );
+    emit_const(
+        &mut g,
+        "DMA_IRQ_LINES",
+        "[u16; 2]",
+        &format!("{dma_lines:?}"),
+    );
 
     let release = p
         .resets_release_mask
@@ -1310,10 +1336,28 @@ fn main() {
         println!("cargo:rustc-cfg=armv6m");
     }
 
+    let target_toml = match platform {
+        Platform::HostLinux => "targets/host/linux.toml",
+        Platform::HostWasm => "targets/host/wasm.toml",
+        Platform::HostUefi => "targets/host/uefi.toml",
+        Platform::Bcm2712 => "targets/silicon/bcm2712.toml",
+        Platform::Rp2040 => "targets/silicon/rp2040.toml",
+        Platform::Rp2350 => "targets/silicon/rp2350.toml",
+    };
+    emit_log_level(out, target_toml);
+    emit_clock(out, target_toml);
+    emit_capacity(
+        out,
+        target_toml,
+        match platform {
+            Platform::Bcm2712 => BCM2712_DMA_KEYS,
+            _ => &[],
+        },
+    );
+
     match platform {
-        // Hosted targets: kernel capacity comes from `kernel::config` (per
-        // platform, selected by the platform feature). No linker script, no
-        // chip_generated.rs.
+        // Hosted targets: no linker script, no chip_generated.rs; their
+        // arena sizes are `capacity_generated.rs`, above.
         Platform::HostLinux => {
             emit_smp(out, "targets/host/linux.toml");
         }
@@ -1322,15 +1366,165 @@ fn main() {
         }
         Platform::HostUefi => {
             emit_smp(out, "targets/host/uefi.toml");
-            emit_uefi(out)
+            emit_uefi(out);
+            emit_uefi_board(out)
         }
         Platform::Bcm2712 => {
             emit_smp(out, "targets/silicon/bcm2712.toml");
             emit_bcm2712(out)
         }
-        Platform::Rp2040 => emit_rp(out, Rp::Rp2040),
+        Platform::Rp2040 => {
+            emit_boot2(out);
+            emit_rp(out, Rp::Rp2040)
+        }
         Platform::Rp2350 => emit_rp(out, Rp::Rp2350),
     }
+}
+
+/// The `[kernel]` capacity keys every target's TOML states, each in KiB, and
+/// the constant each becomes: the arenas the zone's split places at the
+/// plan's ceilings (`kernel::mem::zone`), whose defaults these are.
+const ARENA_KEYS: &[(&str, &str)] = &[
+    ("state_arena_kb", "STATE_ARENA_SIZE"),
+    ("buffer_arena_kb", "BUFFER_ARENA_SIZE"),
+    ("elastic_region_kb", "ELASTIC_REGION_SIZE"),
+    ("code_region_kb", "CODE_REGION_SIZE"),
+];
+
+/// The bcm2712 DMA arenas: `.bss` statics their physical placement fixes
+/// (under 4 GiB with identity bus addressing, each 2 MB block flipped
+/// non-cacheable by the boot tables or left cacheable), sized here.
+const BCM2712_DMA_KEYS: &[(&str, &str)] = &[
+    ("dma_arena_kb", "DMA_ARENA_SIZE"),
+    ("pcie1_dma_arena_kb", "PCIE1_DMA_ARENA_SIZE"),
+    ("pcie1_stream_arena_kb", "PCIE1_STREAM_ARENA_SIZE"),
+];
+
+/// `[kernel]` arena sizes of `toml_path` as `capacity_generated.rs`
+/// (`platform::chip` includes it, `kernel::config` reads it): `ARENA_KEYS`
+/// on every target, and `extra` beside them. A key the TOML lacks fails the
+/// build: a capacity has one source, and it is that file.
+fn emit_capacity(out: &Path, toml_path: &str, extra: &[(&str, &str)]) {
+    println!("cargo:rerun-if-changed={toml_path}");
+    let text = fs::read_to_string(toml_path).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let kernel = doc
+        .get("kernel")
+        .unwrap_or_else(|| panic!("{toml_path}: no [kernel] section"));
+    let mut g = format!("// Generated by build.rs from {toml_path} [kernel] — do not edit\n\n");
+    for (key, konst) in ARENA_KEYS.iter().chain(extra) {
+        let kb = kernel
+            .get(*key)
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or_else(|| panic!("{toml_path}: [kernel] {key} (KiB) is required"));
+        emit_const(&mut g, konst, "usize", &format!("{}", kb * 1024));
+    }
+    fs::write(out.join("capacity_generated.rs"), g).unwrap();
+}
+
+/// `[clock]` of `toml_path` as `clock_generated.rs` (every platform's `chip`
+/// includes it): the drift the wall clock admits and the monotonic clock's
+/// read granularity.
+fn emit_clock(out: &Path, toml_path: &str) {
+    println!("cargo:rerun-if-changed={toml_path}");
+    let text = fs::read_to_string(toml_path).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let clock = doc
+        .get("clock")
+        .unwrap_or_else(|| panic!("{toml_path}: no [clock] section"));
+    let int = |key: &str| {
+        clock
+            .get(key)
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                panic!("{toml_path}: [clock] {key} (a positive integer) is required")
+            })
+    };
+    let drift = int("drift_ppm");
+    let granularity = int("tick_granularity_ns");
+    assert!(
+        drift <= 10_000,
+        "{toml_path}: [clock] drift_ppm {drift} is no oscillator that keeps a schedule"
+    );
+    let mut g = format!("// Generated by build.rs from {toml_path} [clock] — do not edit\n\n");
+    emit_const(&mut g, "CLOCK_DRIFT_PPM", "u64", &drift.to_string());
+    emit_const(
+        &mut g,
+        "TICK_GRANULARITY_NS",
+        "u32",
+        &granularity.to_string(),
+    );
+    emit_const(
+        &mut g,
+        "TICK_COARSENED",
+        "bool",
+        if granularity > 1_000 { "true" } else { "false" },
+    );
+    fs::write(out.join("clock_generated.rs"), g).unwrap();
+}
+
+/// `[kernel] log_level` of `toml_path` as `log_level.rs`: the compile-time
+/// floor of the kernel's log facade. A record below it compiles to nothing.
+fn emit_log_level(out: &Path, toml_path: &str) {
+    println!("cargo:rerun-if-changed={toml_path}");
+    let text = fs::read_to_string(toml_path).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
+    let level = doc
+        .get("kernel")
+        .and_then(|k| k.get("log_level"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("{toml_path}: [kernel] log_level is required"));
+    let variant = match level {
+        "error" => "Error",
+        "warn" => "Warn",
+        "info" => "Info",
+        "debug" => "Debug",
+        "trace" => "Trace",
+        other => {
+            panic!("{toml_path}: [kernel] log_level {other:?} is not error|warn|info|debug|trace")
+        }
+    };
+    fs::write(out.join("log_level.rs"), format!("Level::{variant}\n")).unwrap();
+}
+
+/// The RP2040 bootrom's CRC over boot2: CRC-32/MPEG-2 (polynomial
+/// `0x04C11DB7`, initial `0xFFFF_FFFF`, no reflection, no final xor).
+/// `tools/img/verify_firmware_image.py` computes it independently over the
+/// linked image.
+fn boot2_crc(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// `boot2.rs`: the 252-byte second-stage bootloader the RP2040 bootrom runs
+/// (`firmware/boot2_w25q080.bin`, the W25Q080 the Pico family fits) with the
+/// bootrom's checksum appended, as `BOOT2: [u8; 256]`.
+fn emit_boot2(out: &Path) {
+    const BLOB: &str = "firmware/boot2_w25q080.bin";
+    println!("cargo:rerun-if-changed={BLOB}");
+    let code = fs::read(BLOB).unwrap_or_else(|e| panic!("{BLOB}: {e}"));
+    assert!(
+        code.len() == 252,
+        "{BLOB}: boot2 is 252 bytes, found {}",
+        code.len()
+    );
+    let mut image = code;
+    image.extend_from_slice(&boot2_crc(&image).to_le_bytes());
+    let bytes: Vec<String> = image.iter().map(|b| format!("0x{b:02x}")).collect();
+    fs::write(out.join("boot2.rs"), format!("[{}]\n", bytes.join(", "))).unwrap();
 }
 
 /// `[smp]` of `toml_path` as `smp_generated.rs`: the cores that run a domain
@@ -1423,87 +1617,313 @@ fn emit_uefi(out: &Path) {
     fs::write(out.join("isolation_generated.rs"), generated).unwrap();
 }
 
+/// The board the firmware build names (`FLUXOR_BOARD`, which
+/// `tools/firmware.sh` exports), when it names one with a board file, checked
+/// against the platform being built: a board stands on exactly one die or
+/// host runtime, and an image built for another would carry its facts.
+fn active_board(platform_id: &str) -> Option<(String, BoardToml)> {
+    println!("cargo:rerun-if-env-changed=FLUXOR_BOARD");
+    let id = env::var("FLUXOR_BOARD").ok()?;
+    let path = format!("targets/boards/{id}.toml");
+    // A build of a host target names the host itself (`tools/firmware.sh
+    // uefi`): that is no board, and the host file's facts stand.
+    if id == platform_id && Path::new(&format!("targets/host/{id}.toml")).is_file() {
+        return None;
+    }
+    println!("cargo:rerun-if-changed={path}");
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("FLUXOR_BOARD={id} names no readable board file {path}: {e}"));
+    let board: BoardToml = toml::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let stands_on = board
+        .board
+        .silicon
+        .as_deref()
+        .or(board.board.host.as_deref())
+        .unwrap_or_else(|| panic!("{path}: [board] names neither silicon nor host"));
+    assert!(
+        stands_on == platform_id,
+        "{path}: the board stands on {stands_on:?}, and this build is {platform_id:?}"
+    );
+    Some((path, board))
+}
+
+/// The `[kernel] step_deadline_us` of the target TOML, or of the board where
+/// it states its own.
+fn step_deadline_us(target_toml: &str, board: Option<&BoardToml>) -> u32 {
+    let text = fs::read_to_string(target_toml).unwrap_or_else(|e| panic!("{target_toml}: {e}"));
+    let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{target_toml}: {e}"));
+    let target = doc
+        .get("kernel")
+        .and_then(|k| k.get("step_deadline_us"))
+        .and_then(toml::Value::as_integer)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| panic!("{target_toml}: [kernel] step_deadline_us is required"));
+    let us = board
+        .and_then(|b| b.kernel.as_ref())
+        .and_then(|k| k.step_deadline_us)
+        .unwrap_or(target);
+    assert!(
+        (100..=1_000_000).contains(&us),
+        "step deadline {us} us is outside any plausible range"
+    );
+    us
+}
+
+fn emit_uefi_board(out: &Path) {
+    let board = active_board("uefi");
+    let mut g = String::from(
+        "// Generated by build.rs from targets/host/uefi.toml and the active board TOML — do not edit\n\n",
+    );
+    let deadline = step_deadline_us("targets/host/uefi.toml", board.as_ref().map(|(_, b)| b));
+    emit_const(&mut g, "STEP_DEADLINE_US", "u32", &format!("{deadline}"));
+    fs::write(out.join("board_generated.rs"), g).unwrap();
+}
+
+/// A `0x…` address of a board or silicon TOML, as a `u64`.
+fn parse_addr(s: &str) -> u64 {
+    let s = s.trim();
+    let hex = s
+        .strip_prefix("0x")
+        .unwrap_or_else(|| panic!("{s:?} is not a 0x address"));
+    u64::from_str_radix(&hex.replace('_', ""), 16).unwrap_or_else(|e| panic!("{s:?}: {e}"))
+}
+
+/// `[interrupts]` and `[soc]` of the bcm2712 silicon TOML: where the die
+/// puts the blocks the kernel drives.
+#[derive(Deserialize)]
+struct Bcm2712Silicon {
+    interrupts: Bcm2712Interrupts,
+    soc: std::collections::BTreeMap<String, String>,
+    isolation: Option<IsolationToml>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bcm2712Interrupts {
+    gicd: String,
+    gicc: String,
+    timer_ppi: u32,
+    /// `"physical"` or `"virtual"`: which generic-timer counter the tick runs on.
+    timer_counter: String,
+    /// `"smc"` or `"hvc"`: how PSCI is reached.
+    psci_conduit: String,
+    /// Where in MPIDR the cores differ.
+    mpidr_core_shift: u32,
+}
+
+/// The `[soc]` blocks the bcm2712 kernel drives, and the constant each becomes.
+const BCM2712_SOC_KEYS: &[(&str, &str)] = &[
+    ("debug_uart", "DEBUG_UART_BASE"),
+    ("avs_temp_status", "AVS_TEMP_STATUS"),
+    ("vc_mbox", "VC_MBOX_BASE"),
+    ("rng200", "RNG200_BASE"),
+    ("dma40", "DMA40_BASE"),
+];
+
 fn emit_bcm2712(out: &Path) {
-    // BCM2712: single linker script with board-dependent RAM origin —
-    // real Pi 5 (board-pi5) vs QEMU virt — via --defsym. Kernel capacity
-    // comes from `kernel::config::profile_bcm2712`;
-    // `targets/silicon/bcm2712.toml` restates the state arena for the graph
-    // builder and otherwise carries non-capacity metadata.
-    let is_pi5 = env::var("CARGO_FEATURE_BOARD_PI5").is_ok();
-    let ram_origin = if is_pi5 { "0x80000" } else { "0x40080000" };
+    const SILICON: &str = "targets/silicon/bcm2712.toml";
+    // The machine class is one board family: every bcm2712 image is built for
+    // a board, whose firmware fixes where the image loads and what memory it
+    // may take.
+    let (board_path, board) = active_board("bcm2712").unwrap_or_else(|| {
+        panic!(
+            "chip-bcm2712 builds for a board: name it with FLUXOR_BOARD \
+             (tools/firmware.sh <board>, e.g. pi5)"
+        )
+    });
+    let kernel = board
+        .kernel
+        .as_ref()
+        .unwrap_or_else(|| panic!("{board_path}: no [kernel] section"));
+    let mem = kernel
+        .memory
+        .as_ref()
+        .unwrap_or_else(|| panic!("{board_path}: [kernel.memory] is required on bcm2712"));
+    let mmio = kernel
+        .mmio
+        .as_ref()
+        .unwrap_or_else(|| panic!("{board_path}: [kernel.mmio] is required on bcm2712"));
+
+    // The link script places the image at the board's load address and
+    // asserts it ends below the board's ceiling.
     File::create(out.join("memory-bcm2712.x"))
         .unwrap()
         .write_all(include_bytes!("linker/memory-bcm2712.x"))
         .unwrap();
     println!("cargo:rustc-link-arg=-T{}/memory-bcm2712.x", out.display());
-    println!("cargo:rustc-link-arg=--defsym=RAM_ORIGIN={ram_origin}");
-    // Where the kernel's own RAM (image, .bss, stack) must end — asserted by
-    // the linker script. On the Pi 5 the firmware places the DTB and
-    // initramfs near 0x2E00_0000, and a boot that writes over them never
-    // comes up; on QEMU virt the DRAM zone the tables and the state arena
-    // share starts at 2 GB (`platform/bcm2712/memmap.rs`).
-    let ram_ceiling = if is_pi5 { "0x2E000000" } else { "0x80000000" };
-    println!("cargo:rustc-link-arg=--defsym=RAM_CEILING={ram_ceiling}");
+    println!(
+        "cargo:rustc-link-arg=--defsym=RAM_ORIGIN={:#x}",
+        parse_addr(&mem.ram_origin)
+    );
+    println!(
+        "cargo:rustc-link-arg=--defsym=RAM_CEILING={:#x}",
+        parse_addr(&mem.ram_ceiling)
+    );
     println!("cargo:rerun-if-changed=linker/memory-bcm2712.x");
-    println!("cargo:rerun-if-changed=targets/silicon/bcm2712.toml");
+    println!("cargo:rerun-if-changed={SILICON}");
 
-    // PCIe device topology is a board fact: generate the alias table from the
-    // active board TOML (Pi 5 has the NVMe/RP1 topology; QEMU virt declares
-    // none). `src/platform/bcm2712/pcie_aliases.rs` includes the result.
-    // The board is the one the firmware build names (`FLUXOR_BOARD`), when
-    // it is a bcm2712 board; a build that names none is the Pi 5 or QEMU
-    // virt by its cargo feature.
-    let named = env::var("FLUXOR_BOARD")
-        .ok()
-        .map(|b| format!("targets/boards/{b}.toml"))
-        .filter(|path| {
-            fs::read_to_string(path)
-                .ok()
-                .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
-                .and_then(|v| v.get("board")?.get("silicon")?.as_str().map(str::to_owned))
-                .is_some_and(|s| s == "bcm2712")
-        });
-    let board_toml = named.unwrap_or_else(|| {
-        if is_pi5 {
-            "targets/boards/pi5.toml".to_owned()
-        } else {
-            "targets/boards/qemu-virt.toml".to_owned()
-        }
-    });
-    let board_toml = board_toml.as_str();
-    emit_board_pcie_aliases(out, board_toml);
-    emit_board_tick(out, board_toml);
-    println!("cargo:rerun-if-changed={board_toml}");
-    println!("cargo:rerun-if-env-changed=FLUXOR_BOARD");
+    let mut g =
+        format!("// Generated by build.rs from {board_path} and {SILICON} — do not edit\n\n");
+    let deadline = step_deadline_us(SILICON, Some(&board));
+    emit_const(&mut g, "STEP_DEADLINE_US", "u32", &format!("{deadline}"));
+    let zone = (
+        parse_addr(&mem.fixed_zone[0]),
+        parse_addr(&mem.fixed_zone[1]),
+    );
+    let (floor, top) = (parse_addr(&mem.zone_floor), parse_addr(&mem.dram_top));
+    assert!(
+        parse_addr(&mem.ram_ceiling) <= floor
+            && floor <= zone.0
+            && zone.0 < zone.1
+            && zone.1 <= top,
+        "{board_path}: [kernel.memory] wants ram_ceiling <= zone_floor <= fixed_zone < dram_top"
+    );
+    emit_const(&mut g, "ZONE_FLOOR", "u64", &format!("{floor:#x}"));
+    emit_const(&mut g, "DRAM_TOP", "u64", &format!("{top:#x}"));
+    emit_const(
+        &mut g,
+        "FIXED_ZONE",
+        "(u64, u64)",
+        &format!("({:#x}, {:#x})", zone.0, zone.1),
+    );
+    let gbs = mem.fixed_dram_gbs;
+    assert!(
+        gbs[0] < gbs[1],
+        "{board_path}: [kernel.memory] fixed_dram_gbs is empty"
+    );
+    emit_const(
+        &mut g,
+        "FIXED_DRAM_GBS",
+        "(usize, usize)",
+        &format!("({}, {})", gbs[0], gbs[1]),
+    );
+    emit_const(
+        &mut g,
+        "KERNEL_MMIO_GB",
+        "&[usize]",
+        &format!("&{:?}", mmio.kernel_gb),
+    );
+    let apertures: Vec<String> = mmio
+        .device_aperture_gbs
+        .iter()
+        .map(|[a, b]| {
+            assert!(a < b, "{board_path}: empty device aperture [{a}, {b})");
+            format!("({a}, {b})")
+        })
+        .collect();
+    emit_const(
+        &mut g,
+        "DEVICE_APERTURE_GBS",
+        "&[(usize, usize)]",
+        &format!("&[{}]", apertures.join(", ")),
+    );
+    let uart = board
+        .console
+        .as_ref()
+        .and_then(|c| c.uart_base.as_deref())
+        .unwrap_or_else(|| panic!("{board_path}: [console] uart_base is required on bcm2712"));
+    emit_const(
+        &mut g,
+        "UART_BASE",
+        "usize",
+        &format!("{:#x}", parse_addr(uart)),
+    );
+    let tick = kernel.tick.as_ref();
+    emit_const(
+        &mut g,
+        "WAKE_DOORBELL",
+        "bool",
+        &format!("{}", tick.is_some_and(|t| t.wake_doorbell)),
+    );
+    emit_const(
+        &mut g,
+        "ABSOLUTE_REARM",
+        "bool",
+        &format!("{}", tick.is_some_and(|t| t.absolute_rearm)),
+    );
+    let fan_full = match kernel.thermal.as_ref().map(|t| t.fan.as_str()) {
+        None | Some("off") => false,
+        Some("full") => true,
+        Some(other) => panic!("{board_path}: [kernel.thermal] fan {other:?} is not full|off"),
+    };
+    emit_const(&mut g, "FAN_FULL", "bool", &format!("{fan_full}"));
+    fs::write(out.join("board_generated.rs"), g).unwrap();
+
+    // PCIe device topology is a board fact too: the alias table
+    // `src/platform/bcm2712/pcie_aliases.rs` includes.
+    emit_board_pcie_aliases(out, &board_path);
+
+    // The die's own facts.
+    let silicon: Bcm2712Silicon =
+        toml::from_str(&fs::read_to_string(SILICON).expect(SILICON)).expect("bcm2712.toml parses");
+    let i = &silicon.interrupts;
+    let mut c = format!("// Generated by build.rs from {SILICON} — do not edit\n\n");
+    emit_const(
+        &mut c,
+        "GICD_BASE",
+        "usize",
+        &format!("{:#x}", parse_addr(&i.gicd)),
+    );
+    emit_const(
+        &mut c,
+        "GICC_BASE",
+        "usize",
+        &format!("{:#x}", parse_addr(&i.gicc)),
+    );
+    assert!(
+        (16..32).contains(&i.timer_ppi),
+        "{SILICON}: timer_ppi {} is not a PPI",
+        i.timer_ppi
+    );
+    emit_const(&mut c, "TIMER_PPI", "u32", &format!("{}", i.timer_ppi));
+    let counter = match i.timer_counter.as_str() {
+        "physical" => "crate::arch::aarch64::timer::Counter::Physical",
+        "virtual" => "crate::arch::aarch64::timer::Counter::Virtual",
+        other => panic!("{SILICON}: timer_counter {other:?} is not physical|virtual"),
+    };
+    emit_const(
+        &mut c,
+        "TIMER_COUNTER",
+        "crate::arch::aarch64::timer::Counter",
+        counter,
+    );
+    let conduit = match i.psci_conduit.as_str() {
+        "smc" => "crate::arch::aarch64::psci::Conduit::Smc",
+        "hvc" => "crate::arch::aarch64::psci::Conduit::Hvc",
+        other => panic!("{SILICON}: psci_conduit {other:?} is not smc|hvc"),
+    };
+    emit_const(
+        &mut c,
+        "PSCI_CONDUIT",
+        "crate::arch::aarch64::psci::Conduit",
+        conduit,
+    );
+    assert!(
+        matches!(i.mpidr_core_shift, 0 | 8 | 16),
+        "{SILICON}: mpidr_core_shift {} is not an affinity field",
+        i.mpidr_core_shift
+    );
+    emit_const(
+        &mut c,
+        "MPIDR_CORE_SHIFT",
+        "u32",
+        &format!("{}", i.mpidr_core_shift),
+    );
+    for (key, konst) in BCM2712_SOC_KEYS {
+        let v = silicon
+            .soc
+            .get(*key)
+            .unwrap_or_else(|| panic!("{SILICON}: [soc] {key} is required"));
+        emit_const(&mut c, konst, "usize", &format!("{:#x}", parse_addr(v)));
+    }
+    fs::write(out.join("chip_generated.rs"), c).unwrap();
 
     // The isolation facts the MMU backend compiles against: the blocks a
     // device window may be granted in. `src/arch/aarch64/isolation.rs`
     // includes the result.
-    #[derive(Deserialize)]
-    struct IsolationOnly {
-        isolation: Option<IsolationToml>,
-    }
-    let silicon: IsolationOnly = toml::from_str(
-        &fs::read_to_string("targets/silicon/bcm2712.toml").expect("targets/silicon/bcm2712.toml"),
-    )
-    .expect("targets/silicon/bcm2712.toml parses");
     let mut generated = String::new();
     emit_device_ranges(&mut generated, silicon.isolation.as_ref());
     fs::write(out.join("isolation_generated.rs"), generated).unwrap();
-}
-
-/// `[kernel.tick]` of the board TOML as consts the bcm2712 boot applies.
-fn emit_board_tick(out: &Path, board_toml: &str) {
-    let text = fs::read_to_string(board_toml).unwrap_or_else(|e| panic!("{board_toml}: {e}"));
-    let board: BoardToml = toml::from_str(&text).unwrap_or_else(|e| panic!("{board_toml}: {e}"));
-    let tick = board.kernel.and_then(|k| k.tick).unwrap_or_default();
-    let g = format!(
-        "// Auto-generated by build.rs from the active board TOML [kernel.tick] — do not edit.\n\
-         pub const WAKE_DOORBELL: bool = {};\n\
-         pub const ABSOLUTE_REARM: bool = {};\n",
-        tick.wake_doorbell, tick.absolute_rearm
-    );
-    fs::write(out.join("board_tick.rs"), g).unwrap();
 }
 
 fn emit_board_pcie_aliases(out: &Path, board_toml: &str) {
@@ -1537,6 +1957,123 @@ fn emit_board_pcie_aliases(out: &Path, board_toml: &str) {
         .unwrap()
         .write_all(g.as_bytes())
         .unwrap();
+}
+
+/// The RP board's facts as `board_generated.rs` (`platform::chip` includes
+/// it): the system clock the board runs the die at, its crystal, the header
+/// pins of its fallback console and whether that console's reset interface
+/// is open. A build that names no board (clippy, a plain `cargo build`) is
+/// silicon-level: the die's production clock, the 12 MHz crystal every RP
+/// board in this tree fits, no console header and a closed reset interface.
+fn emit_rp_board(out: &Path, k: &KernelConfig, has_otp: bool, board: Option<&(String, BoardToml)>) {
+    let path = board.map_or("(no board)", |(p, _)| p.as_str());
+    let hw = board.and_then(|(_, b)| b.hardware.as_ref());
+    let mut g = format!("// Generated by build.rs from {path} — do not edit\n\n");
+
+    // The system clock: the silicon's production figure unless the board
+    // runs the die faster, which only a silicon declaring an overclock
+    // profile admits, and only up to it.
+    let sys_hz = hw
+        .and_then(|h| h.clock.as_ref())
+        .map_or(k.sys_hz, |c| c.sys_hz);
+    assert!(
+        (1_000_000..=400_000_000).contains(&sys_hz),
+        "{path}: sys clock {sys_hz} Hz is outside any plausible RP range"
+    );
+    if let Some(oc) = k.overclock_sys_hz {
+        assert!(
+            oc > k.sys_hz,
+            "overclock_sys_hz ({oc}) must exceed the production sys_hz ({})",
+            k.sys_hz
+        );
+    }
+    if sys_hz > k.sys_hz {
+        let ceiling = k.overclock_sys_hz.unwrap_or_else(|| {
+            panic!(
+                "{path}: [hardware.clock] sys_hz {sys_hz} exceeds the silicon's production \
+                 {} Hz, and the silicon declares no overclock_sys_hz",
+                k.sys_hz
+            )
+        });
+        assert!(
+            sys_hz <= ceiling,
+            "{path}: [hardware.clock] sys_hz {sys_hz} exceeds the silicon's overclock_sys_hz {ceiling}"
+        );
+    }
+    // The kernel programs no core voltage, and its clock bring-up refuses a
+    // clock the default voltage does not support: an image built past that
+    // would park at boot, so it is not built.
+    assert!(
+        sys_hz <= k.default_voltage_max_hz,
+        "{path}: [hardware.clock] sys_hz {sys_hz} exceeds the {} Hz the default core \
+         voltage supports, which is all this kernel programs",
+        k.default_voltage_max_hz
+    );
+    emit_const(&mut g, "SYS_CLK_HZ", "u32", &format!("{sys_hz}"));
+
+    const FALLBACK_XOSC_HZ: u32 = 12_000_000;
+    let xosc_hz = hw
+        .and_then(|h| h.xosc.as_ref())
+        .map_or(FALLBACK_XOSC_HZ, |x| x.hz);
+    assert!(
+        (1_000_000..=50_000_000).contains(&xosc_hz),
+        "xosc {xosc_hz} Hz is not a plausible RP crystal"
+    );
+    emit_const(&mut g, "XOSC_HZ", "u32", &format!("{xosc_hz}"));
+
+    // Which header pins carry the fallback console is board wiring. Absent
+    // when a board has no such header, so a build for one cannot quietly
+    // drive two arbitrary pins; the code that reads these is gated on the
+    // `console_uart` cfg set here.
+    if let Some(c) = hw.and_then(|h| h.console_uart.as_ref()) {
+        emit_const(
+            &mut g,
+            "CONSOLE_UART_TX_PIN",
+            "u8",
+            &format!("{}", c.tx_pin),
+        );
+        emit_const(
+            &mut g,
+            "CONSOLE_UART_RX_PIN",
+            "u8",
+            &format!("{}", c.rx_pin),
+        );
+        assert!(
+            (300..=4_000_000).contains(&c.baud),
+            "console baud {} is outside any plausible range",
+            c.baud
+        );
+        emit_const(&mut g, "CONSOLE_UART_BAUD", "u32", &format!("{}", c.baud));
+        println!("cargo:rustc-cfg=console_uart");
+    }
+    let bootsel_reset = match board
+        .and_then(|(_, b)| b.console.as_ref())
+        .and_then(|c| c.bootsel_reset.as_deref())
+    {
+        None | Some("closed") => false,
+        Some("open") => true,
+        Some(other) => panic!("{path}: [console] bootsel_reset {other:?} is not open|closed"),
+    };
+    emit_const(
+        &mut g,
+        "CONSOLE_BOOTSEL_RESET",
+        "bool",
+        if bootsel_reset { "true" } else { "false" },
+    );
+    let provision = board
+        .and_then(|(_, b)| b.seal.as_ref())
+        .is_some_and(|s| s.provision_otp);
+    assert!(
+        !provision || has_otp,
+        "{path}: [seal] provision_otp on a die with no OTP seal page"
+    );
+    emit_const(
+        &mut g,
+        "SEAL_PROVISION_OTP",
+        "bool",
+        if provision { "true" } else { "false" },
+    );
+    fs::write(out.join("board_generated.rs"), g).unwrap();
 }
 
 enum Rp {
@@ -1589,6 +2126,8 @@ fn emit_rp(out: &Path, family: Rp) {
          ({ram_bytes:#x}), which is where the kernel's statics and stack live"
     );
     let mut generated = generate_chip_rs(&kernel, is_rp2040, &peripherals, ram_bytes);
+    let board = active_board(if is_rp2040 { "rp2040" } else { "rp2350" });
+    emit_rp_board(out, &kernel, !is_rp2040, board.as_ref());
     // The domain-to-core map, and the second core's stack and timer where
     // the map runs a domain there.
     let smp = emit_smp(out, toml_path);
@@ -1692,30 +2231,31 @@ fn emit_rp(out: &Path, family: Rp) {
     // is only the default a board without a `[hardware.flash]` keeps.
     if let Some(m) = &silicon.memory {
         if let (Some(b), Some(z)) = (&m.flash_base, &m.flash_size) {
-            let board_flash = std::env::var("FLUXOR_BOARD").ok().and_then(|board| {
-                let path = format!("targets/boards/{board}.toml");
-                println!("cargo:rerun-if-changed={path}");
-                let text = fs::read_to_string(&path).ok()?;
-                toml::from_str::<BoardToml>(&text).ok()?.hardware?.flash
-            });
+            let board_flash = board
+                .as_ref()
+                .and_then(|(_, b)| b.hardware.as_ref())
+                .and_then(|h| h.flash.as_ref());
             emit_hex_const(&mut generated, "FLASH_BASE", b);
-            match &board_flash {
+            match board_flash {
                 Some(f) => emit_hex_const(&mut generated, "FLASH_SIZE", &f.size),
                 None => emit_hex_const(&mut generated, "FLASH_SIZE", z),
             }
             if let Some(r) = &m.kernel_flash_reserve {
                 emit_hex_const(&mut generated, "KERNEL_FLASH_RESERVE", r);
             }
+            let rom = m
+                .rom_size
+                .as_deref()
+                .expect("[memory] rom_size: the bootrom's size");
+            emit_hex_const(&mut generated, "ROM_SIZE", rom);
             // The flash part's geometry: the board's when it names one, else
             // the silicon's. Not guessed: the partition and the data store
             // are cut to it.
             let erase = board_flash
-                .as_ref()
                 .and_then(|f| f.erase_size.clone())
                 .or_else(|| m.flash_erase_size.clone())
                 .expect("[memory] flash_erase_size: the flash part's erase unit");
             let program = board_flash
-                .as_ref()
                 .and_then(|f| f.program_size.clone())
                 .or_else(|| m.flash_program_size.clone())
                 .expect("[memory] flash_program_size: the flash part's program page");

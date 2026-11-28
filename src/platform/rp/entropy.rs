@@ -145,7 +145,7 @@ mod rp {
     #[cfg(not(feature = "chip-rp2040"))]
     fn collect_raw(out: &mut [u8]) -> Result<usize, EntropyError> {
         use crate::platform::chip::TRNG_BASE;
-        use crate::platform::rp_regs::{read32, wait_until, write32};
+        use crate::platform::rp::regs::{read32, wait_until, write32};
 
         const BLOCK_LIMIT: u32 = 1_000_000;
         let base = TRNG_BASE as usize;
@@ -199,19 +199,19 @@ mod rp {
     #[cfg(feature = "chip-rp2040")]
     fn collect_raw(out: &mut [u8]) -> Result<usize, EntropyError> {
         use crate::platform::chip::{ROSC_BASE, ROSC_RANDOMBIT_OFFSET};
-        use crate::platform::rp_regs::read32;
+        use crate::platform::rp::regs::read32;
 
         let addr = ROSC_BASE as usize + ROSC_RANDOMBIT_OFFSET as usize;
         for byte in out.iter_mut() {
             let mut acc = 0u8;
             for _ in 0..8 {
-                let t0 = crate::platform::rp_timer::now_us();
+                let t0 = crate::platform::rp::timer::now_us();
                 // SAFETY: the generated ROSC base and offset for this
                 // silicon; RANDOMBIT is read-only.
                 acc = (acc << 1) | (unsafe { read32(addr) } as u8 & 1);
                 // Wait out the oscillator's minimum sample interval. The
                 // whole value of this source depends on this delay.
-                while crate::platform::rp_timer::now_us().wrapping_sub(t0) < ROSC_MIN_SAMPLE_US {}
+                while crate::platform::rp::timer::now_us().wrapping_sub(t0) < ROSC_MIN_SAMPLE_US {}
             }
             *byte = acc;
         }

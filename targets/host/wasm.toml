@@ -52,6 +52,15 @@ sink = "host"
 [platform.display]
 sink = "host"
 
+# The kernel clock. `drift_ppm`: the oscillator drift the wall clock admits
+# per elapsed time, for the page's monotonic clock, which the host operating
+# system may slew by up to 500 ppm. `tick_granularity_ns`: the smallest step
+# the monotonic clock's readings move by (the host clamps the page's clock to
+# 100 µs). No `wall`: the kernel vouches for no calendar clock here.
+[clock]
+drift_ppm = 500
+tick_granularity_ns = 100000
+
 # Which core runs each execution domain: every domain on the one thread.
 [smp]
 cores = 1
@@ -72,3 +81,25 @@ cycles = "system"
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 platform = ["fs", "image_decode", "storage.namespace", "storage.object"]
+
+[kernel]
+# The kernel log facade's compile-time floor: a record below it contributes
+# no format string to the image.
+log_level = "info"
+# The module state arena: two allocations per hosted module (its host
+# instance state and its scratch heap), and whatever a console-emulator graph
+# streams a 32 MiB cartridge into. Paged in by `memory.grow` as it is touched.
+state_arena_kb = 98304
+# Per-channel buffer arena: every channel ring of the node graph and of the
+# workload subgraphs it admits. `fluxor build` adds a graph's rings up and
+# refuses one that does not fit, printing its share and the slack left.
+buffer_arena_kb = 8192
+# Elastic grants (`ELASTIC_ALLOC`): the bytes of state arena that modules may
+# hold in runtime-grown chunks at once, a ceiling inside the state arena
+# rather than memory of its own. Deliberately oversubscribable: modules' pool
+# maxima may add up to more, and contention is a counted denial.
+elastic_region_kb = 2048
+# The code region's room for workload packs, in 64 KiB granules. Where the
+# kernel takes update images, the plan adds room for two of them (the live
+# one and one being streamed) on top.
+code_region_kb = 0

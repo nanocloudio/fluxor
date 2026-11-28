@@ -6,7 +6,7 @@ pub mod gpio {
     //! Trades compile-time pin types for runtime handles using AnyPin.
     //! Allows full GPIO configuration from config without hard-coded pin types.
 
-    use portable_atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
+    use crate::arch::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
     use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
@@ -30,7 +30,7 @@ pub mod gpio {
         RUNTIME_MAX_GPIO.load(Ordering::Acquire)
     }
 
-    use crate::platform::rp_gpio_regs as gpio_regs;
+    use crate::platform::rp::gpio_regs;
 
     /// IO_BANK0 `FUNCSEL` for software control of a pin (SIO).
     const FUNCSEL_SIO: u32 = 5;
@@ -138,7 +138,7 @@ pub mod gpio {
     /// - `EAGAIN` if already claimed
     pub fn gpio_claim(pin_num: u8) -> i32 {
         if pin_num >= runtime_max_gpio() {
-            log::error!(
+            crate::error!(
                 "[gpio] claim pin {} rejected: max={}",
                 pin_num,
                 runtime_max_gpio()
@@ -151,7 +151,7 @@ pub mod gpio {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            log::warn!("[gpio] pin {pin_num} already claimed");
+            crate::warn!("[gpio] pin {pin_num} already claimed");
             return errno::EAGAIN;
         }
 
@@ -280,7 +280,7 @@ pub mod gpio {
         let (idx, slot) = match unsafe { claimed_slot_mut(handle) } {
             Ok(v) => v,
             Err(e) => {
-                log::warn!("[gpio] set_mode invalid handle={handle}");
+                crate::warn!("[gpio] set_mode invalid handle={handle}");
                 return e;
             }
         };
@@ -719,7 +719,7 @@ pub mod gpio {
     pub fn init_from_config(cfg: &GpioConfig) -> i32 {
         let handle = gpio_claim(cfg.pin);
         if handle < 0 {
-            log::warn!("[gpio] pin {} claim failed rc={}", cfg.pin, handle);
+            crate::warn!("[gpio] pin {} claim failed rc={}", cfg.pin, handle);
             return handle;
         }
 
@@ -740,7 +740,7 @@ pub mod gpio {
 
         let result = gpio_set_mode(handle, mode, initial_high);
         if result < 0 {
-            log::warn!("[gpio] pin {} set_mode failed rc={}", cfg.pin, result);
+            crate::warn!("[gpio] pin {} set_mode failed rc={}", cfg.pin, result);
             gpio_release(handle);
             return result;
         }
@@ -750,14 +750,14 @@ pub mod gpio {
         PENDING_OWNER[cfg.pin as usize].store(cfg.owner_module_id, Ordering::Release);
 
         if cfg.owner_module_id != OWNER_KERNEL {
-            log::info!(
+            crate::info!(
                 "[gpio] pin {} {:?} owner=module{}",
                 cfg.pin,
                 cfg.direction,
                 cfg.owner_module_id
             );
         } else {
-            log::info!("[gpio] pin {} {:?}", cfg.pin, cfg.direction);
+            crate::info!("[gpio] pin {} {:?}", cfg.pin, cfg.direction);
         }
         handle
     }
@@ -783,7 +783,7 @@ pub mod pio {
     //! PIO register bridges (`rp_raw::PIO_SM_EXEC`-`rp_raw::PIO_SM_RESTART`) in providers.rs and by
     //! boot-time PIO pin configuration.
 
-    use portable_atomic::{AtomicU32, Ordering};
+    use crate::arch::atomic::{AtomicU32, Ordering};
 
     // ============================================================================
     // Instruction Memory Management
@@ -854,10 +854,10 @@ pub mod pio {
     /// rather than going through a typed pin.
     pub fn setup_pio_pin(pin: u8, pio_num: u8, pull: PioPull) {
         debug_assert!(
-            pin < crate::platform::rp_io::gpio::runtime_max_gpio(),
+            pin < crate::platform::rp::io::gpio::runtime_max_gpio(),
             "PIO pin out of range"
         );
-        use crate::platform::rp_gpio_regs as gpio_regs;
+        use crate::platform::rp::gpio_regs;
 
         let funcsel = PIO0_FUNCSEL + pio_num as u32;
         let cfg = gpio_regs::PadConfig::default()

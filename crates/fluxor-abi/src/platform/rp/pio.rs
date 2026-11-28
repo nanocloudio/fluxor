@@ -51,7 +51,8 @@ pub use super::super::super::registry::pio::CMD_LOAD_PROGRAM;
 /// Completion of the transfer `CMD_TRANSFER` started: `EAGAIN` while it
 /// runs; once done, the received words are written to `data` (out, up to
 /// its length) and the frame's total byte count returned; 0 when nothing is
-/// in flight. No `arg`.
+/// in flight; `ETIMEDOUT` for a frame that stopped moving, given up. No
+/// `arg`.
 pub use super::super::super::registry::pio::CMD_POLL;
 /// Start one command frame. `data` in = the frame: `[tx_words u32 LE]`,
 /// that many words to send, then `[rx_words u32 LE]` to receive. The frame

@@ -7,7 +7,7 @@
 // regions are shown together at its last one, and a damage frame changes
 // only its regions. A record the contract refuses is counted and skipped,
 // the picture stays as last presented, and the stream is scanned forward
-// for the next header (`fluxor::platform::linux::display_surface`).
+// for the next header (`crate::platform::linux::display_surface`).
 //
 // Three modes present the picture:
 //   file    each presented frame is written as a PPM file
@@ -18,7 +18,7 @@
 // In window mode the window is also an input source. `pointer` carries
 // pointer and wheel records, `keys` key records and `text` committed text
 // and input-method compositions, all as the window reports them
-// (`fluxor::platform::linux::window_input`). Positions are in surface
+// (`crate::platform::linux::window_input`). Positions are in surface
 // pixels. The optional `tree` input is the application's accessibility
 // tree: while its focused node is editable the window allows its input
 // method and places it at that node; otherwise the input method is off.
@@ -26,8 +26,20 @@
 // Params are declared in `modules/platform/linux/linux_display/manifest.toml`
 // and packed into the kernel's TLV stream by the config tool.
 
-use fluxor::platform::linux::display_surface::{Picture, RasterSink};
-use fluxor::platform::linux::ime_target::{Area, ImeTarget};
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_str;
+use crate::platform::linux::native_params::tlv_u32;
+use crate::platform::linux::native_params::tlv_u8;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+
+use crate::platform::linux::display_surface::{Picture, RasterSink};
+use crate::platform::linux::ime_target::{Area, ImeTarget};
 
 #[cfg(feature = "host-window")]
 mod window_backend {
@@ -35,11 +47,11 @@ mod window_backend {
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
 
-    use fluxor::abi::contracts::input::{key, pointer};
-    use fluxor::platform::linux::display_surface::Picture;
-    use fluxor::platform::linux::ime_target::Area;
-    use fluxor::platform::linux::input_queue::{RecordQueue, Wheel};
-    use fluxor::platform::linux::window_input::{
+    use crate::abi::contracts::input::{key, pointer};
+    use crate::platform::linux::display_surface::Picture;
+    use crate::platform::linux::ime_target::Area;
+    use crate::platform::linux::input_queue::{RecordQueue, Wheel};
+    use crate::platform::linux::window_input::{
         self, key_code_for_char, key_codes, KeyInput, TextInput,
     };
     use winit::application::ApplicationHandler;
@@ -56,7 +68,7 @@ mod window_backend {
     /// shared slot (`super::SURFACE_WINDOW_GEOM`, packed `(w << 16) | h`).
     fn publish_surface_geom(w: u32, h: u32) {
         let packed = ((w.min(0xFFFF)) << 16) | h.min(0xFFFF);
-        super::SURFACE_WINDOW_GEOM.store(packed, std::sync::atomic::Ordering::Relaxed);
+        super::SURFACE_WINDOW_GEOM.store(packed, crate::arch::atomic::Ordering::Relaxed);
     }
 
     /// Which of the display's input outputs the graph wired. An unwired
@@ -125,7 +137,7 @@ mod window_backend {
                     let event_loop = match builder.build() {
                         Ok(event_loop) => event_loop,
                         Err(e) => {
-                            log::warn!("[linux_display] no window system: {e}");
+                            crate::warn!("[linux_display] no window system: {e}");
                             return;
                         }
                     };
@@ -147,11 +159,11 @@ mod window_backend {
                         text: TextInput::default(),
                     };
                     if let Err(e) = event_loop.run_app(&mut app) {
-                        log::warn!("[linux_display] event loop exited: {e}");
+                        crate::warn!("[linux_display] event loop exited: {e}");
                     }
                 });
             if let Err(e) = spawned {
-                log::warn!("[linux_display] window thread: {e}");
+                crate::warn!("[linux_display] window thread: {e}");
             }
             // The thread answers once its event loop exists, or drops the
             // sender when there is no window system to open one on.
@@ -295,7 +307,7 @@ mod window_backend {
             let window = match event_loop.create_window(attrs) {
                 Ok(w) => Arc::new(w),
                 Err(e) => {
-                    log::warn!("[linux_display] create_window failed: {e}");
+                    crate::warn!("[linux_display] create_window failed: {e}");
                     event_loop.exit();
                     return;
                 }
@@ -305,7 +317,7 @@ mod window_backend {
             let surface = match surface {
                 Ok(s) => s,
                 Err(e) => {
-                    log::warn!("[linux_display] window surface: {e}");
+                    crate::warn!("[linux_display] window surface: {e}");
                     event_loop.exit();
                     return;
                 }
@@ -541,7 +553,7 @@ mod window_backend {
             let mut buffer = match surface.buffer_mut() {
                 Ok(b) => b,
                 Err(e) => {
-                    log::warn!("[linux_display] surface.buffer_mut: {e}");
+                    crate::warn!("[linux_display] surface.buffer_mut: {e}");
                     return;
                 }
             };
@@ -565,7 +577,7 @@ mod window_backend {
             }
             drop(frame);
             if let Err(e) = buffer.present() {
-                log::warn!("[linux_display] buffer.present: {e}");
+                crate::warn!("[linux_display] buffer.present: {e}");
             }
         }
     }
@@ -575,8 +587,8 @@ use std::path::Path;
 
 // Param TLV tags come from the module's `manifest.toml` `[[params]]` table,
 // generated into `abi::platform::native`. `mode` selects file=0, null=1, window=2.
-use fluxor::abi::platform::native::linux::linux_display as display_tags;
-use fluxor::abi::platform::native::linux::linux_display::{
+use crate::abi::platform::native::linux::linux_display as display_tags;
+use crate::abi::platform::native::linux::linux_display::{
     TAG_HEIGHT as DISPLAY_TAG_HEIGHT, TAG_MODE as DISPLAY_TAG_MODE, TAG_PATH as DISPLAY_TAG_PATH,
     TAG_SCALE as DISPLAY_TAG_SCALE, TAG_WIDTH as DISPLAY_TAG_WIDTH,
 };
@@ -638,7 +650,7 @@ fn resolve_mode(raw: u8) -> DisplayMode {
         match raw {
             DISPLAY_MODE_NULL => DisplayMode::Null,
             DISPLAY_MODE_WINDOW => {
-                log::warn!(
+                crate::warn!(
                     "[linux_display] mode='window' requires --features host-window; using file"
                 );
                 DisplayMode::File
@@ -687,10 +699,10 @@ impl LinuxDisplayState {
                 }
                 let path = render_path_template(&self.path_template, self.frame_counter);
                 if let Err(e) = write_ppm(&path, picture) {
-                    log::warn!("[linux_display] write {path} failed: {e}");
+                    crate::warn!("[linux_display] write {path} failed: {e}");
                     self.failed = true;
                 } else if self.frame_counter < 4 || self.frame_counter.is_multiple_of(60) {
-                    log::info!("[linux_display] wrote {path}");
+                    crate::info!("[linux_display] wrote {path}");
                 }
             }
             DisplayMode::Null => {}
@@ -731,7 +743,7 @@ unsafe extern "C" fn linux_display_step(state: *mut u8) -> i32 {
                 |picture| st.present(picture),
                 |fault, refused| {
                     if refused.is_power_of_two() {
-                        log::warn!(
+                        crate::warn!(
                             "[linux_display] raster record refused ({fault:?}); {refused} refused so far"
                         );
                     }
@@ -804,11 +816,11 @@ fn build_linux_display(module_idx: usize, params: &[u8]) -> Result<Box<LinuxDisp
     let pointer_chan = scheduler::module_port(module_idx, display_tags::PORT_POINTER);
     let keys_chan = scheduler::module_port(module_idx, display_tags::PORT_KEYS);
     let text_chan = scheduler::module_port(module_idx, display_tags::PORT_TEXT);
-    log::info!(
+    crate::info!(
         "[linux_display] mode={mode_str} window {width}x{height} scale={scale} path='{path}'",
     );
     if mode_str != "window" && (pointer_chan >= 0 || keys_chan >= 0 || text_chan >= 0) {
-        log::warn!(
+        crate::warn!(
             "[linux_display] pointer, keys and text come from the window; mode={mode_str} sends none"
         );
     }
@@ -847,7 +859,7 @@ fn build_linux_display(module_idx: usize, params: &[u8]) -> Result<Box<LinuxDisp
         #[cfg(feature = "host-window")]
         window,
     });
-    log::info!(
+    crate::info!(
         "[inst] module {module_idx} = linux_display (native) in={in_chan} tree={tree_chan} \
          pointer={pointer_chan} keys={keys_chan} text={text_chan}"
     );

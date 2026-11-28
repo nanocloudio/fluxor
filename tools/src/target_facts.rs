@@ -254,9 +254,11 @@ impl TargetFacts {
                 nic_tx_drain: false,
                 counters: NO_COUNTERS,
             },
-            // No RTC and no `sntp` build, no OTP and so no sealing key.
+            // No RTC, but the kernel vouches for wall time once a time
+            // client anchors it, as on every bare-metal target; no OTP and so
+            // no sealing key.
             "rp2040" => Self {
-                time_wall_source: None,
+                time_wall_source: Some("network_sync"),
                 trust_system: false,
                 seal_provenance: None,
                 vault_custody_ceiling: vault_custody::SOFTWARE,

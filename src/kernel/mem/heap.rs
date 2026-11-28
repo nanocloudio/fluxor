@@ -59,7 +59,7 @@
 //! slots they hold. An index past them reaches no heap: every entry point
 //! answers it as for a module without one (null, nothing, zero). Elastic growth
 //! draws on the shared state arena, which serialises its own bookkeeping
-//! (`loader::alloc_state`). See `docs/architecture/concurrency.md`.
+//! (`kernel::mem::arena::STATE`). See `docs/architecture/concurrency.md`.
 
 // ============================================================================
 // Constants
@@ -506,7 +506,7 @@ pub struct ModuleHeap {
 }
 
 /// Bytes zeroed on any module's step, all modules together.
-static ZERO_STEP_TOTAL: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+static ZERO_STEP_TOTAL: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
 
 /// Account `bytes` the state arena just zeroed: against the stepping module
 /// when a module's step is on the stack, and nowhere when the zeroing runs at
@@ -515,7 +515,7 @@ pub fn note_zeroed(bytes: usize) {
     if !crate::kernel::exec::scheduler::in_module_step() {
         return;
     }
-    ZERO_STEP_TOTAL.fetch_add(bytes as u64, portable_atomic::Ordering::Relaxed);
+    ZERO_STEP_TOTAL.fetch_add(bytes as u64, crate::arch::atomic::Ordering::Relaxed);
     let idx = crate::kernel::exec::scheduler::current_module_index();
     if let Some(h) = heap_at(idx) {
         // SAFETY: the stepping module's own heap, on its core.
@@ -533,7 +533,7 @@ pub fn heap_zero_step_bytes(module_idx: usize) -> u64 {
 
 /// `heap_zero_step_bytes` summed over every module since boot.
 pub fn heap_zero_step_bytes_total() -> u64 {
-    ZERO_STEP_TOTAL.load(portable_atomic::Ordering::Relaxed)
+    ZERO_STEP_TOTAL.load(crate::arch::atomic::Ordering::Relaxed)
 }
 
 /// Heap statistics queryable by modules: the ABI record
@@ -641,10 +641,11 @@ impl ModuleHeap {
         let size = self.next_segment(aligned_size)?;
         // The state arena hands out zeroed memory; on Linux it zeroed it when
         // it was freed, so a step that grows its heap zeroes nothing.
-        let base = crate::kernel::module::loader::alloc_state(size).ok()?;
+        let base = crate::kernel::mem::arena::STATE
+            .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)?;
         let Some(seg) = Segment::init(base, size) else {
             // SAFETY: the allocation just returned, referenced by nothing.
-            unsafe { crate::kernel::module::loader::free_state_range(base, size) };
+            unsafe { crate::kernel::mem::arena::STATE.free_guarded(base, size) };
             return None;
         };
         let i = self.seg_count as usize;
@@ -713,7 +714,7 @@ impl ModuleHeap {
                 None => {
                     self.grow_denied = self.grow_denied.saturating_add(1);
                     if self.grow_denied.is_power_of_two() {
-                        log::error!(
+                        crate::error!(
                             "[heap] module {} heap cannot grow for {} B: {} of its {} B cap \
                              committed in {} segment(s) (denial #{}; raise the instance's \
                              `heap.arena_bytes` if this is its working set)",
@@ -771,7 +772,7 @@ impl ModuleHeap {
             .segment_of(ptr)
             .and_then(|i| self.segs[i].allocated_block(ptr).map(|b| (i, b)));
         let Some((seg, (offset, hdr_ptr, hdr))) = found else {
-            log::error!(
+            crate::error!(
                 "[heap] free: 0x{:x} is not a live allocation of this heap",
                 ptr as usize
             );
@@ -794,7 +795,7 @@ impl ModuleHeap {
                 core::ptr::read_unaligned(ptr.add(freed_size - HEAP_CANARY_SIZE) as *const u32)
             };
             if read != HEAP_CANARY {
-                log::error!(
+                crate::error!(
                     "[heap] HEAP CANARY CLOBBERED at offset {offset} (chunk size {freed_size}) — \
                      module overran its allocation",
                 );
@@ -980,10 +981,11 @@ impl ModuleHeap {
             return None;
         }
         let size = self.cap as usize;
-        let base = crate::kernel::module::loader::alloc_state(size).ok()?;
+        let base = crate::kernel::mem::arena::STATE
+            .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)?;
         let Some(seg) = Segment::init(base, size) else {
             // SAFETY: the allocation just returned, referenced by nothing.
-            unsafe { crate::kernel::module::loader::free_state_range(base, size) };
+            unsafe { crate::kernel::mem::arena::STATE.free_guarded(base, size) };
             return None;
         };
         self.segs[0] = seg;
@@ -1012,12 +1014,14 @@ impl ModuleHeap {
         if size == 0 {
             return true;
         }
-        let Ok(base) = crate::kernel::module::loader::alloc_state(size) else {
+        let Some(base) = crate::kernel::mem::arena::STATE
+            .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)
+        else {
             return false;
         };
         let Some(seg) = Segment::init(base, size) else {
             // SAFETY: the allocation just returned, referenced by nothing.
-            unsafe { crate::kernel::module::loader::free_state_range(base, size) };
+            unsafe { crate::kernel::mem::arena::STATE.free_guarded(base, size) };
             return false;
         };
         self.segs[0] = seg;
@@ -1111,7 +1115,7 @@ pub fn init_module_heap(module_idx: usize, arena_ptr: *mut u8, arena_size: usize
     // header), so concurrent access is precluded.
     unsafe { *h = ModuleHeap::init(arena_ptr, arena_size) };
     if arena_size > 0 {
-        log::debug!("[heap] module {module_idx} heap init {arena_size} bytes");
+        crate::debug!("[heap] module {module_idx} heap init {arena_size} bytes");
     }
 }
 
@@ -1124,7 +1128,7 @@ pub fn init_module_heap_elastic(module_idx: usize, cap: usize) {
     };
     // SAFETY: as `init_module_heap`.
     unsafe { *h = ModuleHeap::init_elastic(cap) };
-    log::debug!("[heap] module {module_idx} elastic heap cap {cap} bytes");
+    crate::debug!("[heap] module {module_idx} elastic heap cap {cap} bytes");
 }
 
 /// Whether heaps on this platform can be elastic at all.
@@ -1185,7 +1189,7 @@ pub fn commit_whole(module_idx: usize) -> Option<(*mut u8, usize)> {
     // SAFETY: per-module heap owned by the calling module's core.
     let r = unsafe { (*h).commit_whole() };
     if r.is_none() && is_elastic(module_idx) {
-        log::error!(
+        crate::error!(
             "[heap] module {module_idx}: ARENA_GET after its heap grew in segments — there is \
              no contiguous arena to hand out"
         );

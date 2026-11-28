@@ -10,7 +10,7 @@
 // and packed into the kernel's TLV stream by the config tool.
 
 #[cfg(feature = "host-image")]
-use fluxor::abi::contracts::video_raster;
+use crate::abi::platform::native::linux as native;
 
 #[cfg(feature = "host-image")]
 const EOF_TICKS: u32 = 200;
@@ -24,9 +24,9 @@ const WRITE_CHUNK: usize = 1024;
 // Param TLV tags come from the module's `manifest.toml` `[[params]]` table,
 // generated into `abi::platform::native`. `scale_mode` selects fit=0, stretch=1.
 #[cfg(feature = "host-image")]
-use fluxor::abi::platform::native::linux::host_image_codec as image_codec_tags;
+use crate::abi::platform::native::linux::host_image_codec as image_codec_tags;
 #[cfg(feature = "host-image")]
-use fluxor::abi::platform::native::linux::host_image_codec::{
+use crate::abi::platform::native::linux::host_image_codec::{
     TAG_HEIGHT as IMG_TAG_HEIGHT, TAG_MAX_BYTES as IMG_TAG_MAX_BYTES,
     TAG_SCALE_MODE as IMG_TAG_SCALE_MODE, TAG_WIDTH as IMG_TAG_WIDTH,
 };
@@ -92,7 +92,7 @@ fn decode_to_record(
 
     let img = image::load_from_memory(encoded).map_err(|e| format!("decode failed: {e}"))?;
     let (src_w, src_h) = img.dimensions();
-    log::info!(
+    crate::info!(
         "[host_image] decoded {}x{} → resizing to {}x{} ({:?})",
         src_w,
         src_h,
@@ -186,7 +186,7 @@ unsafe extern "C" fn host_image_step(state: *mut u8) -> i32 {
         // next paced advance writes new bytes to in_chan, but codec
         // never gets a step to read them. See `kernel::exec::step`
         // `StepOutcome` for the enum mapping.
-        log::info!("[host_image] frame drained; reset for next cycle");
+        crate::info!("[host_image] frame drained; reset for next cycle");
         st.pending.clear();
         st.pending.shrink_to_fit();
         st.pending_pos = 0;
@@ -201,7 +201,7 @@ unsafe extern "C" fn host_image_step(state: *mut u8) -> i32 {
     if n > 0 {
         let n = n as usize;
         if st.encoded.len() + n > st.max_bytes {
-            log::warn!(
+            crate::warn!(
                 "[host_image] encoded payload exceeded {} bytes; discarding",
                 st.max_bytes
             );
@@ -226,11 +226,11 @@ unsafe extern "C" fn host_image_step(state: *mut u8) -> i32 {
     }
 
     // EOF reached — decode, resize, queue the whole record for write.
-    log::info!("[host_image] eof — decoding {} bytes", st.encoded.len());
+    crate::info!("[host_image] eof — decoding {} bytes", st.encoded.len());
     let frame = match decode_to_record(&st.encoded, st.width, st.height, st.scale_mode) {
         Ok(f) => f,
         Err(e) => {
-            log::warn!("[host_image] {e}");
+            crate::warn!("[host_image] {e}");
             st.failed = true;
             return 1;
         }
@@ -262,20 +262,20 @@ fn build_host_image_codec(module_idx: usize, params: &[u8]) -> Result<Box<HostIm
     let in_ch = scheduler::module_port(module_idx, image_codec_tags::PORT_ENCODED);
     let out_ch = scheduler::module_port(module_idx, image_codec_tags::PORT_PIXELS);
     let st = Box::new(HostImageState {
-            in_chan: in_ch,
-            out_chan: out_ch,
-            decoded: false,
-            failed: false,
-            width,
-            height,
-            scale_mode,
-            max_bytes,
-            encoded: Vec::with_capacity(64 * 1024),
-            quiet_ticks: 0,
-            pending: Vec::new(),
-            pending_pos: 0,
-        });
-    log::info!(
+        in_chan: in_ch,
+        out_chan: out_ch,
+        decoded: false,
+        failed: false,
+        width,
+        height,
+        scale_mode,
+        max_bytes,
+        encoded: Vec::with_capacity(64 * 1024),
+        quiet_ticks: 0,
+        pending: Vec::new(),
+        pending_pos: 0,
+    });
+    crate::info!(
         "[inst] module {} = host_image_codec (native) in={} out={} {}x{} mode={} max_bytes={}",
         module_idx,
         in_ch,
@@ -300,4 +300,5 @@ impl HostNative for HostImageState {
 
 /// The `host_image_codec` native module.
 #[cfg(feature = "host-image")]
-pub static HOST_IMAGE_CODEC: NativeVtable = host_vtable::<HostImageState>(host_image_step, native::host_image_codec::STATE_BYTES);
+pub static HOST_IMAGE_CODEC: NativeVtable =
+    host_vtable::<HostImageState>(host_image_step, native::host_image_codec::STATE_BYTES);

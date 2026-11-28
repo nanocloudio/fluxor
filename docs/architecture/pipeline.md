@@ -46,7 +46,7 @@ stacks (see [capability_surface.md](capability_surface.md)).
 
 ### Top-Level Shape
 
-- `target` — silicon/board identifier (e.g. `pico2w`, `pi5`, `qemu-virt`)
+- `target` — silicon/board identifier (e.g. `pico2w`, `pi5`, `qemu-uefi-arm64`)
 - `hardware` — physical hardware declarations (network, audio, display, storage)
 - `modules` — application module instances and their parameters
 - `wiring` — directed edges between module ports

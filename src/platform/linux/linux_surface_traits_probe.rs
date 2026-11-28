@@ -6,8 +6,16 @@
 // a host with no display. A record the contract refuses is counted and
 // logged as refused.
 
-use fluxor::abi::contracts::input::surface_traits as probe_contract;
-use fluxor::abi::platform::native::linux::linux_surface_traits_probe as surface_traits_probe_tags;
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::HostNative;
+
+use crate::abi::contracts::input::surface_traits as probe_contract;
+use crate::abi::platform::native::linux::linux_surface_traits_probe as surface_traits_probe_tags;
 
 struct LinuxSurfaceTraitsProbeState {
     in_chan: i32,
@@ -34,10 +42,13 @@ unsafe extern "C" fn linux_surface_traits_probe_step(state: *mut u8) -> i32 {
         }
         let Some(t) = probe_contract::decode(&buf) else {
             st.refused = st.refused.wrapping_add(1);
-            log::warn!("[surface_traits] record refused; {} refused so far", st.refused);
+            crate::warn!(
+                "[surface_traits] record refused; {} refused so far",
+                st.refused
+            );
             continue;
         };
-        log::info!(
+        crate::info!(
             "[surface_traits] epoch={} {}x{} orient={} sizeW={} sizeH={} displays={} \
              dpr_eighths={} modalities=0x{:04x}",
             t.epoch,
@@ -54,13 +65,18 @@ unsafe extern "C" fn linux_surface_traits_probe_step(state: *mut u8) -> i32 {
     0
 }
 
-fn build_linux_surface_traits_probe(module_idx: usize, _params: &[u8]) -> Result<Box<LinuxSurfaceTraitsProbeState>, i32> {
+fn build_linux_surface_traits_probe(
+    module_idx: usize,
+    _params: &[u8],
+) -> Result<Box<LinuxSurfaceTraitsProbeState>, i32> {
     let in_chan = scheduler::module_port(module_idx, surface_traits_probe_tags::PORT_EVENTS);
     let st = Box::new(LinuxSurfaceTraitsProbeState {
         in_chan,
         refused: 0,
     });
-    log::info!("[inst] module {module_idx} = linux_surface_traits_probe (native; in_chan={in_chan})");
+    crate::info!(
+        "[inst] module {module_idx} = linux_surface_traits_probe (native; in_chan={in_chan})"
+    );
     Ok(st)
 }
 
@@ -71,4 +87,7 @@ impl HostNative for LinuxSurfaceTraitsProbeState {
 }
 
 /// The `linux_surface_traits_probe` native module.
-pub static LINUX_SURFACE_TRAITS_PROBE: NativeVtable = host_vtable::<LinuxSurfaceTraitsProbeState>(linux_surface_traits_probe_step, native::linux_surface_traits_probe::STATE_BYTES);
+pub static LINUX_SURFACE_TRAITS_PROBE: NativeVtable = host_vtable::<LinuxSurfaceTraitsProbeState>(
+    linux_surface_traits_probe_step,
+    native::linux_surface_traits_probe::STATE_BYTES,
+);

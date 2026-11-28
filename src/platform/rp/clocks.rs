@@ -80,7 +80,7 @@ pub use rp::*;
 mod rp {
     use super::{addr, result_khz, Source, STATUS_DONE};
     use crate::platform::chip::{CLOCKS_BASE, CLOCKS_FC0_OFFSET, XOSC_HZ};
-    use crate::platform::rp_regs::{read32, wait_until, write32};
+    use crate::platform::rp::regs::{read32, wait_until, write32};
 
     /// Poll budget for a measurement to complete.
     ///
@@ -182,12 +182,12 @@ mod rp {
                         // ran. This is one line per boot and it is the only
                         // evidence anywhere that the measured tree matches
                         // the declared one.
-                        log::info!("[clocks] {name}={hz} Hz (asked {expected})");
+                        crate::info!("[clocks] {name}={hz} Hz (asked {expected})");
                     } else {
-                        log::warn!("[clocks] {name}={hz} Hz but {expected} was asked for");
+                        crate::warn!("[clocks] {name}={hz} Hz but {expected} was asked for");
                     }
                 }
-                None => log::warn!("[clocks] {name} is not running"),
+                None => crate::warn!("[clocks] {name} is not running"),
             }
         }
     }
@@ -363,7 +363,7 @@ pub mod pll {
 #[cfg(feature = "rp")]
 pub mod bringup {
     use super::pll::{self, Config};
-    use crate::platform::rp_regs::{clear_bits, modify32, read32, wait_until, write32};
+    use crate::platform::rp::regs::{clear_bits, modify32, read32, wait_until, write32};
 
     /// XOSC register offsets.
     mod xosc {
@@ -597,11 +597,7 @@ pub mod bringup {
     /// needs a voltage change is a piece of work to do deliberately, not a
     /// number to raise and hope about: undervolted silicon does not fail
     /// cleanly, it computes wrongly under load.
-    #[cfg(feature = "chip-rp2040")]
-    pub const DEFAULT_VOLTAGE_MAX_HZ: u32 = 133_000_000;
-    /// As above. RP2350's production default is 150 MHz.
-    #[cfg(not(feature = "chip-rp2040"))]
-    pub const DEFAULT_VOLTAGE_MAX_HZ: u32 = 150_000_000;
+    pub const DEFAULT_VOLTAGE_MAX_HZ: u32 = crate::platform::chip::DEFAULT_VOLTAGE_MAX_HZ;
 
     /// Start the crystal and run the peripherals from it, at `ref_hz`.
     ///

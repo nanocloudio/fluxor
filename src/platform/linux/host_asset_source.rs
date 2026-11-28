@@ -5,16 +5,26 @@
 // Its TLV tag is declared there too, and generated into
 // `abi::platform::native`.
 
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_str;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+
 use std::fs::File;
 use std::io::Read;
 
-                                                // Stay well below the smallest channel buffer (2 KB by default) — the
-                                                // kernel's ring `write` is all-or-nothing, so a chunk larger than the
-                                                // channel never gets written.
-const CHUNK_SIZE: usize = 1024;
+// Stay well below the smallest channel buffer (2 KB by default) — the
+// kernel's ring `write` is all-or-nothing, so a chunk larger than the
+// channel never gets written.
+pub(super) const CHUNK_SIZE: usize = 1024;
 
-use fluxor::abi::platform::native::linux::host_asset_source as asset_source_tags;
-use fluxor::abi::platform::native::linux::host_asset_source::TAG_PATH as ASSET_TAG_PATH;
+use crate::abi::platform::native::linux::host_asset_source as asset_source_tags;
+use crate::abi::platform::native::linux::host_asset_source::TAG_PATH as ASSET_TAG_PATH;
 
 struct HostAssetState {
     out_chan: i32,
@@ -71,12 +81,12 @@ unsafe extern "C" fn host_asset_step(state: *mut u8) -> i32 {
     let n = match file.read(&mut buf) {
         Ok(0) => {
             st.eof = true;
-            log::info!("[host_asset] eof");
+            crate::info!("[host_asset] eof");
             return 1;
         }
         Ok(n) => n,
         Err(e) => {
-            log::warn!("[host_asset] read error: {e}");
+            crate::warn!("[host_asset] read error: {e}");
             st.eof = true;
             return 1;
         }
@@ -115,22 +125,22 @@ fn build_host_asset_source(module_idx: usize, params: &[u8]) -> Result<Box<HostA
 
     let (file, eof) = match File::open(&path) {
         Ok(f) => {
-            log::info!("[host_asset] streaming {path}");
+            crate::info!("[host_asset] streaming {path}");
             (Some(f), false)
         }
         Err(e) => {
-            log::warn!("[host_asset] open '{path}' failed: {e}");
+            crate::warn!("[host_asset] open '{path}' failed: {e}");
             (None, true)
         }
     };
     let st = Box::new(HostAssetState {
-            out_chan,
-            file,
-            eof,
-            pending: Vec::new(),
-            pending_pos: 0,
-        });
-    log::info!(
+        out_chan,
+        file,
+        eof,
+        pending: Vec::new(),
+        pending_pos: 0,
+    });
+    crate::info!(
         "[inst] module {module_idx} = host_asset_source (native) out={out_chan} path='{path}'"
     );
     Ok(st)
@@ -143,4 +153,5 @@ impl HostNative for HostAssetState {
 }
 
 /// The `host_asset_source` native module.
-pub static HOST_ASSET_SOURCE: NativeVtable = host_vtable::<HostAssetState>(host_asset_step, native::host_asset_source::STATE_BYTES);
+pub static HOST_ASSET_SOURCE: NativeVtable =
+    host_vtable::<HostAssetState>(host_asset_step, native::host_asset_source::STATE_BYTES);

@@ -6,12 +6,8 @@
 // architecture's RNDR where the core has it; with neither, `csprng_fill` fails
 // closed.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
-use fluxor::arch::aarch64::cpu::current_core_id;
-use fluxor::arch::aarch64::{exception, gic, timer};
-use fluxor::kernel::security::crypto::sha256;
-use fluxor::kernel::sys::hal::{self, HalOps};
+use crate::arch::aarch64::{gic, timer};
+use crate::kernel::sys::hal::{self, Boot, Console, Guard, HalOps, Irq, Mem, Seal, Time};
 
 fn disable_interrupts() -> u32 {
     let daif: u32;
@@ -47,63 +43,12 @@ fn read_cycle_count() -> u32 {
     timer::read_timer_count_64() as u32
 }
 
-fn core_id() -> usize {
-    current_core_id() as usize
-}
-
-fn now_micros() -> u64 {
-    let freq = timer::timer_freq().max(1);
-    let count = u128::from(timer::read_timer_count_64());
-    (count * 1_000_000 / u128::from(freq)) as u64
-}
-
-fn now_millis() -> u64 {
-    now_micros() / 1000
-}
-
-fn step_guard_arm(deadline_us: u32) {
-    use fluxor::kernel::exec::step_guard;
-    step_guard::clear_timed_out();
-    step_guard::set_armed(true);
-    step_guard::set_window(
-        timer::read_timer_count_64(),
-        u64::from(deadline_us) * timer::timer_freq() / 1_000_000,
-    );
-}
-
-fn step_guard_post_check() {
-    use fluxor::kernel::exec::step_guard;
-    if !step_guard::is_armed() {
-        return;
-    }
-    let (at, deadline) = step_guard::window();
-    let took = timer::read_timer_count_64().wrapping_sub(at);
-    if took >= deadline {
-        step_guard::set_timed_out();
-        // Where the step was when the tick last interrupted it: what made it
-        // long, when that was not the module's own work.
-        let core = (current_core_id() as usize).min(exception::CORE_LAST_ELR.len() - 1);
-        let pc = exception::CORE_LAST_ELR[core].load(Ordering::Relaxed);
-        log::warn!(
-            "[guard] overrun took_us={} last_tick_pc={pc:#x}",
-            took * 1_000_000 / timer::timer_freq().max(1)
-        );
-    }
-    step_guard::set_armed(false);
-}
-
-fn sleep_until(_deadline_us: u64) -> u32 {
-    // SAFETY: parks the core until an interrupt; the periodic tick is armed.
-    unsafe { core::arch::asm!("wfi") };
-    hal::WOKEN_UNKNOWN
-}
-
 /// Make code written through the data cache fetchable before it runs: clean it
 /// to the point of unification by the smallest data-cache line `CTR_EL0`
 /// reports, then invalidate every core's instruction cache (ARM DDI 0487, the
 /// sequence for modified code). A region that is not to be executed needs
 /// nothing: the kernel's RAM is mapped writable and executable.
-fn ota_stage_protect(region: &mut [u8], executable: bool) -> bool {
+fn code_region_protect(region: &mut [u8], executable: bool) -> bool {
     if !executable {
         return true;
     }
@@ -132,8 +77,9 @@ fn ota_stage_protect(region: &mut [u8], executable: bool) -> bool {
     true
 }
 
-static mut SEED: [u8; 32] = [0; 32];
-static SEEDED: AtomicBool = AtomicBool::new(false);
+/// The kernel's random pool, seeded at boot from the firmware's bytes and the
+/// core's RNDR and stirred with RNDR on every draw.
+static POOL: crate::kernel::security::rng::Pool = crate::kernel::security::rng::Pool::new();
 
 /// The core's RNDR, if `ID_AA64ISAR0_EL1` says it has one and it delivered.
 fn rndr() -> Option<u64> {
@@ -164,109 +110,90 @@ fn rndr() -> Option<u64> {
 /// gave anything: `(firmware, rndr)`.
 pub fn seed_entropy(firmware: &[u8]) -> (bool, bool) {
     let hardware = rndr();
-    let mut h = sha256::Sha256::new();
-    h.update(firmware);
-    if let Some(v) = hardware {
-        h.update(&v.to_le_bytes());
-    }
-    h.update(&timer::read_timer_count_64().to_le_bytes());
-    let digest = h.finalize();
-    // SAFETY: the boot core, before any module can ask for bytes.
-    unsafe { SEED = digest };
     let sources = (!firmware.is_empty(), hardware.is_some());
-    SEEDED.store(sources.0 || sources.1, Ordering::Release);
+    POOL.seed(
+        &[
+            firmware,
+            &hardware.unwrap_or(0).to_le_bytes(),
+            &timer::read_timer_count_64().to_le_bytes(),
+        ],
+        sources.0 || sources.1,
+    );
     sources
 }
 
 fn csprng_fill(buf: &mut [u8]) -> i32 {
-    if !SEEDED.load(Ordering::Acquire) {
-        return -1;
-    }
-    // SAFETY: stepped on one core, with interrupts unable to reach this pool.
-    let state = unsafe { SEED };
-    let fresh = rndr().unwrap_or(0);
-    for (block, chunk) in (0u64..).zip(buf.chunks_mut(32)) {
-        let mut h = sha256::Sha256::new();
-        h.update(&state);
-        h.update(&[1]);
-        h.update(&block.to_le_bytes());
-        h.update(&fresh.to_le_bytes());
-        let out = h.finalize();
-        chunk.copy_from_slice(&out[..chunk.len()]);
-    }
-    // Ratchet, so bytes already handed out cannot be recomputed from the pool.
-    let mut h = sha256::Sha256::new();
-    h.update(&state);
-    h.update(&[2]);
-    h.update(&fresh.to_le_bytes());
-    let next = h.finalize();
-    // SAFETY: as above.
-    unsafe { SEED = next };
-    0
+    POOL.fill(buf, &rndr().unwrap_or(0).to_le_bytes())
 }
 
 fn init_providers() {
-    fluxor::kernel::module::syscalls::register_system_extension(super::devices::dispatch);
-    fluxor::kernel::module::provider::register_platform_handle_slots(super::devices::handle_slots);
+    crate::kernel::module::syscalls::register_system_extension(super::metal_device::dispatch);
+    crate::kernel::module::provider::register_platform_handle_slots(
+        super::metal_device::handle_slots,
+    );
 }
 
 pub static HAL_OPS: HalOps = HalOps {
-    disable_interrupts,
-    restore_interrupts,
-    wake_scheduler,
-    now_millis,
-    now_micros,
-    now_unix_millis: || fluxor::kernel::sys::time_sync::unix_millis(now_micros()),
-    clock_sync_status: || fluxor::kernel::sys::time_sync::status(now_micros()),
-    seal_provenance: || hal::SealProvenance::None,
-    seal_key: || None,
-    signing_root: fluxor::kernel::security::root::image_root,
-    tick_count: || now_millis() as u32,
-    flash_base: || 0,
-    flash_end: || 0,
-    apply_code_bit: |addr| addr,
-    validate_fn_addr: |addr| addr != 0 && addr & 0x3 == 0,
-    validate_module_base: |addr| addr != 0 && addr & 0x3 == 0,
-    validate_fn_in_code: |addr, base, size| {
-        base != 0 && size != 0 && addr >= base && addr < base.saturating_add(size as usize)
+    irq: Irq {
+        disable: disable_interrupts,
+        restore: restore_interrupts,
+        wake_scheduler,
+        bind: gic::irq_bind,
+        unbind: gic::irq_unbind,
+        mask: gic::irq_mask,
     },
-    verify_integrity: |computed, expected| computed == expected,
-    ota_stage_protect,
-    pic_barrier: || {
-        // SAFETY: barriers after a module call; no memory effects of their own.
-        unsafe { core::arch::asm!("dsb sy", "isb") };
+    // The firmware's clock is not handed over: the wall clock is the
+    // anchored one (`sys::clock`).
+    time: Time {
+        now_micros: crate::arch::aarch64::guard::now_micros,
+        read_cycle_count,
+        wall: None,
     },
-    step_guard_init: || {},
-    step_guard_arm,
-    step_guard_disarm: || fluxor::kernel::exec::step_guard::set_armed(false),
-    step_guard_post_check,
-    read_cycle_count,
-    module_timer_init: || {},
-    module_timer_start: |_| {},
-    module_timer_stop: || {},
-    module_timer_poll: || {},
-    init_providers,
-    release_module_handles: |_| {},
-    boot_scan: || {},
-    runtime_params: |_, _| hal::RuntimeParams::Compiled,
-    init_gpio: |_| 0,
-    csprng_fill,
-    core_id,
-    irq_bind: gic::irq_bind,
-    irq_unbind: gic::irq_unbind,
-    irq_mask: gic::irq_mask,
-    sleep_until,
-    smp_quiesce_peers: fluxor::kernel::exec::domains::quiesce_peers,
-    smp_release_peers: fluxor::kernel::exec::domains::release_quiesce,
-    smp_max_domains: || fluxor::kernel::exec::scheduler::MAX_DOMAINS,
-    protection_set_enabled: |_| {},
-    protection_reset: || {},
-    protection_register_module: |_, _, _, _, _, _, _| false,
-    protection_release_module: |_| {},
-    protection_gateway_table: core::ptr::null,
-    protected_call: fluxor::arch::aarch64::isolation::protected_call,
-    stack_fence_arm: |_| {},
-    stack_fence_intact: || true,
-    serial_write: super::serial_write,
-    metal_device: Some(&super::devices::METAL_DEVICE),
+    mem: Mem {
+        flash_base: || 0,
+        flash_end: || 0,
+        apply_code_bit: |addr| addr,
+        validate_fn_addr: |addr| addr != 0 && addr & 0x3 == 0,
+        validate_module_base: |addr| addr != 0 && addr & 0x3 == 0,
+        validate_fn_in_code: |addr, base, size| {
+            base != 0 && size != 0 && addr >= base && addr < base.saturating_add(size as usize)
+        },
+        code_region_protect,
+        pic_barrier: || {
+            // SAFETY: barriers after a module call; no memory effects of their own.
+            unsafe { core::arch::asm!("dsb sy", "isb") };
+        },
+        csprng_fill,
+    },
+    seal: Seal {
+        provenance: || crate::kernel::sys::seal_provenance::SealProvenance::None,
+        key: || None,
+        signing_root: crate::kernel::security::root::image_root,
+    },
+    console: Console {
+        serial_write: super::entry::serial_write,
+    },
+    boot: Boot {
+        init_providers,
+        release_module_handles: |_| {},
+        runtime_params: |_, _| hal::RuntimeParams::Compiled,
+    },
+    guard: Some(&GUARD),
+    smp: Some(&super::entry::SMP),
+    protection: None,
+    metal_device: Some(&super::metal_device::METAL_DEVICE),
+};
+
+/// The step guard, advisory on the generic timer. This runtime runs no
+/// `timer` domain, so the module timer is never started.
+static GUARD: Guard = Guard {
+    step_init: || {},
+    step_arm: crate::arch::aarch64::guard::step_arm,
+    step_disarm: crate::arch::aarch64::guard::step_disarm,
+    step_post_check: crate::arch::aarch64::guard::step_post_check,
+    step_defer: crate::arch::aarch64::guard::step_defer,
+    timer_init: || {},
+    timer_start: |_| {},
+    timer_stop: || {},
+    timer_poll: || {},
 };

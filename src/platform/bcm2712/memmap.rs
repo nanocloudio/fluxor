@@ -11,17 +11,18 @@
 //!   a gigabyte or block with no memory behind it is mapped Device, never
 //!   Normal, so a speculative fetch cannot reach it;
 //! - **the zone**: the largest stretch of stated DRAM at or above
-//!   [`ZONE_FLOOR`] (1 GB on the Pi 5, 2 GB on QEMU virt — above the boot
+//!   [`ZONE_FLOOR`] (the board's, 1 GB on the Pi 5 — above the boot
 //!   image's RAM, which ends below `RAM_CEILING`, linker-asserted) that no
-//!   reservation touches. The carve allocator takes the kernel's tables from its top
-//!   (`kernel::mem::carve`) and the module state arena gets the rest
-//!   (`kernel::module::loader::install_arena`). Nothing in it is zeroed here:
-//!   each carve is zeroed as it is carved, and the arena zeroes what it hands
-//!   out from a frontier advanced in the domains' slack.
+//!   reservation touches: the kernel's one zone (`kernel::mem::zone`). The
+//!   kernel's tables are carved from its top, and the plan places the
+//!   channel buffer arena and the code region below them and gives the module
+//!   state arena the rest (`kernel::mem::arena`). Nothing in it is zeroed
+//!   here: each carve is zeroed as it is carved, and the state arena zeroes
+//!   what it hands out from a frontier advanced in the domains' slack.
 //!
 //! A tree that cannot be read (no blob, a malformed one, more ranges than the
-//! reader keeps) leaves the kernel on a fixed map — the zone a 2 GB Pi 5 (or
-//! QEMU at `-m 2G`) is known to have — and says so. A readable tree whose
+//! reader keeps) leaves the kernel on the board's fixed map — the zone a 2 GB
+//! Pi 5 is known to have — and says so. A readable tree whose
 //! memory leaves no zone gives the kernel none: every table carve is then
 //! refused, and the boot fails naming the pool, never placing a table in
 //! memory the tree did not offer.
@@ -43,43 +44,13 @@
 
 use crate::kernel::boot::dtb::{self, MemoryFacts, Range};
 
-/// Lowest address the zone may start at: the DRAM above 1 GB on the Pi 5
-/// (clear of the firmware's top-of-first-GB reservation and of the DTB and
-/// initramfs it places near 0x2E00_0000), QEMU virt's RAM above the kernel's
-/// RAM region.
-#[cfg(feature = "board-pi5")]
-const ZONE_FLOOR: u64 = 0x4000_0000;
-#[cfg(not(feature = "board-pi5"))]
-const ZONE_FLOOR: u64 = 0x8000_0000;
-/// One past the highest address the boot tables map as DRAM: the Pi 5's
-/// first sixteen gigabytes, what its largest board holds (the SoC aperture
-/// sits at 64 GB and the PCIe windows above it); QEMU virt's 39-bit address
-/// space.
-#[cfg(feature = "board-pi5")]
-const DRAM_TOP: u64 = 0x4_0000_0000;
-#[cfg(not(feature = "board-pi5"))]
-const DRAM_TOP: u64 = 0x80_0000_0000;
-/// The fixed map's zone, used when the tree cannot be read: what a 2 GB Pi 5
-/// and QEMU virt at `-m 2G` hold above the floor.
-#[cfg(feature = "board-pi5")]
-const FIXED_ZONE: (u64, u64) = (0x4000_0000, 0x8000_0000);
-#[cfg(not(feature = "board-pi5"))]
-const FIXED_ZONE: (u64, u64) = (0x8000_0000, 0xC000_0000);
-/// The fixed map's DRAM gigabytes (`[first, end)`).
-#[cfg(feature = "board-pi5")]
-const FIXED_DRAM_GBS: (usize, usize) = (1, 5);
-#[cfg(not(feature = "board-pi5"))]
-const FIXED_DRAM_GBS: (usize, usize) = (1, 3);
+// Lowest address the zone may start at, one past the highest address the
+// boot tables map as DRAM, and the fixed map's zone and DRAM gigabytes
+// (`[first, end)`) used when the tree cannot be read: the board's
+// `[kernel.memory]`.
+use crate::platform::chip::board::{DRAM_TOP, FIXED_DRAM_GBS, FIXED_ZONE, ZONE_FLOOR};
 /// Zone alignment: the carve and arena granule.
 const ZONE_ALIGN: u64 = 0x1_0000;
-/// Candidate stretches a zone search keeps while splitting the memory ranges
-/// around the reservations: one per memory range plus one per reservation
-/// that lands inside one.
-const MAX_SPANS: usize = dtb::MAX_MEMORY_RANGES + dtb::MAX_RESERVED_RANGES;
-/// Where QEMU virt puts the DTB for a bare-metal (non-Linux) image: the base
-/// of RAM, with no pointer in x0.
-#[cfg(not(feature = "board-pi5"))]
-const QEMU_DTB_ADDR: u64 = 0x4000_0000;
 
 /// Where the map came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -116,56 +87,12 @@ fn map() -> &'static Map {
 }
 
 /// The largest stretch of `memory` in `[ZONE_FLOOR, DRAM_TOP)` that no
-/// `reserved` range touches, aligned. Uncapped: the state arena's offsets are
-/// `usize`, so a board's DRAM above 4 GB is the arena's too.
+/// `reserved` range touches, aligned (`dtb::largest_free_span`).
 fn find_zone(memory: &[Range], reserved: &[Range]) -> Option<(u64, u64)> {
-    let mut spans = [(0u64, 0u64); MAX_SPANS];
-    let mut n = 0usize;
-    for r in memory {
-        let lo = r.base.max(ZONE_FLOOR);
-        let hi = r.end().min(DRAM_TOP);
-        if lo < hi {
-            if let Some(slot) = spans.get_mut(n) {
-                *slot = (lo, hi);
-                n += 1;
-            }
-        }
-    }
-    for rv in reserved {
-        let (rlo, rhi) = (rv.base, rv.end());
-        let mut i = 0;
-        while i < n {
-            let (lo, hi) = spans[i];
-            if rhi <= lo || rlo >= hi {
-                i += 1;
-                continue;
-            }
-            // Cut the reservation out: keep the parts either side.
-            let left = (lo, rlo.max(lo));
-            let right = (rhi.min(hi), hi);
-            spans[i] = left;
-            if right.0 < right.1 {
-                if let Some(slot) = spans.get_mut(n) {
-                    *slot = right;
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut best: Option<(u64, u64)> = None;
-    for &(lo, hi) in spans.iter().take(n) {
-        let lo = lo.next_multiple_of(ZONE_ALIGN);
-        let hi = hi & !(ZONE_ALIGN - 1);
-        if hi > lo && best.is_none_or(|(blo, bhi)| hi - lo > bhi - blo) {
-            best = Some((lo, hi));
-        }
-    }
-    best
+    dtb::largest_free_span(memory, reserved, ZONE_FLOOR, DRAM_TOP, ZONE_ALIGN)
 }
 
-/// Read the device tree at `dtb_phys` (the firmware's x0; QEMU leaves the
-/// blob at the base of RAM instead) and build the map. Runs with the MMU off,
+/// Read the device tree at `dtb_phys` (the firmware's x0) and build the map. Runs with the MMU off,
 /// before the boot page tables are built from it, so it only reads the blob
 /// and writes the map. [`install`] hands the zone over once the MMU is on.
 ///
@@ -182,12 +109,6 @@ fn find_zone(memory: &[Range], reserved: &[Range]) -> Option<(u64, u64)> {
 /// Once, at boot, on the boot core, before anything allocates. `dtb_phys` is
 /// what the firmware handed over.
 pub unsafe fn build(dtb_phys: u64) {
-    #[cfg(not(feature = "board-pi5"))]
-    let dtb_phys = if dtb_phys == 0 {
-        QEMU_DTB_ADDR
-    } else {
-        dtb_phys
-    };
     // SAFETY: the firmware's pointer is into mapped DRAM (or null).
     let blob = unsafe { dtb::blob_at(dtb_phys as usize as *const u8) };
     let (source, facts, zone) = match blob.map(dtb::memory_facts) {
@@ -211,16 +132,18 @@ pub unsafe fn build(dtb_phys: u64) {
     }
 }
 
-/// Give the carve allocator and the state arena the zone [`build`] found.
+/// Give the kernel the zone [`build`] found (`kernel::mem::zone`): its
+/// tables are carved from the top, and the first plan places the arenas.
+/// The DMA arenas, which their physical placement keeps in `.bss`, get their
+/// allocators.
 ///
 /// # Safety
 /// Once, at boot, on the boot core, after [`build`] and after the MMU is on,
 /// before anything allocates.
 pub unsafe fn install() {
     let (lo, hi) = map().zone;
-    let (lo, hi) = (lo as usize, hi as usize);
-    crate::kernel::mem::carve::install(lo, hi);
-    crate::kernel::module::loader::install_arena(lo, hi - lo);
+    crate::kernel::mem::zone::install(lo as usize, hi as usize);
+    crate::platform::bcm2712::nic_ring::install_dma_arenas();
 }
 
 /// Whether the map came from the device tree.
@@ -250,7 +173,7 @@ pub fn dram_2mb(idx: usize) -> bool {
     m.facts.memory().iter().any(|r| r.base < hi && r.end() > lo)
 }
 
-/// The zone `(lo, hi)` the carves and the state arena share.
+/// The zone `(lo, hi)` the tables and the arenas share.
 pub fn zone() -> (u64, u64) {
     map().zone
 }
@@ -270,8 +193,8 @@ pub fn dram_bytes() -> u64 {
 /// heartbeat, since a one-shot boot line can miss the rig's capture.
 pub fn report() {
     let m = map();
-    let (permanent, transient, leaked, refused) = crate::kernel::mem::carve::stats();
-    log::info!(
+    let (permanent, transient, leaked, refused) = crate::kernel::mem::zone::stats();
+    crate::info!(
         "[mem] src={:?} dram={:#x} ({} MiB) ranges={} reserved={} zone={:#x}-{:#x} carved={} \
          scratch={} reusable={} leaked={} refused={} arena={:#x} dma<={:#x} dtb={:#x}",
         m.source,
@@ -283,10 +206,10 @@ pub fn report() {
         m.zone.1,
         permanent,
         transient,
-        crate::kernel::mem::carve::reusable(),
+        crate::kernel::mem::zone::reusable(),
         leaked,
         refused,
-        crate::kernel::module::loader::arena_cap(),
+        crate::kernel::mem::arena::STATE.usage().1,
         m.facts.dma_ceiling.unwrap_or(u64::MAX),
         m.blob,
     );
@@ -304,31 +227,31 @@ pub fn report() {
                 dtb::INCOMPLETE_INITRD => "a /chosen initramfs range it cannot read",
                 _ => "an unnamed reason",
             };
-            log::warn!("[mem] device tree facts incomplete, fixed map used: {why}");
+            crate::warn!("[mem] device tree facts incomplete, fixed map used: {why}");
         }
     }
     for r in m.facts.memory() {
-        log::info!("[mem] memory {:#x}-{:#x}", r.base, r.end());
+        crate::info!("[mem] memory {:#x}-{:#x}", r.base, r.end());
     }
     for r in m.facts.reserved() {
-        log::info!("[mem] reserved {:#x}-{:#x}", r.base, r.end());
+        crate::info!("[mem] reserved {:#x}-{:#x}", r.base, r.end());
     }
     if m.zone.1 <= m.zone.0 {
-        log::error!(
+        crate::error!(
             "[mem] no zone: the device tree states no DRAM at or above {ZONE_FLOOR:#x} clear of \
              its reservations, so no kernel table and no module state can be placed"
         );
     }
     // The DMA arenas the NIC and NVMe rings live in are kernel `.bss`; a bus
     // window that cannot reach them is a board this map does not fit.
-    let top = crate::platform::nic_ring::pcie1_dma_arena_base()
-        .saturating_add(crate::platform::nic_ring::pcie1_dma_arena_size())
+    let top = crate::platform::bcm2712::nic_ring::pcie1_dma_arena_base()
+        .saturating_add(crate::platform::bcm2712::nic_ring::pcie1_dma_arena_size())
         .max(
-            crate::platform::nic_ring::dma_arena_base()
-                .saturating_add(crate::platform::nic_ring::DMA_ARENA_SIZE),
+            crate::platform::bcm2712::nic_ring::dma_arena_base()
+                .saturating_add(crate::platform::bcm2712::nic_ring::DMA_ARENA_SIZE),
         ) as u64;
     if m.facts.dma_ceiling.is_some_and(|c| top > c) {
-        log::warn!(
+        crate::warn!(
             "[mem] DMA arenas end at {top:#x}, past the device tree's DMA window {:#x}",
             m.facts.dma_ceiling.unwrap_or(0)
         );

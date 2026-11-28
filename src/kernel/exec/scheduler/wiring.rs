@@ -125,15 +125,15 @@ fn populate_ports(
     ctrl_count: usize,
 ) -> bool {
     if in_count > MAX_PORTS {
-        log::error!("[inst] input port limit in={in_count} max={MAX_PORTS}");
+        crate::error!("[inst] input port limit in={in_count} max={MAX_PORTS}");
         return false;
     }
     if out_count > MAX_PORTS {
-        log::error!("[inst] output port limit out={out_count} max={MAX_PORTS}");
+        crate::error!("[inst] output port limit out={out_count} max={MAX_PORTS}");
         return false;
     }
     if ctrl_count > MAX_PORTS {
-        log::error!("[inst] ctrl port limit ctrl={ctrl_count} max={MAX_PORTS}");
+        crate::error!("[inst] ctrl port limit ctrl={ctrl_count} max={MAX_PORTS}");
         return false;
     }
     ports.in_count = in_count as u8;
@@ -200,7 +200,7 @@ pub fn instantiate_one_module(
         &ctrl_chans,
         ctrl_count,
     ) {
-        log::error!("[inst] module={} port limit exceeded", entry.id);
+        crate::error!("[inst] module={} port limit exceeded", entry.id);
         return InstantiateResult::Error(-1);
     }
 
@@ -225,7 +225,7 @@ pub fn instantiate_one_module(
         sched.type_hash[instantiated] = entry.name_hash;
         let grants = found_module.manifest_grants();
         sched.grants[instantiated] = grants;
-        log::info!(
+        crate::info!(
             "[inst] module {} grants: contracts=0x{:016x} ops=0x{:016x}",
             instantiated,
             grants[0],
@@ -276,7 +276,7 @@ pub fn instantiate_one_module(
             crate::kernel::module::loader::ParamSlice { ptr, len }
         }
         hal::RuntimeParams::TooLarge(need) => {
-            log::error!(
+            crate::error!(
                 "[inst] module={} ({}) params {} B with its runtime overrides need {} B, more \
                  than the platform's merge buffer holds — instance refused",
                 entry.id,

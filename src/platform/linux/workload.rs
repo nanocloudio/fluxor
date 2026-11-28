@@ -501,7 +501,7 @@ unsafe fn workload_create_as(buf: &[u8], allocated: &mut Option<OwnerHandle>) ->
     // What the owner may hold, beside what it was asked to run: the line an
     // operator reads to see a workload's envelope arrive.
     if backend_idx >= 0 {
-        log::info!(
+        crate::info!(
             "[workload] host workload {}.{}: compute_milli={} memory_bytes={} max_tasks={} storage_bytes={}",
             owner.slot,
             owner.generation,
@@ -722,7 +722,7 @@ fn workload_caps() -> u32 {
     // for packs. Each refuses at CREATE what it cannot honour.
     let sources = hp::CAPS_SOURCE_HOST_PROCESS
         | wl::caps::SOURCE_FMOD_GRAPH
-        | if crate::kernel::workload::code_pack::POOL_SIZE > 0 {
+        | if crate::kernel::module::code_region::available() {
             wl::caps::SOURCE_FMOD_PACK
         } else {
             0

@@ -144,7 +144,7 @@ fn provider_told(runtime: &str) -> Vec<(OsString, OsString)> {
             dir.into_os_string(),
         )],
         Err(e) => {
-            log::warn!("[host_lane] owner facts directory unknown: {e}");
+            crate::warn!("[host_lane] owner facts directory unknown: {e}");
             Vec::new()
         }
     }
@@ -307,7 +307,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         _ => {}
     });
     let refuse = |why: &str| {
-        log::error!("[inst] module {slot} = host_lane refused: {why}");
+        crate::error!("[inst] module {slot} = host_lane refused: {why}");
         errno::EINVAL
     };
     if !runtime_name_ok(&runtime) {
@@ -369,7 +369,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         Err(e) => return Err(refuse(&format!("this runtime's own path is unknown: {e}"))),
     };
     if !binary.is_file() {
-        log::error!(
+        crate::error!(
             "[inst] module {slot} = host_lane refused: no provider `{runtime}` at {}",
             binary.display()
         );
@@ -393,7 +393,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         lanes: lanes_cap,
     })
     .map_err(|e| {
-        log::error!("[inst] module {slot} = host_lane refused: `{runtime}`: {e}");
+        crate::error!("[inst] module {slot} = host_lane refused: `{runtime}`: {e}");
         errno::EIO
     })?;
     let max = table[..n_ports]
@@ -437,7 +437,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
             );
             if rc < 0 {
                 provider::release_module_providers(slot as ModuleId);
-                log::error!(
+                crate::error!(
                     "[inst] module {slot} = host_lane refused: contract {c:#06x} could not be \
                      registered (rc={rc})"
                 );
@@ -458,7 +458,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         );
         if rc != 0 {
             provider::release_module_providers(slot as ModuleId);
-            log::error!(
+            crate::error!(
                 "[inst] module {slot} = host_lane refused: lane target `{lane_target}` (rc={rc})"
             );
             return Err(rc);
@@ -481,7 +481,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         });
         live().push((&raw mut *st) as usize);
     }
-    log::info!(
+    crate::info!(
         "[inst] module {slot} = host_lane (native) runtime={runtime} ports={n_ports} serves={:?} lanes={lanes_cap} pid={} incarnation={:02x?}",
         st.serves,
         st.lane.pid().unwrap_or(0),
@@ -506,7 +506,7 @@ impl Drop for HostLane {
             provider::release_module_providers(self.slot as ModuleId);
         }
         self.lane.stop();
-        log::info!(
+        crate::info!(
             "[host_lane] module {} stopped; dropped {:?} malformed {:?}",
             self.slot,
             &self.dropped[..self.lane.ports()],
@@ -738,7 +738,7 @@ impl HostLane {
             grants: grants[..len].to_vec(),
         };
         if let Err(rc) = self.lane.gate(&g) {
-            log::warn!(
+            crate::warn!(
                 "[host_lane] module {}: gate for owner slot {} not told (rc={rc})",
                 self.slot,
                 owner.slot
@@ -809,7 +809,7 @@ impl HostLane {
                         if self.lanes[k].owner == owner {
                             let l = self.lanes.swap_remove(k);
                             let _ = self.lane.lane_del(l.key);
-                            log::info!(
+                            crate::info!(
                                 "[host_lane] module {}: owner slot {} lane {} detached",
                                 self.slot,
                                 owner.slot,
@@ -840,7 +840,7 @@ impl HostLane {
     /// module sees the refusal rather than a lane that never answers.
     fn attach(&mut self, owner: OwnerHandle, owner_key: u8, commands: i32, events: i32) {
         if commands < 0 || events < 0 || commands == events {
-            log::warn!(
+            crate::warn!(
                 "[host_lane] module {}: owner slot {} lane {owner_key} refused: its channels",
                 self.slot,
                 owner.slot
@@ -849,7 +849,7 @@ impl HostLane {
             return;
         }
         let Some(key) = (0..=u8::MAX).find(|k| !self.lanes.iter().any(|l| l.key == *k)) else {
-            log::warn!(
+            crate::warn!(
                 "[host_lane] module {}: owner slot {} lane {owner_key} refused: no lane key free",
                 self.slot,
                 owner.slot
@@ -864,7 +864,7 @@ impl HostLane {
             self.lane_entry.max_record,
         );
         if let Err(rc) = rc {
-            log::warn!(
+            crate::warn!(
                 "[host_lane] module {}: owner slot {} lane {owner_key} not carried (rc={rc})",
                 self.slot,
                 owner.slot
@@ -883,7 +883,7 @@ impl HostLane {
             told: None,
         });
         self.tell_gate(gate::LANE, key, owner);
-        log::info!(
+        crate::info!(
             "[host_lane] module {}: owner slot {} lane {owner_key} carried as lane {key}",
             self.slot,
             owner.slot
@@ -930,7 +930,7 @@ impl HostLane {
             }
         }
         if dropped > 0 {
-            log::warn!(
+            crate::warn!(
                 "[host_lane] module {}: lane {} dropped {dropped} record(s) its framing cannot have",
                 self.slot,
                 self.lanes[k].owner_key
@@ -999,7 +999,7 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
     if st.lane.is_closed() && !st.closed_said {
         st.closed_said = say(st.events, event::CLOSED);
         if st.closed_said {
-            log::warn!("[host_lane] module {}: lane closed", st.slot);
+            crate::warn!("[host_lane] module {}: lane closed", st.slot);
         }
     }
     0
@@ -1062,7 +1062,7 @@ unsafe extern "C" fn host_lane_dispatch(
                 .lane
                 .owner_released(owner.slot, owner.generation, RELEASE_WAIT)
             {
-                log::warn!(
+                crate::warn!(
                     "[host_lane] module {}: the provider did not let go of owner slot {} within {:?}",
                     st.slot,
                     owner.slot,

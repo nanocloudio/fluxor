@@ -26,7 +26,7 @@
 //! With no consumer active, [`WhenIdle`] decides whether the record still
 //! enters the ring's history.
 
-use portable_atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// What a push does when no consumer is active.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +88,7 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.lock.store(false, Ordering::Release);
         if let Some(state) = self.masked {
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            crate::arch::atomic::compiler_fence(Ordering::SeqCst);
             crate::kernel::sys::hal::restore_interrupts(state);
         }
     }
@@ -124,7 +124,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     pub fn lock(&self) -> Guard<'_> {
         let masked = if crate::kernel::sys::hal::is_initialised() {
             let state = crate::kernel::sys::hal::disable_interrupts();
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
+            crate::arch::atomic::compiler_fence(Ordering::SeqCst);
             Some(state)
         } else {
             None
@@ -154,25 +154,24 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
         }
         let _g = self.lock();
         let head = self.head.load(Ordering::Relaxed);
+        // Each consumer's tail is read once: a drain on another core moves it
+        // concurrently, and the consumers judged overrun are the ones that
+        // count the drop.
         let mut any_active = false;
-        let mut overrun = false;
-        for slot in 0..N {
+        let mut overrun = [false; N];
+        for (slot, over) in overrun.iter_mut().enumerate() {
             if self.active[slot].load(Ordering::Acquire) {
                 any_active = true;
-                if self.lag(slot, head) + len > CAP {
-                    overrun = true;
-                }
+                *over = self.lag(slot, head) + len > CAP;
             }
         }
         if !any_active && self.when_idle == WhenIdle::Discard {
             return Pushed::NoConsumer;
         }
-        if overrun {
+        if overrun.contains(&true) {
             let unit = self.unit(len);
-            for slot in 0..N {
-                if self.active[slot].load(Ordering::Acquire) && self.lag(slot, head) + len > CAP {
-                    self.dropped[slot].fetch_add(unit, Ordering::Relaxed);
-                }
+            for (slot, _) in overrun.iter().enumerate().filter(|(_, o)| **o) {
+                self.dropped[slot].fetch_add(unit, Ordering::Relaxed);
             }
             return Pushed::Dropped;
         }

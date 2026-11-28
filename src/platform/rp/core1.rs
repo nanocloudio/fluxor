@@ -29,15 +29,15 @@
 //!   own fault, a halted graph, a reset) it first puts core 1 back in the
 //!   bootrom ([`stop`]), so nothing runs beside the report or the reboot.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use fluxor_contracts::boot_config::ExecMode;
 
 use crate::kernel::exec::domains::{self, core_map, quiesce};
 use crate::kernel::exec::scheduler;
 use crate::platform::chip;
-use crate::platform::rp_regs::{read32, write32};
-use crate::platform::rp_timer::alarm::SECONDARY;
+use crate::platform::rp::regs::{read32, write32};
+use crate::platform::rp::timer::alarm::SECONDARY;
 
 /// The domain core 1 runs, from the target's map.
 pub const DOMAIN: Option<usize> = core_map::secondary_domain(&chip::DOMAIN_CORES, 1);
@@ -166,7 +166,7 @@ fn ram_park(watch: &AtomicU32, record: &AtomicU32, value: u32) {
     unsafe { fluxor_rp_ram_park(watch.as_ptr(), record.as_ptr(), value, HEARTBEAT.as_ptr()) };
 }
 
-/// The platform's quiesce park (`domains::Platform::park`): the RAM park on
+/// The platform's quiesce park (`hal::Smp::park`): the RAM park on
 /// the generation, then whatever core 0 changed for core 1 while it was
 /// parked.
 fn park(generation_word: &AtomicU32, parked_word: &AtomicU32, generation: u32) {
@@ -177,9 +177,9 @@ fn park(generation_word: &AtomicU32, parked_word: &AtomicU32, generation: u32) {
         let parked_at = SECONDARY.now_raw_lo();
         ram_park(generation_word, parked_word, generation);
         let parked_for = SECONDARY.now_raw_lo().wrapping_sub(parked_at);
-        crate::platform::rp_step_guard::rp_step_guard_defer(parked_for);
+        crate::platform::rp::step_guard::rp_step_guard_defer(parked_for);
         // A park for a flash write ends with the cache empty.
-        crate::platform::rp_step_guard::park_ended();
+        crate::platform::rp::step_guard::park_ended();
     });
     apply_if_changed();
 }
@@ -235,12 +235,12 @@ pub fn reset() {
     // SAFETY: a PSM register with the atomic aliases; the writes touch only
     // processor 1's bit, and the read-back waits for the force to take.
     unsafe {
-        crate::platform::rp_regs::set_bits(PSM_FRCE_OFF, PSM_PROC1);
+        crate::platform::rp::regs::set_bits(PSM_FRCE_OFF, PSM_PROC1);
         let mut reads = 0;
         while read32(PSM_FRCE_OFF) & PSM_PROC1 == 0 && reads < FORCE_READS {
             reads += 1;
         }
-        crate::platform::rp_regs::clear_bits(PSM_FRCE_OFF, PSM_PROC1);
+        crate::platform::rp::regs::clear_bits(PSM_FRCE_OFF, PSM_PROC1);
     }
 }
 
@@ -252,7 +252,7 @@ pub fn reset() {
 /// launched again in this boot.
 pub fn stop() {
     reset();
-    crate::arch::critical_section_impl::abandon(1);
+    crate::arch::critical::abandon(1);
     GO.store(0, Ordering::Release);
     LAUNCHED.store(false, Ordering::Release);
     quiesce::STRUCTURAL.leave_loop(1);
@@ -286,7 +286,7 @@ pub fn launch() -> bool {
 /// Reset core 1, send it the bootrom's launch sequence and wait for it to
 /// reach its RAM wait, all within [`LAUNCH_BOUND_US`].
 fn launch_sequence() -> bool {
-    crate::platform::rp_timer::start_secondary_tick();
+    crate::platform::rp::timer::start_secondary_tick();
     // Each attempt starts from a core 1 fresh out of reset, with its stack
     // painted and its wait not yet reached. The sequence below copes with
     // core 1 being anywhere on its way to the bootrom's wait.
@@ -298,8 +298,8 @@ fn launch_sequence() -> bool {
     let entry = core1_entry as unsafe extern "C" fn() -> ! as usize as u32;
     // The bootrom's sequence: each word is echoed; a wrong echo starts over.
     let sequence = [0, 0, 1, chip::FLASH_BASE, top, entry | 1];
-    let deadline = crate::platform::rp_timer::now_us() + LAUNCH_BOUND_US;
-    let expired = || crate::platform::rp_timer::now_us() >= deadline;
+    let deadline = crate::platform::rp::timer::now_us() + LAUNCH_BOUND_US;
+    let expired = || crate::platform::rp::timer::now_us() >= deadline;
     let mut at = 0;
     while at < sequence.len() {
         let word = sequence[at];
@@ -399,9 +399,8 @@ unsafe extern "C" fn core1_entry() -> ! {
         let limit = stack_floor() as u32;
         core::arch::asm!("msr MSPLIM, {0}", in(reg) limit, options(nomem, nostack, preserves_flags));
     }
-    crate::platform::rp_counters::enable_cycle_counter();
-    #[cfg(feature = "kernel-mpu")]
-    crate::platform::rp_protection::init_core();
+    crate::platform::rp::counters::enable_cycle_counter();
+    crate::platform::rp::protection::init_core();
     // This core's alarms quiet, their lines enabled here, where only this
     // core can enable them.
     for (idx, irq) in [
@@ -432,12 +431,12 @@ unsafe extern "C" fn core1_entry() -> ! {
     let domain = DOMAIN.unwrap_or(1);
     apply();
     if scheduler::domain_exec_mode(domain) == ExecMode::Tick {
-        let period_us = domains::seed_core_tick(domain, &PLATFORM);
+        let period_us = domains::seed_core_tick(domain, &SMP);
         SECONDARY.ack(chip::SECONDARY_TIMER_ALARM_SCHEDULER);
         SECONDARY.set_target_from_now(chip::SECONDARY_TIMER_ALARM_SCHEDULER, period_us);
         SECONDARY.set_enabled(chip::SECONDARY_TIMER_ALARM_SCHEDULER, true);
     }
-    domains::run(domain, &PLATFORM)
+    domains::run(domain, &SMP)
 }
 
 // ── What core 1 applies itself ───────────────────────────────────────────
@@ -466,7 +465,7 @@ fn apply() {
         LINES_ENABLED[reg].fetch_and(!released, Ordering::AcqRel);
         LINES_OWNED[reg].fetch_and(!released, Ordering::AcqRel);
     }
-    crate::platform::rp_step_guard::rp_module_timer_arm_this_core();
+    crate::platform::rp::step_guard::rp_module_timer_arm_this_core();
     APPLIED_GEN.store(generation, Ordering::Release);
 }
 
@@ -570,14 +569,14 @@ fn set_tick(_core_id: usize, period_us: u32) {
 
 fn after_pass(_domain_id: usize, _core_id: usize, _mode: ExecMode, _passes: u32) {
     HEARTBEAT.fetch_add(1, Ordering::Relaxed);
-    crate::platform::rp_step_guard::pass_ended();
+    crate::platform::rp::step_guard::pass_ended();
     apply_if_changed();
 }
 
 /// What the RP2350 supplies to the shared domain loop. Core 1 runs the loop;
 /// core 0 runs its own, over its domains, and uses the quiesce and the
 /// bridges through the same seam.
-pub static PLATFORM: domains::Platform = domains::Platform {
+pub static SMP: crate::kernel::sys::hal::Smp = crate::kernel::sys::hal::Smp {
     core_id: chip::core_id,
     signal,
     wait_event: wait,
@@ -585,7 +584,8 @@ pub static PLATFORM: domains::Platform = domains::Platform {
     // does core 0's `sev`: a quiesce reaches a core waiting for its tick.
     wait_interrupt: wait,
     park,
-    counter: crate::platform::rp_timer::now_us,
+    watch: super::entry::watch_core1,
+    counter: crate::platform::rp::timer::now_us,
     us_to_ticks: |us| us,
     interrupts: |_| INTERRUPTS.load(Ordering::Relaxed),
     set_tick,
@@ -614,7 +614,11 @@ pub unsafe extern "C" fn TIMER0_IRQ_2() {
         } else {
             SECONDARY.set_target(idx, next);
         }
-    } else {
+    } else if SECONDARY.now_raw_lo().wrapping_sub(SECONDARY.target(idx)) <= i32::MAX as u32 {
+        // The bound this wait armed has passed. A pend left from an earlier
+        // wait, taken once interrupts are unmasked after `wait` armed a new
+        // bound, must not switch the new one off: the core would then sleep
+        // with nothing but another core's event to end it.
         SECONDARY.set_enabled(idx, false);
     }
 }
@@ -684,7 +688,7 @@ pub fn stop_for_node_fault(kind: NodeFaultKind, pc: u32, lr: u32, cfsr: u32, bfa
     {
         slot.store(value, Ordering::Relaxed);
     }
-    crate::arch::critical_section_impl::abandon(1);
+    crate::arch::critical::abandon(1);
     NODE_FAULT.store(
         match kind {
             NodeFaultKind::Fault => 1,
@@ -783,12 +787,12 @@ pub fn park_for_xip_detach() -> Result<bool, ParkError> {
         return Ok(false);
     }
     let bound = u64::from(
-        crate::platform::rp_step_guard::armed_deadline_us(1)
+        crate::platform::rp::step_guard::armed_deadline_us(1)
             .unwrap_or(chip::DEFAULT_STEP_DEADLINE_US)
             .min(scheduler::STEP_BUDGET_HARD_CAP_US),
     ) + 1_000;
-    let deadline = crate::platform::rp_timer::now_us() + bound;
-    let expired = || crate::platform::rp_timer::now_us() >= deadline;
+    let deadline = crate::platform::rp::timer::now_us() + bound;
+    let expired = || crate::platform::rp::timer::now_us() >= deadline;
     // Between `go` and its loop core 1 runs flash code no quiesce waits for.
     while !domains::in_loop(1) {
         if expired() {

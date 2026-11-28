@@ -1,9 +1,9 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712"]
+hardware_targets = ["uefi"]
 grants = ["metal_device.mmio", "metal_device.dma"]
 
 # Fixture for the bounds on register access through an aperture and on the
-# cache-maintenance opcodes, on QEMU virt. On its first step it asks for what
+# cache-maintenance opcodes, on the uefi runtime under QEMU. On its first step it asks for what
 # must be refused — an aperture the machine does not have, a read through a
 # handle naming none, an unaligned read, one past the aperture, a cache flush
 # of no allocation of its own, a flush that wraps — and for what must be

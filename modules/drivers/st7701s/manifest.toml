@@ -1,8 +1,8 @@
 version = "1.0.0"
 type = "Sink"
 hardware_targets = ["rp2350"]
-# The PIO blocks and the register SPI pins are reached through the raw
-# bridge: the driver claims the two PIO blocks it is given.
+# The PIO blocks are reached through the raw bridge: the driver claims the
+# two PIO blocks it is given. The register SPI pins are GPIO claims.
 grants = ["rp_raw"]
 # A panel scanned out by PIO and a DMA scan list: it owns the display's
 # refresh timeline, so it qualifies as a `presentation.clock` for solo

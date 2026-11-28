@@ -124,6 +124,9 @@ resets_pll_usb_bit = 15
 # immediately after the table, so an IRQ with no entry would branch into it
 # and fault before any handler exists to say so.
 irq_count = 52
+# The NVIC lines of DMA_IRQ_0 and DMA_IRQ_1 (datasheet §3.2): the kernel takes
+# the first on core 0 and the second on a second core, for the scan lists.
+dma_irq_lines = [10, 11]
 resets_base = "0x40020000"
 resets_usbctrl_bit = 28
 rosc_base = "0x400e8000"
@@ -224,8 +227,14 @@ flash_program_size = "0x100"
 kernel_flash_reserve = "0xA0000"
 ram_base = "0x20000000"
 ram_size = "0x82000"
+# The bootrom, mapped from zero: every function pointer read out of its
+# header lies inside it.
+rom_size = "0x8000"
 
 [kernel]
+# The kernel log facade's compile-time floor: a record below it contributes
+# no format string to the image.
+log_level = "info"
 watchdog_ctrl = "0x400D8000"
 # PSM watchdog-select register and the mask of the power-on state machine's
 # blocks a watchdog trigger resets: bits 2 to 24, every block from the ring
@@ -264,6 +273,10 @@ state_arena_kb = 240
 # src/kernel/config.rs, which the kernel's loader enforces.
 module_code_kb = 1024
 buffer_arena_kb = 64
+# No elastic grants and no code region on an MCU: `ELASTIC_ALLOC` is refused,
+# and updates are the flash graph slots, not RAM images.
+elastic_region_kb = 0
+code_region_kb = 0
 # The kernel's one static pool. Each graph's plan
 # splits it at boot: the kernel tables its plan sizes (module slots,
 # channels, events, timers, tracked handles, the state free list) off the
@@ -303,12 +316,18 @@ ram_static_max_kb = 466
 # step there and reports the measured depths.
 kernel_stack_reserve_kb = 14
 # Clock profile. The production system clock is the datasheet default;
-# `overclock_sys_hz` is a non-production profile selected by the
-# `rp-overclock` cargo feature and is never what a shipped image runs.
+# `overclock_sys_hz` is the fastest a board may run the die at
+# (`[hardware.clock] sys_hz` of a board file), and no shipped board does.
 # USB needs exactly 48 MHz whichever system clock is in force.
 sys_hz = 150000000
 overclock_sys_hz = 240000000
 usb_hz = 48000000
+# The fastest system clock the default core voltage supports: RP2350 has no
+# documented support for other voltages or clocks, so the kernel refuses a
+# faster clock rather than run out of spec.
+default_voltage_max_hz = 150000000
+# Watchdog counter ticks per microsecond of timeout.
+watchdog_ticks_per_us = 1
 flash_erase_block_size = "0x80000000"
 flash_erase_cmd = "0x00"
 
@@ -405,6 +424,17 @@ secondary_alarms = [
     { index = 2, owner = "scheduler", irq = 2 },
     { index = 3, owner = "module_timer", irq = 3 },
 ]
+
+# The kernel clock. `drift_ppm`: the oscillator drift the wall clock admits
+# per elapsed time, for the 12 MHz crystal (XOSC). `tick_granularity_ns`: the
+# smallest step the monotonic clock's readings move by (`now_micros` reads in
+# whole microseconds). `wall`: the strongest source class the kernel vouches
+# for the calendar clock with (`time.wall` `source`): `network_sync` once a
+# time client in the graph anchors it, or the host's own synchronised clock.
+[clock]
+drift_ppm = 100
+tick_granularity_ns = 1000
+wall = "network_sync"
 
 # Which core runs each execution domain. One domain loop runs per core,
 # passing over that core's domains in index order: domain 1 has core 1 to

@@ -103,7 +103,7 @@ pub static WASM_BROWSER_MIDI_IN: NativeVtable = super::heap_native(
 /// `state` is the instance's zeroed arena state; the current module is
 /// `init.slot`.
 unsafe fn new_in(state: *mut u8, init: &NativeInit<'_>) -> i32 {
-    log::warn!(
+    crate::warn!(
         "[wasm-kernel] module {}: wasm_browser_midi_in is a STUB (Web MIDI not yet implemented)",
         init.slot
     );
@@ -131,7 +131,7 @@ pub static WASM_BROWSER_MIDI_OUT: NativeVtable = super::heap_native(
 /// `state` is the instance's zeroed arena state; the current module is
 /// `init.slot`.
 unsafe fn new_out(state: *mut u8, init: &NativeInit<'_>) -> i32 {
-    log::warn!("[wasm-kernel] module {}: wasm_browser_midi_out is a STUB (Web MIDI not yet implemented; drains input channel)", init.slot);
+    crate::warn!("[wasm-kernel] module {}: wasm_browser_midi_out is a STUB (Web MIDI not yet implemented; drains input channel)", init.slot);
     let events_in = scheduler::module_port(init.slot, midi_out_tags::PORT_EVENTS);
     // SAFETY: the constructor's own contract; the instance is built on
     // the slot's heap, which the current module allocates through.

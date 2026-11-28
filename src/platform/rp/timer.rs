@@ -100,7 +100,7 @@ pub const fn alarm_value(now_us: u64, deadline_us: u64) -> (u32, bool) {
 #[inline]
 pub fn now_us() -> u64 {
     use crate::platform::chip::MONOTONIC_BASE;
-    use crate::platform::rp_regs::read32;
+    use crate::platform::rp::regs::read32;
     let base = MONOTONIC_BASE as usize;
     loop {
         // SAFETY: the generated monotonic-timer base for this silicon; the
@@ -190,20 +190,10 @@ pub unsafe fn ack_scheduler_alarm() {
 
 /// # Safety
 /// ISR vector entry — invoked by the NVIC, never directly. Runs in
-/// interrupt context; acknowledges the scheduler alarm and returns.
-#[cfg(all(feature = "rp", not(feature = "chip-rp2040")))]
-#[no_mangle]
-pub unsafe extern "C" fn TIMER1_IRQ_2() {
-    // SAFETY: this is the scheduler alarm's own handler.
-    unsafe { ack_scheduler_alarm() };
-}
-
-/// # Safety
-/// ISR vector entry — invoked by the NVIC, never directly. Same
-/// constraints as the RP2350 variant.
-#[cfg(all(feature = "rp", feature = "chip-rp2040"))]
-#[no_mangle]
-pub unsafe extern "C" fn TIMER_IRQ_1() {
+/// interrupt context; acknowledges the scheduler alarm and returns. Placed
+/// on the scheduler alarm's line (`chip::TIMER_IRQ_SCHEDULER`).
+#[cfg(feature = "rp")]
+pub unsafe extern "C" fn scheduler_alarm_irq() {
     // SAFETY: this is the scheduler alarm's own handler.
     unsafe { ack_scheduler_alarm() };
 }
@@ -226,7 +216,7 @@ pub unsafe extern "C" fn TIMER_IRQ_1() {
 #[cfg(all(feature = "rp", not(feature = "chip-rp2040")))]
 fn start_monotonic_tick() {
     use crate::platform::chip::TICKS_BASE;
-    use crate::platform::rp_regs::write32;
+    use crate::platform::rp::regs::write32;
 
     // TICKS register offsets for the TIMER1 tick generator. Per-instance
     // blocks are 0x0c apart: {ctrl, cycles, count}. TIMER1 is instance 1.
@@ -257,7 +247,7 @@ fn start_monotonic_tick() {
 #[cfg(all(feature = "rp", feature = "smp"))]
 pub fn start_secondary_tick() {
     use crate::platform::chip::TICKS_BASE;
-    use crate::platform::rp_regs::write32;
+    use crate::platform::rp::regs::write32;
 
     // The TICKS block's generators are 0x0c apart, {ctrl, cycles, count}:
     // PROC0, PROC1, TIMER0 at 0x18, TIMER1 at 0x24.
@@ -284,7 +274,7 @@ pub fn start_secondary_tick() {
 /// not count until that tick runs.
 #[cfg(all(feature = "rp", feature = "chip-rp2040"))]
 fn start_monotonic_tick() {
-    crate::platform::rp_watchdog::start_tick();
+    crate::platform::rp::watchdog::start_tick();
 }
 
 /// Start the monotonic timer and enable the scheduler alarm's NVIC line.
@@ -350,7 +340,7 @@ pub mod addr {
 #[cfg(feature = "rp")]
 pub mod alarm {
     use crate::platform::chip::{MONOTONIC_BASE, TIMER_INTE_OFFSET, TIMER_INTR_OFFSET};
-    use crate::platform::rp_regs::{clear_bits, clear_w1c, read32, set_bits, write32};
+    use crate::platform::rp::regs::{clear_bits, clear_w1c, read32, set_bits, write32};
 
     use super::addr;
 

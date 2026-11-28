@@ -1,3 +1,5 @@
+use fluxor_contracts::params_tlv;
+
 // Runtime parameter overrides on Linux: the file-backed twin of the RP
 // flash sector.
 //
@@ -92,7 +94,7 @@ pub fn boot_scan() {
         match parse(&bytes) {
             Some(table) => {
                 if !table.is_empty() {
-                    log::info!(
+                    crate::info!(
                         "[params] {} runtime override(s) from {}",
                         table.len(),
                         path.display()
@@ -101,7 +103,7 @@ pub fn boot_scan() {
                 table
             }
             None => {
-                log::warn!(
+                crate::warn!(
                     "[params] {} does not parse as a parameter store; ignoring it",
                     path.display()
                 );
@@ -160,7 +162,7 @@ pub fn merged_params(module_id: u16, compiled: &[u8]) -> Option<(*const u8, usiz
         mine().map(|o| (o.tag, o.value.as_slice())),
     );
     if merged.dropped != 0 {
-        log::warn!(
+        crate::warn!(
             "[params] {} override(s) for module {} do not fit; compiled values stand",
             merged.dropped,
             id

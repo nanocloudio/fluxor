@@ -24,8 +24,8 @@
 //! The mechanism that traps (SVC on Arm, a host import on wasm) is the
 //! platform's; the decision is made here, once, for every target.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-use portable_atomic::AtomicU64;
+use crate::arch::atomic::AtomicU64;
+use crate::arch::atomic::{AtomicBool, Ordering};
 
 use crate::kernel::exec::scheduler::MAX_MODULES;
 use crate::kernel::sys::errno;
@@ -613,21 +613,21 @@ fn mint_result(module: usize, rc: i32) -> isize {
     if rc >= 0 && !handles::mint(module, rc) {
         // The caller will never hold it, so nothing else would close it.
         let _ = crate::kernel::module::provider::provider_close(rc);
-        log::warn!("[gate] module {module}: handle table full, handle {rc} closed unminted");
+        crate::warn!("[gate] module {module}: handle table full, handle {rc} closed unminted");
         return errno::ENOSPC as isize;
     }
     rc as isize
 }
 
 fn note_refusal(module: usize, op: u32, a: &[usize; 6], why: Refusal) {
-    use portable_atomic::AtomicU32;
+    use crate::arch::atomic::AtomicU32;
     // A refusal is the module misbehaving; logging every one would let it
     // flood the log. The first few say what happened, and a steady trickle
     // after that keeps a persistent offender visible.
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     let n = LOGGED.fetch_add(1, Ordering::Relaxed);
     if n < 16 || n.is_multiple_of(256) {
-        log::warn!(
+        crate::warn!(
             "[gate] module {} op {} refused: {:?} (a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x})",
             module,
             op,

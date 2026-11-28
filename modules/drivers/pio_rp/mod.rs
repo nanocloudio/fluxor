@@ -2,7 +2,9 @@
 //!
 //! Handles three PIO service modes via polling + kernel bridges:
 //!   - **TX Stream** (mode 0): double-buffered DMA to PIO TX FIFO
-//!   - **Cmd** (mode 1): bidirectional PIO transfers (gSPI-style)
+//!   - **Cmd** (mode 1): bidirectional PIO transfers (gSPI-style): the
+//!     state machine is seeded with the frame's bit counts by forced
+//!     instructions, then two DMA channels move the frame through its FIFOs
 //!   - **RX Stream** (mode 2): continuous DMA capture from PIO RX FIFO
 //!
 //! Consumers (i2s, cyw43, st7701s, mic_source) call through the HAL_PIO
@@ -11,7 +13,8 @@
 //!
 //! All hardware access goes through kernel bridges:
 //!   - PIO register bridge (`pio_raw::*`, `rp_raw::PIO_SM_EXEC`-`rp_raw::PIO_SM_RESTART`): SM config,
-//!     instruction memory
+//!     instruction memory, forced instructions, TX FIFO writes
+//!   - PLATFORM_DMA `channel::*`: the command transfers' two channels
 //!   - PLATFORM_DMA_FD `fd::*` (`platform_dma_fd::CREATE`-`platform_dma_fd::QUEUE`): DMA fd lifecycle + transfers
 //!   - HANDLE_POLL (`kernel::HANDLE_POLL`): non-blocking DMA completion check
 
@@ -121,16 +124,15 @@ const RX_STREAM_SET_RATE: u32 = abi::registry::pio::RX_STREAM_SET_RATE;
 
 // Kernel bridge opcodes imported from the layered ABI.
 use abi::platform::rp::pio_raw::{
-    CMD_POLL as PIO_CMD_XFER_POLL, CMD_TRANSFER as PIO_CMD_XFER,
     INPUT_SYNC_BYPASS as PIO_INPUT_SYNC_BYPASS, INSTR_ALLOC as PIO_INSTR_ALLOC,
     INSTR_FREE as PIO_INSTR_FREE, INSTR_WRITE as PIO_INSTR_WRITE, PIN_LEVEL as PIO_PIN_LEVEL,
     PIN_SETUP as PIO_PIN_SETUP, SM_ENABLE as PIO_SM_ENABLE, SM_EXEC as PIO_SM_EXEC,
-    SM_RESTART as PIO_SM_RESTART, SM_WRITE_REG as PIO_SM_WRITE_REG,
+    SM_RESTART as PIO_SM_RESTART, SM_WRITE_REG as PIO_SM_WRITE_REG, TXF_WRITE as PIO_TXF_WRITE,
 };
 // pio_rp uses BOTH DMA families:
 //   * `dma_fd::*` for stream transfers (ping-pong queued) — see the
 //     dma_fd_* helpers below.
-//   * `dma_channel::*` for CMD blocking transfers — see raw_dma_* helpers.
+//   * `dma_channel::*` for CMD transfers — see raw_dma_* helpers.
 // Both families live under the single PLATFORM_DMA contract.
 use abi::kernel_abi::HANDLE_POLL as FD_POLL;
 use abi::platform::rp::dma_raw::{channel as dma_channel, fd as dma_fd};
@@ -220,33 +222,42 @@ struct CmdSlot {
     clock_div: u32,
     instr_mask: u32,
     instr_origin: u8,
-    /// TX and RX DMA channel numbers (0xFF none), which a command transfer
-    /// names; separate, so both directions run at once.
-    dma_ch_tx: u8,
-    dma_ch_rx: u8,
     /// Where the slot's setup stands (`SETUP_*`): run by this module's step
     /// after `CMD_CONFIGURE`, one stage a step.
     setup: u8,
-    /// The handles the two channels are freed through (-1 none).
+    _pad1: [u8; 2],
+    /// The TX and RX DMA channels' handles (-1 none): separate, so both
+    /// directions run at once.
     dma_h_tx: i32,
     dma_h_rx: i32,
-    /// The transfer in flight: the words it receives, and its frame's
-    /// total bytes.
+    /// `tx_scratch` lent on the TX channel and `rx_scratch` on the RX
+    /// channel (cookie [`CMD_LEND`]), each lend's handle (-1 none).
+    lend_tx: i32,
+    lend_rx: i32,
+    /// The transfer in flight: the words it receives, its frame's total
+    /// bytes, and when it started (µs).
     xfer_rx_words: u32,
     xfer_total: u32,
-    /// The scratch below is lent on the PIO claim (cookie [`cmd_lend`]):
-    /// the kernel's DMA reads `tx_scratch` and writes `rx_scratch`.
-    lent: u8,
-    _pad2: [u8; 3],
+    xfer_started_us: u64,
     program: PioProgram,
     tx_scratch: [u32; CMD_TX_WORDS],
     rx_scratch: [u32; CMD_RX_WORDS],
 }
 
-/// Cookie of command slot `idx`'s scratch lend on its PIO claim.
-const fn cmd_lend(idx: usize) -> u32 {
-    idx as u32 + 1
-}
+/// Cookie of a command slot's scratch lend on each of its channels.
+const CMD_LEND: u32 = 1;
+
+/// `OUT X, 32`: consume a FIFO word into the X scratch register.
+const PIO_OUT_X_32: u16 = 0x6020;
+/// `OUT Y, 32`.
+const PIO_OUT_Y_32: u16 = 0x6040;
+/// `SET PINDIRS, 1`: drive the data pin.
+const PIO_SET_PINDIRS_1: u16 = 0xE081;
+
+/// Longest a command transfer may run before `CMD_POLL` gives it up. A full
+/// frame at the slowest configured clock is well under a millisecond, so
+/// this only fires for a transfer that has stopped.
+const XFER_LIMIT_US: u64 = 50_000;
 
 // ============================================================================
 // RX Stream Slot
@@ -333,6 +344,20 @@ unsafe fn pio_sm_exec(sys: &SyscallTable, pio: PioRef, sm: u8, instr: u16) {
     *p.add(2) = ib[0];
     *p.add(3) = ib[1];
     (sys.provider_call)(pio.h, PIO_SM_EXEC, p, 4, core::ptr::null_mut(), 0);
+}
+
+#[inline(always)]
+unsafe fn pio_txf_write(sys: &SyscallTable, pio: PioRef, sm: u8, value: u32) {
+    let v = value.to_le_bytes();
+    let mut buf = [pio.num, sm, v[0], v[1], v[2], v[3]];
+    (sys.provider_call)(
+        pio.h,
+        PIO_TXF_WRITE,
+        buf.as_mut_ptr(),
+        6,
+        core::ptr::null_mut(),
+        0,
+    );
 }
 
 #[inline(always)]
@@ -488,35 +513,34 @@ unsafe fn dma_fd_poll(sys: &SyscallTable, fd: i32) -> bool {
 
 // Raw DMA helpers (for CMD transfers) — opcodes imported.
 
-/// A DMA channel this module holds: the handle its ops go through, and the
-/// channel number a PIO command transfer names.
-#[derive(Clone, Copy)]
-struct DmaChan {
-    h: i32,
-    ch: u8,
+/// Allocate a DMA channel on PLATFORM_DMA: its handle, or <0.
+unsafe fn raw_dma_alloc(sys: &SyscallTable) -> i32 {
+    const PLATFORM_DMA: u32 = abi::registry::platform_dma::ID as u32;
+    (sys.provider_open)(PLATFORM_DMA, dma_channel::ALLOC, core::ptr::null(), 0)
 }
 
-/// Allocate a DMA channel on PLATFORM_DMA (gated by `platform_raw`).
-unsafe fn raw_dma_alloc(sys: &SyscallTable) -> Option<DmaChan> {
-    const PLATFORM_DMA: u32 = abi::registry::platform_dma::ID as u32;
-    let h = (sys.provider_open)(PLATFORM_DMA, dma_channel::ALLOC, core::ptr::null(), 0);
-    if h < 0 {
-        return None;
-    }
-    let mut ch = [0u8];
-    let rc = (sys.provider_call)(
+/// Start `count` words of channel `h`'s lend, paced by `dreq`.
+unsafe fn raw_dma_start(sys: &SyscallTable, h: i32, count: u32, dreq: u8) -> i32 {
+    let mut arg = abi::platform::rp::dma_raw::start::encode(
+        CMD_LEND,
+        0,
+        count,
+        dreq,
+        DMA_FLAG_INCR | DMA_FLAG_SIZE_32,
+    );
+    (sys.provider_call)(
         h,
-        dma_channel::CHANNEL,
-        ch.as_mut_ptr(),
-        1,
+        dma_channel::START,
+        arg.as_mut_ptr(),
+        arg.len(),
         core::ptr::null_mut(),
         0,
-    );
-    if rc < 0 {
-        raw_dma_free(sys, h);
-        return None;
-    }
-    Some(DmaChan { h, ch: ch[0] })
+    )
+}
+
+/// Channel `h`'s state: 1 moving, 0 stopped, <0 refused.
+unsafe fn raw_dma_op(sys: &SyscallTable, h: i32, op: u32) -> i32 {
+    (sys.provider_call)(h, op, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0)
 }
 
 /// Free a channel [`raw_dma_alloc`] gave, through its handle.
@@ -1184,10 +1208,10 @@ pub unsafe extern "C" fn pio_dispatch(
                     (*cp).program_loaded = 0;
                     (*cp).program_status = 0;
                     (*cp).instr_mask = 0;
-                    (*cp).dma_ch_tx = 0xFF;
-                    (*cp).dma_ch_rx = 0xFF;
                     (*cp).dma_h_tx = -1;
                     (*cp).dma_h_rx = -1;
+                    (*cp).lend_tx = -1;
+                    (*cp).lend_rx = -1;
                     return i as i32;
                 }
                 i += 1;
@@ -1253,7 +1277,7 @@ pub unsafe extern "C" fn pio_dispatch(
             if (*cp).setup != SETUP_DONE {
                 return abi::errno::EAGAIN;
             }
-            if (*cp).program_loaded == 0 || (*cp).lent == 0 {
+            if (*cp).program_loaded == 0 || (*cp).lend_tx < 0 || (*cp).lend_rx < 0 {
                 return -5;
             }
 
@@ -1306,43 +1330,41 @@ pub unsafe extern "C" fn pio_dispatch(
 
             let origin = (*cp).instr_origin;
             let pio = (*cp).pio;
-            let sm_n = (*cp).sm_num;
-            let dma_ch_tx = (*cp).dma_ch_tx;
-            let dma_ch_rx = (*cp).dma_ch_rx;
-            if dma_ch_tx == 0xFF || dma_ch_rx == 0xFF {
-                return -5;
-            }
+            let sm = (*cp).sm_num;
+            let sm_mask = 1u8 << sm;
 
-            // Atomic PIO CMD transfer via kernel — all SM setup + DMA in one
-            // call to eliminate syscall latency between register writes. The
-            // words move through the slot's scratch, lent on the PIO claim.
-            use abi::platform::rp::pio_raw::cmd_transfer as ct;
-            let mut xfer = [0u8; ct::LEN];
-            xfer[ct::PIO] = pio.num;
-            xfer[ct::SM] = sm_n;
-            xfer[ct::ORIGIN] = origin;
-            let put = |b: &mut [u8; ct::LEN], at: usize, v: u32| {
-                b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            };
-            put(&mut xfer, ct::WRITE_BITS, write_bits as u32);
-            put(&mut xfer, ct::READ_BITS, read_bits as u32);
-            put(&mut xfer, ct::LEND, cmd_lend(idx));
-            put(&mut xfer, ct::TX_OFFSET, 0);
-            put(&mut xfer, ct::TX_WORDS, tx_words as u32);
-            put(&mut xfer, ct::RX_OFFSET, (CMD_TX_WORDS * 4) as u32);
-            xfer[ct::CH_TX] = dma_ch_tx;
-            xfer[ct::CH_RX] = dma_ch_rx;
-            let rc = (sys.provider_call)(
-                pio.h,
-                PIO_CMD_XFER,
-                xfer.as_mut_ptr(),
-                ct::LEN,
-                core::ptr::null_mut(),
-                0,
-            );
+            // Seed X with the bits to write and Y with the bits to read, each
+            // pushed through the TX FIFO and consumed by a forced OUT; drive
+            // the data pin for the TX phase; jump to the program; enable the
+            // machine. Each forced instruction retires long before the next
+            // call reaches the block.
+            pio_sm_enable(sys, pio, sm_mask, false);
+            pio_txf_write(sys, pio, sm, write_bits as u32);
+            pio_sm_exec(sys, pio, sm, PIO_OUT_X_32);
+            pio_txf_write(sys, pio, sm, read_bits as u32);
+            pio_sm_exec(sys, pio, sm, PIO_OUT_Y_32);
+            pio_sm_exec(sys, pio, sm, PIO_SET_PINDIRS_1);
+            pio_sm_exec(sys, pio, sm, origin as u16);
+            pio_sm_enable(sys, pio, sm_mask, true);
+
+            // Both directions at once, on their own channels, and return
+            // without waiting: the machine stalls on its empty TX FIFO until
+            // the TX channel feeds it. RX is armed first, so its DREQ watches
+            // the FIFO before TX fills it; it runs even for a write-only
+            // frame, since the program completes the full TX→RX cycle.
+            let tx_dreq = (pio.num << 3) + sm;
+            let rc = raw_dma_start(sys, (*cp).dma_h_rx, read_words as u32, tx_dreq + 4);
             if rc < 0 {
                 return rc;
             }
+            if tx_words > 0 {
+                let rc = raw_dma_start(sys, (*cp).dma_h_tx, tx_words as u32, tx_dreq);
+                if rc < 0 {
+                    raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::ABORT);
+                    return rc;
+                }
+            }
+            (*cp).xfer_started_us = dev_micros(sys);
             // Started, not finished. RX lands in the RX scratch as the
             // transfer runs; `CMD_POLL` copies it out once both DMA channels
             // have stopped.
@@ -1355,7 +1377,8 @@ pub unsafe extern "C" fn pio_dispatch(
             // Completion of the transfer started by `CMD_TRANSFER`: `EAGAIN`
             // while it runs, the byte count once it has finished and its RX
             // words have been copied to `data`, 0 when nothing is in flight,
-            // and the kernel's error if it gave up on the transfer.
+            // and `ETIMEDOUT` once it has run past [`XFER_LIMIT_US`] (both
+            // channels aborted), or a channel's refusal.
             const EAGAIN: i32 = -11;
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
@@ -1365,22 +1388,28 @@ pub unsafe extern "C" fn pio_dispatch(
             if (*cp).state != SLOT_BUSY {
                 return if (*cp).state == SLOT_READY { 0 } else { -5 };
             }
-            let mut chans = [(*cp).dma_ch_tx, (*cp).dma_ch_rx];
-            let rc = (sys.provider_call)(
-                -1,
-                PIO_CMD_XFER_POLL,
-                chans.as_mut_ptr(),
-                2,
-                core::ptr::null_mut(),
-                0,
-            );
-            if rc == 1 {
-                return EAGAIN;
+            let tx = raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::BUSY);
+            let rx = raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::BUSY);
+            if tx < 0 || rx < 0 {
+                (*cp).state = SLOT_READY;
+                return if tx < 0 { tx } else { rx };
+            }
+            if tx == 1 || rx == 1 {
+                if dev_micros(sys).wrapping_sub((*cp).xfer_started_us) <= XFER_LIMIT_US {
+                    return EAGAIN;
+                }
+                raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::ABORT);
+                raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::ABORT);
+                (*cp).state = SLOT_READY;
+                let line = if tx == 1 {
+                    b"[pio] cmd transfer timed out, tx busy".as_slice()
+                } else {
+                    b"[pio] cmd transfer timed out, rx busy".as_slice()
+                };
+                dev_log(sys, 1, line.as_ptr(), line.len());
+                return abi::errno::ETIMEDOUT;
             }
             (*cp).state = SLOT_READY;
-            if rc < 0 {
-                return rc;
-            }
             let rx_words = (*cp).xfer_rx_words as usize;
             let rx_ptr = data;
             let rx_len = data_len;
@@ -1434,15 +1463,22 @@ pub unsafe extern "C" fn pio_dispatch(
             }
             (*cp).setup = SETUP_DONE;
             pio_sm_enable(sys, (*cp).pio, 1 << (*cp).sm_num, false);
+            // The channels stop before the scratch they move is taken back.
             if (*cp).dma_h_tx >= 0 {
                 raw_dma_free(sys, (*cp).dma_h_tx);
                 (*cp).dma_h_tx = -1;
-                (*cp).dma_ch_tx = 0xFF;
             }
             if (*cp).dma_h_rx >= 0 {
                 raw_dma_free(sys, (*cp).dma_h_rx);
                 (*cp).dma_h_rx = -1;
-                (*cp).dma_ch_rx = 0xFF;
+            }
+            if (*cp).lend_tx >= 0 {
+                dev_lend_close(sys, (*cp).lend_tx);
+                (*cp).lend_tx = -1;
+            }
+            if (*cp).lend_rx >= 0 {
+                dev_lend_close(sys, (*cp).lend_rx);
+                (*cp).lend_rx = -1;
             }
             if (*cp).instr_mask != 0 {
                 pio_instr_free(sys, (*cp).pio, (*cp).instr_mask);
@@ -1697,11 +1733,11 @@ unsafe fn log_rc(sys: &SyscallTable, msg: &[u8], rc: i32) {
     dev_log(sys, 1, line.as_ptr(), at);
 }
 
-/// Advance command slot `idx`'s setup by one stage: load the program, then
-/// set the pins and the state machine, then take the two DMA channels and
-/// lend the scratch on the PIO claim. A transfer before the last stage is
-/// answered `EAGAIN`; a failed load leaves the slot unusable and says so.
-unsafe fn cmd_setup_step(sys: &SyscallTable, cp: *mut CmdSlot, idx: usize) {
+/// Advance a command slot's setup by one stage: load the program, then set
+/// the pins and the state machine, then take the two DMA channels and lend
+/// each its scratch. A transfer before the last stage is answered `EAGAIN`;
+/// a failed load leaves the slot unusable and says so.
+unsafe fn cmd_setup_step(sys: &SyscallTable, cp: *mut CmdSlot) {
     match (*cp).setup {
         SETUP_LOAD => {
             let (origin, mask) = load_program(sys, (*cp).pio, &(*cp).program, (*cp).instr_mask);
@@ -1722,27 +1758,43 @@ unsafe fn cmd_setup_step(sys: &SyscallTable, cp: *mut CmdSlot, idx: usize) {
             (*cp).setup = SETUP_DMA;
         }
         SETUP_DMA => {
-            // Two raw DMA channels, TX and RX, for full-duplex gSPI.
+            // Two raw DMA channels, TX and RX, for full-duplex gSPI, each
+            // lent the scratch it moves: TX reads `tx_scratch`, RX writes
+            // `rx_scratch`.
             if (*cp).dma_h_tx < 0 {
-                if let Some(c) = raw_dma_alloc(sys) {
-                    (*cp).dma_h_tx = c.h;
-                    (*cp).dma_ch_tx = c.ch;
-                }
+                (*cp).dma_h_tx = raw_dma_alloc(sys);
             }
             if (*cp).dma_h_rx < 0 {
-                if let Some(c) = raw_dma_alloc(sys) {
-                    (*cp).dma_h_rx = c.h;
-                    (*cp).dma_ch_rx = c.ch;
+                (*cp).dma_h_rx = raw_dma_alloc(sys);
+            }
+            if (*cp).dma_h_tx >= 0 && (*cp).lend_tx < 0 {
+                let span = (*cp).tx_scratch.as_mut_ptr() as *mut u8;
+                let rc = dev_lend_open(
+                    sys,
+                    (*cp).dma_h_tx,
+                    LEND_IN,
+                    CMD_LEND,
+                    span,
+                    CMD_TX_WORDS * 4,
+                );
+                if rc >= 0 {
+                    (*cp).lend_tx = rc;
+                } else {
+                    log_rc(sys, b"[pio] cmd lend refused rc=-", rc);
                 }
             }
-            // Both scratch buffers, one span, lent on the PIO claim the
-            // transfers run under.
-            if (*cp).lent == 0 {
-                let span = (*cp).tx_scratch.as_mut_ptr() as *mut u8;
-                let len = (CMD_TX_WORDS + CMD_RX_WORDS) * 4;
-                let rc = dev_lend_open(sys, (*cp).pio.h, LEND_INOUT, cmd_lend(idx), span, len);
+            if (*cp).dma_h_rx >= 0 && (*cp).lend_rx < 0 {
+                let span = (*cp).rx_scratch.as_mut_ptr() as *mut u8;
+                let rc = dev_lend_open(
+                    sys,
+                    (*cp).dma_h_rx,
+                    LEND_OUT,
+                    CMD_LEND,
+                    span,
+                    CMD_RX_WORDS * 4,
+                );
                 if rc >= 0 {
-                    (*cp).lent = 1;
+                    (*cp).lend_rx = rc;
                 } else {
                     log_rc(sys, b"[pio] cmd lend refused rc=-", rc);
                 }
@@ -1772,7 +1824,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         while i < MAX_CMD_SLOTS {
             let cp = s.cmds.as_mut_ptr().add(i);
             if (*cp).state != SLOT_FREE && (*cp).setup != SETUP_DONE {
-                cmd_setup_step(sys, cp, i);
+                cmd_setup_step(sys, cp);
                 has_work = true;
             }
             i += 1;

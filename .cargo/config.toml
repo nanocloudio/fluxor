@@ -3,9 +3,6 @@ runner = "probe-rs run --chip RP2350"
 
 [target.thumbv6m-none-eabi]
 runner = "probe-rs run --chip RP2040"
-rustflags = [
-    "--cfg", "portable_atomic_unsafe_assume_single_core",
-]
 
 # The linker script is emitted by build.rs, which knows the target; this
 # file cannot see Cargo features.

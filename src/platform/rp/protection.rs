@@ -43,7 +43,7 @@
 //! Anything else that traps with the core privileged, or on MSP, is the
 //! kernel's own fault and parks the node.
 
-use portable_atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 use crate::kernel::exec::scheduler::MAX_MODULES;
 use crate::kernel::module::gateway;
@@ -225,13 +225,13 @@ fn gate_lock_peripherals() {
         // SAFETY: ACCESSCTRL registers from the silicon TOML; boot, Secure
         // privileged.
         unsafe {
-            let v = crate::platform::rp_regs::read32(a) & 0xFF;
-            crate::platform::rp_regs::write32(a, GATE_PASSWORD | (v & !GATE_UNPRIVILEGED_AND_NS));
+            let v = crate::platform::rp::regs::read32(a) & 0xFF;
+            crate::platform::rp::regs::write32(a, GATE_PASSWORD | (v & !GATE_UNPRIVILEGED_AND_NS));
         }
         n += 1;
         off += 4;
     }
-    log::info!("[gate] peripherals privileged-only: {n}");
+    crate::info!("[gate] peripherals privileged-only: {n}");
 }
 
 /// Open (or close) one block's peripheral-gate register to Secure
@@ -244,9 +244,9 @@ fn gate_set_unprivileged(gate: u32, open: bool) {
     // SAFETY: an ACCESSCTRL register the TOML names; setup or teardown path,
     // Secure privileged.
     unsafe {
-        let v = crate::platform::rp_regs::read32(a) & 0xFF;
+        let v = crate::platform::rp::regs::read32(a) & 0xFF;
         let v = if open { v | GATE_SU } else { v & !GATE_SU };
-        crate::platform::rp_regs::write32(a, GATE_PASSWORD | v);
+        crate::platform::rp::regs::write32(a, GATE_PASSWORD | v);
     }
 }
 
@@ -353,7 +353,7 @@ pub fn register(module: usize) -> bool {
         if let Some(i) = block {
             gate = chip::DEVICE_RANGE_GATES[i];
         } else {
-            log::error!(
+            crate::error!(
                 "[mpu] module {module}: device window 0x{:x}+{} is outside every grantable block",
                 w.base,
                 w.len
@@ -411,13 +411,13 @@ pub fn register(module: usize) -> bool {
                 if gate != 0 {
                     gate_set_unprivileged(gate, true);
                 }
-                log::info!(
+                crate::info!(
                     "[mpu] module {module} device window 0x{:x}+{} gate=0x{gate:x}",
                     w.base,
                     w.len
                 );
             }
-            log::info!(
+            crate::info!(
                 "[mpu] module {module} {}: {} regions, code=0x{:x}+{} private=0x{:x}+{} stack=0x{:x}..0x{:x}",
                 if contained { "contained" } else { "isolated" },
                 plan.regions().len(),
@@ -431,14 +431,14 @@ pub fn register(module: usize) -> bool {
             true
         }
         Ok(plan) => {
-            log::error!(
+            crate::error!(
                 "[mpu] module {module}: its plan needs {} regions — not isolated, not run",
                 plan.regions().len()
             );
             false
         }
         Err(e) => {
-            log::error!("[mpu] module {module}: no region plan: {e:?} — not isolated, not run");
+            crate::error!("[mpu] module {module}: no region plan: {e:?} — not isolated, not run");
             false
         }
     }
@@ -472,7 +472,7 @@ fn mpu_matches_facts() -> bool {
     // SAFETY: a read-only SCS register.
     let dregion = (unsafe { r(reg::MPU_TYPE) } >> 8) & 0xFF;
     let ok = dregion == chip::ISOLATION_REGIONS as u32 && dregion != 0;
-    log::info!(
+    crate::info!(
         "[mpu] type dregion={dregion} model={} facts={} {}",
         if chip::ISOLATION_PMSAV8 {
             "pmsav8"
@@ -680,21 +680,21 @@ pub unsafe fn protected_call(
         // The process stack's limit register, where the architecture has
         // one: ARMv8-M. The ARMv6-M build has no `PSPLIM`, so there the
         // bound is the end of the private region.
-        #[cfg(not(feature = "chip-rp2040"))]
+        #[cfg(not(armv6m))]
         core::arch::asm!("msr PSPLIM, {0}", in(reg) d.stack_floor, options(nomem, nostack));
     }
     // The step guard bounds every entry, not only steps: construction arms it
     // here, a step re-arms what the scheduler armed.
     let armed_here = !crate::kernel::exec::step_guard::is_armed();
     if deadline_us != 0 {
-        crate::platform::rp_step_guard::rp_step_guard_arm(deadline_us);
+        crate::platform::rp::step_guard::rp_step_guard_arm(deadline_us);
     }
     let ret = gateway_base() + 4 * RETURN_OP + 1;
     // SAFETY: the domain is programmed; the enter/trap assembly restores the
     // kernel's registers and MSP before returning here.
     let rc = unsafe { fluxor_rp_enter(cb, entry as u32 | 1, a.as_ptr(), psp, ret) };
     if armed_here {
-        crate::platform::rp_step_guard::rp_step_guard_disarm();
+        crate::platform::rp::step_guard::rp_step_guard_disarm();
     }
     rc
 }
@@ -730,7 +730,7 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
         // SVC: only from a veneer. The op is where it trapped from.
         11 => {
             if !in_stack(frame, 32) {
-                log::error!("[mpu] module {module}: SVC with its stack outside its own memory");
+                crate::error!("[mpu] module {module}: SVC with its stack outside its own memory");
                 crate::kernel::exec::step_guard::record_mpu_fault(module);
                 return finish(0);
             }
@@ -739,7 +739,7 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
             let pc = f(6);
             let off = pc.wrapping_sub(2).wrapping_sub(gateway_base());
             if off % 4 != 0 || off / 4 > RETURN_OP {
-                log::error!("[mpu] module {module}: SVC at 0x{pc:08x}, not from a veneer — protection fault");
+                crate::error!("[mpu] module {module}: SVC at 0x{pc:08x}, not from a veneer — protection fault");
                 crate::kernel::exec::step_guard::record_mpu_fault(module);
                 return finish(0);
             }
@@ -777,7 +777,7 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
             // the alarm's PendSV then reached the kernel path, and the
             // module is not resumed on borrowed time.
             if crate::kernel::exec::step_guard::is_timed_out() {
-                log::error!("[mpu] module {module} forced out: ran past its step deadline");
+                crate::error!("[mpu] module {module} forced out: ran past its step deadline");
                 crate::kernel::exec::step_guard::record_forced_timeout(module);
                 return finish(0);
             }
@@ -787,7 +787,7 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
         }
         // PendSV: the step guard found the entry past its deadline.
         14 => {
-            log::error!("[mpu] module {module} forced out: ran past its step deadline");
+            crate::error!("[mpu] module {module} forced out: ran past its step deadline");
             crate::kernel::exec::step_guard::record_forced_timeout(module);
             finish(0)
         }
@@ -823,10 +823,10 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
                 "protection fault"
             };
             match mmfar {
-                Some(addr) => log::error!(
+                Some(addr) => crate::error!(
                     "[mpu] module {module} {what}: exc={kind} cfsr=0x{cfsr:08x} mmfar=0x{addr:08x} pc=0x{pc:08x}"
                 ),
-                None => log::error!(
+                None => crate::error!(
                     "[mpu] module {module} {what}: exc={kind} cfsr=0x{cfsr:08x} mmfar=none pc=0x{pc:08x}"
                 ),
             }
@@ -842,7 +842,7 @@ fn note_clean(module: usize) {
     static COUNT: [AtomicU32; MAX_MODULES] = [const { AtomicU32::new(0) }; MAX_MODULES];
     let n = COUNT[module].fetch_add(1, Ordering::Relaxed);
     if n < 4 || n.is_multiple_of(4096) {
-        log::info!("[mpu] module {module} unprivileged step ok step={n}");
+        crate::info!("[mpu] module {module} unprivileged step ok step={n}");
     }
 }
 

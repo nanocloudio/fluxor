@@ -17,7 +17,7 @@
 //! `CURRENT_MODULE_PER_CORE[c]` is an atomic array indexed by
 //! `hal::core_id()`. See `docs/architecture/concurrency.md`.
 
-use portable_atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::kernel::boot::config::{
     read_config_into, Config, ModuleEntry, MAX_GRAPH_EDGES, MAX_MODULES as CONFIG_MAX_MODULES,
@@ -506,7 +506,7 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
         // declared max_record exceeds the ring is a permanent wedge by
         // construction, refused here with its numbers.
         let Some(granted) = rings::ring_for(buf_size) else {
-            log::error!(
+            crate::error!(
                 "[graph] edge {}→{}: requested buffer {} exceeds the \
                  channel ceiling {} — lower the request or split the stream.",
                 edge.from_module,
@@ -528,7 +528,7 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
             rings::record_bytes(max_record)
         };
         if footprint > u64::from(granted) {
-            log::error!(
+            crate::error!(
                 "[graph] edge {}→{}: producer port {} declares max_record={} \
                  ({} bytes of ring with its length prefixes) but the ring grants \
                  {} bytes (requested {}); an all-or-nothing write larger than the \
@@ -621,7 +621,7 @@ pub fn validate_buffer_groups(edges: &[Edge]) -> bool {
         if to_mod < module_slots() && sched.in_place_writer[to_mod] {
             group_writers[group] += 1;
             if group_writers[group] > 1 {
-                log::error!(
+                crate::error!(
                     "[graph] buffer_group={group} duplicate in_place_writer module={to_mod}"
                 );
                 valid = false;

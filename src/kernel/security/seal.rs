@@ -7,7 +7,8 @@
 
 use crate::abi::errno::{EINVAL, ENOSYS};
 use crate::abi::kernel_abi::seal::{KEY_LEN, MAX_CTX, OUT_LEN};
-use crate::kernel::sys::hal::{self, SealProvenance};
+use crate::kernel::sys::hal;
+use crate::kernel::sys::seal_provenance::SealProvenance;
 
 /// The wire byte of a provenance (`kernel_abi::seal::provenance`).
 pub fn provenance_byte(p: SealProvenance) -> u8 {

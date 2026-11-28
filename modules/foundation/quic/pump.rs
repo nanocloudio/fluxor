@@ -4952,11 +4952,28 @@ unsafe fn emit_crypto_packet(
             frames.retired_n = retired_n as u8;
             conn.one_rtt_frames[slot] = frames;
             conn.pto_probes = conn.pto_probes.saturating_sub(1);
-        } else if let Some(slot) = slot {
-            conn.hs_crypto_frames[space_index(level)][slot] = CryptoChunk {
-                off: crypto_off,
-                len: if had_crypto { crypto_len as u16 } else { 0 },
-            };
+        } else {
+            let i = space_index(level);
+            if let Some(slot) = slot {
+                conn.hs_crypto_frames[i][slot] = CryptoChunk {
+                    off: crypto_off,
+                    len: if had_crypto { crypto_len as u16 } else { 0 },
+                };
+            }
+            // A probe pass ends when the space has nothing left to send;
+            // the next owed pass sends the same CRYPTO again.
+            if conn.hs_probes[i] > 0
+                && (had_crypto || had_hs_ping)
+                && !conn.crypto_send[i].has_pending()
+            {
+                conn.hs_probes[i] -= 1;
+                if conn.hs_probes[i] > 0 {
+                    conn.crypto_send[i].requeue_unacked();
+                    if !conn.crypto_send[i].has_pending() {
+                        conn.hs_ping_pending[i] = true;
+                    }
+                }
+            }
         }
     }
     true
@@ -5351,8 +5368,8 @@ unsafe fn one_rtt_timeouts(conn: &mut QuicConnection, now_ms: u64, pto_ms: u64) 
 /// 9/8 of the round trip is lost, and its CRYPTO range owed again.
 ///
 /// Probe: when the newest packet in flight has gone unanswered for a probe
-/// timeout, the space's unacknowledged CRYPTO is owed again, with a PING
-/// when there is none. A client keeps this timer armed with nothing in
+/// timeout, the space's unacknowledged CRYPTO is owed again in two passes,
+/// a PING standing in for it when there is none. A client keeps this timer armed with nothing in
 /// flight until the server has acknowledged one of its Handshake packets
 /// (§6.2.2.1): a server held by the anti-amplification limit can only be
 /// released by the client sending again.
@@ -5434,6 +5451,7 @@ unsafe fn hs_timeouts(conn: &mut QuicConnection, level: EncLevel, now_ms: u64, p
     }
     let i = space_index(level);
     conn.pto_count = conn.pto_count.saturating_add(1);
+    conn.hs_probes[i] = PTO_PROBES;
     conn.crypto_send[i].requeue_unacked();
     if !conn.crypto_send[i].has_pending() {
         conn.hs_ping_pending[i] = true;
@@ -5467,7 +5485,7 @@ pub(crate) fn advertised_max_ack_delay(s: &QuicState) -> u64 {
     }
 }
 
-/// Probes a 1-RTT timeout sends (RFC 9002 §6.2.4 allows up to two).
+/// Probes a timeout sends (RFC 9002 §6.2.4 allows up to two).
 const PTO_PROBES: u8 = 2;
 /// Doublings of the probe timeout before it stops growing.
 const PTO_BACKOFF_MAX: u8 = 6;

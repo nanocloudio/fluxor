@@ -23,11 +23,9 @@
 //!      `BIND` / `OPEN_ENDPOINT` / `BULK_READ` / `BULK_WRITE` /
 //!      `INTERRUPT_POLL` / `RELEASE` (constant is allocated; no
 //!      handlers registered).
-//!   3. The MIDI Streaming class enumerator. The packet translator it
-//!      needs is **done**, in `kernel::usb::midi` — shared rather than
-//!      local because the same module must work over RP2 and xHCI, and
-//!      a translator per controller is two translators that will
-//!      disagree.
+//!   3. The MIDI Streaming class enumerator and its packet translator,
+//!      which belong in this module: one translator serves every
+//!      controller because the module does.
 //!
 //!      The two wire shapes are not interchangeable: `input::midi`'s
 //!      channel is 1-based where the wire's is 0-based, its event kinds

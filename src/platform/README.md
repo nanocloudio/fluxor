@@ -1,25 +1,20 @@
 # Platform Layout
 
-Platform entrypoints stay at the top level:
+One directory per platform, each declaring its children with plain `mod`
+(no `#[path]`, no `include!` of sibling source):
 
-- `rp.rs`
-- `bcm2712.rs`
-- `linux.rs`
-- `wasm.rs`
-- `uefi.rs`
+- `rp/`, `bcm2712/`, `uefi/`, `linux/`, `wasm/`
 
-Supporting kernel-facing modules live in per-platform subdirectories:
-
-- `rp/`
-- `bcm2712/`
-- `linux/`
-- `wasm/`
-- `uefi/`
+Each holds `mod.rs` (the children), `chip.rs` (facts generated from the
+target TOML), `hal.rs` (the `HalOps` table) and its entry: `entry.rs` for the
+boot sequence where `mod.rs` is compiled on hosts for its pure children
+(`rp`, `bcm2712`, `uefi`), the `fluxor-linux` process's `main`, or the wasm
+exports in `wasm/mod.rs`. `src/main.rs` links the selected platform into the
+firmware image; `src/bin/fluxor-linux.rs` calls `platform::linux::main`.
 
 Within each platform subtree, prefer concern-based files such as
 `config.rs`, `flash.rs`, `io.rs`, `protection.rs`, `providers.rs`,
-`memory.rs`, `multicore.rs`, `net.rs`, and `pcie.rs` rather than
-large groups of prefix-named files.
+`net.rs` and `pcie.rs` rather than large groups of prefix-named files.
 
 A platform file holds what is the chip's or the board's: peripherals,
 the memory map, the entry sequence, the HAL table. What is the

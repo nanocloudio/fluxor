@@ -360,7 +360,7 @@ fn fill_edge(edge: &mut Edge, e: &EdgeRecord, map: &[u8; 256]) {
 /// The loader a module named `name_hash` resolves from: a workload's own
 /// pack while its CREATE stages it, else the node's.
 fn resolving_loader(name_hash: u32, node: &ModuleLoader) -> &ModuleLoader {
-    crate::kernel::workload::code_pack::resolve(name_hash, node)
+    crate::kernel::module::code_region::resolve(name_hash, node)
 }
 
 /// Whether a running module sits at global slot `g`.
@@ -497,7 +497,7 @@ fn check_module(
         ..budget
     };
     if let Err(why) = admit_step_budget(&admitted, m.domain) {
-        log::warn!(
+        crate::warn!(
             "[splice] module {:#010x} refused its step budget (deadline {} us, burst {} us, \
              policy {:?}): {:?}",
             m.name_hash,
@@ -510,7 +510,7 @@ fn check_module(
     }
     if !system {
         if let Some(tag) = super::params_node_tag(m.params) {
-            log::warn!(
+            crate::warn!(
                 "[splice] module {:#010x} refused: its params carry node tag {tag:#04x}",
                 m.name_hash
             );
@@ -524,7 +524,7 @@ fn check_module(
     let loaded = resolver.find_by_name_hash(m.name_hash);
     let native = native::lookup(m.name_hash);
     if loaded.is_err() && native.is_none() {
-        log::warn!("[splice] module {:#010x} resolves nowhere", m.name_hash);
+        crate::warn!("[splice] module {:#010x} resolves nowhere", m.name_hash);
         return Err(AddError::UnknownModule);
     }
     // The level: the node's graph names its own (params tag 0xF5); a
@@ -552,7 +552,7 @@ fn check_module(
                 Err(_) => native.is_some_and(|vt| vt.isr_entry.is_some()),
             };
             if !entry || !super::params_carry_tag(m.params, IRQ_PARAM_TAG) {
-                log::warn!(
+                crate::warn!(
                     "[splice] module {:#010x} in an irq domain lacks its IRQ or its \
                      interrupt entry",
                     m.name_hash
@@ -683,7 +683,7 @@ fn workload_level(
     };
     let r = workload_module_level(&facts, node_gate(loaded));
     if let Err(e) = r {
-        log::warn!(
+        crate::warn!(
             "[splice] workload module {name_hash:#010x} refused: {}",
             e.name()
         );
@@ -713,7 +713,7 @@ fn node_gate(lm: Option<&crate::kernel::module::loader::LoadedModule>) -> Worklo
                 len: code_region_len(u64::from(lm.header.code_size)),
                 access: Access::ReadExec,
             };
-            if region_plan(&[code], crate::platform::rp_protection::MODEL).is_err() {
+            if region_plan(&[code], crate::platform::rp::protection::MODEL).is_err() {
                 return WorkloadGate::Backend(Level::Contained);
             }
         }
@@ -854,7 +854,7 @@ pub unsafe fn admit(
     }
     // 2. The codec.
     let g = graph::decode(bytes).map_err(|e| {
-        log::warn!("[splice] graph refused: {} ({})", e.kind(), e.detail());
+        crate::warn!("[splice] graph refused: {} ({})", e.kind(), e.detail());
         AddError::Malformed(e)
     })?;
     // 3. Authority.
@@ -963,7 +963,7 @@ fn check(
     if authority != AddAuthority::Node {
         let free = isolation_slots_free();
         if let Err(e) = isolated_admission(isolated, free) {
-            log::warn!(
+            crate::warn!(
                 "[splice] add refused: {isolated} isolated modules, {free} isolation slots free"
             );
             return Err(e);
@@ -1049,7 +1049,7 @@ fn reserve_owner(
         .set_caps(handle, header.state_cap, header.buffer_cap);
     if let AddAuthority::Creator(idx) = authority {
         sched().owners.set_node_authority(handle);
-        log::info!(
+        crate::info!(
             "[splice] owner slot {} acts with the node's authority, placed by module {idx}",
             handle.slot
         );
@@ -1075,7 +1075,7 @@ fn assign_slots(st: &mut StagedAdd) -> Result<(), AddError> {
             if scan >= ceiling
                 || (scan >= module_slots() && s.grow_module_tables(scan + 1).is_err())
             {
-                log::warn!(
+                crate::warn!(
                     "[splice] add refused: pool 'module_slots' at its ceiling of {ceiling} \
                      (derived + live-add reserve)"
                 );
@@ -1113,7 +1113,7 @@ fn append_edges(st: &StagedAdd, map: &[u8; 256]) -> Result<(), AddError> {
     if edge_base + e > edge_ceiling
         || (edge_base + e > sched().edges.len() && sched().grow_edge_tables(edge_base + e).is_err())
     {
-        log::warn!(
+        crate::warn!(
             "[splice] add refused: pool 'channels' at its ceiling of {edge_ceiling} edges \
              (derived + live-add reserve)"
         );
@@ -1226,7 +1226,7 @@ fn append_edges(st: &StagedAdd, map: &[u8; 256]) -> Result<(), AddError> {
         return Err(AddError::BufferGroupRefused);
     }
     if st.authority != AddAuthority::Node && charge_rings(st, edge_base, e).is_err() {
-        log::warn!(
+        crate::warn!(
             "[splice] owner slot {} refused: its rings exceed its buffer cap",
             st.handle.slot
         );
@@ -1305,7 +1305,7 @@ fn zero_copy_ungated(base: usize, count: usize) -> bool {
         }
         for m in [e.from_module, e.to_module] {
             if super::module_level(m).is_gated() {
-                log::error!(
+                crate::error!(
                     "[graph] module {m} is gated and sits on a zero-copy edge; a gated \
                      module reaches channels only through the gateway"
                 );
@@ -1325,7 +1325,7 @@ fn bind_slots(st: &StagedAdd) {
     for k in 0..st.n() {
         let slot = st.slot(k);
         if !super::populate_module_ports_from_edges(slot, slot) {
-            log::error!("[graph] port limit exceeded for module {slot}");
+            crate::error!("[graph] port limit exceeded for module {slot}");
         }
     }
     for r in st.graph.edges() {
@@ -1441,7 +1441,7 @@ fn instantiate_next(st: &mut StagedAdd) -> Result<bool, AddError> {
             return Err(AddError::WouldBlock);
         }
         Err(err) => {
-            log::error!(
+            crate::error!(
                 "[splice] module {:#010x} at slot {slot}: {}",
                 entry.name_hash,
                 err.name()
@@ -1548,7 +1548,7 @@ fn settle(st: &mut StagedAdd, k: usize) -> Result<(), AddError> {
                 .owners
                 .line(owner, OWNER_LINE_BUFFER)
                 .map_or(0, |l| l.used);
-            log::warn!(
+            crate::warn!(
                 "[splice] owner slot {} refused: module state {} + {} exceeds its admitted \
                  state_cap {} (buffers {})",
                 owner.slot,
@@ -1618,7 +1618,7 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
             (Some(_), None) => crate::kernel::sys::errno::ENODEV,
         };
         if rc != 0 {
-            log::warn!(
+            crate::warn!(
                 "[splice] owner slot {} lane {key} to {target:#010x} refused: {rc}",
                 handle.slot,
             );
@@ -1665,7 +1665,7 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
     super::gate_contract_consumers(if system { None } else { Some(handle) });
     downstream_latency(&st);
 
-    let parked = crate::kernel::sys::hal::smp_quiesce_peers();
+    let parked = crate::kernel::exec::domains::quiesce_peers();
     let mut affected: u32 = 0;
     for l in st.graph.order() {
         let slot = st.slot(usize::from(l));
@@ -1704,7 +1704,7 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
     }
     super::rebuild_resident_graph_index();
     if parked {
-        crate::kernel::sys::hal::smp_release_peers();
+        crate::kernel::exec::domains::release_quiesce();
     }
     Ok(handle)
 }
@@ -1752,7 +1752,7 @@ fn register_isr_modules(st: &StagedAdd) {
         }
     }
     if min_period_us < u32::MAX {
-        log::info!(
+        crate::info!(
             "[isr] starting the timer dispatcher, period={min_period_us}us, {registered} modules"
         );
         for (core, &us) in core_min_us.iter().enumerate() {

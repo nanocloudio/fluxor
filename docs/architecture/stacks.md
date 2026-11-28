@@ -46,7 +46,7 @@ containing two kinds of injection block:
 
 A selected variant injects concrete modules, wiring, params, and services
 into the config before the ordinary generation pipeline runs. The `net`
-stack, for example, injects `virtio_net + ip` on qemu-virt,
+stack, for example, injects `virtio_net + conn_guard + ip` on qemu-uefi-arm64,
 `cyw43 + wifi + ip` on pico2w, and `rp1_gem + conn_guard + ip` on pi5 —
 three different substrate stacks under one unchanged node graph.
 Board defaults (e.g. `net → {phy: wifi, nic: cyw43}`) come from the target

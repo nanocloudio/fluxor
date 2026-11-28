@@ -124,7 +124,7 @@ unsafe extern "C" fn syscall_provider_open(
     // code must use the public platform contracts (PLATFORM_NIC_RING,
     // PLATFORM_DMA, PLATFORM_DMA_FD) for handle-returning platform ops.
     if contract as u16 == crate::kernel::module::provider::contract::INTERNAL_DISPATCH_BUCKET {
-        log::warn!(
+        crate::warn!(
             "[grant] module called provider_open on the kernel contract; \
              use PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_FD instead"
         );
@@ -292,7 +292,7 @@ fn admission_closed(surface: &'static str) -> bool {
     if crate::kernel::exec::scheduler::owners_mut().authorize_own_admit(owner) {
         return false;
     }
-    log::warn!("[owner] {surface} refused: admission closed (owner draining/revoked)");
+    crate::warn!("[owner] {surface} refused: admission closed (owner draining/revoked)");
     true
 }
 
@@ -368,6 +368,10 @@ pub fn is_i2c_initialized(bus: u8) -> bool {
 
 /// Register all built-in device class providers.
 /// Called once at startup after init_syscall_table().
+///
+/// Kept out of line: the firmware build's stack bound reads the handlers it
+/// registers from this function's own code in the image.
+#[inline(never)]
 pub fn init_providers() {
     use crate::kernel::module::provider;
     use crate::kernel::module::provider::contract as dev_class;
@@ -720,7 +724,7 @@ fn refuse(what: u32, need: crate::abi::registry::OpGrant) -> Option<i32> {
     if holds(need) {
         return None;
     }
-    log::warn!(
+    crate::warn!(
         "[grant] module {} refused 0x{:04x}: it does not hold `{}`",
         crate::kernel::exec::scheduler::current_module_index(),
         what,
@@ -864,144 +868,6 @@ fn acquire_reply(arg: &mut [u8], acquire: impl FnOnce() -> channel::Acquired) ->
     acquired.status
 }
 
-/// `TIMER::DISCIPLINE`: anchor the network-disciplined wall clock. Only a
-/// platform whose HAL reads `time_sync` (bcm2712, uefi, rp2350) takes an anchor;
-/// anywhere else the call is `ENOSYS` rather than a second clock nobody reads.
-fn discipline_wall_clock(unix_us: u64, mono_us: u64, err_us: u64) -> i32 {
-    #[cfg(any(
-        feature = "aarch64-metal",
-        all(feature = "rp", not(feature = "chip-rp2040"))
-    ))]
-    {
-        let now = hal::now_micros();
-        let rc = crate::kernel::sys::time_sync::discipline(unix_us, mono_us, err_us, now);
-        if rc == 0 {
-            log::info!(
-                "[time] anchored unix_ms={} err_us={}",
-                unix_us / 1_000,
-                err_us
-            );
-        }
-        rc
-    }
-    #[cfg(not(any(
-        feature = "aarch64-metal",
-        all(feature = "rp", not(feature = "chip-rp2040"))
-    )))]
-    {
-        let _ = (unix_us, mono_us, err_us);
-        E_NOSYS
-    }
-}
-
-/// The `TIMER::TRUSTED_UNIX` observation: what time it is, and what this
-/// platform can honestly claim about it. One function for the syscall and
-/// for kernel-resident providers that decide against time (a store admitting
-/// a capability grant), so both judge by the same reading.
-pub(crate) fn trusted_unix_record() -> [u8; crate::abi::kernel_abi::trusted_time::LEN] {
-    use crate::abi::kernel_abi::trusted_time as tt;
-    let unix_ms = hal::now_unix_millis();
-    let monotonic_us = hal::now_micros();
-
-    // What this platform can honestly claim.
-    //
-    // `now_unix_millis` alone cannot answer this and never could: a
-    // nonzero reading from a clock nobody synchronised looks exactly
-    // like a good one, so a reading on its own can never be more
-    // than `RTC`.
-    //
-    // `hal::clock_sync_status` is what says more. An operating system
-    // running a time protocol tracks whether its clock has been
-    // disciplined and by how much it may be off, and asking it is
-    // evidence rather than assumption. Three distinguishable answers,
-    // and the distinctions are the point:
-    //
-    //   - the platform cannot tell           → `RTC`, untrusted
-    //   - it can tell, and says NOT synced   → `RTC`, untrusted
-    //   - it can tell, and says synced       → `NETWORK_SYNC`,
-    //                                          `SYNCHRONIZED | TRUSTED`
-    //
-    // The middle case is deliberately not weaker than the first. A
-    // clock the platform knows is unsynchronised is no worse than one
-    // it knows nothing about — it is the same reading with better
-    // reporting, and demoting it would punish the platform for being
-    // honest.
-    //
-    // `TRUSTED` is set only in the third case. It is the flag a
-    // consumer reads to decide whether a validity window means
-    // anything, so setting it without evidence would issue
-    // credentials against a clock that lies — and the fail-closed
-    // direction is that a missing flag denies.
-    let sync = hal::clock_sync_status();
-    let (source_class, flags, uncertainty_ms) = if unix_ms == 0 {
-        (tt::source::UNAVAILABLE, 0u8, u32::MAX)
-    } else {
-        match sync {
-            Some((true, max_error_us)) => {
-                // The kernel's own estimate of how far off it may be,
-                // rounded UP to milliseconds: a consumer sizing a
-                // window from this must not be handed a bound
-                // narrower than the truth.
-                let ms = max_error_us.div_ceil(1_000);
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "saturated to u32::MAX immediately below"
-                )]
-                let ms = if ms > u64::from(u32::MAX) {
-                    u32::MAX
-                } else {
-                    ms as u32
-                };
-                (
-                    tt::source::NETWORK_SYNC,
-                    tt::flags::SYNCHRONIZED | tt::flags::TRUSTED,
-                    // Never narrower than the one-millisecond tick
-                    // this clock is read at.
-                    ms.max(1),
-                )
-            }
-            // Either the platform cannot tell, or it can and the
-            // answer is no. Same claim: a local clock, untrusted.
-            _ => (tt::source::RTC, 0u8, 1u32),
-        }
-    };
-
-    // Which clock this reading belongs to. The ledger compares it
-    // against the previous reading through the monotonic counter
-    // read at the same instant, so a step or a resynchronisation
-    // moves the epoch and a backward step raises the flag — the
-    // two things a consumer holding a cached decision needs and
-    // that the reading alone can never carry.
-    let synced = sync.map(|(s, _)| s);
-    let obs =
-        crate::kernel::sys::wall_clock::observe(unix_ms, monotonic_us, synced, uncertainty_ms);
-    let flags = if obs.rollback_suspect {
-        flags | tt::flags::ROLLBACK_SUSPECT
-    } else {
-        flags
-    };
-
-    let mut rec = [0u8; tt::LEN];
-    rec[tt::OFF_UNIX_SECONDS..tt::OFF_UNIX_SECONDS + 8]
-        .copy_from_slice(&(unix_ms / 1000).to_le_bytes());
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "sub-second remainder, always < 1e9"
-    )]
-    rec[tt::OFF_UNIX_NANOS..tt::OFF_UNIX_NANOS + 4]
-        .copy_from_slice(&(((unix_ms % 1000) * 1_000_000) as u32).to_le_bytes());
-    // The interval this reading is honest within: the kernel's own
-    // `maxerror` when it has one, the read granularity otherwise.
-    rec[tt::OFF_UNCERTAINTY_MS..tt::OFF_UNCERTAINTY_MS + 4]
-        .copy_from_slice(&uncertainty_ms.to_le_bytes());
-    rec[tt::OFF_MONOTONIC_US..tt::OFF_MONOTONIC_US + 8]
-        .copy_from_slice(&monotonic_us.to_le_bytes());
-    rec[tt::OFF_SOURCE_EPOCH..tt::OFF_SOURCE_EPOCH + 8].copy_from_slice(&obs.epoch.to_le_bytes());
-    rec[tt::OFF_SOURCE_CLASS] = source_class;
-    rec[tt::OFF_FLAGS] = flags;
-    rec
-}
-
 fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i32 {
     use crate::abi::kernel_abi::timer as dev_timer;
     use crate::kernel::ipc::timer as fd;
@@ -1012,13 +878,16 @@ fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: User
     match opcode {
         dev_timer::MILLIS => reply(arg, &hal::now_millis().to_le_bytes()),
         dev_timer::MICROS => reply(arg, &hal::now_micros().to_le_bytes()),
-        dev_timer::UNIX_MILLIS => reply(arg, &hal::now_unix_millis().to_le_bytes()),
+        dev_timer::UNIX_MILLIS => reply(
+            arg,
+            &crate::kernel::sys::clock::now_unix_millis().to_le_bytes(),
+        ),
         dev_timer::TRUSTED_UNIX => {
             use crate::abi::kernel_abi::trusted_time as tt;
             if arg.len() < tt::LEN {
                 return E_INVAL;
             }
-            reply(arg, &trusted_unix_record())
+            reply(arg, &crate::kernel::sys::clock::trusted_unix_record())
         }
         dev_timer::DISCIPLINE => {
             let (Some(unix_us), Some(mono_us), Some(err_us)) = (
@@ -1028,7 +897,7 @@ fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: User
             ) else {
                 return E_INVAL;
             };
-            discipline_wall_clock(unix_us, mono_us, u64::from(err_us))
+            crate::kernel::sys::clock::discipline_now(unix_us, mono_us, u64::from(err_us))
         }
         dev_timer::CREATE => fd::timer_create(),
         dev_timer::SET => match arg_u32(arg) {
@@ -1064,23 +933,24 @@ fn event_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: User
 }
 
 /// `event::BIND_IRQ`: `handle` = an event the caller owns; `arg = [irq u32]
-/// [ack u8]`, `ack` naming how the kernel quiets the device behind the line
-/// (`event::ack`). The interrupt signals the event's handle, so an event
-/// destroyed since is never signalled.
+/// [line u8]`, `line` saying how the line behaves (`event::line`). The
+/// interrupt signals the event's handle, so an event destroyed since is never
+/// signalled. Binding the same event to the same line again re-arms a level
+/// line the interrupt masked.
 fn bind_irq(handle: i32, arg: &[u8]) -> i32 {
-    use crate::abi::kernel_abi::event::ack;
+    use crate::abi::kernel_abi::event::line;
     let (Some(irq), Some(&how)) = (arg_u32(arg), arg.get(4)) else {
         return E_INVAL;
     };
     let how = match how {
-        ack::NONE => hal::IrqAck::None,
-        ack::VIRTIO_MMIO => hal::IrqAck::VirtioMmio,
+        line::EDGE => hal::IrqLine::Edge,
+        line::LEVEL => hal::IrqLine::Level,
         _ => return E_INVAL,
     };
     if !crate::kernel::ipc::event::owned_by_caller(handle) {
         return errno::EBADF;
     }
-    // Event-bound IRQs (e.g. virtio-mmio) are serviced on core 0.
+    // Event-bound IRQs are serviced on core 0.
     hal::irq_bind(irq, handle, how, 0)
 }
 
@@ -1142,7 +1012,7 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
     match opcode {
         SLOT_ADMITTED => {
             #[cfg(feature = "rp")]
-            return i32::from(crate::platform::planner::admitted_slots());
+            return i32::from(crate::platform::rp::config::admitted_slots());
             #[cfg(not(feature = "rp"))]
             return errno::ENOSYS;
         }
@@ -1397,13 +1267,13 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         #[cfg(any(feature = "chip-bcm2712", feature = "host-linux"))]
         reconfigure::OTA_STAGE_WRITE => match arg_u32(arg) {
             Some(offset) => {
-                crate::kernel::module::ota_stage::stage_write(offset as usize, data.as_slice())
+                crate::kernel::module::code_region::stage_write(offset as usize, data.as_slice())
             }
             None => E_INVAL,
         },
         #[cfg(any(feature = "chip-bcm2712", feature = "host-linux"))]
         reconfigure::OTA_STAGE_CTRL => match arg.first() {
-            Some(&cmd) => crate::kernel::module::ota_stage::stage_ctrl(cmd),
+            Some(&cmd) => crate::kernel::module::code_region::stage_ctrl(cmd),
             None => E_INVAL,
         },
         _ => E_NOSYS,
@@ -1521,10 +1391,11 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
 // The class-routed opcodes are split across small category handlers below
 // so the top-level match stays readable and each concern is local.
 
-/// `ELASTIC_ALLOC` (`resource` contract): grant an elastic-region chunk from the
-/// kernel elastic region to the calling module. `arg` in `[bytes u32 LE]`,
-/// out `[addr u64 LE][len u32 LE]` (an address answer); returns 0 or an
-/// accounted `ENOSPC`.
+/// `ELASTIC_ALLOC` (`resource` contract): grant the calling module a chunk of
+/// the state arena, zeroed, released when the module is torn down. `arg` in
+/// `[bytes u32 LE]`, out `[addr u64 LE][len u32 LE]` (an address answer, `len`
+/// the bytes rounded up to the grant quantum); returns 0, `EINVAL` for 0
+/// bytes, or an accounted `ENOSPC`.
 fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     let Some(bytes) = arg_u32(arg) else {
         return E_INVAL;
@@ -1537,34 +1408,35 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     if idx >= crate::kernel::exec::scheduler::module_slots() {
         return E_INVAL;
     }
-    // The deployment envelope may size the region down (static reservation over the
-    // elastic region reserve): check the enforced ceiling before granting.
-    {
-        use crate::kernel::config::ELASTIC_QUANTUM;
-        let (used, _) = crate::kernel::mem::elastic::region_usage();
-        let would = used + bytes.div_ceil(ELASTIC_QUANTUM.max(1)) * ELASTIC_QUANTUM.max(1);
-        if !crate::kernel::sys::resource_ledger::enforced_allows(
-            crate::abi::contracts::resource::POOL_ELASTIC_REGION,
-            would as u32,
-        ) {
-            crate::kernel::sys::resource_ledger::deny(
-                crate::abi::contracts::resource::POOL_ELASTIC_REGION,
-            );
-            return crate::kernel::sys::errno::ENOSPC;
-        }
+    // Grants are whole quanta. Two refusals, each counted: the bytes live
+    // grants would then hold against the plan's `elastic_region` ceiling,
+    // and the state arena, which grants share with module state.
+    use crate::kernel::config::ELASTIC_QUANTUM;
+    use crate::kernel::mem::arena::{Owner, PAGE, STATE};
+    let pool = crate::abi::contracts::resource::POOL_ELASTIC_REGION;
+    // A target whose elastic ceiling is 0 grants nothing.
+    if crate::kernel::config::ELASTIC_REGION_SIZE == 0 {
+        crate::kernel::sys::resource_ledger::deny(pool);
+        return crate::kernel::sys::errno::ENOSPC;
     }
-    match crate::kernel::mem::elastic::alloc(idx as ModuleId, bytes) {
-        Some((ptr, len)) => {
+    let Some(len) = bytes
+        .checked_next_multiple_of(ELASTIC_QUANTUM.max(1))
+        .filter(|&n| n > 0)
+    else {
+        return E_INVAL;
+    };
+    let (live, _) = STATE.granted_to_modules();
+    if !crate::kernel::sys::resource_ledger::enforced_allows(pool, (live + len) as u64) {
+        crate::kernel::sys::resource_ledger::deny(pool);
+        return crate::kernel::sys::errno::ENOSPC;
+    }
+    match STATE.alloc(len, PAGE, Owner::Module(idx as ModuleId)) {
+        Some(ptr) => {
             arg[0..8].copy_from_slice(&(ptr as usize as u64).to_le_bytes());
             arg[8..12].copy_from_slice(&(len as u32).to_le_bytes());
             0
         }
-        None => {
-            crate::kernel::sys::resource_ledger::deny(
-                crate::abi::contracts::resource::POOL_ELASTIC_REGION,
-            );
-            crate::kernel::sys::errno::ENOSPC
-        }
+        None => crate::kernel::sys::errno::ENOSPC,
     }
 }
 
@@ -1638,13 +1510,11 @@ fn handle_telemetry_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserS
 /// dropped whole.
 fn log_write(level: u8, msg: &[u8]) {
     if let Ok(s) = core::str::from_utf8(msg) {
-        match level {
-            1 => log::error!("{s}"),
-            2 => log::warn!("{s}"),
-            3 => log::info!("{s}"),
-            4 => log::debug!("{s}"),
-            _ => log::trace!("{s}"),
-        }
+        crate::kernel::sys::log::write_str(
+            crate::kernel::sys::log::Level::from_number(level),
+            module_path!(),
+            s,
+        );
     }
 }
 
@@ -1677,7 +1547,7 @@ fn handle_lane_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
         }
         // SAFETY: the loader's table is read on the scheduler thread, as the
         // workload backend's digest read does.
-        _ => crate::kernel::workload::code_pack::node_digests(
+        _ => crate::kernel::module::code_region::node_digests(
             unsafe { scheduler::static_loader() },
             data.as_mut(),
         ),
@@ -2190,7 +2060,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
             }
         }
         crate::abi::internal::monitor::ARENA_USAGE => {
-            let (used, total) = crate::kernel::module::loader::arena_usage();
+            let (used, total) = crate::kernel::mem::arena::STATE.usage();
             query_u32(out, ((used as u32) << 16) | (total as u32 & 0xFFFF))
         }
         crate::abi::kernel_abi::GRAPH_SAMPLE_RATE => query_u32(out, scheduler::graph_sample_rate()),

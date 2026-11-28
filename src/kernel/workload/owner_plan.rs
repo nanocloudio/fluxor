@@ -364,7 +364,7 @@ pub fn try_apply_drain_delta() -> Option<usize> {
         LAST_APPLIED_DIGEST = plan.digest;
         RETAINED_PLAN = Some((ptr, len));
     }
-    log::info!("[owner] drain delta applied: {armed} drains armed (gen {generation})");
+    crate::info!("[owner] drain delta applied: {armed} drains armed (gen {generation})");
     Some(armed)
 }
 
@@ -445,7 +445,7 @@ pub fn drain_tick(now_unix: u64) -> usize {
         // platform before it returns, so a reader never sees the outcome
         // below while the owner still runs anything.
         if let Err(e) = crate::kernel::exec::scheduler::free_owner(handle) {
-            log::warn!(
+            crate::warn!(
                 "[drain] free_owner slot {} gen {}: {e:?}",
                 handle.slot,
                 handle.generation
@@ -462,7 +462,7 @@ pub fn drain_tick(now_unix: u64) -> usize {
             outcome,
             now_unix,
         );
-        log::info!(
+        crate::info!(
             "[drain] owner slot {} gen {} revoked ({})",
             handle.slot,
             handle.generation,
@@ -588,7 +588,7 @@ pub fn apply_staged() -> Result<usize, PlanError> {
     // bytes live for the run.
     let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, len) };
     let plan = decode(bytes).inspect_err(|e| {
-        log::error!("[owner] staged plan invalid: {e}");
+        crate::error!("[owner] staged plan invalid: {e}");
     })?;
     // Reject a rollback to an older plan generation. Re-applying the SAME
     // generation is allowed (idempotent rebuild); only a strictly-older plan is
@@ -597,7 +597,7 @@ pub fn apply_staged() -> Result<usize, PlanError> {
     // SAFETY: scheduler-thread (boot/rebuild) single accessor.
     let last = unsafe { *last_ptr };
     if plan.generation < last {
-        log::error!(
+        crate::error!(
             "[owner] staged plan generation {} < last applied {last}; rejected",
             plan.generation
         );
@@ -615,6 +615,6 @@ pub fn apply_staged() -> Result<usize, PlanError> {
         *digest_mut = plan.digest;
         *retained = Some((ptr, len));
     }
-    log::info!("[owner] applied staged plan: {n} owners (gen {generation})");
+    crate::info!("[owner] applied staged plan: {n} owners (gen {generation})");
     Ok(n)
 }

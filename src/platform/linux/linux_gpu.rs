@@ -1,6 +1,6 @@
 // linux_gpu native module — the channel edge of the native GPU provider.
 //
-// Everything that decides anything lives in `fluxor::platform::linux::gpu`,
+// Everything that decides anything lives in `crate::platform::linux::gpu`,
 // which takes command bytes and produces outcome bytes and touches no channel.
 // This file is the handful of lines that make it a graph module: read the
 // input port, step, write the output port.
@@ -9,12 +9,21 @@
 // host test harness. A backend that can only be exercised by booting a whole
 // graph is a backend whose faults are found on hardware, at the end.
 
-use fluxor::abi::platform::native::linux::linux_gpu as gpu_tags;
-use fluxor::abi::platform::native::linux::linux_gpu::{
+use crate::abi::platform::native::linux as native;
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_u32;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+
+use crate::abi::platform::native::linux::linux_gpu as gpu_tags;
+use crate::abi::platform::native::linux::linux_gpu::{
     TAG_RESIDENT_MB as GPU_TAG_RESIDENT_MB, TAG_STAGING_KB as GPU_TAG_STAGING_KB,
 };
-use fluxor::platform::linux::gpu::GpuProvider;
-
+use crate::platform::linux::gpu::GpuProvider;
 
 /// Bytes read from the command port per step. One whole record does not have
 /// to fit in a read: the provider buffers a partial one and decodes it when
@@ -61,7 +70,7 @@ unsafe extern "C" fn linux_gpu_step(state: *mut u8) -> i32 {
         if taken < n as usize {
             // Cannot happen while the space check above holds; if it ever
             // does, saying so beats losing the tail silently.
-            log::error!("[linux_gpu] dropped {} command bytes", n as usize - taken);
+            crate::error!("[linux_gpu] dropped {} command bytes", n as usize - taken);
         }
     }
 
@@ -71,7 +80,7 @@ unsafe extern "C" fn linux_gpu_step(state: *mut u8) -> i32 {
         st.announced = true;
         if st.provider.live() {
             let l = st.provider.limits();
-            log::info!(
+            crate::info!(
                 "[linux_gpu] adapter live — align {} B, workgroup {}x{}x{}, {} bindings, \
                  resident {} MiB",
                 l.min_align,
@@ -82,7 +91,7 @@ unsafe extern "C" fn linux_gpu_step(state: *mut u8) -> i32 {
                 l.max_resident_bytes / (1024 * 1024),
             );
         } else {
-            log::warn!("[linux_gpu] no adapter — every request is answered with a rejection");
+            crate::warn!("[linux_gpu] no adapter — every request is answered with a rejection");
         }
     }
     st.owed.extend_from_slice(&produced);
@@ -137,13 +146,13 @@ fn build_linux_gpu(module_idx: usize, params: &[u8]) -> Result<Box<LinuxGpuInsta
         staging_kb.saturating_mul(1024),
     );
     let st = Box::new(LinuxGpuInstance {
-            in_chan,
-            out_chan,
-            provider,
-            owed: Vec::new(),
-            announced: false,
-        });
-    log::info!(
+        in_chan,
+        out_chan,
+        provider,
+        owed: Vec::new(),
+        announced: false,
+    });
+    crate::info!(
         "[inst] module {module_idx} = linux_gpu (native) in={in_chan} out={out_chan} \
          resident={resident_mb} MiB staging={staging_kb} KiB"
     );
@@ -157,4 +166,5 @@ impl HostNative for LinuxGpuInstance {
 }
 
 /// The `linux_gpu` native module.
-pub static LINUX_GPU: NativeVtable = host_vtable::<LinuxGpuInstance>(linux_gpu_step, native::linux_gpu::STATE_BYTES);
+pub static LINUX_GPU: NativeVtable =
+    host_vtable::<LinuxGpuInstance>(linux_gpu_step, native::linux_gpu::STATE_BYTES);

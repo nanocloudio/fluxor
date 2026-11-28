@@ -1,10 +1,14 @@
 //! The RP2350's sealing key, in OTP.
 //!
-//! **Unproven on hardware.** Built and host-tested (the decision, the layout,
-//! the derivation), never run against a real part: programming OTP is
-//! irreversible. Confirm the page choice and the lock encodings against the
-//! RP2350 datasheet (OTP chapter) on a sacrificial board before enabling
-//! `rp-otp-provision` anywhere.
+//! A runtime image only reads the key. A provisioning image — a board file
+//! declaring `[seal] provision_otp = true`, built for one board and flashed
+//! once — also programs a blank page with a fresh key and sets its permanent
+//! lock.
+//!
+//! **The writer has never run on hardware.** Programming OTP is
+//! irreversible: confirm the page choice and the lock encodings against the
+//! RP2350 datasheet (OTP chapter) on a sacrificial board before flashing a
+//! provisioning image anywhere.
 //!
 //! # Layout
 //!
@@ -13,34 +17,37 @@
 //!
 //! ```text
 //! row base+0..2    "KSK1"
-//! row base+2..18   key, 32 bytes from the TRNG
+//! row base+2..18   key, 32 bytes
 //! ```
 //!
 //! The magic is the provenance rule's guard against an unprogrammed or
 //! mis-addressed read (`kernel::sys::seal_provenance`): blank OTP reads as
 //! zeros, and a key whose magic is absent or whose 4-byte groups are blank is
-//! no key.
+//! no key. A page whose programming was cut short is refused the same way,
+//! and the board seals nothing.
 //!
 //! # Who can read it
 //!
-//! - **The bootloader (`picotool`, BOOTSEL) never.** Provisioning sets the
-//!   page's permanent lock (`PAGEn_LOCK1`) so the bootloader and non-secure
-//!   code cannot read it; only secure code — this kernel — can.
+//! - **The bootloader (`picotool`, BOOTSEL) never.** The page's permanent
+//!   lock (`PAGEn_LOCK1`) keeps the bootloader and non-secure code out; only
+//!   secure code — this kernel — can read it.
 //! - **Modules never.** The kernel reads the key once, at first use (a seal,
-//!   or the vault asking its provenance), keeps it in RAM, and then sets the page's software lock (`SW_LOCKn`) so
-//!   nothing else in this boot reads it, secure or not. The lock clears only
-//!   at reset.
+//!   or the vault asking its provenance), keeps it in RAM, and then sets the
+//!   page's software lock (`SW_LOCKn`) so nothing else in this boot reads it,
+//!   secure or not. The lock clears only at reset.
 //!
 //! # Provisioning
 //!
-//! Only with the `rp-otp-provision` feature, which no shipped image carries:
-//! a board whose page is blank gets a fresh key from the TRNG, then the magic,
-//! then the lock. The page is read back afterwards and only what it holds
-//! decides. A run cut short leaves the page partly programmed, which the
-//! provenance rule refuses (blank groups), and the board seals nothing.
+//! On a provisioning image only: a board whose page is blank gets a fresh
+//! key from the kernel's random source, then the magic, then the lock. The
+//! page is read back afterwards and only what it holds decides. A run cut
+//! short leaves the page partly programmed, which the provenance rule
+//! refuses (blank groups), and the board seals nothing.
 
 use crate::kernel::security::crypto::sha256::Sha256;
-use crate::kernel::sys::hal::{provenance_from_hardware_key, SealProvenance, SEAL_KEY_MAGIC};
+use crate::kernel::sys::seal_provenance::{
+    provenance_from_hardware_key, SealProvenance, SEAL_KEY_MAGIC,
+};
 
 /// The OTP page holding the seal key: 64 rows from `SEAL_PAGE * 64`.
 pub const SEAL_PAGE: u16 = 32;
@@ -100,7 +107,7 @@ pub use hw::*;
 #[cfg(all(feature = "rp", not(feature = "chip-rp2040")))]
 mod hw {
     use super::*;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use crate::arch::atomic::{AtomicU8, Ordering};
 
     /// `OTP.SW_LOCK0`: one register per page, 4 bytes apart.
     const OTP_SW_LOCK0: usize = 0x4012_0000;
@@ -119,7 +126,7 @@ mod hw {
     static mut KEY: [u8; 32] = [0; 32];
 
     fn read_blob(blob: &mut [u8; BLOB_BYTES]) -> bool {
-        let Some(access) = crate::platform::rp_bootrom::otp_access_fn() else {
+        let Some(access) = crate::platform::rp::bootrom::otp_access_fn() else {
             return false;
         };
         // SAFETY: a bootrom read of rows this kernel owns into `blob`.
@@ -142,14 +149,13 @@ mod hw {
 
     /// Program a fresh key into a blank page, then lock it. `blob` holds what
     /// was read; it is used as scratch for the rows written.
-    #[cfg(feature = "rp-otp-provision")]
     fn provision(blob: &mut [u8; BLOB_BYTES]) {
         // Only a blank page: a partly programmed one is a failure to report,
         // never one to write over.
         if blob.iter().any(|&b| b != 0) {
             return;
         }
-        let Some(access) = crate::platform::rp_bootrom::otp_access_fn() else {
+        let Some(access) = crate::platform::rp::bootrom::otp_access_fn() else {
             return;
         };
         let mut key = [0u8; KEY_BYTES];
@@ -179,10 +185,10 @@ mod hw {
                     u32::from(page_lock1_row(SEAL_PAGE)) | cmd::WRITE,
                 ) == 0
         };
-        log::warn!("[seal] OTP seal key provisioned (page {SEAL_PAGE}): ok={ok}");
+        crate::warn!("[seal] OTP seal key provisioned (page {SEAL_PAGE}): ok={ok}");
     }
 
-    /// The seal key, read (and on a provisioning build, made) once. The
+    /// The seal key, read (and on a provisioning image, made) once. The
     /// first caller reads the page and soft-locks it; a caller on the other
     /// core meanwhile waits for that answer rather than read a locked page.
     pub fn key() -> Option<[u8; 32]> {
@@ -200,11 +206,14 @@ mod hw {
         // What decides is always what the page holds: provisioning builds its
         // rows in `blob`, and a write that failed part-way must not leave a
         // key in RAM that the page lacks.
-        #[cfg(feature = "rp-otp-provision")]
-        let ok = ok && {
-            provision(&mut blob);
-            blob.fill(0);
-            read_blob(&mut blob)
+        let ok = if crate::platform::chip::SEAL_PROVISION_OTP {
+            ok && {
+                provision(&mut blob);
+                blob.fill(0);
+                read_blob(&mut blob)
+            }
+        } else {
+            ok
         };
         let (p, key) = decide(ok, &blob);
         blob.fill(0);
@@ -215,11 +224,11 @@ mod hw {
                 // before STATE publishes it.
                 unsafe { *core::ptr::addr_of_mut!(KEY) = k };
                 STATE.store(KEYED, Ordering::Release);
-                log::info!("[seal] OTP seal key: keys sealed (unproven on hardware)");
+                crate::info!("[seal] OTP seal key: keys sealed");
             }
             None => {
                 STATE.store(KEYLESS, Ordering::Release);
-                log::info!("[seal] no OTP seal key ({p:?}): nothing is sealed");
+                crate::info!("[seal] no OTP seal key ({p:?}): nothing is sealed");
             }
         }
         key

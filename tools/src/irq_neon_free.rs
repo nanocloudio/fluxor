@@ -41,23 +41,25 @@ pub const INDIRECT: &[IndirectSite] = &[
     IndirectSite {
         function: "irq_handler",
         what: "the registered IRQ multiplexer (`gic::irq_mux`)",
-        targets: &["fluxor::pcie1_msi_mux"],
+        targets: &["fluxor::platform::bcm2712::entry::pcie1_msi_mux"],
     },
     IndirectSite {
         function: "fluxor::kernel::exec::irq::irq_trampoline",
         what: "HAL `core_id`, `read_cycle_count` and `irq_mask`",
         targets: &[
-            "fluxor::bcm_core_id",
-            "fluxor::bcm_read_cycle_count",
-            "fluxor::hal::core_id",
-            "fluxor::hal::read_cycle_count",
+            "fluxor::arch::aarch64::smp::core_id",
+            "fluxor::platform::bcm2712::hal::bcm_read_cycle_count",
+            "fluxor::platform::uefi::hal::read_cycle_count",
             "fluxor::arch::aarch64::gic::irq_mask",
         ],
     },
     IndirectSite {
         function: "fluxor::kernel::ipc::event::raise",
         what: "HAL `wake_scheduler`",
-        targets: &["fluxor::bcm_wake_scheduler", "fluxor::hal::wake_scheduler"],
+        targets: &[
+            "fluxor::platform::bcm2712::hal::bcm_wake_scheduler",
+            "fluxor::platform::uefi::hal::wake_scheduler",
+        ],
     },
 ];
 

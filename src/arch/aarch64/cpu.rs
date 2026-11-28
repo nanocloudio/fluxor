@@ -2,7 +2,7 @@
 //! number maps to an MPIDR, and the exception level a core entered at (the
 //! drop from EL2 to EL1 itself is `arch::el2_drop`).
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 /// The MPIDR shift, as a symbol so assembly can read it too. The platform
 /// sets it before the MMU is on, so the store is in memory, not a cache,

@@ -162,7 +162,6 @@ board may stand on a host instead of a silicon.
 | **pico**, **picow** | RP2040 | Raspberry Pi Pico / Pico W |
 | **pico2w** | RP2350 | Raspberry Pi Pico 2 W |
 | **waveshare-lcd4** | RP2350 | Waveshare board with on-board display and touch |
-| **qemu-virt** | BCM2712 | Synthetic aarch64 target for development under QEMU |
 | **pi5** | BCM2712 | Raspberry Pi 5, bare metal |
 | **pi5-adaptive** | BCM2712 | Raspberry Pi 5 with the adaptive tick's wake mechanisms on |
 | **linux** | host | Linux userspace runtime (aarch64) for embedded Linux services and simulation |
@@ -192,7 +191,7 @@ Install the Rust targets you plan to build:
 ```bash
 rustup target add thumbv8m.main-none-eabihf   # RP2350
 rustup target add thumbv6m-none-eabi          # RP2040
-rustup target add aarch64-unknown-none        # BCM2712 (pi5 / qemu-virt)
+rustup target add aarch64-unknown-none        # BCM2712 (pi5) / uefi
 rustup target add aarch64-unknown-linux-gnu   # host tools
 ```
 

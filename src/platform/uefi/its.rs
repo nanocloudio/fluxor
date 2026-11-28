@@ -9,8 +9,8 @@
 // pending tables. Each is written, then cleaned to the point of coherency, so it
 // is right whether or not the ITS snoops the CPU's caches.
 
-use fluxor::arch::aarch64::{gic, mmio};
-use fluxor::kernel::mem::carve;
+use crate::arch::aarch64::{gic, mmio};
+use crate::kernel::mem::zone;
 
 use super::acpi;
 
@@ -92,7 +92,7 @@ fn clean(addr: usize, len: usize) {
 }
 
 fn carve_aligned(bytes: usize, align: usize) -> Option<usize> {
-    carve::carve(bytes, align).map(|p| p as usize)
+    zone::carve(bytes, align).map(|p| p as usize)
 }
 
 /// The bytes of one page of a `GITS_BASER<n>` value.
@@ -331,7 +331,7 @@ pub unsafe fn init(machine: &acpi::Machine, redistributor: usize) -> Result<(), 
     its.command([0x09, 0, VALID | target, 0])?;
     its.command([0x0D, 0, 0, 0])?;
     its.sync()?;
-    log::info!(
+    crate::info!(
         "[its] ready base={base:#x} device_bits={device_bits} device_ids={device_ids} itt_entry={itt_entry} pta={}",
         u8::from(physical_targets)
     );

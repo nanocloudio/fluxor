@@ -115,7 +115,7 @@ mod rp {
         IO_BANK0_BASE, PADS_BANK0_BASE, SIO_BANK_STRIDE, SIO_GPIO_OE_BASE, SIO_GPIO_OUT_BASE,
         SIO_REG_STRIDE,
     };
-    use crate::platform::rp_regs::{read32, set_field, write32};
+    use crate::platform::rp::regs::{read32, set_field, write32};
 
     /// PADS_BANK0 field positions. Shared by both chips except `ISO`, which
     /// only RP2350 has — so it is named where it exists and nowhere else.

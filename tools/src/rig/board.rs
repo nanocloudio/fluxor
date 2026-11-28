@@ -116,10 +116,6 @@ pub(crate) const EMBEDDED_BOARDS: &[(&str, &str)] = &[
     ),
     ("picow", include_str!("../../../targets/boards/picow.toml")),
     (
-        "qemu-virt",
-        include_str!("../../../targets/boards/qemu-virt.toml"),
-    ),
-    (
         "ec2-linux-arm64",
         include_str!("../../../targets/boards/ec2-linux-arm64.toml"),
     ),

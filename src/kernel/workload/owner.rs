@@ -217,6 +217,40 @@ impl OwnerEntry {
     };
 }
 
+/// Per-owner state a platform keeps beside the kernel's owner table (the
+/// Linux runtime's per-owner log rings): sized with the table, and told when
+/// a slot's owner is installed and released.
+pub struct OwnerSideTable {
+    /// Size the side table to the owner table's `n` slots.
+    ///
+    /// # Safety
+    /// Graph-preparation context, as [`OwnerTable::size`].
+    pub size: unsafe fn(n: usize) -> Result<(), crate::kernel::mem::table::TableError>,
+    /// A new owner `(uid, generation)` took `slot`.
+    pub install: fn(slot: usize, uid: [u8; 16], generation: u32),
+    /// `slot`'s owner is gone.
+    pub release: fn(slot: usize),
+}
+
+/// The installed side table's address; 0 for none.
+static SIDE_TABLE: crate::arch::atomic::AtomicUsize = crate::arch::atomic::AtomicUsize::new(0);
+
+/// Install the platform's side table, before the first graph is prepared.
+pub fn set_side_table(side: &'static OwnerSideTable) {
+    SIDE_TABLE.store(
+        core::ptr::from_ref(side) as usize,
+        crate::arch::atomic::Ordering::Release,
+    );
+}
+
+/// The installed side table.
+pub fn side_table() -> Option<&'static OwnerSideTable> {
+    let addr = SIDE_TABLE.load(crate::arch::atomic::Ordering::Acquire);
+    // SAFETY: a non-zero address was stored by `set_side_table` from a
+    // `&'static OwnerSideTable`.
+    (addr != 0).then(|| unsafe { &*(addr as *const OwnerSideTable) })
+}
+
 /// Bounded table of owner slots. Slot 0 is permanently the node owner.
 ///
 /// On Linux, aarch64 bare metal and RP the table is sized at boot to the
@@ -228,7 +262,6 @@ pub struct OwnerTable {
     /// The kernel's table ([`OwnerTable::kernel`]): its owners' log rings
     /// are created with them and freed with them. A free-standing table (a
     /// test's) holds no rings.
-    #[cfg(feature = "host-linux")]
     logs: bool,
 }
 
@@ -258,7 +291,6 @@ impl OwnerTable {
         {
             OwnerTable {
                 entries: crate::kernel::mem::table::Table::new_planned(owner_init, owner_default),
-                #[cfg(feature = "host-linux")]
                 logs: false,
             }
         }
@@ -268,23 +300,18 @@ impl OwnerTable {
             entries[0] = OwnerEntry::NODE;
             OwnerTable {
                 entries: crate::kernel::mem::table::Table::from_array(entries),
+                logs: false,
             }
         }
     }
 
-    /// The kernel's table: as [`new`](Self::new), and on a hosted kernel each
-    /// owner's log ring (`owner_log`) lives exactly as long as the owner.
+    /// The kernel's table: as [`new`](Self::new), and each owner's entry in
+    /// the platform's [`OwnerSideTable`], where one is installed, lives
+    /// exactly as long as the owner.
     pub const fn kernel() -> Self {
-        #[cfg(feature = "host-linux")]
-        {
-            let mut t = Self::new();
-            t.logs = true;
-            t
-        }
-        #[cfg(not(feature = "host-linux"))]
-        {
-            Self::new()
-        }
+        let mut t = Self::new();
+        t.logs = true;
+        t
     }
 
     /// Size the table to `n` slots, all live (slot 0 the node owner).
@@ -305,22 +332,24 @@ impl OwnerTable {
         self.slots().len()
     }
 
-    /// A new owner took `slot`: its log ring starts (or, for the same
-    /// triple, carries on).
+    /// A new owner took `slot`: its side-table entry starts (or, for the
+    /// same triple, carries on).
     #[inline]
-    fn ring_installed(&self, _slot: u16, _uid: [u8; 16], _generation: u32) {
-        #[cfg(feature = "host-linux")]
+    fn ring_installed(&self, slot: u16, uid: [u8; 16], generation: u32) {
         if self.logs {
-            crate::kernel::workload::owner_log::install_slot(_slot as usize, _uid, _generation);
+            if let Some(side) = side_table() {
+                (side.install)(slot as usize, uid, generation);
+            }
         }
     }
 
-    /// `slot`'s owner is gone: its log ring goes with it.
+    /// `slot`'s owner is gone: its side-table entry goes with it.
     #[inline]
-    fn ring_released(&self, _slot: u16) {
-        #[cfg(feature = "host-linux")]
+    fn ring_released(&self, slot: u16) {
         if self.logs {
-            crate::kernel::workload::owner_log::release_slot(_slot as usize);
+            if let Some(side) = side_table() {
+                (side.release)(slot as usize);
+            }
         }
     }
 

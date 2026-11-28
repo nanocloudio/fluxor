@@ -143,7 +143,7 @@ mod rp {
     use super::addr::{self, SmReg};
     use super::{ctrl, INSTR_SLOTS, STATE_MACHINES};
     use crate::platform::chip::{PIO0_BASE, PIO_COUNT};
-    use crate::platform::rp_regs::{modify32, read32, set_field, write32};
+    use crate::platform::rp::regs::{modify32, read32, set_field, write32};
 
     /// Base address of PIO instance `idx`, or `None` if this silicon does not
     /// have it.

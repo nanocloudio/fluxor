@@ -42,8 +42,10 @@
 //! module runs per alias chain. See `docs/architecture/pipeline.md`
 //! §FIFO→Mailbox for mixing the modes in a pipeline.
 
+use crate::arch::atomic::{
+    AtomicBool, AtomicI16, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering,
+};
 use core::cell::UnsafeCell;
-use portable_atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
@@ -51,7 +53,7 @@ use crate::kernel::boot::config::MAX_GRAPH_EDGES;
 use crate::kernel::ipc::buffer_pool::{self, BUFFER_SIZE};
 use crate::kernel::ipc::ringbuf::RingBufState;
 use crate::kernel::sys::errno;
-use log::{debug, trace};
+use crate::{debug, trace};
 
 /// Maximum channels matches max graph edges to support fan-in/out expansion
 pub const MAX_CHANNELS: usize = MAX_GRAPH_EDGES;
@@ -512,7 +514,7 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
     }
     // Slot table at its ceiling — an accounted capacity denial, not a busy
     // peer.
-    log::warn!(
+    crate::warn!(
         "[channel] open refused: pool 'channels' at its ceiling of {} slots",
         CHANNELS.len()
     );

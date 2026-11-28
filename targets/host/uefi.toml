@@ -28,16 +28,35 @@ loader_target = "aarch64-unknown-uefi"
 loader_path = "EFI/BOOT/BOOTAA64.EFI"
 
 [kernel]
+# The kernel log facade's compile-time floor: a record below it contributes
+# no format string to the image.
+log_level = "info"
+# The step guard's default deadline on the server cores this runtime targets.
+step_deadline_us = 2000
 # The boot stack `linker/memory-uefi.x` links, above an unmapped guard page. A
 # module steps on it.
 kernel_stack_kb = 1024
 # The kernel's own frames beneath a module's: the scheduler's and whatever a
 # syscall from the module runs.
 kernel_stack_reserve_kb = 256
-# The pool every loaded module's state comes from: `STATE_ARENA_SIZE` in
-# `src/kernel/config.rs::profile_uefi`. The kernel's arena is what the firmware's
-# map leaves it, which on the smallest instance this targets is at least this.
+# The module state arena the graph builder admits a graph against: at least
+# what the firmware's map leaves the smallest instance this targets beside
+# the kernel's tables and the arenas below. The kernel places the arena at
+# boot, the zone's remainder.
 state_arena_kb = 524288
+# Per-channel buffer arena: every channel ring of the node graph and of the
+# workload subgraphs it admits. `fluxor build` adds a graph's rings up and
+# refuses one that does not fit, printing its share and the slack left.
+buffer_arena_kb = 16384
+# Elastic grants (`ELASTIC_ALLOC`): the bytes of state arena that modules may
+# hold in runtime-grown chunks at once, a ceiling inside the state arena
+# rather than memory of its own. Deliberately oversubscribable: modules' pool
+# maxima may add up to more, and contention is a counted denial.
+elastic_region_kb = 16384
+# The code region's room for workload packs, in 64 KiB granules. Where the
+# kernel takes update images, the plan adds room for two of them (the live
+# one and one being streamed) on top.
+code_region_kb = 16384
 
 [isolation]
 # The kernel runs under an MMU with a guard page below each core's stack. Every
@@ -74,6 +93,18 @@ ram_base = "0x48000000"
 ram_size = "0x08000000"
 flash_base = "0x00000000"
 flash_size = "0x00000000"
+
+# The kernel clock. `drift_ppm`: the oscillator drift the wall clock admits
+# per elapsed time, for the machine's generic timer. `tick_granularity_ns`:
+# the smallest step the monotonic clock's readings move by (`now_micros` reads
+# in whole microseconds). `wall`: the strongest source class the kernel
+# vouches for the calendar clock with (`time.wall` `source`): `network_sync`
+# once a time client in the graph anchors it, or the host's own synchronised
+# clock.
+[clock]
+drift_ppm = 100
+tick_granularity_ns = 1000
+wall = "network_sync"
 
 # Which core runs each execution domain: domain d on core d, for as many
 # cores as the machine brings online.

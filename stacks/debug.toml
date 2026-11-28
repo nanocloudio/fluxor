@@ -45,7 +45,7 @@ name = "debug"
 #   2. `[debug] collector_ip` in `~/.config/fluxor/host.toml` (per-dev)
 #   3. hard-fail with a pointer at the missing field.
 # ── Silicon families: `ip` module produced by `stacks/net.toml` ──
-# rp2 / bcm / qemu-virt wire the netconsole alongside their IP stack.
+# rp2 / bcm wire the netconsole alongside their IP stack.
 [[variant]]
 match = { to = "net", family = "rp2" }
 accept_cycles = true

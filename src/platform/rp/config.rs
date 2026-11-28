@@ -292,12 +292,12 @@ pub fn firmware_image_window(at: u32) -> u32 {
 
 /// The slots this boot's selector admitted, bit 0 = A, bit 1 = B: what
 /// `kernel_abi::SLOT_ADMITTED` answers.
-static SLOT_ADMITTED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static SLOT_ADMITTED: crate::arch::atomic::AtomicU8 = crate::arch::atomic::AtomicU8::new(0);
 
 /// The slots this boot's selector admitted. Boot chooses the slot before it
 /// loads the graph's modules from it, so every module reads the choice made.
 pub fn admitted_slots() -> u8 {
-    SLOT_ADMITTED.load(core::sync::atomic::Ordering::Acquire)
+    SLOT_ADMITTED.load(crate::arch::atomic::Ordering::Acquire)
 }
 
 /// The graph slot this boot runs: of the slots whose image is admitted
@@ -323,7 +323,7 @@ pub fn choose_slot(own_pin: &[u8; 32]) -> Option<FlashLayout> {
                 crate::abi::wire::node_image::Malformed::Magic,
             )) => None,
             Err(why) => {
-                log::warn!("[boot] slot at 0x{base:08x} refused: {}", why.reason());
+                crate::warn!("[boot] slot at 0x{base:08x} refused: {}", why.reason());
                 None
             }
         }
@@ -332,7 +332,7 @@ pub fn choose_slot(own_pin: &[u8; 32]) -> Option<FlashLayout> {
     let b = admit(layout.slot_b);
     SLOT_ADMITTED.store(
         u8::from(a.is_some()) | (u8::from(b.is_some()) << 1),
-        core::sync::atomic::Ordering::Release,
+        crate::arch::atomic::Ordering::Release,
     );
     let (base, header) = match (a, b) {
         (Some(a), Some(b)) => {
@@ -671,117 +671,22 @@ pub fn resolve(hw: &HardwareConfig, max_gpio: u8) -> Result<ResourcePlan, PlanEr
     Ok(plan)
 }
 
-/// Log the resolved plan for debugging.
-pub fn log_plan(_plan: &ResourcePlan) {}
-
 // ============================================================================
-// Hardware Manager (Pico-flavoured defaults)
+// Hardware Manager
 // ============================================================================
-//
-// `Hardware::new()` overlays the boot blob's hardware section with Pico
-// 2 W defaults (SPI on GPIO 16/19/18, I2C on 20/21, PIO0/1 for cyw43
-// gSPI + I2S) when a field is absent.
 
-/// Default SPI configuration (Pico 2 W SD card pins).
-pub const DEFAULT_SPI: SpiConfig = SpiConfig {
-    bus: 0,
-    miso: 16,
-    mosi: 19,
-    sck: 18,
-    freq_hz: 400_000,
-};
-
-/// Default I2C configuration (Pico 2 W: I2C0 on GPIO 20/21).
-pub const DEFAULT_I2C: I2cConfig = I2cConfig {
-    bus: 0,
-    sda: 20,
-    scl: 21,
-    freq_hz: 400_000,
-};
-
-/// Default PIO cmd configuration (Pico 2 W: PIO1, cyw43 gSPI DIO=24, CLK=29).
-pub const DEFAULT_PIO_CMD: PioConfig = PioConfig {
-    pio_idx: 1,
-    data_pin: 24,
-    clk_pin: 29,
-    extra_pin: 0xFF,
-};
-
-/// Default PIO stream configuration (Pico 2 W: PIO0, I2S data=28, bclk=26, lrclk=27).
-pub const DEFAULT_PIO_STREAM: PioConfig = PioConfig {
-    pio_idx: 0,
-    data_pin: 28,
-    clk_pin: 26,
-    extra_pin: 27,
-};
-
-/// Hardware manager — RP-platform-specific accessor that overlays the
-/// parsed `HardwareConfig` with Pico defaults when no explicit
-/// declaration is present. Used only by `src/platform/rp.rs`.
+/// The hardware the boot blob declares, and nothing it does not: a firmware
+/// with no blob, or a blob that names no bus, claims no pin.
 pub struct Hardware {
     config: HardwareConfig,
 }
 
 impl Hardware {
-    /// Create hardware manager, reading the boot blob's hardware section or
-    /// using Pico defaults when no config blob is present.
+    /// The boot blob's hardware section, or an empty one when there is none.
     pub fn new() -> Self {
-        let config = match boot_hardware() {
-            Some(mut hw) => {
-                if hw.spi[0].is_none() && hw.spi[1].is_none() {
-                    hw.spi[0] = Some(DEFAULT_SPI);
-                }
-                hw
-            }
-            None => {
-                // No config blob — bare firmware boot (Pico 2 W defaults).
-                let mut hw = HardwareConfig::new();
-                hw.spi[0] = Some(DEFAULT_SPI);
-                hw.pio[0] = Some(DEFAULT_PIO_CMD);
-                hw.pio[1] = Some(DEFAULT_PIO_STREAM);
-                hw
-            }
-        };
-        Self { config }
-    }
-
-    /// Get SPI configuration.
-    pub fn spi(&self) -> SpiConfig {
-        self.config.spi[0]
-            .or(self.config.spi[1])
-            .unwrap_or(DEFAULT_SPI)
-    }
-
-    /// Get SPI bus number.
-    pub fn spi_bus(&self) -> u8 {
-        self.spi().bus
-    }
-
-    /// Get I2C configuration (first configured bus or default).
-    pub fn i2c(&self) -> I2cConfig {
-        self.config.i2c[0]
-            .or(self.config.i2c[1])
-            .unwrap_or(DEFAULT_I2C)
-    }
-
-    /// Get PIO cmd configuration (slot 0: bidirectional gSPI for cyw43).
-    pub fn pio_cmd(&self) -> PioConfig {
-        self.config.pio[0].unwrap_or(DEFAULT_PIO_CMD)
-    }
-
-    /// Get PIO stream configuration (slot 1: I2S output).
-    pub fn pio_stream(&self) -> PioConfig {
-        self.config.pio[1].unwrap_or(DEFAULT_PIO_STREAM)
-    }
-
-    /// Get GPIO config for a specific pin.
-    pub fn gpio(&self, pin: u8) -> Option<&GpioConfig> {
-        self.config.gpio.iter().flatten().find(|g| g.pin == pin)
-    }
-
-    /// Get raw GPIO configs.
-    pub fn gpio_configs(&self) -> &[Option<GpioConfig>; MAX_GPIO_CONFIGS] {
-        &self.config.gpio
+        Self {
+            config: boot_hardware().unwrap_or_default(),
+        }
     }
 
     /// Get raw hardware config for the planner.
@@ -791,7 +696,7 @@ impl Hardware {
 
     /// Initialize all GPIO pins from config.
     pub fn init_gpio(&self) -> usize {
-        (crate::kernel::sys::hal::init_gpio)(&self.config.gpio)
+        crate::platform::rp::io::gpio::init_all_from_config(&self.config.gpio)
     }
 }
 

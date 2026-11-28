@@ -17,7 +17,7 @@
 
 use super::ring::{DropUnit, Pushed, Ring, WhenIdle};
 use crate::abi::contracts::telemetry as tlm;
-use portable_atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicU32, Ordering};
 
 /// Independent drain slots. Each carries a tail, dropped counter, active flag,
 /// and filter word: `observe` + one `otel` per export destination + a spare.

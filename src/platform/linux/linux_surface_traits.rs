@@ -24,6 +24,19 @@
 // sibling `linux_surface_traits_scan.rs`, `include!`'d alongside this file
 // into the bin so the two share one module scope.
 
+use super::linux_surface_traits_scan::{read_audio, scan_devices};
+use crate::abi::platform::native::linux as native;
+
+use crate::abi::contracts::input::surface_traits::{size_class_for, MODALITY_KEY, SIZE_REGULAR};
+use crate::kernel::exec::scheduler;
+use crate::kernel::exec::scheduler::NativeVtable;
+use crate::kernel::ipc::channel;
+use crate::platform::linux::native_params::host_vtable;
+use crate::platform::linux::native_params::instance_state;
+use crate::platform::linux::native_params::tlv_u32;
+use crate::platform::linux::native_params::walk_tlv;
+use crate::platform::linux::native_params::HostNative;
+
 /// Live window geometry, published by `linux_display`'s winit thread
 /// (host-window) on resize. Packed `(width << 16) | height`; `0` = unset, so
 /// the authority falls back to the configured size. Visible to `linux_display`
@@ -32,9 +45,8 @@
 #[cfg(feature = "host-window")]
 pub(crate) static SURFACE_WINDOW_GEOM: AtomicU32 = AtomicU32::new(0);
 
-
-use fluxor::abi::platform::native::linux::linux_surface_traits as surface_traits_tags;
-use fluxor::abi::platform::native::linux::linux_surface_traits::{
+use crate::abi::platform::native::linux::linux_surface_traits as surface_traits_tags;
+use crate::abi::platform::native::linux::linux_surface_traits::{
     TAG_HEIGHT as ST_TAG_HEIGHT, TAG_WIDTH as ST_TAG_WIDTH,
 };
 
@@ -43,7 +55,7 @@ use fluxor::abi::platform::native::linux::linux_surface_traits::{
 /// checked every step.
 const RESCAN_TICKS: u32 = 240;
 
-use fluxor::abi::contracts::input::surface_traits as traits_contract;
+use crate::abi::contracts::input::surface_traits as traits_contract;
 
 struct LinuxSurfaceTraitsState {
     out_chan: i32,
@@ -174,7 +186,10 @@ unsafe extern "C" fn linux_surface_traits_step(state: *mut u8) -> i32 {
     0
 }
 
-fn build_linux_surface_traits(module_idx: usize, params: &[u8]) -> Result<Box<LinuxSurfaceTraitsState>, i32> {
+fn build_linux_surface_traits(
+    module_idx: usize,
+    params: &[u8],
+) -> Result<Box<LinuxSurfaceTraitsState>, i32> {
     let mut width: u16 = 0;
     let mut height: u16 = 0;
     walk_tlv(params, |tag, value| match tag {
@@ -184,23 +199,23 @@ fn build_linux_surface_traits(module_idx: usize, params: &[u8]) -> Result<Box<Li
     });
     let out_chan = scheduler::module_port(module_idx, surface_traits_tags::PORT_EVENTS);
     let st = Box::new(LinuxSurfaceTraitsState {
-            out_chan,
-            cfg_width: width,
-            cfg_height: height,
-            prev_w_class: SIZE_REGULAR,
-            prev_h_class: SIZE_REGULAR,
-            cached_modalities: 0,
-            cached_pads: 0,
-            last_w: 0,
-            last_h: 0,
-            last_modalities: 0,
-            last_pads: 0,
-            last_audio: 0,
-            emitted: false,
-            epoch: 0,
-            ticks: 0,
-        });
-    log::info!(
+        out_chan,
+        cfg_width: width,
+        cfg_height: height,
+        prev_w_class: SIZE_REGULAR,
+        prev_h_class: SIZE_REGULAR,
+        cached_modalities: 0,
+        cached_pads: 0,
+        last_w: 0,
+        last_h: 0,
+        last_modalities: 0,
+        last_pads: 0,
+        last_audio: 0,
+        emitted: false,
+        epoch: 0,
+        ticks: 0,
+    });
+    crate::info!(
         "[linux_surface_traits] authority cfg {width}x{height} \
          (geometry: live window when host-window else config; modalities + gamepad \
          count from /proc/bus/input/devices re-scanned every {RESCAN_TICKS} ticks; \
@@ -216,4 +231,7 @@ impl HostNative for LinuxSurfaceTraitsState {
 }
 
 /// The `linux_surface_traits` native module.
-pub static LINUX_SURFACE_TRAITS: NativeVtable = host_vtable::<LinuxSurfaceTraitsState>(linux_surface_traits_step, native::linux_surface_traits::STATE_BYTES);
+pub static LINUX_SURFACE_TRAITS: NativeVtable = host_vtable::<LinuxSurfaceTraitsState>(
+    linux_surface_traits_step,
+    native::linux_surface_traits::STATE_BYTES,
+);

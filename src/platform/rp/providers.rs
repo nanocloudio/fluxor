@@ -4,18 +4,18 @@
 //! It groups DMA ownership and provider dispatch concerns in
 //! `platform/rp/providers.rs`.
 
-use portable_atomic::{compiler_fence, AtomicU16, Ordering};
+use crate::arch::atomic::{compiler_fence, AtomicU16, Ordering};
 
 use crate::kernel::module::syscalls::{register_dev_query_extension, register_system_extension};
 use crate::kernel::module::user_span::UserSpan;
 use crate::kernel::sys::errno;
 use crate::platform::chip::PWM_BASE;
-use crate::platform::rp_dma as dma;
-use crate::platform::rp_gpio_regs as gpio_regs;
-use crate::platform::rp_io::gpio;
-use crate::platform::rp_pio_regs as pio_regs;
-use crate::platform::rp_pio_regs::addr::SmReg;
-use crate::platform::rp_regs::{read32, write32};
+use crate::platform::rp::dma;
+use crate::platform::rp::gpio_regs;
+use crate::platform::rp::io::gpio;
+use crate::platform::rp::pio_regs;
+use crate::platform::rp::pio_regs::addr::SmReg;
+use crate::platform::rp::regs::{read32, write32};
 
 use crate::abi::platform::rp::raw_claim::family;
 use crate::platform::chip;
@@ -106,8 +106,8 @@ pub(crate) fn dma_alloc_channel() -> i32 {
             .compare_exchange(
                 used,
                 used | bit,
-                core::sync::atomic::Ordering::AcqRel,
-                core::sync::atomic::Ordering::Acquire,
+                crate::arch::atomic::Ordering::AcqRel,
+                crate::arch::atomic::Ordering::Acquire,
             )
             .is_ok()
         {
@@ -126,7 +126,7 @@ pub(crate) fn dma_free_channel(ch: u8) -> i32 {
     }
     DMA_CHANNEL_OWNER[ch as usize].store(NO_MODULE, Ordering::Release);
     let bit = 1u16 << ch;
-    DMA_CHANNELS_USED.fetch_and(!bit, core::sync::atomic::Ordering::Release);
+    DMA_CHANNELS_USED.fetch_and(!bit, crate::arch::atomic::Ordering::Release);
     0
 }
 
@@ -408,8 +408,8 @@ unsafe fn dma_restart_raw(ch: u8, read: u32, count: u32) -> i32 {
 // DMA fds: a ping-pong channel pair
 // ============================================================================
 
-use portable_atomic::AtomicBool;
-use portable_atomic::AtomicU8;
+use crate::arch::atomic::AtomicBool;
+use crate::arch::atomic::AtomicU8;
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
@@ -705,7 +705,7 @@ fn release_dma_fds_owned_by(module_idx: ModuleId) {
 //
 // A list runs on a DMA fd's two channels and a third claimed for it: the
 // fd's first channel moves the data, its second loads the first from the
-// list's control blocks, the third rewinds the list (`platform::rp_dma_list`
+// list's control blocks, the third rewinds the list (`platform::rp::dma_list`
 // holds the rules; this is the registers). The data channel's completion
 // raises `DMA_IRQ_0` on core 0 or `DMA_IRQ_1` on a second core, whichever
 // runs the owning module's domain, and the handler accounts for the entries
@@ -716,7 +716,7 @@ fn release_dma_fds_owned_by(module_idx: ModuleId) {
 // and by core 0 for a flash write or a module's release, with any other core
 // parked.
 
-use crate::platform::rp_dma_list::{self as dma_list, List, Pool, Shape};
+use crate::platform::rp::dma_list::{self as dma_list, List, Pool, Shape};
 
 /// The kernel's one table of control blocks, 16-byte aligned so a block is
 /// one ring of the control channel's write address.
@@ -731,10 +731,10 @@ static LIST_BLOCKS: BlockTable =
 
 /// Each fd's fill word, which a fill entry sends over and over, and the
 /// word its rewind channel writes: the address of its first block.
-static LIST_FILL: [portable_atomic::AtomicU32; MAX_DMA_FDS] =
-    [const { portable_atomic::AtomicU32::new(0) }; MAX_DMA_FDS];
-static LIST_REWIND: [portable_atomic::AtomicU32; MAX_DMA_FDS] =
-    [const { portable_atomic::AtomicU32::new(0) }; MAX_DMA_FDS];
+static LIST_FILL: [crate::arch::atomic::AtomicU32; MAX_DMA_FDS] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DMA_FDS];
+static LIST_REWIND: [crate::arch::atomic::AtomicU32; MAX_DMA_FDS] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DMA_FDS];
 
 /// A list running on an fd.
 #[derive(Clone, Copy)]
@@ -902,7 +902,7 @@ fn dma_list_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
         unsafe {
             // The data channel's completion reaches this core's line.
             write32(base + dma::addr::INTR, 1 << data);
-            crate::platform::rp_regs::set_bits(base + dma::addr::INTE[core as usize], 1 << data);
+            crate::platform::rp::regs::set_bits(base + dma::addr::INTE[core as usize], 1 << data);
             // The rewind channel: one word, the list's first block, into the
             // control channel's read pointer, which restarts it.
             write32(
@@ -1015,7 +1015,7 @@ fn dma_list_stop(index: usize) {
         }
         // SAFETY: the interrupt registers of this silicon's DMA block.
         unsafe {
-            crate::platform::rp_regs::clear_bits(
+            crate::platform::rp::regs::clear_bits(
                 base + dma::addr::INTE[running.core as usize],
                 1 << running.data,
             );
@@ -1069,7 +1069,7 @@ fn dma_list_interrupt(core: usize) {
     let stray = pending & !ours;
     if stray != 0 {
         // SAFETY: as above.
-        unsafe { crate::platform::rp_regs::clear_bits(base + dma::addr::INTE[core], stray) };
+        unsafe { crate::platform::rp::regs::clear_bits(base + dma::addr::INTE[core], stray) };
     }
     if ours != 0 {
         crate::kernel::sys::hal::wake_scheduler();
@@ -1088,7 +1088,7 @@ pub unsafe extern "C" fn DMA_IRQ_0() {
 #[no_mangle]
 pub unsafe extern "C" fn DMA_IRQ_1() {
     #[cfg(feature = "smp")]
-    crate::platform::rp_core1::count_interrupt();
+    crate::platform::rp::core1::count_interrupt();
     dma_list_interrupt(1);
 }
 
@@ -1100,6 +1100,10 @@ pub unsafe extern "C" fn DMA_IRQ_1() {
 // Public API
 // ============================================================================
 
+/// Register the RP platform's providers. Kept out of line: the firmware
+/// build's stack bound reads the handlers it registers from this function's
+/// own code in the image.
+#[inline(never)]
 pub fn init() {
     init_rp_providers();
     // Register provider_query extension for GPIO and SYS_CLOCK_HZ
@@ -1123,7 +1127,7 @@ pub fn release_handles(module_idx: ModuleId) {
 // manifest's `provider_contracts`. The raw register bridges they
 // call into remain in `rp_system_extension_dispatch` below.
 
-use crate::platform::rp_io::pio as pio_util;
+use crate::platform::rp::io::pio as pio_util;
 
 /// Check if a GPIO pin has been claimed
 pub fn is_gpio_registered(pin_num: u8) -> bool {
@@ -1135,13 +1139,13 @@ pub fn is_gpio_registered(pin_num: u8) -> bool {
 fn gpio_request_output(pin_num: u8) -> i32 {
     let handle = gpio::gpio_claim(pin_num);
     if handle < 0 {
-        log::error!("[gpio] request_output pin {pin_num} claim failed rc={handle}");
+        crate::error!("[gpio] request_output pin {pin_num} claim failed rc={handle}");
         return handle;
     }
     gpio::gpio_set_owner(pin_num, crate::kernel::exec::scheduler::current_module_id());
     let result = gpio::gpio_set_mode(handle, gpio::PinMode::Output, true);
     if result < 0 {
-        log::error!("[gpio] request_output pin {pin_num} set_mode failed rc={result}");
+        crate::error!("[gpio] request_output pin {pin_num} set_mode failed rc={result}");
         gpio::gpio_release(handle);
         return result;
     }
@@ -1184,8 +1188,8 @@ fn gpio_request_input(pin_num: u8, pull: u8) -> i32 {
 #[inline]
 pub fn exclusive<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "smp")]
-    if crate::platform::rp_core1::running() {
-        return critical_section::with(|_| f());
+    if crate::platform::rp::core1::running() {
+        return crate::arch::critical::with(f);
     }
     f()
 }
@@ -1298,153 +1302,28 @@ fn watch_dispatch(pin: u8, opcode: u32, arg: &[u8]) -> i32 {
 
 // PIO provider dispatch removed — PIC pio_stream module handles PIO via register bridges.
 
-// ============================================================================
-// Raw PAC GPIO 9-bit SPI bit-bang (for display register init)
-// ============================================================================
-
-/// Set a pin as SIO output with initial level.
-fn spi9_gpio_init(pin: u8, high: bool) {
-    use crate::platform::rp_gpio_regs as gpio_regs;
-
-    // SAFETY: the caller owns `pin` for the duration of the bit-banged
-    // transfer. Level before output-enable, so the pin never briefly drives
-    // the wrong value at the display.
-    unsafe {
-        gpio_regs::set_function(pin, SPI9_FUNCSEL_SIO);
-        gpio_regs::set_pad_output(pin, gpio_regs::Drive::Ma4);
-        gpio_regs::set_level(pin, high);
-        gpio_regs::set_output_enable(pin, true);
-    }
-}
-
-/// IO_BANK0 `FUNCSEL` for software control of a pin (SIO).
-const SPI9_FUNCSEL_SIO: u32 = 5;
-
 /// `FUNCSEL` for the PWM peripheral.
 const PWM_FUNCSEL: u32 = 4;
 
 /// `FUNCSEL` 31 is "no peripheral", which releases the pin.
 const FUNCSEL_NONE: u32 = 31;
 
-/// `OUT X, 32` — consume a FIFO word into the X scratch register.
-const PIO_OUT_X_32: u32 = 0x6020;
-/// `OUT Y, 32`.
-const PIO_OUT_Y_32: u32 = 0x6040;
-/// `SET PINDIRS, 1` — drive the pin.
-const PIO_SET_PINDIRS_1: u32 = 0xE081;
-
-/// Longest a single gSPI transfer may run before `CMD_POLL` gives up on it.
-///
-/// A full frame at the slowest configured clock is well under a
-/// millisecond; this is two orders of magnitude clear of that, so it only
-/// fires for a transfer that has genuinely stopped.
-const XFER_LIMIT_US: u64 = 50_000;
-
-/// When each channel's current transfer started, for the timeout.
-static mut XFER_STARTED_US: [u64; 16] = [0; 16];
-
-fn xfer_note_started(ch: u8) {
-    if (ch as usize) < 16 {
-        // SAFETY: single writer, the syscall path, on a single core.
-        unsafe { XFER_STARTED_US[ch as usize] = crate::platform::rp_timer::now_us() };
-    }
-}
-
-fn xfer_elapsed_us(ch: u8) -> u64 {
-    if (ch as usize) >= 16 {
-        return 0;
-    }
-    // SAFETY: as `xfer_note_started`.
-    let t0 = unsafe { XFER_STARTED_US[ch as usize] };
-    crate::platform::rp_timer::now_us().wrapping_sub(t0)
-}
-
 /// Set bits in a register that has no atomic alias.
 ///
 /// # Safety
-/// As [`crate::platform::rp_regs::modify32`]: the register must not be
+/// As [`crate::platform::rp::regs::modify32`]: the register must not be
 /// write-one-to-clear.
 #[inline]
 unsafe fn set_bits_rmw(addr: usize, bits: u32) {
     // SAFETY: the caller's contract — a plain read/write register it owns.
-    unsafe { crate::platform::rp_regs::modify32(addr, |v| v | bits) };
-}
-
-/// Set a SIO output pin level.
-#[inline(always)]
-fn spi9_pin_set(pin: u8, high: bool) {
-    // SAFETY: as `spi9_gpio_init`; the pin is already configured as an output.
-    unsafe { crate::platform::rp_gpio_regs::set_level(pin, high) };
-}
-
-/// Busy-wait for `us` microseconds using the RP hardware TIMER.
-#[inline(always)]
-fn spi9_timer_us(us: u32) {
-    // The monotonic clock, not a private read of the timer block: one source
-    // for every timestamp in the kernel, so this cannot drift from what the
-    // scheduler believes the time is.
-    let t0 = crate::platform::rp_timer::now_us();
-    while crate::platform::rp_timer::now_us().wrapping_sub(t0) < us as u64 {}
-}
-
-/// Busy-wait ~100 us using hardware TIMER.
-#[inline(always)]
-fn spi9_pac_delay() {
-    spi9_timer_us(100);
-}
-
-/// Busy-wait ~N ms using hardware TIMER.
-#[inline(always)]
-fn spi9_pac_delay_ms(ms: u32) {
-    spi9_timer_us(ms * 1000);
-}
-
-/// Send one 9-bit SPI word. Clock idle low, data on rising edge, MSB first.
-fn spi9_pac_write_word(sck: u8, sda: u8, word: u16) {
-    for i in (0..=8i32).rev() {
-        spi9_pin_set(sda, (word & (1u16 << i as u32)) != 0);
-        spi9_timer_us(10); // Data setup time before rising edge
-        spi9_pin_set(sck, true);
-        spi9_pac_delay(); // 100 us SCK high time
-        spi9_pin_set(sck, false);
-        spi9_pac_delay(); // 100 us SCK low time
-    }
-}
-
-/// Send 9-bit SPI command + data bytes, CS-framed.
-fn spi9_pac_send(cs: u8, sck: u8, sda: u8, cmd: u8, data: &[u8], hold_cs: bool) {
-    spi9_pin_set(cs, false);
-    spi9_timer_us(5); // CS setup time before first clock
-    spi9_pac_write_word(sck, sda, cmd as u16); // DC=0 for command
-    for &b in data {
-        spi9_pac_write_word(sck, sda, 0x0100 | b as u16); // DC=1 for data
-    }
-    if !hold_cs {
-        spi9_timer_us(5); // CS hold time after last clock
-        spi9_pin_set(cs, true);
-    }
-}
-
-/// Reset sequence + SIO pin init for 9-bit SPI.
-fn spi9_pac_reset(rst: u8, cs: u8, sck: u8, sda: u8) {
-    spi9_gpio_init(cs, true);
-    spi9_gpio_init(sck, false);
-    spi9_gpio_init(sda, false);
-    spi9_gpio_init(rst, true);
-
-    spi9_pin_set(rst, true);
-    spi9_pac_delay_ms(20);
-    spi9_pin_set(rst, false);
-    spi9_pac_delay_ms(20);
-    spi9_pin_set(rst, true);
-    spi9_pac_delay_ms(200);
+    unsafe { crate::platform::rp::regs::modify32(addr, |v| v | bits) };
 }
 
 // ============================================================================
 // RP System Extension Dispatch
 // ============================================================================
 //
-// Handles hardware-specific system opcodes (PWM, PIO registers, DMA, SPI9)
+// Handles hardware-specific system opcodes (PWM, PIO registers, DMA, buses)
 // delegated from system_provider_dispatch's catch-all arm.
 
 /// The channel a `PLATFORM_DMA` index names, when the module being stepped
@@ -1487,7 +1366,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
     use crate::abi::internal::flash;
     use crate::abi::kernel_abi::SYS_CLOCK_HZ;
     use crate::abi::platform::rp::{
-        adc_raw, dma_raw, i2c_raw, pio_raw, pwm_raw, raw_claim, spi9_raw, spi_raw, uart_raw,
+        adc_raw, dma_raw, i2c_raw, pio_raw, pwm_raw, raw_claim, spi_raw, uart_raw,
     };
     match opcode {
         // ── Raw instance claims ─────────────────────────────────────
@@ -1796,203 +1675,11 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             unsafe { set_bits_rmw(base + pio_regs::addr::INPUT_SYNC_BYPASS, mask) };
             0
         }
-        pio_raw::CMD_TRANSFER => {
-            // One gSPI command frame: set the state machine up and start both
-            // DMA directions in one call, with no syscall latency between the
-            // steps. `arg` is [`pio_raw::cmd_transfer`]: the TX words and the
-            // RX words lie in one span the caller lent on `handle` (its claim
-            // of the PIO block).
-            use pio_raw::cmd_transfer as ct;
-            if arg.len() < ct::LEN {
-                return E_INVAL;
-            }
-            let pio_num = arg[ct::PIO];
-            let sm_num = arg[ct::SM] as usize;
-            let origin = arg[ct::ORIGIN];
-            let base = match owned_pio(handle, pio_num) {
-                Ok(b) => b,
-                Err(e) => return e,
-            };
-            if sm_num >= pio_regs::STATE_MACHINES {
-                return E_INVAL;
-            }
-            let field = |at: usize| le32(arg, at).unwrap_or(0);
-            let write_bits = field(ct::WRITE_BITS);
-            let read_bits = field(ct::READ_BITS);
-            let cookie = field(ct::LEND);
-            let tx_words = field(ct::TX_WORDS);
-            let ch_tx = arg[ct::CH_TX];
-            let ch_rx = arg[ct::CH_RX];
-            // The transfer runs on two channels the caller allocated; it
-            // starts no channel another module holds.
-            if !owns_channel(ch_tx) || !owns_channel(ch_rx) {
-                return errno::EBADF;
-            }
-            // RX runs even for a write-only transaction: the PIO program
-            // expects the full TX→RX cycle to complete.
-            let rx_words = if read_bits > 0 {
-                (read_bits + 1).div_ceil(32)
-            } else {
-                1
-            };
-            let tx = match lent_at(
-                handle,
-                cookie,
-                field(ct::TX_OFFSET),
-                tx_words as usize * 4,
-                true,
-            ) {
-                Ok(a) => a,
-                Err(e) => return e,
-            };
-            let rx = match lent_at(
-                handle,
-                cookie,
-                field(ct::RX_OFFSET),
-                rx_words as usize * 4,
-                false,
-            ) {
-                Ok(a) => a,
-                Err(e) => return e,
-            };
-            let sm = sm_num as u8;
-            let sm_mask = 1u8 << sm_num;
-
-            // SAFETY: checked instance and state machine throughout this
-            // block; `origin` is an instruction-memory address the caller
-            // obtained from INSTR_ALLOC.
-            let (txf_addr, rxf_addr) = unsafe {
-                pio_regs::set_enabled(base, sm_mask, false);
-
-                // Seed X with write_bits, then Y with read_bits, by pushing
-                // each through the TX FIFO and forcing an OUT that consumes
-                // it. The delays let the forced instruction retire before
-                // the next is written.
-                write32(pio_regs::addr::txf(base, sm_num), write_bits);
-                pio_regs::write_sm_reg(base, sm, SmReg::Instr, PIO_OUT_X_32);
-                crate::arch::cortex_m::delay(10);
-
-                write32(pio_regs::addr::txf(base, sm_num), read_bits);
-                pio_regs::write_sm_reg(base, sm, SmReg::Instr, PIO_OUT_Y_32);
-                crate::arch::cortex_m::delay(10);
-
-                // Drive the pin for the TX phase, then jump to the program.
-                pio_regs::write_sm_reg(base, sm, SmReg::Instr, PIO_SET_PINDIRS_1);
-                crate::arch::cortex_m::delay(10);
-
-                pio_regs::write_sm_reg(base, sm, SmReg::Instr, origin as u32);
-                crate::arch::cortex_m::delay(10);
-
-                compiler_fence(Ordering::SeqCst);
-
-                let txf = pio_regs::addr::txf(base, sm_num) as u32;
-                let rxf = pio_regs::addr::rxf(base, sm_num) as u32;
-
-                // Enable the state machine before DMA so the PIO FIFOs drain
-                // as transfers land.
-                pio_regs::set_enabled(base, sm_mask, true);
-                (txf, rxf)
-            };
-
-            let tx_dreq = (pio_num << 3) + sm;
-            let rx_dreq = tx_dreq + 4;
-            let word = |ch: u8, dreq: u8, to_peripheral: bool| {
-                dma::CtrlTrig::default()
-                    .enable(true)
-                    .incr_read(to_peripheral)
-                    .incr_write(!to_peripheral)
-                    .data_size(dma::DataSize::Word)
-                    .treq_sel(dreq)
-                    .chain_to(ch)
-            };
-
-            compiler_fence(Ordering::SeqCst);
-
-            // Both directions at once, on their own channels, and return
-            // without waiting. At 25 MHz a full gSPI frame is half a
-            // millisecond, and the module calling this does several per step
-            // during association: spinning on each would put a step at
-            // 1-1.6 ms, over the scheduler's budget at the default tick.
-            // RX is armed first so its DREQ is watching the FIFO before TX
-            // fills it.
-            let rx_t = Transfer {
-                read: rxf_addr,
-                write: rx,
-                count: rx_words,
-                fifo: Fifo {
-                    addr: rxf_addr,
-                    to_peripheral: false,
-                },
-                ctrl: word(ch_rx, rx_dreq, false),
-            };
-            // SAFETY: `ch_rx` is the caller's channel; `rx` lies in its lend.
-            unsafe { dma_start_raw(ch_rx, &rx_t) };
-            compiler_fence(Ordering::SeqCst);
-            if tx_words > 0 {
-                let tx_t = Transfer {
-                    read: tx,
-                    write: txf_addr,
-                    count: tx_words,
-                    fifo: Fifo {
-                        addr: txf_addr,
-                        to_peripheral: true,
-                    },
-                    ctrl: word(ch_tx, tx_dreq, true),
-                };
-                // SAFETY: `ch_tx` is the caller's channel; `tx` lies in its
-                // lend.
-                unsafe { dma_start_raw(ch_tx, &tx_t) };
-                compiler_fence(Ordering::SeqCst);
-            }
-            xfer_note_started(ch_tx);
-            0
-        }
-        pio_raw::CMD_POLL => {
-            // Completion of a transfer started above: `arg` is the two
-            // channel numbers. 1 while either is still moving, 0 when both
-            // have stopped. A transfer that has run longer than any frame
-            // can take is aborted and reported, rather than polled for ever
-            // by a caller that has no other way to know.
-            let [ch_tx, ch_rx, ..] = *arg else {
-                return E_INVAL;
-            };
-            if !owns_channel(ch_tx) || !owns_channel(ch_rx) {
-                return errno::EBADF;
-            }
-            let busy = dma_busy(ch_tx) == 1 || dma_busy(ch_rx) == 1;
-            if !busy {
-                compiler_fence(Ordering::SeqCst);
-                return 0;
-            }
-            if xfer_elapsed_us(ch_tx) > XFER_LIMIT_US {
-                log::warn!(
-                    "[pio] transfer timed out: tx ch{} busy={} rx ch{} busy={}",
-                    ch_tx,
-                    dma_busy(ch_tx),
-                    ch_rx,
-                    dma_busy(ch_rx)
-                );
-                let _ = dma_abort(ch_tx);
-                let _ = dma_abort(ch_rx);
-                return crate::kernel::sys::errno::ERROR;
-            }
-            1
-        }
         // ── PLATFORM_DMA: channel family ──────────────────────────────
         //
         // `channel::ALLOC` answers the channel number (8..15), which the
         // kernel wraps in a handle; every follow-up op is handed it back.
         dma_raw::channel::ALLOC => dma_alloc_channel(),
-        // The channel number a handle holds, for a platform op that names
-        // the channels it owns (a PIO command transfer).
-        dma_raw::channel::CHANNEL => match (owned_channel(handle), arg.first_mut()) {
-            (Ok(ch), Some(out)) => {
-                *out = ch;
-                0
-            }
-            (Ok(_), None) => E_INVAL,
-            (Err(e), _) => e,
-        },
         dma_raw::channel::FREE => match owned_channel(handle) {
             Ok(ch) => dma_free_channel(ch),
             Err(e) => e,
@@ -2011,55 +1698,6 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             Ok(ch) => dma_abort(ch),
             Err(e) => e,
         },
-        spi9_raw::SEND => {
-            // 9-bit SPI bit-bang: send command + data on three pins the
-            // caller owns.
-            if arg.len() < 5 {
-                return E_INVAL;
-            }
-            let cs = arg[0];
-            let sck = arg[1];
-            let sda = arg[2];
-            if let Err(e) = own_pins(&[cs, sck, sda]) {
-                return e;
-            }
-            let cmd = arg[3];
-            let data_len = arg[4] as usize;
-            let Some(data) = arg.get(5..5 + data_len) else {
-                return E_INVAL;
-            };
-            let hold_cs = arg.get(5 + data_len).is_some_and(|&h| h != 0);
-            spi9_pac_send(cs, sck, sda, cmd, data, hold_cs);
-            0
-        }
-        spi9_raw::RESET => {
-            // 9-bit SPI reset: RST high->low->high + init SIO pins
-            if arg.len() < 4 {
-                return E_INVAL;
-            }
-            let rst = arg[0];
-            let cs = arg[1];
-            let sck = arg[2];
-            let sda = arg[3];
-            if let Err(e) = own_pins(&[rst, cs, sck, sda]) {
-                return e;
-            }
-            spi9_pac_reset(rst, cs, sck, sda);
-            0
-        }
-        spi9_raw::CS_SET => {
-            // Set CS pin level: arg=[cs_pin:u8, level:u8]
-            if arg.len() < 2 {
-                return E_INVAL;
-            }
-            let cs = arg[0];
-            if let Err(e) = own_pins(&[cs]) {
-                return e;
-            }
-            let level = arg[1] != 0;
-            spi9_pin_set(cs, level);
-            0
-        }
         // ── Raw bus bridges: SPI, I2C, UART, ADC ──────────────────────
         //
         // `handle` is the caller's claim of the bus (`raw_claim::CLAIM`);
@@ -2249,7 +1887,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             }
             match arg[0] {
                 flash_sideband_op::READ_CS => {
-                    crate::platform::rp_flash::xip_lock::flash_sideband_read_cs()
+                    crate::platform::rp::flash::xip_lock::flash_sideband_read_cs()
                 }
                 flash_sideband_op::XIP_READ => {
                     // [op u8][offset u32] in; the bytes read go to `data`.
@@ -2278,14 +1916,14 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 return E_INVAL;
             }
             let offset = u32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]);
-            crate::platform::rp_flash::store::raw_erase(offset)
+            crate::platform::rp::flash::store::raw_erase(offset)
         }
         flash::RAW_PROGRAM => {
             // [offset u32][page; 256]
             let (Some(offset), Some(page)) = (le32(arg, 0), arg.get(4..4 + 256)) else {
                 return E_INVAL;
             };
-            crate::platform::rp_flash::store::raw_program(offset, page)
+            crate::platform::rp::flash::store::raw_program(offset, page)
         }
         // ── PLATFORM_DMA: fd family ──────────────────────────────────
         //
@@ -2303,7 +1941,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         // ── SYS_CLOCK_HZ ──
         SYS_CLOCK_HZ => match arg.get_mut(..4) {
             Some(out) => {
-                out.copy_from_slice(&crate::platform::rp_clocks::measured_sys_hz().to_le_bytes());
+                out.copy_from_slice(&crate::platform::rp::clocks::measured_sys_hz().to_le_bytes());
                 0
             }
             None => E_INVAL,
@@ -2335,7 +1973,9 @@ fn rp_dev_query_extension(_handle: i32, key: u32, out: &mut [u8]) -> i32 {
         dev_class::INTERNAL_DISPATCH_BUCKET => match key {
             SYS_CLOCK_HZ => match out.get_mut(..4) {
                 Some(o) => {
-                    o.copy_from_slice(&crate::platform::rp_clocks::measured_sys_hz().to_le_bytes());
+                    o.copy_from_slice(
+                        &crate::platform::rp::clocks::measured_sys_hz().to_le_bytes(),
+                    );
                     0
                 }
                 None => E_INVAL,

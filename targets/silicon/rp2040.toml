@@ -113,6 +113,10 @@ resets_pll_usb_bit = 13
 # immediately after the table, so an IRQ with no entry would branch into it
 # and fault before any handler exists to say so.
 irq_count = 32
+# The NVIC lines of DMA_IRQ_0 and DMA_IRQ_1 (datasheet §2.3.2): the kernel
+# takes the first on core 0 and the second on a second core, for the scan
+# lists.
+dma_irq_lines = [11, 12]
 resets_base = "0x4000c000"
 resets_usbctrl_bit = 24
 rosc_base = "0x40060000"
@@ -201,8 +205,14 @@ ram_base = "0x20000000"
 # The striped 256 KiB the linker's RAM region covers, where the kernel's
 # statics and its stack live. SRAM4 and SRAM5 sit outside it.
 ram_size = "0x40000"
+# The bootrom, mapped from zero: every function pointer read out of its
+# header lies inside it.
+rom_size = "0x4000"
 
 [kernel]
+# The kernel log facade's compile-time floor: a record below it contributes
+# no format string to the image.
+log_level = "info"
 watchdog_ctrl = "0x40058000"
 # PSM watchdog-select register and the mask that puts every block but the
 # oscillators under the watchdog, so a watchdog trigger is a whole-chip reset.
@@ -214,6 +224,10 @@ state_arena_kb = 64
 # 2 MiB part. Mirrors `MAX_MODULE_CODE_SIZE` in src/kernel/config.rs.
 module_code_kb = 384
 buffer_arena_kb = 16
+# No elastic grants and no code region on an MCU: `ELASTIC_ALLOC` is refused,
+# and updates are the flash graph slots, not RAM images.
+elastic_region_kb = 0
+code_region_kb = 0
 # The kernel's one static pool, split per graph between its tables and the
 # two arenas above (their default split); see rp2350.toml. The kernel's fixed
 # statics are ~65 KiB, so 112 leaves ~35 KiB of slack under the 212 KiB
@@ -249,6 +263,13 @@ kernel_stack_reserve_kb = 12
 # profile is offered for this die. USB needs exactly 48 MHz.
 sys_hz = 125000000
 usb_hz = 48000000
+# The fastest system clock the default core voltage supports: RP2040 requires
+# V1_15 beyond 133 MHz, which the kernel does not program, so it refuses a
+# faster clock rather than run out of spec.
+default_voltage_max_hz = 133000000
+# Watchdog counter ticks per microsecond of timeout: the RP2040's watchdog
+# decrements twice per tick (erratum RP2040-E1).
+watchdog_ticks_per_us = 2
 flash_erase_block_size = "0x1000"
 flash_erase_cmd = "0x20"
 
@@ -342,6 +363,17 @@ alarms = [
 provider_alarms = []
 foreign_instance = "TIMER"
 foreign_alarms = [0]
+
+# The kernel clock. `drift_ppm`: the oscillator drift the wall clock admits
+# per elapsed time, for the 12 MHz crystal (XOSC). `tick_granularity_ns`: the
+# smallest step the monotonic clock's readings move by (`now_micros` reads in
+# whole microseconds). `wall`: the strongest source class the kernel vouches
+# for the calendar clock with (`time.wall` `source`): `network_sync` once a
+# time client in the graph anchors it, or the host's own synchronised clock.
+[clock]
+drift_ppm = 100
+tick_granularity_ns = 1000
+wall = "network_sync"
 
 # Which core runs each execution domain: every domain on core 0's one loop.
 # The second Cortex-M0+ runs nothing; ARMv6-M has no exclusive accesses to

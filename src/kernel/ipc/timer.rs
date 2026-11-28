@@ -2,7 +2,7 @@
 //! `POLL_IN` once it has fired, and the kernel steps the owner when it fires
 //! (`timer_pump`).
 
-use portable_atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 

@@ -14,17 +14,17 @@
 //!   check and an offset. A table reaches past its ceiling by refusing, never
 //!   by reallocating under its readers.
 //! - **aarch64 bare metal** (bcm2712, uefi) sizes its tables from the same
-//!   plan, with no heap: the table's block is a carve (`kernel::mem::carve`)
+//!   plan, with no heap: the table's block is a carve (`kernel::mem::zone`)
 //!   off the top of the DRAM zone the platform read from the machine at boot,
 //!   zeroed when it is carved. `reserve`
 //!   carves the ceiling and initialises every slot of it, so the table is
 //!   whole from then on and `grow` is a bounds check: an array whose size is
 //!   chosen at boot rather than at compile time.
 //! - **RP** (rp2040, rp2350) sizes its tables from the same plan, with no
-//!   heap and no DRAM to carve: the carve allocator's zone is one static pool
-//!   in `.bss` (`kernel::config::KERNEL_POOL_SIZE`), which the graph's plan
-//!   splits between the tables, the channel buffer arena and the module state
-//!   arena (`kernel::mem::carve::begin_plan` / `place_arenas`). A rebuild
+//!   heap and no DRAM to carve: the zone is one static pool in `.bss`
+//!   (`kernel::config::KERNEL_POOL_SIZE`), which the graph's plan splits
+//!   between the tables and the arenas (`kernel::mem::zone::begin_plan` /
+//!   `finish_plan`). A rebuild
 //!   plans the pool afresh: it moves the carve's **sized tag**, every table
 //!   carved under an older tag reads as unsized, and the plan reserves it
 //!   again in the new split. Within a plan a table behaves as aarch64's.
@@ -46,7 +46,7 @@
 //! What becomes of the old one is the platform's:
 //!
 //! - **aarch64** hands it back to the carve zone's free extents at once
-//!   (`carve::retire`), and the next carve takes from them before it lowers
+//!   (`zone::retire`), and the next carve takes from them before it lowers
 //!   the floor, so a rebuild to a larger graph reuses what the previous
 //!   graph's tables held. That is sound because a reservation runs only
 //!   where no other core can still read the table, and the move masks its
@@ -157,8 +157,8 @@ macro_rules! boot_table {
 #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
 mod imp {
     use super::{segments, TableError};
+    use crate::arch::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
     use core::marker::PhantomData;
-    use portable_atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
     /// `Raw::state`: no reservation yet; a first-use sizing in progress; any
     /// value from 2 up is sized, under the sized tag it holds ([`sized`]).
@@ -166,13 +166,13 @@ mod imp {
     const SIZING: u32 = 1;
 
     /// The state word of a table sized now. On RP it moves with the carve
-    /// plan (`kernel::mem::carve::sized_tag`): a table sized under an older
+    /// plan (`kernel::mem::zone::sized_tag`): a table sized under an older
     /// plan reads as stale and is forgotten before it is used.
     #[inline(always)]
     fn sized() -> u32 {
         #[cfg(feature = "rp")]
         {
-            crate::kernel::mem::carve::sized_tag()
+            crate::kernel::mem::zone::sized_tag()
         }
         #[cfg(not(feature = "rp"))]
         {
@@ -224,7 +224,7 @@ mod imp {
     /// aarch64, from the static pool on RP.
     #[cfg(any(feature = "aarch64-metal", feature = "rp"))]
     fn alloc_block(bytes: usize, align: usize) -> Result<*mut u8, TableError> {
-        crate::kernel::mem::carve::carve(bytes, align).ok_or(TableError::NoMemory)
+        crate::kernel::mem::zone::carve(bytes, align).ok_or(TableError::NoMemory)
     }
 
     /// Mask this core's interrupts for a table move (aarch64); the state to
@@ -237,14 +237,14 @@ mod imp {
             return None;
         }
         let state = crate::kernel::sys::hal::disable_interrupts();
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        crate::arch::atomic::compiler_fence(Ordering::SeqCst);
         Some(state)
     }
 
     /// Restore what [`mask_interrupts`] saved.
     #[cfg(feature = "aarch64-metal")]
     fn restore_interrupts(state: u32) {
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        crate::arch::atomic::compiler_fence(Ordering::SeqCst);
         crate::kernel::sys::hal::restore_interrupts(state);
     }
 
@@ -439,7 +439,7 @@ mod imp {
                     // handlers are masked, so once `fresh` is published
                     // nothing can reach `old` (the argument is set out on
                     // `Table::reserve`).
-                    unsafe { crate::kernel::mem::carve::retire(old, reserved * self.size) };
+                    unsafe { crate::kernel::mem::zone::retire(old, reserved * self.size) };
                 }
                 #[cfg(feature = "aarch64-metal")]
                 if let Some(state) = masked {
@@ -796,7 +796,7 @@ pub use imp::Table;
 /// table together (Linux): what a test reads to see a moved block freed.
 #[cfg(feature = "host-linux")]
 pub fn host_block_bytes() -> usize {
-    imp::HOST_BLOCK_BYTES.load(portable_atomic::Ordering::Relaxed)
+    imp::HOST_BLOCK_BYTES.load(crate::arch::atomic::Ordering::Relaxed)
 }
 
 impl<T, const N: usize> Deref for Table<T, N> {
@@ -811,6 +811,20 @@ impl<T, const N: usize> DerefMut for Table<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
         self.slice_mut()
+    }
+}
+
+impl<T, const N: usize> AsRef<[T]> for Table<T, N> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T, const N: usize> AsMut<[T]> for Table<T, N> {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [T] {
+        self
     }
 }
 
@@ -946,11 +960,13 @@ fn take_slots<T>(n: usize) -> (*mut T, usize) {
     }
     match n
         .checked_mul(size)
-        .and_then(|bytes| crate::kernel::mem::carve::take(bytes, core::mem::align_of::<T>()))
+        .and_then(|bytes| crate::kernel::mem::zone::take(bytes, core::mem::align_of::<T>()))
     {
         Some((p, bytes)) => (p as *mut T, bytes / size),
         None => {
-            log::error!("[carve] transient block of {n} slots refused: the DRAM zone is exhausted");
+            crate::error!(
+                "[carve] transient block of {n} slots refused: the DRAM zone is exhausted"
+            );
             (core::ptr::NonNull::dangling().as_ptr(), 0)
         }
     }
@@ -967,7 +983,7 @@ unsafe fn give_slots<T>(ptr: *mut T, cap: usize) {
         return;
     }
     // SAFETY: the caller's contract.
-    unsafe { crate::kernel::mem::carve::give(ptr as *mut u8, cap * size) };
+    unsafe { crate::kernel::mem::zone::give(ptr as *mut u8, cap * size) };
 }
 
 /// The aarch64 parse list: a growable list in a transient carve block,
@@ -1067,12 +1083,12 @@ impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
 impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     fn index_mut(&mut self, i: usize) -> &mut T {
         if i >= N {
-            log::error!("[config] parse list index {i} past its format ceiling {N}; dropped");
+            crate::error!("[config] parse list index {i} past its format ceiling {N}; dropped");
             return &mut self.sink;
         }
         if i >= self.len {
             if i >= self.cap && !self.regrow((i + 1).max(self.cap * 2).max(16).min(N)) {
-                log::error!(
+                crate::error!(
                     "[config] parse list could not grow to {} entries; dropped",
                     i + 1
                 );
