@@ -1,10 +1,5 @@
 version = "1.0.0"
 hardware_targets = ["wasm"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: its
-# heap-seated instance record. `fluxor abi-regen` emits it as `STATE_BYTES`,
-# which the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
 
 # Browser image decoder. Reads an entire encoded image (JPEG, PNG,
 # WebP, BMP, GIF — whatever the browser's createImageBitmap can
@@ -15,10 +10,10 @@ state_bytes_64 = 1
 # width x height surface, then its RGB565 little-endian pixels.
 #
 # Browser-side decode delegates to `createImageBitmap` + an
-# `OffscreenCanvas` for the resize/RGB565 conversion; the kernel
-# never sees the encoded bytes' interior. This is the wasm-browser
-# analogue of `host_image_codec` on the linux host (which uses the
-# `image` crate) — different host, same surface contract.
+# `OffscreenCanvas` for the resize/RGB565 conversion; the module
+# never parses the encoded bytes. This is the browser's
+# decoder standing in for a PIC image codec module — the same surface
+# contract on another host.
 #
 # The `pixels` port matches `wasm_browser_canvas`'s input, so
 # wiring source → codec → canvas is a trivial 2-edge graph.
@@ -39,37 +34,23 @@ required = true
 formats = ["rgb565"]
 regions = ["bands"]
 
-[[params]]
-# tag 10 — matches wasm_browser_canvas's `width` for symmetry.
-name = "width"
-tag = 10
-type = "u16"
-required = true
-
-[[params]]
-# tag 11 — matches wasm_browser_canvas's `height` for symmetry.
-name = "height"
-tag = 11
-type = "u16"
-required = true
-
-[[params]]
-# tag 12 — encoded ingest cap. Larger than host_image_codec's
-# default to handle the test-harness 6.2 MB top-down BMP.
-name = "max_bytes"
-tag = 12
-type = "u32"
-default = 16777216
-range = [1024, 67108864]
-
 # Module-scope observability — exempt.
 [observability]
 exempt = "browser-API shim (wasm) — observed via browser devtools; carries input events / media samples / canvas rasters / WS frames, not a measurable on-device byte stream"
 
 [capacities]
-# The module heap the kernel seats for an instance, from the state arena:
-# its instance, and the bytes `max_bytes` (tag 12) states. `fluxor abi-regen` emits it as
-# `HEAP_SEAT`, which the kernel seats by and the build charges by
-# (`fluxor_contracts::state_arena::heap_seat_bytes`).
-heap_seat = 4396
-heap_seat_param = 12
+# One heap block of `max_bytes` (param 3, default 16 MiB) for the encoded
+# image, on the module's own heap; `base` is its `module_facts!` arena.
+# Params: `width`, `height` (the surface the decode is scaled to; an
+# instance must set both), `max_bytes` (the encoded ingest cap, 1 KiB to
+# 64 MiB; the default holds the test harness's 6.2 MB top-down BMP).
+heap_per_param = { base = 256, params = [{ tag = 3, default = 16777216, bytes_each = 1 }] }
+
+# The params a graph must give: the composer refuses an instance without one.
+[[params]]
+name = "width"
+required = true
+
+[[params]]
+name = "height"
+required = true

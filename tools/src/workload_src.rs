@@ -125,12 +125,14 @@ struct PackageModules {
     unknown: usize,
     /// The artefacts that are the project's own modules.
     own: Vec<String>,
+    /// The artefacts holding the `host_process.exec` grant.
+    exec_grant: Vec<String>,
 }
 
 /// The module artefacts a package pins for `facts`, each resolved as the
 /// build of its graph resolves it: name and bytes, in declaration order, two
-/// instances of one artefact once. A native module, which every runtime
-/// carries, is pinned by none. Returns the artefacts and the resident state
+/// instances of one artefact once. A host-provider module, which the host
+/// realises, is pinned by none. Returns the artefacts and the resident state
 /// they record (`module_facts!`, read at pack time), with the number that
 /// record none.
 fn package_modules(
@@ -141,12 +143,16 @@ fn package_modules(
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut manifests: Vec<(String, String)> = Vec::new();
     let mut own: Vec<String> = Vec::new();
+    let mut exec_grant: Vec<String> = Vec::new();
     let (mut state, mut unknown) = (0u64, 0usize);
-    for entry in &facts.entries {
+    // The `trust_store` a run's composer adds for `trust = "system"`.
+    let added = crate::config::package_needs_trust_store(&facts.entries)
+        .then(|| serde_json::json!({ "name": "trust_store" }));
+    for entry in facts.entries.iter().chain(added.iter()) {
         let (name, ty, variant) = crate::module_resolver::entry_identity(entry)
             .ok_or_else(|| Error::Config("graph module without name/type".into()))?;
         let a = r.require(name, ty, variant)?;
-        if a.is_native() || out.iter().any(|(n, _)| *n == a.artifact) {
+        if a.is_host_provider() || out.iter().any(|(n, _)| *n == a.artifact) {
             continue;
         }
         // fixtures/ modules are test instruments, never part of a shipped
@@ -165,6 +171,9 @@ fn package_modules(
         if matches!(a.origin, crate::module_resolver::Origin::Tree { .. }) {
             own.push(a.artifact.clone());
         }
+        if holds_exec_grant(&info.manifest)? {
+            exec_grant.push(a.artifact.clone());
+        }
         manifests.push((a.artifact.clone(), r.manifest_text(&a)?));
         out.push((a.artifact.clone(), info.data.clone()));
     }
@@ -174,7 +183,37 @@ fn package_modules(
         state,
         unknown,
         own,
+        exec_grant,
     })
+}
+
+/// Does a module of `manifest` hold the `host_process.exec` grant, which
+/// every host-command op needs.
+fn holds_exec_grant(manifest: &crate::manifest::Manifest) -> Result<bool> {
+    let bit = fluxor_abi::registry::grant::HOST_PROCESS_EXEC;
+    Ok(manifest.grant_set()?[1] & (1u64 << bit) != 0)
+}
+
+/// Refuse a `[host_process] allow` no module of the package can use: the
+/// commands are run only by a module holding `host_process.exec`, so a
+/// declaration without one is a grant nothing asked for.
+fn check_host_process(
+    package: &str,
+    allow: &[String],
+    exec_grant: &[String],
+) -> std::result::Result<(), String> {
+    if allow.is_empty() || !exec_grant.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "workload package '{package}' declares [host_process] allow = [{}], but none of its \
+         modules holds the `host_process.exec` grant that running a host command needs",
+        allow
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 /// A package's `modules/`: each module it pins as the `.fmod` and the
@@ -389,7 +428,10 @@ pub fn emit_package(
             state: derived_state,
             unknown: unknown_state_modules,
             own,
+            exec_grant,
         } = package_modules(&facts, &r)?;
+        check_host_process(&src.workload.name, &src.host_process.allow, &exec_grant)
+            .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
         write_package_modules(&target_dir.join("modules"), &modules, &manifests)?;
         for name in own {
             if !package_own.contains(&name) {
@@ -595,6 +637,9 @@ pub fn emit_package(
         },
         implementations,
         params,
+        host_process: fluxor_tools::workload::HostProcess {
+            allow: src.host_process.allow.clone(),
+        },
     };
 
     // The emitted manifest must pass the same validation the agent applies
@@ -636,16 +681,22 @@ pub fn emit_package(
 // Resolve + run
 // ============================================================================
 
-/// Is `path` something the package runner understands? A workload source
-/// manifest — a `.toml` carrying a `[workload]` table — or a package root / target
-/// subdir (a dir carrying `workload.json`). Any other `.toml` (stack profiles,
-/// module manifests, board configs, `Cargo.toml`) is not a workload manifest and
-/// is left to the regular run dispatch, as are graph YAMLs and scenario files.
-pub fn is_package_path(path: &Path) -> bool {
+/// The package `path` names, as the package runner takes it: a workload
+/// source manifest (a `.toml` carrying a `[workload]` table) is itself; a
+/// package root or target subdir (a dir carrying `workload.json`) is itself;
+/// a source package dir (a dir carrying a source `workload.toml`) is its
+/// manifest. Anything else (graph YAMLs, scenario files, stack profiles,
+/// module manifests, board configs, `Cargo.toml`) is no package and is left
+/// to the regular run dispatch.
+pub fn package_at(path: &Path) -> Option<PathBuf> {
     if path.is_dir() {
-        return path.join("workload.json").is_file();
+        if path.join("workload.json").is_file() {
+            return Some(path.to_path_buf());
+        }
+        let source = path.join(fluxor_tools::packaging::PACKAGE_MANIFEST);
+        return is_source_manifest(&source).then_some(source);
     }
-    is_source_manifest(path)
+    is_source_manifest(path).then(|| path.to_path_buf())
 }
 
 /// Is `path` a workload source manifest — a `.toml` carrying a `[workload]`
@@ -719,18 +770,20 @@ impl RunParams {
 
 /// `fluxor run <package>`: run a workload package, with the operator's
 /// `--ca` anchors appended to its client-mode tls/quic instances for this
-/// run when given. `<package>` is a source manifest or a package directory;
-/// a name resolves through [`package_by_name`]. `fluxor exec` is the applet form, see
-/// [`exec_applet`].
+/// run when given, and `app_args` passed to the program as `fluxor exec`
+/// passes an applet's. `<package>` is what [`package_at`] names; a name
+/// resolves through [`package_by_name`]. `fluxor exec` is the installed
+/// applet form, see [`exec_applet`].
 pub fn run_package(
     path: &Path,
+    app_args: &[String],
     params: &RunParams,
     ca: Option<&Path>,
     verbose: bool,
 ) -> Result<()> {
     launch_package(
         path,
-        &[],
+        app_args,
         None,
         None,
         Operator { ca, identity: None },
@@ -1119,10 +1172,12 @@ fn launch_package(
     let Operator { ca, identity } = operator;
 
     // A source manifest builds first; running is then resolving the fresh
-    // package it emitted. Its values are checked before that build.
+    // package it emitted. Its values are checked before that build, and its
+    // report goes to stderr: a launch's stdout is the program's.
     let dir = if path.extension().is_some_and(|e| e == "toml") {
         let (name, schema) = source_params(path)?;
         params.resolve(&name, &schema)?;
+        let _report = crate::StdoutToStderr::hold();
         emit_package(path, params.module_root.as_deref(), Emit::Run, verbose)?.root
     } else {
         path.to_path_buf()
@@ -1253,17 +1308,30 @@ fn launch_package(
         &crate::target::load_target("linux", &project_root)?,
         &module_root,
     )?;
+    let mut exec_grant = Vec::new();
     for entry in &facts.entries {
         let (name, ty, variant) = crate::module_resolver::entry_identity(entry)
             .ok_or_else(|| Error::Config("graph module without name/type".into()))?;
         let a = r.require(name, ty, variant)?;
-        if !a.is_native() && !imp.modules.iter().any(|m| m.name == a.artifact) {
+        if a.is_host_provider() {
+            continue;
+        }
+        if !imp.modules.iter().any(|m| m.name == a.artifact) {
             return Err(Error::Config(format!(
                 "the rendered graph loads module '{}', which package '{}' does not pin",
                 a.artifact, manifest.name
             )));
         }
+        if let Some(info) = a.module_info()? {
+            if holds_exec_grant(&info.manifest)? {
+                exec_grant.push(a.artifact.clone());
+            }
+        }
     }
+    // The record is held to what its emission was: a host command only for
+    // a package whose modules can run one.
+    check_host_process(&manifest.name, &manifest.host_process.allow, &exec_grant)
+        .map_err(Error::Config)?;
     std::fs::write(&graph, rendered)?;
     let mut image = scratch.dir.join("node.img");
     let is_applet = manifest.role == fluxor_tools::packaging::Kind::Applet.role();
@@ -1277,9 +1345,7 @@ fn launch_package(
             project_root: &project_root,
             log: &scratch.dir.join("compose.log"),
         },
-        if applet.is_none() {
-            ComposeReport::Shown
-        } else if verbose {
+        if applet.is_none() || verbose {
             ComposeReport::OnStderr
         } else {
             ComposeReport::OnFailure
@@ -1324,17 +1390,23 @@ fn launch_package(
     }
     let mut cmd = std::process::Command::new(&linux_bin);
     cmd.arg("--image").arg(&image);
-    if !app_args.is_empty() {
-        cmd.arg("--").args(app_args);
+    // The host commands the package declares, and only those: a package
+    // that declares none runs none.
+    if !manifest.host_process.allow.is_empty() {
+        cmd.arg("--proc-allow")
+            .arg(manifest.host_process.allow.join(","));
     }
     if let Some(name) = applet {
         // Exec mode, as the runtime sees it: its log records go to the
         // applet's log directory, and fd 2 stays the program's. `-v` mirrors
         // every record to stderr as well.
-        cmd.env("FLUXOR_EXEC", name);
+        cmd.arg("--exec").arg(name);
         if verbose {
-            cmd.env("FLUXOR_EXEC_LOG_STDERR", "1");
+            cmd.arg("--exec-log-stderr");
         }
+    }
+    if !app_args.is_empty() {
+        cmd.arg("--").args(app_args);
     }
     // Die-with-parent (see `tie_to_parent`): a killed/timeouted `fluxor exec`
     // must not orphan a runtime that never exits on its own. A stop signal
@@ -1364,13 +1436,11 @@ struct LaunchComposition<'a> {
     log: &'a Path,
 }
 
-/// Where a launch's composer report goes.
+/// Where a launch's composer report goes. A launch's stdout is the
+/// program's, so the report never goes there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ComposeReport {
-    /// A dev run: on this process's stdout and stderr, as `fluxor build`
-    /// reports.
-    Shown,
-    /// An applet run with `-v`: on stderr, so stdout stays the program's.
+    /// A `fluxor run`, or an applet run with `-v`: on stderr.
     OnStderr,
     /// An applet run: kept in the launch's log, and printed on stderr only
     /// when the composition fails. Both of an applet's streams are the
@@ -1407,7 +1477,6 @@ fn compose_for_launch(
         .current_dir(c.graph.parent().unwrap_or(Path::new(".")))
         .stdin(std::process::Stdio::null());
     match report {
-        ComposeReport::Shown => {}
         ComposeReport::OnStderr => {
             cmd.stdout(std::io::stderr());
         }
@@ -1869,6 +1938,75 @@ buffer_bytes = 32768
         let svc = format!("{MANIFEST}\n[params.port]\ntype = \"integer\"\ndefault = 15353\n");
         let e = parse_source_manifest(&svc).err().unwrap().to_string();
         assert!(e.contains("`[params]` belongs to the graph"), "{e}");
+    }
+
+    #[test]
+    fn host_commands_are_declared_by_bare_name_once() {
+        let m = parse_source_manifest(&format!(
+            "{MANIFEST}\n[host_process]\nallow = [\"find\", \"git\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(m.host_process.allow, ["find", "git"]);
+        assert!(parse_source_manifest(MANIFEST)
+            .unwrap()
+            .host_process
+            .allow
+            .is_empty());
+        for (allow, want) in [
+            ("[\"/usr/bin/find\"]", "is not a command name"),
+            ("[\"find -x\"]", "is not a command name"),
+            ("[\"a,b\"]", "is not a command name"),
+            ("[\"\"]", "is not a command name"),
+            ("[\"git\", \"git\"]", "named twice"),
+        ] {
+            let e =
+                parse_source_manifest(&format!("{MANIFEST}\n[host_process]\nallow = {allow}\n"))
+                    .err()
+                    .unwrap_or_else(|| panic!("allow = {allow} is refused"));
+            assert!(e.to_string().contains(want), "allow = {allow}: {e}");
+        }
+        let e = parse_source_manifest(&format!(
+            "{MANIFEST}\n[host_process]\nallow = []\nroot = \"/srv\"\n"
+        ))
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("unknown field"), "{e}");
+    }
+
+    #[test]
+    fn host_commands_need_a_module_holding_the_exec_grant() {
+        let allow = ["find".to_string()];
+        let e = check_host_process("pkg", &allow, &[]).unwrap_err();
+        assert!(e.contains("host_process.exec"), "{e}");
+        assert!(e.contains("\"find\""), "{e}");
+        assert!(check_host_process("pkg", &allow, &["runner".into()]).is_ok());
+        assert!(check_host_process("pkg", &[], &[]).is_ok());
+    }
+
+    #[test]
+    fn a_package_is_named_by_manifest_source_dir_or_built_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let manifest = source.join("workload.toml");
+        std::fs::write(&manifest, MANIFEST).unwrap();
+        assert_eq!(package_at(&manifest), Some(manifest.clone()));
+        assert_eq!(package_at(&source), Some(manifest));
+
+        let built = tmp.path().join("built");
+        std::fs::create_dir(&built).unwrap();
+        std::fs::write(built.join("workload.json"), "{}").unwrap();
+        assert_eq!(package_at(&built), Some(built.clone()));
+
+        // A graph, a dir holding one, and a `.toml` without `[workload]` are
+        // no package.
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("graph.yaml"), "target: pi5\n").unwrap();
+        std::fs::write(other.join("workload.toml"), "[project]\nname = \"x\"\n").unwrap();
+        assert_eq!(package_at(&other), None);
+        assert_eq!(package_at(&other.join("graph.yaml")), None);
+        assert_eq!(package_at(&other.join("workload.toml")), None);
     }
 
     #[test]

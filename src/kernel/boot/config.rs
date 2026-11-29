@@ -36,7 +36,7 @@
 //! ``
 //!
 //! An RP board boots the graph of one of its flash A/B slots when it has an
-//! admissible one (`platform::rp::config::choose_slot`). A Linux runtime is handed
+//! admissible one (`platform::rp::config::choose_slot`). A process host is handed
 //! its image as a file and admits it itself; wasm embeds its blobs.
 
 use fluxor_contracts::boot_config::{self, BootConfig, Workloads};
@@ -155,11 +155,11 @@ impl HardwareContext {
 extern "C" {
     #[cfg(feature = "rp")]
     static __end_block_addr: u8;
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    #[cfg(feature = "aarch64-metal")]
     static __end_data_addr: u8;
     /// First byte `_start` zeroes on a RAM-loaded aarch64 image: the end of
     /// the window the node image after the kernel lies in.
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    #[cfg(feature = "aarch64-metal")]
     static __bss_start: u8;
 }
 
@@ -195,7 +195,7 @@ impl FlashLayout {
 /// `__end_block_addr`, past everything the flash holds for the kernel; on a
 /// RAM-loaded aarch64 image it is `__end_data_addr`, before `.bss`, which
 /// `_start` zeroes in RAM.
-#[cfg(any(feature = "rp", all(target_arch = "aarch64", target_os = "none")))]
+#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
 fn firmware_image_addr() -> u32 {
     #[cfg(feature = "rp")]
     // SAFETY: a linker symbol; only its address is taken.
@@ -215,7 +215,7 @@ fn firmware_image_addr() -> u32 {
 ///   `linker/memory-uefi.x`).
 /// - An RP image executes in place from flash, and the platform states the
 ///   window below its graph slots (`platform::rp::config::firmware_image_window`).
-#[cfg(any(feature = "rp", all(target_arch = "aarch64", target_os = "none")))]
+#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
 fn firmware_image_window(at: u32) -> u32 {
     #[cfg(feature = "rp")]
     {
@@ -230,7 +230,7 @@ fn firmware_image_window(at: u32) -> u32 {
 }
 
 /// The node image after the kernel, admitted, or `None` (said why).
-#[cfg(any(feature = "rp", all(target_arch = "aarch64", target_os = "none")))]
+#[cfg(any(feature = "rp", feature = "aarch64-metal"))]
 fn firmware_image_layout(own_pin: &[u8; 32]) -> Option<FlashLayout> {
     let at = firmware_image_addr();
     let window = firmware_image_window(at);
@@ -263,7 +263,7 @@ static mut LAYOUT: Option<FlashLayout> = None;
 /// The node image this kernel boots: on RP the admitted flash slot with the
 /// higher epoch, else (and on a RAM-loaded aarch64 image) the image after the
 /// kernel. `None` where no image is admitted, and on targets whose graph is
-/// handed over another way (Linux, wasm).
+/// handed over another way (a process host, wasm).
 pub fn read_layout() -> Option<FlashLayout> {
     use crate::arch::atomic::Ordering;
     if LAYOUT_CHOSEN.load(Ordering::Acquire) == 1 {
@@ -280,7 +280,7 @@ pub fn read_layout() -> Option<FlashLayout> {
 }
 
 fn choose_layout() -> Option<FlashLayout> {
-    #[cfg(any(feature = "rp", all(target_arch = "aarch64", target_os = "none")))]
+    #[cfg(any(feature = "rp", feature = "aarch64-metal"))]
     {
         let own_pin = super::node_image::own_abi_pin();
         #[cfg(feature = "rp")]
@@ -289,7 +289,7 @@ fn choose_layout() -> Option<FlashLayout> {
         }
         firmware_image_layout(&own_pin)
     }
-    #[cfg(not(any(feature = "rp", all(target_arch = "aarch64", target_os = "none"))))]
+    #[cfg(not(any(feature = "rp", feature = "aarch64-metal")))]
     {
         None
     }
@@ -313,7 +313,7 @@ pub fn layout_config_window() -> Option<&'static [u8]> {
 /// Maximum counts.
 ///
 /// `MAX_MODULES` is the kernel platform's module-index range, stated in
-/// `kernel::config` (4096 on Linux, 1024 on bcm2712 and uefi, 48 on wasm, 32
+/// `kernel::config` (4096 on a process host, 1024 on bcm2712 and uefi, 48 on wasm, 32
 /// on RP); the per-module tables are sized from the boot plan within it. It
 /// is kernel capacity, not ABI: modules read the live slot count at runtime
 /// (`internal::reconfigure::SLOT_CAPACITY`). Every per-module set — the
@@ -331,16 +331,16 @@ const _: () = assert!(
 
 /// The edge-id range: the most edges a graph may carry and so the channel-id
 /// domain. On the static profiles it is the profile's compiled count
-/// (`kernel::config::GRAPH_EDGES`); on Linux and aarch64 bare metal the edge
+/// (`kernel::config::GRAPH_EDGES`); on a process host and aarch64 bare metal the edge
 /// table is sized from the graph and this bounds it.
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal"))]
+#[cfg(any(fluxor_process, feature = "aarch64-metal"))]
 pub const MAX_GRAPH_EDGES: usize = 255 * 128;
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 pub const MAX_GRAPH_EDGES: usize = crate::kernel::config::GRAPH_EDGES;
 /// The edge-id range of the small (static) profiles, named so the tools'
 /// capacity mirror can pin it against this source text.
 pub const SMALL_GRAPH_EDGES: usize = 128;
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 const _: () = assert!(
     MAX_GRAPH_EDGES == SMALL_GRAPH_EDGES,
     "a static profile's edge domain is the named small-profile count"
@@ -391,6 +391,10 @@ pub struct ModuleEntry {
     /// `domain_pre_pass_order` and exclude the module from
     /// `domain_exec_order`.
     pub pre_pass: bool,
+    /// A host provider realises the module: its params carry the
+    /// implementation record (`fluxor_contracts::host_provider`) and the
+    /// platform's host-provider hook builds it, not the loader.
+    pub host_provider: bool,
     /// Pointer to the params inside the config blob, borrowed in place. Valid
     /// for as long as the blob stays mapped, which every platform guarantees
     /// for the life of the `Config` that holds this entry.
@@ -423,6 +427,7 @@ impl Default for ModuleEntry {
             id: 0,
             domain_id: 0,
             pre_pass: false,
+            host_provider: false,
             params_ptr: core::ptr::null(),
             params_len: 0,
             budget: StepBudget::NODE_DEFAULT,
@@ -555,7 +560,7 @@ pub type ModuleList = crate::kernel::mem::table::ParseTable<Option<ModuleEntry>,
 pub struct Config {
     pub header: ConfigHeader,
     /// Module entries by id: an array of the profile's module count on the
-    /// static profiles; on Linux and aarch64 bare metal a list as long as the
+    /// static profiles; on a process host and aarch64 bare metal a list as long as the
     /// largest id parsed.
     pub modules: ModuleList,
     /// Graph edges in blob order.
@@ -807,6 +812,7 @@ fn fill(blob: &'static [u8], config: &mut Config) -> Result<(), Refusal> {
             id: i as ModuleId,
             domain_id: m.domain,
             pre_pass: m.pre_pass,
+            host_provider: m.host_provider,
             params_ptr: if m.params.is_empty() {
                 core::ptr::null()
             } else {

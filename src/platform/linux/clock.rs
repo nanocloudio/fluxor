@@ -1,8 +1,7 @@
 //! The Linux wall clock's synchronisation evidence, via `adjtimex(2)`.
 //!
-//! In the library rather than the runtime binary so the host harness can
-//! call the same function the HAL table points at and hold its answer
-//! against the kernel's own status word.
+//! The function the HAL table points at, whose answer the kernel's own
+//! status word reports.
 
 /// What the kernel knows about the wall clock, via `adjtimex(2)`.
 ///

@@ -28,7 +28,7 @@
 //! another node may have taken.
 //!
 //! **Honesty.** CAPS are set only when the realization would take effect:
-//! no `FLUXOR_STATE_DIR` clears them all (entries read
+//! no `state_dir` setting clears them all (entries read
 //! `refused(no_state_dir)`); without `CAP_NET_ADMIN` they read
 //! `refused(no_privilege)`; without the rule tool `refused(unsupported)`.
 //! Forwarding is checked actively: a frame is sent through a pair of test
@@ -243,13 +243,12 @@ fn cidr(a: [u8; 4], len: u8) -> String {
 
 // ---- probes -----------------------------------------------------------------
 
-/// The tunable root (`FLUXOR_TUNABLE_DIR`, as the registry reads it).
+/// The tunable root (`tunable_dir`, as the registry reads it).
 fn tunable_root() -> std::path::PathBuf {
-    std::env::var("FLUXOR_TUNABLE_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
+    crate::settings::get()
+        .tunable_dir
+        .clone()
         .unwrap_or_else(|| instance::DEFAULT_TUNABLE_DIR.into())
-        .into()
 }
 
 fn tunable_path(key: &str) -> std::path::PathBuf {

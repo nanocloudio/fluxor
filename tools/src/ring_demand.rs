@@ -318,19 +318,6 @@ impl Namer<'_> {
     fn port(&self, module: usize, direction: u8, index: u8) -> String {
         let name = &self.names[module];
         let manifest = self.manifests.get(name);
-        // A module a host provider serves runs as a `host_lane`, and its
-        // port edges are renumbered onto the lane's one static pair
-        // (`config::realize_host_providers`), address control; its socket
-        // traffic is lanes, which name no port.
-        if manifest.is_some_and(|m| m.host_provider.is_some()) {
-            return match (direction, index) {
-                (rings::DIR_OUT, 0) => "addr_evt".to_string(),
-                (rings::DIR_CTRL, i) => format!("ctrl{i}"),
-                (_, 0) => "addr_ctl".to_string(),
-                (rings::DIR_OUT, i) => format!("out{i}"),
-                (_, i) => format!("in{i}"),
-            };
-        }
         manifest
             .and_then(|m| m.find_port_spec(direction, index))
             .and_then(|p| p.name.clone())
@@ -750,17 +737,41 @@ mod tests {
         assert!(e.contains("src0.p1_0 -> dst0.p0_0"), "{e}");
     }
 
-    /// A module a host provider serves runs as a `host_lane`, its port edges
-    /// on the lane's one static pair: pair 0 is named by its role, not by
-    /// the module's own port at that index, any other pair as the carrier's
-    /// bare index, and a lane by its key and target.
+    /// A host-provider module's edges keep its own port indices, so its ring
+    /// ends are named by its own ports, as any module's are, whatever channel
+    /// of its provider carries them; a lane by its key and target.
     #[test]
-    fn a_host_provider_module_s_static_pair_is_named_by_its_role() {
-        let (_, _, net, _) = graph(1, 1 << 10);
-        let mut net = net.clone();
+    fn a_host_provider_module_s_ports_are_named_as_its_own() {
+        let mut net = Manifest {
+            ports: vec![
+                PortSpec {
+                    name: Some("addr_ctl".to_string()),
+                    ..port(rings::DIR_IN, 0, 0)
+                },
+                PortSpec {
+                    name: Some("addr_evt".to_string()),
+                    ..port(rings::DIR_OUT, 0, 0)
+                },
+                PortSpec {
+                    name: Some("status".to_string()),
+                    ..port(rings::DIR_OUT, 1, 0)
+                },
+            ],
+            ..Default::default()
+        };
+        // Channel 0 carries the module's output port 1: the channel's
+        // position names nothing.
         net.host_provider = Some(crate::manifest::HostProvider {
             runtime: "fluxor-provider-net".to_string(),
             serves: Vec::new(),
+            channels: vec![crate::manifest::HostProviderChannel {
+                input: Some("addr_ctl".to_string()),
+                output: Some("status".to_string()),
+                entry: "NetProto:tlv16:265".to_string(),
+            }],
+            args: Vec::new(),
+            overload: "block".to_string(),
+            privileges: Vec::new(),
         });
         let names = vec!["linux_net".to_string()];
         let manifests = HashMap::from([("linux_net".to_string(), net)]);
@@ -769,7 +780,8 @@ mod tests {
             manifests: &manifests,
         };
         assert_eq!(namer.port(0, rings::DIR_OUT, 0), "addr_evt");
-        assert_eq!(namer.port(0, rings::DIR_OUT, 1), "out1");
+        assert_eq!(namer.port(0, rings::DIR_OUT, 1), "status");
+        assert_eq!(namer.port(0, rings::DIR_OUT, 2), "out2");
         assert_eq!(namer.port(0, rings::DIR_IN, 0), "addr_ctl");
         assert_eq!(namer.port(0, rings::DIR_IN, 2), "in2");
         let lane = Endpoint::Lane {
@@ -783,9 +795,9 @@ mod tests {
     }
 
     #[test]
-    fn a_native_module_s_ports_are_unsized() {
+    fn a_module_with_no_facts_has_unsized_ports() {
         // No facts for either type: the kernel holds no manifest for a
-        // native module, so every edge takes the default ring.
+        // host-provider module, so every edge takes the default ring.
         let (config, blob, _, _) = graph(3, 1 << 20);
         let composed = fluxor_contracts::graph::decode(&blob).unwrap();
         let graph = decode(&config, &composed, &HashMap::new()).unwrap();

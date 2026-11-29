@@ -1,7 +1,7 @@
 # host_asset_source
 
-Linux-only native module. Streams a host filesystem file as `OctetStream` on
-its output port. Used by hosted media examples to feed encoded bytes
+Linux module over the `fs` contract. Streams a host file as `OctetStream`
+on its output port, reading it through the node's `fs` provider. Used by hosted media examples to feed encoded bytes
 (JPEG, MP3, ROM dumps, …) into a codec without an SD/FAT32 chain.
 
 ## Configuration
@@ -30,16 +30,16 @@ The transparent `params: { ... }` wrapper is also accepted:
     path: assets/test.jpg
 ```
 
-The schema lives in `manifest.toml` `[[params]]`; the config tool packs
-`path` into the kernel's TLV params stream like every other native
-module's params. See `docs/architecture/abi_layers.md` for the full
-manifest-schema design.
+The schema is the module's own (`define_params!` in `mod.rs`); the
+manifest marks `path` required. See `docs/architecture/abi_layers.md` for
+the manifest-schema design.
 
 ## Behaviour
 
-- Opens the file once at module-instantiation time. Subsequent steps
-  emit chunks.
+- Opens the file on its first step (`fs::OPEN`), then reads a chunk a
+  step (`fs::READ`); bytes the channel cannot take are written first on
+  the next step.
 - Default chunk size: 1024 bytes (sized below the smallest channel
   ring buffer so writes never get rejected for being too large).
 - On EOF: returns `Done` and stops emitting.
-- On open failure: logs once, then no-ops every step.
+- On open failure or a read error: logs once and returns `Done`.

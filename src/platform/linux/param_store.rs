@@ -10,7 +10,7 @@ use fluxor_contracts::params_tlv;
 // module mid-step would be a different module than the one that started.
 //
 // What differs is only the medium. RP writes a flash sector; here it is a
-// file, named by `FLUXOR_PARAM_STORE` or defaulting beside the rest of a
+// file, named by `--param-store` or defaulting beside the rest of a
 // workload's state. The layout is deliberately the simplest thing that
 // round-trips:
 //
@@ -33,18 +33,19 @@ const MAX_OVERRIDES: usize = 32;
 /// The contract's own ceiling on one stored value.
 const MAX_VALUE: usize = 250;
 
-#[derive(Clone)]
-struct Override {
-    module_id: u8,
-    tag: u8,
-    value: Vec<u8>,
+/// One stored override: module `module_id`'s param `tag` is `value`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Override {
+    pub module_id: u8,
+    pub tag: u8,
+    pub value: Vec<u8>,
 }
 
 static TABLE: OnceLock<Vec<Override>> = OnceLock::new();
 
 fn store_path() -> Option<std::path::PathBuf> {
-    if let Some(p) = std::env::var_os("FLUXOR_PARAM_STORE") {
-        return Some(std::path::PathBuf::from(p));
+    if let Some(p) = &super::flags::get().param_store {
+        return Some(p.clone());
     }
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(std::path::PathBuf::from)
@@ -82,16 +83,22 @@ fn parse(bytes: &[u8]) -> Option<Vec<Override>> {
     Some(out)
 }
 
+/// The store at `path`: `Err` when it cannot be read, `Ok(None)` when it
+/// does not parse as a store, else its overrides.
+pub fn load(path: &std::path::Path) -> std::io::Result<Option<Vec<Override>>> {
+    Ok(parse(&std::fs::read(path)?))
+}
+
 /// Read the store once. Called at boot, before any module is instantiated.
 pub fn boot_scan() {
     let _ = TABLE.get_or_init(|| {
         let Some(path) = store_path() else {
             return Vec::new();
         };
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(loaded) = load(&path) else {
             return Vec::new();
         };
-        match parse(&bytes) {
+        match loaded {
             Some(table) => {
                 if !table.is_empty() {
                     crate::info!(

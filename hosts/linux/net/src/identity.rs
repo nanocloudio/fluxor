@@ -163,7 +163,7 @@ impl Identity {
         self.owners.push(Owner {
             slot: fact.slot,
             generation: fact.generation,
-            pid: fact.pid,
+            pid: fact.process,
             netlink,
         });
     }
@@ -556,7 +556,7 @@ mod tests {
                 slot: 6,
                 generation: 2,
                 owner_uid: [6; 16],
-                pid: 0,
+                process: 0,
             },
             None,
         );

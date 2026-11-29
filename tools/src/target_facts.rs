@@ -144,11 +144,12 @@ pub struct TargetFacts {
     /// `TRUSTED` for, or `None` when the target has no calendar clock the
     /// kernel would ever vouch for.
     pub time_wall_source: Option<&'static str>,
-    /// Whether a `trust` provider is registered on this target — the
-    /// platform's own verifier, which `trust = "system"` asks. Only the
-    /// Linux host carries one; bare metal and wasm hold no public root set
-    /// and a graph asking for one there is refused at compose rather than
-    /// discovering it at the first handshake.
+    /// Whether a graph here can have the host's public root store answer
+    /// `trust = "system"` — the `trust_store` module the composer adds,
+    /// over the `trust` contract. Only the Linux host holds a root store;
+    /// bare metal and wasm hold no public root set and a graph asking for
+    /// one there is refused at compose rather than discovering it at the
+    /// first handshake.
     pub trust_system: bool,
     /// Where the platform's sealing key comes from
     /// ([`seal_provenance`]), or `None` when the platform has none

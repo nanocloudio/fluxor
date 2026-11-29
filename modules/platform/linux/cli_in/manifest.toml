@@ -1,14 +1,25 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
+# The application's arguments and the runtime's standard input. A host
+# provider serves it, out of the runtime's process: the build realises an
+# instance as `fluxor-provider-terminal`, each port one
+# lane channel.
+#
+# `args_out`: one record, the arguments after `--` on the runtime's command
+# line, NUL-separated; none when there are none. `stdin_out`: standard input
+# as a byte stream; while it is wired and standard input is a terminal, the
+# terminal gives each key as it is typed, unechoed. The instance is done
+# once both have ended: the arguments sent, standard input at its end.
+[host_provider]
+runtime = "fluxor-provider-terminal"
+channels = [
+  { output = "args_out", entry = "OctetStream:mailbox:65536" },
+  { output = "stdin_out", entry = "OctetStream:bytes:1024" },
+]
+# A key or a piece of input is never dropped: a full channel holds the
+# reader.
+overload = "block"
 
-# Host argv + stdin source. argv is one record —
-# everything after `--` in the process's own argv, NUL-separated. stdin bytes
-# stream on stdin_out; the module returns Done at EOF once fully forwarded.
 [[ports]]
 name = "args_out"
 direction = "output"

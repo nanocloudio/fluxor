@@ -1,0 +1,38 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+# A PKCS#11 token as the node's `key_custody` provider: keys generated and
+# used inside the token, never exported. The provider opens the token before
+# it serves; its user PIN reaches it from the runtime's environment
+# (`FLUXOR_HSM_USER_PIN`, with `SOFTHSM2_CONF` for a SoftHSM token store),
+# never as a param, which would land in the node image.
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-hsm`, serving `key_custody` to the graph.
+[host_provider]
+runtime = "fluxor-provider-hsm"
+serves = ["key_custody"]
+args = ["pkcs11_module", "token", "slot"]
+overload = "block"
+
+# The PKCS#11 library the token is reached through.
+[[params]]
+name = "pkcs11_module"
+tag = 10
+type = "str"
+required = true
+
+# The token, by its label; or by `slot` when the label is empty.
+[[params]]
+name = "token"
+tag = 11
+type = "str"
+default = ""
+
+[[params]]
+name = "slot"
+tag = 12
+type = "str"
+default = ""
+
+[observability]
+exempt = "host key-custody provider — the token's operations are observed at the key vault that calls them"

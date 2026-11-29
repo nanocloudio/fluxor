@@ -1,28 +1,29 @@
-//! The host lane: how `fluxor-linux` and a host provider process move
-//! records and calls between them.
+//! The host lane's Linux binding: how `fluxor-linux` and a host provider
+//! process move records and calls between them.
 //!
-//! A host provider stands behind ports or contracts the runtime would
-//! otherwise serve in-process. It consumes and produces exactly the records
-//! of those ports, framed as their content types frame them, and answers
-//! exactly the ops of those contracts; the lane adds no ABI of its own.
-//! What it adds is transport:
+//! The lane itself — its terms (lane, control channel, ring, doorbell,
+//! handle passing, sealing, execution, lifetime, privilege), its messages
+//! and the ring layout — is the contract `fluxor_contracts::host_lane`,
+//! which every host implements; `docs/architecture/host_lane.md` states it.
+//! This crate is what Linux gives each term (`README.md` lists them):
 //!
-//! - one sealed `memfd` ring per channel direction ([`ring`]): records are
-//!   copied in by one side and out by the other, never shared in place;
-//! - one `SOCK_SEQPACKET` control socket ([`control`]): the provider's
-//!   `HELLO` (the ABI surface digest it was built against, the contracts it
-//!   serves and its channel table, in `remote_channel`'s vocabulary),
-//!   `ACCEPT` with the rings or `REFUSE`, doorbells, `STOP`; end of file is
-//!   the lane closing;
-//! - for a served contract, calls framed with the caller the kernel names
-//!   and the op's `data` span ([`frame`]), answered resumably ([`runtime`]);
-//! - owner facts (an owner's host pid and a netlink socket in its network
-//!   namespace) and dynamic lanes, each a ring pair of its own, for a
-//!   provider that takes them ([`control::wants`]);
-//! - the provider's privilege, cut to what it is granted ([`privilege`]).
+//! - a ring is a `memfd` sealed `F_SEAL_SHRINK|GROW|SEAL`, mapped shared by
+//!   both processes ([`ring`]);
+//! - the control channel is a `SOCK_SEQPACKET` socket pair, the provider's
+//!   end at descriptor 3, and handles are `SCM_RIGHTS` descriptors
+//!   ([`control`]);
+//! - an owner's network handle is a `NETLINK_ROUTE` socket inside its
+//!   network namespace;
+//! - the provider is `execveat`ed from a sealed `memfd` copy of the binary
+//!   it hashed, and dies with the runtime by `PR_SET_PDEATHSIG` ([`spawn`]);
+//! - a named privilege is a set of capabilities ([`privilege`]).
 //!
+//! A served contract's calls are framed with the caller the kernel names and
+//! the op's `data` span ([`frame`]) and answered resumably ([`runtime`]).
 //! The runtime side is [`runtime::Lane`]; the provider side is
-//! [`provider::Provider`] with a [`provider::Handler`].
+//! [`provider::Provider`] with a [`provider::Handler`]. The provider API
+//! (`Wake`'s descriptor, the owner handle as an `OwnedFd`) is this binding's.
+//! A provider's log lines go through [`log`], one whole line per write.
 
 #![allow(
     unsafe_code,
@@ -31,8 +32,11 @@
               with no safe std equivalent"
 )]
 
+pub mod clock;
 pub mod control;
 pub mod frame;
+pub mod input_queue;
+pub mod log;
 pub mod privilege;
 pub mod provider;
 pub mod ring;

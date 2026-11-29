@@ -1,0 +1,18 @@
+version = "1.0.0"
+hardware_targets = ["wasm"]
+
+# The browser's `image_decode` provider (`abi::contracts::image_decode`):
+# a consumer names a byte range of an object and a size, and the page
+# reads the range through the same object store `storage.object` serves
+# (the written layer first, then a ranged `fetch()` of the page origin),
+# decodes it with `createImageBitmap` + `OffscreenCanvas`, scaled to the
+# size asked, and hands back RGB565 pixels. The encoded bytes stay in the
+# page; the module keeps the table mapping each job handle to the page's
+# job. At most eight decodes are open at once.
+
+provides = ["image_decode"]
+provider_contracts = ["image_decode"]
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "browser-API shim (wasm) — observed via browser devtools; a decode's outcome is the consumer's RECV answer"

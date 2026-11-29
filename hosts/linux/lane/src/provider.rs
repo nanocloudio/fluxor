@@ -15,7 +15,9 @@ use std::time::Duration;
 use fluxor_abi::registry::gate::Dir;
 use fluxor_contracts::channel_table::{self, Entry};
 
-use crate::control::{self, dir, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerFact, Recv};
+use crate::control::{
+    self, dir, handles, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerFact, Recv,
+};
 use crate::frame::{self, moves_in, moves_out, CallHead, Caller};
 use crate::privilege;
 use crate::ring::{Consumer, Producer, Push, View};
@@ -54,8 +56,9 @@ pub struct Identity<'a> {
     pub contracts: &'a [u16],
     /// The port table, `content_type:framing:max_record;…`; empty for none.
     pub ports: &'a str,
-    /// Capabilities it cannot serve without ([`privilege::cap`]).
-    pub requires_caps: &'a [u32],
+    /// The named privileges it cannot serve without
+    /// (`host_lane::privilege` bits).
+    pub requires: u8,
     /// What it takes beyond calls and port records ([`wants`]).
     pub wants: u8,
 }
@@ -108,6 +111,31 @@ impl Outbox<'_> {
             let _ = self.ctl.send(&[control::RING, i as u8, dir::UP], &[]);
         }
         Ok(())
+    }
+
+    /// End port `i`'s output: no more records follow those already sent
+    /// ([`wants::ENDS`]).
+    pub fn end(&mut self, i: usize) -> Result<(), Push> {
+        if i >= self.ports || !matches!(self.up.get(i), Some(Some(_))) {
+            return Err(Push::TooBig);
+        }
+        let _ = self.ctl.send(&[control::END, i as u8, dir::UP], &[]);
+        Ok(())
+    }
+
+    /// Ask the runtime to end each of this provider's inputs as soon as its
+    /// side of it is empty, without waiting for its producers
+    /// ([`wants::ENDS`]).
+    pub fn settle(&mut self) {
+        let _ = self.ctl.send(&[control::SETTLE], &[]);
+    }
+
+    /// Tell the runtime the run is over with `status` ([`wants::ENDS`]).
+    pub fn exit(&mut self, status: i32) {
+        let mut p = [0u8; 5];
+        p[0] = control::EXIT;
+        p[1..].copy_from_slice(&status.to_le_bytes());
+        let _ = self.ctl.send(&p, &[]);
     }
 
     /// What port `i`'s ring to the runtime can take now ([`View`]);
@@ -197,8 +225,19 @@ pub trait Handler {
         }
     }
 
+    /// Before anything else, once: commit the records that state how
+    /// things stand as the provider starts (a surface's traits, a sink's
+    /// format). The lane then says `READY`, and the runtime moves them onto
+    /// their ports before the graph's first step, so the graph starts from
+    /// them rather than from whichever of its steps they happen to reach.
+    fn start(&mut self, _out: &mut Outbox<'_>) {}
+
     /// A record arrived on port `i`.
     fn record(&mut self, _i: usize, _rec: &[u8], _out: &mut Outbox<'_>) {}
+
+    /// Port `i`'s input has ended ([`wants::ENDS`]): every record it will
+    /// carry has reached [`Handler::record`].
+    fn ended(&mut self, _i: usize, _out: &mut Outbox<'_>) {}
 
     /// The caller `(slot, generation)` is gone: free what it holds.
     fn released(&mut self, _slot: u16, _generation: u32) {}
@@ -284,11 +323,110 @@ pub struct Provider {
     lanes_cap: usize,
     lanes: Vec<DynLane>,
     incarnation: [u8; 16],
+    /// Per port, an `END` the runtime sent whose ring has not yet been
+    /// read to its end.
+    ending: Vec<bool>,
+    /// `READY` has been said.
+    ready: bool,
 }
 
-/// The provider's own parameter string: its one argument.
+/// The provider's own parameter string: its first argument, without the
+/// composer's [`module`] word (`module_type=`).
 pub fn args() -> String {
-    std::env::args().nth(1).unwrap_or_default()
+    without_module(&std::env::args().nth(1).unwrap_or_default())
+}
+
+/// The module this provider stands behind, as the composer names it (its
+/// type name, `module_type=` in the first argument): what a provider that serves
+/// several modules serves this time. `None` when started without one.
+pub fn module() -> Option<String> {
+    module_of(&std::env::args().nth(1).unwrap_or_default())
+}
+
+/// `text` without its `module_type=` word.
+pub fn without_module(text: &str) -> String {
+    let prefix = module_prefix();
+    text.split(' ')
+        .filter(|w| !w.is_empty() && !w.starts_with(prefix.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The value of `text`'s `module_type=` word.
+pub fn module_of(text: &str) -> Option<String> {
+    let prefix = module_prefix();
+    text.split(' ')
+        .find_map(|w| w.strip_prefix(prefix.as_str()))
+        .map(str::to_string)
+}
+
+fn module_prefix() -> String {
+    format!("{}=", fluxor_contracts::provider_args::MODULE)
+}
+
+/// What the runtime tells every provider of its own, its second argument,
+/// as [`fluxor_contracts::provider_args`] words: `clock_origin_us`, the `CLOCK_MONOTONIC`
+/// instant the runtime's time counts from ([`crate::clock`]), and the
+/// runtime's settings a provider acts on (the network provider's
+/// directories and instance name). Empty when started by hand.
+pub fn told() -> Result<Vec<(String, String)>, String> {
+    fluxor_contracts::provider_args::parse(&std::env::args().nth(2).unwrap_or_default())
+}
+
+/// The word the runtime tells a provider whose mailbox ports its graph
+/// edges size: `port:bytes,…`, each port's record bound as the edge behind
+/// it holds it ([`sized_ports`]).
+pub const MAILBOX_BYTES: &str = "mailbox_bytes";
+
+/// `ports` (`content_type:framing:max_record;…`) as the runtime carries it:
+/// a mailbox port's record is the whole graph edge behind it, so each port
+/// [`MAILBOX_BYTES`] names in `told` takes the bound stated there in place
+/// of the one compiled in. `Err` names a port that is not a mailbox of the
+/// table, or a word that does not parse.
+pub fn sized_ports(ports: &str, told: &[(String, String)]) -> Result<String, String> {
+    let Some((_, sizes)) = told.iter().find(|(k, _)| k == MAILBOX_BYTES) else {
+        return Ok(ports.to_string());
+    };
+    let mut items: Vec<String> = ports
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for pair in sizes.split(',').filter(|p| !p.is_empty()) {
+        let parsed = pair
+            .split_once(':')
+            .and_then(|(i, n)| Some((i.parse::<usize>().ok()?, n.parse::<u32>().ok()?)));
+        let Some((i, n)) = parsed else {
+            return Err(format!("`{MAILBOX_BYTES}` holds `{pair}`, not port:bytes"));
+        };
+        let item = items
+            .get_mut(i)
+            .ok_or_else(|| format!("`{MAILBOX_BYTES}` names port {i}, past the table"))?;
+        let mut fields: Vec<&str> = item.split(':').collect();
+        if fields.len() != 3 || fields[1] != "mailbox" {
+            return Err(format!(
+                "`{MAILBOX_BYTES}` names port {i}, `{item}`, which is not a mailbox"
+            ));
+        }
+        let bytes = n.to_string();
+        fields[2] = &bytes;
+        *item = fields.join(":");
+    }
+    Ok(items.join(";"))
+}
+
+/// The runtime's clock origin from [`told`]: the provider's time is
+/// [`crate::clock::monotonic_us`] less it. `Err` when the runtime told none,
+/// or told one that is not a number: a provider stating times must state
+/// them in the runtime's base or not at all.
+pub fn clock_origin_us(told: &[(String, String)]) -> Result<u64, String> {
+    let (_, v) = told
+        .iter()
+        .find(|(k, _)| k == "clock_origin_us")
+        .ok_or("the runtime told no `clock_origin_us`")?;
+    v.parse()
+        .map_err(|_| format!("`clock_origin_us` is not a number: {v:?}"))
 }
 
 /// Whether the runtime started this process on a lane: the spawner names
@@ -299,12 +437,34 @@ pub fn args() -> String {
 pub fn lane_given() -> bool {
     static GIVEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *GIVEN.get_or_init(|| {
+        name_process();
         let named = std::env::var_os(LANE_ENV)
             .is_some_and(|v| v.to_str() == Some(LANE_FD.to_string().as_str()));
         std::env::remove_var(LANE_ENV);
         // SAFETY: F_GETFD on an integer descriptor touches no memory.
         named && unsafe { libc::fcntl(LANE_FD, libc::F_GETFD) } >= 0
     })
+}
+
+/// Name this process after its binary (`argv[0]`'s last component, as
+/// much as the kernel keeps): the runtime executes a sealed copy of the
+/// binary by descriptor, whose name would otherwise be the descriptor's.
+fn name_process() {
+    let Some(arg0) = std::env::args_os().next() else {
+        return;
+    };
+    let base = std::path::Path::new(&arg0)
+        .file_name()
+        .map(|n| n.as_encoded_bytes().to_vec())
+        .unwrap_or_default();
+    let mut name = [0u8; 16];
+    let n = base.len().min(15);
+    name[..n].copy_from_slice(&base[..n]);
+    // SAFETY: PR_SET_NAME reads a NUL-terminated name of at most 16 bytes
+    // from a buffer live for the call.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr());
+    }
 }
 
 /// Sixteen fresh bytes for this start.
@@ -353,7 +513,21 @@ impl Provider {
         // SAFETY: descriptor 3 is the lane's socket ([`lane_given`]), placed
         // there for this process and owned by nothing else in it.
         let ctl = unsafe { Control::adopt(LANE_FD) }.map_err(ServeError::NoLane)?;
-        Provider::connect_on(ctl, id, digest)
+        // Its mailbox ports as the graph edges behind them size them.
+        let ports = told()
+            .and_then(|t| sized_ports(id.ports, &t))
+            .map_err(|why| {
+                let mut p = vec![control::UNABLE];
+                p.extend_from_slice(format!("its port table as told: {why}").as_bytes());
+                p.truncate(control::PACKET_MAX);
+                let _ = ctl.send(&p, &[]);
+                ServeError::Unable(why)
+            })?;
+        let id = Identity {
+            ports: &ports,
+            ..*id
+        };
+        Provider::connect_on(ctl, &id, digest)
     }
 
     /// As [`Provider::connect`], over a socket already in hand.
@@ -362,7 +536,7 @@ impl Provider {
         id: &Identity<'_>,
         digest: [u8; 32],
     ) -> Result<Provider, ServeError> {
-        if let Err(why) = privilege::require(id.requires_caps) {
+        if let Err(why) = privilege::require(id.requires) {
             let mut p = vec![control::UNABLE];
             p.extend_from_slice(why.as_bytes());
             p.truncate(control::PACKET_MAX);
@@ -406,13 +580,12 @@ impl Provider {
             }
             _ => return Err(ServeError::Protocol("expected ACCEPT")),
         }
-        let count = buf.get(1).copied().unwrap_or(0) as usize;
-        if len != 2 + 2 * count + 2 || fds.len() != count {
-            return Err(ServeError::Protocol(
+        let accept = control::Accept::parse(&buf[..len])
+            .filter(|a| a.rings.len() == fds.len())
+            .ok_or(ServeError::Protocol(
                 "ACCEPT names other rings than it carries",
-            ));
-        }
-        let lanes_cap = u16::from_le_bytes([buf[2 + 2 * count], buf[3 + 2 * count]]) as usize;
+            ))?;
+        let lanes_cap = usize::from(accept.lanes);
         if lanes_cap > 0 && id.wants & wants::LANES == 0 {
             return Err(ServeError::Protocol(
                 "lanes offered to a provider taking none",
@@ -420,9 +593,8 @@ impl Provider {
         }
         let mut down: Vec<Option<Consumer>> = (0..table.len()).map(|_| None).collect();
         let mut up: Vec<Option<Producer>> = (0..table.len()).map(|_| None).collect();
-        for (k, fd) in fds.iter().enumerate() {
-            let entry = buf[2 + 2 * k] as usize;
-            let d = buf[3 + 2 * k];
+        for (&(entry, d), fd) in accept.rings.iter().zip(fds.iter()) {
+            let entry = usize::from(entry);
             let Some(le) = table.get(entry) else {
                 return Err(ServeError::Protocol("a ring for no entry"));
             };
@@ -468,6 +640,8 @@ impl Provider {
             lanes_cap,
             lanes: Vec::new(),
             incarnation,
+            ending: vec![false; n],
+            ready: false,
         })
     }
 
@@ -496,10 +670,20 @@ impl Provider {
                 h.released(s, g);
             }
             Some(&control::RING | &control::LANE_RING) => {}
+            Some(&control::END) if self.wants & wants::ENDS != 0 => {
+                let (Some(&i), Some(&d), 3) = (pkt.get(1), pkt.get(2), pkt.len()) else {
+                    return Err(ServeError::Protocol("a malformed END"));
+                };
+                let i = usize::from(i);
+                if d != dir::DOWN || i >= self.ports {
+                    return Err(ServeError::Protocol("an END for no input"));
+                }
+                self.ending[i] = true;
+            }
             Some(&control::OWNER) if self.wants & wants::OWNERS != 0 => {
                 let fact =
                     OwnerFact::parse(pkt).ok_or(ServeError::Protocol("a malformed OWNER"))?;
-                if fds.len() > 1 {
+                if fds.len() > handles::OWNER_MAX {
                     return Err(ServeError::Protocol("OWNER carries one descriptor at most"));
                 }
                 h.owner(fact, fds.pop());
@@ -532,7 +716,7 @@ impl Provider {
                 let m = LaneMsg::parse(pkt).ok_or(ServeError::Protocol("a malformed LANE"))?;
                 match m.op {
                     control::lane::ADD => {
-                        if fds.len() != 2
+                        if fds.len() != handles::LANE_ADD
                             || self.lanes.len() >= self.lanes_cap
                             || self.lanes.iter().any(|l| l.key == m.key)
                         {
@@ -581,6 +765,19 @@ impl Provider {
         let mut scratch = Scratch::default();
         let mut ctl_buf = vec![0u8; control::PACKET_MAX];
         let mut lane_rec = Vec::new();
+        if !self.ready {
+            self.ready = true;
+            let mut ob = Outbox {
+                up: &mut self.up,
+                ports: self.ports,
+                lanes: &mut self.lanes,
+                ctl: &self.ctl,
+            };
+            h.start(&mut ob);
+            self.ctl
+                .send(&[control::READY], &[])
+                .map_err(|_| ServeError::Protocol("the runtime is gone"))?;
+        }
         loop {
             let mut progressed = false;
             // Control first: STOP and end of file end the loop.
@@ -623,6 +820,27 @@ impl Provider {
                             ctl: &self.ctl,
                         };
                         h.record(i, &rec[..n], &mut ob);
+                    }
+                    if self.ending[i] {
+                        let Some(Some(c)) = self.down.get_mut(i) else {
+                            continue;
+                        };
+                        // The END followed the ring's last record: an empty
+                        // ring now is the input's end.
+                        if !c
+                            .ready()
+                            .map_err(|_| ServeError::Protocol("a hostile ring"))?
+                        {
+                            self.ending[i] = false;
+                            progressed = true;
+                            let mut ob = Outbox {
+                                up: &mut self.up,
+                                ports: self.ports,
+                                lanes: &mut self.lanes,
+                                ctl: &self.ctl,
+                            };
+                            h.ended(i, &mut ob);
+                        }
                     }
                     continue;
                 }
@@ -719,14 +937,46 @@ impl Provider {
                     .ready()
                     .map_err(|_| ServeError::Protocol("a hostile lane ring"))?;
             }
+            // What a full ring holds back (an owed answer, a record the
+            // handler holds) waits for the runtime to free room: say so on
+            // every ring this side produces into that the runtime has not
+            // drained, then try once more, then wait for its doorbell.
+            let mut holding = holding || !self.owed.is_empty();
+            let mut room_rung = false;
+            if holding && !ready {
+                for p in self.up.iter().flatten() {
+                    if !p.drained() {
+                        p.set_room_waiting();
+                        room_rung = true;
+                    }
+                }
+                for l in &self.lanes {
+                    if !l.up.drained() {
+                        l.up.set_room_waiting();
+                        room_rung = true;
+                    }
+                }
+                ready |= self.flush_owed()?;
+                let polled = {
+                    let mut ob = Outbox {
+                        up: &mut self.up,
+                        ports: self.ports,
+                        lanes: &mut self.lanes,
+                        ctl: &self.ctl,
+                    };
+                    h.poll(&mut ob)
+                };
+                ready |= polled == Poll::Busy;
+                holding = polled == Poll::Holding || !self.owed.is_empty();
+            }
             if !ready {
-                // Owed answers are retried on a short beat: the runtime
-                // reads its rings every step and rings nobody.
+                // Held back with no ring to ring it (the handler holds
+                // something for its own reasons): retried on a short beat.
                 let wake = h.wake();
-                let beat = if self.owed.is_empty() && !holding {
-                    wake.within
-                } else {
+                let beat = if holding && !room_rung {
                     wake.within.min(Duration::from_millis(1))
+                } else {
+                    wake.within
                 };
                 control::wait_either(self.ctl.raw(), wake.fd, beat);
             }
@@ -736,7 +986,48 @@ impl Provider {
             for l in &self.lanes {
                 l.down.clear_waiting();
             }
+            for p in self.up.iter().flatten() {
+                p.clear_room_waiting();
+            }
+            for l in &self.lanes {
+                l.up.clear_room_waiting();
+            }
         }
+    }
+
+    /// Hand the handler every record still on the port rings from the
+    /// runtime, whatever [`Handler::takes`] says: for a provider that must
+    /// act on every record committed to it before it exits (a file sink
+    /// closing its file), called once [`Provider::serve`] has returned.
+    pub fn drain_ports(&mut self, h: &mut impl Handler) -> Result<(), ServeError> {
+        let max = self
+            .table
+            .iter()
+            .map(|le| le.entry.max_record as usize)
+            .max()
+            .unwrap_or(0);
+        let mut rec = vec![0u8; max];
+        for i in 0..self.ports {
+            loop {
+                let Some(Some(c)) = self.down.get_mut(i) else {
+                    break;
+                };
+                let Some(n) = c
+                    .pop(&mut rec)
+                    .map_err(|_| ServeError::Protocol("a hostile ring"))?
+                else {
+                    break;
+                };
+                let mut ob = Outbox {
+                    up: &mut self.up,
+                    ports: self.ports,
+                    lanes: &mut self.lanes,
+                    ctl: &self.ctl,
+                };
+                h.record(i, &rec[..n], &mut ob);
+            }
+        }
+        Ok(())
     }
 
     /// Parse one call off contract `contract`'s ring (entry `at`), have the

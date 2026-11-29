@@ -1,6 +1,6 @@
 //! `fluxor-provider-hsm` — the `key_custody` contract over a PKCS#11 token.
 //!
-//! A host provider: started by `host_lane serves = "key_custody"`, it holds
+//! A host provider: the realisation of `linux_key_custody`, it holds
 //! the PKCS#11 module and one logged-in session on the configured token and
 //! answers the six custody ops through the lane.
 //!
@@ -38,18 +38,14 @@
 //!
 //! # Configuration
 //!
-//! The argument (`host_lane`'s `args`) is `module=<path>;token=<label>` or
-//! `module=<path>;slot=<id>`. The user PIN is read from
+//! It serves `linux_key_custody`. Its argument states the PKCS#11 library
+//! and the token (`provider_args` words): `pkcs11_module=<path>` and
+//! `token=<label>`, or `slot=<id>` when the label is empty. The user PIN is read from
 //! `FLUXOR_HSM_USER_PIN` and nowhere else — params land in the node image,
 //! and a secret does not; the runtime passes it through by its per-provider
 //! environment allowlist, with `SOFTHSM2_CONF` for a SoftHSM token store.
 //! The token is opened before the provider says `HELLO`, so a provider that
 //! cannot reach its token never opens a lane.
-
-#![allow(
-    clippy::print_stderr,
-    reason = "a provider process reports what it could not do on its stderr, the runtime's"
-)]
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::mechanism::elliptic_curve::{EcKdf, Ecdh1DeriveParams};
@@ -162,29 +158,35 @@ enum Token {
     Slot(u64),
 }
 
-/// `module=<path>;token=<label>` or `module=<path>;slot=<id>`.
+/// `pkcs11_module=<path>` and `token=<label>` or `slot=<id>`, as
+/// `provider_args` words; the composer's `serves=` word is the contract this
+/// provider serves already.
 fn parse_args(a: &str) -> Result<(String, Token), String> {
     let mut module = None;
-    let mut token = None;
-    for kv in a.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-        let (k, v) = kv
-            .split_once('=')
-            .ok_or_else(|| format!("argument {kv:?} is not key=value"))?;
-        match k.trim() {
-            "module" => module = Some(v.trim().to_string()),
-            "token" => token = Some(Token::Label(v.trim().to_string())),
-            "slot" => {
-                let id = v
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| format!("slot {v:?} is not a number"))?;
-                token = Some(Token::Slot(id));
-            }
+    let mut label = String::new();
+    let mut slot = String::new();
+    for (k, v) in fluxor_contracts::provider_args::parse(a)? {
+        match k.as_str() {
+            "pkcs11_module" => module = Some(v),
+            "token" => label = v,
+            "slot" => slot = v,
+            "serves" => {}
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
-    let module = module.ok_or("no module=<path>")?;
-    let token = token.ok_or("neither token=<label> nor slot=<id>")?;
+    let module = module
+        .filter(|m| !m.is_empty())
+        .ok_or("no pkcs11_module=<path>")?;
+    let token = if !label.is_empty() {
+        Token::Label(label)
+    } else if !slot.is_empty() {
+        Token::Slot(
+            slot.parse::<u64>()
+                .map_err(|_| format!("slot {slot:?} is not a number"))?,
+        )
+    } else {
+        return Err("neither token=<label> nor slot=<id>".into());
+    };
     Ok((module, token))
 }
 
@@ -318,15 +320,15 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
             Attribute::Label(name.clone()),
         ])
         .map_err(|e| {
-            eprintln!("fluxor-provider-hsm: C_FindObjects: {e}");
+            fluxor_host_lane::error!("C_FindObjects: {e}");
             ERROR
         })?;
     let private = match privs.as_slice() {
         [] => return Ok(None),
         [one] => *one,
         many => {
-            eprintln!(
-                "fluxor-provider-hsm: the token holds {} private keys under one name; refusing to pick",
+            fluxor_host_lane::error!(
+                "the token holds {} private keys under one name; refusing to pick",
                 many.len()
             );
             return Err(ERROR);
@@ -343,7 +345,7 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
         })
         .unwrap_or_default();
     let Some((suite, usage)) = parse_record(ns, &record) else {
-        eprintln!("fluxor-provider-hsm: a token key under a vault name carries no vault record");
+        fluxor_host_lane::error!("a token key under a vault name carries no vault record");
         return Err(EACCES);
     };
     let pubs = session
@@ -354,12 +356,12 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
             Attribute::Id(record),
         ])
         .map_err(|e| {
-            eprintln!("fluxor-provider-hsm: C_FindObjects: {e}");
+            fluxor_host_lane::error!("C_FindObjects: {e}");
             ERROR
         })?;
     let [public] = pubs.as_slice() else {
-        eprintln!(
-            "fluxor-provider-hsm: a token key has {} public halves under its name",
+        fluxor_host_lane::error!(
+            "a token key has {} public halves under its name",
             pubs.len()
         );
         return Err(ERROR);
@@ -444,14 +446,14 @@ impl Hsm {
             match generate_pair(&self.session, persist.then_some((&name[..], &record[..]))) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("fluxor-provider-hsm: {e}");
+                    fluxor_host_lane::error!("{e}");
                     return (ERROR, 0);
                 }
             };
         let point = match read_point(&self.session, public) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: {e}");
+                fluxor_host_lane::error!("{e}");
                 let _ = self.session.destroy_object(private);
                 let _ = self.session.destroy_object(public);
                 return (ERROR, 0);
@@ -516,7 +518,7 @@ impl Hsm {
         let point = match read_point(&self.session, k.public) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: {e}");
+                fluxor_host_lane::error!("{e}");
                 return (ERROR, 0);
             }
         };
@@ -554,15 +556,12 @@ impl Hsm {
         let sig = match self.session.sign(&Mechanism::Ecdsa, k.private, digest) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: C_Sign: {e}");
+                fluxor_host_lane::error!("C_Sign: {e}");
                 return (ERROR, 0);
             }
         };
         let Ok(mut sig): Result<[u8; 64], _> = sig.as_slice().try_into() else {
-            eprintln!(
-                "fluxor-provider-hsm: a {}-byte signature, not r‖s",
-                sig.len()
-            );
+            fluxor_host_lane::error!("a {}-byte signature, not r‖s", sig.len());
             return (ERROR, 0);
         };
         normalise_low_s(&mut sig);
@@ -613,7 +612,7 @@ impl Hsm {
         let derived = match self.session.derive_key(&mechanism, k.private, &template) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: C_DeriveKey (ECDH): {e}");
+                fluxor_host_lane::error!("C_DeriveKey (ECDH): {e}");
                 return (EINVAL, 0);
             }
         };
@@ -630,7 +629,7 @@ impl Hsm {
                 None => return (ERROR, 0),
             },
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: reading the derived secret: {e}");
+                fluxor_host_lane::error!("reading the derived secret: {e}");
                 return (ERROR, 0);
             }
         };
@@ -664,7 +663,7 @@ impl Hsm {
                 (kc::PUB_LEN as i32, kc::PUB_LEN)
             }
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: {e}");
+                fluxor_host_lane::error!("{e}");
                 (ERROR, 0)
             }
         }
@@ -707,13 +706,13 @@ impl Hsm {
         ]) {
             Ok(o) => o,
             Err(e) => {
-                eprintln!("fluxor-provider-hsm: C_FindObjects: {e}");
+                fluxor_host_lane::error!("C_FindObjects: {e}");
                 return ERROR;
             }
         };
         for o in objects {
             if let Err(e) = self.session.destroy_object(o) {
-                eprintln!("fluxor-provider-hsm: a token object could not be removed: {e}");
+                fluxor_host_lane::error!("a token object could not be removed: {e}");
                 return ERROR;
             }
         }
@@ -751,36 +750,36 @@ fn main() {
     let (module, token) = match parse_args(&args()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("fluxor-provider-hsm: {e}");
+            fluxor_host_lane::error!("{e}");
             std::process::exit(2);
         }
     };
     let Ok(pin) = std::env::var("FLUXOR_HSM_USER_PIN") else {
-        eprintln!("fluxor-provider-hsm: FLUXOR_HSM_USER_PIN is not in the environment");
+        fluxor_host_lane::error!("FLUXOR_HSM_USER_PIN is not in the environment");
         std::process::exit(2);
     };
     let mut hsm = match open(&module, &token, &pin) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("fluxor-provider-hsm: the token is unavailable: {e}");
+            fluxor_host_lane::error!("the token is unavailable: {e}");
             std::process::exit(2);
         }
     };
     let id = Identity {
         contracts: &[fluxor_abi::registry::key_custody::ID],
         ports: "",
-        requires_caps: &[],
+        requires: 0,
         wants: 0,
     };
     let mut lane = match Provider::connect(&id, fluxor_host_lane::ABI_SURFACE_DIGEST) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("fluxor-provider-hsm: {e}");
+            fluxor_host_lane::error!("{e}");
             std::process::exit(1);
         }
     };
     if let Err(e) = lane.serve(&mut hsm) {
-        eprintln!("fluxor-provider-hsm: {e}");
+        fluxor_host_lane::error!("{e}");
         std::process::exit(1);
     }
 }

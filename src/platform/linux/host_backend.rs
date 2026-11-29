@@ -116,7 +116,7 @@
 // Volumes ([`VolumeBind`], an isolated sandbox with a rootfs only) are bound
 // in the child before the pivot, from descriptors: the source is opened
 // without following a symlink at its last component (and below the mount
-// root, `FLUXOR_MOUNT_ROOT`, where workloads write, through no symlink at
+// root, `--mount-root`, where workloads write, through no symlink at
 // all); the mount point is resolved inside the rootfs (`RESOLVE_IN_ROOT`, so
 // an image's symlink can never point it at the host), each missing
 // directory on its path made there — an image's symlink on the way is
@@ -137,9 +137,9 @@
 // container/OCI world to these parameters.
 //
 // A library module (`fluxor::platform::linux::host_backend`); the `workload`
-// provider in the sibling module composes it, and the host test harness
-// exercises it.
+// provider in the sibling module composes it.
 
+use crate::platform::linux::state_cell::{StateCell, StateGuard};
 use std::ffi::CString;
 
 // Terminal-state byte reported by `hp_wait`.
@@ -160,8 +160,8 @@ const HP_STATE_PAUSED: u8 = 3;
 /// far as this domain leaves room. What this bounds is what an index may be at all: the
 /// workload provider's slot space below the graph backend's
 /// (`workload::GRAPH_SLOT_BASE`). A plan past it is refused at boot naming
-/// `sandboxes`.
-pub const MAX_SANDBOXES: usize = 4096;
+/// `sandboxes`. The target TOML's `[kernel] sandbox_range`.
+pub const MAX_SANDBOXES: usize = crate::platform::chip::MAX_SANDBOXES;
 const _: () = assert!(
     MAX_SANDBOXES >= crate::kernel::workload::owner::MAX_OWNERS,
     "the sandbox domain must seat every owner"
@@ -229,11 +229,31 @@ const HP_EMPTY: HpSlot = HpSlot {
     proc: PROC_EMPTY,
 };
 
-static mut LINUX_SANDBOXES: crate::kernel::mem::table::Table<HpSlot, MAX_SANDBOXES> = crate::boot_table!(
-    MAX_SANDBOXES,
-    HP_EMPTY,
-    crate::abi::contracts::resource::POOL_SANDBOXES
+type Sandboxes = crate::kernel::mem::table::Table<HpSlot, MAX_SANDBOXES>;
+
+static LINUX_SANDBOXES: StateCell<Sandboxes> = StateCell::new(
+    "LINUX_SANDBOXES",
+    crate::boot_table!(MAX_SANDBOXES, HP_EMPTY),
 );
+
+/// One live sandbox slot, the table held for as long as it lives.
+struct HpRef {
+    slots: StateGuard<'static, Sandboxes>,
+    idx: usize,
+}
+
+impl core::ops::Deref for HpRef {
+    type Target = HpSlot;
+    fn deref(&self) -> &HpSlot {
+        &self.slots[self.idx]
+    }
+}
+
+impl core::ops::DerefMut for HpRef {
+    fn deref_mut(&mut self) -> &mut HpSlot {
+        &mut self.slots[self.idx]
+    }
+}
 
 /// Reserve the sandbox table's ceiling, `n` slots; slots are committed a
 /// segment at a time as spawns need them.
@@ -244,24 +264,17 @@ pub unsafe fn size_sandboxes(n: usize) -> Result<(), crate::kernel::mem::table::
     if n > MAX_SANDBOXES {
         return Err(crate::kernel::mem::table::TableError::Ceiling);
     }
-    (*core::ptr::addr_of!(LINUX_SANDBOXES)).reserve(n)
+    LINUX_SANDBOXES.lock().reserve(n)
 }
 
 /// Sandboxes the table may hold: its ceiling.
 pub fn sandbox_capacity() -> usize {
-    // SAFETY: a read of the table's bounds.
-    unsafe { (*core::ptr::addr_of!(LINUX_SANDBOXES)).ceiling() }
+    LINUX_SANDBOXES.lock().ceiling()
 }
 
 /// Sandboxes held, finished ones awaiting destroy included.
 pub fn sandboxes_in_use() -> usize {
-    // SAFETY: platform-thread read.
-    unsafe {
-        (*core::ptr::addr_of!(LINUX_SANDBOXES))
-            .iter()
-            .filter(|s| s.in_use)
-            .count()
-    }
+    LINUX_SANDBOXES.lock().iter().filter(|s| s.in_use).count()
 }
 
 /// The first free slot of `table`, committing another segment when every
@@ -1155,11 +1168,11 @@ pub fn envelope_cgroup_values(
 }
 
 /// The base cgroup directory under which per-sandbox cgroups are created:
-/// `FLUXOR_HOST_CGROUP_ROOT` if set, else the runtime's own cgroup (from
+/// `--cgroup-root` if given, else the runtime's own cgroup (from
 /// `/proc/self/cgroup`) beneath the cgroup2 mount. None if it can't be resolved.
 pub fn cgroup_base() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("FLUXOR_HOST_CGROUP_ROOT") {
-        return Some(std::path::PathBuf::from(p));
+    if let Some(p) = &super::flags::get().cgroup_root {
+        return Some(p.clone());
     }
     let content = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     // Unified hierarchy line: "0::/user.slice/...".
@@ -2656,9 +2669,9 @@ pub unsafe fn hp_spawn_with_binds(
     plan.dev = DevPlan::for_memory(env.memory_bytes);
     plan.parent = libc::getpid();
 
-    let slots = &mut *core::ptr::addr_of_mut!(LINUX_SANDBOXES);
+    let mut slots = LINUX_SANDBOXES.lock();
     let idx = match free_slot(
-        slots,
+        &slots,
         |s| s.in_use,
         crate::abi::contracts::resource::POOL_SANDBOXES,
     ) {
@@ -2843,10 +2856,13 @@ unsafe fn pidfd_exited(fd: i32) -> bool {
     libc::poll(&mut p, 1, 0) != 0
 }
 
-unsafe fn slot_for(raw: i32) -> Option<&'static mut HpSlot> {
-    let idx = raw as usize;
-    let slots = &mut *core::ptr::addr_of_mut!(LINUX_SANDBOXES);
-    slots.get_mut(idx).filter(|s| s.in_use)
+fn slot_for(raw: i32) -> Option<HpRef> {
+    let idx = usize::try_from(raw).ok()?;
+    let slots = LINUX_SANDBOXES.lock();
+    slots
+        .get(idx)
+        .is_some_and(|s| s.in_use)
+        .then_some(HpRef { slots, idx })
 }
 
 /// HP_START: release the init from the start barrier.
@@ -2855,7 +2871,7 @@ unsafe fn slot_for(raw: i32) -> Option<&'static mut HpSlot> {
 /// sandbox slot table without synchronization.
 pub unsafe fn hp_start(raw: i32) -> i32 {
     use crate::kernel::sys::errno;
-    let Some(slot) = slot_for(raw) else {
+    let Some(mut slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
     if slot.started {
@@ -2909,8 +2925,9 @@ pub unsafe fn hp_read(raw: i32, out: &mut [u8]) -> i32 {
 /// the plan's `tty_sessions` ceiling (`size_kernel_tables`) — interactive
 /// terminals (an interactive exec, an attach) open at once across every
 /// sandbox, each a pseudo-terminal and a child pumped every step; a one-shot
-/// `EXEC` takes none. A plan past it is refused at boot naming the pool.
-pub const MAX_TTY_SESSIONS: usize = 4096;
+/// `EXEC` takes none. A plan past it is refused at boot naming the pool. The
+/// target TOML's `[kernel] terminal_session_range`.
+pub const MAX_TTY_SESSIONS: usize = crate::platform::chip::MAX_TTY_SESSIONS;
 
 /// The `host_process` provider's index of session 0: sessions sit above the
 /// node's own commands (`providers::MAX_PROCS`) in that provider's index
@@ -2931,8 +2948,7 @@ fn tty_sid(index: i32) -> Option<usize> {
 /// # Safety
 /// Single-threaded platform dispatch only (process-global session table).
 unsafe fn close_session_at(sid: usize) -> i32 {
-    let sessions = &mut *core::ptr::addr_of_mut!(LINUX_TTYS);
-    let code = close_session(&mut sessions[sid]);
+    let code = close_session(&mut LINUX_TTYS.lock()[sid]);
     crate::kernel::module::provider::retire_routes_naming(
         crate::abi::registry::host_process::ID,
         TTY_HANDLE_BASE + sid as i32,
@@ -2978,24 +2994,44 @@ fn tty_caller() -> (crate::kernel::workload::owner::OwnerHandle, usize) {
 ///
 /// # Safety
 /// Single-threaded platform dispatch only (process-global session table).
-unsafe fn tty_session(sid: usize) -> Result<&'static mut TtySession, i32> {
+fn tty_session(sid: usize) -> Result<TtyRef, i32> {
     use crate::kernel::sys::errno;
-    let sessions = &mut *core::ptr::addr_of_mut!(LINUX_TTYS);
+    let sessions = LINUX_TTYS.lock();
     if sid >= sessions.len() || !sessions[sid].in_use {
         return Err(errno::EINVAL);
     }
-    let s = &mut sessions[sid];
+    let s = &sessions[sid];
     if (s.owner, s.module) != tty_caller() {
         return Err(errno::EACCES);
     }
-    Ok(s)
+    Ok(TtyRef { sessions, sid })
 }
 
-static mut LINUX_TTYS: crate::kernel::mem::table::Table<TtySession, MAX_TTY_SESSIONS> = crate::boot_table!(
-    MAX_TTY_SESSIONS,
-    TTY_EMPTY,
-    crate::abi::contracts::resource::POOL_TTY_SESSIONS
+type Ttys = crate::kernel::mem::table::Table<TtySession, MAX_TTY_SESSIONS>;
+
+static LINUX_TTYS: StateCell<Ttys> = StateCell::new(
+    "LINUX_TTYS",
+    crate::boot_table!(MAX_TTY_SESSIONS, TTY_EMPTY),
 );
+
+/// One live session, the table held for as long as it lives.
+struct TtyRef {
+    sessions: StateGuard<'static, Ttys>,
+    sid: usize,
+}
+
+impl core::ops::Deref for TtyRef {
+    type Target = TtySession;
+    fn deref(&self) -> &TtySession {
+        &self.sessions[self.sid]
+    }
+}
+
+impl core::ops::DerefMut for TtyRef {
+    fn deref_mut(&mut self) -> &mut TtySession {
+        &mut self.sessions[self.sid]
+    }
+}
 
 /// Reserve the session table's ceiling, `n` sessions.
 ///
@@ -3005,13 +3041,12 @@ pub unsafe fn size_tty_sessions(n: usize) -> Result<(), crate::kernel::mem::tabl
     if n > MAX_TTY_SESSIONS {
         return Err(crate::kernel::mem::table::TableError::Ceiling);
     }
-    (*core::ptr::addr_of!(LINUX_TTYS)).reserve(n)
+    LINUX_TTYS.lock().reserve(n)
 }
 
 /// Sessions the table may hold: its ceiling.
 pub fn tty_capacity() -> usize {
-    // SAFETY: a read of the table's bounds.
-    unsafe { (*core::ptr::addr_of!(LINUX_TTYS)).ceiling() }
+    LINUX_TTYS.lock().ceiling()
 }
 
 /// HP_TTY_OPEN: start an interactive PTY session running `argv` inside the
@@ -3056,7 +3091,7 @@ pub unsafe fn hp_tty_open(raw: i32, a: &[u8], cmd: &[u8]) -> i32 {
     };
     // The session joins the workload: its namespaces, its cgroup, and it
     // runs as the workload does — its environment, its cwd, its user.
-    let join = match prepare_join(raw, slot) {
+    let join = match prepare_join(raw, &slot) {
         Ok(j) => j,
         Err(e) => return e,
     };
@@ -3064,9 +3099,9 @@ pub unsafe fn hp_tty_open(raw: i32, a: &[u8], cmd: &[u8]) -> i32 {
     let envp = proc.envp_ptrs();
     let parent = libc::getpid();
 
-    let sessions = &mut *core::ptr::addr_of_mut!(LINUX_TTYS);
+    let mut sessions = LINUX_TTYS.lock();
     let sid = match free_slot(
-        sessions,
+        &sessions,
         |s| s.in_use,
         crate::abi::contracts::resource::POOL_TTY_SESSIONS,
     ) {
@@ -3186,7 +3221,7 @@ pub unsafe fn hp_tty_step(index: i32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     };
     let wlen = u32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]) as usize;
 
-    let session = match tty_session(sid) {
+    let mut session = match tty_session(sid) {
         Ok(s) => s,
         Err(e) => return e,
     };
@@ -3292,10 +3327,11 @@ pub unsafe fn hp_tty_close(index: i32) -> i32 {
     let Some(sid) = tty_sid(index) else {
         return errno::EINVAL;
     };
-    match tty_session(sid) {
-        Ok(_) => close_session_at(sid),
-        Err(e) => e,
+    // The session is the caller's: asked, and let go of, before it closes.
+    if let Err(e) = tty_session(sid).map(drop) {
+        return e;
     }
+    close_session_at(sid)
 }
 
 /// Kill (if still running) and reap a session's child, close its master,
@@ -3340,10 +3376,12 @@ unsafe fn close_session(session: &mut TtySession) -> i32 {
 /// # Safety
 /// Single-threaded platform dispatch only (process-global session table).
 pub unsafe fn hp_tty_release_owner(owner: crate::kernel::workload::owner::OwnerHandle) -> usize {
-    let sessions = &*core::ptr::addr_of!(LINUX_TTYS);
-    let mine: Vec<usize> = (0..sessions.len())
-        .filter(|&sid| sessions[sid].in_use && sessions[sid].owner == owner)
-        .collect();
+    let mine: Vec<usize> = {
+        let sessions = LINUX_TTYS.lock();
+        (0..sessions.len())
+            .filter(|&sid| sessions[sid].in_use && sessions[sid].owner == owner)
+            .collect()
+    };
     for &sid in &mine {
         close_session_at(sid);
     }
@@ -3352,10 +3390,12 @@ pub unsafe fn hp_tty_release_owner(owner: crate::kernel::workload::owner::OwnerH
 
 /// Close every session joined to sandbox `raw` (its DESTROY).
 unsafe fn close_sandbox_sessions(raw: i32) {
-    let sessions = &*core::ptr::addr_of!(LINUX_TTYS);
-    let joined: Vec<usize> = (0..sessions.len())
-        .filter(|&sid| sessions[sid].in_use && sessions[sid].sandbox == raw)
-        .collect();
+    let joined: Vec<usize> = {
+        let sessions = LINUX_TTYS.lock();
+        (0..sessions.len())
+            .filter(|&sid| sessions[sid].in_use && sessions[sid].sandbox == raw)
+            .collect()
+    };
     for sid in joined {
         close_session_at(sid);
     }
@@ -3489,7 +3529,7 @@ pub unsafe fn hp_exec(raw: i32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     let Some(slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
-    let join = match prepare_join(raw, slot) {
+    let join = match prepare_join(raw, &slot) {
         Ok(j) => j,
         Err(e) => return e,
     };
@@ -3608,12 +3648,12 @@ pub unsafe fn hp_signal(raw: i32, arg: &[u8]) -> i32 {
         return errno::EINVAL;
     };
     let signo = signo as i32;
-    let Some(slot) = slot_for(raw) else {
+    let Some(mut slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
     // An intermediate reaped here is gone with its init; one not yet reaped
     // keeps its pid, so the request below reaches it and no stranger.
-    hp_poll_reap(slot);
+    hp_poll_reap(&mut slot);
     if slot.reaped {
         return errno::OK; // already gone
     }
@@ -3676,10 +3716,10 @@ pub unsafe fn hp_wait(raw: i32, buf: &mut [u8]) -> i32 {
     if buf.len() < 5 {
         return errno::EINVAL;
     }
-    let Some(slot) = slot_for(raw) else {
+    let Some(mut slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
-    hp_poll_reap(slot);
+    hp_poll_reap(&mut slot);
     if !slot.reaped && slot.paused {
         // Frozen and not exited → PAUSED, live, not terminal.
         // A workload that died BEFORE the freeze latched terminal in the
@@ -3708,10 +3748,10 @@ pub unsafe fn hp_wait(raw: i32, buf: &mut [u8]) -> i32 {
 /// Single-threaded platform dispatch only (process-global slot table).
 pub unsafe fn hp_pause(raw: i32) -> i32 {
     use crate::kernel::sys::errno;
-    let Some(slot) = slot_for(raw) else {
+    let Some(mut slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
-    hp_poll_reap(slot);
+    hp_poll_reap(&mut slot);
     if slot.reaped {
         return errno::EINVAL; // terminal — ESTATE-class refusal
     }
@@ -3735,7 +3775,7 @@ pub unsafe fn hp_pause(raw: i32) -> i32 {
 /// Single-threaded platform dispatch only (process-global slot table).
 pub unsafe fn hp_resume(raw: i32) -> i32 {
     use crate::kernel::sys::errno;
-    let Some(slot) = slot_for(raw) else {
+    let Some(mut slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
     if !(slot.cgrouped && slot.contained) {
@@ -3759,7 +3799,7 @@ pub unsafe fn hp_resume(raw: i32) -> i32 {
 /// sandbox slot table without synchronization.
 pub unsafe fn hp_destroy(raw: i32) -> i32 {
     use crate::kernel::sys::errno;
-    let Some(slot) = slot_for(raw) else {
+    let Some(mut slot) = slot_for(raw) else {
         return errno::EINVAL;
     };
     // Its sessions first: their processes hold its namespaces and cgroup.
@@ -3778,7 +3818,7 @@ pub unsafe fn hp_destroy(raw: i32) -> i32 {
     }
     // As for SIGNAL: a container whose intermediate already exited is not
     // signalled.
-    hp_poll_reap(slot);
+    hp_poll_reap(&mut slot);
     if !slot.reaped && slot.pid > 0 {
         // Through the intermediate, to the init's process group: SIGKILL to
         // PID 1 of a pid ns tears the whole namespace down, and a null

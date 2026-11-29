@@ -1,18 +1,39 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
 # Host playback can act as a sink-authored clock under `playback` mode.
 capabilities = ["audio.sample", "presentation.clock"]
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-playback`, which takes
+# `audio` and states the stream's format on `traits`, and serves the
+# graph's `stream_clock` unless another module of the graph does.
+[host_provider]
+runtime = "fluxor-provider-playback"
+serves = ["stream_clock"]
+channels = [
+  { input = "audio", entry = "AudioSample:bytes:4096" },
+  { output = "traits", entry = "SurfaceTraits:bytes:24" },
+]
+args = ["mode", "path", "sample_rate", "channels"]
+# Samples are never dropped: a full lane holds the producer to the device's
+# (or the file's) pace.
+overload = "block"
 
 [[ports]]
 name = "audio"
 direction = "input"
 content_type = "AudioSample"
 required = true
+
+# `traits`: the stream's format, as a `SurfaceTraits` record
+# (`abi::contracts::input::surface_traits`) carrying its channel count and
+# rate, once at the start. Wire it to `linux_surface_traits.audio` for the
+# surface's authority to report it.
+[[ports]]
+name = "traits"
+direction = "output"
+content_type = "SurfaceTraits"
+required = false
 
 [[params]]
 name = "mode"

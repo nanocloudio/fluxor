@@ -73,7 +73,7 @@ published.
 Every stack and workload package is checked before anything is written. A stack that
 does not parse, declares no `version`, is not at
 `packaging/stack/<name>.yaml`, or composes a module that is neither the
-project's own, nor pinned, nor a native module, and a workload package whose source
+project's own, nor pinned, nor a host-provider module, and a workload package whose source
 manifest or graph does not check, refuse the publish with the reason; none
 is skipped. `fluxor publish --dry-run` prints the displacement report and
 lists every stack and workload package the sweep would publish, and writes nothing.
@@ -309,7 +309,7 @@ make build && make publish  # fluxor build, then fluxor publish
   arrives with `fluxor update`.
 - **A member's working tree is not read.** A consumer computes the ABI
   epoch from its CLI and resolves stacks, target descriptors and the
-  manifests of the native modules Fluxor's runtimes carry from the
+  manifests of the host-provider modules Fluxor's runtimes realise from the
   `fluxor-catalog` source it syncs (`target/fluxor/fluxor-catalog/`), so
   an edit in progress in Fluxor's checkout reaches no consumer. A module
   of another project resolves from that project's pins; no project reads

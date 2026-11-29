@@ -5,7 +5,7 @@
 //! `chip::TIMER_ALARM_*` / `chip::TIMER_IRQ_*`; `build.rs` rejects any
 //! overlap between owners and the timer provider.
 
-use crate::arch::atomic::{AtomicU32, Ordering};
+use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::kernel::exec::step_guard;
 use crate::platform::rp::step_charge::{self as charge, RefillCredit};
 use crate::platform::rp::timer::alarm::Alarms;
@@ -26,6 +26,10 @@ static ARMED_US: [AtomicU32; CORES] = [const { AtomicU32::new(0) }; CORES];
 /// the time between, less the time held.
 static ARMED_AT: [AtomicU32; CORES] = [const { AtomicU32::new(0) }; CORES];
 static HELD_US: [AtomicU32; CORES] = [const { AtomicU32::new(0) }; CORES];
+
+/// Whether the kernel holds each core, its armed step's alarm stopped until
+/// the hold ends.
+static PAUSED: [AtomicBool; CORES] = [const { AtomicBool::new(false) }; CORES];
 
 /// Each core's allowance for refilling the execute-in-place cache after a
 /// flash write.
@@ -156,6 +160,7 @@ mod guard {
         ARMED_US[core].store(deadline_us.max(1), Ordering::Release);
         ARMED_AT[core].store(a.timer.now_raw_lo(), Ordering::Relaxed);
         HELD_US[core].store(0, Ordering::Relaxed);
+        PAUSED[core].store(false, Ordering::Relaxed);
         // A cache emptied by a flash write is refilled on the time of the
         // steps that follow: the deadline carries what is left of that.
         let allowed = deadline_us.saturating_add(REFILL[core].at_arm());
@@ -189,14 +194,17 @@ mod guard {
 
     /// Move the live deadline `us` later without taking the time out of the
     /// step: the alarm withdrawn at the timer and at the NVIC, then set
-    /// again. Called with interrupts disabled, the guard armed.
+    /// again, and left stopped while the kernel holds the core. Called with
+    /// interrupts disabled, the guard armed.
     fn move_target(us: u32) {
         let a = mine();
         a.disable();
         crate::arch::cortex_m::nvic_unpend(a.irq);
         let target = charge::deferred_target(a.timer.target(a.idx), us, a.timer.now_raw_lo());
         a.timer.set_target(a.idx, target);
-        a.timer.set_enabled(a.idx, true);
+        if !PAUSED[this_core()].load(Ordering::Relaxed) {
+            a.timer.set_enabled(a.idx, true);
+        }
     }
 
     /// Give the armed step the refill allowance granted since it was armed
@@ -211,24 +219,37 @@ mod guard {
         }
     }
 
-    /// Move a live deadline `us` later, for time the kernel held the core:
-    /// a flash erase with XIP detached for tens of milliseconds, a park for
-    /// the other core's. That time is not the module's code running away:
-    /// an alarm that came due meanwhile is withdrawn, so it is not taken as
-    /// a timeout once interrupts are back, and the scheduler leaves the
-    /// time out of what it records for the step. Called with interrupts
-    /// disabled.
-    pub fn defer(us: u32) {
+    /// The kernel holds the core (a flash erase with XIP detached for tens
+    /// of milliseconds, a park for the other core's, a wait on or a call
+    /// served for it): the alarm is stopped, and one already pending is
+    /// withdrawn, so nothing is taken as the step's timeout while the hold
+    /// lasts. Called with interrupts disabled.
+    pub fn pause() {
         if !step_guard::is_armed() {
             return;
         }
-        let held = &HELD_US[this_core()];
+        let a = mine();
+        a.disable();
+        crate::arch::cortex_m::nvic_unpend(a.irq);
+        PAUSED[this_core()].store(true, Ordering::Relaxed);
+    }
+
+    /// The hold that began at [`pause`] ended after `held_us`: the deadline
+    /// moves past it and the alarm runs again. A deadline the step had
+    /// already passed before the hold fires on the next tick, so an overrun
+    /// of the module's own is still a timeout. Called with interrupts
+    /// disabled.
+    pub fn resume(held_us: u32) {
+        let core = this_core();
+        if !PAUSED[core].swap(false, Ordering::Relaxed) || !step_guard::is_armed() {
+            return;
+        }
+        let held = &HELD_US[core];
         held.store(
-            held.load(Ordering::Relaxed).saturating_add(us),
+            held.load(Ordering::Relaxed).saturating_add(held_us),
             Ordering::Relaxed,
         );
-        step_guard::exclude(us);
-        move_target(us);
+        move_target(held_us);
     }
 
     pub fn on_timer_irq() {
@@ -269,9 +290,14 @@ pub fn rp_step_guard_disarm() {
     guard::disarm();
 }
 
-/// Move the live step deadline `us` later; see `guard::defer`.
-pub fn rp_step_guard_defer(us: u32) {
-    guard::defer(us);
+/// Stop charging the armed step; see `guard::pause`.
+pub fn rp_step_guard_pause() {
+    guard::pause();
+}
+
+/// Charge it again, `held_us` later; see `guard::resume`.
+pub fn rp_step_guard_resume(held_us: u32) {
+    guard::resume(held_us);
 }
 
 // ── ISR vector entry points ───────────────────────────────────────────

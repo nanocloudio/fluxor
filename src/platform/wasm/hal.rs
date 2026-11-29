@@ -68,12 +68,11 @@ fn wasm_read_cycle_count() -> u32 {
 }
 
 /// The handles this platform's provider tables can hand modules at once:
-/// fetched files, objects, namespace handles and decode jobs.
+/// fetched files, objects and namespace handles.
 fn wasm_handle_slots() -> usize {
     super::fs::MAX_OPEN_FILES
         + super::object::MAX_OPEN_OBJECTS
-        + super::namespace::MAX_OPEN
-        + super::image_decode::JOBS
+        + crate::platform::host_index::MAX_OPEN
 }
 
 fn wasm_init_providers() {
@@ -86,9 +85,6 @@ fn wasm_init_providers() {
     // over `Range:`-capable `fetch()` so modules demand-page immutable
     // assets via `requires_contract = "storage.object"`.
     super::object::register();
-    // Image decode: a byte range of an object in that same store, decoded
-    // by the browser to pixels at the caller's size (`image_decode`).
-    super::image_decode::register();
     // Namespace/index provider — directory enumeration (LIST / STAT /
     // LOOKUP) over the same key space the object provider writes (OPFS
     // `objStore`) plus a fetched manifest of shipped content. Lets
@@ -194,4 +190,5 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
     smp: None,
     protection: None,
     metal_device: None,
+    host_provider: None,
 };

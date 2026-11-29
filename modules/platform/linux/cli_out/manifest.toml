@@ -1,13 +1,25 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
+# Standard output and error, and the run's exit status. A host provider
+# serves it, out of the runtime's process: the build realises an instance as
+# `fluxor-provider-terminal`, each port one lane channel.
+#
+# `bytes_in` goes to standard output, `err_in` to standard error, and
+# `exit_in` takes `[code: i32 LE]`. A plain run ends once every byte taken
+# is on its descriptor and either an exit record arrived (the inputs end as
+# soon as they are empty) or every wired input has ended (exit 0); standard
+# output's reader gone ends it at once with 141. A sink nothing is wired to
+# never ends the run.
+[host_provider]
+runtime = "fluxor-provider-terminal"
+channels = [
+  { input = "bytes_in", entry = "OctetStream:bytes:4096" },
+  { input = "err_in", entry = "OctetStream:bytes:4096" },
+  { input = "exit_in", entry = "OctetStream:bytes:8" },
+]
+# Output is never dropped: a full lane holds the application.
+overload = "block"
 
-# Host stdout/stderr sink + exit-code latch.
-# exit_in takes [code: i32 LE]; absent wiring means exit 0 on completion.
 [[ports]]
 name = "bytes_in"
 direction = "input"

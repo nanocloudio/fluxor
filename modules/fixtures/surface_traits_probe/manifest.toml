@@ -1,0 +1,25 @@
+version = "1.0.0"
+hardware_targets = ["rp2350", "bcm2712", "linux", "wasm"]
+
+# A consumer of the Surface Traits surface for a test or a demo: reads
+# `input::surface_traits::MSG_TRAITS` records on `events` and logs the
+# fields the contract's decoder reads, five lines a record:
+#
+#   [surface_traits] epoch=<n> w=<viewport width>
+#   [surface_traits]   h=<viewport height> orient=<orientation>
+#   [surface_traits]   sizeW=<size class> sizeH=<size class>
+#   [surface_traits]   modalities=<bits> displays=<count>
+#   [surface_traits] record epoch=<n> <w>x<h> audio=<ch>ch@<rate> dpr_eighths=<n> modalities=<bits>
+#
+# A record the contract refuses is logged as
+# `[surface_traits] record refused; <n> refused so far`.
+
+[[ports]]
+name = "events"
+direction = "input"
+content_type = "SurfaceTraits"
+required = true
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "test fixture; its '[surface_traits]' log lines are the observable"

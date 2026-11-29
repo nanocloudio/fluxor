@@ -97,6 +97,10 @@ pub fn recover_from_wedge() {
             write32(SCRATCH1, (at << 16) | at);
             write32(SCRATCH0, 0);
         }
+        // Where each core was when it stopped, kept for the boot after
+        // the BOOTSEL round trip, which RAM does not survive.
+        #[cfg(feature = "smp")]
+        crate::platform::rp::trail::preserve();
         // Mass storage hidden: a rig reflashes over PICOBOOT.
         let _ = crate::platform::rp::bootrom::enter_bootsel(true);
     }

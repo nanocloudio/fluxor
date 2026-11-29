@@ -55,57 +55,60 @@ pub fn synthesise_host_config(
     Ok(Some(config))
 }
 
-/// Canonical wasm runtime shell — the HTML page and JS shim that
-/// every wasm bundle is served alongside. **Baked into
-/// `fluxor-tools` at compile time** via `include_str!` because they
-/// are shared infrastructure (byte-identical across every wasm
-/// scenario in the tree), not per-scenario data.
-///
-/// Partition principle: per-scenario things go in the `.wasm`
-/// bundle (assets, PIC modules, config blob); shared infra lives
-/// in the orchestrator. The shell is the browser-side analog of
-/// `fluxor.wasm` kernel runtime — built once into the orchestrator,
-/// served once per scenario. Same shape as how `fluxor-linux`
-/// hosts countless `bcm2712` configs without those configs
-/// shipping their own kernel.
-///
-/// Edits to either file rebuild `fluxor-tools` automatically —
-/// `include_str!` registers the file as a build dependency.
-const CANONICAL_RUNTIME_HTML_RAW: &str =
-    include_str!("../../../src/platform/wasm/host/runtime.html");
-const CANONICAL_HOST_SHIMS_JS_RAW: &str =
-    include_str!("../../../src/platform/wasm/host/host_shims.js");
-/// Emulation Worker (?worker=1): runs the kernel and its domain loop off the main thread.
-/// importScripts'es the canonical host_shims.js; reused across every scenario.
-const CANONICAL_WORKER_JS_RAW: &str =
-    include_str!("../../../src/platform/wasm/host/fluxor-worker.js");
-/// Generic browser-overlay renderer (`presentation.shell`). Inlined
-/// into the served page, so the shell stays one document. Defines
-/// `window.FluxorOverlay`; dormant until a scenario carries a
-/// `presentation.shell` block.
-const CANONICAL_OVERLAY_JS_RAW: &str =
-    include_str!("../../../src/platform/wasm/host/browser_overlay_runtime.js");
-/// Marker in runtime.html where the overlay `<script>` is injected.
+/// Marker in `runtime.html` where the overlay `<script>` is injected.
 const OVERLAY_MARKER: &str = "<!--FLUXOR_OVERLAY_RUNTIME-->";
 
-/// The canonical runtime shell, with the overlay renderer inlined at its
-/// marker (a no-op when the marker is absent).
-fn canonical_runtime_html() -> String {
-    CANONICAL_RUNTIME_HTML_RAW.replace(
-        OVERLAY_MARKER,
-        &format!("<script>\n{CANONICAL_OVERLAY_JS_RAW}\n</script>"),
-    )
+/// The browser host files a document root serves, read from beside the
+/// wasm kernel in the scenario's project
+/// (`target/wasm32-unknown-unknown/release/`): where `fluxor sync` installs
+/// the pinned `fluxor.wasm` runtime and its host files, and where
+/// `make firmware TARGET=wasm` builds them in Fluxor. The page is served
+/// with the import surface of the kernel its bundle is made from, never one
+/// of another build's.
+struct HostFiles {
+    dir: PathBuf,
+}
+
+impl HostFiles {
+    fn of(scenario_path: &Path) -> Self {
+        Self {
+            dir: crate::project::root_for_config(scenario_path)
+                .join("target/wasm32-unknown-unknown/release"),
+        }
+    }
+
+    fn read(&self, name: &str, scenario_path: &Path) -> Result<String> {
+        let path = self.dir.join(name);
+        fs::read_to_string(&path).map_err(|e| {
+            Error::Config(format!(
+                "scenario {}: cannot read the browser host file {} ({e}) — `fluxor sync` \
+                 installs it beside the pinned `fluxor.wasm` (in Fluxor itself, \
+                 `make firmware TARGET=wasm`)",
+                scenario_path.display(),
+                path.display(),
+            ))
+        })
+    }
+
+    /// The runtime shell, with the overlay renderer inlined at its marker
+    /// (a no-op when the marker is absent), so the page stays one document.
+    fn runtime_html(&self, scenario_path: &Path) -> Result<String> {
+        let overlay = self.read("browser_overlay_runtime.js", scenario_path)?;
+        Ok(self
+            .read("runtime.html", scenario_path)?
+            .replace(OVERLAY_MARKER, &format!("<script>\n{overlay}\n</script>")))
+    }
 }
 
 /// Write the scenario's document root, `<work dir>/root`, afresh, and
 /// return its absolute path. Under each `serve:` binding's `prefix` (the
 /// root itself for `/`) it holds:
 ///
-/// - `index.html`: the canonical shell, or a link to the component's
-///   `host_page`;
+/// - `index.html`: the runtime shell ([`HostFiles`]), or a link to the
+///   component's `host_page`;
 /// - `fluxor.wasm`: a link to the component's bundle, which the run builds
 ///   there;
-/// - `host_shims.js`, `fluxor-worker.js`;
+/// - `host_shims.js`, `fluxor-worker.js` ([`HostFiles`]);
 /// - `scenario.json`, and `fluxor-manifest.json` when there is a `list:`
 ///   binding;
 /// - each `list:` binding's directory, linked at its `path`.
@@ -124,6 +127,7 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
     let at = |what: String, e: std::io::Error| {
         Error::Config(format!("scenario {}: {what}: {e}", scenario_path.display()))
     };
+    let host = HostFiles::of(scenario_path);
     let work_dir = scenario_work_dir(scenario, scenario_path);
     let root = work_dir.join("root");
     // A link inside is removed as a link: its target is never touched.
@@ -188,8 +192,8 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
         }
         fs::create_dir_all(&dir).map_err(|e| at(format!("cannot create {}", dir.display()), e))?;
         let mut files: Vec<(&str, String)> = vec![
-            ("host_shims.js", CANONICAL_HOST_SHIMS_JS_RAW.to_string()),
-            ("fluxor-worker.js", CANONICAL_WORKER_JS_RAW.to_string()),
+            ("host_shims.js", host.read("host_shims.js", scenario_path)?),
+            ("fluxor-worker.js", host.read("fluxor-worker.js", scenario_path)?),
         ];
         let bundle_url = format!("{}/fluxor.wasm", prefix.trim_end_matches('/'));
         if let Some(serve) = serve {
@@ -203,7 +207,7 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
             match &comp.host_page {
                 Some(page) => link(&absolute_or_join(base, page), &dir.join("index.html"))
                     .map_err(|e| at(format!("cannot link {}", page.display()), e))?,
-                None => files.push(("index.html", canonical_runtime_html())),
+                None => files.push(("index.html", host.runtime_html(scenario_path)?)),
             }
             let bundle = wasm_bundle_target_path(scenario_path, &serve.serve, comp)?;
             link(&bundle, &dir.join("fluxor.wasm"))

@@ -331,41 +331,39 @@ pub const CLM_CHUNK_LEN_MAX: usize = 1400;
 
 /// PIO program for CYW43 gSPI half-duplex communication.
 ///
-/// Bit-level TX then bit-level RX, mirroring the pico-sdk's low-speed gSPI
-/// program exactly. The host controls each transfer via forced instructions:
-///   - set_x(write_bits): total TX bits - 1
-///   - set_y(read_bits): total RX bits - 1
-///   - set_pindir(1): DIO as output
-///   - exec_jmp(wrap_target): start program
-///
-/// The PIO program does NOT manage word counts or idle polling — that's all
-/// handled by the kernel's process_transfer via forced instructions + DMA.
+/// Bit-level TX then bit-level RX, the pico-sdk's low-speed gSPI program
+/// with the transfer's set-up folded in: the program pulls the frame's
+/// write and read bit counts (each less one) from the TX FIFO itself, ahead
+/// of the words, so the machine runs from setup on and a transfer is only
+/// its two DMA channels (`pio_rp` puts the counts in front of the frame).
+/// Between transfers it stalls at the entry on the empty FIFO with DIO an
+/// input, which is how the chip's interrupt level reads (`CMD_LEVEL`).
 ///
 /// TX: out 1 bit at a time, CLK low then high (MSB first via shift-left).
 /// Turnaround: set DIO to input, 1 cycle delay.
 /// RX: sample 1 bit at a time, CLK high then low (MSB first via shift-left).
-/// After RX: wait for CYW43 event pin, then signal host via PIO IRQ 0.
 ///
 /// Autopull=true, autopush=true, shift-left (MSB first), threshold 32.
 ///
 /// Sideset: 1 bit on CLK pin (active high).
 /// DIO pin: out_base, in_base, set_base (for pindirs).
-pub const GSPI_PIO_PROGRAM: [u16; 8] = [
+/// Jump targets are absolute: the program is loaded at instruction 0.
+pub const GSPI_PIO_PROGRAM: [u16; 9] = [
     // .wrap_target
-    //  0: out pins, 1    side 0       ; shift out 1 TX bit, CLK low
-    0x6001, //  1: jmp x-- 0      side 1       ; CLK high, loop X+1 times
-    0x1040, //  2: set pindirs, 0 side 0       ; turnaround — DIO input
-    0xE080, //  3: nop            side 0       ; turnaround delay
-    0xA042, //  4: in pins, 1     side 1       ; sample 1 RX bit, CLK high
-    0x5001, //  5: jmp y-- 4      side 0       ; CLK low, loop Y+1 times
-    0x0084, //  6: wait 1 pin 0   side 0       ; wait for CYW43 event on DIO
-    0x2080, //  7: irq 0          side 0       ; signal host
-    0xC000,
-    // .wrap
+    0x6020, //  0: out x, 32       side 0  ; write bits - 1
+    0x6040, //  1: out y, 32       side 0  ; read bits - 1
+    0xE081, //  2: set pindirs, 1  side 0  ; DIO output
+    0x6001, //  3: out pins, 1     side 0  ; shift out 1 TX bit, CLK low
+    0x1043, //  4: jmp x-- 3       side 1  ; CLK high, loop X+1 times
+    0xE080, //  5: set pindirs, 0  side 0  ; turnaround: DIO input
+    0xA042, //  6: nop             side 0  ; turnaround delay
+    0x5001, //  7: in pins, 1      side 1  ; sample 1 RX bit, CLK high
+    0x0087, //  8: jmp y-- 7       side 0  ; CLK low, loop Y+1 times
+            // .wrap
 ];
 
 pub const GSPI_PIO_WRAP_TARGET: u8 = 0;
-pub const GSPI_PIO_WRAP: u8 = 7;
+pub const GSPI_PIO_WRAP: u8 = 8;
 pub const GSPI_PIO_SIDESET_BITS: u8 = 1;
 pub const GSPI_PIO_SIDESET_OPTIONAL: bool = false;
 pub const GSPI_PIO_SIDESET_PINDIRS: bool = false;

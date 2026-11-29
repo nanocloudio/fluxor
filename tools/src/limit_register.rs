@@ -321,6 +321,23 @@ fn rhs_at(text: &str, off: usize, name: &str) -> Option<String> {
 /// Every right-hand side `NAME` is declared with in `text`, in order —
 /// `declared` without the profile context, for the value-set comparison a
 /// register that has not adopted the profile column still gets.
+/// A key's value in a TOML source (a target's `[kernel] sandbox_range`),
+/// as an unconditional declaration. The register names the key, not its
+/// table, so a key given in two tables is ambiguous and reported as two
+/// declarations, which the profile check then refuses.
+pub fn declared_toml(text: &str, name: &str) -> Vec<Decl> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == name).then(|| Decl {
+                cfgs: Vec::new(),
+                rhs: value.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
 pub fn declared_rhs(text: &str, name: &str) -> Vec<String> {
     declared(text, name).into_iter().map(|d| d.rhs).collect()
 }
@@ -826,7 +843,11 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
         }
         for (name, group) in grouped {
             report.checked += 1;
-            let found = declared(&body, name);
+            let found = if src.ends_with(".toml") {
+                declared_toml(&body, name)
+            } else {
+                declared(&body, name)
+            };
             if found.is_empty() {
                 report.failures.push(format!(
                     "const {name} is not declared in {src} — it was renamed or removed without \
@@ -931,6 +952,22 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
 
 #[cfg(test)]
 mod tests {
+    use super::declared_toml;
+
+    /// A TOML source declares a register row by key, whatever table it sits
+    /// in; a comment does not, and a key in two tables is two declarations.
+    #[test]
+    fn a_toml_key_is_a_declaration() {
+        let t =
+            "[kernel]\nsandbox_range = 4096 # ids\n# other_range = 1\n[x]\ndup = 1\n[y]\ndup = 2\n";
+        let d = declared_toml(t, "sandbox_range");
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].rhs, "4096");
+        assert!(d[0].cfgs.is_empty());
+        assert!(declared_toml(t, "other_range").is_empty());
+        assert_eq!(declared_toml(t, "dup").len(), 2);
+    }
+
     use super::*;
 
     fn project(reg: &str, sources: &[(&str, &str)]) -> tempfile::TempDir {

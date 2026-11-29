@@ -27,15 +27,19 @@ pub fn generate_config_ext(
     pio_count: u8,
     resolved_target: Option<&str>,
 ) -> Result<Vec<u8>> {
-    generate_config_impl(
-        config,
-        _template,
-        module_caps,
-        r,
-        max_gpio,
-        pio_count,
-        resolved_target,
-    )
+    // The node the image is for decides which host providers it pins.
+    let target = resolved_target.or_else(|| config.get("target").and_then(|t| t.as_str()));
+    for_target(target, r.project_root(), || {
+        generate_config_impl(
+            config,
+            _template,
+            module_caps,
+            r,
+            max_gpio,
+            pio_count,
+            resolved_target,
+        )
+    })
 }
 
 fn generate_config_impl(
@@ -884,11 +888,10 @@ fn generate_config_impl(
         .unwrap_or(false);
 
     // Every edge to a lane target's `net_in` or from its `net_out` is a lane
-    // of the node owner. A built-in a host provider serves is built as the
-    // `host_lane` that runs it, its remaining edges renumbered onto the
-    // lane's address-control pair.
+    // of the node owner. A module a host provider realises carries its
+    // implementation record, and its remaining edges land on ports its
+    // provider's channels carry.
     let mut realized_entries = module_entries.clone();
-    let mut realized_edges = edges.clone();
     let module_types: Vec<String> = modules_ref
         .as_array()
         .map(|l| {
@@ -909,8 +912,15 @@ fn generate_config_impl(
         &module_names,
         &module_types,
         &manifests,
-        &mut realized_edges,
+        &edges,
         &is_lane,
+        // A graph naming no target the composer can load is held to the
+        // fact where it runs: the kernel refuses a host-provider module its
+        // platform has no hook for.
+        (
+            target_opt.unwrap_or_default(),
+            target_desc.as_ref().is_none_or(|d| d.host_providers),
+        ),
         r,
     )?;
 
@@ -924,7 +934,7 @@ fn generate_config_impl(
             .and_then(|mf| mf.find_port_spec(direction, index))
             .map_or(0, |p| p.buffer_size)
     };
-    let edge_records: Vec<graph::EdgeRecord> = realized_edges
+    let edge_records: Vec<graph::EdgeRecord> = edges
         .iter()
         .enumerate()
         .map(|(i, &(from, to, to_port, from_port, to_port_index))| {
@@ -1147,19 +1157,20 @@ fn generate_config_impl(
 }
 
 /// A declared module as composition sees it: its record's fields, and what
-/// its manifest says of its ports. A module the node runs built in declares
-/// no ports to the composer (the kernel holds no manifest for it).
+/// its manifest says of its ports. A host-provider module declares no ports
+/// to the composer (the kernel holds no manifest for it).
 fn graph_module(
     entry: &ModuleEntry,
     name: &str,
     manifest: Option<&Manifest>,
 ) -> crate::add_subgraph::GraphModule {
-    let loaded = manifest.filter(|m| !m.builtin);
+    let loaded = manifest.filter(|m| m.host_provider.is_none());
     crate::add_subgraph::GraphModule {
         name: name.to_string(),
         name_hash: entry.name_hash,
         domain: entry.domain,
         pre_pass: entry.pre_pass,
+        host_provider: entry.host_provider,
         budget: entry.budget,
         params: entry.params.clone(),
         ports: loaded
@@ -1288,10 +1299,16 @@ fn envelope_entries(config: &Value, target: &str) -> Result<Vec<(&'static str, u
             )));
         }
         let sized = crate::capacity::is_arena_name(pool);
-        let n = val.as_u64().filter(|&n| n > 0 || !sized).ok_or_else(|| {
+        // An arena the zone places holds nothing at 0 bytes. `elastic_region`
+        // is a ceiling on grants inside the state arena, not memory of its
+        // own: 0 declares that the graph takes no elastic grants, which the
+        // kernel refuses `ENOSPC`, and the state arena is charged nothing for
+        // them.
+        let zero_ok = !sized || pool == "elastic_region";
+        let n = val.as_u64().filter(|&n| n > 0 || zero_ok).ok_or_else(|| {
             Error::Config(format!(
                 "capacity: '{pool}' must be a {} integer",
-                if sized { "positive" } else { "non-negative" }
+                if zero_ok { "non-negative" } else { "positive" }
             ))
         })?;
         // An arena's entry is exact bytes below 2 GiB and KiB past it
@@ -1998,7 +2015,7 @@ fn schema_param_is_one_of(
 
 /// The value of integer param `param` for the module instance `entry`:
 /// what the graph sets, or the schema default. The schema is the built
-/// artefact's, or a native module's manifest.
+/// artefact's, or a host-provider module's manifest.
 fn bound_param_value(entry: &Value, param: &str, r: &ModuleResolver) -> Result<BoundParam> {
     if entry.get("name").and_then(Value::as_str).is_none() {
         return Ok(BoundParam::NoSchema);
@@ -2246,9 +2263,10 @@ fn build_workloads_counted(
                      \"workloads\", a layer only the node graph composes"
                 )));
             }
-            // PIC-only: a workload's modules are admitted via the loader by
-            // name_hash; a native module has no .fmod for apply_add to load.
-            if resolved.is_native() {
+            // Code only: a workload's modules are admitted via the loader by
+            // name_hash, and a workload graph never carries a host-provider
+            // module (the kernel refuses one at splice).
+            if resolved.is_host_provider() {
                 if WORKLOAD_NET_ENDS.contains(&mtype) {
                     return Err(Error::Config(format!(
                         "workload {pi} module '{mname}': `{mtype}` is the node's network, not a \
@@ -2257,8 +2275,9 @@ fn build_workloads_counted(
                     )));
                 }
                 return Err(Error::Config(format!(
-                    "workload {pi} module '{mtype}' is a native module; resident workloads are PIC-only \
-                     (no .fmod for apply_add to load). Use a PIC module, or place it in the node graph."
+                    "workload {pi} module '{mtype}' is a host-provider module; a workload graph \
+                     carries code alone (a `.fmod` the loader admits). Use a PIC module, or place \
+                     it in the node graph."
                 )));
             }
             // On a metal node every module a workload brings runs gated, and a
@@ -2382,6 +2401,7 @@ fn build_workloads_counted(
                 name_hash,
                 domain: domain_id,
                 pre_pass: false,
+                host_provider: false,
                 budget,
                 params,
                 ports: manifest

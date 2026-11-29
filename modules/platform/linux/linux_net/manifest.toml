@@ -1,16 +1,26 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
 
 # The node's network on a Linux host: the stream and datagram surfaces over
 # the host's TCP and UDP, the `net_route` and `net_policy` contracts, and
 # address control. A host provider serves it, out of the runtime's process:
-# the build makes an instance a `host_lane` running `fluxor-provider-net`,
-# its one static pair address control (`addr_ctl`/`addr_evt`), and every
+# the build realises an instance as `fluxor-provider-net`,
+# its one channel address control (`addr_ctl`/`addr_evt`), and every
 # socket consumer one of its lanes.
 [host_provider]
 runtime = "fluxor-provider-net"
 serves = ["net_route", "net_policy"]
+# The one static pair: address control down, its events up.
+channels = [{ input = "addr_ctl", output = "addr_evt", entry = "NetProto:tlv16:265" }]
+args = ["max_conns", "write_buf_kib", "listen_backlog"]
+# A command is never dropped: a full lane holds its producer.
+overload = "block"
+# It administers links, addresses, routes and the node's packet filter, sends
+# link-layer frames of its own (the forwarding probe, a held address's
+# announcement) and binds the host ports its graph's sockets ask for, those
+# below 1024 included. It enters no namespace itself: the runtime hands it a
+# handle into each owner's network.
+privileges = ["network_admin", "raw_frames", "low_ports"]
 
 # Lanes: every socket consumer — a module of the node's graph under the node
 # owner, a workload's under its own — reaches it over a lane, never a port.

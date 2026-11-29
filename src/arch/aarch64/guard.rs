@@ -51,8 +51,12 @@ pub fn step_post_check() {
     step_guard::set_armed(false);
 }
 
-/// Move the open window `us` later: time the kernel held this core.
-pub fn step_defer(us: u32) {
+/// The kernel holds this core. The window is measured only when the step
+/// returns, so there is nothing to stop.
+pub fn step_pause() {}
+
+/// Move the open window `us` later: the time the kernel held this core.
+pub fn step_resume(us: u32) {
     if step_guard::is_armed() {
         let (at, deadline) = step_guard::window();
         step_guard::set_window(at.wrapping_add(us_to_ticks(us)), deadline);

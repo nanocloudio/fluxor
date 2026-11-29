@@ -1,6 +1,6 @@
 //! Owner-scoped log ring file format.
 //!
-//! Dependency-free framing for the per-owner log ring the Linux runtime writes
+//! Dependency-free framing for the per-owner log ring a process host's runtime writes
 //! (`logs/<owner_uid>.<slot>.<owner_generation>.ring`) and the `fluxor agent
 //! logs` reader consumes. This module owns only the **format** — nothing here
 //! does I/O:

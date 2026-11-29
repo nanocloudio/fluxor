@@ -111,6 +111,9 @@ pub fn composed_json(g: &graph::ComposedGraph<'_>) -> Map<String, Value> {
             if m.pre_pass {
                 v.insert("pre_pass".into(), json!(true));
             }
+            if m.host_provider {
+                v.insert("host_provider".into(), json!(true));
+            }
             if m.step_deadline_us != 0 {
                 v.insert("step_deadline_us".into(), json!(m.step_deadline_us));
             }
@@ -164,13 +167,15 @@ fn is_lane_edge(e: &graph::EdgeRecord) -> bool {
     e.from.lane_target().is_some() || e.to.lane_target().is_some()
 }
 
-pub fn module_entries(data: &[u8]) -> Result<Vec<(u32, &[u8])>> {
+/// The node graph's module records of a built config: `(name hash, a host
+/// provider realises it, params)`.
+pub fn module_entries(data: &[u8]) -> Result<Vec<(u32, bool, &[u8])>> {
     let cfg = decode_blob(data)?;
     Ok(cfg
         .graph()
         .composed()
         .modules()
-        .map(|m| (m.name_hash, m.params))
+        .map(|m| (m.name_hash, m.host_provider, m.params))
         .collect())
 }
 
@@ -302,8 +307,9 @@ include!("builder.rs"); // ConfigBuilder + graph-config generation
 include!("manifest.rs"); // module search paths + manifest loading
 include!("validate.rs"); // presentation-group + continuity validators
 include!("placement.rs"); // members composed from another node
+include!("system_trust.rs"); // `trust = "system"` answered by a trust_store module
 include!("generate.rs"); // boot config encode, ModuleCaps, generate_config_ext
 include!("lanes.rs"); // the node graph's lanes to its lane targets
-include!("host_provider.rs"); // native modules a host provider serves, as host lanes
+include!("host_provider.rs"); // modules a host provider realises: implementation records
 include!("module_pack.rs"); // module packs and pins a param names by module
 include!("tests.rs"); // #[cfg(test)] suites

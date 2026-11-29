@@ -149,15 +149,18 @@ pub fn plan_ports(manifest: &Manifest) -> Vec<PlanPort> {
 pub struct GraphModule {
     /// Its instance name, for refusals.
     pub name: String,
-    /// FNV-1a of its type, the `.fmod` (or native module) it runs as.
+    /// FNV-1a of its type, the `.fmod` (or host-provider module) it runs as.
     pub name_hash: u32,
     pub domain: u8,
     /// It runs in its domain's pre-pass (`pre_pass` in its manifest).
     pub pre_pass: bool,
+    /// A host provider realises it (`[host_provider]`); its params carry
+    /// the implementation record.
+    pub host_provider: bool,
     pub budget: StepBudget,
     /// Its params TLV.
     pub params: Vec<u8>,
-    /// Its manifest's ports; empty for a module the node runs built in.
+    /// Its manifest's ports; empty for a host-provider module.
     pub ports: Vec<PlanPort>,
     /// It may consume from an aliased mailbox.
     pub mailbox_safe: bool,
@@ -181,6 +184,7 @@ pub struct ComposedModule {
     pub name_hash: u32,
     pub domain: u8,
     pub pre_pass: bool,
+    pub host_provider: bool,
     pub budget: StepBudget,
     pub params: Vec<u8>,
 }
@@ -205,6 +209,7 @@ impl Composition {
                 name_hash: m.name_hash,
                 domain: m.domain,
                 pre_pass: m.pre_pass,
+                host_provider: m.host_provider,
                 step_deadline_us: m.budget.deadline_us,
                 burst_us: m.budget.burst_us,
                 fault_policy: m.budget.fault_policy,
@@ -308,6 +313,7 @@ pub fn compose(
             name_hash: m.name_hash,
             domain: m.domain,
             pre_pass: m.pre_pass,
+            host_provider: m.host_provider,
             budget: m.budget,
             params: m.params.clone(),
         })
@@ -320,6 +326,7 @@ pub fn compose(
             name_hash: r.name_hash,
             domain: r.domain,
             pre_pass: r.pre_pass,
+            host_provider: r.host_provider,
             budget: StepBudget::default(),
             params,
         });

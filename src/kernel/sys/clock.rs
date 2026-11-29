@@ -54,204 +54,12 @@ pub const MIN_UNIX_US: u64 = 1_704_067_200_000_000;
 /// clocks.
 pub const STEP_TOLERANCE_MS: u64 = 500;
 
-// ── The anchor ─────────────────────────────────────────────────────────────
-
-static SEQ: AtomicU64 = AtomicU64::new(0);
-/// Unix microseconds at the anchor; 0 = never disciplined.
-static ANCHOR_UNIX_US: AtomicU64 = AtomicU64::new(0);
-static ANCHOR_MONO_US: AtomicU64 = AtomicU64::new(0);
-static ANCHOR_ERR_US: AtomicU64 = AtomicU64::new(0);
-
-/// A consistent snapshot of the anchor, or `None` if never disciplined.
-fn anchor() -> Option<(u64, u64, u64)> {
-    loop {
-        let s0 = SEQ.load(Ordering::Acquire);
-        if s0 & 1 != 0 {
-            core::hint::spin_loop();
-            continue;
-        }
-        let unix = ANCHOR_UNIX_US.load(Ordering::Acquire);
-        let mono = ANCHOR_MONO_US.load(Ordering::Acquire);
-        let err = ANCHOR_ERR_US.load(Ordering::Acquire);
-        if SEQ.load(Ordering::Acquire) == s0 {
-            return if unix == 0 {
-                None
-            } else {
-                Some((unix, mono, err))
-            };
-        }
-    }
-}
-
-/// Write the anchor: claim the sequence by moving it from an even value to
-/// the odd one after it (spinning while another core's writer holds it), run
-/// `write`, and publish the next even value. This core's interrupts stay
-/// masked throughout, so a reader in an interrupt on this core never finds
-/// the sequence odd under a writer it preempted and cannot let finish.
-fn write_anchor(write: impl FnOnce()) {
-    let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
-    let seq = loop {
-        let s = SEQ.load(Ordering::Acquire);
-        if s & 1 == 0
-            && SEQ
-                .compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            break s;
-        }
-        core::hint::spin_loop();
-    };
-    write();
-    SEQ.store(seq + 2, Ordering::Release);
-}
-
-/// Install an anchor: at monotonic `mono_us` it was `unix_us`, within
-/// `err_us`, read at monotonic `now_mono_us`. Returns 0, or `EINVAL` for an
-/// anchor that cannot be true (before [`MIN_UNIX_US`], or a monotonic instant
-/// in the future).
-pub fn discipline(unix_us: u64, mono_us: u64, err_us: u64, now_mono_us: u64) -> i32 {
-    if unix_us < MIN_UNIX_US || mono_us > now_mono_us {
-        return errno::EINVAL;
-    }
-    write_anchor(|| {
-        ANCHOR_MONO_US.store(mono_us, Ordering::Release);
-        ANCHOR_ERR_US.store(err_us, Ordering::Release);
-        ANCHOR_UNIX_US.store(unix_us, Ordering::Release);
-    });
-    0
-}
-
-/// Wall-clock milliseconds since the Unix epoch by the anchor at monotonic
-/// `now_mono_us`, or 0 if the clock was never disciplined.
-pub fn anchor_unix_millis(now_mono_us: u64) -> u64 {
-    match anchor() {
-        Some((unix, mono, _)) => (unix + now_mono_us.saturating_sub(mono)) / 1_000,
-        None => 0,
-    }
-}
-
-/// `(synchronised, max_error_us)` by the anchor at monotonic `now_mono_us`:
-/// `None` until the first anchor, when there is nothing to say about a clock
-/// the board does not have.
-pub fn anchor_status(now_mono_us: u64) -> Option<(bool, u64)> {
-    let (_, mono, err) = anchor()?;
-    let age = now_mono_us.saturating_sub(mono);
-    let max_error = err.saturating_add(age.saturating_mul(DRIFT_PPM) / 1_000_000);
-    Some((age < STALE_AFTER_US, max_error))
-}
-
-// ── The reading ────────────────────────────────────────────────────────────
-
-/// Wall-clock milliseconds since the Unix epoch, or 0 when there is no
-/// calendar clock (no host clock, and no anchor yet).
-pub fn now_unix_millis() -> u64 {
-    match hal::wall_clock() {
-        Some(wall) => wall().0,
-        None => anchor_unix_millis(hal::now_micros()),
-    }
-}
-
-/// What the kernel knows about the wall clock beyond the reading:
-/// `(synchronised, max_error_us)`, or `None` when it cannot tell. A nonzero
-/// reading from a clock nobody synchronised looks exactly like a good one,
-/// so this is what decides whether the kernel vouches for it.
-pub fn sync_status() -> Option<(bool, u64)> {
-    match hal::wall_clock() {
-        Some(wall) => wall().1,
-        None => anchor_status(hal::now_micros()),
-    }
-}
-
-/// `timer::DISCIPLINE`: anchor the wall clock. A platform whose host keeps
-/// the calendar clock answers `ENOSYS`: an anchor there would be a second
-/// clock nobody reads.
-pub fn discipline_now(unix_us: u64, mono_us: u64, err_us: u64) -> i32 {
-    if hal::wall_clock().is_some() {
-        return errno::ENOSYS;
-    }
-    let rc = discipline(unix_us, mono_us, err_us, hal::now_micros());
-    if rc == 0 {
-        crate::info!(
-            "[time] anchored unix_ms={} err_us={}",
-            unix_us / 1_000,
-            err_us
-        );
-    }
-    rc
-}
-
-/// The `timer::TRUSTED_UNIX` record: what time it is, and what the kernel can
-/// honestly claim about it.
-///
-/// Three distinguishable answers, and the distinctions are the point: the
-/// kernel cannot tell (`RTC`, untrusted); it can tell and the clock is not
-/// synchronised (`RTC`, untrusted, no weaker than the first: the same reading
-/// with better reporting); it can tell and the clock is synchronised
-/// (`NETWORK_SYNC`, `SYNCHRONIZED | TRUSTED`, with the error bound rounded up
-/// to milliseconds). `TRUSTED` is set only in the third case: a consumer
-/// reads it to decide whether a validity window means anything, and a
-/// missing flag denies.
-pub fn trusted_unix_record() -> [u8; crate::abi::kernel_abi::trusted_time::LEN] {
-    use crate::abi::kernel_abi::trusted_time as tt;
-    let unix_ms = now_unix_millis();
-    let monotonic_us = hal::now_micros();
-    let sync = sync_status();
-    let (source_class, flags, uncertainty_ms) = if unix_ms == 0 {
-        (tt::source::UNAVAILABLE, 0u8, u32::MAX)
-    } else {
-        match sync {
-            Some((true, max_error_us)) => {
-                let ms = u32::try_from(max_error_us.div_ceil(1_000)).unwrap_or(u32::MAX);
-                (
-                    tt::source::NETWORK_SYNC,
-                    tt::flags::SYNCHRONIZED | tt::flags::TRUSTED,
-                    // Never narrower than the millisecond the clock is read at.
-                    ms.max(1),
-                )
-            }
-            _ => (tt::source::RTC, 0u8, 1u32),
-        }
-    };
-
-    let obs = observe(unix_ms, monotonic_us, sync.map(|(s, _)| s), uncertainty_ms);
-    let flags = if obs.rollback_suspect {
-        flags | tt::flags::ROLLBACK_SUSPECT
-    } else {
-        flags
-    };
-
-    let mut rec = [0u8; tt::LEN];
-    rec[tt::OFF_UNIX_SECONDS..tt::OFF_UNIX_SECONDS + 8]
-        .copy_from_slice(&(unix_ms / 1000).to_le_bytes());
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "sub-second remainder, always < 1e9"
-    )]
-    rec[tt::OFF_UNIX_NANOS..tt::OFF_UNIX_NANOS + 4]
-        .copy_from_slice(&(((unix_ms % 1000) * 1_000_000) as u32).to_le_bytes());
-    rec[tt::OFF_UNCERTAINTY_MS..tt::OFF_UNCERTAINTY_MS + 4]
-        .copy_from_slice(&uncertainty_ms.to_le_bytes());
-    rec[tt::OFF_MONOTONIC_US..tt::OFF_MONOTONIC_US + 8]
-        .copy_from_slice(&monotonic_us.to_le_bytes());
-    rec[tt::OFF_SOURCE_EPOCH..tt::OFF_SOURCE_EPOCH + 8].copy_from_slice(&obs.epoch.to_le_bytes());
-    rec[tt::OFF_SOURCE_CLASS] = source_class;
-    rec[tt::OFF_FLAGS] = flags;
-    rec
-}
-
 // ── The observation ledger ─────────────────────────────────────────────────
 
 /// Synchronisation state as last observed.
 const SYNC_UNKNOWN: u8 = 0;
 const SYNC_NO: u8 = 1;
 const SYNC_YES: u8 = 2;
-
-static EPOCH: AtomicU64 = AtomicU64::new(0);
-static ROLLBACK_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
-static LAST_UNIX_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_MONO_US: AtomicU64 = AtomicU64::new(0);
-static LAST_SYNC: AtomicU8 = AtomicU8::new(SYNC_UNKNOWN);
-static PRIMED: AtomicU8 = AtomicU8::new(0);
 
 /// What one observation concluded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,85 +70,314 @@ pub struct Observation {
     pub rollback_suspect: bool,
 }
 
-/// Record a reading and return the epoch it belongs to.
-///
-/// `unix_ms` is the wall clock (0 = none), `mono_us` the monotonic counter
-/// read at the same instant, `synced` the synchronisation answer (`None` =
-/// cannot tell), `uncertainty_ms` the half-width the reading is honest
-/// within.
-pub fn observe(
-    unix_ms: u64,
-    mono_us: u64,
-    synced: Option<bool>,
-    uncertainty_ms: u32,
-) -> Observation {
-    let sync_now = match synced {
-        Some(true) => SYNC_YES,
-        Some(false) => SYNC_NO,
-        None => SYNC_UNKNOWN,
-    };
+/// A wall clock: its anchor and its observation ledger. The kernel's is
+/// [`CLOCK`], which the free functions of this module read and discipline.
+pub struct Clock {
+    seq: AtomicU64,
+    /// Unix microseconds at the anchor; 0 = never disciplined.
+    anchor_unix_us: AtomicU64,
+    anchor_mono_us: AtomicU64,
+    anchor_err_us: AtomicU64,
+    epoch: AtomicU64,
+    rollback_epoch: AtomicU64,
+    last_unix_ms: AtomicU64,
+    last_mono_us: AtomicU64,
+    last_sync: AtomicU8,
+    primed: AtomicU8,
+}
 
-    if PRIMED.swap(1, Ordering::Relaxed) == 0 {
-        LAST_UNIX_MS.store(unix_ms, Ordering::Relaxed);
-        LAST_MONO_US.store(mono_us, Ordering::Relaxed);
-        LAST_SYNC.store(sync_now, Ordering::Relaxed);
-        return Observation {
-            epoch: EPOCH.load(Ordering::Relaxed),
-            rollback_suspect: false,
-        };
-    }
+/// The kernel's wall clock.
+pub static CLOCK: Clock = Clock::new();
 
-    let last_unix = LAST_UNIX_MS.swap(unix_ms, Ordering::Relaxed);
-    let last_mono = LAST_MONO_US.swap(mono_us, Ordering::Relaxed);
-    let last_sync = LAST_SYNC.swap(sync_now, Ordering::Relaxed);
-
-    // A source that came up or went away is a different clock, whatever the
-    // reading says. "Cannot tell" is not a state change from "no".
-    let mut advance = (last_sync == SYNC_YES) != (sync_now == SYNC_YES);
-    let mut rollback = false;
-
-    // Both readings carry a clock: compare the wall-clock delta against the
-    // monotonic delta, with the drift the oscillator admits over it.
-    if unix_ms != 0 && last_unix != 0 {
-        let elapsed_us = mono_us.saturating_sub(last_mono);
-        let elapsed_ms = elapsed_us / 1_000;
-        let drift_ms = elapsed_us.saturating_mul(DRIFT_PPM) / 1_000_000_000;
-        let tolerance = STEP_TOLERANCE_MS
-            .saturating_add(u64::from(uncertainty_ms))
-            .saturating_add(drift_ms);
-        let expected = last_unix.saturating_add(elapsed_ms);
-        if unix_ms.saturating_add(tolerance) < expected {
-            advance = true;
-            rollback = true;
-        } else if unix_ms > expected.saturating_add(tolerance) {
-            advance = true;
-        }
-    }
-
-    let epoch = if advance {
-        EPOCH.fetch_add(1, Ordering::Relaxed) + 1
-    } else {
-        EPOCH.load(Ordering::Relaxed)
-    };
-    if rollback {
-        ROLLBACK_EPOCH.store(epoch, Ordering::Relaxed);
-    }
-    Observation {
-        epoch,
-        rollback_suspect: ROLLBACK_EPOCH.load(Ordering::Relaxed) == epoch,
+impl Default for Clock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Forget the anchor and every recorded reading, so the next anchor and the
-/// next [`observe`] start afresh at epoch 0: a host process running clock
-/// scenarios one after another.
-#[cfg(feature = "host-linux")]
-pub fn reset() {
-    write_anchor(|| ANCHOR_UNIX_US.store(0, Ordering::Release));
-    PRIMED.store(0, Ordering::Relaxed);
-    EPOCH.store(0, Ordering::Relaxed);
-    ROLLBACK_EPOCH.store(u64::MAX, Ordering::Relaxed);
-    LAST_UNIX_MS.store(0, Ordering::Relaxed);
-    LAST_MONO_US.store(0, Ordering::Relaxed);
-    LAST_SYNC.store(SYNC_UNKNOWN, Ordering::Relaxed);
+impl Clock {
+    /// A clock never disciplined and never observed: epoch 0.
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            anchor_unix_us: AtomicU64::new(0),
+            anchor_mono_us: AtomicU64::new(0),
+            anchor_err_us: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            rollback_epoch: AtomicU64::new(u64::MAX),
+            last_unix_ms: AtomicU64::new(0),
+            last_mono_us: AtomicU64::new(0),
+            last_sync: AtomicU8::new(SYNC_UNKNOWN),
+            primed: AtomicU8::new(0),
+        }
+    }
+
+    /// A consistent snapshot of the anchor, or `None` if never disciplined.
+    fn anchor(&self) -> Option<(u64, u64, u64)> {
+        loop {
+            let s0 = self.seq.load(Ordering::Acquire);
+            if s0 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let unix = self.anchor_unix_us.load(Ordering::Acquire);
+            let mono = self.anchor_mono_us.load(Ordering::Acquire);
+            let err = self.anchor_err_us.load(Ordering::Acquire);
+            if self.seq.load(Ordering::Acquire) == s0 {
+                return if unix == 0 {
+                    None
+                } else {
+                    Some((unix, mono, err))
+                };
+            }
+        }
+    }
+
+    /// Write the anchor: claim the sequence by moving it from an even value to
+    /// the odd one after it (spinning while another core's writer holds it), run
+    /// `write`, and publish the next even value. This core's interrupts stay
+    /// masked throughout, so a reader in an interrupt on this core never finds
+    /// the sequence odd under a writer it preempted and cannot let finish.
+    fn write_anchor(&self, write: impl FnOnce()) {
+        let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
+        let seq = loop {
+            let s = self.seq.load(Ordering::Acquire);
+            if s & 1 == 0
+                && self
+                    .seq
+                    .compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                break s;
+            }
+            core::hint::spin_loop();
+        };
+        write();
+        self.seq.store(seq + 2, Ordering::Release);
+    }
+
+    /// Install an anchor: at monotonic `mono_us` it was `unix_us`, within
+    /// `err_us`, read at monotonic `now_mono_us`. Returns 0, or `EINVAL` for an
+    /// anchor that cannot be true (before [`MIN_UNIX_US`], or a monotonic instant
+    /// in the future).
+    pub fn discipline(&self, unix_us: u64, mono_us: u64, err_us: u64, now_mono_us: u64) -> i32 {
+        if unix_us < MIN_UNIX_US || mono_us > now_mono_us {
+            return errno::EINVAL;
+        }
+        self.write_anchor(|| {
+            self.anchor_mono_us.store(mono_us, Ordering::Release);
+            self.anchor_err_us.store(err_us, Ordering::Release);
+            self.anchor_unix_us.store(unix_us, Ordering::Release);
+        });
+        0
+    }
+
+    /// Wall-clock milliseconds since the Unix epoch by the anchor at monotonic
+    /// `now_mono_us`, or 0 if the clock was never disciplined.
+    pub fn anchor_unix_millis(&self, now_mono_us: u64) -> u64 {
+        match self.anchor() {
+            Some((unix, mono, _)) => (unix + now_mono_us.saturating_sub(mono)) / 1_000,
+            None => 0,
+        }
+    }
+
+    /// `(synchronised, max_error_us)` by the anchor at monotonic `now_mono_us`:
+    /// `None` until the first anchor, when there is nothing to say about a clock
+    /// the board does not have.
+    pub fn anchor_status(&self, now_mono_us: u64) -> Option<(bool, u64)> {
+        let (_, mono, err) = self.anchor()?;
+        let age = now_mono_us.saturating_sub(mono);
+        let max_error = err.saturating_add(age.saturating_mul(DRIFT_PPM) / 1_000_000);
+        Some((age < STALE_AFTER_US, max_error))
+    }
+
+    // ── The reading ────────────────────────────────────────────────────────────
+
+    /// Wall-clock milliseconds since the Unix epoch, or 0 when there is no
+    /// calendar clock (no host clock, and no anchor yet).
+    pub fn now_unix_millis(&self) -> u64 {
+        match hal::wall_clock() {
+            Some(wall) => wall().0,
+            None => self.anchor_unix_millis(hal::now_micros()),
+        }
+    }
+
+    /// What the kernel knows about the wall clock beyond the reading:
+    /// `(synchronised, max_error_us)`, or `None` when it cannot tell. A nonzero
+    /// reading from a clock nobody synchronised looks exactly like a good one,
+    /// so this is what decides whether the kernel vouches for it.
+    pub fn sync_status(&self) -> Option<(bool, u64)> {
+        match hal::wall_clock() {
+            Some(wall) => wall().1,
+            None => self.anchor_status(hal::now_micros()),
+        }
+    }
+
+    /// `timer::DISCIPLINE`: anchor the wall clock. A platform whose host keeps
+    /// the calendar clock answers `ENOSYS`: an anchor there would be a second
+    /// clock nobody reads.
+    pub fn discipline_now(&self, unix_us: u64, mono_us: u64, err_us: u64) -> i32 {
+        if hal::wall_clock().is_some() {
+            return errno::ENOSYS;
+        }
+        let rc = self.discipline(unix_us, mono_us, err_us, hal::now_micros());
+        if rc == 0 {
+            crate::info!(
+                "[time] anchored unix_ms={} err_us={}",
+                unix_us / 1_000,
+                err_us
+            );
+        }
+        rc
+    }
+
+    /// The `timer::TRUSTED_UNIX` record: what time it is, and what the kernel can
+    /// honestly claim about it.
+    ///
+    /// Three distinguishable answers, and the distinctions are the point: the
+    /// kernel cannot tell (`RTC`, untrusted); it can tell and the clock is not
+    /// synchronised (`RTC`, untrusted, no weaker than the first: the same reading
+    /// with better reporting); it can tell and the clock is synchronised
+    /// (`NETWORK_SYNC`, `SYNCHRONIZED | TRUSTED`, with the error bound rounded up
+    /// to milliseconds). `TRUSTED` is set only in the third case: a consumer
+    /// reads it to decide whether a validity window means anything, and a
+    /// missing flag denies.
+    pub fn trusted_unix_record(&self) -> [u8; crate::abi::kernel_abi::trusted_time::LEN] {
+        use crate::abi::kernel_abi::trusted_time as tt;
+        let unix_ms = self.now_unix_millis();
+        let monotonic_us = hal::now_micros();
+        let sync = self.sync_status();
+        let (source_class, flags, uncertainty_ms) = if unix_ms == 0 {
+            (tt::source::UNAVAILABLE, 0u8, u32::MAX)
+        } else {
+            match sync {
+                Some((true, max_error_us)) => {
+                    let ms = u32::try_from(max_error_us.div_ceil(1_000)).unwrap_or(u32::MAX);
+                    (
+                        tt::source::NETWORK_SYNC,
+                        tt::flags::SYNCHRONIZED | tt::flags::TRUSTED,
+                        // Never narrower than the millisecond the clock is read at.
+                        ms.max(1),
+                    )
+                }
+                _ => (tt::source::RTC, 0u8, 1u32),
+            }
+        };
+
+        let obs = self.observe(unix_ms, monotonic_us, sync.map(|(s, _)| s), uncertainty_ms);
+        let flags = if obs.rollback_suspect {
+            flags | tt::flags::ROLLBACK_SUSPECT
+        } else {
+            flags
+        };
+
+        let mut rec = [0u8; tt::LEN];
+        rec[tt::OFF_UNIX_SECONDS..tt::OFF_UNIX_SECONDS + 8]
+            .copy_from_slice(&(unix_ms / 1000).to_le_bytes());
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "sub-second remainder, always < 1e9"
+        )]
+        rec[tt::OFF_UNIX_NANOS..tt::OFF_UNIX_NANOS + 4]
+            .copy_from_slice(&(((unix_ms % 1000) * 1_000_000) as u32).to_le_bytes());
+        rec[tt::OFF_UNCERTAINTY_MS..tt::OFF_UNCERTAINTY_MS + 4]
+            .copy_from_slice(&uncertainty_ms.to_le_bytes());
+        rec[tt::OFF_MONOTONIC_US..tt::OFF_MONOTONIC_US + 8]
+            .copy_from_slice(&monotonic_us.to_le_bytes());
+        rec[tt::OFF_SOURCE_EPOCH..tt::OFF_SOURCE_EPOCH + 8]
+            .copy_from_slice(&obs.epoch.to_le_bytes());
+        rec[tt::OFF_SOURCE_CLASS] = source_class;
+        rec[tt::OFF_FLAGS] = flags;
+        rec
+    }
+
+    /// Record a reading and return the epoch it belongs to.
+    ///
+    /// `unix_ms` is the wall clock (0 = none), `mono_us` the monotonic counter
+    /// read at the same instant, `synced` the synchronisation answer (`None` =
+    /// cannot tell), `uncertainty_ms` the half-width the reading is honest
+    /// within.
+    pub fn observe(
+        &self,
+        unix_ms: u64,
+        mono_us: u64,
+        synced: Option<bool>,
+        uncertainty_ms: u32,
+    ) -> Observation {
+        let sync_now = match synced {
+            Some(true) => SYNC_YES,
+            Some(false) => SYNC_NO,
+            None => SYNC_UNKNOWN,
+        };
+
+        if self.primed.swap(1, Ordering::Relaxed) == 0 {
+            self.last_unix_ms.store(unix_ms, Ordering::Relaxed);
+            self.last_mono_us.store(mono_us, Ordering::Relaxed);
+            self.last_sync.store(sync_now, Ordering::Relaxed);
+            return Observation {
+                epoch: self.epoch.load(Ordering::Relaxed),
+                rollback_suspect: false,
+            };
+        }
+
+        let last_unix = self.last_unix_ms.swap(unix_ms, Ordering::Relaxed);
+        let last_mono = self.last_mono_us.swap(mono_us, Ordering::Relaxed);
+        let last_sync = self.last_sync.swap(sync_now, Ordering::Relaxed);
+
+        // A source that came up or went away is a different clock, whatever the
+        // reading says. "Cannot tell" is not a state change from "no".
+        let mut advance = (last_sync == SYNC_YES) != (sync_now == SYNC_YES);
+        let mut rollback = false;
+
+        // Both readings carry a clock: compare the wall-clock delta against the
+        // monotonic delta, with the drift the oscillator admits over it.
+        if unix_ms != 0 && last_unix != 0 {
+            let elapsed_us = mono_us.saturating_sub(last_mono);
+            let elapsed_ms = elapsed_us / 1_000;
+            let drift_ms = elapsed_us.saturating_mul(DRIFT_PPM) / 1_000_000_000;
+            let tolerance = STEP_TOLERANCE_MS
+                .saturating_add(u64::from(uncertainty_ms))
+                .saturating_add(drift_ms);
+            let expected = last_unix.saturating_add(elapsed_ms);
+            if unix_ms.saturating_add(tolerance) < expected {
+                advance = true;
+                rollback = true;
+            } else if unix_ms > expected.saturating_add(tolerance) {
+                advance = true;
+            }
+        }
+
+        let epoch = if advance {
+            self.epoch.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            self.epoch.load(Ordering::Relaxed)
+        };
+        if rollback {
+            self.rollback_epoch.store(epoch, Ordering::Relaxed);
+        }
+        Observation {
+            epoch,
+            rollback_suspect: self.rollback_epoch.load(Ordering::Relaxed) == epoch,
+        }
+    }
+}
+
+/// [`Clock::now_unix_millis`] of the kernel's clock.
+pub fn now_unix_millis() -> u64 {
+    CLOCK.now_unix_millis()
+}
+
+/// [`Clock::sync_status`] of the kernel's clock.
+pub fn sync_status() -> Option<(bool, u64)> {
+    CLOCK.sync_status()
+}
+
+/// [`Clock::discipline_now`] on the kernel's clock.
+pub fn discipline_now(unix_us: u64, mono_us: u64, err_us: u64) -> i32 {
+    CLOCK.discipline_now(unix_us, mono_us, err_us)
+}
+
+/// [`Clock::trusted_unix_record`] of the kernel's clock.
+pub fn trusted_unix_record() -> [u8; crate::abi::kernel_abi::trusted_time::LEN] {
+    CLOCK.trusted_unix_record()
 }

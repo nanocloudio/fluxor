@@ -24,7 +24,6 @@ mod abi_registry;
 mod add_subgraph;
 mod agent_cli;
 mod asset_bank;
-mod native_params;
 // The binary reaches for the decode half only (PEM trust anchors); the lib
 // uses both. One source, two crates, so the unused half is dead here and
 // not there.
@@ -215,6 +214,7 @@ fn main() {
             params_file,
             ca,
             module_root,
+            runtime_flags,
             args,
         } => (|| {
             // `-` reads the config from stdin into a scratch file, so a
@@ -268,6 +268,7 @@ fn main() {
                         ca,
                         module_root,
                         params,
+                        runtime_flags,
                         args,
                     },
                     verbose,

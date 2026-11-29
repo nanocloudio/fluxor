@@ -20,19 +20,20 @@
 //! tools test fails if a kernel capacity constant reappears in the SDK or in
 //! module source.
 //!
-//! One profile per kernel platform, selected by the platform feature:
-//! `host-linux`, `chip-bcm2712`, `host-uefi`, `host-wasm` and `rp`. Linux,
-//! bcm2712 and uefi are separate profiles even where their values agree, so a
-//! hosted Linux kernel is not bound to what a Pi 5's linker regions can hold,
-//! nor a board or a cloud instance to what a Linux host can map.
+//! One profile per kind of kernel: `process` (a process of a host operating
+//! system, the target TOML's `[kernel] process`), and per platform
+//! `chip-bcm2712`, `host-uefi`, `host-wasm` and `rp`. The process, bcm2712 and
+//! uefi profiles are separate even where their values agree, so a kernel that
+//! is a host's process is not bound to what a Pi 5's linker regions can hold,
+//! nor a board or a cloud instance to what a host process can map.
 //!
 //! The composer reads these profiles as data (`tools/src/capacity.rs` embeds
 //! this file) and runs the kernel's boot plan with them, so a value changed
 //! here reaches it with a tools rebuild. Raising one means editing the limit
 //! register row in the same change — and no ABI epoch.
 
-#[cfg(feature = "host-linux")]
-pub use self::profile_linux::*;
+#[cfg(fluxor_process)]
+pub use self::profile_process::*;
 
 #[cfg(feature = "chip-bcm2712")]
 pub use self::profile_bcm2712::*;
@@ -46,13 +47,16 @@ pub use self::profile_wasm::*;
 #[cfg(feature = "rp")]
 pub use self::profile_rp::*;
 
-// ── Linux host ─────────────────────────────────────────────────────────────
+// ── A process of a host ────────────────────────────────────────────────────
 //
-// A hosted kernel on any Linux machine. Its figures match the bcm2712 profile's
-// and are stated separately so they follow the host rather than the board.
+// A kernel that runs as a process of a host operating system, on any machine
+// (`[kernel] process` in its target TOML, whose arena sizes it takes). Its
+// figures match the bcm2712 profile's and are stated separately so they
+// follow the host rather than the board. The pools of the host-process
+// backend (sandboxes, terminal sessions) are the process platform's.
 
-#[cfg(feature = "host-linux")]
-mod profile_linux {
+#[cfg(fluxor_process)]
+mod profile_process {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
@@ -141,7 +145,7 @@ mod profile_linux {
 // ── BCM2712 bare metal (Raspberry Pi 5, QEMU virt) ─────────────────────────
 //
 // No heap on bare metal. The kernel's tables are sized at boot from the graph
-// (`resource_ledger::plan`), as on Linux, and carved from the DRAM zone the
+// (`resource_ledger::plan`), as on a process host, and carved from the DRAM zone the
 // device tree describes above the firmware image (`kernel::mem::zone`,
 // `platform/bcm2712/memmap.rs`); the plan places the arenas below them, the
 // module state arena the zone's remainder. Kernel `.bss` holds the DMA arenas
@@ -158,15 +162,15 @@ mod profile_bcm2712 {
     pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
     pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
     pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
-    /// The module-index RANGE (see the Linux profile), not a table size: the
+    /// The module-index RANGE (see the process profile), not a table size: the
     /// scheduler's per-module tables are sized at boot from the graph plus the
     /// module-slot reserve. A bare-metal node's control plane and image plane
     /// seat ~250 modules before any workload.
     pub const MAX_MODULES: usize = 1024;
-    /// interrupt-mode bridge slots (see the Linux profile).
+    /// interrupt-mode bridge slots (see the process profile).
     pub const MAX_BRIDGES: usize = 16;
     /// Loader sanity ceiling for a single module's code segment (see the
-    /// Linux profile).
+    /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
     /// Early-boot log ring. Not raised past 64 KiB: the whole ring is
     /// replayed in one burst when a consumer attaches, and on the Pi 5 rig a
@@ -177,7 +181,7 @@ mod profile_bcm2712 {
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
     /// Grant granularity: the 64 KiB platform quantum.
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
-    /// Segments one module heap may carve (see the Linux profile): elastic
+    /// Segments one module heap may carve (see the process profile): elastic
     /// heaps. Each carve comes from the state arena and takes memory the
     /// arena's zeroed frontier has already cleared.
     pub const HEAP_SEGMENTS: usize = 8;
@@ -193,7 +197,7 @@ mod profile_bcm2712 {
     /// long transfer.
     pub const LENDS: usize = 64;
 
-    /// Each kernel pool's DEFAULT reserve (see the Linux profile): what the
+    /// Each kernel pool's DEFAULT reserve (see the process profile): what the
     /// boot plan adds to a pool's derived size when the boot config's
     /// capacity envelope (ENVL) carries no entry for it, or its size for a
     /// pool the graph cannot derive. Every table is sized at boot from
@@ -241,12 +245,12 @@ mod profile_uefi {
     pub const BUFFER_ARENA_SIZE: usize = crate::platform::chip::BUFFER_ARENA_SIZE;
     pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
     pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
-    /// The module-index RANGE (see the Linux profile), not a table size.
+    /// The module-index RANGE (see the process profile), not a table size.
     pub const MAX_MODULES: usize = 1024;
-    /// interrupt-mode bridge slots (see the Linux profile).
+    /// interrupt-mode bridge slots (see the process profile).
     pub const MAX_BRIDGES: usize = 16;
     /// Loader sanity ceiling for a single module's code segment (see the
-    /// Linux profile).
+    /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
     /// Early-boot log ring (see the BCM2712 profile).
     pub const LOG_RING_CAPACITY: usize = 65536;
@@ -255,7 +259,7 @@ mod profile_uefi {
     pub const TELEMETRY_RING_CAPACITY: usize = super::telemetry_ring_for(MAX_MODULES);
     /// Grant granularity: the 64 KiB platform quantum.
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
-    /// Segments one module heap may carve (see the Linux profile).
+    /// Segments one module heap may carve (see the process profile).
     pub const HEAP_SEGMENTS: usize = 8;
     /// How far the state arena's zeroed frontier runs ahead (see the BCM2712
     /// profile).
@@ -267,7 +271,7 @@ mod profile_uefi {
     /// long transfer.
     pub const LENDS: usize = 64;
 
-    /// Each kernel pool's default reserve (see the Linux profile).
+    /// Each kernel pool's default reserve (see the process profile).
     pub const DEFAULT_RESERVES: &[(u16, usize)] = &[
         (res::POOL_MODULE_SLOTS, 256),
         (res::POOL_CHANNELS, 512),
@@ -292,7 +296,7 @@ mod profile_uefi {
 
 // ── wasm32 (browser, wasmtime, edge runtimes) ──────────────────────────────
 //
-// User-space-class memory but tighter budgets than Linux host — browser tabs
+// User-space-class memory but tighter budgets than a process host — browser tabs
 // are squeezed; edge runtimes have memory ceilings.
 
 #[cfg(feature = "host-wasm")]
@@ -306,13 +310,13 @@ mod profile_wasm {
     pub const ELASTIC_REGION_SIZE: usize = crate::platform::chip::ELASTIC_REGION_SIZE;
     pub const CODE_REGION_SIZE: usize = crate::platform::chip::CODE_REGION_SIZE;
     /// Loader sanity ceiling for a single module's code segment (see the
-    /// Linux profile).
+    /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
     /// 48: a multi-emulator browser graph (music + Game Boy + Spectrum
     /// chains) declares ~22 modules and the kernel inserts an internal
     /// tee/merge per fan, which 32 cannot hold.
     pub const MAX_MODULES: usize = 48;
-    /// interrupt-mode bridge slots (see the Linux profile).
+    /// interrupt-mode bridge slots (see the process profile).
     pub const MAX_BRIDGES: usize = 16;
     /// Early-boot log ring.
     pub const LOG_RING_CAPACITY: usize = 16384;
@@ -333,7 +337,7 @@ mod profile_wasm {
     pub const LENDS: usize = 16;
 
     /// Every module the loader resolves runs as its own wasm instance through
-    /// the platform's module host (`platform::wasm::module_host`), which takes
+    /// the wasm platform's module host (`module_host`), which takes
     /// two allocations from the state arena per instance: this state (its
     /// host instance handle and its scratch heap's base) and the scratch heap.
     /// The module keeps its own state and heap in its own linear memory. The
@@ -422,7 +426,7 @@ mod profile_rp {
     /// The module-index RANGE, not a table size: the module tables are sized
     /// from the plan within it. A `ModuleMask` holds one bit per index.
     pub const MAX_MODULES: usize = 32;
-    /// Interrupt-mode rings (see the Linux profile). Eight is the ISR edges
+    /// Interrupt-mode rings (see the process profile). Eight is the ISR edges
     /// a graph of this size has, ~2 KiB each from the kernel pool when the
     /// graph has them.
     pub const MAX_BRIDGES: usize = 8;
@@ -449,7 +453,7 @@ mod profile_rp {
     /// long transfer.
     pub const LENDS: usize = 8;
 
-    /// Each kernel pool's DEFAULT reserve (see the Linux profile): what the
+    /// Each kernel pool's DEFAULT reserve (see the process profile): what the
     /// boot plan adds to a pool's derived size when the boot config's
     /// capacity envelope (ENVL) carries no entry for it, or its size for a
     /// pool the graph cannot derive. The derived pools' reserves are slim —
@@ -582,7 +586,7 @@ pub const PROFILE: CapacityProfile = CapacityProfile {
 };
 
 /// The static size of `pool` on this profile, `None` where the profile sizes
-/// the pool at boot (every pool on Linux, bcm2712, uefi and RP).
+/// the pool at boot (every pool on a process host, bcm2712, uefi and RP).
 pub const fn static_pool(pool: u16) -> Option<usize> {
     PROFILE.static_pool(pool)
 }

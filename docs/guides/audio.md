@@ -51,8 +51,9 @@ the target so the same graph runs on hardware DACs and the host:
 - `linux_audio` runs on the Linux host; its `mode` selects `wav` or
   `raw` file capture, `null` (drain), or live `playback` through the
   host audio device, where the sink can also act as the presentation
-  clock. Playback mode requires a `fluxor-linux` binary built with
-  the `host-playback` feature; `fluxor build` rejects it otherwise.
+  clock. Every mode is the host provider `fluxor-provider-playback`,
+  published beside `fluxor-linux`; a playback mode with no output device
+  refuses the instance.
 - `wasm_browser_audio` plays through the browser's audio output
 
 ## Timing and backpressure

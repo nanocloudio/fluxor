@@ -89,8 +89,10 @@ fn write_record_into(challenge: &[u8; 32], custody: u8, e: &mut dyn FnMut(&[u8])
     if !e(&MAGIC) || !e(&[VERSION]) {
         return false;
     }
+    // The incarnation is all zero only while the entropy source has not
+    // answered (`incarnation::get`): a record must never carry that.
     let incarnation = crate::kernel::sys::incarnation::get();
-    if !e(&incarnation) || !e(challenge) {
+    if incarnation == [0u8; 16] || !e(&incarnation) || !e(challenge) {
         return false;
     }
     // The kernel's own ABI-surface digest, over the canonical stream. Every
@@ -194,9 +196,10 @@ fn write_record_into(challenge: &[u8; 32], custody: u8, e: &mut dyn FnMut(&[u8])
 
 /// Blob digests cached per loader-table index: a blob is hashed once per
 /// loaded table, not inside every caller's step that asks for the record.
-#[cfg(any(target_arch = "aarch64", feature = "host-linux"))]
+/// 128 on a 64-bit machine, 32 on a microcontroller or a 32-bit host.
+#[cfg(target_pointer_width = "64")]
 const DIGEST_CACHE: usize = 128;
-#[cfg(not(any(target_arch = "aarch64", feature = "host-linux")))]
+#[cfg(not(target_pointer_width = "64"))]
 const DIGEST_CACHE: usize = 32;
 
 struct DigestCache {
@@ -259,6 +262,11 @@ pub fn serve_record(arg: &mut [u8], out: &mut [u8]) -> i32 {
     use crate::abi::kernel_abi::composition::{DIGEST, DIGEST_LEN};
     if arg.len() < 33 {
         return EINVAL;
+    }
+    // No incarnation yet: the entropy source has not answered, so there is
+    // no record to give; ask again.
+    if crate::kernel::sys::incarnation::get() == [0u8; 16] {
+        return crate::kernel::sys::errno::EAGAIN;
     }
     let mut challenge = [0u8; 32];
     challenge.copy_from_slice(&arg[..32]);

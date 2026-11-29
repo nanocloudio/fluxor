@@ -25,11 +25,18 @@ path = "src/bin/loopback.rs"
 # The ABI surface digest a HELLO carries, errno values, and the contracts a
 # lane serves (`key_custody`'s record sizes and content types).
 fluxor-abi = { path = "../../../crates/fluxor-abi" }
-# The channel-table vocabulary both ends state.
-fluxor-contracts = { path = "../../../contracts", default-features = false }
+# The channel-table vocabulary both ends state, and a provider's argument
+# words.
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
 # SHA-256 of a call's arg, the key a resumed call is matched on.
 fluxor-sdk = { path = "../../../crates/fluxor-sdk" }
 libc = "0.2.186"
+# A provider that logs through the `log` crate makes the lane's `log` module
+# its sink (`log::install_log`); the runtime, which links this crate, does not.
+log = { version = "0.4.29", optional = true }
+
+[features]
+log = ["dep:log"]
 
 [lints]
 workspace = true

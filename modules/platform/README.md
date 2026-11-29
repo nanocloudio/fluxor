@@ -1,8 +1,9 @@
 # Platform-layer modules
 
-The native modules of the Linux and wasm hosts. Their implementations are
-compiled into the kernel (`src/platform/<p>/`, manifest `builtin = true`);
-the `manifest.toml` here is the declaration.
+The modules of the Linux and wasm hosts. Each is code (a `mod.rs` beside
+its manifest, built to a `.fmod`) or a host-provider module: an executable
+the host runs (`hosts/<p>/`), declared by the manifest's `[host_provider]`
+table, whose `manifest.toml` here is the whole declaration.
 
 ## Parameter tags
 

@@ -29,7 +29,7 @@ pub const ADDR_ENTRY: &str = "NetProto:tlv16:265";
 pub const ADDR_PORT: usize = 0;
 
 /// The provider's argument, as the composer writes it for a graph's
-/// `linux_net`. Space-separated `key=value`:
+/// `linux_net` (`fluxor_contracts::provider_args` words):
 ///
 /// - `max_conns`, `write_buf_kib`, `listen_backlog`: the socket engine's
 ///   sizes (its defaults when absent);
@@ -46,10 +46,8 @@ impl Args {
     pub fn parse(text: &str) -> Result<Args, String> {
         let mut cfg = Config::default();
         let mut contracts = CONTRACTS.to_vec();
-        for word in text.split_whitespace() {
-            let (k, v) = word
-                .split_once('=')
-                .ok_or_else(|| format!("`{word}` is not key=value"))?;
+        for (k, v) in fluxor_contracts::provider_args::parse(text)? {
+            let (k, v) = (k.as_str(), v.as_str());
             let num = |v: &str| {
                 v.parse::<u32>()
                     .map_err(|_| format!("`{k}` is not a number: {v:?}"))
@@ -72,6 +70,9 @@ impl Args {
                 "max_conns" => cfg.max_conns = num(v)? as usize,
                 "write_buf_kib" => cfg.write_buf_max = num(v)? as usize * 1024,
                 "listen_backlog" => cfg.listen_backlog = num(v)?.min(i32::MAX as u32) as i32,
+                // Which of its ports the graph wired: the address-control
+                // pair is served whether or not it is.
+                "wired" => {}
                 _ => return Err(format!("unknown argument `{k}`")),
             }
         }
@@ -103,7 +104,7 @@ pub fn lane_identity<'a>(contracts: &'a [u16], ports: &'a str) -> LaneIdentity<'
     LaneIdentity {
         contracts,
         ports,
-        requires_caps: &[],
+        requires: 0,
         wants: wants::OWNERS | wants::LANES,
     }
 }
@@ -125,7 +126,7 @@ impl Net {
     pub fn new(args: &Args) -> Result<Net, String> {
         Ok(Net {
             sockets: Some(Sockets::new(&args.sockets)?),
-            report: crate::endpoints::Report::from_env(),
+            report: crate::endpoints::Report::from_settings(),
             ..Net::default()
         })
     }

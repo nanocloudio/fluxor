@@ -524,7 +524,7 @@ pub fn note_zeroed(bytes: usize) {
 }
 
 /// `heap_zero_step_bytes` for one module: bytes the state arena zeroed while
-/// its step ran. Zero on Linux, where freed memory is returned to zero when it
+/// its step ran. Zero on a process host, where freed memory is returned to zero when it
 /// is freed and nothing is zeroed on allocation.
 pub fn heap_zero_step_bytes(module_idx: usize) -> u64 {
     // SAFETY: a word read of the module's heap record.
@@ -639,7 +639,7 @@ impl ModuleHeap {
     /// Returns its index.
     fn grow(&mut self, aligned_size: usize) -> Option<usize> {
         let size = self.next_segment(aligned_size)?;
-        // The state arena hands out zeroed memory; on Linux it zeroed it when
+        // The state arena hands out zeroed memory; on a process host it zeroed it when
         // it was freed, so a step that grows its heap zeroes nothing.
         let base = crate::kernel::mem::arena::STATE
             .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)?;
@@ -1070,11 +1070,8 @@ impl HeapSlot {
 /// (`size_module_tables`, `grow_module_tables`), so it holds exactly the
 /// module slots they hold. Every access goes through [`heap_at`], which
 /// refuses an index past the committed slots.
-static MODULE_HEAPS: crate::kernel::exec::scheduler::ModTable<HeapSlot> = crate::boot_table!(
-    crate::kernel::exec::scheduler::MAX_MODULES,
-    HeapSlot::new(),
-    crate::abi::contracts::resource::POOL_MODULE_SLOTS
-);
+static MODULE_HEAPS: crate::kernel::exec::scheduler::ModTable<HeapSlot> =
+    crate::boot_table!(crate::kernel::exec::scheduler::MAX_MODULES, HeapSlot::new());
 
 /// Module `idx`'s heap record, or `None` for an index past the module slots
 /// the table has committed: no heap exists for a slot that does not.

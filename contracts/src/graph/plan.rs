@@ -157,6 +157,7 @@ impl Fan {
             name_hash: self.name_hash(),
             domain: self.domain,
             pre_pass: false,
+            host_provider: false,
             step_deadline_us: 0,
             burst_us: 0,
             fault_policy: FaultPolicy::Skip,

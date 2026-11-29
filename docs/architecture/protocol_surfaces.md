@@ -406,7 +406,7 @@ A composition of this class takes the shape: on a Pi 5 the `tls` module is
 the anchor — it owns the secure attachment the client sees — over the `ip`
 module's TCP, with the session directory and the fence agent declared as
 members placed on a second node. The fence agent is the reference
-out-of-band provider (`modules/fixtures/fence_agent/`): it answers the same
+out-of-band provider (the `fence_agent` module): it answers the same
 address-control verbs as `ip` (`network.md` §Emission Control), and its cut
 is a command run on that node — at the reference bench, the smart plug the
 board is wired to. A cut host keeps running on what its supply holds, so

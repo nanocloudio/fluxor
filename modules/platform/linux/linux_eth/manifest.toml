@@ -1,11 +1,5 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
-
 # A Linux network interface as an Ethernet frame driver: the hosted runtime's
 # counterpart of `virtio_net`, so `ip` (and everything over it — `tls`, the
 # continuity surfaces) runs its own TCP/IP stack on Linux instead of
@@ -14,8 +8,27 @@ state_bytes_64 = 1
 #
 # `packet`: an AF_PACKET socket bound to an existing interface (a veth end
 # with no address, in a network namespace the runtime owns — CAP_NET_RAW
-# there); the stack takes the interface's MAC. `tap`: a persistent TAP opened
-# by name (access to /dev/net/tun); the stack's MAC is derived from the name.
+# there, which the runtime keeps for this provider alone); the stack takes the
+# interface's MAC. `tap`: a persistent TAP opened by name, one the runtime's
+# user may attach (`ip tuntap add … user`); the stack's MAC is derived from
+# the name. An interface that cannot be opened is reported and carries no
+# frames. A received frame the lane has no room for is dropped and counted,
+# as a NIC drops on a full ring; a record holding no frame (length zero or
+# past 1518 bytes) is refused and counted.
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-eth`, both ports one
+# lane channel, the params below the provider's argument.
+[host_provider]
+runtime = "fluxor-provider-eth"
+channels = [{ input = "frames_tx", output = "frames_rx", entry = "EthernetFrame:len16@0+2:1520" }]
+args = ["ifname", "mac", "mode"]
+# A frame `ip` sends waits on the lane rather than being dropped in the
+# runtime; the provider drops what the wire refuses.
+overload = "block"
+# It opens a raw link-layer socket on its interface and nothing else
+# privileged.
+privileges = ["raw_frames"]
 
 [[ports]]
 name = "frames_rx"

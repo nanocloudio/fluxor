@@ -1,13 +1,20 @@
-// Fluxor wasm host-import shim — single source of truth for the
-// JS-side functions the wasm kernel imports from `env`. Every
-// `extern "C"` block under `src/platform/wasm/` (plus the universal
-// ones in `src/platform/wasm.rs`) corresponds to a function here.
+// Fluxor wasm host-import shim — single source of truth for the JS-side
+// functions the wasm kernel and the browser surface modules import from
+// `env`.
 //
-// The wasm kernel imports ALL host_* functions unconditionally at
-// link time — every native module is registered at boot, even when its
-// graph YAML doesn't wire it. Missing any one of them causes
-// `WebAssembly.instantiate` to throw "LinkError: import 'env.host_X'
-// is not defined", so the host page must provide the full set.
+// The kernel imports what `extern "C"` blocks under `src/platform/wasm/`
+// declare: time, log, panic, entropy, the module bridge
+// (`host_instantiate_module`, `host_invoke_module`, `host_dispatch_module`,
+// `host_destroy_module`) and its platform providers' bindings (fs, object,
+// namespace, stream clock). A missing one makes `WebAssembly.instantiate`
+// throw "LinkError: import 'env.host_X' is not defined".
+//
+// Every browser surface (`modules/platform/wasm/<name>/`) is a wasm module
+// with its own `host_*` imports: its host binding, registered below under the
+// module's name (`bindings`), or by a separately served script through
+// `FluxorHostExt.register(name, factory)`. The module bridge gives a module
+// exactly its binding, bound to the module's own memory, and refuses one
+// that imports anything else.
 //
 // Usage:
 //   <script src="/host_shims.js"></script>
@@ -20,15 +27,14 @@
 //       onCanvasFrame: (w, h) => {},             // optional
 //       onAccessibility: (m) => mirror.handle(m), // required for the mirror
 //       canvasContainer: stage,                   // required for canvas
-//       inputQueue: keyboardQueue,                // required for input
 //     });
 //     const { instance } = await WebAssembly.instantiate(bytes, imports);
 //     kernel = instance;
 //   </script>
 //
-// Coverage test in tools/tests/wasm_host_shim_coverage.rs scans this
-// file plus every `src/platform/wasm/*.rs` extern block and asserts
-// the shim mentions every imported name.
+// Coverage test in tools/tests/wasm_host_shim_coverage.rs scans the kernel's
+// and every surface module's extern blocks and asserts each import has its
+// function here.
 
 (function () {
   // ── AudioWorklet ring processor source ────────────────────────────────
@@ -116,8 +122,8 @@ class PcmRing extends AudioWorkletProcessor {
     if (++this.quantum >= this.REPORT_EVERY) {
       this.quantum = 0;
       const fill = ring ? Math.max(0, this.writeFrame - this.readFrame) : 0;
-      // consumed = readFrame = total CONTENT frames played; the main thread derives
-      // the present cursor as consumed / (inRate/60) = emulated frames played.
+      // consumed = readFrame = total CONTENT frames played: the stream clock's
+      // consumed units, at inRate.
       this.port.postMessage({ fill: fill, inRate: this.inRate, under: this.under,
         over: this.over, consumed: this.readFrame, playRate: 1 });
     }
@@ -407,7 +413,7 @@ registerProcessor('pcm-ring', PcmRing);
         ' ring=' + ringMs.toFixed(0) + 'ms dip=' + leadMin.toFixed(0) + 'ms' +
         ' under=' + underCount + '(+' + dUnder + ') over=' + overCount + '(+' + dOver + ')' +
         ' realtime=' + realtime.toFixed(2) + ' playrate=' + ringPlayRate.toFixed(2) +
-        ' cursor=' + Math.floor(consumedFrames / (rate / 60)) +
+        ' played=' + consumedFrames +
         ' peak=' + audioPeakAbs + ' ctx=' + ctxState + ' hw_rate=' + ctxRate);
       audioPeakAbs = 0;
     }
@@ -485,26 +491,27 @@ registerProcessor('pcm-ring', PcmRing);
         const us = Math.round(fill / rate * 1_000_000);
         return BigInt(us > 0 ? us : 0);
       },
-      // The master clock for the unified A/V present: emulated frames whose audio
-      // has been PLAYED = content samples consumed / (rate/60). The video present
-      // scheduler shows the frame at this index. Underflow silence does not
-      // advance consumedFrames, so video remains aligned to audio content even when
-      // the producer cannot sustain the hardware rate. -1 until audio is running.
-      frameCursor() {
-        if (!audioCtx || audioCtx.state !== 'running' || !workletNode) return -1;
+      // The master clock for the unified A/V present: `{ frames, rate }`, the
+      // content sample frames whose audio has been PLAYED and the rate they play
+      // at. Underflow silence does not advance consumedFrames, so video remains
+      // aligned to audio content even when the producer cannot sustain the
+      // hardware rate. null until audio is running.
+      played() {
+        if (!audioCtx || audioCtx.state !== 'running' || !workletNode) return null;
         const rate = ringInRate || (audioCtx.sampleRate | 0) || 44100;
-        return Math.floor(consumedFrames / (rate / 60));
+        return { frames: consumedFrames, rate };
       },
     };
   }
 
   // ── Host-extension registry ──
-  // Domain-specific host executors
-  // are NOT compiled into this shim: they ship as separately served scripts
-  // that call FluxorHostExt.register(name, factory) at load, and the generic
-  // capability entries delegate through it. factory(ctx) receives a shim-owned
-  // context object (device/backend getters, kview, log) and returns the
-  // extension's call surface. Idempotent across page + Worker load orders.
+  // The host binding of a module this shim does not carry: a separately
+  // served script calls FluxorHostExt.register(name, factory) at load, under
+  // the module's name. When a module of that name is instantiated,
+  // factory(ctx) returns its `host_*` functions; `ctx` gives them the
+  // calling module's memory (`buffer()`, `view(ptr, len)`, `str(ptr, len)`)
+  // and the page log (`log(level, msg)`). Idempotent across page + Worker
+  // load orders.
   const FluxorHostExt = globalThis.FluxorHostExt = globalThis.FluxorHostExt || {
     _factories: new Map(),
     register(name, factory) { this._factories.set(name, factory); },
@@ -538,8 +545,6 @@ registerProcessor('pcm-ring', PcmRing);
     accessibility_action: 256,
   };
   const INPUT_QUEUE_CLASSES = Object.keys(INPUT_QUEUE_CAPS);
-  // The cap of the `wasm_browser_dom_input` queue, which the page owns.
-  const DOM_INPUT_QUEUE_CAP = 1024;
 
   function inputQueueOf(win, cls) {
     const key = '__fluxor_' + cls + '_queue';
@@ -583,23 +588,13 @@ registerProcessor('pcm-ring', PcmRing);
     }
   }
 
-  // Append the page's `wasm_browser_dom_input` records to the Worker's own
-  // queue for that module, within its cap.
-  function putDomInput(queue, recs) {
-    if (!recs || !recs.length) return;
-    for (const rec of recs) queue.push(rec);
-    capQueue(queue, DOM_INPUT_QUEUE_CAP);
-  }
-
-  // Page side of the Worker bridge: post whatever the page has captured
-  // since the last call — the `wasm_browser_dom_input` queue the page owns
-  // (`domQueue`) and every class queue — as one `input` message. Returns
-  // whether a message was posted.
-  function postInputBatch(win, domQueue, post) {
-    const dom = domQueue && domQueue.length ? domQueue.splice(0) : null;
+  // Page side of the Worker bridge: post every class queue the page has
+  // captured since the last call as one `input` message. Returns whether a
+  // message was posted.
+  function postInputBatch(win, post) {
     const queues = takeInputQueues(win);
-    if (!dom && !queues) return false;
-    post({ type: 'input', dom, queues });
+    if (!queues) return false;
+    post({ type: 'input', queues });
     return true;
   }
 
@@ -810,7 +805,7 @@ registerProcessor('pcm-ring', PcmRing);
     };
   }
 
-  // ── Keyboard producer (wasm_browser_keyboard, wasm_browser_dom_input) ──
+  // ── Keyboard producer (wasm_browser_keyboard) ──
   //
   // Key records for `__fluxor_keyboard_queue`:
   //   { kind, modifiers, flags, keyCode, scanCode }
@@ -860,8 +855,8 @@ registerProcessor('pcm-ring', PcmRing);
   }
 
   // `opts.target` is where the listeners go (the window by default).
-  // `opts.onKey(keyCode, down)` sees every record as it is queued (the
-  // page feeds its `wasm_browser_dom_input` queue from it). `opts.defer`
+  // `opts.onKey(keyCode, down)` sees every record as it is queued.
+  // `opts.defer`
   // replaces the one-task post, for a caller that drives tasks itself.
   // Returns `{ key, noteText, stop }`: `key(code, down)` queues a key that
   // has no DOM event (an on-screen control); `noteText()` is the mirror
@@ -1056,7 +1051,7 @@ registerProcessor('pcm-ring', PcmRing);
   // element per node, laid over the canvas at the node's bounds, carrying
   // the node's ARIA role, states, name and description.
   //
-  // The mirror lives where the DOM is, the page. The native module checks
+  // The mirror lives where the DOM is, the page. The module checks
   // every batch in the kernel (which may step in a Worker) and hands over
   // only checked batches, as the bytes of their tree records; `applyBatch`
   // carries one out in a single synchronous pass, so the page never shows
@@ -1088,7 +1083,7 @@ registerProcessor('pcm-ring', PcmRing);
   // committed at its end. With no tree wired (`open('text')`) the mirror is
   // one text field over the surface whose edits name no node.
   //
-  // What the mirror raises goes to two input queues the native module
+  // What the mirror raises goes to two input queues the module
   // drains: `accessibility_action` ({ msg, id, arg }) and `text`
   // ({ kind, flags, target, a, b, text: Uint8Array of UTF-8 }).
 
@@ -2065,7 +2060,7 @@ registerProcessor('pcm-ring', PcmRing);
       layout();
     }
 
-    // A message from the native module, as it crosses from a Worker:
+    // A message from the module, as it crosses from a Worker:
     // `{ open: 'tree' | 'text' }` or `{ bytes: Uint8Array }`.
     function handle(m) {
       if (m.open) open(m.open);
@@ -2100,7 +2095,6 @@ registerProcessor('pcm-ring', PcmRing);
     // thread) to render the GPU present into, since a Worker has no DOM. When
     // set, the present path uses it directly instead of creating a <canvas>.
     const offscreenSurface = o.offscreenSurface || null;
-    const inputQueue = o.inputQueue || [];
     const fetchUrlOverride = o.fetchUrlOverride || null;
     // Asset bank: a Map<string, Uint8Array> of assets baked into the
     // wasm bundle via the `fluxor.assets` custom section. URLs of the
@@ -2114,23 +2108,33 @@ registerProcessor('pcm-ring', PcmRing);
     function kmem() { return new Uint8Array(getKernel().exports.memory.buffer); }
     function kview(p, l) { return new Uint8Array(getKernel().exports.memory.buffer, p, l); }
     function kstr(p, l) { return new TextDecoder().decode(kview(p, l)); }
+    // The memory of the module whose host binding is running: a module's
+    // `host_*` import reads and writes that module's own memory, and the
+    // module bridge (`host_instantiate_module`) runs each one with `caller`
+    // set to it.
+    let caller = null;
+    function cbuf() { return caller.buffer; }
+    function cview(p, l) { return new Uint8Array(cbuf(), p, l); }
+    function cstr(p, l) { return new TextDecoder().decode(cview(p, l)); }
     // Write a 24-byte StreamTime { consumed_units u64, queued u32, rate_q16 u32,
-    // t0_micros u64 } at `ptr` in kernel memory from the audio-clock `cursor`
-    // (emulated-60Hz frames played; -1 until running). Shared by the in-process and
-    // worker `host_stream_time` imports so provider_query(-1,STREAM_TIME) answers
-    // identically in both modes. rate_q16 = 60<<16 (units are emulated frames);
-    // t0_micros nonzero once started (the StreamTime "started" signal).
-    function writeStreamTime(buffer, ptr, cursor, leadUs) {
-      const started = cursor >= 0;
-      const dv = new DataView(buffer, ptr, 24);
-      dv.setBigUint64(0, started ? BigInt(cursor) : 0n, true);
+    // t0_micros u64 } at `ptr` in kernel memory from the audio clock: `played`
+    // is `{ frames, rate }` (sample frames played and their rate; null until
+    // running) and `leadUs` the audio buffered ahead of the speaker. A unit is
+    // one sample frame, as the Linux and RP audio sinks count it, so
+    // rate_q16 = rate << 16 and a consumer derives its own frame index as
+    // consumed * fps / rate. t0_micros is nonzero once started (the
+    // StreamTime "started" signal).
+    function writeStreamTime(ptr, played, leadUs) {
+      const started = !!played;
+      const dv = new DataView(getKernel().exports.memory.buffer, ptr, 24);
+      dv.setBigUint64(0, started ? BigInt(Math.floor(played.frames)) : 0n, true);
       // queued: frames of audio buffered downstream AWAITING playback (the
-      // worklet ring fill, in emulated-60Hz frame units). The A/V presenter
-      // pairs "video now" with "audio at the speaker now" as newest - queued —
-      // the live backlog IS the A/V offset, so this must be real, not 0.
+      // worklet ring fill). The A/V presenter pairs "video now" with "audio at
+      // the speaker now" as newest - queued — the live backlog IS the A/V
+      // offset, so this must be real, not 0.
       const lead = Number(leadUs || 0);
-      dv.setUint32(8, started && lead > 0 ? Math.round(lead / 16667) : 0, true);
-      dv.setUint32(12, (60 << 16) >>> 0, true);
+      dv.setUint32(8, started && lead > 0 ? Math.round(lead * played.rate / 1e6) : 0, true);
+      dv.setUint32(12, started ? ((played.rate << 16) >>> 0) : 0, true);
       dv.setBigUint64(16, started ? 1n : 0n, true);
       return started ? 1 : 0;
     }
@@ -2173,7 +2177,7 @@ registerProcessor('pcm-ring', PcmRing);
     const fetchShim = {
       host_fetch_open: (urlPtr, urlLen) => {
         try {
-          let url = kstr(urlPtr, urlLen);
+          let url = cstr(urlPtr, urlLen);
           if (fetchUrlOverride) url = fetchUrlOverride(url);
           const handle = nextFetchHandle++;
           const entry = { reader: null, queue: [], eof: false, contentLength: -3, bytes: 0, consumed: 0, writeKey: null, staged: [] };
@@ -2272,7 +2276,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (entry.queue.length === 0) return entry.eof ? -1 : 0;
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
-        kview(bufPtr, n).set(chunk.subarray(0, n));
+        cview(bufPtr, n).set(chunk.subarray(0, n));
         if (n >= chunk.length) entry.queue.shift();
         else entry.queue[0] = chunk.subarray(n);
         entry.consumed += n;
@@ -2291,7 +2295,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!entry) return -2;         // ENOENT — no such handle
         if (!entry.writeKey) return -1;
         try {
-          entry.staged.push(kview(bufPtr, len).slice());
+          entry.staged.push(cview(bufPtr, len).slice());
           return len;
         } catch (err) {
           console.error(`host_fetch_write threw: ${err.message}`);
@@ -2993,23 +2997,6 @@ registerProcessor('pcm-ring', PcmRing);
       },
     };
 
-    // ── Legacy omnibus input drain (wasm_browser_dom_input) ──────────
-    // Kept for graphs that still wire the old combined module. New
-    // graphs use the per-class modules below.
-    const inputShim = {
-      host_input_pop: (bufPtr, bufLen) => {
-        if (inputQueue.length === 0 || bufLen < 8) return 0;
-        const ev = inputQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 8);
-        view.setUint32(0, 0, true);
-        view.setUint8(4, (ev.modifiers || 0) & 0xFF);
-        view.setUint8(5, 0);
-        view.setUint8(6, ev.keyCode & 0xFF);
-        view.setUint8(7, (ev.keyCode >> 8) & 0xFF);
-        return 8;
-      },
-    };
-
     // ── Per-class input drains (capability-surface model) ────────────
     //
     // Each maps a browser-native input source to the matching wire
@@ -3036,7 +3023,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_keyboard_pop: (bufPtr, bufLen) => {
         if (keyboardQueue.length === 0 || bufLen < 8) return 0;
         const ev = keyboardQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 8);
+        const view = new DataView(cbuf(), bufPtr, 8);
         view.setUint8(0, 0x01);                  // MSG_EVENT
         view.setUint8(1, ev.kind & 0xFF);        // KIND_DOWN / KIND_UP
         view.setUint8(2, ev.modifiers & 0xFF);
@@ -3053,7 +3040,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_pointer_pop: (bufPtr, bufLen) => {
         if (pointerQueue.length === 0 || bufLen < 16) return 0;
         const ev = pointerQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 16);
+        const view = new DataView(cbuf(), bufPtr, 16);
         view.setUint8(0, 0x01);                  // MSG_EVENT
         view.setUint8(1, ev.pointerId & 0xFF);
         view.setUint8(2, ev.kind & 0xFF);
@@ -3071,20 +3058,18 @@ registerProcessor('pcm-ring', PcmRing);
       },
     };
 
-    // BUTTON capability driver — wasm equivalent of `flash_rp` on
-    // rp boards. The runtime shell pushes one-byte transitions
-    // (0x01=pressed, 0x00=released) into this queue whenever the
-    // user taps an interactive surface; the wasm kernel drains via
-    // `host_button_pop`. Downstream `gesture` does click counting +
-    // FMP mapping — same chain every other platform uses.
+    // The binding of `wasm_browser_button`, the wasm equivalent of
+    // `flash_rp` on rp boards. The runtime shell pushes one-byte transitions
+    // (0x01=pressed, 0x00=released) into this queue whenever the user taps
+    // an interactive surface; the module drains it with `host_button_pop`.
+    // Downstream `gesture` does click counting + FMP mapping — same chain
+    // every other platform uses.
     const buttonQueue = window.__fluxor_button_queue
       || (window.__fluxor_button_queue = []);
     const buttonShim = {
       host_button_pop: (bufPtr, bufLen) => {
         if (buttonQueue.length === 0 || bufLen < 1) return 0;
-        const byte = buttonQueue.shift() & 0xFF;
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 1);
-        view.setUint8(0, byte);
+        cview(bufPtr, 1)[0] = buttonQueue.shift() & 0xFF;
         return 1;
       },
     };
@@ -3095,7 +3080,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gamepad_pop: (bufPtr, bufLen) => {
         if (gamepadQueue.length === 0 || bufLen < 16) return 0;
         const ev = gamepadQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 16);
+        const view = new DataView(cbuf(), bufPtr, 16);
         view.setUint8(0, ev.kind & 0xFF);        // MSG_STATE | MSG_CONNECTION
         view.setUint8(1, 0);
         view.setUint16(2, 0, true);
@@ -3123,14 +3108,14 @@ registerProcessor('pcm-ring', PcmRing);
     // activated media/transport/gallery control:
     //   { hash: fnv1a32(action_id), value: <number> }
     // `host_action_pop` serialises it as [hash:u32 LE][value:f32 LE]
-    // (8 bytes); the native module maps the hash to an FMP verb.
+    // (8 bytes); the module passes the hash on as the FMP command type.
     const actionQueue = window.__fluxor_action_queue
       || (window.__fluxor_action_queue = []);
     const actionShim = {
       host_action_pop: (bufPtr, bufLen) => {
         if (actionQueue.length === 0 || bufLen < 8) return 0;
         const ev = actionQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 8);
+        const view = new DataView(cbuf(), bufPtr, 8);
         view.setUint32(0, (ev.hash >>> 0), true);
         view.setFloat32(4, Number(ev.value) || 0, true);
         return 8;
@@ -3154,7 +3139,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_surface_traits_pop: (bufPtr, bufLen) => {
         if (surfaceTraitsQueue.length === 0 || bufLen < 24) return 0;
         const ev = surfaceTraitsQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, 24);
+        const view = new DataView(cbuf(), bufPtr, 24);
         view.setUint8(0, 0x01);                          // MSG_TRAITS
         view.setUint8(1, ev.orientation & 0xFF);
         view.setUint8(2, ev.sizeClassW & 0xFF);
@@ -3176,7 +3161,7 @@ registerProcessor('pcm-ring', PcmRing);
 
     // ── Accessibility mirror bridge (wasm_browser_accessibility) ─────
     //
-    // The native module checks tree batches where the kernel steps; the
+    // The module checks tree batches where the kernel steps; the
     // mirror is on the page. `onAccessibility(message)` carries what the
     // module says to the mirror — `{ type: 'a11y', open: 'tree' | 'text' }`
     // once, then `{ type: 'a11y', bytes }` per applied batch — and is a
@@ -3187,7 +3172,7 @@ registerProcessor('pcm-ring', PcmRing);
     let a11yStaged = [];
     const a11yActionQueue = inputQueueOf(window, 'accessibility_action');
     const a11yTextQueue = inputQueueOf(window, 'text');
-    // A text edit as `src/platform/wasm/accessibility.rs` reads it:
+    // A text edit as `wasm_browser_accessibility` reads it:
     //   [0] kind  [1] flags  [2..4] text_len  [4..8] target
     //   [8..12] a  [12..16] b  [16..] text
     const A11Y_EDIT_TEXT = 16;
@@ -3195,7 +3180,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_a11y_open: (treeWired) => {
         onAccessibility({ type: 'a11y', open: treeWired ? 'tree' : 'text' });
       },
-      host_a11y_stage: (ptr, len) => { a11yStaged.push(kview(ptr, len).slice()); },
+      host_a11y_stage: (ptr, len) => { a11yStaged.push(cview(ptr, len).slice()); },
       host_a11y_commit: (apply) => {
         const parts = a11yStaged;
         a11yStaged = [];
@@ -3210,7 +3195,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_a11y_action_pop: (bufPtr, bufLen) => {
         if (a11yActionQueue.length === 0 || bufLen < A11Y_ACTION_SIZE) return 0;
         const ev = a11yActionQueue.shift();
-        const view = new DataView(getKernel().exports.memory.buffer, bufPtr, A11Y_ACTION_SIZE);
+        const view = new DataView(cbuf(), bufPtr, A11Y_ACTION_SIZE);
         view.setUint8(0, ev.msg & 0xFF);          // ACTION_*
         view.setUint8(1, 0);
         view.setUint16(A11Y_OFF_ACTION_LEN, A11Y_ACTION_LEN, true);
@@ -3225,14 +3210,14 @@ registerProcessor('pcm-ring', PcmRing);
           const need = A11Y_EDIT_TEXT + text.length;
           // An edit the module has no room for can never be taken.
           if (need > bufLen) continue;
-          const view = new DataView(getKernel().exports.memory.buffer, bufPtr, need);
+          const view = new DataView(cbuf(), bufPtr, need);
           view.setUint8(0, ev.kind & 0xFF);
           view.setUint8(1, ev.flags & 0xFF);
           view.setUint16(2, text.length, true);
           view.setUint32(4, ev.target >>> 0, true);
           view.setUint32(8, ev.a >>> 0, true);
           view.setUint32(12, ev.b >>> 0, true);
-          kview(bufPtr + A11Y_EDIT_TEXT, text.length).set(text);
+          cview(bufPtr + A11Y_EDIT_TEXT, text.length).set(text);
           return need;
         }
         return 0;
@@ -3246,7 +3231,7 @@ registerProcessor('pcm-ring', PcmRing);
     const wsShim = {
       host_ws_open: (urlPtr, urlLen) => {
         try {
-          let url = kstr(urlPtr, urlLen);
+          let url = cstr(urlPtr, urlLen);
           if (urlLen === 0 || url.length === 0) {
             console.warn('host_ws_open: empty URL');
             return -1;
@@ -3289,7 +3274,7 @@ registerProcessor('pcm-ring', PcmRing);
           return 0;
         }
         const bytes = new Uint8Array(
-          getKernel().exports.memory.buffer.slice(dataPtr, dataPtr + len)
+          cbuf().slice(dataPtr, dataPtr + len)
         );
         try {
           entry.socket.send(bytes);
@@ -3305,7 +3290,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!entry || entry.rxQueue.length === 0) return 0;
         const msg = entry.rxQueue[0];
         const n = Math.min(msg.length, bufLen);
-        kview(bufPtr, n).set(msg.subarray(0, n));
+        cview(bufPtr, n).set(msg.subarray(0, n));
         if (n >= msg.length) entry.rxQueue.shift();
         else entry.rxQueue[0] = msg.subarray(n);
         return n;
@@ -3337,12 +3322,12 @@ registerProcessor('pcm-ring', PcmRing);
       host_http_open: (methodPtr, methodLen, originPtr, originLen, pathPtr, pathLen,
                        headersPtr, headersLen, bodyPtr, bodyLen) => {
         try {
-          const method = kstr(methodPtr, methodLen);
-          const origin = kstr(originPtr, originLen);
-          const path = kstr(pathPtr, pathLen);
+          const method = cstr(methodPtr, methodLen);
+          const origin = cstr(originPtr, originLen);
+          const path = cstr(pathPtr, pathLen);
           const url = origin ? origin + path : path;
           const headers = new Headers();
-          for (const line of kstr(headersPtr, headersLen).split('\r\n')) {
+          for (const line of cstr(headersPtr, headersLen).split('\r\n')) {
             if (!line) continue;
             const at = line.indexOf(':');
             if (at > 0) headers.append(line.slice(0, at).trim(), line.slice(at + 1).trim());
@@ -3350,7 +3335,7 @@ registerProcessor('pcm-ring', PcmRing);
           // A GET or HEAD carries no body by definition; sending one is a
           // TypeError in every browser.
           const body = (bodyLen > 0 && method !== 'GET' && method !== 'HEAD')
-            ? kview(bodyPtr, bodyLen).slice()
+            ? cview(bodyPtr, bodyLen).slice()
             : undefined;
           const handle = nextHttpHandle++;
           const entry = { status: HTTP_PENDING, head: '', queue: [], eof: false, failed: false,
@@ -3406,7 +3391,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!entry || entry.status < 0) return HTTP_FAILED;
         const bytes = new TextEncoder().encode(entry.head);
         if (bytes.length > bufLen) return HTTP_FAILED;
-        kview(bufPtr, bytes.length).set(bytes);
+        cview(bufPtr, bytes.length).set(bytes);
         return bytes.length;
       },
       host_http_recv: (handle, bufPtr, bufLen) => {
@@ -3418,7 +3403,7 @@ registerProcessor('pcm-ring', PcmRing);
         }
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
-        kview(bufPtr, n).set(chunk.subarray(0, n));
+        cview(bufPtr, n).set(chunk.subarray(0, n));
         if (n >= chunk.length) entry.queue.shift();
         else entry.queue[0] = chunk.subarray(n);
         entry.consumed += n;
@@ -3455,8 +3440,8 @@ registerProcessor('pcm-ring', PcmRing);
     const wsLinkShim = {
       host_ws_link_open: (originPtr, originLen, pathPtr, pathLen) => {
         try {
-          const origin = kstr(originPtr, originLen);
-          const path = kstr(pathPtr, pathLen);
+          const origin = cstr(originPtr, originLen);
+          const path = cstr(pathPtr, pathLen);
           let url;
           if (origin) {
             url = origin + path;
@@ -3510,7 +3495,7 @@ registerProcessor('pcm-ring', PcmRing);
         const entry = wsLinks.get(handle);
         if (!entry || !entry.opened) return -1;
         try {
-          const bytes = kview(dataPtr, len).slice();
+          const bytes = cview(dataPtr, len).slice();
           entry.socket.send(opcode === WS_OP_TEXT ? new TextDecoder().decode(bytes) : bytes);
           return len;
         } catch (err) {
@@ -3529,7 +3514,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!entry || entry.rxQueue.length === 0) return -1;
         const msg = entry.rxQueue[0];
         const n = Math.min(bufLen, msg.data.length - msg.at);
-        if (n > 0) kview(bufPtr, n).set(msg.data.subarray(msg.at, msg.at + n));
+        if (n > 0) cview(bufPtr, n).set(msg.data.subarray(msg.at, msg.at + n));
         msg.at += n;
         if (msg.at >= msg.data.length) entry.rxQueue.shift();
         return n;
@@ -3549,20 +3534,24 @@ registerProcessor('pcm-ring', PcmRing);
     };
 
     // ── Audio sink (wasm_browser_audio) — delegates to the shared fixed-rate
-    //    scheduler (createAudioScheduler, top of file). The Worker bridge reuses
-    //    the SAME factory on the main thread so pacing never drifts between paths.
-    const audioSched = createAudioScheduler(onLog);
+    //    scheduler (createAudioScheduler, top of file), or to `o.audioOut`, an
+    //    object of the same shape (`schedule`, `ready`, `leadUs`, `played`): the
+    //    Worker's, which forwards PCM to the page's scheduler, so pacing never
+    //    drifts between paths.
+    const audioSched = o.audioOut || createAudioScheduler(onLog);
     const audioShim = {
       host_audio_play: (ptr, len, sampleRate, channels) => {
-        const i16 = new Int16Array(getKernel().exports.memory.buffer.slice(ptr, ptr + len));
+        const i16 = new Int16Array(cbuf().slice(ptr, ptr + len));
         audioSched.schedule(i16, sampleRate, channels, len);
       },
       host_audio_ready: () => audioSched.ready() ? 1 : 0,
       host_audio_lead_us: () => audioSched.leadUs(),
-      // Audio-clock StreamTime authority (24 bytes) for provider_query(-1,
-      // STREAM_TIME). Producers and presenters all read this ONE clock.
-      // consumed_units = emulated frames played (frameCursor).
-      host_stream_time: (ptr) => writeStreamTime(getKernel().exports.memory.buffer, ptr, audioSched.frameCursor(), audioSched.leadUs()),
+    };
+    // The kernel's `stream_clock` provider (stream_time.rs): the audio clock,
+    // the ONE A/V clock producers and presenters read through
+    // provider_query(-1, STREAM_TIME).
+    const streamClockShim = {
+      host_stream_time: (ptr) => writeStreamTime(ptr, audioSched.played(), audioSched.leadUs()),
     };
     // Present pacing is the app graph's job (it reads StreamTime and decides
     // when to PRESENT) — no page rAF present loop.
@@ -3619,7 +3608,7 @@ registerProcessor('pcm-ring', PcmRing);
     const terminalShim = {
       host_terminal_emit: (ptr, len) => {
         if (len <= 0) return;
-        const bytes = new Uint8Array(getKernel().exports.memory.buffer, ptr, len);
+        const bytes = new Uint8Array(cbuf(), ptr, len);
         const text = new TextDecoder('utf-8').decode(bytes);
         const surface = document.querySelector('[data-role="terminal"]');
         if (!surface) {
@@ -3636,8 +3625,8 @@ registerProcessor('pcm-ring', PcmRing);
       },
     };
 
-    const CANVAS_PRESENT_FIRST = 1; // src/platform/wasm/canvas.rs PRESENT_FIRST
-    const CANVAS_PRESENT_LAST = 2;  // src/platform/wasm/canvas.rs PRESENT_LAST
+    const CANVAS_PRESENT_FIRST = 1; // wasm_browser_canvas PRESENT_FIRST
+    const CANVAS_PRESENT_LAST = 2;  // wasm_browser_canvas PRESENT_LAST
     const canvasShim = {
       // One region of a frame: `width` x `height` pixels at (`x`, `y`) of a
       // `surfaceW` x `surfaceH` surface. The kernel has read and checked the
@@ -3656,7 +3645,7 @@ registerProcessor('pcm-ring', PcmRing);
         const bpp = format === 1 ? 4 : 2;
         const pixels = width * height;
         if (pixels === 0 || pixels * bpp !== len) return;
-        const src = kview(ptr, len);
+        const src = cview(ptr, len);
         const whole = (flags & CANVAS_PRESENT_FIRST) && (flags & CANVAS_PRESENT_LAST);
         let dst;
         if (whole) {
@@ -3721,7 +3710,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (bufLen < need) return 0;
         st.ctx.drawImage(st.video, 0, 0, CAM_DIM, CAM_DIM);
         const px = st.ctx.getImageData(0, 0, CAM_DIM, CAM_DIM).data;
-        const out = kview(bufPtr, need);
+        const out = cview(bufPtr, need);
         out[0] = CAM_DIM & 0xFF; out[1] = (CAM_DIM >> 8) & 0xFF;
         out[2] = CAM_DIM & 0xFF; out[3] = (CAM_DIM >> 8) & 0xFF;
         for (let i = 0; i < CAM_DIM * CAM_DIM; i++) {
@@ -3802,14 +3791,14 @@ registerProcessor('pcm-ring', PcmRing);
         }
         st.ctx.drawImage(st.video, 0, 0, w, h);
         const px = st.ctx.getImageData(0, 0, w, h).data;
-        const out = kview(bufPtr, w * h * 2);
+        const out = cview(bufPtr, w * h * 2);
         for (let i = 0, p = 0; i < w * h; i++, p += 2) {
           const o = i * 4;
           const v = ((px[o] >> 3) << 11) | ((px[o + 1] >> 2) << 5) | (px[o + 2] >> 3);
           out[p] = v & 0xFF;
           out[p + 1] = (v >> 8) & 0xFF;
         }
-        const extent = new DataView(getKernel().exports.memory.buffer, extentPtr, 8);
+        const extent = new DataView(cbuf(), extentPtr, 8);
         extent.setUint32(0, w, true);
         extent.setUint32(4, h, true);
         return w * h * 2;
@@ -3819,7 +3808,7 @@ registerProcessor('pcm-ring', PcmRing);
     // Result sink (wasm_browser_scan_out): stash the decoded token for the page.
     const scanOutShim = {
       host_scan_result: (ptr, len) => {
-        const bytes = kview(ptr, len).slice();
+        const bytes = cview(ptr, len).slice();
         const text = new TextDecoder().decode(bytes);
         window.__fluxor_scan_result = text;
         if (typeof window.onScanResult === 'function') { try { window.onScanResult(text); } catch (e) {} }
@@ -3830,7 +3819,7 @@ registerProcessor('pcm-ring', PcmRing);
     //
     // A job decodes encoded image bytes to a `width`×`height` RGB565 buffer
     // with createImageBitmap + OffscreenCanvas; `recv` drains it. The bytes
-    // come from the kernel (`host_image_decode_open`, the codec native module) or
+    // come from the module's memory (`host_image_decode_open`, the codec) or
     // from the object store (`host_image_decode_object`, the image_decode
     // provider), so encoded images never enter wasm memory on that path.
     const imageDecodes = new Map();
@@ -3911,7 +3900,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_image_decode_open: (encPtr, encLen, width, height) => {
         try {
           const enc = new Uint8Array(
-            getKernel().exports.memory.buffer.slice(encPtr, encPtr + encLen)
+            cbuf().slice(encPtr, encPtr + encLen)
           );
           return startImageJob(Promise.resolve(enc), width, height, 'host_image_decode_open');
         } catch (err) {
@@ -3921,7 +3910,7 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_image_decode_object: (keyPtr, keyLen, offset, length, width, height) => {
         try {
-          const key = kstr(keyPtr, keyLen);
+          const key = cstr(keyPtr, keyLen);
           const source = readObjectRange(key, Number(offset), length >>> 0);
           return startImageJob(source, width, height, 'host_image_decode_object');
         } catch (err) {
@@ -3945,7 +3934,7 @@ registerProcessor('pcm-ring', PcmRing);
         const remaining = job.buf.length - job.pos;
         if (remaining === 0) return 0;
         const n = Math.min(remaining, bufLen);
-        kview(bufPtr, n).set(job.buf.subarray(job.pos, job.pos + n));
+        cview(bufPtr, n).set(job.buf.subarray(job.pos, job.pos + n));
         job.pos += n;
         return n;
       },
@@ -3961,57 +3950,85 @@ registerProcessor('pcm-ring', PcmRing);
     // allocating in the kernel's heap and copying through. Same
     // shape as the test_harness reference shims.
     const moduleInstances = new Map();
+    // The most bytes one bridged channel read or peek stages through kernel
+    // scratch.
+    const BRIDGE_READ_MAX = 64 * 1024;
     let nextHandle = 1;
 
+    // A span the module names in its own memory: refused (null) when any of
+    // it lies outside that memory, never clamped to what is there.
+    function childSpan(mem, ptr, len) {
+      if (ptr < 0 || len < 0 || ptr + len > mem.byteLength) return null;
+      return mem.subarray(ptr, ptr + len);
+    }
+    const EFAULT = -14, ENOMEM = -12, EBADF = -9, EIO = -5, ENOSYS = -38, EBUSY = -16;
+
     const moduleShim = {
-      host_instantiate_module: (bytesPtr, bytesLen, _impPtr, _impLen) => {
+      host_instantiate_module: (bytesPtr, bytesLen, namePtr, nameLen) => {
         try {
+          const name = kstr(namePtr, nameLen);
           const bytes = new Uint8Array(
             getKernel().exports.memory.buffer.slice(bytesPtr, bytesPtr + bytesLen)
           );
           const mod = new WebAssembly.Module(bytes);
           let childInst = null;
           const childMem = () => new Uint8Array(childInst.exports.memory.buffer);
+          const ex = () => getKernel().exports;
+          // Stage `len` bytes of the module's memory at `cp` in kernel
+          // scratch: the scratch address, 0 for an empty span, or a
+          // negative errno (the span leaves the module's memory, or no
+          // scratch) — never an address the module did not fill.
           const childToKernel = (cp, len) => {
             if (!len) return 0;
-            const k = getKernel().exports.kernel_heap_alloc(len);
-            if (!k) return 0;
-            kmem().set(childMem().subarray(cp, cp + len), k);
+            const src = childSpan(childMem(), cp, len);
+            if (!src) return EFAULT;
+            const k = ex().kernel_heap_alloc(len);
+            if (!k) return ENOMEM;
+            kmem().set(src, k);
             return k;
           };
+          // Copy `len` kernel bytes back into the module's span at `cp`;
+          // false when the span leaves the module's memory.
           const kernelToChild = (kp, cp, len) => {
-            if (!len) return;
-            childMem().set(kmem().subarray(kp, kp + len), cp);
+            if (!len) return true;
+            const mem = childMem();
+            if (!childSpan(mem, cp, len)) return false;
+            mem.set(kmem().subarray(kp, kp + len), cp);
+            return true;
+          };
+          // A read into the module's span at `p`: the span is checked whole
+          // before the kernel is asked, so nothing is consumed that cannot
+          // land.
+          const readInto = (read, h, p, len) => {
+            // A read answers at most what the channel holds, so a module may
+            // ask for more than kernel scratch can stage: it is asked for at
+            // most BRIDGE_READ_MAX at a time.
+            const l = Math.min(len, BRIDGE_READ_MAX);
+            if (!childSpan(childMem(), p, l)) return EFAULT;
+            const k = ex().kernel_heap_alloc(l);
+            if (!k) return ENOMEM;
+            const n = read(h, k, l);
+            if (n > 0) kernelToChild(k, p, n);
+            ex().kernel_heap_free(k);
+            return n;
           };
           const env = {
-            channel_read: (h, p, l) => {
-              const k = getKernel().exports.kernel_heap_alloc(l);
-              if (!k) return -1;
-              const n = getKernel().exports.channel_read(h, k, l);
-              if (n > 0) kernelToChild(k, p, n);
-              getKernel().exports.kernel_heap_free(k);
-              return n;
-            },
+            channel_read: (h, p, len) => readInto(ex().channel_read, h, p, len),
             channel_write: (h, p, l) => {
               const k = childToKernel(p, l);
-              const n = getKernel().exports.channel_write(h, k, l);
-              if (k) getKernel().exports.kernel_heap_free(k);
+              if (k < 0) return k;
+              const n = ex().channel_write(h, k, l);
+              if (k) ex().kernel_heap_free(k);
               return n;
             },
-            channel_poll: (h, e) => getKernel().exports.channel_poll(h, e),
-            channel_discard: (h, l) => getKernel().exports.channel_discard(h, l),
-            channel_peek: (h, p, l) => {
-              const k = getKernel().exports.kernel_heap_alloc(l);
-              if (!k) return -1;
-              const n = getKernel().exports.channel_peek(h, k, l);
-              if (n > 0) kernelToChild(k, p, n);
-              getKernel().exports.kernel_heap_free(k);
-              return n;
-            },
+            channel_poll: (h, e) => ex().channel_poll(h, e),
+            channel_discard: (h, l) => ex().channel_discard(h, l),
+            channel_peek: (h, p, len) => readInto(ex().channel_peek, h, p, len),
             provider_open: (c, op, p, l) => {
               const k = childToKernel(p, l);
-              const r = getKernel().exports.provider_open(c, op, k, l);
-              if (k) getKernel().exports.kernel_heap_free(k);
+              if (k < 0) return k;
+              const r = ex().provider_open(c, op, k, l);
+              if (k) ex().kernel_heap_free(k);
               return r;
             },
             provider_call: (h, op, p, l, dp, dl) => {
@@ -4026,49 +4043,78 @@ registerProcessor('pcm-ring', PcmRing);
               if (op >= BUF_ACQUIRE_WRITE && op <= BUF_ACQUIRE_INPLACE) {
                 const acquire = op === BUF_ACQUIRE_WRITE || op === BUF_ACQUIRE_READ
                   || op === BUF_ACQUIRE_INPLACE;
-                if (acquire && p) childMem().fill(0, p, p + Math.min(l, ACQUIRED_SIZE));
+                if (acquire && p) {
+                  const rec = childSpan(childMem(), p, Math.min(l, ACQUIRED_SIZE));
+                  if (!rec) return EFAULT;
+                  rec.fill(0);
+                }
                 return ENOTSUP;
               }
               // The call's two spans: `arg` (a flat record) and `data` (bulk),
               // each staged through kernel scratch and copied back whole, so
               // whatever the provider answered in either reaches the module.
-              const ex = getKernel().exports;
-              const k = childToKernel(p, l);
-              const kd = childToKernel(dp, dl);
-              if ((l > 0 && !k) || (dl > 0 && !kd)) {
-                if (k) ex.kernel_heap_free(k);
-                if (kd) ex.kernel_heap_free(kd);
-                return -12; // ENOMEM
+              // Both are checked before either is staged.
+              if ((l && !childSpan(childMem(), p, l)) || (dl && !childSpan(childMem(), dp, dl))) {
+                return EFAULT;
               }
-              const r = ex.provider_call(h, op, k, l, kd, dl);
-              if (k && l > 0) kernelToChild(k, p, l);
-              if (kd && dl > 0) kernelToChild(kd, dp, dl);
-              if (k) ex.kernel_heap_free(k);
-              if (kd) ex.kernel_heap_free(kd);
+              const k = childToKernel(p, l);
+              if (k < 0) return k;
+              const kd = childToKernel(dp, dl);
+              if (kd < 0) {
+                if (k) ex().kernel_heap_free(k);
+                return kd;
+              }
+              const r = ex().provider_call(h, op, k, l, kd, dl);
+              if (l > 0) kernelToChild(k, p, l);
+              if (dl > 0) kernelToChild(kd, dp, dl);
+              if (k) ex().kernel_heap_free(k);
+              if (kd) ex().kernel_heap_free(kd);
               return r;
             },
             provider_query: (h, key, p, l) => {
-              if (l === 0 || p === 0) return getKernel().exports.provider_query(h, key, 0, 0);
-              const k = getKernel().exports.kernel_heap_alloc(l);
-              if (!k) return -1;
-              const r = getKernel().exports.provider_query(h, key, k, l);
+              if (l === 0 || p === 0) return ex().provider_query(h, key, 0, 0);
+              if (!childSpan(childMem(), p, l)) return EFAULT;
+              const k = ex().kernel_heap_alloc(l);
+              if (!k) return ENOMEM;
+              const r = ex().provider_query(h, key, k, l);
               if (r >= 0) kernelToChild(k, p, l);
-              getKernel().exports.kernel_heap_free(k);
+              ex().kernel_heap_free(k);
               return r;
             },
-            provider_close: (h) => getKernel().exports.provider_close(h),
+            provider_close: (h) => ex().provider_close(h),
           };
+          // Every other import is a host function of the binding registered
+          // under the module's name, run against the module's own memory and
+          // holding its own host handles. A module importing one its binding
+          // lacks is refused here rather than trapping at its first call.
+          const handles = handleOwner();
+          const bound = bindModule(name, { get buffer() { return childInst.exports.memory.buffer; } }, handles);
+          for (const imp of WebAssembly.Module.imports(mod)) {
+            if (imp.module === 'env' && Object.prototype.hasOwnProperty.call(env, imp.name)) continue;
+            const fn = imp.module === 'env' && imp.kind === 'function' && bound
+              && Object.prototype.hasOwnProperty.call(bound, imp.name) ? bound[imp.name] : null;
+            if (typeof fn !== 'function') {
+              onLog(4, '[error] [host] module ' + name + ' imports ' + imp.module + '.' + imp.name
+                + ', which no host binding of ' + name + ' provides');
+              return -2;
+            }
+            env[imp.name] = fn;
+          }
           childInst = new WebAssembly.Instance(mod, { env });
           const handle = nextHandle++;
-          moduleInstances.set(handle, childInst);
+          moduleInstances.set(handle, { inst: childInst, name, handles, faulted: false, dispatching: false });
           return handle;
-        } catch (_err) { return -1; }
+        } catch (err) {
+          onLog(4, '[error] [host] module instantiation failed: ' + (err && err.message || err));
+          return -1;
+        }
       },
       host_invoke_module: (handle, namePtr, nameLen, argsPtr, argsLen, retPtr, retCap) => {
-        const inst = moduleInstances.get(handle);
-        if (!inst) return -2;
+        const rec = moduleInstances.get(handle);
+        if (!rec) return -2;
+        if (rec.faulted) return -4;
         const name = kstr(namePtr, nameLen);
-        const fn = inst.exports[name];
+        const fn = rec.inst.exports[name];
         if (typeof fn !== 'function') return -3;
         const args = [];
         const argCount = (argsLen / 4) | 0;
@@ -4078,14 +4124,62 @@ registerProcessor('pcm-ring', PcmRing);
         }
         let result;
         try { result = fn.apply(null, args); }
-        catch (_err) { return -4; }
+        catch (err) {
+          rec.faulted = true;
+          onLog(4, '[error] [host] module ' + rec.name + ' trapped in ' + name + ': ' + (err && err.message || err));
+          return -4;
+        }
         if (typeof result === 'number' && retCap >= 4) {
           new DataView(getKernel().exports.memory.buffer, retPtr, 4).setInt32(0, result | 0, true);
           return 4;
         }
         return 0;
       },
-      host_destroy_module: (handle) => moduleInstances.delete(handle) ? 0 : -1,
+      // An instance ends with every host handle it holds.
+      host_destroy_module: (handle) => {
+        const rec = moduleInstances.get(handle);
+        if (!rec) return -1;
+        rec.handles.release();
+        moduleInstances.delete(handle);
+        return 0;
+      },
+
+      // A consumer's call to a contract a module provides: the call's two
+      // spans (kernel memory) are copied into the provider module's dispatch
+      // scratch, its dispatch runs on them, and both are copied back whole. A
+      // provider that traps is faulted: this call and every later one answer
+      // EIO, and the kernel keeps stepping. A call that arrives while the
+      // provider's dispatch is running (it called, through the kernel, back
+      // into itself) is EBUSY: its spans would overwrite the running call's.
+      host_dispatch_module: (handle, h, op, argPtr, argLen, dataPtr, dataLen) => {
+        const rec = moduleInstances.get(handle);
+        if (!rec) return EBADF;
+        if (rec.faulted) return EIO;
+        if (rec.dispatching) return EBUSY;
+        const ex = rec.inst.exports;
+        if (typeof ex.module_provider_dispatch_wasm !== 'function'
+          || typeof ex.module_dispatch_scratch_wasm !== 'function') return ENOSYS;
+        rec.dispatching = true;
+        try {
+          const total = argLen + dataLen;
+          const scratch = total > 0 ? ex.module_dispatch_scratch_wasm(total) : 0;
+          if (total > 0 && !scratch) return ENOMEM;
+          const child = () => new Uint8Array(ex.memory.buffer);
+          if (argLen) child().set(kview(argPtr, argLen), scratch);
+          if (dataLen) child().set(kview(dataPtr, dataLen), scratch + argLen);
+          const rc = ex.module_provider_dispatch_wasm(h, op,
+            argLen ? scratch : 0, argLen, dataLen ? scratch + argLen : 0, dataLen);
+          if (argLen) kview(argPtr, argLen).set(child().subarray(scratch, scratch + argLen));
+          if (dataLen) kview(dataPtr, dataLen).set(child().subarray(scratch + argLen, scratch + total));
+          return rc;
+        } catch (err) {
+          rec.faulted = true;
+          onLog(4, '[error] [host] provider ' + rec.name + ' trapped in dispatch: ' + (err && err.message || err));
+          return EIO;
+        } finally {
+          rec.dispatching = false;
+        }
+      },
     };
 
     // WebGPU init is asynchronous (adapter/device requests are Promises), but a
@@ -4432,7 +4526,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_raster_pipeline: (id, descPtr, descLen) => {
         if (!gpuInitialized || !gpuDevice) return -1;
         try {
-          const view = new DataView(getKernel().exports.memory.buffer, descPtr, descLen);
+          const view = new DataView(cbuf(), descPtr, descLen);
           let off = 0;
           const stride = view.getUint32(off, true); off += 4;
           const attrCount = view.getUint32(off, true); off += 4;
@@ -4457,7 +4551,7 @@ registerProcessor('pcm-ring', PcmRing);
             console.error('[webgpu] unsupported shader_format ' + shaderFormat + ' (WebGPU driver takes WGSL=0)');
             return -4;
           }
-          const wgsl = new TextDecoder().decode(kview(descPtr + off, shaderLen));
+          const wgsl = new TextDecoder().decode(cview(descPtr + off, shaderLen));
 
           const wantDepth = (flags & 1) !== 0;
           const cullBack = (flags & 2) !== 0;
@@ -4642,7 +4736,7 @@ registerProcessor('pcm-ring', PcmRing);
           return -2;
         }
         try {
-          gpuDevice.queue.writeBuffer(s.pendingVB, s.pendingCursor, kview(ptr, byteLen));
+          gpuDevice.queue.writeBuffer(s.pendingVB, s.pendingCursor, cview(ptr, byteLen));
         } catch (e) {
           // A driver error must never propagate into the kernel step loop.
           console.error('[webgpu] vertices_chunk failed: slot=' + slot + ' cursor=' + s.pendingCursor +
@@ -4667,7 +4761,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!gpuInitialized || !gpuDevice) return -1;
         try {
           const s = gpuSlot(slot);
-          const data = kview(ptr, byteLen);
+          const data = cview(ptr, byteLen);
           // Replace, never destroy(): the old buffer may be in flight.
           s.vb = gpuDevice.createBuffer({
             size: byteLen,
@@ -4687,7 +4781,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!gpuInitialized || !gpuDevice) return -1;
         try {
           const s = gpuSlot(slot);
-          const data = kview(ptr, byteLen);
+          const data = cview(ptr, byteLen);
           // Replace, never destroy(): the old buffer may be in flight.
           s.ib = gpuDevice.createBuffer({
             size: byteLen,
@@ -4728,7 +4822,7 @@ registerProcessor('pcm-ring', PcmRing);
           return -2;
         }
         try {
-          gpuDevice.queue.writeBuffer(s.pendingIB, s.pendingICursor, kview(ptr, byteLen));
+          gpuDevice.queue.writeBuffer(s.pendingIB, s.pendingICursor, cview(ptr, byteLen));
         } catch (e) {
           console.error('[webgpu] indices_chunk failed: slot=' + slot + ' — ' + e.message);
           s.pendingIB = null;
@@ -4749,7 +4843,7 @@ registerProcessor('pcm-ring', PcmRing);
         const p = gpuPipelines.get(id);
         if (!gpuInitialized || !gpuDevice || !p || !p.uniformBuffer) return -1;
         try {
-          const data = kview(ptr, Math.min(byteLen, p.uniformBuffer.size));
+          const data = cview(ptr, Math.min(byteLen, p.uniformBuffer.size));
           gpuDevice.queue.writeBuffer(p.uniformBuffer, 0, data);
           return 0;
         } catch (e) {
@@ -4873,7 +4967,7 @@ registerProcessor('pcm-ring', PcmRing);
       // Get canvas dimensions
       host_gpu_raster_get_size: (outPtr) => {
         if (!gpuCanvas) return -1;
-        const view = new DataView(getKernel().exports.memory.buffer, outPtr, 8);
+        const view = new DataView(cbuf(), outPtr, 8);
         view.setUint32(0, gpuCanvas.width, true);
         view.setUint32(4, gpuCanvas.height, true);
         return 0;
@@ -4947,7 +5041,7 @@ registerProcessor('pcm-ring', PcmRing);
         const d = gpuService.device;
         if (!d) return -1;
         const l = d.limits;
-        const dv = new DataView(getKernel().exports.memory.buffer, outPtr, 40);
+        const dv = new DataView(cbuf(), outPtr, 40);
         const align = Math.max(
           l.minStorageBufferOffsetAlignment || 256,
           l.minUniformBufferOffsetAlignment || 256);
@@ -5045,7 +5139,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!d || !b) return -1;
         // Copied out of wasm memory: `writeBuffer` must not hold a view onto
         // a heap the module can grow underneath it.
-        d.queue.writeBuffer(b, Number(offset), kview(ptr, len).slice());
+        d.queue.writeBuffer(b, Number(offset), cview(ptr, len).slice());
         return 0;
       },
 
@@ -5053,8 +5147,8 @@ registerProcessor('pcm-ring', PcmRing);
         const d = gpuService.device;
         if (!d) return -1;
         try {
-          const code = kstr(srcPtr, srcLen);
-          const entry = kstr(entryPtr, entryLen);
+          const code = cstr(srcPtr, srcLen);
+          const entry = cstr(entryPtr, entryLen);
           svcModules.set(slot >>> 0, { module: d.createShaderModule({ code }), entry });
           return 0;
         } catch (e) { console.error('[gpu.service] program', slot, e.message); return -3; }
@@ -5095,7 +5189,7 @@ registerProcessor('pcm-ring', PcmRing);
         if (!d || !m) return -1;
         const key = slot >>> 0;
         try {
-          const b = kview(statePtr, stateLen);
+          const b = cview(statePtr, stateLen);
           const dv = new DataView(b.buffer, b.byteOffset, stateLen);
           const FORMATS = {
             0: null, 1: 'rgba8unorm', 2: 'rgba8unorm-srgb', 3: 'bgra8unorm',
@@ -5171,7 +5265,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_service_submit: (ticket, listPtr, listLen) => {
         const d = gpuService.device;
         if (!d) return -1;
-        const view = kview(listPtr, listLen);
+        const view = cview(listPtr, listLen);
         const dv = new DataView(view.buffer, view.byteOffset, listLen);
         const enc = d.createCommandEncoder();
         let off = 0, pass = null;
@@ -5355,7 +5449,7 @@ registerProcessor('pcm-ring', PcmRing);
           try {
             const src = new Uint8Array(
               existing.staging.getMappedRange(0, existing.span));
-            const dst = kview(outPtr, len);
+            const dst = cview(outPtr, len);
             if (existing.rowBytes) {
               let logical = existing.logicalOffset, wrote = 0;
               while (wrote < len) {
@@ -5468,35 +5562,163 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_service_epoch: () => gpuService.epoch >>> 0,
     };
 
+    // The host binding of each module the page carries, keyed by the module's
+    // name (quoted: a name, not an import): the `host_*` functions a module of
+    // that name may import. A module whose
+    // name is registered with FluxorHostExt gets that script's binding.
+    const bindings = {
+      'wasm_browser_button': buttonShim,
+      'wasm_browser_keyboard': keyboardShim,
+      'wasm_browser_pointer': pointerShim,
+      'wasm_browser_gamepad': gamepadShim,
+      'wasm_browser_action': actionShim,
+      'wasm_browser_surface_traits': surfaceTraitsShim,
+      'wasm_browser_accessibility': accessibilityShim,
+      'wasm_browser_canvas': canvasShim,
+      'wasm_browser_camera': cameraShim,
+      'wasm_browser_display_capture': displayCaptureShim,
+      'wasm_browser_scan_out': scanOutShim,
+      'wasm_browser_terminal': terminalShim,
+      'host_browser_fetch': pick(fetchShim, ['host_fetch_open', 'host_fetch_recv', 'host_fetch_close']),
+      'wasm_browser_http': httpShim,
+      'wasm_browser_websocket': wsShim,
+      'wasm_browser_ws': wsLinkShim,
+      'wasm_browser_audio': audioShim,
+      'wasm_browser_image_codec': pick(imageShim, ['host_image_decode_open', 'host_image_decode_size',
+        'host_image_decode_recv', 'host_image_decode_close']),
+      'wasm_browser_image_decode': pick(imageShim, ['host_image_decode_object',
+        'host_image_decode_recv', 'host_image_decode_close']),
+      'wasm_browser_gpu': webgpuShim,
+      'wasm_browser_compute': gpuServiceShim,
+    };
+    function pick(shim, names) {
+      const out = {};
+      for (const name of names) out[name] = shim[name];
+      return out;
+    }
+    function bindingFor(name) {
+      if (Object.prototype.hasOwnProperty.call(bindings, name)) return bindings[name];
+      if (!FluxorHostExt.has(name)) return null;
+      return FluxorHostExt.create(name, {
+        buffer: cbuf,
+        view: cview,
+        str: cstr,
+        log: (level, msg) => onLog(level, msg),
+      });
+    }
+    // The binding of the module `name` bound to `memory` (anything with a
+    // `buffer`): each of its functions runs with `caller` set to it. `null`
+    // when no binding is registered under the name.
+    function bindModule(name, memory, owner) {
+      const binding = bindingFor(name);
+      return binding ? bindTo(binding, memory, owner || handleOwner()) : null;
+    }
+    // The kernel's memory, as a binding the kernel calls is bound to.
+    const kernelMemory = { get buffer() { return getKernel().exports.memory.buffer; } };
+
+    // Host handles belong to the binding instance that opened them. A
+    // function's role (`HANDLE_ROLES`) says whether it mints a handle of a
+    // family (`open`), names one in its first argument (`use`), or names and
+    // ends one (`close`, or `closeIf` when its own arguments say so). A
+    // handle the caller does not hold is passed on as -1, which every family
+    // answers as "no such handle", so a module never reaches another
+    // module's handles or the kernel's fs handles. Releasing an owner ends
+    // every handle it holds, through its family's release.
+    const HANDLE_ROLES = {
+      host_fetch_open: ['fetch', 'open'], host_fetch_recv: ['fetch', 'use'],
+      host_fetch_size: ['fetch', 'use'], host_fetch_write: ['fetch', 'use'],
+      host_fetch_close: ['fetch', 'close'],
+      host_ws_open: ['ws', 'open'], host_ws_send: ['ws', 'use'], host_ws_recv: ['ws', 'use'],
+      host_http_open: ['http', 'open'], host_http_status: ['http', 'use'],
+      host_http_head: ['http', 'use'], host_http_recv: ['http', 'use'],
+      host_http_close: ['http', 'close'],
+      host_ws_link_open: ['ws_link', 'open'], host_ws_link_event: ['ws_link', 'use'],
+      host_ws_link_send: ['ws_link', 'use'], host_ws_link_next: ['ws_link', 'use'],
+      host_ws_link_recv: ['ws_link', 'use'],
+      // Code 0 lets go of the link; a code starts a close the link's event
+      // reports, after which the module lets go with 0.
+      host_ws_link_close: ['ws_link', 'closeIf', (args) => !args[1]],
+      host_image_decode_open: ['image', 'open'], host_image_decode_object: ['image', 'open'],
+      host_image_decode_size: ['image', 'use'], host_image_decode_recv: ['image', 'use'],
+      host_image_decode_close: ['image', 'close'],
+    };
+    const HANDLE_RELEASE = {
+      fetch: (h) => fetchShim.host_fetch_close(h),
+      ws: (h) => {
+        const entry = wsSockets.get(h);
+        if (!entry) return;
+        try { entry.socket.close(); } catch (_) {}
+        wsSockets.delete(h);
+      },
+      http: (h) => httpShim.host_http_close(h),
+      ws_link: (h) => wsLinkShim.host_ws_link_close(h, 0),
+      image: (h) => imageShim.host_image_decode_close(h),
+    };
+    // An owner of host handles: `family:handle` keys of what it holds.
+    function handleOwner() {
+      const held = new Set();
+      return {
+        held,
+        release() {
+          for (const key of held) {
+            const at = key.indexOf(':');
+            HANDLE_RELEASE[key.slice(0, at)](Number(key.slice(at + 1)));
+          }
+          held.clear();
+        },
+      };
+    }
+    const kernelHandles = handleOwner();
+    function bindTo(binding, memory, owner) {
+      const bound = {};
+      for (const key of Object.keys(binding)) {
+        const fn = binding[key];
+        if (typeof fn !== 'function') continue;
+        const role = HANDLE_ROLES[key];
+        const run = (args) => {
+          const was = caller;
+          caller = memory;
+          try { return fn(...args); } finally { caller = was; }
+        };
+        if (!role) {
+          bound[key] = (...args) => run(args);
+          continue;
+        }
+        const [family, kind, ends] = role;
+        bound[key] = (...args) => {
+          if (kind === 'open') {
+            const h = run(args);
+            if (typeof h === 'number' && h >= 0) owner.held.add(family + ':' + h);
+            return h;
+          }
+          const name = family + ':' + args[0];
+          if (!owner.held.has(name)) args[0] = -1;
+          const r = run(args);
+          if (kind === 'close' || (kind === 'closeIf' && ends(args))) owner.held.delete(name);
+          return r;
+        };
+      }
+      return bound;
+    }
+
     return {
+      // The kernel's own imports: time, log, panic, entropy, the module
+      // bridge, and the bindings of its platform providers (`fs` over fetch,
+      // `storage.object`, `storage.namespace`, `stream_clock`), which address
+      // the kernel's memory.
       env: Object.assign(
         {},
         universal,
-        fetchShim,
+        bindTo(pick(fetchShim, ['host_fetch_open', 'host_fetch_recv', 'host_fetch_size',
+          'host_fetch_write', 'host_fetch_close']), kernelMemory, kernelHandles),
         objectShim,
         nsShim,
-        inputShim,
-        keyboardShim,
-        pointerShim,
-        buttonShim,
-        gamepadShim,
-        actionShim,
-        surfaceTraitsShim,
-        accessibilityShim,
-        wsShim,
-        httpShim,
-        wsLinkShim,
-        audioShim,
-        canvasShim,
-        cameraShim,
-        displayCaptureShim,
-        scanOutShim,
-        terminalShim,
-        imageShim,
-        moduleShim,
-        webgpuShim,
-        gpuServiceShim
+        streamClockShim,
+        moduleShim
       ),
+      // The kernel's import object is `env`; `bindModule(name, memory)` is the
+      // host binding a module of that name gets, as the module bridge binds it.
+      bindModule,
     };
   }
 
@@ -5572,7 +5794,6 @@ registerProcessor('pcm-ring', PcmRing);
   window.fluxor.pushInput = pushInput;                       // every page-side producer
   window.fluxor.postInputBatch = postInputBatch;             // page → Worker
   window.fluxor.putInputQueues = putInputQueues;             // Worker side of the same
-  window.fluxor.putDomInput = putDomInput;
   window.fluxor.surfaceGeometry = surfaceGeometry;
   window.fluxor.surfacePoint = surfacePoint;
   window.fluxor.noteSurfaceExtent = noteSurfaceExtent;

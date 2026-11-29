@@ -1275,50 +1275,40 @@ fn platform_contracts(
 /// Contracts the kernel provides on every target, whatever the platform.
 const KERNEL_CONTRACTS: &[&str] = &["channel", "timer", "event", "buffer"];
 
-/// The contracts instance `name` serves through a host provider: a
-/// built-in whose manifest declares the `serves` param (`host_lane`)
-/// registers as the provider of each registry contract that param names,
-/// and one a host provider serves (`[host_provider]`) of each its manifest
-/// names.
+/// The contracts instance `name` serves through a host provider: a module
+/// a host provider realises (`[host_provider]`) registers as the provider
+/// of each registry contract its manifest names that no other module of the
+/// graph provides ([`host_provider_serves`]).
 fn lane_served_contracts(
     config: &Value,
     name: &str,
     manifests: &HashMap<String, Manifest>,
 ) -> Vec<&'static str> {
-    let Some(m) = manifests.get(name) else {
-        return Vec::new();
-    };
-    if m.host_provider.is_some() {
-        let names: Vec<String> = config
-            .get("modules")
-            .and_then(Value::as_array)
-            .map(|l| {
-                l.iter()
-                    .filter_map(|e| {
-                        crate::module_resolver::entry_identity(e).map(|(n, _, _)| n.to_string())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        return host_provider_serves(name, &names, manifests)
-            .iter()
-            .filter_map(|c| fluxor_abi::registry::contract_id(c))
-            .filter_map(fluxor_abi::registry::contract_name)
-            .collect();
-    }
-    if !m.builtin || !m.params.iter().any(|p| p.name == "serves") {
+    if manifests
+        .get(name)
+        .is_none_or(|m| m.host_provider.is_none())
+    {
         return Vec::new();
     }
-    instance_str_param(config, name, "serves")
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter_map(fluxor_abi::registry::contract_id)
+    let names: Vec<String> = config
+        .get("modules")
+        .and_then(Value::as_array)
+        .map(|l| {
+            l.iter()
+                .filter_map(|e| {
+                    crate::module_resolver::entry_identity(e).map(|(n, _, _)| n.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    host_provider_serves(name, &names, manifests)
+        .iter()
+        .filter_map(|c| fluxor_abi::registry::contract_id(c))
         .filter_map(fluxor_abi::registry::contract_name)
         .collect()
 }
 
-/// The contracts the host provider of built-in `name` (`[host_provider]`)
+/// The contracts the host provider of module `name` (`[host_provider]`)
 /// serves in a graph of `names`: those its manifest names that no other
 /// module of the graph provides. A graph that runs a stack of its own (`ip`
 /// over a device) beside the host's sockets has that stack serve its routes

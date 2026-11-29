@@ -587,12 +587,16 @@ hygiene rule refuses it, for all four crates. A module elsewhere links the
 same crates, built from the trees `fluxor sync` stages under
 `target/fluxor/`.
 
-**Native modules** (`builtin = true` in their `manifest.toml`) are
-compiled directly into the kernel binary rather than shipped as
-`.fmod` images. Since there is no `.fmod` to embed a `define_params!`
-schema into, native modules declare their parameter schema in the manifest
-TOML under a `[[params]]` section: the same wire format (TLV) as PIC
-modules, but the schema is read off disk at config-build time.
+**A module has one of two implementation kinds.** Code: a `.fmod` the
+kernel loads. Host provider: an executable the host runs, declared by the
+manifest's `[host_provider]` table; the build writes the instance's
+implementation record (`fluxor_contracts::host_provider`: the provider, its
+binary pin, its channels and the module ports they carry, the contracts it
+serves, its argument) into its params, and the kernel hands the module to
+the host's host-provider hook instead of the loader. Since there is no
+`.fmod` to embed a `define_params!` schema into, a host-provider module
+declares its parameter schema in the manifest TOML under a `[[params]]`
+section; its params reach the provider as words of its argument.
 
 Native manifests live under `modules/platform/<platform>/<name>/`,
 with `linux/` for Linux-host APIs and `host/` for host-OS-agnostic
@@ -722,7 +726,7 @@ that answers 0 has work in flight (staged writes to commit, a lease to
 release) and is waited for until it returns `Done`. Any other answer
 means there is nothing to wait for. The process exits once every module
 it waits for has finished, or when the drain deadline passes
-(`FLUXOR_DRAIN_MS`, default 10 s). It then ends by the signal it was
+(`fluxor-linux --drain-ms`, default 10 s). It then ends by the signal it was
 sent, and a second signal from the same sender stops it at once. `fluxor
 run` and `fluxor exec` pass the signal to the runtime rather than ending
 it.

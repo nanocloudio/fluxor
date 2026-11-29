@@ -1,6 +1,6 @@
 //! The channel table: one declaration of the channels a carrier moves, the
 //! same whether the peer is another node (`remote_channel`) or a host
-//! process (`host_lane`).
+//! provider (its implementation record, `crate::host_provider`).
 //!
 //! A table is written `content_type:framing:max_record;…`, channel index =
 //! position. Each entry names the channel's content type, how its records
@@ -9,7 +9,7 @@
 //!
 //! The parser fills a caller's slice of [`Entry`]s, so each carrier keeps
 //! its own capacity and appends its own entries after the parsed ones
-//! (`remote_channel`'s exchange endpoint, `host_lane`'s per-contract call
+//! (`remote_channel`'s exchange endpoint, a host lane's per-contract call
 //! and answer channels). No allocation, and nothing here panics: a module
 //! that links it carries no panic location.
 

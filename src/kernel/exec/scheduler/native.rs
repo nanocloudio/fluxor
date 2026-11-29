@@ -1,17 +1,16 @@
-//! Native modules: modules a platform links in rather than loads, found by
-//! the name hash a composed graph names them by.
+//! Instances whose code the kernel does not load: a vtable and a state
+//! buffer drawn from the state arena like a PIC module's, charged to its
+//! owner the same way, and released through the vtable's `drop` when the
+//! slot is vacated or the graph reset ([`NativeModule`]).
 //!
-//! A platform registers each of its native modules once, from one table, at
-//! platform init and before its first graph is prepared ([`register`]).
-//! Instantiation resolves a module's name hash in the loader first and here
-//! second (`splice::instantiate_batch`). A native instance is a
-//! [`NativeModule`]: its vtable and a state buffer drawn from the state arena
-//! like a PIC module's, charged to its owner the same way, and released
-//! through the vtable's `drop` when the slot is vacated or the graph reset.
-//!
-//! A platform that cannot run PIC code in place (wasm, whose module code is a
-//! separate wasm instance) registers one vtable that instantiates every
-//! loader-resolved module ([`set_loaded_module_host`]).
+//! Three things build one. The platform's host-provider hook
+//! (`HalOps::host_provider`) builds every module a host provider realises.
+//! A platform that cannot run PIC code in place (wasm, whose module code is
+//! a separate wasm instance) sets one vtable that instantiates every
+//! loader-resolved module ([`set_loaded_module_host`]). And a program that
+//! embeds the kernel registers an instance under a name hash before its
+//! first graph is prepared ([`register`]), which instantiation resolves when
+//! the loader does not (`splice::instantiate_one`); no platform does.
 
 use crate::kernel::module::loader::{
     ModuleIsrEntryFn, ModulePipelineRefillFn, ModulePostTickFlushFn, ModuleStepFn,
@@ -21,6 +20,8 @@ use crate::kernel::module::loader::{
 pub struct NativeInit<'a> {
     /// The module's slot: its ports are wired and its owner stamped.
     pub slot: usize,
+    /// The module's type, by name hash.
+    pub name_hash: u32,
     /// Its params, as the composed graph carries them.
     pub params: &'a [u8],
     /// The module's code, when the loader resolved it and a
@@ -75,7 +76,7 @@ static mut LOADED_MODULE_HOST: Option<&'static NativeVtable> = None;
 /// Register `vt` under `name_hash`, replacing what was registered there.
 /// `false` when the table is full.
 pub fn register(name_hash: u32, vt: &'static NativeVtable) -> bool {
-    // SAFETY: written at platform init (and by a test between graphs), on the
+    // SAFETY: written at platform init, before a graph is prepared, on the
     // scheduler thread; nothing holds a reference into the table.
     let table = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
     let slot = table
@@ -94,13 +95,6 @@ pub fn register(name_hash: u32, vt: &'static NativeVtable) -> bool {
     }
 }
 
-/// Register every `(name_hash, vtable)` of a platform's table.
-pub fn register_all(table: &[(u32, &'static NativeVtable)]) {
-    for &(h, vt) in table {
-        register(h, vt);
-    }
-}
-
 /// The native module registered under `name_hash`.
 pub fn lookup(name_hash: u32) -> Option<&'static NativeVtable> {
     // SAFETY: as `register`; a read.
@@ -111,11 +105,12 @@ pub fn lookup(name_hash: u32) -> Option<&'static NativeVtable> {
         .and_then(|&(_, v)| v)
 }
 
-/// Instantiate every loader-resolved module through `vt` instead of running
-/// its code in place: the platform's module host.
-pub fn set_loaded_module_host(vt: &'static NativeVtable) {
+/// The platform's module host: `Some(vt)` instantiates every loader-resolved
+/// module through `vt` instead of running its code in place; `None` (the
+/// state at boot) runs it in place.
+pub fn set_loaded_module_host(host: Option<&'static NativeVtable>) {
     // SAFETY: as `register`.
-    unsafe { *core::ptr::addr_of_mut!(LOADED_MODULE_HOST) = Some(vt) };
+    unsafe { *core::ptr::addr_of_mut!(LOADED_MODULE_HOST) = host };
 }
 
 /// The platform's module host, if it has one.

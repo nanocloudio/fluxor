@@ -1695,14 +1695,12 @@ fluxor_rt::define_params! {
     // space and are told apart by the 0x00 length-high byte.
     16, trust, str, 0
         => |s, d, len| {
-            let v = core::slice::from_raw_parts(d, len);
-            if v == b"system" {
-                // Reached only through an env binding: the builder lifts
-                // a literal `system` to extended tag 17.
-                s.trust_system = true;
-            } else {
-                s.creds.files[CRED_TRUST].set_path(v);
-            }
+            // A path read at runtime. `system` is the composer's to decide
+            // (it lifts the literal to extended tag 17 and adds the graph's
+            // `trust_store`), so a value bound at CREATE cannot select it:
+            // here it is not an absolute path, and the instance refuses to
+            // construct.
+            s.creds.files[CRED_TRUST].set_path(core::slice::from_raw_parts(d, len));
         };
 
     // A server identity held in the key vault under this label, certified
@@ -2873,8 +2871,19 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                             if dev_telemetry_enabled(&*s.syscalls) {
                                 let sys = &*s.syscalls;
                                 let now = dev_micros(sys);
-                                s.sessions[idx].span_start_us = if now == 0 { 1 } else { now };
-                                dev_csprng_fill(sys, s.sessions[idx].span_id.as_mut_ptr(), 8);
+                                // No span id from the pool: no span.
+                                s.sessions[idx].span_start_us = if dev_csprng_fill(
+                                    sys,
+                                    s.sessions[idx].span_id.as_mut_ptr(),
+                                    8,
+                                ) < 0
+                                {
+                                    0
+                                } else if now == 0 {
+                                    1
+                                } else {
+                                    now
+                                };
                             }
                             if s.sessions[idx].driver.is_server {
                                 s.sessions[idx].driver.hs_state = HandshakeState::RecvClientHello;
@@ -3341,6 +3350,28 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
         did_work = true;
         clear_blocked = !seal_clear(s, idx, left);
     }
+    // A quiescing session's consumer still acknowledges what it consumed:
+    // the cut waits for those acknowledgements (`handle_quiesce`), so the
+    // ones at the head of clear_in are taken while it is frozen to data.
+    if clear_in_frozen && !clear_blocked && s.clear_left == 0 && continuity_acks_admitted(s) {
+        while cl_drained < TLS_INBOUND_DRAIN_BUDGET {
+            let poll_cl = (sys.channel_poll)(s.clear_in, POLL_IN);
+            if poll_cl <= 0 || (poll_cl as u32 & POLL_IN) == 0 {
+                break;
+            }
+            let mut hdr = [0u8; 3];
+            if (sys.channel_peek)(s.clear_in, hdr.as_mut_ptr(), 3) < 3
+                || hdr[0] != NET_CMD_DELIVERED
+            {
+                break;
+            }
+            let (_, payload_len) = tls_read_header(sys, s.clear_in);
+            cl_drained += 1;
+            did_work = true;
+            s.clear_in_bytes = s.clear_in_bytes.wrapping_add(3 + payload_len as u32);
+            take_delivered(s, payload_len);
+        }
+    }
     while !clear_in_frozen && !clear_blocked && cl_drained < TLS_INBOUND_DRAIN_BUDGET {
         let poll_cl = (sys.channel_poll)(s.clear_in, POLL_IN);
         if poll_cl <= 0 || (poll_cl as u32 & POLL_IN) == 0 {
@@ -3357,30 +3388,7 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
         // the cipher_in counter above. Comparable with `[http] tlm tx`.
         s.clear_in_bytes = s.clear_in_bytes.wrapping_add(3 + payload_len as u32);
         match msg_type {
-            t if t == NET_CMD_DELIVERED => {
-                // `[conn_id][consumer_cursor u64][in_bytes u64]`: the
-                // consumer has consumed the stream's first `in_bytes` clear
-                // bytes and stands at its cursor there. Any other length is
-                // ignored.
-                let pl = payload_len as usize;
-                let mut cb = [0u8; stream_cursor::DELIVERED_LEN];
-                let rd = pl.min(cb.len());
-                if rd > 0 {
-                    (sys.channel_read)(s.clear_in, cb.as_mut_ptr(), rd);
-                }
-                if pl > rd {
-                    tls_discard(sys, s.clear_in, pl - rd);
-                }
-                if pl > rd {
-                    continue;
-                }
-                if let Some((conn, cursor, in_bytes)) = stream_cursor::delivered_parts(&cb[..rd]) {
-                    let si = find_session_by_conn_id(s, conn);
-                    if si >= 0 && s.sessions[si as usize].clear_flags & flag::CURSORS != 0 {
-                        note_consumed(s, si as usize, cursor, in_bytes);
-                    }
-                }
-            }
+            t if t == NET_CMD_DELIVERED => take_delivered(s, payload_len),
             t if t == NET_CMD_SEND => {
                 // Encrypt and forward as CMD_SEND on cipher_out
                 let pl = payload_len as usize;
@@ -3790,13 +3798,13 @@ unsafe fn emit_handshake_span(s: &mut TlsState, idx: usize, ok: bool) {
     if propagated {
         ctx.trace_id = s.sessions[idx].trace_ctx_trace;
         ctx.parent_id = s.sessions[idx].trace_ctx_parent;
-    } else {
-        dev_csprng_fill(sys, ctx.trace_id.as_mut_ptr(), 16);
+    } else if dev_csprng_fill(sys, ctx.trace_id.as_mut_ptr(), 16) < 0 {
+        return; // no trace id from the pool: no span
     }
     // `span_id` was minted at handshake start; if somehow unset (all-zero),
     // fall back to a fresh one so the span always has an id.
-    if ctx.span_id == [0u8; 8] {
-        dev_csprng_fill(sys, ctx.span_id.as_mut_ptr(), 8);
+    if ctx.span_id == [0u8; 8] && dev_csprng_fill(sys, ctx.span_id.as_mut_ptr(), 8) < 0 {
+        return;
     }
     let status = if ok {
         abi::contracts::telemetry::STATUS_OK
@@ -4218,7 +4226,7 @@ unsafe fn peer_cert_reason(
         // against them, as it would be with no system trust at all.
         let (rc, unknown_ca) =
             platform_cert_reason(s, is_server, expected, expected_is_ip, hs_body, now);
-        if !unknown_ca || s.anchor_count == 0 {
+        if !own_anchors_decide(s, unknown_ca) {
             *by_platform = true;
             // The platform judges a chain and a host name; the URI rule
             // is this profile's alone, and is applied to the leaf it
@@ -4239,6 +4247,12 @@ unsafe fn peer_cert_reason(
         d.generation = anchor_generation(s, d.anchor as usize);
     }
     rc
+}
+
+/// Whether a chain the platform refused is walked against this instance's
+/// own anchors: refused only for its unknown issuer, with anchors to try.
+fn own_anchors_decide(s: &TlsState, unknown_ca: bool) -> bool {
+    unknown_ca && s.anchor_count > 0
 }
 
 /// Ask the `trust` contract whether this chain is good.
@@ -4295,6 +4309,11 @@ unsafe fn platform_cert_reason(
         request.as_mut_ptr(),
         len,
     );
+    if rc == abi::errno::EAGAIN {
+        // The provider is still working on this chain (or reading its
+        // store): the same request is asked again on a later step.
+        return (CERT_PENDING, false);
+    }
     if rc < 0 {
         let msg: &[u8] = b"[tls] the trust provider could not answer; chain refused";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
@@ -4309,8 +4328,15 @@ unsafe fn platform_cert_reason(
     // Say who refused and what they checked. Without this a platform refusal
     // is indistinguishable from any other handshake failure, and an operator
     // has nowhere to look: the verdict was formed somewhere this module
-    // cannot show them.
+    // cannot show them. A refusal this instance's own anchors then decide
+    // is a step, not the verdict: it is said at debug, and the walk's
+    // outcome is the one reported.
     {
+        let level = if own_anchors_decide(s, reason == tw::reason::UNKNOWN_CA) {
+            4
+        } else {
+            1
+        };
         let mut buf = [0u8; 96];
         let mut pos = put_text(&mut buf, 0, b"[tls] the platform refused the chain: ");
         let text: &[u8] = match reason {
@@ -4333,7 +4359,7 @@ unsafe fn platform_cert_reason(
             buf[pos + 1] = hex(lo);
             pos += 2;
         }
-        dev_log(sys, 1, buf.as_ptr(), pos);
+        dev_log(sys, level, buf.as_ptr(), pos);
     }
     let rc = match reason {
         tw::reason::NAME_MISMATCH => CERT_ERR_NAME_MISMATCH,
@@ -4344,6 +4370,11 @@ unsafe fn platform_cert_reason(
     };
     (rc, reason == tw::reason::UNKNOWN_CA)
 }
+
+/// `peer_cert_reason`'s answer while the platform has not yet answered:
+/// not a verdict, and outside the `CERT_ERR_*` codes. The Certificate
+/// message is held and the platform asked again on the next step.
+const CERT_PENDING: u32 = u32::MAX;
 
 /// Room for one VERIFY request: the header, a full-length name and the
 /// longest chain this module will carry.
@@ -4463,6 +4494,10 @@ unsafe fn session_verify_peer_cert(s: &mut TlsState, idx: usize, hs_body: &[u8])
     };
     s.sessions[idx].driver.deferred_links = deferred;
     s.sessions[idx].driver.chain_by_platform = by_platform;
+    if rc == CERT_PENDING {
+        s.sessions[idx].driver.platform_pending = true;
+        return true;
+    }
     if rc == CERT_OK {
         rc = bind_peer_cert_key(&mut s.sessions[idx].driver, hs_body);
     }
@@ -4489,10 +4524,39 @@ unsafe fn session_verify_peer_cert(s: &mut TlsState, idx: usize, hs_body: &[u8])
     true
 }
 
+/// Ask the platform again about the held Certificate message. False while
+/// it has still not answered; true once the chain is accepted (on to the
+/// held state, or to its own deferred links) or refused.
+unsafe fn session_ask_platform_again(s: &mut TlsState, idx: usize) -> bool {
+    let held = s.sessions[idx].driver.held_len as usize;
+    if !(4..=SCRATCH_SIZE).contains(&held) {
+        s.sessions[idx].driver.hs_state = HandshakeState::Error;
+        return true;
+    }
+    // The held message stays where it is for the call: nothing the
+    // verification writes touches the scratch buffer.
+    let body =
+        core::slice::from_raw_parts(s.sessions[idx].driver.scratch.as_ptr().add(4), held - 4);
+    s.sessions[idx].driver.platform_pending = false;
+    if !session_verify_peer_cert(s, idx, body) {
+        s.sessions[idx].driver.hs_state = HandshakeState::Error;
+        return true;
+    }
+    let d = &mut s.sessions[idx].driver;
+    if d.platform_pending {
+        return false;
+    }
+    if !d.deferred_links.pending() {
+        d.hs_state = d.after_verify;
+        d.held_len = 0;
+    }
+    true
+}
+
 /// After a chain was accepted: either move to `next`, or — when the walk
 /// deferred links — hold the message and go verify them first.
 unsafe fn after_peer_cert(driver: &mut HandshakeDriver, msg: &[u8], next: HandshakeState) {
-    if driver.deferred_links.pending() {
+    if driver.platform_pending || driver.deferred_links.pending() {
         driver.scratch[..msg.len()].copy_from_slice(msg);
         driver.held_len = msg.len() as u16;
         driver.rsa_job_active = 0;
@@ -4559,6 +4623,9 @@ fn rsa_rows(s: &TlsState) -> usize {
 /// Drive the instance job for a TCP session in `VerifyChain` or
 /// `VerifyPeerSignature`.
 unsafe fn pump_rsa_verify(s: &mut TlsState, idx: usize) -> bool {
+    if s.sessions[idx].driver.platform_pending {
+        return session_ask_platform_again(s, idx);
+    }
     let owner = idx as i32;
     if !rsa_job_available(s, owner) {
         return false;
@@ -6931,10 +6998,14 @@ unsafe fn pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
     }
 
     let mut random = [0u8; 32];
-    dev_csprng_fill(sys, random.as_mut_ptr(), 32);
-
     let mut session_id = [0u8; 32];
-    dev_csprng_fill(sys, session_id.as_mut_ptr(), 32);
+    // A ClientHello whose random or session id the pool did not give would
+    // go out as zeros: retry on a later step.
+    if dev_csprng_fill(sys, random.as_mut_ptr(), 32) < 0
+        || dev_csprng_fill(sys, session_id.as_mut_ptr(), 32) < 0
+    {
+        return false;
+    }
     sess.driver.peer_session_id = session_id;
     sess.driver.peer_session_id_len = 32;
 
@@ -7345,6 +7416,30 @@ unsafe fn send_alert(s: &mut TlsState, idx: usize, description: u8, keep: bool) 
 /// Returns (msg_type, payload_len). (0, 0) if no complete header.
 /// Read net_proto frame header only (type + length). Payload is read
 /// separately because TLS needs to route it to the correct session buffer.
+/// A `CMD_CURSOR_DELIVERED` whose header was read from clear_in:
+/// `[conn_id][consumer_cursor u64][in_bytes u64]`, the consumer has
+/// consumed the stream's first `in_bytes` clear bytes and stands at its
+/// cursor there. Any other length is ignored.
+unsafe fn take_delivered(s: &mut TlsState, payload_len: u16) {
+    let sys = &*s.syscalls;
+    let pl = payload_len as usize;
+    let mut cb = [0u8; stream_cursor::DELIVERED_LEN];
+    let rd = pl.min(cb.len());
+    if rd > 0 {
+        (sys.channel_read)(s.clear_in, cb.as_mut_ptr(), rd);
+    }
+    if pl > rd {
+        tls_discard(sys, s.clear_in, pl - rd);
+        return;
+    }
+    if let Some((conn, cursor, in_bytes)) = stream_cursor::delivered_parts(&cb[..rd]) {
+        let si = find_session_by_conn_id(s, conn);
+        if si >= 0 && s.sessions[si as usize].clear_flags & flag::CURSORS != 0 {
+            note_consumed(s, si as usize, cursor, in_bytes);
+        }
+    }
+}
+
 unsafe fn tls_read_header(sys: &SyscallTable, chan: i32) -> (u8, u16) {
     let mut hdr = [0u8; 3];
     let n = (sys.channel_read)(chan, hdr.as_mut_ptr(), 3);

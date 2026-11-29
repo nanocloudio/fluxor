@@ -4,37 +4,17 @@
 //! `fluxor-provider-net reclaim` — collect every dead instance's host
 //! objects (a service manager's post-stop hook).
 //!
-//! `reclaim`: with `FLUXOR_INSTANCE` (or `FLUXOR_STATE_DIR`) naming the
-//! instance, reports whether that tag was reclaimed. Exit 0 when it was (or
+//! `reclaim [--instance <tag>] [--state-dir <dir>] [--run-dir <dir>]
+//! [--tunable-dir <dir>]`: with the instance named (by tag or by the state
+//! directory the runtime held), reports whether that tag was reclaimed. Exit 0 when it was (or
 //! there was nothing to reclaim), 2 when the named instance is still live,
 //! 1 on an error or a reclaim left pending.
 
 use std::io::Write as _;
 
 use fluxor_host_lane::provider::{self, Provider};
+use fluxor_provider_net::settings::{self, Settings};
 use fluxor_provider_net::{instance, serve};
-
-/// Log records to the provider's stderr, which is the runtime's.
-struct Stderr;
-
-impl log::Log for Stderr {
-    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        m.level() <= log::Level::Info
-    }
-    fn log(&self, r: &log::Record<'_>) {
-        if self.enabled(r.metadata()) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "fluxor-provider-net: {} {}",
-                r.level(),
-                r.args()
-            );
-        }
-    }
-    fn flush(&self) {}
-}
-
-static LOGGER: Stderr = Stderr;
 
 fn reclaim() -> i32 {
     use instance::Reclaimed;
@@ -46,7 +26,7 @@ fn reclaim() -> i32 {
         }
     };
     let mut out = std::io::stdout();
-    match instance::reclaim_from_env() {
+    match instance::reclaim_named() {
         Ok(Reclaimed::All(done)) => {
             let _ = writeln!(out, "reclaim: collected {}", list(&done));
             0
@@ -76,28 +56,63 @@ fn reclaim() -> i32 {
             1
         }
         Err(e) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "error: reclaim: host registry unavailable (errno {e})"
-            );
+            fluxor_host_lane::error!("reclaim: host registry unavailable (errno {e})");
             1
         }
     }
 }
 
+/// The reclaim command's flags, as the settings they name.
+fn reclaim_flags(args: &[String]) -> Result<Settings, String> {
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let key = match args[i].as_str() {
+            "--instance" => "instance",
+            "--state-dir" => "state_dir",
+            "--run-dir" => "run_dir",
+            "--tunable-dir" => "tunable_dir",
+            other => return Err(format!("unknown argument: {other}")),
+        };
+        let v = args
+            .get(i + 1)
+            .ok_or_else(|| format!("{} requires a value", args[i]))?;
+        words.push((key.to_string(), v.clone()));
+        i += 2;
+    }
+    Settings::from_words(&words)
+}
+
 fn main() {
-    let _ = log::set_logger(&LOGGER);
-    log::set_max_level(log::LevelFilter::Info);
+    fluxor_host_lane::log::install_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !provider::lane_given() {
-        if args.len() == 1 && args[0] == "reclaim" {
-            std::process::exit(reclaim());
+        if args.first().map(String::as_str) == Some("reclaim") {
+            match reclaim_flags(&args[1..]) {
+                Ok(s) => {
+                    let _ = settings::install(s);
+                    std::process::exit(reclaim());
+                }
+                Err(why) => {
+                    fluxor_host_lane::error!("{why}");
+                }
+            }
         }
-        let _ = writeln!(
-            std::io::stderr(),
-            "usage: fluxor-provider-net reclaim (serving needs the lane a runtime starts it with)"
+        fluxor_host_lane::error!(
+            "usage: fluxor-provider-net reclaim [--instance <tag>] [--state-dir <dir>] \
+             [--run-dir <dir>] [--tunable-dir <dir>] (serving needs the lane a runtime starts \
+             it with)"
         );
         std::process::exit(1);
+    }
+    match provider::told().and_then(|t| Settings::from_words(&t)) {
+        Ok(s) => {
+            let _ = settings::install(s);
+        }
+        Err(why) => {
+            let _ = provider::unable(&format!("what the runtime told it is refused: {why}"));
+            std::process::exit(1);
+        }
     }
     let args = match serve::Args::parse(&provider::args()) {
         Ok(a) => a,

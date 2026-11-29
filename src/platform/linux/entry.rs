@@ -3,6 +3,21 @@
 //! and graph model as the embedded targets, on one thread, sleeping between
 //! ticks.
 //!
+//! The kernel's tables are read on this process's scheduler thread alone
+//! (`kernel::mem::table`'s `Table::reserve` relies on it): every module step,
+//! and every syscall and provider call a module makes, runs there, and a
+//! rebuild is taken there between passes. Every other thread exchanges with
+//! the scheduler through state of its own and never reads a kernel table:
+//!
+//! - the process executor's pipe pumps move bytes through an `ExtBridge`;
+//! - the `host_mount` workers run host filesystem calls and publish a result
+//!   slot;
+//! - log records reach the owner-attribution tee, which reads the module
+//!   owner table only on the scheduler thread (`SCHED_TID`) and returns
+//!   before it on any other;
+//! - the stop-signal handler (`stop.rs`) stores atomics, or restores the
+//!   terminal and re-raises; it reads no kernel table.
+//!
 //! Usage: `fluxor-linux --image node.img`
 
 #![allow(
@@ -11,34 +26,19 @@
     reason = "the runtime's command line and its refusals are the process's own stdout/stderr output"
 )]
 
+use crate::platform::linux::flags;
 use crate::platform::linux::hal::linux_install_wake_thread;
-use crate::platform::linux::hal::BOOT_INSTANT;
+use crate::platform::linux::hal::start_clock;
 use crate::platform::linux::hal::LINUX_HAL_OPS;
 use crate::platform::linux::owner_log_tee::enable_owner_log_attribution;
 use crate::platform::linux::owner_log_tee::flush_owner_rings;
 use crate::platform::linux::owner_log_tee::install_owner_log_tee;
 use crate::platform::linux::owner_log_tee::register_scheduler_thread;
+use crate::platform::linux::state_cell::StateCell;
 use crate::platform::linux::stop::finish_stop;
 use crate::platform::linux::stop::install_stop_signals;
 use crate::platform::linux::stop::stop_requested;
 use crate::platform::linux::stop::StopDrain;
-
-use crate::arch::atomic::Ordering;
-use crate::platform::linux::cli_io::restore_terminal;
-use crate::platform::linux::cli_io::CLI_EXIT_CODE;
-use crate::platform::linux::cli_io::CLI_IN;
-use crate::platform::linux::cli_io::CLI_OUT;
-use crate::platform::linux::cli_io::CLI_RUN_COMPLETE;
-use crate::platform::linux::host_asset_index::HOST_ASSET_INDEX;
-use crate::platform::linux::host_asset_source::HOST_ASSET_SOURCE;
-use crate::platform::linux::linux_alsa_midi::LINUX_ALSA_MIDI;
-use crate::platform::linux::linux_audio::LINUX_AUDIO;
-use crate::platform::linux::linux_display::LINUX_DISPLAY;
-use crate::platform::linux::linux_eth::LINUX_ETH;
-use crate::platform::linux::linux_gpu::LINUX_GPU;
-use crate::platform::linux::linux_pointer::LINUX_POINTER;
-use crate::platform::linux::linux_surface_traits::LINUX_SURFACE_TRAITS;
-use crate::platform::linux::linux_surface_traits_probe::LINUX_SURFACE_TRAITS_PROBE;
 
 use std::env;
 use std::fs;
@@ -55,110 +55,32 @@ use crate::kernel::module::loader;
 // CLI argument parsing
 // ============================================================================
 
-struct CliArgs {
-    image_path: String,
-}
-
-fn parse_args() -> CliArgs {
-    let args: Vec<String> = env::args().collect();
-    let mut image_path = String::new();
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--image" | "-i" => {
-                i += 1;
-                if i < args.len() {
-                    image_path = args[i].clone();
-                } else {
-                    eprintln!("error: --image requires a path");
-                    process::exit(1);
-                }
-            }
-            "--help" | "-h" => {
-                eprintln!("Usage: fluxor-linux --image <node.img>");
-                eprintln!();
-                eprintln!("Options:");
-                eprintln!(
-                    "  -i, --image <path>    The node image `fluxor build` writes (node.img)"
-                );
-                eprintln!("      --print-features  Print compiled-in host-* features and exit");
-                eprintln!("  -h, --help            Show this help");
-                process::exit(0);
-            }
-            "--print-features" => {
-                // Newline-separated inventory of the optional backends
-                // this binary carries. `fluxor build` parses it to
-                // reject a config asking for one that is absent, e.g.
-                // `linux_display.mode = "window"` without
-                // `--features host-window`. The list is the whole
-                // inventory, not only the YAML-selectable part: a
-                // backend chosen by environment rather than by config
-                // is otherwise indistinguishable, from outside, from a
-                // backend that was never compiled in.
-                #[cfg(feature = "host-window")]
-                println!("host-window");
-                #[cfg(feature = "host-playback")]
-                println!("host-playback");
-                #[cfg(feature = "host-image")]
-                println!("host-image");
-                process::exit(0);
-            }
-            // Everything after `--` is the app's argv — cli_in reads it
-            // from env::args() itself.
-            "--" => break,
-            other => {
-                eprintln!("error: unknown argument: {other}");
-                process::exit(1);
-            }
+/// The command line, held for the run ([`flags::install`]); a malformed one
+/// ends the process with the reason.
+fn parse_args() -> &'static flags::RuntimeFlags {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match flags::parse(&args) {
+        Ok(Some(f)) => {
+            let _ = flags::install(f);
+            flags::get()
         }
-        i += 1;
+        Ok(None) => {
+            eprint!("{}", flags::USAGE);
+            process::exit(0);
+        }
+        Err(why) => {
+            eprintln!("error: {why}");
+            eprint!("{}", flags::USAGE);
+            process::exit(1);
+        }
     }
-
-    if image_path.is_empty() {
-        eprintln!("error: --image is required");
-        eprintln!("Usage: fluxor-linux --image <node.img>");
-        process::exit(1);
-    }
-
-    CliArgs { image_path }
 }
 
-use crate::platform::linux::host_lane::HOST_LANE;
 use crate::platform::linux::owner_facts::OwnerFactsWriter;
 
 // ============================================================================
 // Graph construction (shared by boot and live rebuild)
 // ============================================================================
-
-use crate::abi::platform::native::linux as native;
-
-/// The Linux platform's native modules, registered once at boot before the
-/// first graph is prepared: a graph names each by its name hash, and the
-/// splice resolves it here when the loader does not.
-static NATIVE_MODULES: &[(u32, &scheduler::NativeVtable)] = &[
-    (native::cli_in::NAME_HASH, &CLI_IN),
-    (native::cli_out::NAME_HASH, &CLI_OUT),
-    (native::host_asset_source::NAME_HASH, &HOST_ASSET_SOURCE),
-    (native::host_asset_index::NAME_HASH, &HOST_ASSET_INDEX),
-    (native::linux_gpu::NAME_HASH, &LINUX_GPU),
-    (native::linux_display::NAME_HASH, &LINUX_DISPLAY),
-    (native::linux_audio::NAME_HASH, &LINUX_AUDIO),
-    #[cfg(feature = "host-image")]
-    (native::host_image_codec::NAME_HASH, &HOST_IMAGE_CODEC),
-    (native::linux_alsa_midi::NAME_HASH, &LINUX_ALSA_MIDI),
-    (
-        native::linux_surface_traits::NAME_HASH,
-        &LINUX_SURFACE_TRAITS,
-    ),
-    (
-        native::linux_surface_traits_probe::NAME_HASH,
-        &LINUX_SURFACE_TRAITS_PROBE,
-    ),
-    (native::linux_pointer::NAME_HASH, &LINUX_POINTER),
-    (native::linux_eth::NAME_HASH, &LINUX_ETH),
-    (native::host_lane::NAME_HASH, &HOST_LANE),
-];
 
 /// Prepare and instantiate the installed `STATIC_CONFIG`: the splice stages
 /// it, the owner plan is applied, every module instantiates (a load that
@@ -190,7 +112,7 @@ fn build_graph_linux() -> usize {
         Ok(n) => n,
         Err(rc) => {
             eprintln!("error: graph refused at instantiation (rc={rc}); the log names the module");
-            restore_terminal();
+            super::terminal_modes::restore();
             process::exit(1);
         }
     };
@@ -210,7 +132,7 @@ fn plan_mtime(path: &str) -> Option<std::time::SystemTime> {
 
 /// The plan buffers the kernel may still read: the staged plan, and the
 /// applied plan it retains (a view over the bytes staged for it).
-static mut PLAN_BUFFERS: Vec<Box<[u8]>> = Vec::new();
+static PLAN_BUFFERS: StateCell<Vec<Box<[u8]>>> = StateCell::new("PLAN_BUFFERS", Vec::new());
 
 /// Read + stage the plan blob at `path`. The staged-plan contract keeps the
 /// bytes valid until the plan is applied, and the applied plan is retained
@@ -226,7 +148,7 @@ fn stage_plan_from(path: &str) {
             unsafe {
                 crate::kernel::workload::owner_plan::set_staged_plan(bytes.as_ptr(), bytes.len());
                 let retained = crate::kernel::workload::owner_plan::retained_plan_bytes();
-                let buffers = &mut *core::ptr::addr_of_mut!(PLAN_BUFFERS);
+                let mut buffers = PLAN_BUFFERS.lock();
                 buffers.retain(|b| Some(b.as_ptr()) == retained);
                 buffers.push(bytes);
             }
@@ -267,12 +189,12 @@ pub fn main() {
     #[cfg(target_arch = "aarch64")]
     check_abi_floor();
 
-    // Initialize boot instant for monotonic clock
-    // SAFETY: main runs before any other thread; first write to BOOT_INSTANT
-    // happens-before any reader observes it.
-    unsafe {
-        BOOT_INSTANT = Some(Instant::now());
-    }
+    // The runtime's time counts from here.
+    start_clock();
+    // The terminal's modes as the run found them, put back as it ends.
+    super::terminal_modes::record();
+
+    let args = parse_args();
 
     // Logging through the owner-log tee: the `FLUXOR_LOG` filter, stderr,
     // and per-owner ring routing for `fluxor agent logs`, the rings riding
@@ -284,20 +206,18 @@ pub fn main() {
 
     crate::info!("[fluxor] linux platform boot");
 
-    let args = parse_args();
-
     // The node image is mapped whole, PROT_READ | PROT_EXEC: the module
     // table holds PIC code, which a heap copy could not run. The mapping is
     // never unmapped, so the config the kernel parses borrows its module
     // params from it in place for the life of the process, as on every
     // platform. The file's length bounds the image.
-    let image_file = fs::File::open(&args.image_path).unwrap_or_else(|e| {
-        eprintln!("error: failed to open image {}: {}", args.image_path, e);
+    let image_file = fs::File::open(&args.image).unwrap_or_else(|e| {
+        eprintln!("error: failed to open image {}: {}", args.image, e);
         process::exit(1);
     });
     let image_len = image_file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
     if image_len == 0 {
-        eprintln!("error: image {} is empty", args.image_path);
+        eprintln!("error: image {} is empty", args.image);
         process::exit(1);
     }
     // SAFETY: `mmap` with a valid fd, a non-zero length and PRIVATE|EXEC
@@ -313,7 +233,7 @@ pub fn main() {
         )
     };
     if image_ptr == libc::MAP_FAILED {
-        eprintln!("error: failed to mmap image {}", args.image_path);
+        eprintln!("error: failed to mmap image {}", args.image);
         process::exit(1);
     }
     // SAFETY: the mapping above covers `image_len` bytes and is never
@@ -321,11 +241,14 @@ pub fn main() {
     let image: &'static [u8] =
         unsafe { core::slice::from_raw_parts(image_ptr as *const u8, image_len) };
 
-    // HAL ops, syscall table, providers, then the step guard and the
-    // platform's native modules.
+    // HAL ops (the host-provider hook among them), syscall table,
+    // providers, then the step guard.
     crate::kernel::boot(&LINUX_HAL_OPS);
+    // The node's plan state, owned here for the run.
+    crate::kernel::workload::owner_plan::install(Box::leak(Box::new(
+        crate::kernel::workload::owner_plan::PlanStore::new(),
+    )));
     step_guard::init();
-    scheduler::native::register_all(NATIVE_MODULES);
 
     // Admit the image as every target admits its graph (shape, ABI pin,
     // and, under the runtime's signing root, signature and payload digest), then
@@ -333,17 +256,13 @@ pub fn main() {
     // build the graph.
     let own_pin = crate::kernel::boot::node_image::own_abi_pin();
     let header = crate::kernel::boot::node_image::admit(image, &own_pin).unwrap_or_else(|why| {
-        eprintln!(
-            "error: node image {} refused: {}",
-            args.image_path,
-            why.reason()
-        );
+        eprintln!("error: node image {} refused: {}", args.image, why.reason());
         process::exit(1);
     });
     crate::info!(
         "[image] {} bytes from {} at {:p}: modules {} B, config {} B",
         image_len,
-        args.image_path,
+        args.image,
         image_ptr,
         header.modules_size,
         header.config_size
@@ -374,10 +293,10 @@ pub fn main() {
     };
     crate::info!("[loader] module table loaded, tick_us={tick_us}");
 
-    // Stage an owner plan from FLUXOR_PLAN=<file> (the node agent's delivery
-    // path). Re-staged on SIGHUP: the agent recommits + republishes the plan,
-    // then signals us to pick up the new generation via a live rebuild.
-    let plan_path = std::env::var("FLUXOR_PLAN").ok();
+    // Stage an owner plan from `--plan <file>` (the node agent's delivery
+    // path). Re-staged when the file changes: the agent recommits and
+    // republishes the plan, which a live rebuild picks up.
+    let plan_path: Option<String> = args.plan.as_ref().map(|p| p.to_string_lossy().into_owned());
     let mut last_plan_mtime = None;
     let mut last_plan_check = Instant::now();
     if let Some(path) = plan_path.as_deref() {
@@ -386,7 +305,7 @@ pub fn main() {
     }
     // Node-agent mode also writes the kernel's owner facts next to the plan
     // it consumes (`owner_facts::FILE_NAME`, atomic replace) for the node
-    // agent to render. Absent FLUXOR_PLAN ⇒ none written.
+    // agent to render. No `--plan`, none written.
     let mut owner_facts = plan_path
         .as_deref()
         .map(|p| OwnerFactsWriter::new(std::path::Path::new(p)));
@@ -427,18 +346,6 @@ pub fn main() {
     let mut tick: u64 = 0;
     let mut stop: Option<StopDrain> = None;
     install_stop_signals();
-    // FLUXOR_FORCED_PASSES=K makes the scheduler run at least K exec-order
-    // passes per tick (clamped to MAX_PIPELINE_PASSES), so a reply path that
-    // flows against exec order can complete within a tick without any module
-    // returning Burst. Unset means 1: one pass per idle tick, the same as a
-    // build without the variable. See `scheduler::FORCED_PIPELINE_PASSES`.
-    if let Some(k) = std::env::var("FLUXOR_FORCED_PASSES")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok())
-    {
-        crate::kernel::exec::scheduler::set_forced_pipeline_passes(k);
-        eprintln!("[fluxor-linux] forced pipeline passes = {k}");
-    }
     // Throttle oversleep warnings to once every ~1 s of expected
     // wall-clock so a chronic oversleep doesn't flood the log.
     let mut last_oversleep_log_tick: u64 = 0;
@@ -546,12 +453,15 @@ pub fn main() {
         let pass = scheduler::pass::tick_all();
         let (result, sleep_us) = (pass.result, pass.deadline_us);
 
-        // A plain run ends when every module is done, or when the CLI sink
-        // has retired with its output flushed. The second is what lets an
-        // applet wire a platform provider: a provider serves on request and
-        // never declares itself finished, so waiting for one is waiting for
-        // ever. Node-agent mode owns its own lifetime and is excluded below.
-        let cli_done = CLI_RUN_COMPLETE.load(Ordering::Acquire);
+        // A plain run ends when every module is done, or when the run's
+        // terminal has ended it (`host_lane::run_exit`: the output sink
+        // retired with every byte on its descriptor). The second is what
+        // lets an applet wire a platform provider: a provider serves on
+        // request and never declares itself finished, so waiting for one is
+        // waiting for ever. Node-agent mode owns its own lifetime and is
+        // excluded below.
+        let run_exit = crate::platform::linux::host_lane::run_exit();
+        let cli_done = run_exit.is_some();
         let all_done = matches!(result, crate::kernel::exec::scheduler::StepResult::Done);
         if stop.is_some() && all_done {
             // Stopping, and nothing is left to drain.
@@ -559,20 +469,23 @@ pub fn main() {
             finish_stop(owner_facts.as_mut(), logs_dir.as_deref());
         }
         if cli_done || all_done {
-            // Node-agent mode (FLUXOR_PLAN set): the runtime is the node's
-            // persistent substrate — workloads come and go via plan reloads, so an
-            // all-done/empty graph idles awaiting SIGHUP instead of exiting.
+            // Node-agent mode (`--plan`): the runtime is the node's
+            // persistent substrate — workloads come and go as the plan file
+            // changes (watched above every ~100 ms), so an all-done or empty
+            // graph idles, still watching it, instead of exiting.
             if plan_path.is_some() {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            // Plain-run/exec completion: report the CLI exit-code latch
-            // (default 0 — non-CLI graphs are unchanged). Node-agent mode
-            // never reaches here.
-            let code = CLI_EXIT_CODE.load(Ordering::Acquire);
+            // Plain-run/exec completion: the status the terminal ended the
+            // run with (0 when no terminal did). Node-agent mode never
+            // reaches here.
+            let code = run_exit.unwrap_or(0);
             crate::info!("[sched] all modules complete, exiting (code {code})");
-            // Restore the terminal if an interactive applet put it in raw mode.
-            restore_terminal();
+            // The providers first, then the terminal's modes as the run
+            // found them.
+            crate::platform::linux::host_lane::stop_all();
+            super::terminal_modes::restore();
             process::exit(code);
         }
 

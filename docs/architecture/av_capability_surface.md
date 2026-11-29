@@ -221,7 +221,7 @@ build-time check on top of it.
 | Module | Role | Regions |
 |---|---|---|
 | `draw_raster` | producer | damage regions, a band at a time |
-| `wasm_browser_image_codec`, `host_image_codec` | producer | one whole-surface region a decoded picture |
+| `wasm_browser_image_codec` | producer | one whole-surface region a decoded picture |
 | `wasm_browser_display_capture` | producer | one whole-surface region a captured frame |
 | `wasm_browser_canvas` | consumer | both kinds, RGB565 and RGBA8, up to its `width` x `height` |
 | `linux_display` | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096; file mode writes one PPM a presented frame |

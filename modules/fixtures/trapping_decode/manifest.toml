@@ -1,0 +1,15 @@
+version = "1.0.0"
+hardware_targets = ["wasm"]
+
+# An `image_decode` provider that traps in every dispatch, for a test of what
+# a host does with a provider that faults inside a consumer's call. It
+# declares `observes_owner_release`, so a test also sees the host register a
+# provider's facts.
+
+provides = ["image_decode"]
+provider_contracts = ["image_decode"]
+observes_owner_release = true
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "test fixture; the consumer's answer and the host's fault line are the observable"

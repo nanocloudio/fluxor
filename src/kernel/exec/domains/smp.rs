@@ -10,9 +10,12 @@ use super::quiesce::{self, STEP, STRUCTURAL};
 use super::{core_domains, cross, domain_core};
 use crate::kernel::exec::irq;
 use crate::kernel::exec::scheduler::{self, MAX_DOMAINS};
+use crate::kernel::exec::step_guard;
 use fluxor_contracts::boot_config::ExecMode;
 
 use crate::kernel::sys::hal::{self, Smp};
+#[cfg(feature = "rp")]
+use crate::platform::rp::trail::{mark as trail_mark, Point};
 
 /// The machine's other cores; `None` before the HAL is installed.
 fn platform() -> Option<&'static Smp> {
@@ -217,6 +220,8 @@ pub fn wait_parked() {
 /// of its own parks only once it is answered, so the calls posted are
 /// served on every turn.
 pub fn wait_parked_watching(mut waiting: impl FnMut()) {
+    #[cfg(feature = "rp")]
+    trail_mark(Point::Quiesce, 0);
     while !STRUCTURAL.all_parked() {
         serve_primary_calls();
         waiting();
@@ -235,7 +240,7 @@ pub fn release_quiesce() {
 /// are already parked by an outer quiesce (a rebuild), whose holder releases
 /// them. Pair a `true` with [`release_quiesce`]. While it waits, the
 /// platform watches for a core that will never park; the wait is the
-/// kernel's time, so the calling core's step deadline moves past it.
+/// kernel's time ([`step_guard::kernel_time`]).
 pub fn quiesce_peers() -> bool {
     let Some(p) = platform() else {
         return false;
@@ -243,19 +248,10 @@ pub fn quiesce_peers() -> bool {
     if !released() || STRUCTURAL.requested() {
         return false;
     }
-    let started = hal::now_micros();
+    let _held = step_guard::kernel_time();
     request_quiesce();
     wait_parked_watching(p.watch);
-    defer_step(started);
     true
-}
-
-/// Move the calling core's step deadline past the time since `started`
-/// (microseconds), which the kernel held the core for.
-fn defer_step(started: u64) {
-    let held = u32::try_from(hal::now_micros().saturating_sub(started)).unwrap_or(u32::MAX);
-    let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
-    hal::step_guard_defer(held);
 }
 
 /// Whether core `core_id` has entered its domain loop: from here both
@@ -335,7 +331,7 @@ static PRIMARY_CALLS: PrimaryCalls = PrimaryCalls::new();
 /// before [`install`]) `run` runs here; on another core it is posted to the
 /// primary and this core waits, with its interrupts masked, honouring a
 /// step quiesce on every turn and never a structural one. The time waited
-/// is the kernel's: the caller's step deadline moves past it.
+/// is the kernel's ([`step_guard::kernel_time`]).
 pub fn delegate(run: &mut dyn FnMut() -> i32) -> i32 {
     let Some(p) = platform() else {
         return run();
@@ -350,8 +346,10 @@ pub fn delegate(run: &mut dyn FnMut() -> i32) -> i32 {
         generation: scheduler::module_slot_generation(module),
         requester: scheduler::caller_module_index(),
     };
-    let masked = crate::kernel::sys::guard::KernelGuard::acquire();
-    let started = hal::now_micros();
+    let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
+    let _held = step_guard::kernel_time();
+    #[cfg(feature = "rp")]
+    trail_mark(Point::Delegate, module as u32);
     let rc = PRIMARY_CALLS.delegate(
         core,
         caller,
@@ -365,8 +363,8 @@ pub fn delegate(run: &mut dyn FnMut() -> i32) -> i32 {
             (p.wait_event)();
         },
     );
-    drop(masked);
-    defer_step(started);
+    #[cfg(feature = "rp")]
+    trail_mark(Point::Delegated, rc as u32);
     rc
 }
 
@@ -389,8 +387,10 @@ pub fn serve_primary_calls() {
         return;
     }
     // Served between two steps of a burst, the time is the kernel's, not the
-    // bursting module's: this core's deadline moves past it.
-    let started = hal::now_micros();
+    // bursting module's.
+    let _held = step_guard::kernel_time();
+    #[cfg(feature = "rp")]
+    trail_mark(Point::Serve, 0);
     PRIMARY_CALLS.serve(
         |c| {
             c.module >= scheduler::module_slots()
@@ -406,7 +406,8 @@ pub fn serve_primary_calls() {
         |core, away| STRUCTURAL.set_away(core, away),
         p.signal,
     );
-    defer_step(started);
+    #[cfg(feature = "rp")]
+    trail_mark(Point::Served, 0);
 }
 
 // ============================================================================
@@ -636,6 +637,8 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
             let mut interrupts_before_pass = (platform.interrupts)(core_id);
             loop {
                 await_tick(core_id, interrupts_before_pass, platform);
+                #[cfg(feature = "rp")]
+                trail_mark(Point::Loop, scheduler::pass_count(domain_id));
                 park_if_requested(core_id, platform);
                 let woke = (platform.counter)();
                 interrupts_before_pass = (platform.interrupts)(core_id);
@@ -673,6 +676,8 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
         ExecMode::Poll => {
             crate::info!("[domain] {domain_id} core={core_id} exec=poll");
             loop {
+                #[cfg(feature = "rp")]
+                trail_mark(Point::Loop, metrics(domain_id).poll_steps);
                 park_if_requested(core_id, platform);
                 let any_burst = scheduler::pass::run(domain_id, scheduler::PassKind::Tick).burst;
                 cross::pump(domain_id);
@@ -708,6 +713,8 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
                 scheduler::domain_tick_us(domain_id)
             );
             loop {
+                #[cfg(feature = "rp")]
+                trail_mark(Point::Loop, scheduler::pass_count(domain_id));
                 park_if_requested(core_id, platform);
                 crate::kernel::exec::timer::poll();
                 // The domain's pass: the faults its modules latched.
@@ -736,6 +743,8 @@ pub fn run(domain_id: usize, platform: &'static Smp) -> ! {
             loop {
                 // The trampoline runs in interrupt context.
                 (platform.wait_interrupt)();
+                #[cfg(feature = "rp")]
+                trail_mark(Point::Loop, scheduler::pass_count(domain_id));
                 park_if_requested(core_id, platform);
                 // The domain's pass: the faults its modules latched.
                 let _ = scheduler::pass::run(domain_id, scheduler::PassKind::Tick);

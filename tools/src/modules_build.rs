@@ -213,9 +213,9 @@ struct Candidate {
     /// `[build] wasm_target_features` — wasm features the module compiles
     /// with. Empty compiles for the baseline.
     wasm_target_features: Vec<String>,
-    /// `builtin = true`: a declaration of a kernel-resident module.
-    /// Inventoried, never built — it has no source of its own.
-    builtin: bool,
+    /// `[host_provider]`: a host provider realises the module. Inventoried,
+    /// never built — it has no source of its own.
+    host_provider: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -228,12 +228,13 @@ struct ManifestRaw {
     version: Option<String>,
     #[serde(default)]
     hardware_targets: Option<Vec<String>>,
-    /// `builtin = true` marks a manifest as a declaration of a
-    /// kernel-resident module: the implementation is compiled into
-    /// the kernel and the directory carries no entry file, so there is
-    /// nothing to build.
+    /// Refused: `[host_provider]` declares a module with no entry file.
     #[serde(default)]
-    builtin: bool,
+    builtin: Option<toml::Value>,
+    /// `[host_provider]`: a host provider realises the module, so the
+    /// directory carries no entry file and there is nothing to build.
+    #[serde(default)]
+    host_provider: Option<toml::Value>,
     #[serde(default, rename = "type")]
     type_str: Option<String>,
     #[serde(default)]
@@ -330,7 +331,14 @@ fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
             let raw_text = std::fs::read_to_string(&manifest).map_err(Error::from)?;
             let raw: ManifestRaw = toml::from_str(&raw_text)
                 .map_err(|e| Error::Module(format!("{}: {e}", manifest.display())))?;
-            let builtin = raw.builtin;
+            if raw.builtin.is_some() {
+                return Err(Error::Module(format!(
+                    "{}: `builtin` is no manifest key: a module is code (a `.fmod`) or a \
+                     host provider's, which `[host_provider]` declares",
+                    manifest.display()
+                )));
+            }
+            let host_provider = raw.host_provider.is_some();
             let entry_rel = raw.entry.unwrap_or_else(|| "mod.rs".to_string());
             let entry = dir.join(&entry_rel);
             let type_id = resolve_type_id(raw.type_str.as_deref())
@@ -369,7 +377,7 @@ fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
                     wasm_opt_level: wasm_opt_level.clone(),
                     opt_level: opt_level.clone(),
                     wasm_target_features: wasm_target_features.clone(),
-                    builtin,
+                    host_provider,
                 }),
                 Some(variants) => {
                     // Expansion-level validation only; the full table
@@ -413,7 +421,7 @@ fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
                             wasm_opt_level: wasm_opt_level.clone(),
                             opt_level: opt_level.clone(),
                             wasm_target_features: wasm_target_features.clone(),
-                            builtin,
+                            host_provider,
                         });
                     }
                 }
@@ -439,13 +447,13 @@ fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
     Ok(out)
 }
 
-/// The buildable subset of the inventory: `builtin = true` manifests
-/// are declarations of kernel-resident modules with no source of
-/// their own, so the build, fmt, and clippy sweeps never see them.
+/// The buildable subset of the inventory: a `[host_provider]` manifest
+/// declares a module a host provider realises, with no source of its own,
+/// so the build, fmt, and clippy sweeps never see it.
 fn discover(project_root: &Path) -> Result<Vec<Candidate>> {
     Ok(discover_all(project_root)?
         .into_iter()
-        .filter(|c| !c.builtin)
+        .filter(|c| !c.host_provider)
         .collect())
 }
 
@@ -2386,9 +2394,8 @@ pub fn clean(opts: &BuildOpts) -> Result<usize> {
 /// `fluxor modules list` — human-readable inventory of every module
 /// discovered under the project's `modules/` tree.
 ///
-/// Reports the whole inventory, `builtin = true` declarations
-/// included: they are modules a graph can bind, they just carry no
-/// source to build.
+/// Reports the whole inventory, host-provider modules included: they are
+/// modules a graph can bind, they just carry no source to build.
 pub fn list(project_root: &Path) -> Result<Vec<ModuleSummary>> {
     let cands = discover_all(project_root)?;
     Ok(cands
@@ -2399,7 +2406,7 @@ pub fn list(project_root: &Path) -> Result<Vec<ModuleSummary>> {
             manifest: c.manifest,
             hardware_targets: c.hardware_targets,
             type_id: c.type_id,
-            builtin: c.builtin,
+            host_provider: c.host_provider,
         })
         .collect())
 }
@@ -2411,8 +2418,9 @@ pub struct ModuleSummary {
     pub manifest: PathBuf,
     pub hardware_targets: Vec<String>,
     pub type_id: u8,
-    /// Kernel-resident declaration: no entry file exists at `entry`.
-    pub builtin: bool,
+    /// A host provider realises it (`[host_provider]`): no entry file
+    /// exists at `entry`.
+    pub host_provider: bool,
 }
 
 /// The project-relative `target/fluxor/<abi>/modules` directory whose
@@ -2967,20 +2975,29 @@ pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
         assert!(failed[0].1.contains("not found"), "{}", failed[0].1);
     }
 
-    /// A declared `builtin` carries no entry, and that is not a failure.
+    /// A host-provider module carries no entry, and that is not a failure;
+    /// a manifest saying `builtin` fails the build by its key.
     #[test]
-    fn a_native_module_needs_no_entry() {
+    fn a_host_provider_module_needs_no_entry() {
         let dir = tempfile::tempdir().unwrap();
         let opts = targeted_project(dir.path());
         let m = dir.path().join("modules/platform/linux/kernel_side");
         std::fs::create_dir_all(&m).unwrap();
         std::fs::write(
             m.join("manifest.toml"),
-            "version = \"1.0.0\"\nbuiltin = true\nhardware_targets = [\"linux\"]\n",
+            "version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n\
+             [host_provider]\nruntime = \"fluxor-provider-example\"\n",
         )
         .unwrap();
         let report = run(&opts).unwrap();
         assert!(report.ok());
+        std::fs::write(
+            m.join("manifest.toml"),
+            "version = \"1.0.0\"\nbuiltin = true\n",
+        )
+        .unwrap();
+        let err = run(&opts).expect_err("`builtin` is refused").to_string();
+        assert!(err.contains("[host_provider]"), "{err}");
     }
 
     /// A manifest the layer walk cannot see is refused by name, whether it is
@@ -3327,11 +3344,11 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
     }
 
     /// Discovery walks the one layer list, so a `platform/` module is
-    /// found — and a `builtin = true` manifest there is a declaration
+    /// found — and a `[host_provider]` manifest there declares a module
     /// with no entry file, so it must be skipped as a non-candidate
     /// rather than diagnosed as a broken module.
     #[test]
-    fn discovery_covers_layers_and_skips_native_declarations() {
+    fn discovery_covers_layers_and_skips_host_provider_modules() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
@@ -3339,7 +3356,8 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
         std::fs::create_dir_all(&native).unwrap();
         std::fs::write(
             native.join("manifest.toml"),
-            "version = \"1.0.0\"\nhardware_targets = [\"linux\"]\nbuiltin = true\n",
+            "version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n\
+             [host_provider]\nruntime = \"fluxor-provider-example\"\n",
         )
         .unwrap();
 
@@ -3363,7 +3381,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
         assert_eq!(
             names,
             vec!["probe"],
-            "native declarations are not build candidates"
+            "host-provider modules are not build candidates"
         );
     }
 
@@ -3390,7 +3408,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
             wasm_opt_level: None,
             opt_level: None,
             wasm_target_features: Vec::new(),
-            builtin: false,
+            host_provider: false,
         }
     }
 

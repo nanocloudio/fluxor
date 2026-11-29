@@ -177,13 +177,18 @@ pub unsafe fn irq_trampoline(irq_number: u16) -> i32 {
         }
 
         crate::kernel::exec::scheduler::set_current_module(slot.module_index as usize);
-        let before = hal::read_cycle_count();
+        let cycles = hal::cycle_counter();
+        // On AArch64 the entry runs inside the FP/SIMD frame, and the count
+        // takes the frame in with it.
         #[cfg(target_arch = "aarch64")]
-        let rc = crate::arch::fp_frame::call_isr_entry(slot.isr_entry, slot.state_ptr);
+        let (rc, used) = {
+            let before = cycles();
+            let rc = crate::arch::fp_frame::call_isr_entry(slot.isr_entry, slot.state_ptr);
+            (rc, cycles().wrapping_sub(before))
+        };
         #[cfg(not(target_arch = "aarch64"))]
-        let rc = (slot.isr_entry)(slot.state_ptr);
-        let after = hal::read_cycle_count();
-        let overrun = slot.metrics.record(after.wrapping_sub(before));
+        let (rc, used) = super::interrupt::measured(slot.isr_entry, slot.state_ptr, cycles);
+        let overrun = slot.metrics.record(used);
         if slot.latch.settle(rc, overrun) {
             // The module's dispatch has ended; a level-triggered line would
             // refire before thread context retires it, so it is masked here.

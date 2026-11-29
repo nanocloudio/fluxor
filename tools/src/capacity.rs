@@ -28,57 +28,138 @@ use fluxor_contracts::boot_config::WorkloadRecord;
 /// (`MAX_OWNERS`), which it states per platform.
 const KERNEL_OWNER: &str = include_str!("../../src/kernel/workload/owner.rs");
 
-/// Targets whose kernel compiles `profile_bcm2712` (`src/kernel/config.rs`).
-fn is_bcm2712(target: &str) -> bool {
-    matches!(target, "pi5" | "bcm2712" | "cm5")
+/// The targets the CLI builds kernels for: every `targets/{host,silicon,
+/// boards}/*.toml` of the tree it was built from, by name, with the TOML of
+/// the silicon or host a board stands on (`tools/build.rs`).
+mod catalog {
+    include!(concat!(env!("OUT_DIR"), "/target_catalog.rs"));
 }
 
-/// Targets whose kernel compiles `profile_uefi` (`src/kernel/config.rs`).
-fn is_uefi(target: &str) -> bool {
-    matches!(target, "uefi" | "qemu-uefi-arm64" | "ec2-arm64")
+/// A kernel profile and the target TOML its `platform::chip` sizes are
+/// generated from (build.rs `emit_capacity`), where it has one: every
+/// profile but RP's, whose sizes are per die and which the target descriptor
+/// carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profile {
+    /// `profile_<kind>` in `src/kernel/config.rs`.
+    pub name: &'static str,
+    toml: Option<&'static str>,
 }
 
-/// The kernel profile a target compiles. Unknown targets get the RP profile:
-/// a graph that fits the smallest profile fits everywhere.
-pub fn kernel_profile(target: &str) -> &'static str {
-    match target {
-        "linux" => "profile_linux",
-        t if is_bcm2712(t) => "profile_bcm2712",
-        t if is_uefi(t) => "profile_uefi",
-        "wasm" => "profile_wasm",
-        _ => "profile_rp",
+impl Profile {
+    /// No profile: an expression of literals alone.
+    const NONE: Profile = Profile {
+        name: "",
+        toml: None,
+    };
+
+    /// The body of `mod <profile> { … }` in the kernel's capacity seam.
+    fn body(self) -> &'static str {
+        let Some(start) = KERNEL_CONFIG.find(&format!("mod {} {{", self.name)) else {
+            return "";
+        };
+        let rest = &KERNEL_CONFIG[start..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// The `[kernel]` table of the profile's TOML.
+    fn kernel(self) -> Option<toml::Table> {
+        let doc: toml::Table = toml::from_str(self.toml?).ok()?;
+        doc.get("kernel")?.as_table().cloned()
     }
 }
 
-/// The body of `mod <profile> { … }` in the kernel's capacity seam.
-fn profile_body(profile: &str) -> &'static str {
-    let Some(start) = KERNEL_CONFIG.find(&format!("mod {profile} {{")) else {
-        return "";
-    };
-    let rest = &KERNEL_CONFIG[start..];
-    let end = rest.find("\n}\n").unwrap_or(rest.len());
-    &rest[..end]
-}
-
-/// The target TOML a kernel profile's `platform::chip` sizes are generated
-/// from (build.rs `emit_capacity`), where the profile has one: every profile
-/// but RP's, whose sizes are per die and which the target descriptor carries.
-fn profile_toml(profile: &str) -> Option<&'static str> {
-    Some(match profile {
-        "profile_linux" => include_str!("../../targets/host/linux.toml"),
-        "profile_wasm" => include_str!("../../targets/host/wasm.toml"),
-        "profile_uefi" => include_str!("../../targets/host/uefi.toml"),
-        "profile_bcm2712" => include_str!("../../targets/silicon/bcm2712.toml"),
-        _ => return None,
+/// The kernel profile a target's TOML selects: a target whose `[kernel]`
+/// says `process = true` (its own, or that of the host a board stands on)
+/// compiles the process profile, sized by that host's own TOML; otherwise
+/// the kernel platform its `[target] runtime` names. `own` is the target's
+/// TOML text, `base` the silicon's or host's a board stands on. A runtime
+/// with no kernel platform is refused.
+pub fn select_profile(own: &'static str, base: Option<&'static str>) -> Result<Profile, String> {
+    let parse = |t: &str| toml::from_str::<toml::Table>(t).map_err(|e| e.to_string());
+    let own_doc = parse(own)?;
+    let base_doc = base.map(parse).transpose()?;
+    let defining = if base_doc.is_some() { base } else { Some(own) };
+    let doc = base_doc.as_ref().unwrap_or(&own_doc);
+    let process = doc
+        .get("kernel")
+        .and_then(|k| k.get("process"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
+    if process {
+        return Ok(Profile {
+            name: "profile_process",
+            toml: defining,
+        });
+    }
+    let runtime = doc
+        .get("target")
+        .and_then(|t| t.get("runtime"))
+        .and_then(toml::Value::as_str)
+        .ok_or("names no [target] runtime")?;
+    Ok(match runtime {
+        "bcm2712" => Profile {
+            name: "profile_bcm2712",
+            toml: defining,
+        },
+        "uefi" => Profile {
+            name: "profile_uefi",
+            toml: defining,
+        },
+        "wasm" => Profile {
+            name: "profile_wasm",
+            toml: defining,
+        },
+        "rp2040" | "rp2350" => Profile {
+            name: "profile_rp",
+            toml: None,
+        },
+        other => return Err(format!("runtime '{other}' has no kernel the CLI builds")),
     })
 }
 
-/// `crate::platform::chip::<NAME>_SIZE` of `profile`: its TOML's `[kernel]
+/// The catalog's TOMLs of `target`: its own, and the silicon's or host's a
+/// board stands on.
+fn catalog_entry(target: &str) -> Option<(&'static str, Option<&'static str>)> {
+    catalog::TARGET_CATALOG
+        .iter()
+        .find(|(name, _, _)| *name == target)
+        .map(|&(_, own, base)| (own, base))
+}
+
+/// The kernel profile `target` (a target or runtime name of the catalog)
+/// compiles. An unknown target, or one whose runtime has no kernel the CLI
+/// builds, is an error.
+pub fn resolve(target: &str) -> Result<Profile, String> {
+    let (own, base) = catalog_entry(target).ok_or_else(|| {
+        format!("no kernel profile for target '{target}': not a target of the catalog")
+    })?;
+    select_profile(own, base).map_err(|e| format!("target '{target}': {e}"))
+}
+
+/// [`resolve`] for a target its descriptor already admitted: one of the
+/// catalog. A target whose runtime has no kernel (a silicon the CLI builds
+/// no kernel for) has no profile, and so no kernel figure.
+fn profile(target: &str) -> Profile {
+    match resolve(target) {
+        Ok(p) => p,
+        Err(_) if catalog_entry(target).is_some() => Profile::NONE,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The kernel profile a target compiles (`profile_<kind>`); empty for a
+/// target with no kernel.
+pub fn kernel_profile(target: &str) -> &'static str {
+    profile(target).name
+}
+
+/// `crate::platform::chip::<NAME>_SIZE` of `p`: its TOML's `[kernel]
 /// <name>_kb`, in bytes, as build.rs generates it.
-fn chip_size(profile: &str, konst: &str) -> Option<u64> {
+fn chip_size(p: Profile, konst: &str) -> Option<u64> {
     let key = format!("{}_kb", konst.strip_suffix("_SIZE")?.to_ascii_lowercase());
-    let doc: toml::Table = toml::from_str(profile_toml(profile)?).ok()?;
-    let kb = doc.get("kernel")?.get(&key)?.as_integer()?;
+    let kb = p.kernel()?.get(&key)?.as_integer()?;
     u64::try_from(kb).ok().map(|kb| kb * 1024)
 }
 
@@ -87,11 +168,10 @@ fn chip_size(profile: &str, konst: &str) -> Option<u64> {
 /// takes from `platform::chip` ([`chip_size`]). `None` for anything else
 /// (profile_rp's per-silicon `crate::platform::chip::…` sizes, which the
 /// silicon TOML carries and the target descriptor reads).
-fn eval(body: &str, expr: &str) -> Option<u64> {
+fn eval(p: Profile, expr: &str) -> Option<u64> {
     let expr = expr.trim();
     if let Some(konst) = expr.strip_prefix("crate::platform::chip::") {
-        let profile = body.strip_prefix("mod ")?.split_whitespace().next()?;
-        return chip_size(profile, konst);
+        return chip_size(p, konst);
     }
     if let Some(v) = expr
         .split('*')
@@ -108,7 +188,7 @@ fn eval(body: &str, expr: &str) -> Option<u64> {
         // An unconditional declaration only: a cfg-guarded one names a
         // per-die figure the profile alone does not fix.
         let mut guarded = false;
-        for line in body.lines() {
+        for line in p.body().lines() {
             let t = line.trim();
             if t.starts_with("#[cfg(") {
                 guarded = true;
@@ -116,7 +196,7 @@ fn eval(body: &str, expr: &str) -> Option<u64> {
             }
             if let Some(rest) = t.strip_prefix(&decl) {
                 if !guarded {
-                    return eval(body, rest.trim_end_matches(';'));
+                    return eval(p, rest.trim_end_matches(';'));
                 }
             }
             if !t.is_empty() && !t.starts_with("//") {
@@ -130,7 +210,8 @@ fn eval(body: &str, expr: &str) -> Option<u64> {
 /// `(pool name, value)` rows of a profile table (`STATIC_POOLS` or
 /// `DEFAULT_RESERVES`); a value the profile does not fix is `None`.
 fn profile_table(target: &str, table: &str) -> Vec<(String, Option<u64>)> {
-    let body = profile_body(kernel_profile(target));
+    let p = profile(target);
+    let body = p.body();
     let Some(start) = body.find(&format!("pub const {table}: &[(u16, usize)] = &[")) else {
         return Vec::new();
     };
@@ -144,7 +225,7 @@ fn profile_table(target: &str, table: &str) -> Vec<(String, Option<u64>)> {
         let Some((konst, value)) = row.trim_end_matches("),").split_once(',') else {
             continue;
         };
-        rows.push((konst.to_ascii_lowercase(), eval(body, value)));
+        rows.push((konst.to_ascii_lowercase(), eval(p, value)));
     }
     rows
 }
@@ -190,7 +271,7 @@ pub fn kernel_has_pool(target: &str, pool: &str) -> bool {
 pub fn edge_tables_sized_at_boot(target: &str) -> bool {
     matches!(
         kernel_profile(target),
-        "profile_linux" | "profile_bcm2712" | "profile_uefi"
+        "profile_process" | "profile_bcm2712" | "profile_uefi"
     )
 }
 
@@ -198,7 +279,7 @@ pub fn edge_tables_sized_at_boot(target: &str) -> bool {
 /// range, within which Linux, bcm2712, uefi and RP size their module tables
 /// from the graph; wasm's static module table.
 pub fn kernel_max_modules(target: &str) -> usize {
-    eval(profile_body(kernel_profile(target)), "MAX_MODULES").unwrap_or(32) as usize
+    eval(profile(target), "MAX_MODULES").unwrap_or(32) as usize
 }
 
 /// Graph edges a target's kernel admits, and so its channel-id range
@@ -209,7 +290,7 @@ pub fn kernel_max_edges(target: &str) -> usize {
     if edge_tables_sized_at_boot(target) {
         BOOT_SIZED_MAX_EDGES
     } else {
-        eval(profile_body(kernel_profile(target)), "GRAPH_EDGES").unwrap_or(128) as usize
+        eval(profile(target), "GRAPH_EDGES").unwrap_or(128) as usize
     }
 }
 
@@ -236,7 +317,7 @@ pub fn crossing_arena_charge(runtime: &str, crossings: u64) -> u64 {
 /// bytes, where `target`'s kernel profile fixes one. The RP profile's is per
 /// die, which the silicon TOML carries (`[kernel] module_code_kb`).
 pub fn kernel_module_code_ceiling(target: &str) -> Option<u64> {
-    eval(profile_body(kernel_profile(target)), "MAX_MODULE_CODE_SIZE")
+    eval(profile(target), "MAX_MODULE_CODE_SIZE")
 }
 
 /// `MAX_GRAPH_EDGES` of a kernel that sizes its edge tables at boot
@@ -289,7 +370,7 @@ pub fn state_carve(n: u64) -> u64 {
 /// `MODULE_HOST_SCRATCH_BYTES`). The module's own state and heap are then not
 /// the kernel's. `None` where modules run in place.
 pub fn kernel_module_host(runtime: &str) -> Option<(u64, u64)> {
-    let body = profile_body(kernel_profile(runtime));
+    let body = profile(runtime);
     Some((
         eval(body, "MODULE_HOST_STATE_BYTES")?,
         eval(body, "MODULE_HOST_SCRATCH_BYTES")?,
@@ -305,41 +386,11 @@ pub fn iso_carve(n: u64) -> u64 {
         .map_or(u64::MAX, |c| c as u64)
 }
 
-/// The heap a native seats for an instance with `params` on `runtime`'s
-/// kernel, by the native's seat rule (`fluxor_abi::platform::native`,
-/// `fluxor_contracts::state_arena::heap_seat_bytes`). `None` for a native
-/// that seats none.
-pub fn kernel_native_seat(runtime: &str, hash: u32, params: &[u8]) -> Option<u64> {
-    use fluxor_abi::platform::native;
-    let table = match kernel_profile(runtime) {
-        "profile_linux" => native::linux::HEAP_SEAT_BY_HASH,
-        "profile_wasm" => native::wasm::HEAP_SEAT_BY_HASH,
-        _ => &[],
-    };
-    let (_, seat) = table.iter().find(|&&(h, _)| h == hash)?;
-    Some(
-        fluxor_contracts::state_arena::heap_seat_bytes(seat, params).map_or(u64::MAX, |b| b as u64),
-    )
-}
-
-/// The native modules `runtime`'s kernel instantiates, as `(name hash, state
-/// bytes)`: the state each one's vtable takes from the state arena, generated
-/// from its manifest (`fluxor_abi::platform::native`). Empty for a kernel
-/// with none.
-pub fn kernel_natives(runtime: &str) -> &'static [(u32, u32)] {
-    use fluxor_abi::platform::native;
-    match kernel_profile(runtime) {
-        "profile_linux" => native::linux::STATE_BYTES_BY_HASH,
-        "profile_wasm" => native::wasm::STATE_BYTES_BY_HASH,
-        _ => &[],
-    }
-}
-
 /// Where `runtime`'s kernel grows module heaps in segments (`HEAP_SEGMENTS`
 /// above 1) past the declared heap it commits at instantiation:
 /// `(segments, quantum)`.
 pub fn kernel_elastic_heaps(runtime: &str) -> Option<(usize, usize)> {
-    let body = profile_body(kernel_profile(runtime));
+    let body = profile(runtime);
     let segments = eval(body, "HEAP_SEGMENTS")?;
     (segments > 1).then_some((segments as usize, eval(body, "ELASTIC_QUANTUM")? as usize))
 }
@@ -349,7 +400,7 @@ pub fn kernel_elastic_heaps(runtime: &str) -> Option<(usize, usize)> {
 /// arena before the module runs. Elsewhere a heap grows on demand, so its cap
 /// is a ceiling, not a load-time charge.
 pub fn kernel_commits_heaps(target: &str) -> bool {
-    eval(profile_body(kernel_profile(target)), "HEAP_SEGMENTS") == Some(1)
+    eval(profile(target), "HEAP_SEGMENTS") == Some(1)
 }
 
 /// The module state arena a graph on `runtime` is admitted against, in bytes,
@@ -401,7 +452,7 @@ fn cfg_const(src: &str, cfg: Option<&str>, name: &str) -> Option<u64> {
         }
         if let Some(rest) = t.strip_prefix("pub ").unwrap_or(t).strip_prefix(&decl) {
             if guard == cfg {
-                return eval("", rest.trim_end_matches(';'));
+                return eval(Profile::NONE, rest.trim_end_matches(';'));
             }
         }
         if !t.is_empty() && !t.starts_with("//") {
@@ -433,30 +484,35 @@ pub fn kernel_lane_targets() -> u64 {
 
 /// The lanes `target`'s kernel holds across every target where its lane
 /// table is compiled in (`STATIC_LANES`: wasm); `None` where the table is
-/// sized at boot from what the targets declare — allocated on Linux, carved
+/// sized at boot from what the targets declare — allocated on a process host, carved
 /// on aarch64, carved from the per-graph static pool on RP
 /// (`kernel::mem::table`), where the compiled figure goes unused.
 pub fn kernel_static_lanes(target: &str) -> Option<u64> {
     match kernel_profile(target) {
         "profile_wasm" => cfg_const(
             KERNEL_LANES,
-            Some("not(any(feature = \"host-linux\", feature = \"aarch64-metal\"))"),
+            Some("not(any(fluxor_process, feature = \"aarch64-metal\"))"),
             "STATIC_LANES",
         ),
         _ => None,
     }
 }
 
-/// The Linux host-process backend, embedded for its sandbox and PTY-session
-/// index ranges.
-const KERNEL_HOST_BACKEND: &str = include_str!("../../src/platform/linux/host_backend.rs");
-
 /// The index range the kernel holds `pool`'s table within on `target`, with
 /// what the range is: a boot plan whose ceiling passes it is refused at boot
 /// naming the pool. `None` for a pool with no such range (its table is bound
 /// only by the memory the platform gives it).
 pub fn kernel_pool_range(target: &str, pool: &str) -> Option<(u64, &'static str)> {
-    let linux = kernel_profile(target) == "profile_linux";
+    // A process host's host-process backend states its index ranges in its
+    // target TOML (`[kernel] sandbox_range`, `terminal_session_range`), the
+    // facts its kernel build generates them from.
+    let host_range = |key: &str| {
+        profile(target)
+            .kernel()?
+            .get(key)?
+            .as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+    };
     match pool {
         "module_slots" => Some((
             kernel_max_modules(target) as u64,
@@ -471,10 +527,12 @@ pub fn kernel_pool_range(target: &str, pool: &str) -> Option<(u64, &'static str)
             handle_index_range(),
             "handle index range (handle::INDEX_LIMIT)",
         )),
-        "sandboxes" if linux => cfg_const(KERNEL_HOST_BACKEND, None, "MAX_SANDBOXES")
-            .map(|n| (n, "sandbox-index range (MAX_SANDBOXES)")),
-        "tty_sessions" if linux => cfg_const(KERNEL_HOST_BACKEND, None, "MAX_TTY_SESSIONS")
-            .map(|n| (n, "session-id range (MAX_TTY_SESSIONS)")),
+        "sandboxes" => {
+            host_range("sandbox_range").map(|n| (n, "sandbox-index range (MAX_SANDBOXES)"))
+        }
+        "tty_sessions" => {
+            host_range("terminal_session_range").map(|n| (n, "session-id range (MAX_TTY_SESSIONS)"))
+        }
         _ => None,
     }
 }
@@ -613,7 +671,7 @@ pub fn plan_pool(
     declared: &PoolFigures,
     entries: &PoolFigures,
 ) -> PoolPlan {
-    let profile = kernel_profile(target);
+    let p = profile(target);
     let static_size = kernel_pool_static_size(target, pool);
     let structural = match pool {
         "module_slots" => {
@@ -621,23 +679,21 @@ pub fn plan_pool(
         }
         "channels" => shape.edges + shape.fans + 2 * shape.workload_edges + shape.crossings,
         "owners" => 1 + shape.workloads,
-        "sandboxes" if profile == "profile_linux" => {
+        "sandboxes" if p.name == "profile_process" => {
             plan_pool(target, "owners", shape, declared, entries)
                 .ceiling()
                 .saturating_sub(1)
         }
         // Whole quanta under the elastic ceiling.
         "elastic_grants" => {
-            let quantum = eval(profile_body(profile), "ELASTIC_QUANTUM")
-                .unwrap_or(1)
-                .max(1);
+            let quantum = eval(p, "ELASTIC_QUANTUM").unwrap_or(1).max(1);
             plan_pool(target, "elastic_region", shape, declared, entries).ceiling() / quantum
         }
         // One more than the live allocations between the holes: a module's
         // state, heap arena and segments, the elastic grants, an isolated
         // module's stack.
         "state_free_list" if static_size.is_none() => {
-            let segments = eval(profile_body(profile), "HEAP_SEGMENTS").unwrap_or(1);
+            let segments = eval(p, "HEAP_SEGMENTS").unwrap_or(1);
             plan_pool(target, "module_slots", shape, declared, entries).ceiling() * (2 + segments)
                 + plan_pool(target, "elastic_grants", shape, declared, entries).ceiling()
                 + plan_pool(target, "isolated_slots", shape, declared, entries).ceiling()

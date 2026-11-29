@@ -2,9 +2,9 @@
 //! project and this module ABI".
 //!
 //! [`ModuleResolver::resolve`] returns a [`ModuleArtifact`]: its manifest
-//! (variant applied), its `.fmod` (when built), its native-ness, its ISR
-//! export and its source directory all come from that one value, read from
-//! one origin. Nothing else in the tools opens a module's `manifest.toml` or
+//! (variant applied), its `.fmod` (when built), whether a host provider
+//! realises it, its ISR export and its source directory all come from that
+//! one value, read from one origin. Nothing else in the tools opens a module's `manifest.toml` or
 //! `.fmod` to find a module of a graph, reads `fluxor.lock` module pins, or
 //! builds a `<type>-<variant>` name.
 //!
@@ -20,13 +20,13 @@
 //! 2. **The project's tree**: its module layers and the graph's
 //!    `module_search_paths`, every one inside the project. A type in two of
 //!    these places is refused as ambiguous.
-//! 3. **Fluxor's catalog** (the install root), for native modules only.
+//! 3. **Fluxor's catalog** (the install root), for host-provider modules only.
 //!
 //! A launch of a workload package resolves against the package alone
 //! ([`with_package_modules`]): each module it carries, as the `.fmod` and
-//! `manifest.toml` it was packed with, then the catalog for native modules.
-//! No `fluxor.lock`, tree or search path is read, so what a package runs is
-//! the same from any directory and inside any project.
+//! `manifest.toml` it was packed with, then the catalog for host-provider
+//! modules. No `fluxor.lock`, tree or search path is read, so what a package
+//! runs is the same from any directory and inside any project.
 //!
 //! Nothing else is read: no working directory, no sibling checkout.
 
@@ -72,7 +72,7 @@ thread_local! {
 
 /// Run `f`, whose graph resolvers ([`ModuleResolver::for_graph`]) resolve
 /// against the package modules in `dir` alone, then Fluxor's catalog for
-/// native modules.
+/// host-provider modules.
 pub fn with_package_modules<R>(dir: &Path, f: impl FnOnce() -> R) -> R {
     let outer = PACKAGE.with(|p| p.replace(Some(dir.to_path_buf())));
     let r = f();
@@ -118,7 +118,7 @@ pub enum Origin {
     /// A module directory in this project's layers or on the graph's
     /// `module_search_paths`.
     Tree { dir: PathBuf },
-    /// A native module directory in Fluxor's catalog (the install root).
+    /// A host-provider module directory in Fluxor's catalog (the install root).
     Catalog { dir: PathBuf },
     /// A module a workload package carries, in its `modules/` directory.
     Packaged { dir: PathBuf },
@@ -140,9 +140,10 @@ pub struct ModuleArtifact {
 }
 
 impl ModuleArtifact {
-    /// Built into the kernel: no `.fmod`, its params schema in its manifest.
-    pub fn is_native(&self) -> bool {
-        self.manifest.builtin
+    /// A host provider realises it (`[host_provider]`): no `.fmod`, its
+    /// params schema in its manifest.
+    pub fn is_host_provider(&self) -> bool {
+        self.manifest.host_provider.is_some()
     }
 
     /// The module's source directory, for a module of a tree.
@@ -158,10 +159,10 @@ impl ModuleArtifact {
         self.fmod.is_some()
     }
 
-    /// The packed module, read once. `Ok(None)` for a native module; `Err`
+    /// The packed module, read once. `Ok(None)` for a host-provider module; `Err`
     /// naming the artefact and the remedy when a PIC module has no build.
     pub fn module_info(&self) -> Result<Option<&ModuleInfo>> {
-        if self.is_native() {
+        if self.is_host_provider() {
             return Ok(None);
         }
         if let Some(info) = self.info.get() {
@@ -199,7 +200,7 @@ impl ModuleArtifact {
     /// header bit, else a scan of its source. `Err` when neither is at hand.
     pub fn exports_isr_entry(&self) -> Result<bool> {
         if self.fmod.is_some() {
-            let info = self.module_info()?.expect("a built module is not native");
+            let info = self.module_info()?.expect("a built module is code");
             return Ok(fluxor_abi::wire::fmod::header::Header::read(&info.data)
                 .is_some_and(|h| h.flags & fluxor_abi::wire::fmod::header::flag::ISR != 0));
         }
@@ -251,7 +252,7 @@ pub struct ResolverSpec {
     pub store_dir: Option<PathBuf>,
     /// A workload package's `modules/`: each module it carries as
     /// `<artifact>.fmod` beside its manifest, `<artifact>.toml`. When set,
-    /// these and the catalog's native modules are all that resolve: no
+    /// these and the catalog's host-provider modules are all that resolve: no
     /// `fluxor.lock`, tree or search path is read.
     pub package: Option<PathBuf>,
 }
@@ -507,7 +508,7 @@ impl ModuleResolver {
         );
         if let Some(dir) = self.catalog_dir(type_name) {
             out.push_str(&format!(
-                "; {} is a module of Fluxor's catalog that is not native, so this project \
+                "; {} is a module of Fluxor's catalog that is code, so this project \
                  has no build of it — pin it from fluxor (`fluxor update`)",
                 dir.display()
             ));
@@ -534,7 +535,7 @@ impl ModuleResolver {
             )];
             match &self.spec.install_root {
                 Some(i) => out.push(format!(
-                    "not a native module of Fluxor's catalog at {}",
+                    "not a host-provider module of Fluxor's catalog at {}",
                     i.display()
                 )),
                 None => out.push("no Fluxor catalog found".to_string()),
@@ -561,7 +562,7 @@ impl ModuleResolver {
         }
         match &self.spec.install_root {
             Some(i) => out.push(format!(
-                "not a native module of Fluxor's catalog at {}",
+                "not a host-provider module of Fluxor's catalog at {}",
                 i.display()
             )),
             None => out.push("no Fluxor catalog found".to_string()),
@@ -654,7 +655,7 @@ impl ModuleResolver {
         found
     }
 
-    /// `T` in Fluxor's catalog, native or not.
+    /// `T` in Fluxor's catalog, host provider or code.
     fn catalog_dir(&self, type_name: &str) -> Option<PathBuf> {
         let install = self.spec.install_root.as_ref()?;
         MODULE_LAYERS
@@ -674,7 +675,7 @@ impl ModuleResolver {
             }
             if let Some(dir) = self.catalog_dir(type_name) {
                 let a = self.materialise_dir(type_name, variant, &dir, true)?;
-                if a.is_native() {
+                if a.is_host_provider() {
                     return Ok(Some(a));
                 }
             }
@@ -717,7 +718,7 @@ impl ModuleResolver {
         }
         if let Some(dir) = self.catalog_dir(type_name) {
             let a = self.materialise_dir(type_name, variant, &dir, true)?;
-            if a.is_native() {
+            if a.is_host_provider() {
                 return Ok(Some(a));
             }
         }
@@ -939,11 +940,11 @@ impl ModuleResolver {
             .map_err(|e| format!("cannot read it: {e}"))
             .and_then(|text| {
                 let m = accept(&text, self.spec.abi.name(), None)?;
-                if m.builtin {
+                if m.host_provider.is_some() {
                     if let Some(v) = variant {
                         return Err(format!(
-                            "variant '{v}' requested, but the type is built into the kernel — \
-                             native modules have no variants; drop `variant:`"
+                            "variant '{v}' requested, but a host provider realises the type — \
+                             a host-provider module has no variants; drop `variant:`"
                         ));
                     }
                     return Ok(m);
@@ -961,7 +962,10 @@ impl ModuleResolver {
         } else {
             artifact_name(type_name, variant)
         };
-        let fmod = match (&self.spec.shelf, manifest.builtin || catalog) {
+        let fmod = match (
+            &self.spec.shelf,
+            manifest.host_provider.is_some() || catalog,
+        ) {
             (Some(shelf), false) => {
                 Some(shelf.join(format!("{artifact}.fmod"))).filter(|p| p.is_file())
             }

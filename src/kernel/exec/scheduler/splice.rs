@@ -162,6 +162,10 @@ pub enum AddError {
     /// A module's name resolves in neither the loader nor the native
     /// registry.
     UnknownModule,
+    /// A host-provider module the node cannot realise: the host runs no
+    /// providers, the add is a workload's, or its implementation record is
+    /// malformed.
+    HostProviderRefused,
     /// A workload module names an interrupt-mode domain, or a module of the
     /// node's graph in an `irq` domain lacks its IRQ or interrupt entry.
     InterruptDomain,
@@ -228,6 +232,7 @@ impl AddError {
             AddError::ChannelOpenFailed => errno::ENOMEM,
             AddError::Instantiate => errno::ENOEXEC,
             AddError::UnknownModule => errno::ENOENT,
+            AddError::HostProviderRefused => errno::EACCES,
             AddError::InterruptDomain => errno::ENOTSUP,
             AddError::WouldBlock => errno::EAGAIN,
             AddError::LaneAttachFailed | AddError::WorkspaceBusy => errno::EBUSY,
@@ -257,6 +262,7 @@ impl AddError {
             AddError::NodeModuleRefused => "edge into a module of the node's graph",
             AddError::UnboundEnv => "unbound env record",
             AddError::UnknownModule => "module name does not resolve",
+            AddError::HostProviderRefused => "host provider refused",
             AddError::InterruptDomain => "interrupt-mode domain",
             AddError::GroupsExhausted => "mailbox groups exhausted",
             AddError::OwnerSlotsExhausted => "owner slots exhausted",
@@ -520,6 +526,9 @@ fn check_module(
     if super::params_carry_tag(m.params, fluxor_contracts::graph::env_bind::BIND_TAG) {
         return Err(AddError::UnboundEnv);
     }
+    if m.host_provider {
+        return check_host_provider(m, system).map(|()| (None, super::params_level(m.params)));
+    }
     let resolver = resolving_loader(m.name_hash, loader);
     let loaded = resolver.find_by_name_hash(m.name_hash);
     let native = native::lookup(m.name_hash);
@@ -564,10 +573,40 @@ fn check_module(
     Ok((loaded.ok(), level))
 }
 
+/// A host-provider module is the node's alone (a workload never starts a
+/// host process with a provider's privilege), runs outside interrupt-mode
+/// domains, needs a host that realises providers, and carries a well-formed
+/// implementation record.
+fn check_host_provider(m: &ModuleRecord<'_>, system: bool) -> Result<(), AddError> {
+    let why = if !system {
+        Some("a workload's graph carries no host provider")
+    } else if crate::kernel::sys::hal::host_provider().is_none() {
+        Some("this node's host runs no host providers")
+    } else if super::domain_exec_mode(usize::from(m.domain)).is_interrupt() {
+        return Err(AddError::InterruptDomain);
+    } else if fluxor_contracts::host_provider::find_in_params(m.params)
+        .is_none_or(|r| fluxor_contracts::host_provider::decode(r).is_err())
+    {
+        Some("its implementation record is missing or malformed")
+    } else {
+        None
+    };
+    match why {
+        Some(why) => {
+            crate::warn!(
+                "[splice] host-provider module {:#010x} refused: {why}",
+                m.name_hash
+            );
+            Err(AddError::HostProviderRefused)
+        }
+        None => Ok(()),
+    }
+}
+
 /// How this node runs a workload's modules.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WorkloadGate {
-    /// In the runtime's own process (the Linux runtime): not metal, and its
+    /// In the runtime's own process (a kernel that is a process of its host): not metal, and its
     /// CAPS says the isolation is the process.
     Host,
     /// Unprivileged at this level: the strongest the node implements for
@@ -579,8 +618,8 @@ pub enum WorkloadGate {
 
 impl WorkloadGate {
     /// The workload posture (`contracts::workload::POSTURE_*`) a node with
-    /// this gate realizes for a graph workload, `None` for none: the Linux
-    /// runtime `SHARED` (the isolation is its process, said as it is), a
+    /// this gate realizes for a graph workload, `None` for none: a process
+    /// host's runtime `SHARED` (the isolation is its process, said as it is), a
     /// metal node with a backend `ISOLATED`, one without nothing.
     pub fn posture(self) -> Option<u8> {
         use crate::abi::contracts::workload as wl;
@@ -691,14 +730,14 @@ fn workload_level(
     r
 }
 
-/// This node's [`WorkloadGate`] for `lm`. The Linux runtime is a process,
-/// not metal. A metal node with a protection backend gates at the strongest
+/// This node's [`WorkloadGate`] for `lm`. A kernel that is a process of its
+/// host (`cfg(fluxor_process)`) leaves confinement to the host. A metal node with a protection backend gates at the strongest
 /// level it implements for the module: isolated under an MMU; on an MPU
 /// isolated when the module's code can be drawn as one region, else
 /// contained.
 #[inline(never)]
 fn node_gate(lm: Option<&crate::kernel::module::loader::LoadedModule>) -> WorkloadGate {
-    if cfg!(feature = "host-linux") {
+    if cfg!(fluxor_process) {
         return WorkloadGate::Host;
     }
     if crate::kernel::sys::hal::protection_gateway_table().is_null() {
@@ -1167,11 +1206,13 @@ fn append_edges(st: &StagedAdd, map: &[u8; 256]) -> Result<(), AddError> {
         let loader = unsafe { super::static_loader() };
         for (k, m) in st.graph.modules().enumerate() {
             let slot = st.slot(k);
-            super::collect_one_module_hints(
-                resolving_loader(m.name_hash, loader),
-                &entry_of(&m, slot),
-                slot,
-            );
+            if !m.host_provider {
+                super::collect_one_module_hints(
+                    resolving_loader(m.name_hash, loader),
+                    &entry_of(&m, slot),
+                    slot,
+                );
+            }
             // The level admission checked: the node's from its params, a
             // workload's set by the kernel (`workload_level`, decided again
             // here from the same facts rather than carried on the stack).
@@ -1347,6 +1388,7 @@ fn entry_of(m: &ModuleRecord<'_>, slot: usize) -> ModuleEntry {
         id: slot as ModuleId,
         domain_id: m.domain,
         pre_pass: m.pre_pass,
+        host_provider: m.host_provider,
         params_ptr: if m.params.is_empty() {
             core::ptr::null()
         } else {
@@ -1460,6 +1502,13 @@ fn instantiate_one(
     entry: &ModuleEntry,
     slot: usize,
 ) -> Result<Option<DynamicModulePending>, AddError> {
+    if entry.host_provider {
+        let hook = crate::kernel::sys::hal::host_provider().ok_or(AddError::HostProviderRefused)?;
+        if hook.state_size != fluxor_contracts::host_provider::STATE_BYTES {
+            return Err(AddError::HostProviderRefused);
+        }
+        return instantiate_native(hook, None, entry, slot);
+    }
     // SAFETY: scheduler-thread graph-mutation context.
     let loader = resolving_loader(entry.name_hash, unsafe { super::static_loader() });
     match loader.find_by_name_hash(entry.name_hash) {
@@ -1471,7 +1520,7 @@ fn instantiate_one(
                 s.module_code_base[slot] = lm.code_base() as usize;
                 s.module_code_size[slot] = lm.header.code_size;
                 let code = (lm.code_base(), lm.header.code_size as usize);
-                instantiate_native(host, Some(code), entry, slot)
+                instantiate_native(host, Some((code, &lm.header)), entry, slot)
             }
         },
         Err(_) => match native::lookup(entry.name_hash) {
@@ -1481,20 +1530,27 @@ fn instantiate_one(
     }
 }
 
-/// Build a native module of `vt` into `slot`; `code` the payload a
-/// loaded-module host instantiates.
+/// Build a native module of `vt` into `slot`; `loaded` the payload a
+/// loaded-module host instantiates and the header it was loaded with, whose
+/// scheduling facts (step period and phase, deferred readiness) the slot
+/// takes as a PIC module's does.
 #[inline(never)]
 fn instantiate_native(
     vt: &'static native::NativeVtable,
-    code: Option<(*const u8, usize)>,
+    loaded: Option<(
+        (*const u8, usize),
+        &crate::kernel::module::loader::ModuleHeader,
+    )>,
     entry: &ModuleEntry,
     slot: usize,
 ) -> Result<Option<DynamicModulePending>, AddError> {
+    let code = loaded.map(|(code, _)| code);
     // The kernel's own params tags (protection, IRQ, interrupt budget), as
     // a PIC module's are read at its load.
     super::parse_protection_config(slot, entry.params());
     let init = NativeInit {
         slot,
+        name_hash: entry.name_hash,
         params: entry.params(),
         code,
     };
@@ -1504,6 +1560,17 @@ fn instantiate_native(
     s.modules[slot] = ModuleSlot::Native(module);
     super::set_module_type_hash(slot, entry.name_hash);
     s.deferred_ready[slot] = false;
+    if let Some((_, header)) = loaded {
+        s.deferred_ready[slot] =
+            header.flags & crate::abi::wire::fmod::header::flag::DEFERRED_READY != 0;
+        let period = header.step_period;
+        s.step_period[slot] = period;
+        s.step_phase[slot] = if period > 0 {
+            header.step_phase % period
+        } else {
+            0
+        };
+    }
     Ok(None)
 }
 

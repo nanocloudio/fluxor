@@ -1,15 +1,6 @@
 // =============================================================================
-// Native modules a host provider serves
+// Modules a host provider realises
 // =============================================================================
-
-/// The `host_lane` port-pair entry of a provider's address-control pair.
-const HOST_PROVIDER_ADDR_ENTRY: &str = "NetProto:tlv16:265";
-
-/// The channel entry of socket traffic: any `tlv16` record whole, as a lane
-/// carries it (`platform::linux::host_lane`'s lane channel,
-/// `fluxor_provider_net::serve::SOCKET_ENTRY`). Socket traffic crosses a
-/// `host_lane` on lanes alone, never on a static pair.
-const HOST_LANE_SOCKET_ENTRY: &str = "NetProto:tlv16:65538";
 
 /// The `(tag, value)` entries of a packed params TLV
 /// (`[0xFE][0x01][len u16][tag len value …][0xFF][0x00]`).
@@ -44,29 +35,78 @@ fn packed_u32(tlv: &[u8], manifest: &Manifest, name: &str) -> u32 {
         })
 }
 
-/// Build every instance of a built-in a host provider serves
-/// (`[host_provider]`, `linux_net`) as the `host_lane` that runs it. Its
-/// lanes ([`assign_node_lanes`], marked in `is_lane`) are the node graph's
-/// socket consumers and stay lane edges; every other edge into or out of
-/// it is renumbered onto the lane's one static pair, which carries fixed
-/// roles alone: `addr_ctl` in and `addr_evt` out. Anything else wired to
-/// it is socket traffic on a static pair, refused.
+/// An instance's param `name` as the provider's argument states it: a
+/// number in decimal, a string as it is, an enum by its value's name; the
+/// manifest's default when the instance packs none.
+fn packed_word(tlv: &[u8], manifest: &Manifest, name: &str) -> Result<String> {
+    use crate::manifest::ManifestParamType as T;
+    let p = manifest
+        .params
+        .iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "`[host_provider] args` names `{name}`, which is no param of the module"
+            ))
+        })?;
+    let packed = packed_params(tlv)
+        .into_iter()
+        .find(|&(t, _)| t == p.tag)
+        .map(|(_, v)| v);
+    Ok(match p.ptype {
+        T::U8 | T::U16 | T::U32 => packed_u32(tlv, manifest, name).to_string(),
+        T::Str => packed.map_or_else(
+            || p.default_str.clone(),
+            |v| String::from_utf8_lossy(v).into_owned(),
+        ),
+        T::Enum => match packed.and_then(|v| v.first().copied()) {
+            Some(raw) => p
+                .enum_values
+                .iter()
+                .find(|(_, val)| *val == raw)
+                .map(|(n, _)| n.clone())
+                .ok_or_else(|| {
+                    Error::Config(format!("param `{name}` packs {raw}, none of its values"))
+                })?,
+            None => p.default_str.clone(),
+        },
+    })
+}
+
+/// Realise every instance of a module a host provider realises
+/// (`[host_provider]`): the instance keeps its own name hash, ports and edge
+/// indices; its entry is flagged [`ModuleEntry::host_provider`] and its params
+/// become the kernel's reserved tags plus the implementation record
+/// (`fluxor_contracts::host_provider`), one extended entry after the basic
+/// section. Every edge into or out of it that is not one of its lanes
+/// ([`assign_node_lanes`], marked in `is_lane`) must land on a port one of
+/// the `[host_provider] channels` carries: a port no channel carries cannot be
+/// wired, and for a lane target that is socket traffic, which reaches it over
+/// lanes.
 ///
-/// The provider's argument states the instance's sizes and the contracts
-/// it serves — those of its manifest no other module of the graph provides
-/// ([`host_provider_serves`]); its lanes, the graph's and its workloads',
-/// are reached by the module's type name, as many as its `lanes` param
-/// says. The graph's validators have already run against the module's own
-/// manifest.
+/// The provider's argument states the params `[host_provider] args` names,
+/// the contracts it serves — those of its manifest no other module of the
+/// graph provides ([`host_provider_serves`]) — when it serves any, and the
+/// ports the graph wired (`wired`), when it wired any. Its lanes, the graph's
+/// and its workloads', are reached by the module's own name hash, as many as
+/// its `[lanes]` param says. The graph's validators have already run against
+/// the module's own manifest. A target whose platform runs no host provider
+/// (`[target] host_providers`) refuses the instance.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the composition's per-module tables, threaded through as they stand"
+)]
 fn realize_host_providers(
     entries: &mut [ModuleEntry],
     names: &[String],
     types: &[String],
     manifests: &HashMap<String, Manifest>,
-    edges: &mut [(u16, u16, u8, u8, u8)],
+    edges: &[(u16, u16, u8, u8, u8)],
     is_lane: &[bool],
+    target: (&str, bool),
     r: &ModuleResolver,
 ) -> Result<()> {
+    use fluxor_contracts::host_provider::{self as record, NO_PORT};
     for m in 0..entries.len() {
         let Some(manifest) = names.get(m).and_then(|n| manifests.get(n)) else {
             continue;
@@ -75,73 +115,228 @@ fn realize_host_providers(
             continue;
         };
         let name = &names[m];
-        let port = |p: &str| manifest.find_port_by_name(p).map(|(_, i, _)| i);
-        let (addr_ctl, addr_evt) = (port("addr_ctl"), port("addr_evt"));
-        let me = m as u16;
-        let static_pair = |what: &str, p: u8| {
-            Error::Config(format!(
-                "module '{name}': {what} port {p} is not one its host provider's static pair \
-                 carries: the pair carries address control alone, and socket traffic reaches \
-                 it over lanes (`{name}.{LANE_COMMANDS_PORT}`, `{name}.{LANE_EVENTS_PORT}`)"
-            ))
+        let (target_name, host_providers) = target;
+        if !host_providers {
+            return Err(Error::Config(format!(
+                "module '{name}': a host provider realises `{}`, and target `{target_name}` runs \
+                 none (its descriptor states no `[target] host_providers`)",
+                types[m]
+            )));
+        }
+        let port = |p: &Option<String>, want: u8| {
+            p.as_deref()
+                .and_then(|p| manifest.find_port_by_name(p))
+                .filter(|&(dir, _, _)| (dir == 0) == (want == 0))
+                .map(|(_, i, _)| i)
         };
-        for (i, e) in edges.iter_mut().enumerate() {
+        // Per channel: the input port index it carries, the output's.
+        let mut carried: Vec<(Option<u8>, Option<u8>)> = Vec::new();
+        for (k, c) in hp.channels.iter().enumerate() {
+            let input = port(&c.input, 0);
+            let output = port(&c.output, 1);
+            if (c.input.is_some() && input.is_none()) || (c.output.is_some() && output.is_none()) {
+                return Err(Error::Config(format!(
+                    "module '{name}': `[host_provider] channels` entry {k} names a port it does \
+                     not have"
+                )));
+            }
+            carried.push((input, output));
+        }
+        let lanes = manifest.lanes.as_ref().map_or(Ok(0), |l| {
+            let n = packed_u32(&entries[m].params, manifest, &l.param);
+            u8::try_from(n).map_err(|_| {
+                Error::Config(format!(
+                    "module '{name}': `{}` = {n} lanes, and a host provider carries at most {}",
+                    l.param,
+                    u8::MAX
+                ))
+            })
+        })?;
+        let me = m as u16;
+        let uncarried = |what: &str, p: u8| {
+            let dir = if what == "input" { 0 } else { 1 };
+            let port = manifest
+                .find_port_spec(dir, p)
+                .and_then(|s| s.name.clone())
+                .unwrap_or_else(|| p.to_string());
+            if manifest.lanes.is_some() {
+                Error::Config(format!(
+                    "module '{name}': {what} port `{port}` is not one its host provider's \
+                     channels carry: socket traffic reaches it over lanes \
+                     (`{name}.{LANE_COMMANDS_PORT}`, `{name}.{LANE_EVENTS_PORT}`)"
+                ))
+            } else {
+                Error::Config(format!(
+                    "module '{name}': {what} port `{port}` is not one its host provider's \
+                     channels carry"
+                ))
+            }
+        };
+        let mut wired: Vec<String> = Vec::new();
+        let mut note = |dir: u8, p: u8| {
+            if let Some(n) = manifest.find_port_spec(dir, p).and_then(|s| s.name.clone()) {
+                if !wired.contains(&n) {
+                    wired.push(n);
+                }
+            }
+        };
+        for (i, e) in edges.iter().enumerate() {
             if is_lane.get(i).copied().unwrap_or(false) {
                 continue;
             }
             if e.1 == me {
-                if e.2 == 0 && Some(e.4) == addr_ctl {
-                    e.4 = 0;
-                } else {
-                    return Err(static_pair("input", e.4));
+                if e.2 != 0 || !carried.iter().any(|c| c.0 == Some(e.4)) {
+                    return Err(uncarried("input", e.4));
                 }
+                note(0, e.4);
             }
             if e.0 == me {
-                if Some(e.3) == addr_evt {
-                    e.3 = 0;
-                } else {
-                    return Err(static_pair("output", e.3));
+                if !carried.iter().any(|c| c.1 == Some(e.3)) {
+                    return Err(uncarried("output", e.3));
                 }
+                note(1, e.3);
             }
         }
+        check_provider_args(name, hp)?;
         let tlv = &entries[m].params;
-        let mut args = format!(
-            "max_conns={} write_buf_kib={} listen_backlog={}",
-            packed_u32(tlv, manifest, "max_conns"),
-            packed_u32(tlv, manifest, "write_buf_kib"),
-            packed_u32(tlv, manifest, "listen_backlog"),
-        );
-        let lanes = manifest
-            .lanes
-            .as_ref()
-            .map_or(0, |l| packed_u32(tlv, manifest, &l.param));
+        // A host-provider module's params reach its provider as words of its
+        // argument, written here: a value the node binds at run time
+        // (`${env:…}`) would reach it unbound.
+        let mut binds = false;
+        fluxor_contracts::params_tlv::walk_declared(tlv, |tag, _| {
+            binds |= tag == fluxor_contracts::graph::env_bind::BIND_TAG;
+        });
+        if binds {
+            return Err(Error::Config(format!(
+                "module '{name}': a param bound from the node's environment (`${{env:…}}`): a \
+                 host provider's argument is written when the graph is composed; state the \
+                 value"
+            )));
+        }
+        // The module the provider realises, first: a provider that serves
+        // several manifests is told which this one is.
+        let mut words: Vec<(String, String)> = vec![(
+            fluxor_contracts::provider_args::MODULE.into(),
+            types[m].clone(),
+        )];
+        for a in &hp.args {
+            words.push((a.clone(), packed_word(tlv, manifest, a)?));
+        }
         // What it serves of the graph's contracts: none another module of
         // the graph provides.
         let serves = host_provider_serves(name, names, manifests);
-        args.push_str(&format!(" serves={}", serves.join(",")));
-        let mut lane = json!({
-            "name": name,
-            "type": "host_lane",
-            "runtime": hp.runtime,
-            "channels": HOST_PROVIDER_ADDR_ENTRY,
-            "args": args,
-            // A command is never dropped: a full lane holds its producer.
-            "overload": "block",
-            "serves": serves.join(","),
-            "lane_target": if lanes > 0 { types[m].as_str() } else { "" },
-            "lanes": lanes,
-        });
-        if let Some(pin) = provider_pin(&hp.runtime, r.project_root())? {
-            lane["runtime_digest"] = Value::String(pin);
+        if !hp.serves.is_empty() {
+            words.push(("serves".into(), serves.join(",")));
         }
-        let schema = schema::entry_schema(&lane, r)?.ok_or_else(|| {
+        if !wired.is_empty() {
+            words.push(("wired".into(), wired.join(",")));
+        }
+        let args = fluxor_contracts::provider_args::encode(
+            words.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        let serves: Vec<u16> = serves
+            .iter()
+            .map(|c| {
+                fluxor_abi::registry::contract_id(c).ok_or_else(|| {
+                    Error::Config(format!(
+                        "module '{name}': its host provider serves `{c}`, which is no registry \
+                         contract"
+                    ))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let channels: Vec<(&str, u8, u8)> = hp
+            .channels
+            .iter()
+            .zip(&carried)
+            .map(|(c, &(i, o))| (c.entry.as_str(), i.unwrap_or(NO_PORT), o.unwrap_or(NO_PORT)))
+            .collect();
+        let overload =
+            crate::manifest::HostProvider::overload_code(&hp.overload).ok_or_else(|| {
+                Error::Config(format!(
+                    "module '{name}': `[host_provider] overload = \"{}\"` is none the lane \
+                     implements",
+                    hp.overload
+                ))
+            })?;
+        let privileges = hp.privilege_bits().map_err(|p| {
             Error::Config(format!(
-                "module '{name}': its host provider runs in a `host_lane`, which this build \
-                 cannot resolve"
+                "module '{name}': its host provider names the privilege `{p}`, which is none a \
+                 host grants (`network_admin`, `raw_frames`, `low_ports`)"
             ))
         })?;
-        entries[m].params = pack_params_growing(&lane, &schema, None, name)?;
-        entries[m].name_hash = fnv1a_hash(b"host_lane");
+        let pin = provider_pin(&hp.runtime, r.project_root())?;
+        let bytes = record::encode(&record::Spec {
+            runtime: &hp.runtime,
+            pin,
+            overload,
+            lanes,
+            privileges,
+            serves: &serves,
+            channels: &channels,
+            args: &args,
+        })
+        .map_err(|e| {
+            Error::Config(format!(
+                "module '{name}': its implementation record cannot be written ({e:?})"
+            ))
+        })?;
+        let params = record_params(tlv, &bytes);
+        let len = graph::MODULE_HEAD_LEN + params.len();
+        if len > usize::from(u16::MAX) {
+            return Err(Error::Config(format!(
+                "module '{name}': its module record would be {len} bytes (its host provider's \
+                 argument is {} bytes), past the {} a record carries; state fewer or shorter \
+                 params",
+                args.len(),
+                u16::MAX
+            )));
+        }
+        entries[m].params = params;
+        entries[m].host_provider = true;
+    }
+    Ok(())
+}
+
+/// A host-provider module's params: the kernel's reserved tags of `tlv`
+/// (level, protection, restarts: tags from
+/// `params_tlv::FIRST_RESERVED_TAG`), the basic section's terminator, then
+/// the implementation `record` as the one extended entry
+/// `host_provider::PARAMS_TAG`.
+fn record_params(tlv: &[u8], record: &[u8]) -> Vec<u8> {
+    use fluxor_contracts::params_tlv::{FIRST_RESERVED_TAG, TLV_END, TLV_MAGIC, TLV_VERSION};
+    let mut out = vec![TLV_MAGIC, TLV_VERSION, 0, 0];
+    for (tag, value) in packed_params(tlv) {
+        if tag >= FIRST_RESERVED_TAG {
+            out.push(tag);
+            out.push(value.len() as u8);
+            out.extend_from_slice(value);
+        }
+    }
+    out.extend_from_slice(&[TLV_END, 0x00]);
+    let basic = schema::tlv_payload_len_field(out.len() - 4);
+    out[2..4].copy_from_slice(&basic);
+    out.push(fluxor_contracts::host_provider::PARAMS_TAG);
+    out.push(0x00);
+    let len = u16::try_from(record.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(record);
+    out
+}
+
+/// A host provider's argument states params by name beside words of the
+/// composer's and the runtime's own (`provider_args::RESERVED`): a param of
+/// one of those names would be read as the other, so it is refused.
+fn check_provider_args(name: &str, hp: &crate::manifest::HostProvider) -> Result<()> {
+    if let Some(a) = hp
+        .args
+        .iter()
+        .find(|a| fluxor_contracts::provider_args::RESERVED.contains(&a.as_str()))
+    {
+        return Err(Error::Config(format!(
+            "module '{name}': `[host_provider] args` names `{a}`, a word the composer or the \
+             runtime writes of its own; rename the param"
+        )));
     }
     Ok(())
 }
@@ -154,13 +349,30 @@ thread_local! {
     /// The runtime the image being composed runs on, when the composition
     /// names it ([`compose_on_runtime`]).
     static RUNTIME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// The host triple of the node the image being composed is for: its
+    /// target's `rust_target` ([`for_target`]); `None` when the graph names
+    /// no target.
+    static TRIPLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, whose compositions are for a node of `target` (the graph's, as
+/// the composer resolved it): the host providers its image pins are the ones
+/// built for that target's triple.
+pub(crate) fn for_target<R>(target: Option<&str>, project_root: &Path, f: impl FnOnce() -> R) -> R {
+    let triple = target
+        .and_then(|t| crate::target::load_target(t, project_root).ok())
+        .and_then(|d| d.build.map(|b| b.rust_target));
+    let outer = TRIPLE.with(|t| t.replace(triple));
+    let r = f();
+    TRIPLE.with(|t| t.replace(outer));
+    r
 }
 
 /// Run `f`, whose compositions are checks: each composes its graph as a run
 /// would, every refusal included, but binds no host provider binary, since
 /// its image is kept nowhere and the node that runs the graph composes its
-/// own. A `host_lane` of a check image carries no `runtime_digest`, so no
-/// runtime runs one.
+/// own. The implementation record of a check image pins no binary, so no
+/// host starts its provider.
 pub(crate) fn compose_as_check<R>(f: impl FnOnce() -> R) -> R {
     composing(true, None, f)
 }
@@ -189,15 +401,22 @@ fn composing<R>(check: bool, runtime: Option<std::path::PathBuf>, f: impl FnOnce
     r
 }
 
-/// The pin a node image carries for host provider `runtime`: the SHA-256,
-/// hex, of the binary beside the Linux runtime the image runs on, the one
-/// the composition names ([`compose_on_runtime`]), else the one this project
-/// runs graphs with (`project::linux_runtime`), where `make build` builds it
-/// and `fluxor sync` puts a pinned one. The `host_lane` refuses any other
-/// binary. A provider not there refuses the build: an image that pins
-/// nothing would run whatever lies beside the runtime. A check
-/// ([`compose_as_check`]) pins nothing (`None`), and says so once.
-fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<String>> {
+/// The pin a node image carries for host provider `runtime`: the SHA-256 of
+/// the binary beside the runtime the image runs on, the one the composition
+/// names ([`compose_on_runtime`]), else the one this project runs graphs with
+/// (`project::linux_runtime`). The host refuses any other binary.
+///
+/// Which binary that may be is the project's lock's to say. Fluxor, which
+/// builds the providers (its `[project].runtimes` names them), pins what it
+/// built (`make build`). Any other project pins the provider its
+/// `fluxor.lock` names for the triple of the node's target ([`for_target`]), and the binary there must be the one the lock pins:
+/// its digest is the one layer the lock's `content` address commits to. A
+/// provider the lock does not name refuses the build, as does a binary that
+/// is absent or other than the lock's (`fluxor sync` puts the pinned one
+/// there): an image that pins nothing would run whatever lies beside the
+/// runtime. A check ([`compose_as_check`]) pins nothing (`None`), and says
+/// so once.
+fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<[u8; 32]>> {
     if COMPOSING_CHECK.with(std::cell::Cell::get) {
         if !CHECK_NOTED.with(|c| c.replace(true)) {
             println!(
@@ -207,6 +426,40 @@ fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<String>> {
         }
         return Ok(None);
     }
+    // Runtimes are fluxor's alone (`oci_store::prepare_runtime`): only fluxor
+    // builds a provider it may pin unlocked; any other project's
+    // `[project].runtimes` naming one changes nothing.
+    let owned = crate::project::project_identity(project_root)
+        .map_err(Error::Config)?
+        .is_some_and(|p| p.name == "fluxor" && p.runtimes.iter().any(|r| r == runtime));
+    let triple = TRIPLE.with(|t| t.borrow().clone()).ok_or_else(|| {
+        Error::Config(format!(
+            "the graph names no target with a host triple, so which `{runtime}` its image pins \
+             cannot be told: name the node's target (`target: linux`)"
+        ))
+    })?;
+    let locked = if owned {
+        None
+    } else {
+        let lock = crate::store_resolve::read_store_lock(project_root)
+            .map_err(|e| Error::Config(e.to_string()))?
+            .unwrap_or_default();
+        let entry = lock
+            .artifacts
+            .into_iter()
+            .find(|a| {
+                a.kind == "runtime" && a.name == runtime && a.target.as_deref() == Some(&triple)
+            })
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "the host provider `{runtime}` is not in {}: a node image pins only the \
+                     provider binary its project pins (`fluxor/run/{runtime}-{triple}`; pin it \
+                     with `fluxor update` and put it in place with `fluxor sync`)",
+                    project_root.join("fluxor.lock").display()
+                ))
+            })?;
+        Some(entry)
+    };
     let path = RUNTIME
         .with(|r| r.borrow().clone())
         .unwrap_or_else(|| crate::project::linux_runtime(project_root))
@@ -214,54 +467,28 @@ fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<String>> {
     let bytes = std::fs::read(&path).map_err(|e| {
         Error::Config(format!(
             "the host provider `{runtime}` is not at {} ({e}): the node image pins the \
-             provider binary it runs; build it (`make build`) or sync it (`fluxor sync`)",
-            path.display()
+             provider binary it runs; {}",
+            path.display(),
+            if owned {
+                "build it (`make build`)"
+            } else {
+                "put the pinned one there (`fluxor sync`)"
+            }
         ))
     })?;
-    Ok(Some(crate::hash::hex(&crate::crypto::sha256(&bytes))))
-}
-
-/// A `host_lane` entry of the graph with the pin of the provider it runs
-/// (`runtime_digest`, [`provider_pin`]; none in a check); any other entry
-/// as it is. The
-/// composer writes the pin: one the graph states is refused.
-pub(crate) fn pin_host_lane(type_name: &str, mut module: Value, r: &ModuleResolver) -> Result<Value> {
-    if type_name != "host_lane" {
-        return Ok(module);
-    }
-    let field = |k: &str| {
-        module
-            .get(k)
-            .or_else(|| module.get("params").and_then(|p| p.get(k)))
-            .cloned()
-    };
-    if field("runtime_digest").is_some() {
-        return Err(Error::Config(
-            "a `host_lane` states `runtime_digest`, which the build writes from the provider \
-             binary it runs"
-                .into(),
-        ));
-    }
-    let runtime = field("runtime")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    let channels = field("channels")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
-    if let Some(i) = channels
-        .split(';')
-        .position(|c| c.trim() == HOST_LANE_SOCKET_ENTRY)
-    {
-        return Err(Error::Config(format!(
-            "a `host_lane` states socket traffic on its static pair {i} \
-             (`{HOST_LANE_SOCKET_ENTRY}`): a static pair carries fixed-role channels alone, and \
-             socket traffic reaches a provider over lanes (`lanes`, `lane_target`)"
-        )));
-    }
-    if let Some(pin) = provider_pin(&runtime, r.project_root())? {
-        if let Some(obj) = module.as_object_mut() {
-            obj.insert("runtime_digest".into(), Value::String(pin));
+    let pin = crate::crypto::sha256(&bytes);
+    let digest = crate::hash::hex(&pin);
+    if let Some(entry) = locked {
+        let content = crate::oci_store::sha256_hex_prefixed(format!("sha256:{digest}").as_bytes());
+        if entry.content.as_deref() != Some(content.as_str()) {
+            return Err(Error::Config(format!(
+                "the host provider at {} is not the `{runtime}` {} pins ({}): put the pinned \
+                 one there (`fluxor sync`)",
+                path.display(),
+                project_root.join("fluxor.lock").display(),
+                entry.digest
+            )));
         }
     }
-    Ok(module)
+    Ok(Some(pin))
 }

@@ -485,9 +485,14 @@ unsafe fn dtls_pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
     let bits_per_step = ec_bits_per_step(s);
     let driver = &mut s.peer_sessions[idx].endpoint.driver;
     let mut random = [0u8; 32];
-    dev_csprng_fill(sys, random.as_mut_ptr(), 32);
     let mut session_id = [0u8; 32];
-    dev_csprng_fill(sys, session_id.as_mut_ptr(), 32);
+    // A ClientHello whose random or session id the pool did not give would
+    // go out as zeros: retry on a later step.
+    if dev_csprng_fill(sys, random.as_mut_ptr(), 32) < 0
+        || dev_csprng_fill(sys, session_id.as_mut_ptr(), 32) < 0
+    {
+        return false;
+    }
     driver.peer_session_id = session_id;
     driver.peer_session_id_len = 32;
 
@@ -545,7 +550,8 @@ unsafe fn dtls_pump_recv_encrypted_extensions(s: &mut TlsState, idx: usize) -> b
 /// acceptance decision the TCP path makes, from the same module policy: a
 /// datagram transport does not get a weaker peer identity. On acceptance
 /// the leaf's key and principal are bound to the peer's driver; a refusal
-/// is logged. Returns [`CERT_OK`] or the reason.
+/// is logged. Returns [`CERT_OK`], the reason, or `CERT_PENDING` while the
+/// platform has not answered (the driver's `platform_pending` set).
 unsafe fn dtls_accept_peer_certificate(
     s: &mut TlsState,
     idx: usize,
@@ -581,6 +587,10 @@ unsafe fn dtls_accept_peer_certificate(
     );
     s.peer_sessions[idx].endpoint.driver.deferred_links = deferred;
     s.peer_sessions[idx].endpoint.driver.chain_by_platform = by_platform;
+    if rc == CERT_PENDING {
+        s.peer_sessions[idx].endpoint.driver.platform_pending = true;
+        return rc;
+    }
     if rc == CERT_OK {
         rc = bind_peer_cert_key(&mut s.peer_sessions[idx].endpoint.driver, body);
     }
@@ -613,11 +623,14 @@ unsafe fn dtls_pump_recv_certificate(s: &mut TlsState, idx: usize) -> bool {
     if let Some(ref mut t) = s.peer_sessions[idx].endpoint.driver.transcript {
         t.update(&data[..len]);
     }
-    if dtls_accept_peer_certificate(s, idx, is_server, &data[4..len]) != CERT_OK {
-        s.peer_sessions[idx].endpoint.driver.hs_state = HandshakeState::Error;
-        return true;
+    match dtls_accept_peer_certificate(s, idx, is_server, &data[4..len]) {
+        CERT_OK => s.last_peer_auth_error = CERT_OK,
+        CERT_PENDING => {}
+        _ => {
+            s.peer_sessions[idx].endpoint.driver.hs_state = HandshakeState::Error;
+            return true;
+        }
     }
-    s.last_peer_auth_error = CERT_OK;
     after_peer_cert(
         &mut s.peer_sessions[idx].endpoint.driver,
         &data[..len],
@@ -626,9 +639,41 @@ unsafe fn dtls_pump_recv_certificate(s: &mut TlsState, idx: usize) -> bool {
     true
 }
 
+/// Ask the platform again about the DTLS peer's held Certificate message,
+/// as `session_ask_platform_again` does for a TCP session.
+unsafe fn dtls_ask_platform_again(s: &mut TlsState, idx: usize) -> bool {
+    let d = &s.peer_sessions[idx].endpoint.driver;
+    let held = d.held_len as usize;
+    let is_server = d.is_server;
+    if !(4..=SCRATCH_SIZE).contains(&held) {
+        s.peer_sessions[idx].endpoint.driver.hs_state = HandshakeState::Error;
+        return true;
+    }
+    // Nothing the verification writes touches the held message.
+    let body = core::slice::from_raw_parts(d.scratch.as_ptr().add(4), held - 4);
+    s.peer_sessions[idx].endpoint.driver.platform_pending = false;
+    match dtls_accept_peer_certificate(s, idx, is_server, body) {
+        CERT_OK => s.last_peer_auth_error = CERT_OK,
+        CERT_PENDING => return false,
+        _ => {
+            s.peer_sessions[idx].endpoint.driver.hs_state = HandshakeState::Error;
+            return true;
+        }
+    }
+    let d = &mut s.peer_sessions[idx].endpoint.driver;
+    if !d.deferred_links.pending() {
+        d.hs_state = d.after_verify;
+        d.held_len = 0;
+    }
+    true
+}
+
 /// Drive the instance job for a DTLS peer in `VerifyChain` or
 /// `VerifyPeerSignature`.
 unsafe fn dtls_pump_rsa_verify(s: &mut TlsState, idx: usize) -> bool {
+    if s.peer_sessions[idx].endpoint.driver.platform_pending {
+        return dtls_ask_platform_again(s, idx);
+    }
     let owner = RSA_OWNER_DTLS + idx as i32;
     if !rsa_job_available(s, owner) {
         return false;

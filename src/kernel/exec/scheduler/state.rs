@@ -99,11 +99,6 @@ impl ArenaInfo {
     }
 }
 
-/// The pool the per-module tables are sized from.
-const MODULE_POOL: u16 = crate::abi::contracts::resource::POOL_MODULE_SLOTS;
-/// The pool the per-edge tables are sized from.
-const EDGE_POOL: u16 = crate::abi::contracts::resource::POOL_CHANNELS;
-
 /// Declares [`SchedulerState`] from one list of its parts, and derives from
 /// that list everything that must name each of them: construction, the
 /// reservation and growth of the per-module and per-edge tables, and the
@@ -157,13 +152,13 @@ macro_rules! scheduler_state {
         impl SchedulerState {
             const fn new() -> Self {
                 Self {
-                    modules: crate::boot_table!(MAX_MODULES, ModuleSlot::Empty, MODULE_POOL),
-                    slot_generation: crate::boot_table!(MAX_MODULES, 0, MODULE_POOL),
-                    domain_exec_order: [const { crate::boot_table!(MAX_MODULES, 0, MODULE_POOL) };
+                    modules: crate::boot_table!(MAX_MODULES, ModuleSlot::Empty),
+                    slot_generation: crate::boot_table!(MAX_MODULES, 0),
+                    domain_exec_order: [const { crate::boot_table!(MAX_MODULES, 0) };
                         MAX_DOMAINS],
                     domains: [const { DomainState::new() }; MAX_DOMAINS],
-                    $( $m: crate::boot_table!(MAX_MODULES, $mi, MODULE_POOL), )*
-                    $( $e: crate::boot_table!(MAX_CHANNELS, $ei, EDGE_POOL), )*
+                    $( $m: crate::boot_table!(MAX_MODULES, $mi), )*
+                    $( $e: crate::boot_table!(MAX_CHANNELS, $ei), )*
                     $( $g: $gi, )*
                     $( $k: $ki, )*
                 }
@@ -480,7 +475,8 @@ pub(crate) struct DomainState {
     pub(crate) tick_min_us: u32,
     /// Relaxed/idle backstop cadence the pacer relaxes toward, µs.
     pub(crate) tick_max_us: u32,
-    /// Budget per pass, µs: the tick. `0` = no budget.
+    /// Budget per pass, µs: the domain's tick, set when a graph is prepared;
+    /// the default tick before one is. Never 0.
     pub(crate) budget_limit_us: u32,
     /// µs consumed in the current pass, every step charged whatever it
     /// returned.
@@ -525,7 +521,7 @@ impl DomainState {
             adaptive_flags: 0,
             tick_min_us: 0,
             tick_max_us: 0,
-            budget_limit_us: 0,
+            budget_limit_us: super::DEFAULT_TICK_US,
             budget_consumed_us: 0,
             budget_overruns: 0,
             worst_step_us: 0,
@@ -686,6 +682,7 @@ pub(crate) fn as_module_step<R>(f: impl FnOnce() -> R) -> R {
 
 /// Return the index of the module currently being stepped.
 /// Used by event::event_create() to set event ownership.
+#[inline(always)]
 pub fn current_module_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
     CURRENT_MODULE_PER_CORE.get(core).map_or(MAX_MODULES, |c| {
@@ -697,6 +694,7 @@ pub fn current_module_index() -> usize {
 /// field records: `NO_MODULE` in kernel context (between steps the index is
 /// parked at `MAX_MODULES`), so what the kernel allocates for itself is
 /// owned by no module rather than by whichever slot the parked value aliases.
+#[inline(always)]
 pub fn current_module_id() -> ModuleId {
     let idx = current_module_index();
     if idx < module_slots() {
@@ -779,6 +777,7 @@ pub fn module_state_footprint(idx: usize) -> u32 {
 }
 
 /// Set the current module index. Used by provider dispatch for context switching.
+#[inline(always)]
 pub fn set_current_module(idx: usize) {
     let core = crate::kernel::sys::hal::core_id();
     if let Some(c) = CURRENT_MODULE_PER_CORE.get(core) {
@@ -814,6 +813,7 @@ static CALLER_MODULE_PER_CORE: [crate::arch::atomic::AtomicU32; MAX_DOMAINS] =
 /// Module index that invoked the provider frame currently running, or
 /// [`MAX_MODULES`] when nothing is on the stack (a module stepping normally
 /// rather than serving somebody's request).
+#[inline(always)]
 pub fn caller_module_index() -> usize {
     let core = crate::kernel::sys::hal::core_id();
     CALLER_MODULE_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
@@ -822,6 +822,7 @@ pub fn caller_module_index() -> usize {
 /// Publish the caller for a provider frame. Each frame saves and restores its
 /// own predecessor, so nesting is exact: a provider that calls another
 /// provider is that one's caller, not the original requester.
+#[inline(always)]
 pub fn set_caller_module(idx: usize) {
     let core = crate::kernel::sys::hal::core_id();
     CALLER_MODULE_PER_CORE[core].store(idx as u32, crate::arch::atomic::Ordering::Relaxed);
@@ -859,6 +860,7 @@ pub fn clear_instantiation_state() {
 /// None outside a module's step: a live-added module can make a
 /// `provider_call` before its slot is current, leaving the "no module"
 /// sentinel, and that call holds nothing.
+#[inline(always)]
 pub fn current_module_grants() -> [u64; 2] {
     let idx = current_module_index();
     if idx >= module_slots() {
@@ -1001,38 +1003,7 @@ pub fn copy_module_params(idx: usize, out: &mut [u8]) -> usize {
     len
 }
 
-/// Replace the instance in slot `idx` with a fresh one of `vt`, built with
-/// `params`: the previous instance is released and its state returned to
-/// the arena. A graph's modules take the splice's path instead.
-pub fn store_native_module(
-    idx: usize,
-    vt: &'static super::native::NativeVtable,
-    params: &[u8],
-) -> Result<(), i32> {
-    if idx >= module_slots() {
-        return Err(crate::kernel::sys::errno::EINVAL);
-    }
-    // SAFETY: scheduler-thread-only mutation; idx bounded.
-    let sched = unsafe { &mut *core::ptr::addr_of_mut!(SCHED) };
-    let (ptr, size) = sched.modules[idx].take_state_range();
-    if !ptr.is_null() {
-        // SAFETY: the range the vacated instance held; it is released.
-        unsafe { crate::kernel::mem::arena::STATE.free_guarded(ptr, size) };
-    }
-    let init = super::native::NativeInit {
-        slot: idx,
-        params,
-        code: None,
-    };
-    let m = with_module_context(idx, || super::native::NativeModule::new(vt, &init))?;
-    sched.modules[idx] = ModuleSlot::Native(m);
-    sched.ready[idx] = true;
-    // A replaced occupancy: outstanding snapshots of the slot are stale.
-    sched.slot_generation[idx] = sched.slot_generation[idx].wrapping_add(1);
-    Ok(())
-}
-
-/// Store a DynamicModule in the scheduler's module table (used by Linux platform).
+/// Store a DynamicModule in the scheduler's module table (used by a process host's platform).
 pub fn store_dynamic_module(idx: usize, dm: DynamicModule) {
     if idx >= module_slots() {
         return;
@@ -1296,67 +1267,6 @@ pub fn domain_tick_max_us(domain_id: usize) -> u32 {
         }
     }
     domain_tick_us(domain_id)
-}
-
-/// Test-only: plant a domain's adaptive config (flags + tick_min/max µs)
-/// without a full `install_static_config`. Production sets these from the
-/// config blob in `prepare_graph`; conformance tests use this to exercise the
-/// pacer / hot-start paths directly.
-pub fn set_domain_adaptive_for_test(
-    domain_id: usize,
-    flags: u8,
-    tick_min_us: u32,
-    tick_max_us: u32,
-) {
-    if domain_id >= MAX_DOMAINS {
-        return;
-    }
-    // SAFETY: scheduler-thread-exclusive mutation; domain_id bounded.
-    unsafe {
-        SCHED.domains[domain_id].adaptive_flags = flags;
-        SCHED.domains[domain_id].tick_min_us = tick_min_us;
-        SCHED.domains[domain_id].tick_max_us = tick_max_us;
-    }
-}
-
-/// Test-only: set a module slot's tick-counted step period. Production sets this
-/// from the config/manifest in `prepare_graph` / the splice; conformance tests
-/// use it to exercise the period-gated runnable path (a multi-tick module must
-/// keep its owning graph on the cooperative cadence — never idle-skipped).
-pub fn set_step_period_for_test(slot: usize, period: u8) {
-    if slot < module_slots() {
-        // SAFETY: scheduler-thread-exclusive mutation; slot bounded.
-        unsafe {
-            SCHED.step_period[slot] = period;
-            SCHED.module_next_due_us[slot] = 0;
-        }
-    }
-}
-
-/// Test-only: put a module slot into (or out of) the "deferred-ready, still
-/// initialising" state the fail-closed `must_tick` predicate keys on — a
-/// deferred-ready module that has not reached Ready must keep stepping even when
-/// the graph is otherwise idle, or it could never finish initialising.
-pub fn set_module_init_state_for_test(slot: usize, initialising: bool) {
-    if slot < module_slots() {
-        // SAFETY: scheduler-thread-exclusive mutation; slot bounded.
-        unsafe {
-            SCHED.deferred_ready[slot] = initialising;
-            SCHED.ready[slot] = !initialising;
-        }
-    }
-}
-
-/// Test-only: set a module slot's idle-safe attestation (production sets it from
-/// the workload's `WKLD` idle-safe flag at admission). Only an all-idle-safe graph may be fully
-/// parked; an unattested workload is fail-closed to the `tick_max` backstop.
-pub fn set_module_idle_safe_for_test(slot: usize, idle_safe: bool) {
-    if slot < module_slots() {
-        // SAFETY: scheduler-thread-exclusive mutation; slot bounded.
-        unsafe {
-            SCHED.module_idle_safe[slot] = idle_safe;
-        }
-    }
 }
 
 /// Mark every module currently owned by `owner` as idle-safe (or not) — the

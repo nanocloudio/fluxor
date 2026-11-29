@@ -123,6 +123,13 @@ impl Sha256 {
     }
 
     pub fn finalize(mut self) -> [u8; 32] {
+        self.finalize_in_place()
+    }
+
+    /// The digest, computed in place: what [`finalize`](Self::finalize)
+    /// does without moving the state, so a caller holding secret input can
+    /// [`wipe`](Self::wipe) it afterwards.
+    pub fn finalize_in_place(&mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
 
         // Padding: a 1 bit, zeros to 56 mod 64, then the bit length.
@@ -142,8 +149,9 @@ impl Sha256 {
                     *p.add(self.buf_len + i) = 0;
                 }
             }
-            let block = self.buf;
+            let mut block = self.buf;
             compress(&mut self.state, &block);
+            wipe_bytes(&mut block);
             self.buf_len = 0;
         }
 
@@ -160,8 +168,9 @@ impl Sha256 {
         unsafe {
             core::ptr::copy_nonoverlapping(len_bytes.as_ptr(), p.add(56), 8);
         }
-        let block = self.buf;
+        let mut block = self.buf;
         compress(&mut self.state, &block);
+        wipe_bytes(&mut block);
 
         let mut out = [0u8; 32];
         let mut i = 0;
@@ -179,6 +188,30 @@ impl Sha256 {
     /// Finalize and write digest into caller-provided buffer.
     pub fn finalize_into(self, out: &mut [u8; 32]) {
         *out = self.finalize();
+    }
+
+    /// Overwrite the state, the buffered input and the length, so nothing
+    /// hashed is left behind; the hasher reads as empty afterwards.
+    pub fn wipe(&mut self) {
+        for w in self.state.iter_mut() {
+            // SAFETY: a valid, aligned `u32` of `self`.
+            unsafe { core::ptr::write_volatile(w, 0) };
+        }
+        wipe_bytes(&mut self.buf);
+        // SAFETY: valid, aligned fields of `self`.
+        unsafe {
+            core::ptr::write_volatile(&mut self.buf_len, 0);
+            core::ptr::write_volatile(&mut self.total_len, 0);
+        }
+        *self = Self::new();
+    }
+}
+
+/// Overwrite `b` with zeros the compiler may not elide.
+pub fn wipe_bytes(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // SAFETY: a valid byte of `b`.
+        unsafe { core::ptr::write_volatile(x, 0) };
     }
 }
 

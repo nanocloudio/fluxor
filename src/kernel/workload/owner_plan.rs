@@ -166,33 +166,68 @@ pub fn apply(plan: &Plan<'_>) -> usize {
 // every module to the node owner)
 // ============================================================================
 
-/// Pending staged plan `(ptr, len)`, set by the node agent / platform before the
-/// graph is instantiated and consumed once by `apply_staged`. Its bytes stay
-/// valid for the run: the plan applied from them is retained as a view over
-/// them.
-static mut STAGED_PLAN: Option<(*const u8, usize)> = None;
+/// The plan state a node keeps: the plan staged for the next apply, and the
+/// last one applied, retained so a graph rebuild (which runs `prepare_graph`,
+/// resetting every module to the node owner) can re-apply it and
+/// `OWNER_GRANTS` can answer from it (`endpoints::owner_grants`). The
+/// platform owns one and installs it at boot ([`install`]).
+pub struct PlanStore {
+    /// Pending staged plan `(ptr, len)`, consumed once by [`apply_staged`].
+    /// Its bytes stay valid for the run: the plan applied from them is
+    /// retained as a view over them.
+    staged: Option<(*const u8, usize)>,
+    /// Generation of the last applied plan; a staged plan older than this is
+    /// rejected as a rollback. 0 = none applied yet.
+    last_generation: u64,
+    /// Digest of the last applied plan: all zero until one is.
+    last_digest: [u8; 32],
+    /// The bytes of the last applied plan. `None` until the first plan is
+    /// applied.
+    retained: Option<(*const u8, usize)>,
+}
 
-/// Generation of the last successfully-applied plan; a staged plan older than
-/// this is rejected as a rollback. 0 = none applied yet.
-static mut LAST_APPLIED_GENERATION: u64 = 0;
+impl Default for PlanStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-/// Digest of the last successfully-applied plan: all zero until one is.
-static mut LAST_APPLIED_DIGEST: [u8; 32] = [0; 32];
+impl PlanStore {
+    /// No plan staged and none ever applied.
+    pub const fn new() -> Self {
+        Self {
+            staged: None,
+            last_generation: 0,
+            last_digest: [0; 32],
+            retained: None,
+        }
+    }
+}
 
-/// The bytes of the last successfully-applied plan, retained so a graph
-/// rebuild (which runs `prepare_graph`, resetting every module to the node
-/// owner) can RE-apply it without a fresh staged blob, and `OWNER_GRANTS`
-/// can answer from it (`endpoints::owner_grants`). `None` until the first
-/// plan is applied. The staged bytes live for the run ([`set_staged_plan`]);
-/// the plan is read from them as a view ([`retained`]).
-static mut RETAINED_PLAN: Option<(*const u8, usize)> = None;
+/// The node's plan state, as the platform installed it.
+static mut STORE: Option<&'static mut PlanStore> = None;
+
+/// Install the node's plan state. The platform calls this once at boot,
+/// before its first graph is prepared.
+pub fn install(store: &'static mut PlanStore) {
+    // SAFETY: platform init on the scheduler thread; nothing holds a
+    // reference into the previous store across this call.
+    unsafe { *core::ptr::addr_of_mut!(STORE) = Some(store) };
+}
+
+/// The installed plan state, or `None` before the platform installed one
+/// (a node with no plan). Scheduler thread only.
+fn store() -> Option<&'static mut PlanStore> {
+    // SAFETY: scheduler-thread state; each caller's borrow ends before
+    // another is taken.
+    unsafe { (*core::ptr::addr_of_mut!(STORE)).as_deref_mut() }
+}
 
 /// The retained plan, as a view over its bytes. They were decoded, verified
 /// and checked when the plan was applied, so the carried digest stands in
 /// for hashing them again.
 fn retained() -> Option<Plan<'static>> {
-    // SAFETY: scheduler-thread read of a scalar pair.
-    let (ptr, len) = unsafe { *core::ptr::addr_of!(RETAINED_PLAN) }?;
+    let (ptr, len) = store()?.retained?;
     // SAFETY: `set_staged_plan`'s caller keeps the bytes valid for the run.
     let bytes: &'static [u8] = unsafe { core::slice::from_raw_parts(ptr, len) };
     let carried: [u8; 32] = bytes.get(len.checked_sub(32)?..)?.try_into().ok()?;
@@ -203,62 +238,49 @@ fn retained() -> Option<Plan<'static>> {
 /// platform's owner-status writer stamp which plan generation the live state
 /// it reports came from.
 pub fn last_applied_generation() -> u64 {
-    let p = &raw const LAST_APPLIED_GENERATION;
-    // SAFETY: scheduler-thread read (same access class as apply_staged).
-    unsafe { *p }
+    store().map_or(0, |s| s.last_generation)
 }
 
 /// Digest of the last successfully-applied plan (all zero = none yet), the
 /// value its body hashed to when it was decoded. Lets the owner-status writer
 /// say exactly which plan the live state it reports came from.
 pub fn last_applied_digest() -> [u8; 32] {
-    let p = &raw const LAST_APPLIED_DIGEST;
-    // SAFETY: scheduler-thread read (same access class as apply_staged).
-    unsafe { *p }
+    store().map_or([0; 32], |s| s.last_digest)
 }
 
-/// Stage a binary plan to be applied at the next `apply_staged`.
+/// Stage a binary plan to be applied at the next `apply_staged`. Refused
+/// (logged) before the platform installed its plan state.
 ///
 /// # Safety
 /// `ptr..ptr+len` must remain valid and unchanged for the rest of the run: the
 /// plan applied from it is retained, and read from these bytes on every
 /// rebuild.
 pub unsafe fn set_staged_plan(ptr: *const u8, len: usize) {
-    let p = &raw mut STAGED_PLAN;
-    *p = Some((ptr, len));
+    match store() {
+        Some(s) => s.staged = Some((ptr, len)),
+        None => crate::error!("[owner] no plan state installed; staged plan dropped"),
+    }
 }
 
 /// The bytes the retained (last applied) plan is a view over, so a platform
 /// that owns its staged buffers keeps them while the kernel reads them.
 pub fn retained_plan_bytes() -> Option<*const u8> {
-    // SAFETY: scheduler-thread read of a scalar.
-    unsafe { *core::ptr::addr_of!(RETAINED_PLAN) }.map(|(p, _)| p)
+    store()?.retained.map(|(p, _)| p)
 }
 
-/// Test-only: clear all staged/retained plan state so a test starts from a
-/// clean slate (the retained plan + last-applied generation are process-global).
-#[doc(hidden)]
-pub fn reset_staged_plan_for_test() {
-    let sp = &raw mut STAGED_PLAN;
-    let lg = &raw mut LAST_APPLIED_GENERATION;
-    let ld = &raw mut LAST_APPLIED_DIGEST;
-    let rp = &raw mut RETAINED_PLAN;
-    // SAFETY: single-threaded test / scheduler-thread accessor.
-    unsafe {
-        *sp = None;
-        *lg = 0;
-        *ld = [0; 32];
-        *rp = None;
+/// Record `plan` (`generation`, `digest`, its bytes) as the last applied and
+/// retain it for a rebuild's re-apply.
+fn retain(generation: u64, digest: [u8; 32], plan: (*const u8, usize)) {
+    if let Some(s) = store() {
+        s.last_generation = generation;
+        s.last_digest = digest;
+        s.retained = Some(plan);
     }
 }
 
 /// Consume the pending staged plan, if any.
 fn take_staged_plan() -> Option<(*const u8, usize)> {
-    // SAFETY: scheduler-thread (boot/rebuild) single consumer.
-    unsafe {
-        let p = &raw mut STAGED_PLAN;
-        (*p).take()
-    }
+    store()?.staged.take()
 }
 
 /// Owner `(slot, generation)`'s grant records in the retained plan, written
@@ -300,11 +322,7 @@ pub fn plan_grants_elsewhere(slot: u16, generation: u32, kind: u16, bytes: &[u8]
 pub fn try_apply_drain_delta() -> Option<usize> {
     // Peek without consuming: an ineligible plan must stay staged for the
     // rebuild path.
-    // SAFETY: scheduler-thread single accessor.
-    let (ptr, len) = unsafe {
-        let p = &raw const STAGED_PLAN;
-        (*p)?
-    };
+    let (ptr, len) = store()?.staged?;
     let retained = retained()?;
 
     // SAFETY: `set_staged_plan`'s caller upheld the validity contract: the
@@ -313,9 +331,7 @@ pub fn try_apply_drain_delta() -> Option<usize> {
     let Ok(plan) = decode(bytes) else {
         return None; // rebuild path surfaces the decode error
     };
-    // SAFETY: scheduler-thread single accessor; scalar read by value.
-    let last = unsafe { LAST_APPLIED_GENERATION };
-    if plan.generation < last {
+    if plan.generation < last_applied_generation() {
         return None; // rebuild path surfaces the rollback rejection
     }
 
@@ -357,13 +373,7 @@ pub fn try_apply_drain_delta() -> Option<usize> {
     let armed = begin_revocation_drains(&plan);
 
     let generation = plan.generation;
-    // SAFETY: scheduler-thread single accessor; retain for rebuild re-apply.
-    // Direct static assignment forms no reference.
-    unsafe {
-        LAST_APPLIED_GENERATION = generation;
-        LAST_APPLIED_DIGEST = plan.digest;
-        RETAINED_PLAN = Some((ptr, len));
-    }
+    retain(generation, plan.digest, (ptr, len));
     crate::info!("[owner] drain delta applied: {armed} drains armed (gen {generation})");
     Some(armed)
 }
@@ -395,8 +405,7 @@ fn begin_revocation_drains(plan: &Plan<'_>) -> usize {
 /// forfeited (the rebuild's `reset_workloads` drops it). The staged plan
 /// stays in place for `apply_staged`. The count begun.
 pub fn begin_staged_revocation_drains() -> usize {
-    // SAFETY: scheduler-thread single accessor; scalar read by value.
-    let Some((ptr, len)) = (unsafe { STAGED_PLAN }) else {
+    let Some((ptr, len)) = store().and_then(|s| s.staged) else {
         return 0;
     };
     // SAFETY: `set_staged_plan`'s caller upheld the validity contract.
@@ -406,9 +415,7 @@ pub fn begin_staged_revocation_drains() -> usize {
     };
     // A rollback is rejected by the rebuild's `apply_staged`; do not arm drains
     // for a plan that will not be applied.
-    // SAFETY: scheduler-thread single accessor; scalar read by value.
-    let last = unsafe { LAST_APPLIED_GENERATION };
-    if plan.generation < last {
+    if plan.generation < last_applied_generation() {
         return 0;
     }
     begin_revocation_drains(&plan)
@@ -593,9 +600,7 @@ pub fn apply_staged() -> Result<usize, PlanError> {
     // Reject a rollback to an older plan generation. Re-applying the SAME
     // generation is allowed (idempotent rebuild); only a strictly-older plan is
     // a rollback.
-    let last_ptr = &raw const LAST_APPLIED_GENERATION;
-    // SAFETY: scheduler-thread (boot/rebuild) single accessor.
-    let last = unsafe { *last_ptr };
+    let last = last_applied_generation();
     if plan.generation < last {
         crate::error!(
             "[owner] staged plan generation {} < last applied {last}; rejected",
@@ -605,16 +610,7 @@ pub fn apply_staged() -> Result<usize, PlanError> {
     }
     let generation = plan.generation;
     let n = apply(&plan);
-    let last_mut = &raw mut LAST_APPLIED_GENERATION;
-    let digest_mut = &raw mut LAST_APPLIED_DIGEST;
-    let retained = &raw mut RETAINED_PLAN;
-    // SAFETY: scheduler-thread single accessor. Retain the plan for rebuild
-    // re-application.
-    unsafe {
-        *last_mut = generation;
-        *digest_mut = plan.digest;
-        *retained = Some((ptr, len));
-    }
+    retain(generation, plan.digest, (ptr, len));
     crate::info!("[owner] applied staged plan: {n} owners (gen {generation})");
     Ok(n)
 }

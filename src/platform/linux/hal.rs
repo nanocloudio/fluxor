@@ -1,31 +1,31 @@
 // ============================================================================
-// Monotonic clock (CLOCK_MONOTONIC via std::time)
+// Monotonic clock (CLOCK_MONOTONIC, from an origin set at boot)
 // ============================================================================
-
-use crate::platform::linux::linux_audio::linux_stream_time_dispatch;
 
 use crate::kernel::sys::hal::{Boot, Console, HalOps, Irq, Mem, Seal, Time};
 use crate::platform::linux::param_store;
 use crate::platform::linux::providers::linux_fs_dispatch;
-use crate::platform::linux::trust;
 use crate::platform::linux::workload::linux_workload_dispatch;
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Instant;
 
-pub(super) static mut BOOT_INSTANT: Option<Instant> = None;
+/// The instant on `CLOCK_MONOTONIC` the runtime's time counts from, in
+/// microseconds: set once, first thing at boot. Every host provider is told
+/// it (`clock_origin_us`), so the times a provider states are the runtime's.
+static CLOCK_ORIGIN_US: OnceLock<u64> = OnceLock::new();
+
+/// Set the runtime's clock origin to now. The first call wins.
+pub(super) fn start_clock() {
+    let _ = CLOCK_ORIGIN_US.set(fluxor_host_lane::clock::monotonic_us());
+}
+
+/// The runtime's clock origin on `CLOCK_MONOTONIC`, in microseconds.
+pub(super) fn clock_origin_us() -> u64 {
+    *CLOCK_ORIGIN_US.get_or_init(fluxor_host_lane::clock::monotonic_us)
+}
 
 fn elapsed_micros() -> u64 {
-    // SAFETY: `BOOT_INSTANT` is set once at boot by the bin's main()
-    // before any timer reader is alive; this reads through `&raw const`
-    // to avoid materialising a long-lived reference.
-    unsafe {
-        let ptr = &raw const BOOT_INSTANT;
-        match &*ptr {
-            Some(t) => t.elapsed().as_micros() as u64,
-            None => 0,
-        }
-    }
+    fluxor_host_lane::clock::monotonic_us().saturating_sub(clock_origin_us())
 }
 
 // ============================================================================
@@ -198,11 +198,11 @@ fn linux_handle_slots() -> usize {
     reason = "a runtime that cannot lock its state directory says so on stderr and exits"
 )]
 fn linux_init_providers() {
-    // `FLUXOR_STATE_DIR` first: this instance's own state directory, locked
+    // `--state-dir` first: this instance's own state directory, locked
     // for the runtime's life. One another live runtime holds stops the
     // runtime here, before it touches anything host-global. (The instance
     // tag and the host registry are the network provider's.)
-    if let Err(e) = crate::platform::linux::state_dir::lock_from_env() {
+    if let Err(e) = crate::platform::linux::state_dir::lock_state_dir() {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -215,13 +215,6 @@ fn linux_init_providers() {
     use crate::kernel::module::provider::contract as dev_class;
     provider::register_node_only(dev_class::FS, linux_fs_dispatch);
     provider::register_platform_handle_slots(linux_handle_slots);
-    provider::register(dev_class::STREAM_CLOCK, linux_stream_time_dispatch);
-    // The platform's verdict on a certificate chain. Registered only where
-    // the verifier is built in; without it nothing answers class `trust` and a
-    // graph naming `trust = "system"` is refused at compose rather than
-    // quietly composing against some other trust source.
-    #[cfg(feature = "trust-system")]
-    provider::register(dev_class::TRUST, trust::dispatch);
     // Platform-neutral isolated-workload surface: parses the spec header, binds
     // to a plan-allocated owner + lease, enforces the options envelope
     // fail-closed, and delegates to the owner-bound host-process backend.
@@ -328,6 +321,7 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
     smp: None,
     protection: None,
     metal_device: None,
+    host_provider: Some(&super::host_lane::HOST_PROVIDER),
 };
 
 fn linux_csprng_fill(buf: &mut [u8]) -> i32 {

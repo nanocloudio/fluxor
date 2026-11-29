@@ -5,17 +5,17 @@
 //! host-global names and tunables). Each is an **instance**, named by a
 //! **tag**:
 //!
-//! * `FLUXOR_INSTANCE` when set (`[a-z0-9]`, 1..=32 characters);
-//! * otherwise a short digest of `FLUXOR_STATE_DIR` when that is set;
+//! * the `instance` setting when given (`[a-z0-9]`, 1..=32 characters);
+//! * otherwise a short digest of the `state_dir` setting when that is given;
 //! * otherwise an ephemeral tag from the process id (`p<base36 pid>`), so a
 //!   provider started with neither still never takes another's names. Its
 //!   objects are collected as soon as it is gone, like any dead tag.
 //!
-//! The runtime holds `FLUXOR_STATE_DIR` exclusively (its `instance.lock`)
-//! and passes these names to this provider through its environment; the
+//! The runtime holds its state directory exclusively (its `instance.lock`)
+//! and tells these names to this provider ([`crate::settings`]); the
 //! provider reads the directory's path, never its contents.
 //!
-//! The **host registry** lives in `/run/fluxor/` (`FLUXOR_RUN_DIR`
+//! The **host registry** lives in `/run/fluxor/` (the `run_dir` setting
 //! overrides it) and every change to it is made under one registry lock
 //! (`registry.lock`):
 //!
@@ -68,10 +68,9 @@ pub const TAG_MAX: usize = 32;
 pub const STEM_MAX: usize = 6;
 // `fx` + stem + `w` + the widest owner slot (five digits) fit a link name.
 const _: () = assert!(2 + STEM_MAX + 1 + 5 <= 15);
-/// Where the registry lives unless `FLUXOR_RUN_DIR` says otherwise.
+/// Where the registry lives unless the `run_dir` setting says otherwise.
 pub const DEFAULT_RUN_DIR: &str = "/run/fluxor";
-/// Where tunables live unless `FLUXOR_TUNABLE_DIR` says otherwise (a test
-/// hook: it points the registry at a scratch tree).
+/// Where tunables live unless the `tunable_dir` setting says otherwise.
 pub const DEFAULT_TUNABLE_DIR: &str = "/proc/sys";
 /// A link alias that marks a link as an instance's: this, then the tag.
 pub const LINK_ALIAS_PREFIX: &str = "fluxor:";
@@ -628,19 +627,16 @@ impl Registry {
         })
     }
 
-    /// The registry the environment names: `FLUXOR_RUN_DIR` (default
-    /// `/run/fluxor`), `FLUXOR_TUNABLE_DIR` (default `/proc/sys`), the
-    /// standard reclaimers.
-    pub fn from_env() -> Result<Self, i32> {
-        let run = std::env::var("FLUXOR_RUN_DIR")
-            .ok()
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| DEFAULT_RUN_DIR.into());
-        let tun = std::env::var("FLUXOR_TUNABLE_DIR")
-            .ok()
-            .filter(|d| !d.is_empty())
+    /// The registry the settings name: `run_dir` (default `/run/fluxor`),
+    /// `tunable_dir` (default `/proc/sys`), the standard reclaimers.
+    pub fn from_settings() -> Result<Self, i32> {
+        let s = crate::settings::get();
+        let run = s.run_dir.clone().unwrap_or_else(|| DEFAULT_RUN_DIR.into());
+        let tun = s
+            .tunable_dir
+            .clone()
             .unwrap_or_else(|| DEFAULT_TUNABLE_DIR.into());
-        Self::open(Path::new(&run), Path::new(&tun), RECLAIMERS)
+        Self::open(&run, &tun, RECLAIMERS)
     }
 
     /// The run directory.
@@ -1099,15 +1095,12 @@ static GLOBAL: Mutex<Global> = Mutex::new(Global {
     atexit: false,
 });
 
-/// The tag the environment names, and whether it was named explicitly.
-fn env_tag() -> Result<(String, bool), String> {
-    if let Some(t) = std::env::var("FLUXOR_INSTANCE")
-        .ok()
-        .filter(|t| !t.is_empty())
-    {
+/// The tag the settings name, and whether it was named explicitly.
+fn named_tag() -> Result<(String, bool), String> {
+    if let Some(t) = crate::settings::get().instance.clone() {
         if !valid_tag(&t) {
             return Err(format!(
-                "FLUXOR_INSTANCE={t:?} is not a tag ([a-z0-9], 1..={TAG_MAX} characters)"
+                "instance {t:?} is not a tag ([a-z0-9], 1..={TAG_MAX} characters)"
             ));
         }
         return Ok((t, true));
@@ -1119,13 +1112,11 @@ fn env_tag() -> Result<(String, bool), String> {
     Ok((ephemeral_tag(std::process::id()), false))
 }
 
-/// `FLUXOR_STATE_DIR`, when set: the node keeps state, so this provider
-/// realizes on the host. Without it nothing is realized and CAPS say so.
+/// The state directory, when the runtime names one: the node keeps state,
+/// so this provider realizes on the host. Without it nothing is realized
+/// and CAPS say so.
 pub fn state_dir() -> Option<PathBuf> {
-    std::env::var("FLUXOR_STATE_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
+    crate::settings::get().state_dir.clone()
 }
 
 fn global() -> std::sync::MutexGuard<'static, Global> {
@@ -1136,7 +1127,7 @@ fn ensure_tag(g: &mut Global) -> Result<String, String> {
     if let Some(t) = &g.tag {
         return Ok(t.clone());
     }
-    let (t, explicit) = env_tag()?;
+    let (t, explicit) = named_tag()?;
     g.tag = Some(t.clone());
     g.explicit = explicit;
     Ok(t)
@@ -1151,7 +1142,7 @@ fn go_live(g: &mut Global) -> Result<(), i32> {
         return Ok(());
     }
     let tag = ensure_tag(g).map_err(|_| errno::EINVAL)?;
-    let live = Registry::from_env()?.go_live(&tag)?;
+    let live = Registry::from_settings()?.go_live(&tag)?;
     log::info!(
         "[instance] live as {tag} in {}",
         live.registry().run_dir().display()
@@ -1167,8 +1158,8 @@ fn go_live(g: &mut Global) -> Result<(), i32> {
     Ok(())
 }
 
-/// Provider start: read `FLUXOR_STATE_DIR` and
-/// `FLUXOR_INSTANCE`, and — when the instance is named (either input set) —
+/// Provider start: read the `state_dir` and `instance` settings, and — when
+/// the instance is named (either given) —
 /// go live now, so a second node for the same instance stops here. A
 /// provider named by neither goes live on first need ([`live_tag`]).
 ///
@@ -1238,7 +1229,7 @@ pub fn shutdown() {
     }
 }
 
-/// What [`reclaim_from_env`] did.
+/// What [`reclaim_named`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reclaimed {
     /// Every dead tag the registry knew of was collected; these were.
@@ -1255,13 +1246,13 @@ pub enum Reclaimed {
 }
 
 /// The reclaim command (a service manager's post-stop hook): collect every
-/// dead tag in the host registry the environment names, without going
-/// live. With the instance named (`FLUXOR_INSTANCE`, else the
-/// `FLUXOR_STATE_DIR` digest), say whether that tag was reclaimed or is
+/// dead tag in the host registry the settings name, without going
+/// live. With the instance named (`instance`, else the `state_dir`
+/// digest), say whether that tag was reclaimed or is
 /// still live. `Err` is a malformed tag (`EINVAL`) or a registry that
 /// cannot be opened or locked.
-pub fn reclaim_from_env() -> Result<Reclaimed, i32> {
-    let named = match env_tag() {
+pub fn reclaim_named() -> Result<Reclaimed, i32> {
+    let named = match named_tag() {
         Ok((t, true)) => Some(t),
         Ok((_, false)) => None,
         Err(e) => {
@@ -1269,7 +1260,7 @@ pub fn reclaim_from_env() -> Result<Reclaimed, i32> {
             return Err(errno::EINVAL);
         }
     };
-    let reg = Registry::from_env()?;
+    let reg = Registry::from_settings()?;
     let collected = reg.collect()?;
     Ok(match named {
         None => Reclaimed::All(collected),

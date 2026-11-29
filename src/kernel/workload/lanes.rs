@@ -36,7 +36,7 @@
 //!
 //! The tables are boot tables (`kernel::mem::table`) sized to the targets'
 //! declared capacities together as the graph instantiates: carved on
-//! aarch64, from the static pool on RP, allocated on Linux, and wasm's
+//! aarch64, from the static pool on RP, allocated on a process host, and wasm's
 //! static array of [`STATIC_LANES`]. Across a rebuild they keep
 //! `max(previous, declared)`.
 //! Lane attach and detach run inside a live graph change and the target's
@@ -62,9 +62,9 @@ pub const MAX_TARGETS: usize = 4;
 /// the profile's compiled size, and the most the targets there may declare
 /// together. RP carves its tables from the static pool, and the figure is
 /// only the table type's compiled size there.
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 pub const STATIC_LANES: usize = 16;
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal"))]
+#[cfg(any(fluxor_process, feature = "aarch64-metal"))]
 const STATIC_LANES: usize = 0;
 
 /// A node module that serves lanes.

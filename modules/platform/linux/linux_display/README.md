@@ -6,25 +6,24 @@ PPM file, shows it in a host window, or discards it. In window mode it is
 also the window's input source: pointer, key and text records leave on its
 `pointer`, `keys` and `text` outputs.
 
+## A host provider
+
+The display runs out of the runtime's process: the build realises each instance
+as `fluxor-provider-window` (`hosts/linux/window/`),
+published beside `fluxor-linux` and found there. `fluxor-linux` holds no
+presentation code; the provider holds the window system.
+
 ## Modes
 
-| Mode     | Behaviour                                                                  | Build                       |
-|----------|----------------------------------------------------------------------------|-----------------------------|
-| `file`   | write each presented frame to `<path>` with `%04d` substituted from a counter | always                   |
-| `null`   | take the stream and present nothing: for performance and backpressure tests | always                     |
-| `window` | open a host window, show each frame, and send the window's input           | `--features host-window`    |
+| Mode     | Behaviour                                                                     |
+|----------|-------------------------------------------------------------------------------|
+| `file`   | write each presented frame to `<path>` with `%04d` substituted from a counter |
+| `null`   | take the stream and present nothing: for performance and backpressure tests  |
+| `window` | open a host window, show each frame, and send the window's input             |
 
-Build interactive support:
-
-```
-cargo build --release --bin fluxor-linux \
-  --no-default-features --features host-window \
-  --target aarch64-unknown-linux-gnu
-```
-
-`fluxor build` rejects `mode = "window"` when the local
-`fluxor-linux` binary lacks `host-window`, naming the exact `cargo
-build` invocation that adds the feature.
+A window mode with no window system to open one on refuses the instance.
+The optional `traits` output states the extent presented, for
+`linux_surface_traits`.
 
 ## Configuration
 

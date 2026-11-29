@@ -29,7 +29,7 @@
 //!
 //! # Error Codes
 //!
-//! Uses Linux errno values for compatibility:
+//! Uses POSIX errno values:
 //! - `E_INVAL` (-22): Invalid argument
 //! - `E_AGAIN` (-11): Resource temporarily unavailable / try again
 //! - `E_NODEV` (-19): No such device
@@ -45,7 +45,7 @@ use crate::kernel::module::user_span::UserSpan;
 use crate::kernel::sys::errno;
 use crate::kernel::sys::hal;
 // ============================================================================
-// Error Codes (Linux errno values)
+// Error Codes (POSIX errno values)
 // ============================================================================
 
 const E_INVAL: i32 = errno::EINVAL;
@@ -98,6 +98,7 @@ pub fn init_syscall_table() {
 /// # Safety
 /// The ungated syscall-table contract: the span is the calling module's own
 /// memory, live and unaliased for the call.
+#[inline(always)]
 unsafe fn caller_slice<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
     if len == 0 {
         return Some(&mut []);
@@ -166,6 +167,12 @@ unsafe extern "C" fn syscall_provider_open(
 /// # Safety
 /// `arg[..arg_len]` and `data[..data_len]` are the calling module's own
 /// memory, live for the call.
+///
+/// The hottest path in the kernel: every driver's every small call takes
+/// it. On RP it runs from RAM with everything it reaches on a call that
+/// succeeds (see `op_table`), so a module whose own step has evicted the
+/// flash cache does not refill the kernel's path line by line.
+#[cfg_attr(feature = "rp", link_section = ".data.ram_func.syscall_provider_call")]
 unsafe extern "C" fn syscall_provider_call(
     handle: i32,
     op: u32,
@@ -174,31 +181,38 @@ unsafe extern "C" fn syscall_provider_call(
     data: *mut u8,
     data_len: usize,
 ) -> i32 {
+    use crate::kernel::exec::scheduler;
+    let caller = scheduler::syscall_caller();
     // interrupt-mode (`timer`/`irq`) modules are denied `provider_call` in general,
     // but the bridge ops and `SELF_BRIDGE` are exempt:
     // their underlying ring operations are lock-free and allocation-free, so
     // they are the *sanctioned* I/O path for an interrupt-mode step body.
-    if !crate::abi::internal::bridge::is_isr_safe(op)
-        && crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_call")
-    {
-        return crate::kernel::sys::errno::EACCES;
+    if caller.interrupt_mode && !crate::abi::internal::bridge::is_isr_safe(op) {
+        return scheduler::refuse_interrupt_mode_syscall(&caller, "provider_call");
     }
     // A kernel primitive (a class-routed contract) is routed by its opcode
     // ahead of any handle, so its handle argument names no contract: a
     // LOG_WRITE carries a log level there. Any other op is answered by the
     // handle's provider, so the caller must hold that contract as well.
-    if let Some(rc) = check_grant(op) {
+    let Some(word) = crate::kernel::module::op_table::word(op) else {
+        return E_NOSYS;
+    };
+    if let Some(rc) = refuse_held(
+        caller.grants,
+        op,
+        crate::abi::registry::op_word::grant(word),
+    ) {
         return rc;
     }
     if !crate::abi::registry::op_routes_to_kernel(op) {
-        if let Some(rc) = check_handle_grant(handle) {
+        if let Some(rc) = check_handle_grant_held(caller.grants, handle) {
             return rc;
         }
     }
     // Admission gate on the open/create/accept/arm-class opcodes —
     // use-style ops on established handles stay state-blind so a
     // draining owner can flush in-flight work.
-    if admission_class_op(op) && admission_closed("provider_call") {
+    if word & crate::abi::registry::op_word::ADMITS != 0 && admission_closed("provider_call") {
         return crate::kernel::sys::errno::EACCES;
     }
     // The provider holds `arg` and `data` at once.
@@ -211,7 +225,8 @@ unsafe extern "C" fn syscall_provider_call(
     }) else {
         return errno::EINVAL;
     };
-    crate::kernel::module::provider::provider_call(handle, op, arg, data)
+    // The gates `provider_call` applies have run: route the call.
+    crate::kernel::module::provider::route_call(handle, op, Some(word), arg, data)
 }
 
 /// # Safety
@@ -280,7 +295,9 @@ pub fn get_syscall_table() -> &'static SyscallTable {
 /// its modules' `module_new` (`authorize_own_admit`). Node-owned modules
 /// always pass. Every module-facing create/open/accept/allocate/arm path
 /// consults this: provider open/bind, `channel_open`, open-style
-/// `provider_call` ops (`admission_class_op`), event create, heap
+/// `provider_call` ops (those the registry marks `admission`:
+/// `op_word::ADMITS`; use-style ops on established handles are not, so a
+/// draining owner can still flush in-flight work), event create, heap
 /// allocation, timer arm.
 fn admission_closed(surface: &'static str) -> bool {
     let owner = crate::kernel::exec::scheduler::module_owner(
@@ -294,15 +311,6 @@ fn admission_closed(surface: &'static str) -> bool {
     }
     crate::warn!("[owner] {surface} refused: admission closed (owner draining/revoked)");
     true
-}
-
-/// Open-style / arm-style `provider_call` opcodes that CREATE new work or
-/// resources and therefore fall under the admission gate. Use-style ops
-/// on established handles (read/write/poll/fsync/close/cancel/destroy/
-/// buffer-acquire on open channels) are deliberately absent: a draining
-/// owner must still flush in-flight work to completion.
-fn admission_class_op(op: u32) -> bool {
-    crate::abi::registry::op_admits(op)
 }
 
 /// A module's `channel::OPEN`: a ring of the capacity `config` asks for,
@@ -392,7 +400,7 @@ pub fn init_providers() {
     provider::register(dev_class::PLATFORM_DMA_FD, system_provider_dispatch);
     provider::register(dev_class::PCIE_DEVICE, system_provider_dispatch);
     // FS has no kernel-side provider — a PIC filesystem module (fat32,
-    // …) or a host platform dispatcher (linux_fs_dispatch) registers
+    // …) or a host platform's fs dispatcher registers
     // itself. If nothing is registered, `provider::dispatch(FS, …)`
     // returns ENOSYS naturally; no stub needed.
     provider::register(
@@ -455,6 +463,8 @@ static CHANNEL_VTABLE: crate::kernel::module::provider::ProviderVTable =
         poll: Some(channel_handle_poll),
     };
 
+/// In RAM on RP, beside the clock reads it routes to.
+#[cfg_attr(feature = "rp", link_section = ".data.kernel_ro.timer_vtable")]
 static TIMER_VTABLE: crate::kernel::module::provider::ProviderVTable =
     crate::kernel::module::provider::ProviderVTable {
         contract: crate::kernel::module::provider::contract::TIMER,
@@ -531,7 +541,7 @@ static LEND_VTABLE: crate::kernel::module::provider::ProviderVTable =
     };
 
 // FS contract has no built-in kernel implementation — a PIC filesystem
-// module (fat32, …) or a host-side platform dispatcher (linux_fs_dispatch)
+// module (fat32, …) or a host-side platform's fs dispatcher
 // registers as the provider. The vtable's `call` routes through the
 // class-byte dispatch chain so it picks up whichever provider is
 // registered, same shape as the HAL vtables.
@@ -698,15 +708,28 @@ static HAL_PWM_VTABLE: crate::kernel::module::provider::ProviderVTable =
 // Generic Device Call / Query
 // ============================================================================
 
-/// Whether the module being stepped holds what `need` asks for.
-fn holds(need: crate::abi::registry::OpGrant) -> bool {
+/// Whether grants `held` (a module's two grant words) hold what `need` asks
+/// for.
+#[inline(always)]
+fn holds_in(held: [u64; 2], need: crate::abi::registry::OpGrant) -> bool {
     use crate::abi::registry::OpGrant;
-    let held = crate::kernel::exec::scheduler::current_module_grants();
     match need {
         OpGrant::Free => true,
-        OpGrant::Contract(c) => held[0] & (1u64 << c) != 0,
-        OpGrant::Grant(g) => held[1] & (1u64 << g) != 0,
+        OpGrant::Contract(c) => bit_set(held[0], u32::from(c)),
+        OpGrant::Grant(g) => bit_set(held[1], u32::from(g)),
     }
+}
+
+/// Whether bit `bit` (below 64) of `word` is set, by its 32-bit half: a
+/// 32-bit core shifts a `u64` by a variable count in a library call.
+#[inline(always)]
+fn bit_set(word: u64, bit: u32) -> bool {
+    let half = if bit < 32 {
+        word as u32
+    } else {
+        (word >> 32) as u32
+    };
+    half & (1 << (bit & 31)) != 0
 }
 
 /// The manifest name of what `need` asks for, for the refusal's log line.
@@ -720,17 +743,35 @@ fn grant_name(need: crate::abi::registry::OpGrant) -> &'static str {
 }
 
 /// Refuse a call the module being stepped does not hold the grant for.
+#[inline(always)]
 fn refuse(what: u32, need: crate::abi::registry::OpGrant) -> Option<i32> {
-    if holds(need) {
+    refuse_held(
+        crate::kernel::exec::scheduler::current_module_grants(),
+        what,
+        need,
+    )
+}
+
+/// [`refuse`] for a caller whose grants are `held`.
+#[inline(always)]
+fn refuse_held(held: [u64; 2], what: u32, need: crate::abi::registry::OpGrant) -> Option<i32> {
+    if holds_in(held, need) {
         return None;
     }
+    Some(refused(what, need))
+}
+
+/// The refusal's log line and errno: out of the syscall path.
+#[cold]
+#[inline(never)]
+fn refused(what: u32, need: crate::abi::registry::OpGrant) -> i32 {
     crate::warn!(
         "[grant] module {} refused 0x{:04x}: it does not hold `{}`",
         crate::kernel::exec::scheduler::current_module_index(),
         what,
         grant_name(need),
     );
-    Some(errno::EACCES)
+    errno::EACCES
 }
 
 /// The one authority check: whether the module being stepped may call `op`.
@@ -742,20 +783,30 @@ fn refuse(what: u32, need: crate::abi::registry::OpGrant) -> Option<i32> {
 /// gated module's calls into the same table, so a gated and an ungated
 /// module meet the same rule.
 fn check_grant(op: u32) -> Option<i32> {
-    let Some(need) = crate::abi::registry::op_grant(op) else {
+    let Some(word) = crate::kernel::module::op_table::word(op) else {
         return Some(E_NOSYS);
     };
-    refuse(op, need)
+    refuse(op, crate::abi::registry::op_word::grant(word))
 }
 
 /// The grant a handle's own contract asks of whoever uses the handle, so an
 /// op answered by the handle's provider is held to that contract too.
+#[inline(always)]
 fn check_handle_grant(handle: i32) -> Option<i32> {
+    check_handle_grant_held(
+        crate::kernel::exec::scheduler::current_module_grants(),
+        handle,
+    )
+}
+
+/// [`check_handle_grant`] for a caller whose grants are `held`.
+#[inline(always)]
+fn check_handle_grant_held(held: [u64; 2], handle: i32) -> Option<i32> {
     let contract = crate::kernel::module::provider::contract_of(handle)?;
-    let Some(need) = crate::abi::registry::contract_grant(contract) else {
+    let Some(need) = crate::kernel::module::op_table::contract_grant(contract) else {
         return Some(E_NOSYS);
     };
-    refuse(contract as u32, need)
+    refuse_held(held, contract as u32, need)
 }
 
 // ============================================================================
@@ -868,7 +919,30 @@ fn acquire_reply(arg: &mut [u8], acquire: impl FnOnce() -> channel::Acquired) ->
     acquired.status
 }
 
-fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i32 {
+/// The clock reads every driver makes, answered from RAM on RP; the rest of
+/// the contract in [`timer_ops`].
+#[cfg_attr(
+    feature = "rp",
+    link_section = ".data.ram_func.timer_provider_dispatch"
+)]
+fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
+    use crate::abi::kernel_abi::timer as dev_timer;
+    let now = match opcode {
+        dev_timer::MICROS => hal::now_micros(),
+        dev_timer::MILLIS => hal::now_millis(),
+        _ => return timer_ops(handle, opcode, arg, data),
+    };
+    match arg.get_mut(..8) {
+        Some(out) => {
+            out.copy_from_slice(&now.to_le_bytes());
+            0
+        }
+        None => E_INVAL,
+    }
+}
+
+#[inline(never)]
+fn timer_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i32 {
     use crate::abi::kernel_abi::timer as dev_timer;
     use crate::kernel::ipc::timer as fd;
     let reply = |arg: &mut [u8], v: &[u8]| match answer(arg, v) {
@@ -876,8 +950,6 @@ fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: User
         Err(e) => e,
     };
     match opcode {
-        dev_timer::MILLIS => reply(arg, &hal::now_millis().to_le_bytes()),
-        dev_timer::MICROS => reply(arg, &hal::now_micros().to_le_bytes()),
         dev_timer::UNIX_MILLIS => reply(
             arg,
             &crate::kernel::sys::clock::now_unix_millis().to_le_bytes(),
@@ -1182,7 +1254,7 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     if crate::arch::cortex_m::in_handler_mode() {
         return errno::ENOTSUP;
     }
-    #[cfg(all(feature = "smp", target_os = "none"))]
+    #[cfg(all(feature = "smp", not(fluxor_process)))]
     if crate::kernel::sys::hal::core_id() != 0 {
         let mut call = Some((arg, data));
         return crate::kernel::exec::domains::delegate(&mut || match call.take() {
@@ -1262,16 +1334,16 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         reconfigure::OWNER_PAUSE => scheduler::live::owner_pause_encoded(arg),
         reconfigure::OWNER_RESUME => scheduler::live::owner_resume_encoded(arg),
 
-        // ── OTA RAM staging (Pi 5 / hosted Linux; ENOSYS elsewhere) ──
+        // ── OTA RAM staging (where the kernel takes update images; ENOSYS elsewhere) ──
         // `arg = [offset u32]`, `data` = the bytes to stage there.
-        #[cfg(any(feature = "chip-bcm2712", feature = "host-linux"))]
+        #[cfg(fluxor_update_images)]
         reconfigure::OTA_STAGE_WRITE => match arg_u32(arg) {
             Some(offset) => {
                 crate::kernel::module::code_region::stage_write(offset as usize, data.as_slice())
             }
             None => E_INVAL,
         },
-        #[cfg(any(feature = "chip-bcm2712", feature = "host-linux"))]
+        #[cfg(fluxor_update_images)]
         reconfigure::OTA_STAGE_CTRL => match arg.first() {
             Some(&cmd) => crate::kernel::module::code_region::stage_ctrl(cmd),
             None => E_INVAL,
@@ -1668,7 +1740,7 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
                 crate::abi::kernel_abi::board_fact::ETHERNET_MAC => {
                     #[cfg(feature = "dtb")]
                     {
-                        match crate::kernel::boot::dtb::read_ethernet_mac() {
+                        match crate::platform::chip::ethernet_mac() {
                             Some(mac) => match answer(arg, &mac) {
                                 Ok(()) => 6,
                                 Err(e) => e,
@@ -2224,8 +2296,3 @@ unsafe extern "C" fn syscall_heap_realloc(ptr: *mut u8, new_size: u32) -> *mut u
 
 // RP platform providers are registered via HAL (init_providers / release_module_handles);
 // rp/providers.rs is included from the RP platform entrypoint.
-//
-// The cap-class grant policy (`CAP_CONTRACT_MASK`) is pinned by an out-of-tree
-// test — `service_contracts_admit_storage_family_like_fs` in
-// `tests/harness/tests/kernel_permissions.rs` — so production `src/` stays
-// inline-test-free.

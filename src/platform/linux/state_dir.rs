@@ -1,12 +1,12 @@
-//! The runtime's state directory, `FLUXOR_STATE_DIR`: this instance's own,
+//! The runtime's state directory, `--state-dir`: this instance's own,
 //! held exclusively for the runtime's life by a lock in it
 //! (`instance.lock`), so two runtimes never share one. The OS drops the lock
 //! with the process.
 //!
 //! The instance's name on its host and the host registry runtimes share
 //! (tags, claims, tunables, dead-tag collection) are the network provider's
-//! (`fluxor-provider-net`); the runtime hands it the same environment
-//! (`host_lane::provider_env`).
+//! (`fluxor-provider-net`); the runtime tells it the same directory
+//! (`host_lane::provider_told`).
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
@@ -16,28 +16,27 @@ use std::sync::Mutex;
 /// The held lock, for the process's life.
 static LOCK: Mutex<Option<File>> = Mutex::new(None);
 
-/// `FLUXOR_STATE_DIR`, when set.
+/// `--state-dir`, when given.
 fn state_dir() -> Option<PathBuf> {
-    std::env::var("FLUXOR_STATE_DIR")
-        .ok()
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
+    super::flags::get()
+        .state_dir
+        .clone()
+        .filter(|d| !d.as_os_str().is_empty())
 }
 
-/// Runtime start: make `FLUXOR_STATE_DIR` when it is set and lock it. `Err`
+/// Runtime start: make `--state-dir` when it is given and lock it. `Err`
 /// is fatal: the directory cannot be made, or another runtime holds it.
-pub fn lock_from_env() -> Result<(), String> {
+pub fn lock_state_dir() -> Result<(), String> {
     let Some(dir) = state_dir() else {
         return Ok(());
     };
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("FLUXOR_STATE_DIR {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("--state-dir {}: {e}", dir.display()))?;
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(dir.join("instance.lock"))
-        .map_err(|e| format!("FLUXOR_STATE_DIR {}: {e}", dir.display()))?;
+        .map_err(|e| format!("--state-dir {}: {e}", dir.display()))?;
     loop {
         // SAFETY: flock on a descriptor `f` owns for the call.
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -48,7 +47,7 @@ pub fn lock_from_env() -> Result<(), String> {
             continue;
         }
         return Err(format!(
-            "FLUXOR_STATE_DIR {} is in use by another runtime",
+            "--state-dir {} is in use by another runtime",
             dir.display()
         ));
     }

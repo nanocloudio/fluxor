@@ -1185,7 +1185,7 @@ fn gpio_request_input(pin_num: u8, pull: u8) -> i32 {
 /// the platform providers' state is one copy that either core's modules
 /// reach, and a provider call is short. With core 1 running no domain there
 /// is no other core to keep out.
-#[inline]
+#[inline(always)]
 pub fn exclusive<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "smp")]
     if crate::platform::rp::core1::running() {
@@ -1194,10 +1194,37 @@ pub fn exclusive<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The level ops a driver makes on every bus transaction are answered here,
+/// from RAM with the rest of the syscall path; everything else in
+/// [`gpio_ops`].
+#[link_section = ".data.ram_func.gpio_provider_dispatch"]
 fn gpio_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
-    exclusive(|| gpio_ops(handle, opcode, arg, data))
+    use crate::abi::contracts::hal::gpio as dev_gpio;
+    match opcode {
+        dev_gpio::SET_LEVEL | dev_gpio::GET_LEVEL if watched_pin(handle).is_none() => {
+            exclusive(|| gpio_level(handle, opcode, arg))
+        }
+        _ => exclusive(|| gpio_ops(handle, opcode, arg, data)),
+    }
 }
 
+/// `SET_LEVEL` and `GET_LEVEL` on a claimed pin.
+#[inline(always)]
+fn gpio_level(handle: i32, opcode: u32, arg: &[u8]) -> i32 {
+    use crate::abi::contracts::hal::gpio as dev_gpio;
+    if !gpio::gpio_check_owner(handle) {
+        return E_INVAL;
+    }
+    if opcode == dev_gpio::GET_LEVEL {
+        return gpio::gpio_get_level(handle);
+    }
+    match arg.first() {
+        Some(&level) => gpio::gpio_set_level(handle, level != 0),
+        None => E_INVAL,
+    }
+}
+
+#[inline(never)]
 fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i32 {
     use crate::abi::contracts::hal::gpio as dev_gpio;
     // `handle` is the pin a claim names, or `WATCH_BASE` plus the pin for an
@@ -1247,19 +1274,6 @@ fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i3
             }
             _ => E_INVAL,
         },
-        dev_gpio::SET_LEVEL => match arg {
-            [level, ..] if owned() => {
-                // SAFETY: a pointer-free syscall entry point.
-                unsafe { gpio::syscall_gpio_set_level(handle, *level) }
-            }
-            _ => E_INVAL,
-        },
-        dev_gpio::GET_LEVEL => {
-            if !owned() {
-                return E_INVAL;
-            }
-            gpio::gpio_get_level(handle)
-        }
         // `[edge u8]`: the watch's index, which the kernel wraps in a
         // signalling handle and hands the doorbell its edges ring.
         dev_gpio::WATCH_EDGE => match arg {
@@ -1278,6 +1292,7 @@ fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i3
 const WATCH_BASE: i32 = 0x100;
 
 /// The pin a watch index names, if it is one.
+#[inline(always)]
 fn watched_pin(index: i32) -> Option<u8> {
     u8::try_from(index.checked_sub(WATCH_BASE)?)
         .ok()

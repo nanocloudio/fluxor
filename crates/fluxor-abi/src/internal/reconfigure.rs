@@ -142,7 +142,7 @@ pub use super::super::registry::reconfigure::OWNER_RELEASED;
 /// Byte length of the `OWNER_RELEASED` argument record.
 pub const OWNER_RELEASED_ARG_LEN: usize = 24;
 
-// ── OTA RAM staging (Pi 5 / hosted Linux) ────────────────────────────────────
+// ── OTA RAM staging (where the kernel takes update images) ──────────────────
 // The RAM-staged counterpart of the RP flash graph-slot pair: a module
 // streams a NODE IMAGE (`fluxor build --emit=node`) into the kernel's
 // inactive staging buffer, then commits it. Commit validates header,

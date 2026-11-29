@@ -51,17 +51,18 @@ horizon = "exact"
 capability = "time.wall"
 when       = { peer_auth = ["ca_dns", "ca_uri"], clock_policy = "require" }
 
-# `trust = "system"` asks the platform to verify rather than verifying here,
-# so it needs a platform that answers: the `trust` contract (class 0x1D),
-# which only the Linux host registers. On bare metal and wasm there is no
-# public root set and nothing to ask, and a graph naming it is refused at
-# compose rather than at the first handshake. This gate works precisely
+# `trust = "system"` asks the host's root store to verify rather than
+# verifying here, so it needs a target that holds one: the `trust` contract
+# (class 0x14), served by the `trust_store` module the composer adds on a
+# host target. On bare metal and wasm there is no public root set and
+# nothing to ask, and a graph naming it is refused at compose rather than at
+# the first handshake. This gate works precisely
 # because `trust` is a declared schema parameter and not an opaque blob.
 [[requires_when]]
 capability = "trust.system"
 when       = { trust = "system" }
 
-# The `trust` contract (class 0x1D) is what `trust = "system"` asks, and only
+# The `trust` contract (class 0x14) is what `trust = "system"` asks, and only
 # that value calls it, so the claim is optional: the `[[requires_when]]` above
 # is what refuses a target with no `trust.system` when a graph names it. A
 # graph that never names `trust = "system"` never makes the call.

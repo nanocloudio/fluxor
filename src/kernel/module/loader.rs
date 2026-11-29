@@ -13,7 +13,6 @@
 //! word-sized occupancy figures. See `docs/architecture/concurrency.md`.
 use crate::abi::wire::fmod::{signing_envelope, ManifestLayout, MANIFEST_MAGIC};
 use crate::abi::SyscallTable;
-use crate::fnv1a32;
 use crate::kernel::boot::config::read_layout;
 use crate::kernel::exec::scheduler::ModuleId;
 use crate::kernel::exec::step::{Module, StepOutcome};
@@ -366,13 +365,8 @@ impl ProviderAutoRegister {
     /// no contract. A manifest that names contracts without a dispatch entry
     /// point, or more than `MAX_PROVIDES`, is refused.
     unsafe fn resolve(module: &LoadedModule) -> Result<Option<Self>, LoaderError> {
-        use crate::abi::wire::fmod::{header::flag, MAX_PROVIDES};
-        if module.manifest_provides_count() > MAX_PROVIDES {
-            return Err(LoaderError::BadProvides);
-        }
-        let (contracts, count) = module.manifest_provides();
-        if count == 0 {
-            return Ok(None);
+        if module.manifest_provides_count() == 0 {
+            return Self::with_dispatch(module, None, None);
         }
         let dispatch_addr = module
             .get_export_addr(export_hashes::MODULE_PROVIDER_DISPATCH)
@@ -386,11 +380,30 @@ impl ProviderAutoRegister {
                 // declared C ABI is `fn(*mut u8) -> u32`.
                 unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(*mut u8) -> u32>(addr) }
             });
+        Self::with_dispatch(module, Some(fn_ptr_from_addr(dispatch_addr)), selector_fn)
+    }
+
+    /// The registration of `module`'s manifest facts — its contracts, scope,
+    /// owner-release and pool-sample flags — through `dispatch`.
+    fn with_dispatch(
+        module: &LoadedModule,
+        dispatch: Option<crate::kernel::module::provider::ModuleProviderDispatchFn>,
+        selector_fn: Option<unsafe extern "C" fn(*mut u8) -> u32>,
+    ) -> Result<Option<Self>, LoaderError> {
+        use crate::abi::wire::fmod::{header::flag, MAX_PROVIDES};
+        if module.manifest_provides_count() > MAX_PROVIDES {
+            return Err(LoaderError::BadProvides);
+        }
+        let (contracts, count) = module.manifest_provides();
+        if count == 0 {
+            return Ok(None);
+        }
+        let dispatch_fn = dispatch.ok_or(LoaderError::BadProvides)?;
         let flags = module.header.flags;
         Ok(Some(Self {
             contracts,
             count,
-            dispatch_fn: fn_ptr_from_addr(dispatch_addr),
+            dispatch_fn,
             selector_fn,
             observes_owner_release: flags & flag::OBSERVES_OWNER_RELEASE != 0,
             samples_pool: flags & flag::SAMPLES_POOL != 0,
@@ -439,7 +452,36 @@ impl ProviderAutoRegister {
                 crate::warn!("[inst] {name} pool-sampler mark failed rc={src}");
             }
         }
+        crate::info!(
+            "[inst] {name} serves {registered} contract(s) owner_release={} pool_sample={}",
+            u8::from(self.observes_owner_release),
+            u8::from(self.samples_pool)
+        );
     }
+}
+/// Register a module a loaded-module host runs (its code in an instance of
+/// its own, not in place) as the provider its manifest names, with the same
+/// facts the loader registers an in-place module with: its contracts and
+/// scope, an owner-release observer, a pool sampler. `dispatch` is the host's
+/// entry that reaches the instance, `state` the host's state for it; the
+/// module answers selector 0. `Ok(false)` when the manifest names no
+/// contract.
+///
+/// # Safety
+/// `state` is the module's live state in slot `module_idx`, and `dispatch`
+/// reaches that instance for as long as the slot holds it.
+pub unsafe fn register_hosted_provider(
+    module: &LoadedModule,
+    module_idx: ModuleId,
+    dispatch: crate::kernel::module::provider::ModuleProviderDispatchFn,
+    state: *mut u8,
+) -> Result<bool, LoaderError> {
+    let Some(reg) = ProviderAutoRegister::with_dispatch(module, Some(dispatch), None)? else {
+        return Ok(false);
+    };
+    // SAFETY: the caller's contract.
+    unsafe { reg.register(module_idx, state, module.image_name()) };
+    Ok(true)
 }
 /// Flush pipeline, synchronize, and restore interrupts after PIC call.
 /// Delegates to the platform HAL for architecture-specific barrier sequences.
@@ -710,16 +752,6 @@ pub struct ModuleTableEntry {
 pub struct ExportEntry {
     pub hash: u32,
     pub offset: u32,
-}
-/// Module types (matches config)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ModuleType {
-    Source = 1,
-    Transformer = 2,
-    Sink = 3,
-    EventHandler = 4,
-    Protocol = 5,
 }
 // ============================================================================
 // Loaded module handle
@@ -1037,43 +1069,18 @@ impl LoadedModule {
         }
         Err(LoaderError::ExportNotFound)
     }
-    /// Log header info for debugging (minimal to avoid buffer overflow)
-    pub fn log_header_info(&self) {}
 }
 // ============================================================================
 // Module loader
 // ============================================================================
-/// Where a module table came from. Determines the trust profile the
-/// loader applies — see `docs/architecture/security.md` §"Load-source
-/// trust profiles".
-///
-/// `Flash`     — signed flash image (RP / Pi 5 production). Integrity hash
-///               compared by the loader, signatures against the image's
-///               signing root (`security::root`).
-/// `Embedded`  — built-in static blob (WASM `EMBEDDED_MODULES_BLOB`, Linux
-///               `mmap`'d `.fmod` file).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadSource {
-    /// Module table sits in flash, mapped by the platform's flash layout.
-    Flash,
-    /// Module table is an in-memory blob compiled or staged into the
-    /// kernel image. WASM `EMBEDDED_MODULES_BLOB`, Linux dev `.fmod`.
-    Embedded,
-}
-
 /// Module loader — reads from a flash module table or an in-memory
-/// blob. Trust is recorded as a typed `LoadSource` (Flash vs.
-/// Embedded), and integrity policy lives in two places: the SHA-256 of
+/// blob. Integrity policy lives in two places: the SHA-256 of
 /// each module's code and data against its manifest
 /// (`docs/architecture/security.md`), and the image's signing root
 /// (`security::root`), which decides the Ed25519 path.
 pub struct ModuleLoader {
     table_base: *const u8,
     header: Option<ModuleTableHeader>,
-    /// Source the module table was loaded from. `Flash` by default
-    /// (matches the bare-metal `init` path); `init_from_blob` sets
-    /// it to `Embedded`. Read-only after init.
-    source: LoadSource,
     /// How far past `table_base` the mapped node image is known to extend: the
     /// module region the node image header states, or the blob's length.
     /// Bounds the program section as it bounds the table.
@@ -1103,11 +1110,6 @@ impl ModuleLoader {
         Self {
             table_base: core::ptr::null(),
             header: None,
-            // Default to Flash; `init_from_blob` overrides to Embedded.
-            // Platforms whose primary load path is the node image in
-            // memory (RP, Pi 5) never re-set this; hosted targets calling
-            // `init_from_blob` get the right value automatically.
-            source: LoadSource::Flash,
             blob_bound: 0,
         }
     }
@@ -1244,10 +1246,6 @@ impl ModuleLoader {
         None
     }
 
-    /// Return the source this loader was initialised from.
-    pub fn source(&self) -> LoadSource {
-        self.source
-    }
     /// Initialize the loader from the admitted node image's module table.
     pub fn init(&mut self) -> Result<(), LoaderError> {
         let layout = read_layout().ok_or(LoaderError::NoLayout)?;
@@ -1271,7 +1269,6 @@ impl ModuleLoader {
             layout.modules_addr
         );
         self.header = Some(header);
-        self.source = LoadSource::Flash;
         Ok(())
     }
     /// Get number of modules in table
@@ -1282,11 +1279,6 @@ impl ModuleLoader {
 
     pub fn module_count(&self) -> usize {
         self.header.map(|h| h.module_count as usize).unwrap_or(0)
-    }
-    /// Find module by name
-    pub fn find_by_name(&self, name: &str) -> Result<LoadedModule, LoaderError> {
-        let hash = fnv1a32(name.as_bytes());
-        self.find_by_name_hash(hash)
     }
     /// Each module of the table: its `name_hash` and its full `.fmod` bytes
     /// (the table entry's `[offset, offset + size)`), in table order.
@@ -1340,8 +1332,8 @@ impl ModuleLoader {
         })
     }
     /// Initialize from an in-memory module table blob (no flash layout needed).
-    /// Embedded blobs come from the build (host-linux Vec, wasm static
-    /// `EMBEDDED_MODULES_BLOB`, …); each module's recomputed digest is
+    /// Embedded blobs come from the build (a hosted runtime's image file, a
+    /// static `EMBEDDED_MODULES_BLOB`, …); each module's recomputed digest is
     /// compared with the manifest-stored value, as for a flash table.
     ///
     /// # Safety
@@ -1355,8 +1347,8 @@ impl ModuleLoader {
     /// Length-aware counterpart to [`init_from_blob`]. `blob_len` is the
     /// byte count the platform actually mapped — `total_size` declared
     /// in the table header is rejected if it claims more bytes than
-    /// the mapping covers. Callers that know the exact length (Linux
-    /// reading from a file, WASM from a static `[u8; N]`) must use
+    /// the mapping covers. Callers that know the exact length (a hosted
+    /// runtime reading an image file, one from a static `[u8; N]`) must use
     /// this variant; the pointer-only entry falls back to the hard
     /// upper bound `MAX_MODULES_BLOB_SIZE`.
     ///
@@ -1392,7 +1384,6 @@ impl ModuleLoader {
         self.table_base = blob;
         self.header = Some(header);
         self.blob_bound = blob_len;
-        self.source = LoadSource::Embedded;
         crate::info!("[loader] {} modules from blob", header.module_count);
         Ok(())
     }
@@ -1535,31 +1526,11 @@ pub enum Signing {
     Unverified,
 }
 
-/// This kernel's runtime (`abi::wire::runtime_bit`). Module ABIs are shared
-/// between runtimes — hosted Linux on aarch64 loads the bytes bcm2712 and
-/// uefi run — so the ABI alone does not say a module may run here.
-#[cfg(feature = "host-linux")]
-pub const OWN_RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::LINUX;
-#[cfg(feature = "host-wasm")]
-pub const OWN_RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::WASM;
-#[cfg(feature = "chip-bcm2712")]
-pub const OWN_RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::BCM2712;
-#[cfg(feature = "host-uefi")]
-pub const OWN_RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::UEFI;
-#[cfg(feature = "chip-rp2350b")]
-pub const OWN_RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::RP2350;
-#[cfg(feature = "chip-rp2040")]
-pub const OWN_RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::RP2040;
-/// A kernel built for no runtime admits no module.
-#[cfg(not(any(
-    feature = "host-linux",
-    feature = "host-wasm",
-    feature = "chip-bcm2712",
-    feature = "host-uefi",
-    feature = "chip-rp2350b",
-    feature = "chip-rp2040"
-)))]
-pub const OWN_RUNTIME_BIT: u16 = 0;
+/// This kernel's runtime (`abi::wire::runtime_bit`), the target TOML's
+/// `[target] runtime`. Module ABIs are shared between runtimes (a hosted
+/// aarch64 kernel loads the bytes bcm2712 and uefi run), so the ABI alone
+/// does not say a module may run here.
+pub const OWN_RUNTIME_BIT: u16 = crate::platform::chip::RUNTIME_BIT;
 
 /// Validate a loaded module's base address and header, and report what its
 /// signature establishes.
@@ -2227,10 +2198,6 @@ pub struct DynamicModulePending {
     construction: Construction,
 }
 impl DynamicModulePending {
-    /// Get step function pointer (for force-completing a pending module).
-    pub fn step_fn_ptr(&self) -> ModuleStepFn {
-        self.step_fn
-    }
     /// Get state pointer (for force-completing a pending module).
     pub fn state_ptr(&self) -> *mut u8 {
         self.construction.state
@@ -2341,59 +2308,6 @@ impl DynamicModule {
     pub fn isr_entry_fn(&self) -> Option<ModuleIsrEntryFn> {
         self.isr_entry_fn
     }
-    /// Create from pre-validated parts (for debug stepping through instantiation).
-    pub fn from_parts(step_fn: ModuleStepFn, state_ptr: *mut u8, state_size: u32) -> Self {
-        Self {
-            step_fn,
-            pipeline_refill_fn: None,
-            post_tick_flush_fn: None,
-            state_ptr,
-            state_size,
-            drain_fn: None,
-            level: fluxor_contracts::isolation::Level::Privileged,
-            isr_entry_fn: None,
-            name: "dynamic",
-            stack_bytes: 0,
-        }
-    }
-    /// Like `from_parts`, but injects an `irq` `module_isr_entry`
-    /// pointer. Used by the scheduler's `irq` admission tests to stand
-    /// up a `DynamicModule` carrying an ISR entry without running the
-    /// full PIC instantiation path. Production code populates
-    /// `isr_entry_fn` exclusively from `lookup_exports`.
-    pub fn from_parts_with_isr_entry(
-        step_fn: ModuleStepFn,
-        state_ptr: *mut u8,
-        state_size: u32,
-        isr_entry_fn: Option<ModuleIsrEntryFn>,
-    ) -> Self {
-        Self {
-            step_fn,
-            pipeline_refill_fn: None,
-            post_tick_flush_fn: None,
-            state_ptr,
-            state_size,
-            drain_fn: None,
-            level: fluxor_contracts::isolation::Level::Privileged,
-            isr_entry_fn,
-            name: "dynamic",
-            stack_bytes: 0,
-        }
-    }
-    /// Release this module's state buffer back to the pool. Consumes the
-    /// module. Call this only when the module is being torn down.
-    ///
-    /// # Safety
-    /// The module must not be stepped after this call. The caller is
-    /// responsible for also freeing any heap arena recorded separately.
-    pub unsafe fn free(self) {
-        // A stateless module still occupies `carve_bytes(0)` bytes of
-        // arena (its guard word), so the free path runs regardless of
-        // `state_size`.
-        if !self.state_ptr.is_null() {
-            free_state_range(self.state_ptr, self.state_size as usize);
-        }
-    }
     /// The state buffer this module owns, as `(pointer, size)`, consuming the
     /// module without freeing anything: the caller takes over releasing it,
     /// as part of a [`ModuleMemory`].
@@ -2458,7 +2372,6 @@ impl DynamicModule {
         level: fluxor_contracts::isolation::Level,
     ) -> Result<StartNewResult, LoaderError> {
         // 1. Lookup and validate exports (safe)
-        module.log_header_info();
         let exports = lookup_exports(module, name)?;
         let params_slice = if params.ptr.is_null() || params.len == 0 {
             &[][..]
@@ -3080,10 +2993,3 @@ impl PortCapacities {
         (0, 0)
     }
 }
-
-// ============================================================================
-// Export resolution for provider dispatch
-// ============================================================================
-// ============================================================================
-// Tests
-// ============================================================================

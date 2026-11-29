@@ -2,7 +2,9 @@
 //!
 //! Each WiFi operation (scan, connect, disconnect) is a multi-step sequence
 //! of gSPI ioctl commands. These are driven by the main `module_step()` loop
-//! when the module is in `PHASE_RUNNING`.
+//! when the module is in `PHASE_RUNNING`: an op step runs on an idle bus and
+//! starts at most one ioctl, which `step_wifi_ops` collects on a later step
+//! before the op runs again.
 
 use super::abi::kernel_abi::timer as dev_timer;
 use super::constants::*;
@@ -23,6 +25,10 @@ unsafe fn get_millis(s: &Cyw43State) -> u64 {
     );
     u64::from_le_bytes(buf)
 }
+
+/// Longest the connect sequence waits for the firmware to answer its
+/// security ioctls before it gives up.
+const IOCTL_BARRIER_MS: u64 = 2000;
 
 // ============================================================================
 // WiFi Operation State
@@ -151,53 +157,6 @@ pub unsafe fn ioctl_set_var(s: &mut Cyw43State, name: &[u8], value: &[u8]) -> i3
 }
 
 // ============================================================================
-// Synchronous Ioctl Helpers (send + txn_poll in one step)
-// ============================================================================
-
-/// Synchronous ioctl SET: send + complete gSPI transaction.
-/// Returns 0 on success, negative on SPI error.
-pub unsafe fn ioctl_set_sync(s: &mut Cyw43State, cmd: u32, payload: &[u8]) -> i32 {
-    let r = ioctl_set(s, cmd, payload);
-    if r < 0 {
-        return r;
-    }
-    let r = gspi::txn_wait(s);
-    if r < 0 {
-        r
-    } else {
-        0
-    }
-}
-
-/// Synchronous ioctl SET_VAR: send + complete gSPI transaction.
-pub unsafe fn ioctl_set_var_sync(s: &mut Cyw43State, name: &[u8], value: &[u8]) -> i32 {
-    let r = ioctl_set_var(s, name, value);
-    if r < 0 {
-        return r;
-    }
-    let r = gspi::txn_wait(s);
-    if r < 0 {
-        r
-    } else {
-        0
-    }
-}
-
-/// Synchronous ioctl SET u32: send + complete gSPI transaction.
-pub unsafe fn ioctl_set_u32_sync(s: &mut Cyw43State, cmd: u32, value: u32) -> i32 {
-    let r = ioctl_set_u32(s, cmd, value);
-    if r < 0 {
-        return r;
-    }
-    let r = gspi::txn_wait(s);
-    if r < 0 {
-        r
-    } else {
-        0
-    }
-}
-
-// ============================================================================
 // Ioctl GET Helpers
 // ============================================================================
 
@@ -273,7 +232,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             s.ioctl_recv_count = 0;
             s.ioctl_error_seen = false;
             s.comeback_ms = 0;
-            let r = ioctl_set_var_sync(s, IOVAR_AMPDU_BA_WSIZE, &8u32.to_le_bytes());
+            let r = ioctl_set_var(s, IOVAR_AMPDU_BA_WSIZE, &8u32.to_le_bytes());
             if r < 0 {
                 return r;
             }
@@ -283,7 +242,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
 
         // ── 1. SET_WSEC (encryption type) ───────────────────────────
         ConnectStep::SetWsec => {
-            let r = ioctl_set_u32_sync(s, WLC_SET_WSEC, WSEC_AES);
+            let r = ioctl_set_u32(s, WLC_SET_WSEC, WSEC_AES);
             if r < 0 {
                 return r;
             }
@@ -296,7 +255,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             let mut val = [0u8; 8];
             // iface_idx = 0, value = 1 (enable)
             val[4] = 1;
-            let r = ioctl_set_var_sync(s, IOVAR_BSSCFG_SUP_WPA, &val);
+            let r = ioctl_set_var(s, IOVAR_BSSCFG_SUP_WPA, &val);
             if r < 0 {
                 return r;
             }
@@ -312,7 +271,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             val[5] = 0xFF;
             val[6] = 0xFF;
             val[7] = 0xFF;
-            let r = ioctl_set_var_sync(s, IOVAR_BSSCFG_SUP_WPA2_EAPVER, &val);
+            let r = ioctl_set_var(s, IOVAR_BSSCFG_SUP_WPA2_EAPVER, &val);
             if r < 0 {
                 return r;
             }
@@ -326,7 +285,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             // iface_idx = 0, value = 2500ms (0x09C4)
             val[4] = 0xC4;
             val[5] = 0x09;
-            let r = ioctl_set_var_sync(s, IOVAR_BSSCFG_SUP_WPA_TMO, &val);
+            let r = ioctl_set_var(s, IOVAR_BSSCFG_SUP_WPA_TMO, &val);
             if r < 0 {
                 return r;
             }
@@ -367,7 +326,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
                 *pp.add(2 + i) = *src.add(i);
                 i += 1;
             }
-            let r = ioctl_set_var_sync(s, IOVAR_SAE_PASSWORD, &pfi);
+            let r = ioctl_set_var(s, IOVAR_SAE_PASSWORD, &pfi);
             if r < 0 {
                 return r;
             }
@@ -387,7 +346,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
                 pmk[4 + i] = s.password[i];
                 i += 1;
             }
-            let r = ioctl_set_sync(s, WLC_SET_WSEC_PMK, &pmk);
+            let r = ioctl_set(s, WLC_SET_WSEC_PMK, &pmk);
             if r < 0 {
                 return r;
             }
@@ -398,7 +357,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
         // ── 7. SET_INFRA (station mode) ─────────────────────────────
         // SET_INFRA — set station (infrastructure) mode
         ConnectStep::SetInfraPost => {
-            let r = ioctl_set_u32_sync(s, WLC_SET_INFRA, INFRA_STA);
+            let r = ioctl_set_u32(s, WLC_SET_INFRA, INFRA_STA);
             if r < 0 {
                 return r;
             }
@@ -413,7 +372,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             } else {
                 AUTH_OPEN
             };
-            let r = ioctl_set_u32_sync(s, WLC_SET_AUTH, auth);
+            let r = ioctl_set_u32(s, WLC_SET_AUTH, auth);
             if r < 0 {
                 return r;
             }
@@ -429,7 +388,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             } else {
                 MFP_CAPABLE
             };
-            let r = ioctl_set_var_sync(s, IOVAR_MFP, &mfp.to_le_bytes());
+            let r = ioctl_set_var(s, IOVAR_MFP, &mfp.to_le_bytes());
             if r < 0 {
                 return r;
             }
@@ -444,7 +403,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
 
         // ── 10a. WPA3: SET_WPA_AUTH (SAE flag) ──────────────────────
         ConnectStep::SetWpaAuthSae => {
-            let r = ioctl_set_var_sync(s, IOVAR_WPA_AUTH, &WPA3_AUTH_SAE.to_le_bytes());
+            let r = ioctl_set_var(s, IOVAR_WPA_AUTH, &WPA3_AUTH_SAE.to_le_bytes());
             if r < 0 {
                 return r;
             }
@@ -454,7 +413,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
 
         // ── 10b. WPA2: SET_WPA_AUTH (PSK flag) ──────────────────────
         ConnectStep::SetWpaAuth => {
-            let r = ioctl_set_u32_sync(s, WLC_SET_WPA_AUTH, WPA2_AUTH_PSK);
+            let r = ioctl_set_u32(s, WLC_SET_WPA_AUTH, WPA2_AUTH_PSK);
             if r < 0 {
                 return r;
             }
@@ -464,11 +423,12 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
 
         // ── Limit firmware association retries to 1 ─────────────
         ConnectStep::SetAssocRetry => {
-            let r = ioctl_set_var_sync(s, IOVAR_ASSOC_RETRY_MAX, &1u32.to_le_bytes());
+            let r = ioctl_set_var(s, IOVAR_ASSOC_RETRY_MAX, &1u32.to_le_bytes());
             if r < 0 {
                 return r;
             }
             s.wifi_substep = ConnectStep::WaitIoctlBarrier as u8;
+            s.delay_start = get_millis(s);
             0
         }
 
@@ -478,9 +438,19 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             // confirms the SPI write reached the chip FIFO. Wait until
             // channel-0 responses arrive for every sent ioctl, proving
             // the firmware has fully applied the security config.
-            // Wrapping-safe: check that (send - recv) is small and positive
-            let pending = s.ioctl_send_count.wrapping_sub(s.ioctl_recv_count);
+            // Wrapping-safe: (send - recv) small and positive is answers
+            // still owed. Negative is an answer to an ioctl sent before the
+            // counts were reset (the DISASSOC a comeback ends with), which
+            // owes nothing here.
+            let pending = s.ioctl_send_count.wrapping_sub(s.ioctl_recv_count) as i8;
             if pending > 0 {
+                // An answer that never comes would hold the op, and with it
+                // every later connect, for ever: give up, and the caller's
+                // retry starts the sequence again.
+                if get_millis(s).wrapping_sub(s.delay_start) > IOCTL_BARRIER_MS {
+                    super::log_error(s, b"cyw43: ioctl answers missing");
+                    return -1;
+                }
                 return 0; // Keep polling frames (step_running falls through)
             }
             // Check if any ioctl was rejected by firmware
@@ -502,12 +472,13 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
                 ssid_param[4 + i] = s.ssid[i];
                 i += 1;
             }
-            let r = ioctl_set_sync(s, WLC_SET_SSID, &ssid_param);
+            let r = ioctl_set(s, WLC_SET_SSID, &ssid_param);
             if r < 0 {
                 return r;
             }
+            // Complete once this write has gone (association then runs).
             s.wifi_substep = ConnectStep::Done as u8;
-            1 // Connect sequence complete (association in progress)
+            0
         }
 
         ConnectStep::Done => 1,
@@ -528,7 +499,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             if now.wrapping_sub(s.delay_start) < wait {
                 return 0;
             }
-            let r = ioctl_set_u32_sync(s, WLC_DISASSOC, 0);
+            let r = ioctl_set_u32(s, WLC_DISASSOC, 0);
             if r < 0 {
                 return r;
             }
@@ -540,18 +511,23 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
     }
 }
 
-/// Drive the WiFi disconnect sequence.
-/// Single-step: send WLC_DISASSOC synchronously.
+/// Drive the WiFi disconnect sequence: send WLC_DISASSOC, complete once
+/// it has gone.
 ///
 /// Returns:
+///   0 = still in progress
 ///   1 = disconnected
 ///   <0 = error
 pub unsafe fn step_disconnect(s: &mut Cyw43State) -> i32 {
-    let r = ioctl_set_u32_sync(s, WLC_DISASSOC, 0);
+    if s.wifi_substep != 0 {
+        return 1;
+    }
+    let r = ioctl_set_u32(s, WLC_DISASSOC, 0);
     if r < 0 {
         return r;
     }
-    1 // Disconnect complete
+    s.wifi_substep = 1;
+    0
 }
 
 // ============================================================================
@@ -590,7 +566,7 @@ pub unsafe fn step_scan(s: &mut Cyw43State) -> i32 {
     match ScanStep::from_u8(s.wifi_substep) {
         ScanStep::SetPassiveScan => {
             // Active scan (passive = 0)
-            let r = ioctl_set_u32_sync(s, WLC_SET_PASSIVE_SCAN, 0);
+            let r = ioctl_set_u32(s, WLC_SET_PASSIVE_SCAN, 0);
             if r < 0 {
                 return r;
             }
@@ -665,7 +641,7 @@ pub unsafe fn step_scan(s: &mut Cyw43State) -> i32 {
 
             // channel_num = 0 (all channels) — already zero
 
-            let r = ioctl_set_var_sync(s, IOVAR_ESCAN, &params);
+            let r = ioctl_set_var(s, IOVAR_ESCAN, &params);
             if r < 0 {
                 return r;
             }

@@ -76,7 +76,7 @@ trust profiles:
 
 | Profile | Source | Integrity check | Signature check | Used by |
 |---|---|---|---|---|
-| **Trusted native** | A platform's native module (`NativeVtable`, e.g. `host_lane`, `wasm_browser_canvas`) | n/a — code is in the kernel image | n/a | Linux/WASM native modules, registered at platform init; resolved when the loader has no module of the name |
+| **Host provider** | A module the host realises (`[host_provider]`, flagged in the composed graph) through its host-provider hook | n/a — an executable beside the runtime | the binary pin its implementation record carries | The node's graph alone; refused in a workload's. The runtime refuses a provider binary whose digest is not the pin |
 | **Signed flash image** | RP / Pi 5 flash, packed `.fmod` table | `hal::verify_integrity` runs SHA-256 over code+data; mismatch → `IntegrityMismatch` | Under a signing root: a present signature must verify; an unsigned module runs gated or not at all | Production RP2350 + Pi 5 firmware images |
 | **Embedded blob** | WASM `EMBEDDED_MODULES_BLOB`, Linux `mmap`'d `.fmod` file | `hal::verify_integrity` byte-compares SHA-256 on every platform | Same as flash image when present | Linux dev runs, wasm bundles |
 | **Network / staged** | TFTP / OTA delivered image into a staging area then promoted | Same as flash image once promoted | Same | See [reconfigure.md](reconfigure.md) and [network_boot.md](network_boot.md) for the staged-image model |
@@ -84,7 +84,8 @@ trust profiles:
 Per-source signature policy (for example, always requiring a signature on
 network-staged images) lives in the platform-side code that calls
 `init_from_blob`; the loader applies the same integrity and signature
-checks to every source but a native module, whose code is the kernel image.
+checks to every source of module code; a host-provider module has none, and its
+provider binary is checked against its pin by the host.
 
 ### Signing Tool
 
@@ -351,7 +352,7 @@ certificate key.
 ### Hardware custody
 
 A vault composed with `custody: token` claims `key_custody`: P-256 keys held
-by a host token behind a host provider (`host_lane serves = "key_custody"`),
+by a host token behind a host-provider module,
 six ops on flat records. The vault keeps one policy: identities go to the
 token, everything else stays in software.
 
@@ -470,6 +471,21 @@ still verifying a chain against the earlier one fails that verification
 cleanly rather than reading the renewed anchor's key, and the peer
 retries.
 
+`trust: system` is answered by the `trust_store` module, which the
+composer adds to a host graph naming it (a graph declares its own to name
+the bundle, `bundle:`; a workload must). It reads the host's PEM bundle
+once, through the `fs` contract — the first of
+`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+`/etc/ssl/ca-bundle.pem` and `/etc/ssl/cert.pem` that opens — and judges
+each chain it is asked about: an unordered chain of up to ten certificates
+is built into a path of at most six intermediates to an anchor, with
+validity at the consumer's time, CA shape, path length, keyUsage
+keyCertSign, serverAuth EKU (an absent extension restricts nothing) and
+RFC 5280 name constraints (dNSName, iPAddress, URI by host; a
+directoryName subtree refuses) applied along it, and the name matched
+against the leaf's SANs. Revocation is not consulted, and every verdict's
+`checks` says so. The runtime holds no verifier of its own.
+
 Under `trust: system` the adopted issuer adds to the platform's store as
 the operator's `--ca` anchors do: the platform judges each chain first,
 and one it refuses for an unknown issuer — as it refuses a node's runtime
@@ -561,7 +577,25 @@ ECDSA one on that core.
 ## Entropy
 
 Every random byte the kernel hands out — ISNs, tokens, the boot
-incarnation, vault keys — comes from `hal::csprng_fill`. On the Pi 5 that
+incarnation, vault keys — comes from `hal::csprng_fill`. On every metal
+target that is the kernel's random pool (`kernel::security::rng`): a
+SHA-256 ratchet the platform's sources seed and every draw stirs, so no
+byte handed out is a source's raw output. A pool no source has seeded
+answers `EAGAIN` and hands out nothing; a module asks again on a later step,
+and never receives bytes no source stood behind. Every platform seeds the
+pool before any module is constructed, so a draw from `module_new` is
+answered: the Pi 5's and RP2350's TRNGs from 64 bytes (RP2350 at boot, the
+Pi 5 at the first draw), UEFI from the firmware's bytes and `RNDR` at boot.
+RP2040 has no TRNG. Its ring oscillator's `RANDOMBIT` is credited with 1/8
+bit a sample, so its 256-bit seed is 2,048 samples, taken at boot back to
+back at the 10 µs the datasheet allows (about 21 ms, before the graph is
+built); the domain loop then takes one sample a pass to reseed. Every raw
+bit passes the SP 800-90B Repetition Count Test (cutoff 161) and Adaptive
+Proportion Test (window 1,024, cutoff 979), cut for that 1/8 bit at
+α = 2^-20; a failure stops the source for good, so a pool it has not seeded
+stays unseeded.
+
+On the Pi 5 the source
 is the iproc-rng200 block (`src/platform/bcm2712.rs`): the generator is
 enabled through `RNG_CTRL`, words are taken from its output FIFO only when
 its count register says one is waiting, a master-fail lockout or a run of

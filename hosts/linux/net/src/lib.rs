@@ -1,5 +1,5 @@
 //! `fluxor-provider-net` — the node's network on a Linux host, as a host
-//! provider behind `host_lane serves = "net_route,net_policy"`: the control
+//! provider that realises `linux_net`, serving `net_route` and `net_policy`: the control
 //! plane, and the host sockets a graph names as `linux_net`.
 //!
 //! - [`tables`]: the `net_route` and `net_policy` stores, on the shared
@@ -18,6 +18,7 @@
 //! - [`endpoints`]: the bound-endpoint report, beside the runtime's owner
 //!   facts.
 //! - [`serve`]: the lane handler, and the restart hold.
+//! - [`settings`]: what the runtime tells it of the node.
 //!
 //! The provider administers the host's network (`CAP_NET_ADMIN`), sends
 //! link-layer frames of its own (`CAP_NET_RAW`: the forwarding probe, a held
@@ -39,5 +40,6 @@ pub mod nft;
 pub mod policy;
 pub mod route;
 pub mod serve;
+pub mod settings;
 pub mod sockets;
 pub mod tables;

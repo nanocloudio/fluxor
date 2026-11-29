@@ -4,12 +4,13 @@ The browser host runs the WASM platform target inside a browser tab.
 The platform itself is host-agnostic ([wasm_platform.md](wasm_platform.md)); this doc is
 normative only for browser hosts. It defines the host page that loads
 a `.wasm` bundle and drives the kernel, the browser-specific host
-imports above the kernel-uniform set, the catalogue of host-provided
-native modules, and the storage, audio, and lifecycle behaviour of
-the browser embedding.
+imports above the kernel-uniform set, the catalogue of browser surface
+modules, and the storage, audio, and lifecycle behaviour of the browser
+embedding.
 
-Everything host-side lives in `src/platform/wasm/host/`; the
-kernel-side halves of the native modules live in `src/platform/wasm/`.
+Everything host-side lives in `src/platform/wasm/host/`; the surface
+modules live in `modules/platform/wasm/`, and the kernel's platform
+providers (fs, storage, namespace, stream clock) in `src/platform/wasm/`.
 
 ---
 
@@ -79,11 +80,19 @@ wasm component) the root holds:
 |------------------------|------------------------------------------------------------|
 | `index.html`           | `runtime.html` with the overlay renderer inlined, or a link to the component's `host_page` |
 | `fluxor.wasm`          | a link to the component's bundle, `target/wasm/<graph>.wasm` |
-| `host_shims.js`        | `src/platform/wasm/host/host_shims.js`                     |
-| `fluxor-worker.js`     | `src/platform/wasm/host/fluxor-worker.js`                  |
+| `host_shims.js`        | the kernel's import surface and bindings                   |
+| `fluxor-worker.js`     | the worker-mode script                                     |
 | `scenario.json`        | the scenario name, bundle URL, playlist and `presentation:` |
 | `fluxor-manifest.json` | with a `list:` binding: one `{ key, size, mtime, etag }` per listed file |
 | `<path>/`              | each `list:` binding's directory, linked at its `path` (default `/api/list`) |
+
+The shell, the overlay renderer, `host_shims.js` and `fluxor-worker.js`
+are read from `target/wasm32-unknown-unknown/release/` in the scenario's
+project, beside the kernel the bundle is made from. They are runtimes of
+the wasm triple, published with `fluxor.wasm` at its epoch together with
+`endpoint_runtime.js` and `browser_surface.css`: `fluxor sync` installs
+the pinned copies there, and `make firmware TARGET=wasm` builds them there
+in Fluxor. A page outside a scenario loads them from the same path.
 
 A manifest key is `<path>/<relpath>` without a leading `/`: the file's URL
 relative to the page, so the kernel fetching a key, and the shell's
@@ -150,9 +159,8 @@ input stay live on the main thread.
 
 Input is captured on the page in either mode, into one queue per input
 class (`__fluxor_<class>_queue`: keyboard, pointer, button, gamepad, action,
-surface traits, and the mirror's text edits and accessibility actions) plus
-the `wasm_browser_dom_input` queue, and each is drained by its `host_*_pop`
-import where the kernel steps. In worker mode the page posts every
+surface traits, and the mirror's text edits and accessibility actions), and
+each is drained by its module's `host_*_pop` import where the kernel steps. In worker mode the page posts every
 non-empty queue to the worker in one `input` message on a ~16 ms timer
 (`postInputBatch` in `host_shims.js`), and the worker appends the records
 to its own queues in the order they were captured.
@@ -178,18 +186,17 @@ when a drawn pad claims the one it had.
 
 ## 3. Browser-specific host imports
 
-Source: extern declarations in `src/platform/wasm/*.rs`,
-implementations in `src/platform/wasm/host/host_shims.js`.
+Source: extern declarations in `src/platform/wasm/*.rs` (the kernel's
+platform providers) and `modules/platform/wasm/*/mod.rs` (each surface
+module's own), implementations in `src/platform/wasm/host/host_shims.js`.
 
 In addition to the kernel-uniform imports ([wasm_platform.md §6](wasm_platform.md#6-host-import-surface)), the
-browser host provides one import group per capability. Each native module
-module's step function calls its group directly; each import lives in
-the kernel-side file of the module that uses it, so adding a
-capability is one Rust file with one extern block plus one shim
-implementation.
+browser host provides one import group per capability: a surface
+module's host binding, which only that module imports. Adding a
+capability is one module with one extern block plus one binding.
 
 ```text
-// Raster present (canvas native module): one region of a frame, as pixels
+// Raster present (wasm_browser_canvas): one region of a frame, as pixels
 // and a rectangle. format 0 = RGB565, 1 = RGBA8; flags 1 = the region opens
 // a frame, 2 = it completes one.
 host_canvas_present(ptr, len, width: u32, height: u32, format: u32,
@@ -204,7 +211,6 @@ host_audio_lead_us() -> u64     // exact ring fill, from the render thread
 host_stream_time(out) -> i32
 
 // Input event queues, one pop import per source class.
-host_input_pop(buf, len) -> i32            // dom_input (keyboard snapshots)
 host_keyboard_pop(buf, len) -> i32         // KeyEvents records
 host_pointer_pop(buf, len) -> i32          // PointerEvents records
 host_gamepad_pop(buf, len) -> i32          // GamepadEvents records
@@ -257,7 +263,8 @@ host_object_close / host_object_put / host_object_delete
 host_ns_stat / host_ns_list
 
 // Image decode (createImageBitmap + OffscreenCanvas): the
-// wasm_browser_image_codec native module and the image_decode provider (§5).
+// wasm_browser_image_codec and wasm_browser_image_decode, the image_decode
+// provider.
 host_image_decode_open / host_image_decode_object /
 host_image_decode_size / host_image_decode_recv /
 host_image_decode_close
@@ -300,12 +307,17 @@ committing a response code, so a slow `fetch()` failure surfaces as
 
 ---
 
-## 4. Native module catalogue
+## 4. Surface module catalogue
 
-Native modules are declared in YAML like modules on any other target. Each
-is a native module: a manifest under `modules/platform/wasm/<name>/` and
-a vtable in `src/platform/wasm/` that the platform registers at
-`kernel_init`.
+Each browser surface is a module like any other: a manifest and a
+`mod.rs` under `modules/platform/wasm/<name>/`, built as a wasm32 payload
+and placed by the graph. The kernel instantiates it through its module
+host; its `extern "C" host_*` imports are its host binding, registered in
+`host_shims.js` under the module's name (`bindings`), and the module
+bridge gives the module exactly that binding, bound to the module's own
+memory. A module importing a function outside its binding is refused at
+instantiation. A surface whose JavaScript ships outside `host_shims.js`
+registers its binding with `FluxorHostExt.register(name, factory)`.
 
 Input sources (one per class, per [input_capability_surface.md](input_capability_surface.md)):
 
@@ -316,15 +328,11 @@ Input sources (one per class, per [input_capability_surface.md](input_capability
 | `wasm_browser_gamepad`  | `events` → `GamepadEvents` | Gamepad API state snapshots |
 | `wasm_browser_button`   | `raw` → `OctetStream` | debounced tap transitions on the player surface |
 | `wasm_browser_action`   | `commands` → `FmpMessage` | overlay controls → FNV-hashed semantic commands |
-| `wasm_browser_dom_input`| `events` → `InputBinaryState` | keyboard-state snapshots on a single port |
 | `wasm_browser_surface_traits` | `events` → `SurfaceTraits` | viewport / device-pixel-ratio / modality / audio-config authority; §4.9 |
 | `wasm_browser_accessibility` | `tree` in (`AccessibilityTree`), `actions` out (`AccessibilityActions`), `text` out (`TextEvents`) | the DOM mirror of a drawn UI and its text field; §4.8 |
-| `wasm_browser_midi_in` / `wasm_browser_midi_out` | `events` ↔ `MidiEvents` | registered stubs: `midi_in` emits nothing, `midi_out` drains and discards its input; Web MIDI is not wired |
 
-Two further modules sit alongside the sources rather than in the
-output-port table: `wasm_browser_surface_traits_probe` is a demo
-consumer with a single input port `events` (`SurfaceTraits`) that logs
-decoded records, and `wasm_browser_touch_gamepad_overlay` is a
+One further module sits alongside the sources rather than in the
+output-port table: `touch_gamepad_overlay` is a
 transformer that consumes `PointerEvents` on its input port `events_in`
 and emits `GamepadEvents` on its output port `events_out`.
 
@@ -338,19 +346,18 @@ Media, transport, and diagnostics:
 | `wasm_browser_gpu`      | `commands` in (`OctetStream`); params `width`, `height` (default 800 × 600) | §4.4 |
 | `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`) | §4.4 |
 | `wasm_browser_websocket`| `tx` in / `rx` out (`OctetStream`) | §4.5 |
-| `wasm_browser_ws_source`| `bytes` out (`VideoRaster`) | §4.5 |
 | `wasm_browser_ws`       | `open_in` in, `ws_in` in (`WsFrame`), `ws_out` out (`WsFrame`), `event_out` out | §4.5 |
 | `host_browser_fetch`    | `bytes` out (`OctetStream`) | §4.6 |
 | `wasm_browser_http`     | `request_in` in (`ExchangeRequest`), `response_out` out (`ExchangeResponse`) | §4.6 |
+| `wasm_browser_image_decode` | none; provides `image_decode` | decodes a byte range of an object to pixels at the caller's size, through the browser's decoder |
 | `wasm_browser_camera`   | `frames` out (`OctetStream`) | luma frames from `getUserMedia`, for a downstream decoder |
 | `wasm_browser_display_capture` | `pixels` out (`VideoRaster`) | RGB565 frames of a surface the person chose to share, from `getDisplayMedia`; §4.7 |
 | `wasm_browser_scan_out` | `result` in (`OctetStream`) | surfaces a decoded byte result (e.g. a scanned token) in the page |
 | `wasm_browser_terminal` | none | drains the kernel log ring (`LOG_RING_DRAIN`) into a DOM scrollback via `host_terminal_emit`; the wasm analogue of UART logging |
-| `wasm_browser_video_codec` | `encoded` in (`OctetStream`) | a manifest only: no module is registered under the name, so a graph naming it does not load |
 
 ### 4.1 `wasm_browser_audio` — AudioWorklet PCM sink
 
-Source: `src/platform/wasm/audio.rs`; scheduler in `host_shims.js`.
+Source: `modules/platform/wasm/wasm_browser_audio/mod.rs`; scheduler in `host_shims.js`.
 
 Params: `sample_rate` (u32, required), `channels` (u8, default 1),
 `lead_ms` (u8, default 120).
@@ -374,13 +381,14 @@ clock-locked contract.
 The sink declares `capabilities = ["audio.sample",
 "presentation.clock"]`; the wasm StreamTime provider
 (`src/platform/wasm/stream_time.rs`) exposes the played-frame clock
-through `provider_query(-1, STREAM_TIME)`, so producers and presenters
+through `provider_query(-1, STREAM_TIME)` — a unit is one sample frame at
+the playback rate, as on every audio sink — so producers and presenters
 share one authoritative A/V clock exactly as with the Linux and
 rp2350 audio sinks.
 
 ### 4.2 `wasm_browser_canvas` — raster sink
 
-Source: `src/platform/wasm/canvas.rs`.
+Source: `modules/platform/wasm/wasm_browser_canvas/mod.rs`.
 
 Params: `width` (u16, required), `height` (u16, required): the largest
 surface the canvas accepts, which sizes its buffer. The stream states
@@ -416,7 +424,7 @@ declares `capabilities = ["video.raster", "display.scanout",
 
 ### 4.3 `wasm_browser_image_codec` — encoded image → RGB565
 
-Source: `src/platform/wasm/image_codec.rs`.
+Source: `modules/platform/wasm/wasm_browser_image_codec/mod.rs`.
 
 The wasm analogue of the Linux host image codec: `encoded` bytes in,
 `VideoRaster` out, with the decode delegated to the browser via
@@ -427,7 +435,7 @@ RGB565; the module writes the header. Params: `width`, `height`
 
 ### 4.4 `wasm_browser_gpu` / `wasm_browser_compute` — generic GPU surfaces
 
-Source: `src/platform/wasm/gpu.rs`, `src/platform/wasm/gpu_compute.rs`.
+Source: `modules/platform/wasm/wasm_browser_gpu/mod.rs`, `modules/platform/wasm/wasm_browser_compute/mod.rs`.
 
 Backend-agnostic GPU drivers. Neither holds application knowledge: no
 shaders, no vertex or pixel semantics. The application ships its
@@ -438,7 +446,7 @@ shaders as data and describes the work as a command stream.
   pipelines (WGSL), vertex / index / uniform buffers (single-shot or
   streamed), draw calls, and frame lifecycle, presenting to a canvas.
   The command byte layout is documented in the module doc-comment in
-  `src/platform/wasm/gpu.rs`. Present timing is the application's
+  `modules/platform/wasm/wasm_browser_gpu/mod.rs`. Present timing is the application's
   decision — pace it on the audio `STREAM_TIME` clock for A/V sync.
 - **Contract** (`wasm_browser_compute`, `capabilities =
   ["gpu.compute", "gpu.render"]`) → `host_gpu_service_*`: the generic
@@ -470,10 +478,9 @@ them, shipping the program pack the target accepts. Application-specific
 GPU pipelines (a console rasteriser, a scientific kernel) are
 applications that consume these surfaces; they live out of tree.
 
-### 4.5 WebSocket native modules
+### 4.5 WebSocket modules
 
-Source: `src/platform/wasm/websocket.rs`,
-`src/platform/wasm/ws_source.rs`.
+Source: `modules/platform/wasm/wasm_browser_websocket/mod.rs`.
 
 `wasm_browser_websocket` is a bidirectional raw byte transport:
 `tx` / `rx` `OctetStream` ports, `url` param, backed by
@@ -487,14 +494,7 @@ remote-channel transport: a remote channel needs a session with a
 beginning, an end and an authenticated peer, which a raw byte stream
 does not carry.
 
-`wasm_browser_ws_source` is the receive-only "thin viewer" variant:
-it emits incoming binary messages on a `VideoRaster` output, so an
-upstream peer can decode images and push RGB565 frames to a browser
-canvas over `/ws`. Swapping the decoder between the browser
-(`wasm_browser_image_codec`) and an upstream device is purely a
-graph-wiring change; the canvas and wire shape are identical.
-
-`wasm_browser_ws` (`src/platform/wasm/ws.rs`) is the addressed
+`wasm_browser_ws` (`modules/platform/wasm/wasm_browser_ws/mod.rs`) is the addressed
 connector: the same four ports, records and link count
 (`ws_control::WS_LINKS`) a socket-backed WebSocket connector offers, so
 a consumer holding several links moves between the two by wiring
@@ -514,15 +514,15 @@ that preceded it has been taken.
 
 ### 4.6 `host_browser_fetch` — HTTP fetch source
 
-Source: `src/platform/wasm/fetch.rs`.
+Source: `modules/platform/wasm/host_browser_fetch/mod.rs`.
 
 Streams one URL's response body into a `bytes` output port via
 `host_fetch_open` / `host_fetch_recv`. The `host_*` prefix marks it as
 a host-provided capability in the same family as the Linux host
-native modules. One in-flight request per module instance; for parallel
+modules. One in-flight request per module instance; for parallel
 fetches, instantiate one module per URL.
 
-`wasm_browser_http` (`src/platform/wasm/http.rs`) is the browser as an
+`wasm_browser_http` (`modules/platform/wasm/wasm_browser_http/mod.rs`) is the browser as an
 HTTP exchange provider: a provider of the exchange contract
 ([exchange.md](exchange.md)) speaking its HTTP binding and declaring
 `stream.ordered_ack.exchange`, answering with the same records and
@@ -553,7 +553,7 @@ of the network and discard the status.
 
 ### 4.7 `wasm_browser_display_capture` — shared-surface source
 
-Source: `src/platform/wasm/display_capture.rs`.
+Source: `modules/platform/wasm/wasm_browser_display_capture/mod.rs`.
 
 The peer of §4.2: that module presents pixels this host owns, this one
 produces pixels it does not — the screen, window, or tab the person
@@ -580,7 +580,7 @@ pulling again means a fresh picker.
 
 ### 4.8 `wasm_browser_accessibility` — the mirror of a drawn UI
 
-Source: `src/platform/wasm/accessibility.rs`; the mirror in
+Source: `modules/platform/wasm/wasm_browser_accessibility/mod.rs`; the mirror in
 `host_shims.js` (`createAccessibilityMirror`).
 
 An application that draws its own controls into a raster is opaque to
@@ -805,7 +805,7 @@ returns size, mtime, kind, and an etag (a stable FNV hash synthesised
 per key for written entries, or the manifest-supplied etag for shipped
 content).
 
-### `image_decode` provider — `src/platform/wasm/image_decode.rs`
+### `image_decode` provider — `modules/platform/wasm/wasm_browser_image_decode/mod.rs`
 
 `DECODE` names a byte range of an object by its key. The shim reads that
 range the way the `storage.object` provider reads a key (the written store,
@@ -863,12 +863,12 @@ A browser-host integration is healthy when:
 
 - The same `<config>.wasm` runs with no rebuild wherever the host
   imports are provided; only the host layer differs.
-- Application modules upstream of `wasm_browser_*` native modules consume
+- Application modules upstream of `wasm_browser_*` surface modules consume
   native AV / input / control content types; nothing knows it is a
   browser.
 - Audio scheduling is implemented once in the shim's worklet ring; no
   application code touches WebAudio.
-- Input identity is preserved end-to-end; the input native modules emit
+- Input identity is preserved end-to-end; the input surface modules emit
   source-side records with no application mapping.
 - The host's own copies of contract values (the mirror's role table and
   record constants, the key and wheel constants) equal the contract's:
@@ -877,14 +877,14 @@ A browser-host integration is healthy when:
 - `fluxor ci` has no browser. The `wasm-host-shims (node)` phase drives
   the real host files against a small DOM; a screen reader, an input
   method and a phone keyboard are checked by hand.
-- Every kernel-side wasm extern has a matching `host_*` shim entry,
-  and the shims behave as the native modules above rely on when driven from
+- Every wasm extern, the kernel's and each surface module's, has a matching
+  `host_*` shim entry, and the shims behave as the modules above rely on when
+  driven from
   a fake linear memory under `node` — the `wasm-host-shims (node)`
   phase of `fluxor ci`, which reports itself skipped rather than
   passed when no `node` is on the path.
-- A native module is a kernel-side half, a manifest, and a shim
-  implementation; adding one changes neither the kernel ABI nor the
-  platform contract.
+- A surface is a module, a manifest, and a host binding; adding one changes
+  neither the kernel, its ABI, nor the platform contract.
 
 ---
 
@@ -896,11 +896,11 @@ A browser-host integration is healthy when:
 - [av_capability_surface.md](av_capability_surface.md) — surfaces
   `wasm_browser_audio` and `wasm_browser_canvas` consume.
 - [input_capability_surface.md](input_capability_surface.md) — surfaces
-  the input native modules produce, and their record shapes.
+  the input surface modules produce, and their record shapes.
 - [storage_capability_surface.md](storage_capability_surface.md) — the
   storage surfaces the §5 providers implement.
 - [protocol_surfaces.md](protocol_surfaces.md) — protocol substrate the
-  WebSocket native modules feed.
+  WebSocket modules feed.
 - [browser_capability_surface.md](browser_capability_surface.md) — the
   browser as a pure-JS endpoint, without a WASM kernel.
 - [endpoint_capability_surface.md](endpoint_capability_surface.md) — the

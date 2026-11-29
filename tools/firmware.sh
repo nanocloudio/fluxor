@@ -108,8 +108,18 @@ fi
 # `tools/tests/firmware_target_table.rs` compares this line against
 # `target::load_target` for every board. A second copy of *parsing* is only
 # safe while something compares the results.
+# The files a browser page loads beside the wasm kernel, copied from
+# src/platform/wasm/host/ into the kernel's release directory, where
+# `fluxor publish` reads them and `fluxor sync` installs the pinned copies.
+# `tools/tests/firmware_target_table.rs` holds this list to the CLI's
+# `store_publish::WASM_HOST_FILES`.
+WASM_HOST_FILES=""
+if [[ "$RUST_TARGET" == wasm32-* ]]; then
+    WASM_HOST_FILES="runtime.html host_shims.js fluxor-worker.js browser_overlay_runtime.js endpoint_runtime.js browser_surface.css"
+fi
+
 if [[ -n "${FIRMWARE_PLAN_ONLY:-}" ]]; then
-    echo "target=$TARGET silicon=${SILICON:-} triple=$RUST_TARGET features=$FEATURES loader=$LOADER_TARGET"
+    echo "target=$TARGET silicon=${SILICON:-} triple=$RUST_TARGET features=$FEATURES loader=$LOADER_TARGET host_files=${WASM_HOST_FILES// /,}"
     exit 0
 fi
 
@@ -128,6 +138,9 @@ if [[ "$RUST_TARGET" == wasm32-* ]]; then
     cargo rustc --release --target "$RUST_TARGET" --no-default-features \
         --features "$FEATURES" --lib --crate-type=cdylib
     cp "$RELEASE_DIR/fluxor.wasm" "target/$TARGET/firmware.wasm"
+    for f in $WASM_HOST_FILES; do
+        cp "src/platform/wasm/host/$f" "$RELEASE_DIR/$f"
+    done
     exit 0
 fi
 

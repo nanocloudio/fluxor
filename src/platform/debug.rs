@@ -29,7 +29,9 @@
 //! 2. If there is no pending tail (either none existed, or step 1
 //!    cleared it), drain at most one fresh chunk from `log_ring` and
 //!    call `write()` once on it. Any short-write is staged as the new
-//!    pending tail.
+//!    pending tail. When the ring dropped records for this consumer since
+//!    the last chunk, that chunk is a gap marker instead
+//!    (`[log] dropped <n> bytes`), so a reader sees where its log has a hole.
 //!
 //! There is no inner retry loop, no wall-time spin budget, and the
 //! producer is never blocked. If the sink stays stalled, the drain's
@@ -108,7 +110,12 @@ impl<const N: usize> DebugDrain<N> {
             self.pending_len = 0;
             self.pending_off = 0;
         }
-        let n = log_ring::drain_local(&mut self.staging);
+        let dropped = log_ring::take_dropped_local();
+        let n = if dropped > 0 {
+            gap_marker(&mut self.staging, dropped)
+        } else {
+            log_ring::drain_local(&mut self.staging)
+        };
         if n == 0 {
             return;
         }
@@ -134,6 +141,34 @@ impl<const N: usize> DebugDrain<N> {
         self.pending_off = 0;
     }
 }
+/// Write `[log] dropped <n> bytes\r\n` into `out` (truncated to it): the
+/// bytes written.
+fn gap_marker(out: &mut [u8], dropped: u32) -> usize {
+    let mut digits = [0u8; 10];
+    let mut k = digits.len();
+    let mut v = dropped;
+    loop {
+        k -= 1;
+        digits[k] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let parts: [&[u8]; 3] = [b"[log] dropped ", &digits[k..], b" bytes\r\n"];
+    let mut n = 0;
+    for part in parts {
+        for &b in part {
+            if n == out.len() {
+                return n;
+            }
+            out[n] = b;
+            n += 1;
+        }
+    }
+    n
+}
+
 impl<const N: usize> Default for DebugDrain<N> {
     fn default() -> Self {
         Self::new()

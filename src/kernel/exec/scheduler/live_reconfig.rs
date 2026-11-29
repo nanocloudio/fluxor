@@ -241,7 +241,7 @@ pub fn module_upstream_words(module_idx: usize, out: &mut [u64]) -> usize {
 /// Whether every producer that can still feed `module_idx` — over any edge,
 /// including a feedback-cycle back-edge — has finished. A sink (`cli_out`) uses
 /// this instead of the forward-only `upstream_mask`: with the forward mask a sink
-/// placed downstream of the `tcp_client`/`linux_net` cycle sees an EMPTY upstream
+/// placed downstream of the `tcp_client`/net provider cycle sees an EMPTY upstream
 /// set (its only feeder arrives via a back-edge) and would declare itself done
 /// before the async reply is produced. `true` when no live producer remains
 /// (also `true` for a genuine source with no predecessors at all).

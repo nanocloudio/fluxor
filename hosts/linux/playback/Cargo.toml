@@ -1,0 +1,32 @@
+[package]
+name              = "fluxor-provider-playback"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Host provider of a Linux audio sink: PCM to a playback device, a WAV or raw file, or nowhere, and the stream's clock"
+
+# The library holds the sink's file formats and pacing, so the harness pins
+# them without a sound device; the binary serves them through a host lane
+# and owns the device.
+[lib]
+name = "fluxor_provider_playback"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxor-provider-playback"
+path = "src/main.rs"
+
+[dependencies]
+# The contracts it consumes and serves, errno values and the ABI surface
+# digest its HELLO states.
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+fluxor-host-lane = { path = "../lane" }
+# Its argument's words.
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+# The playback device: the one third-party tree this provider exists to
+# hold (ALSA on Linux).
+cpal = "0.15.3"
+
+[lints]
+workspace = true

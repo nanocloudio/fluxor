@@ -45,12 +45,25 @@ pub struct Launch {
     /// The SHA-256 the binary must have: it is hashed through the
     /// descriptor it is then executed by, so what runs is what was checked.
     pub pin: [u8; 32],
-    /// The provider's own parameter string, its one argument.
+    /// The provider's own parameter string, its first argument.
     pub args: String,
+    /// What the runtime tells the provider of its own, its second argument
+    /// when not empty ([`crate::provider::told`]).
+    pub told: String,
     /// The whole environment the provider starts with.
     pub env: Vec<(OsString, OsString)>,
     /// The capabilities it keeps.
     pub privilege: Privilege,
+    /// It serves the runtime's terminal: it inherits the runtime's stdin
+    /// and stdout and stays in the runtime's process group (a process
+    /// outside the terminal's foreground group that reads it is stopped by
+    /// `SIGTTIN`, one that sets its modes by `SIGTTOU`), and starts with
+    /// `SIGINT`, `SIGQUIT` and `SIGTERM` ignored: the terminal's keys and a
+    /// group-wide stop reach the runtime, which stops its providers in
+    /// order; the runtime's death reaches it as `SIGHUP`, not `SIGKILL`, so
+    /// it can put the terminal's modes back. Every other provider has stdin and stdout on `/dev/null` and
+    /// a process group of its own.
+    pub terminal: bool,
 }
 
 struct Job {
@@ -97,13 +110,76 @@ pub fn spawn(launch: Launch, sock: OwnedFd) -> std::io::Result<Child> {
 
 fn start(launch: Launch, sock: &OwnedFd) -> std::io::Result<Child> {
     let binary = open_binary(&launch.binary)?;
-    if digest_of(&binary)? != launch.pin {
+    // What is hashed is what runs: the bytes are copied into a sealed memfd
+    // as they are hashed, and the child executes that copy, which nothing
+    // can change after the check.
+    let (digest, sealed) = sealed_copy(&binary)?;
+    if digest != launch.pin {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "the provider binary is not the one the node image pins",
         ));
     }
-    start_opened(launch, &binary, sock)
+    start_opened(launch, &sealed, sock)
+}
+
+/// Copy the file `fd` opens into a fresh memfd, hashing it on the way, and
+/// seal the copy against every change (`F_SEAL_WRITE | F_SEAL_SHRINK |
+/// F_SEAL_GROW | F_SEAL_SEAL`). The SHA-256 of the bytes copied, and the
+/// sealed copy, above the lane's descriptor.
+pub(crate) fn sealed_copy(fd: &OwnedFd) -> std::io::Result<([u8; 32], OwnedFd)> {
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+    let name = c"fluxor-provider";
+    let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    // SAFETY: a NUL-terminated name, live for the call; integer flags.
+    let mut raw = unsafe { libc::memfd_create(name.as_ptr(), flags | libc::MFD_EXEC) };
+    if raw < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        // A kernel that predates MFD_EXEC makes every memfd executable.
+        // SAFETY: as above.
+        raw = unsafe { libc::memfd_create(name.as_ptr(), flags) };
+    }
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just made and is owned by nothing else.
+    let copy = unsafe { OwnedFd::from_raw_fd(raw) };
+    let src = std::fs::File::from(fd.try_clone()?);
+    let mut dst = std::fs::File::from(copy.try_clone()?);
+    let mut h = fluxor_sdk::crypto::sha256::Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut at = 0u64;
+    loop {
+        let n = src.read_at(&mut buf, at)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+        at += n as u64;
+    }
+    drop(dst);
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+    // SAFETY: integer arguments on a descriptor this function owns.
+    if unsafe { libc::fcntl(copy.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((h.finalize(), above_lane(copy)?))
+}
+
+/// `fd`, moved above the lane's descriptor, which the child places over
+/// whatever holds it.
+fn above_lane(fd: OwnedFd) -> std::io::Result<OwnedFd> {
+    if fd.as_raw_fd() > LANE_FD {
+        return Ok(fd);
+    }
+    // SAFETY: integer arguments only.
+    let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, LANE_FD + 1) };
+    if high < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `high` was just made and is owned by nothing else.
+    Ok(unsafe { OwnedFd::from_raw_fd(high) })
 }
 
 /// The SHA-256 of the file `fd` opens, read through `fd` itself.
@@ -134,19 +210,7 @@ pub(crate) fn open_binary(path: &Path) -> std::io::Result<OwnedFd> {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` was just opened and is owned by nothing else.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    if fd.as_raw_fd() > LANE_FD {
-        return Ok(fd);
-    }
-    // Above the lane's descriptor, which the child places over whatever
-    // holds it.
-    // SAFETY: integer arguments only.
-    let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, LANE_FD + 1) };
-    if high < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `high` was just made and is owned by nothing else.
-    Ok(unsafe { OwnedFd::from_raw_fd(high) })
+    above_lane(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// What the child executes, built before the fork so the child allocates
@@ -169,10 +233,14 @@ impl Exec {
     fn new(launch: &Launch) -> std::io::Result<Exec> {
         let cstr =
             |b: &[u8]| CString::new(b).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL));
-        let argv = vec![
+        let mut argv = vec![
             cstr(launch.binary.as_os_str().as_bytes())?,
             cstr(launch.args.as_bytes())?,
         ];
+        // Told nothing, the provider has one argument, as one run by hand.
+        if !launch.told.is_empty() {
+            argv.push(cstr(launch.told.as_bytes())?);
+        }
         let mut envp = Vec::with_capacity(launch.env.len() + 1);
         for (k, v) in &launch.env {
             if k.as_bytes() == LANE_ENV.as_bytes() {
@@ -208,14 +276,22 @@ pub(crate) fn start_opened(
 ) -> std::io::Result<Child> {
     let exec = Exec::new(&launch)?;
     let mut cmd = Command::new(&launch.binary);
-    cmd.arg(&launch.args)
-        .env_clear()
+    cmd.arg(&launch.args);
+    if !launch.told.is_empty() {
+        cmd.arg(&launch.told);
+    }
+    cmd.env_clear()
         .envs(launch.env.iter().map(|(k, v)| (k, v)))
         .env(LANE_ENV, LANE_FD.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .process_group(0);
+        .stderr(Stdio::inherit());
+    let terminal = launch.terminal;
+    if terminal {
+        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .process_group(0);
+    }
     let sock_fd = sock.as_raw_fd();
     let bin_fd = binary.as_raw_fd();
     let grant = launch.privilege;
@@ -227,12 +303,28 @@ pub(crate) fn start_opened(
         cmd.pre_exec(move || {
             // The whole value, never its pointer fields alone.
             let exec = &exec;
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+            // The runtime's death ends the provider; a terminal's is told
+            // with a hangup, which it handles by putting the terminal's
+            // modes back before it exits.
+            let death = if terminal {
+                libc::SIGHUP
+            } else {
+                libc::SIGKILL
+            };
+            if libc::prctl(libc::PR_SET_PDEATHSIG, death as libc::c_ulong) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             // The parent may have gone between fork and prctl.
             if libc::getppid() != parent {
                 return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            if terminal {
+                // An ignored disposition survives the exec.
+                for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+                    if libc::signal(sig, libc::SIG_IGN) == libc::SIG_ERR {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
             }
             sweep_inherited()?;
             privilege::apply_in_child(grant)?;
@@ -243,9 +335,10 @@ pub(crate) fn start_opened(
             } else if libc::dup2(sock_fd, LANE_FD) != LANE_FD {
                 return Err(std::io::Error::last_os_error());
             }
-            // By the descriptor opened before the fork: the path is not
-            // resolved again under the dropped privileges. The descriptor is
-            // close-on-exec, so the provider does not inherit it.
+            // By the descriptor made before the fork (the sealed copy that
+            // was hashed): no path is resolved again under the dropped
+            // privileges. The descriptor is close-on-exec, so the provider
+            // does not inherit it.
             libc::syscall(
                 libc::SYS_execveat,
                 bin_fd,
@@ -335,9 +428,36 @@ mod tests {
             binary: binary.to_path_buf(),
             pin: [0; 32],
             args: args.to_string(),
+            told: String::new(),
             env,
             privilege: Privilege::NONE,
+            terminal: false,
         }
+    }
+
+    /// What runs is the sealed copy of what was hashed: its digest is the
+    /// file's, and no write, resize or further seal can reach it.
+    #[test]
+    fn the_hashed_copy_is_sealed_against_change() {
+        let (dir, bin) = copy_of("true", "sealed");
+        let fd = open_binary(&bin).unwrap();
+        let (digest, copy) = sealed_copy(&fd).unwrap();
+        assert_eq!(digest, digest_of(&fd).unwrap());
+        // SAFETY: integer arguments on a descriptor the test owns.
+        let seals = unsafe { libc::fcntl(copy.as_raw_fd(), libc::F_GET_SEALS) };
+        let all = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        assert_eq!(seals & all, all);
+        assert!(copy.as_raw_fd() > LANE_FD);
+        use std::io::Write;
+        let mut f = std::fs::File::from(copy.try_clone().unwrap());
+        assert!(f.write_all(b"x").is_err(), "a sealed copy takes no write");
+        let started = start_opened(launch(&bin, "", Vec::new()), &copy, &lane_end());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(started
+            .expect("the sealed copy runs")
+            .wait()
+            .unwrap()
+            .success());
     }
 
     /// The binary is executed by the descriptor opened with the privileges

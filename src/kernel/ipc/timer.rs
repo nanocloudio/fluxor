@@ -14,7 +14,7 @@ use crate::kernel::sys::hal;
 const TIMER: u16 = crate::abi::registry::timer::ID;
 
 /// Timers held at once: the profile's static table, or where the plan sizes
-/// it (Linux, bcm2712, RP) the plan's `timers` pool (`size_timers`), its
+/// it (a process host, bcm2712, RP) the plan's `timers` pool (`size_timers`), its
 /// envelope entry or default.
 pub const MAX_TIMERS: usize =
     crate::kernel::config::static_slots(crate::abi::contracts::resource::POOL_TIMERS);
@@ -60,11 +60,8 @@ impl crate::kernel::ipc::handle::Native for TimerSlot {
     }
 }
 
-static TIMER_SLOTS: crate::kernel::mem::table::Table<TimerSlot, MAX_TIMERS> = crate::boot_table!(
-    MAX_TIMERS,
-    TimerSlot::new(),
-    crate::abi::contracts::resource::POOL_TIMERS
-);
+static TIMER_SLOTS: crate::kernel::mem::table::Table<TimerSlot, MAX_TIMERS> =
+    crate::boot_table!(MAX_TIMERS, TimerSlot::new());
 
 /// Size the timer table to `n` slots, all live.
 ///
@@ -75,12 +72,8 @@ pub unsafe fn size_timers(n: usize) -> Result<(), crate::kernel::mem::table::Tab
     TIMER_SLOTS.grow(n)
 }
 
-/// The timer table, sized from the plan's defaults when no plan has sized it.
+/// The timer table, as the plan sized it.
 fn timers() -> &'static [TimerSlot] {
-    TIMER_SLOTS.size_unplanned(|| {
-        crate::kernel::sys::resource_ledger::ceiling(crate::abi::contracts::resource::POOL_TIMERS)
-            as usize
-    });
     &TIMER_SLOTS
 }
 

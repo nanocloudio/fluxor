@@ -1,0 +1,24 @@
+[package]
+name              = "fluxor-provider-evdev"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Host provider of a Linux evdev pointer: input_event records from a device node or a FIFO, as pointer records"
+
+[lib]
+name = "fluxor_provider_evdev"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxor-provider-evdev"
+path = "src/main.rs"
+
+[dependencies]
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+fluxor-host-lane = { path = "../lane" }
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+libc = "0.2.186"
+
+[lints]
+workspace = true

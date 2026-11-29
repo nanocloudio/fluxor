@@ -1026,6 +1026,102 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             package_gate: Some("fluxor-provider-net"),
             env: &[],
         },
+        ClippyJob {
+            label: "provider-window",
+            cwd: "hosts/linux/window",
+            args: &[
+                "clippy",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            feature_gate: None,
+            package_gate: Some("fluxor-provider-window"),
+            env: &[],
+        },
+        ClippyJob {
+            label: "provider-playback",
+            cwd: "hosts/linux/playback",
+            args: &[
+                "clippy",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            feature_gate: None,
+            package_gate: Some("fluxor-provider-playback"),
+            env: &[],
+        },
+        ClippyJob {
+            label: "provider-evdev",
+            cwd: "hosts/linux/evdev",
+            args: &[
+                "clippy",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            feature_gate: None,
+            package_gate: Some("fluxor-provider-evdev"),
+            env: &[],
+        },
+        ClippyJob {
+            label: "provider-eth",
+            cwd: "hosts/linux/eth",
+            args: &[
+                "clippy",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            feature_gate: None,
+            package_gate: Some("fluxor-provider-eth"),
+            env: &[],
+        },
+        ClippyJob {
+            label: "provider-terminal",
+            cwd: "hosts/linux/terminal",
+            args: &[
+                "clippy",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            feature_gate: None,
+            package_gate: Some("fluxor-provider-terminal"),
+            env: &[],
+        },
+        ClippyJob {
+            label: "provider-gpu",
+            cwd: "hosts/linux/gpu",
+            args: &[
+                "clippy",
+                "--target",
+                "aarch64-unknown-linux-gnu",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            feature_gate: None,
+            package_gate: Some("fluxor-provider-gpu"),
+            env: &[],
+        },
         // The UEFI loader, on the firmware's PE target: its own crate, so its
         // own job, like the observers.
         ClippyJob {
@@ -1475,10 +1571,9 @@ const HARNESS_TARGET: &str = "aarch64-unknown-linux-gnu";
 /// A failed build fails this phase and so the run; the later suites still run
 /// (every phase does), against whatever binary the last good build left.
 ///
-/// The host providers are built with it, into the same directory: `host_lane`
-/// finds a provider beside the runtime, and the harness's lane suites start
-/// them from there (`fluxor-lane-loopback`, `fluxor-provider-hsm`,
-/// `fluxor-provider-net`).
+/// The host providers are built with it, into the same directory: the
+/// runtime finds a provider beside itself, and the harness's lane suites start
+/// them from there (`fluxor-lane-loopback` and every `fluxor-provider-*`).
 fn build_host_binary(project_root: &Path, verbose: bool) -> std::result::Result<(), String> {
     if verbose {
         println!("  building fluxor-linux and the host providers for the test suites");
@@ -1490,10 +1585,16 @@ fn build_host_binary(project_root: &Path, verbose: bool) -> std::result::Result<
 /// The host provider crates: every one `[project].runtimes` publishes, and
 /// the lane's test provider. Built for [`HARNESS_TARGET`] in release mode,
 /// so they land beside `fluxor-linux`.
-const HOST_PROVIDER_PACKAGES: [&str; 3] = [
+const HOST_PROVIDER_PACKAGES: [&str; 9] = [
     "fluxor-host-lane",
+    "fluxor-provider-eth",
+    "fluxor-provider-evdev",
+    "fluxor-provider-gpu",
     "fluxor-provider-hsm",
     "fluxor-provider-net",
+    "fluxor-provider-playback",
+    "fluxor-provider-terminal",
+    "fluxor-provider-window",
 ];
 
 /// The `cargo` arguments that build [`HOST_PROVIDER_PACKAGES`]' binaries.
@@ -1514,7 +1615,7 @@ fn host_binary_build_args() -> [&'static str; 9] {
         "fluxor-linux",
         "--no-default-features",
         "--features",
-        "host-linux,host-playback",
+        "host-linux",
         "--target",
         HARNESS_TARGET,
     ]
@@ -3788,6 +3889,20 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--target", HARNESS_TARGET]));
         assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-hsm"]));
         assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-net"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-p", "fluxor-provider-window"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-p", "fluxor-provider-playback"]));
+        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-gpu"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-p", "fluxor-provider-evdev"]));
+        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-eth"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-p", "fluxor-provider-terminal"]));
         assert!(args.windows(2).any(|w| w == ["-p", "fluxor-host-lane"]));
     }
 

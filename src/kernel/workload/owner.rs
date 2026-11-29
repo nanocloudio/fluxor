@@ -37,7 +37,7 @@ use crate::abi::contracts::resource::{
 /// resident workloads and the owner reserve, `resource_ledger::plan`). What
 /// this bounds is what a slot may be at all: the graph backend's workload
 /// index, which shares a handle index space with the host-process backend's
-/// above `0x1000` (`platform::linux::workload::HOST_SLOT_BASE`). A plan past
+/// above `0x1000` (a process host's `HOST_SLOT_BASE`). A plan past
 /// it is refused at boot naming `owners`. Wire fields carrying a slot are
 /// `u16`.
 pub const MAX_OWNERS: usize = 4096;
@@ -217,8 +217,8 @@ impl OwnerEntry {
     };
 }
 
-/// Per-owner state a platform keeps beside the kernel's owner table (the
-/// Linux runtime's per-owner log rings): sized with the table, and told when
+/// Per-owner state a platform keeps beside the kernel's owner table (a
+/// process host's per-owner log rings): sized with the table, and told when
 /// a slot's owner is installed and released.
 pub struct OwnerSideTable {
     /// Size the side table to the owner table's `n` slots.
@@ -253,20 +253,20 @@ pub fn side_table() -> Option<&'static OwnerSideTable> {
 
 /// Bounded table of owner slots. Slot 0 is permanently the node owner.
 ///
-/// On Linux, aarch64 bare metal and RP the table is sized at boot to the
+/// On a process host, aarch64 bare metal and RP the table is sized at boot to the
 /// plan's `owners` ceiling — the node owner's slot, the resident workloads and the
 /// owner reserve — within the owner-slot range `MAX_OWNERS`; on wasm it is
 /// the profile's static array.
 pub struct OwnerTable {
     entries: crate::kernel::mem::table::Table<OwnerEntry, OWNER_TABLE_SLOTS>,
     /// The kernel's table ([`OwnerTable::kernel`]): its owners' log rings
-    /// are created with them and freed with them. A free-standing table (a
-    /// test's) holds no rings.
+    /// are created with them and freed with them. A free-standing table holds
+    /// no rings.
     logs: bool,
 }
 
 /// Slot 0 is the node owner; every other slot starts free.
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+#[cfg(fluxor_planned_tables)]
 fn owner_init(slot: usize) -> OwnerEntry {
     if slot == 0 {
         OwnerEntry::NODE
@@ -275,26 +275,20 @@ fn owner_init(slot: usize) -> OwnerEntry {
     }
 }
 
-/// The owners a table no plan has sized takes on first use: the plan's
-/// defaults, within the owner-slot range.
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
-fn owner_default() -> usize {
-    (crate::kernel::sys::resource_ledger::ceiling(crate::abi::contracts::resource::POOL_OWNERS)
-        as usize)
-        .clamp(1, MAX_OWNERS)
-}
-
 impl OwnerTable {
-    /// A fresh table with only the node owner's slot active.
+    /// A fresh table. On a planned profile (a process host, aarch64, RP) it holds no
+    /// slot until [`size`](Self::size) sizes it, which brings up the node
+    /// owner's slot active and every other free; on a static profile (wasm)
+    /// it holds the profile's slots already, the node owner's active.
     pub const fn new() -> Self {
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+        #[cfg(fluxor_planned_tables)]
         {
             OwnerTable {
-                entries: crate::kernel::mem::table::Table::new_planned(owner_init, owner_default),
+                entries: crate::kernel::mem::table::Table::new(owner_init),
                 logs: false,
             }
         }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+        #[cfg(not(fluxor_planned_tables))]
         {
             let mut entries = [OwnerEntry::EMPTY; OWNER_TABLE_SLOTS];
             entries[0] = OwnerEntry::NODE;
@@ -661,7 +655,9 @@ impl OwnerTable {
 
     /// Number of active workload owners (excludes the node owner's slot).
     pub fn active_workload_count(&self) -> usize {
-        self.entries[1..]
+        self.entries
+            .get(1..)
+            .unwrap_or(&[])
             .iter()
             .filter(|e| !matches!(e.state, OwnerState::Free))
             .count()

@@ -72,9 +72,7 @@ static mut RESIDENT_GRAPHS: crate::kernel::mem::table::Table<
     { crate::kernel::workload::owner::OWNER_TABLE_SLOTS * MAX_DOMAINS },
 > = crate::boot_table!(
     crate::kernel::workload::owner::OWNER_TABLE_SLOTS * MAX_DOMAINS,
-    ResidentGraph::EMPTY,
-    crate::abi::contracts::resource::POOL_OWNERS,
-    MAX_DOMAINS
+    ResidentGraph::EMPTY
 );
 static mut RESIDENT_GRAPH_COUNT: usize = 0;
 
@@ -461,7 +459,7 @@ pub fn domain_exec_mode(domain_id: usize) -> ExecMode {
 /// `true` if `module_idx`'s assigned domain runs an interrupt mode
 /// (`timer` or `irq`). A pass skips stepping such modules because they
 /// run from a timer or IRQ handler.
-#[inline]
+#[inline(always)]
 pub fn module_is_interrupt_mode(module_idx: usize) -> bool {
     if module_idx >= module_slots() {
         return false;
@@ -486,22 +484,69 @@ pub fn module_is_interrupt_mode(module_idx: usize) -> bool {
 /// (`tools/src/config.rs::validate_interrupt_admission`) already
 /// rejects malformed graphs; this catches hand-rolled binaries that
 /// bypass the tools pipeline.
-#[inline]
+#[inline(always)]
 pub fn deny_interrupt_mode_syscall(op: &'static str) -> bool {
     let module_idx = current_module_index();
-    if module_idx >= module_slots() {
-        return false;
-    }
     if !module_is_interrupt_mode(module_idx) {
         return false;
     }
-    // SAFETY: scheduler-thread read; module_idx already bounded.
+    report_interrupt_mode_denial(module_idx, op);
+    true
+}
+
+/// The module making a syscall as the syscall path's gates ask about it: its
+/// index, whether its domain runs an interrupt mode, and its grants (none
+/// outside a module's step). One read of the stepping module and of each
+/// table it is looked up in, for every gate of the call.
+#[derive(Clone, Copy)]
+pub struct SyscallCaller {
+    pub idx: usize,
+    pub interrupt_mode: bool,
+    pub grants: [u64; 2],
+}
+
+/// The module making the syscall running on this core (see [`SyscallCaller`]).
+#[inline(always)]
+pub fn syscall_caller() -> SyscallCaller {
+    let idx = current_module_index();
+    if idx >= module_slots() {
+        return SyscallCaller {
+            idx,
+            interrupt_mode: false,
+            grants: [0; 2],
+        };
+    }
+    // SAFETY: scheduler-thread read; idx bounded above.
+    let (d, grants) = unsafe { (SCHED.domain_id[idx] as usize, SCHED.grants[idx]) };
+    // SAFETY: as above; d bounded by the check.
+    let interrupt_mode = d < MAX_DOMAINS && unsafe { SCHED.domains[d].exec_mode }.is_interrupt();
+    SyscallCaller {
+        idx,
+        interrupt_mode,
+        grants,
+    }
+}
+
+/// Refuse syscall `op` to `caller`, an interrupt-mode module: the
+/// `MON_PERM_DENIED` line of [`deny_interrupt_mode_syscall`], and `EACCES`.
+#[cold]
+#[inline(never)]
+pub fn refuse_interrupt_mode_syscall(caller: &SyscallCaller, op: &'static str) -> i32 {
+    report_interrupt_mode_denial(caller.idx, op);
+    crate::kernel::sys::errno::EACCES
+}
+
+/// The `MON_PERM_DENIED` line of [`deny_interrupt_mode_syscall`]: out of the
+/// syscall path, which the denial alone takes.
+#[cold]
+#[inline(never)]
+fn report_interrupt_mode_denial(module_idx: usize, op: &'static str) {
+    // SAFETY: scheduler-thread read; the caller bounded module_idx.
     let domain = unsafe { SCHED.domain_id[module_idx] };
     crate::warn!(
         "MON_PERM_DENIED domain={domain} mod={module_idx} op={op} tick={tick}",
         tick = pass_count(domain as usize),
     );
-    true
 }
 
 /// The module making a channel call: its id (`NO_MODULE` in kernel context),
@@ -518,42 +563,6 @@ pub fn channel_caller(op: &'static str) -> Result<ModuleId, i32> {
         return Err(crate::kernel::sys::errno::EACCES);
     }
     Ok(module_idx as ModuleId)
-}
-
-/// Test-facing setter — assigns `domain` to module `module_idx`.
-/// Production paths route the assignment through `prepare_graph`,
-/// which reads it off the config blob; this helper exists so
-/// scheduler-conformance tests can plant a module's domain without
-/// going through a full graph build.
-pub fn set_module_domain(module_idx: usize, domain: u8) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread mutation; module_idx bounded.
-    let sched = unsafe { &mut *core::ptr::addr_of_mut!(SCHED) };
-    let from = (sched.domain_id[module_idx] as usize).min(MAX_DOMAINS - 1);
-    let mut gone = ModuleMask::new();
-    gone.set(module_idx);
-    unsplice_from_orders(&gone, 1u32 << from);
-    sched.domain_id[module_idx] = domain;
-    let to = splice_into_order(module_idx);
-    refresh_domains((1u32 << from) | to);
-    rebuild_resident_graph_index();
-}
-
-/// Test-facing setter — assigns `exec_mode` to `domain_id`. Used by
-/// conformance tests that exercise the cooperative-skip behaviour
-/// without going through a full `prepare_graph` cycle. Production
-/// callers should source `exec_mode` from `prepare_graph` reading
-/// the config blob.
-pub fn set_domain_exec_mode(domain_id: usize, exec_mode: ExecMode) {
-    if domain_id >= MAX_DOMAINS {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; domain_id bounded.
-    unsafe {
-        SCHED.domains[domain_id].exec_mode = exec_mode;
-    }
 }
 
 /// Return the number of configured domains.
@@ -784,191 +793,6 @@ pub fn module_fault_info(module_idx: usize) -> Option<ModuleFaultInfo> {
     unsafe { Some(SCHED.fault_info[module_idx]) }
 }
 
-/// Get mutable fault info for a module (for config-time setup).
-pub fn set_module_fault_policy(
-    module_idx: usize,
-    policy: FaultPolicy,
-    max_restarts: u16,
-    backoff_ms: u16,
-) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        let fi = &mut SCHED.fault_info[module_idx];
-        fi.policy = policy;
-        fi.max_restarts = max_restarts;
-        fi.restart_backoff_ms = backoff_ms;
-    }
-}
-
-/// Set per-module step deadline (from config).
-pub fn set_module_step_deadline(module_idx: usize, deadline_us: u32) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.fault_info[module_idx].step_deadline_us = deadline_us;
-    }
-}
-
-/// Set the per-module burst-deadline override in microseconds.
-/// `0` disables the override and falls back to the implicit
-/// `step_deadline_us * BURST_MULTIPLIER` ceiling used by
-/// `step_one_module`. Sourced from the module manifest's
-/// `step_deadline_burst_us` setting.
-pub fn set_module_step_deadline_burst(module_idx: usize, deadline_us: u32) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.fault_info[module_idx].step_deadline_burst_us = deadline_us;
-    }
-}
-
-/// Declare a quarantine partner for `module_idx`. When this module
-/// faults AND the partner has faulted within `QUARANTINE_WINDOW_MS`,
-/// both transition to `Terminated`. Pass `NO_MODULE` to clear the pairing.
-/// Sourced from the module manifest's `quarantine_partner` setting;
-/// the kernel does not infer pairings from channel wiring.
-pub fn set_module_quarantine_partner(module_idx: usize, partner: ModuleId) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.fault_info[module_idx].quarantine_partner = partner;
-    }
-}
-
-/// Set the module's phase within its period: its first due falls
-/// `period - phase - 1` nominal ticks after its first pass, so modules of one
-/// period can be staggered (what `instantiate_one_module` does from the
-/// manifest's `ModuleHeader::step_phase`).
-pub fn set_module_step_phase(module_idx: usize, phase: u8) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        let period = SCHED.step_period[module_idx];
-        SCHED.step_phase[module_idx] = if period > 0 { phase % period } else { 0 };
-        SCHED.module_next_due_us[module_idx] = 0;
-    }
-}
-
-/// Set a module's step period in nominal ticks of its domain (`0` or `1` =
-/// every pass); its schedule re-anchors on its next pass.
-pub fn set_module_step_period(module_idx: usize, period: u8) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.step_period[module_idx] = period;
-        SCHED.step_phase[module_idx] = 0;
-        SCHED.module_next_due_us[module_idx] = 0;
-    }
-    rebuild_resident_graph_index();
-}
-
-/// Read the current fault state of a module. Test-facing query so
-/// scheduler conformance tests can assert fault transitions without
-/// reaching into `SCHED` directly.
-pub fn module_fault_state(module_idx: usize) -> FaultState {
-    if module_idx >= module_slots() {
-        return FaultState::Running;
-    }
-    // SAFETY: scheduler-thread-only read; module_idx bounded.
-    unsafe { SCHED.fault_info[module_idx].state }
-}
-
-/// Read `finished[module_idx]`. Test-facing query for terminate /
-/// done assertions.
-pub fn module_finished(module_idx: usize) -> bool {
-    if module_idx >= module_slots() {
-        return false;
-    }
-    // SAFETY: scheduler-thread-only read; module_idx bounded.
-    unsafe { SCHED.finished[module_idx] }
-}
-
-/// Mark a module as "deferred-ready". Deferred-ready modules step
-/// freely even when their upstream peers haven't signaled `Ready` yet
-/// — they need to run to reach Ready themselves (typical for
-/// infrastructure like `linux_net` that sets `Ready` only after the
-/// network is up).
-pub fn set_module_deferred_ready(module_idx: usize, deferred: bool) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.deferred_ready[module_idx] = deferred;
-    }
-}
-
-/// Set the upstream-readiness mask for a module. Each bit i in `mask`
-/// means "this module depends on module i being Ready before it can
-/// step". Used by loader manifest plumbing and by conformance tests
-/// that exercise ready-signal gating without a real graph.
-pub fn set_module_upstream_mask(module_idx: usize, mask: u64) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    // Loader manifest plumbing and conformance tests pass a u64 (≤64 modules);
-    // the full-width path is built by `compute_upstream_mask`.
-    unsafe {
-        SCHED.upstream_mask[module_idx] = ModuleMask::from_u64(mask);
-    }
-}
-
-/// Full-width variant of [`set_module_upstream_mask`]: set individual
-/// upstream bits, including indices ≥ 64. Test-facing (like
-/// `clear_module_ready`) — production masks come from
-/// `compute_upstream_mask`.
-pub fn set_module_upstream_bits(module_idx: usize, bits: &[usize]) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    let mut mask = ModuleMask::new();
-    for &b in bits {
-        if b < module_slots() {
-            mask.set(b);
-        }
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.upstream_mask[module_idx] = mask;
-    }
-}
-
-/// Clear the per-module ready bit. Test-facing helper so a fresh
-/// graph can be wired into a state where downstream modules are
-/// gated waiting on a not-yet-Ready upstream.
-pub fn clear_module_ready(module_idx: usize) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: scheduler-thread-only mutation; module_idx bounded.
-    unsafe {
-        SCHED.ready[module_idx] = false;
-    }
-}
-
-/// Read the per-module ready bit.
-pub fn module_is_ready(module_idx: usize) -> bool {
-    if module_idx >= module_slots() {
-        return false;
-    }
-    // SAFETY: scheduler-thread-only read; module_idx bounded.
-    unsafe { SCHED.ready[module_idx] }
-}
-
 /// Snapshot of a single module's scheduler-visible state. Used by
 /// diagnostics
 /// and by operator-facing introspection.
@@ -993,6 +817,9 @@ pub struct ModuleStateSnapshot {
     pub restart_count: u16,
     /// Domain the module is assigned to (0 = default).
     pub domain_id: u8,
+    /// The cycle budget the module runs under in an interrupt-mode domain:
+    /// its params' or the chip default.
+    pub isr_budget_cycles: u32,
     /// Consecutive ticks the readiness gate has been blocking this
     /// module from stepping. `0` after every successful step; non-zero
     /// indicates a dead upstream edge.
@@ -1024,6 +851,7 @@ pub fn module_state_snapshot(module_idx: usize) -> ModuleStateSnapshot {
             step_period: 0,
             restart_count: 0,
             domain_id: 0,
+            isr_budget_cycles: 0,
             inactive_for_ticks: 0,
             readiness_starved: false,
             slot_generation: 0,
@@ -1045,6 +873,7 @@ pub fn module_state_snapshot(module_idx: usize) -> ModuleStateSnapshot {
         step_period: sched.step_period[module_idx],
         restart_count: sched.fault_info[module_idx].restart_count,
         domain_id: sched.domain_id[module_idx],
+        isr_budget_cycles: resolved_isr_budget_cycles(module_idx),
         inactive_for_ticks: sched.inactive_for_ticks[module_idx],
         readiness_starved: sched.starvation_reported.test(module_idx),
         slot_generation: sched.slot_generation[module_idx],

@@ -5,8 +5,8 @@ The node's network on a Linux host. Bridges the stream surface contract
 `net_route` and `net_policy`, and takes address control (`addr_ctl`). It is
 the hosted-Linux counterpart of `rp1_gem` + `ip` on bare-metal Pi 5.
 
-A host provider serves it, out of the runtime's process: the build makes a
-`linux_net` instance a `host_lane` running `fluxor-provider-net` (beside
+A host provider serves it, out of the runtime's process: the build realises a
+`linux_net` instance as `fluxor-provider-net` (beside
 `fluxor-linux`, where `fluxor sync` puts a project's runtimes). Records
 cross whole on shared rings, never as contract calls:
 

@@ -1443,7 +1443,7 @@ pub fn read_pinned(store: &OciStore, e: &Artifact) -> Result<PinnedStack> {
 /// the stack's graph resolves it. A module of the publishing project takes
 /// its references from `own`, that project's module artefacts (staged by
 /// the same publish, or already published); a pinned module takes every pin
-/// of the artefact that resolved; a native module has none. A module that
+/// of the artefact that resolved; a host-provider module has none. A module that
 /// resolves nowhere, or whose references are missing, is refused: the stack
 /// would name a module no consumer could find.
 pub fn module_references(
@@ -1467,7 +1467,7 @@ pub fn module_references(
                 continue;
             }
         };
-        if a.is_native() {
+        if a.is_host_provider() {
             continue;
         }
         let found: Vec<Artifact> = match &a.origin {

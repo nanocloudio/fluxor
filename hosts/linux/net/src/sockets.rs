@@ -274,6 +274,9 @@ struct Conn {
     /// lane was full or held control frames, or the datagram was larger
     /// than one frame carries.
     dg_rx_dropped: u64,
+    /// Its fd is out of the epoll set's reads while its lane cannot take
+    /// what it would read ([`Sockets::park`]).
+    rx_parked: bool,
 }
 
 /// Peers a datagram endpoint remembers the arrival address of.
@@ -303,6 +306,7 @@ impl Conn {
             racing: Vec::new(),
             dg_reply_from: Vec::new(),
             dg_rx_dropped: 0,
+            rx_parked: false,
         }
     }
 }
@@ -481,10 +485,15 @@ pub struct Sockets {
     /// Something moved in this step: a command acted on, a record planned,
     /// backlog bytes written.
     moved: bool,
-    /// The last step ended holding something it could not hand on: the
-    /// epoll set may stay readable for a socket left unread, so it is not
-    /// what wakes the loop then.
+    /// The last step ended holding something it could not hand on with a
+    /// socket left readable in the epoll set, unread: the set would report
+    /// it at once, so it is not what wakes the loop then.
     holding: bool,
+    /// This step left a socket the epoll set reported ready unread and
+    /// still armed: a held tail, or a hangup on a parked socket.
+    unread_ready: bool,
+    /// Slots parked ([`Conn::rx_parked`]).
+    parked: usize,
 }
 
 /// One address a name resolved to, in network order as the socket wants it.
@@ -765,6 +774,59 @@ impl Sockets {
         libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_MOD, fd, &mut ev);
     }
 
+    /// Take slot `i`'s fd out of the epoll set's reads: its lane cannot
+    /// take what it would read. Its bytes wait in the socket, TCP windows
+    /// its peer down, and the set stays what wakes the serve loop for every
+    /// other socket: a readable socket left armed would report at once on
+    /// every wait, so the loop could only sleep on a beat, and every other
+    /// connection's bytes would wait out that beat behind one full lane.
+    /// [`Sockets::resume_parked`] puts it back once its lane has room.
+    unsafe fn park(&mut self, i: usize) {
+        let c = &mut self.conns[i];
+        if c.rx_parked || c.fd < 0 {
+            return;
+        }
+        c.rx_parked = true;
+        self.parked += 1;
+        let fd = c.fd;
+        self.rewatch(fd, i, 0);
+    }
+
+    /// Put back in the epoll set's reads every parked slot whose lane can
+    /// take what it reads again: a listener once its lane's control queue
+    /// is below the pause, a stream once its lane has room for a frame.
+    unsafe fn resume_parked(&mut self) {
+        if self.parked == 0 {
+            return;
+        }
+        // Counted again here: a slot closed while parked is replaced whole.
+        let mut still = 0;
+        for i in 0..self.conns.len() {
+            if !self.conns[i].rx_parked {
+                continue;
+            }
+            let (fd, lane, listener) = {
+                let c = &self.conns[i];
+                (c.fd, c.lane as usize, c.state == 3)
+            };
+            let ready = fd < 0
+                || if listener {
+                    !self.lane_paused(lane)
+                } else {
+                    self.flush_lane(lane) && stream_data_fits(self.room(lane)) > 0
+                };
+            if !ready {
+                still += 1;
+                continue;
+            }
+            self.conns[i].rx_parked = false;
+            if fd >= 0 && !self.conns[i].peer_fin {
+                self.rewatch(fd, i, libc::EPOLLIN as u32);
+            }
+        }
+        self.parked = still;
+    }
+
     /// Fill `ready` with the slots whose fds report readiness. Zero
     /// timeout: a step never waits.
     unsafe fn poll_ready(&mut self) {
@@ -871,6 +933,8 @@ impl Sockets {
             dg_rx_dropped: 0,
             moved: false,
             holding: false,
+            unread_ready: false,
+            parked: 0,
         }))
     }
 
@@ -2666,6 +2730,7 @@ unsafe fn poll_accept(st: &mut Sockets) -> bool {
             // it would owe an accept the lane cannot yet be told about. The
             // kernel's accept queue holds it until the consumer reads.
             if st.lane_paused(listener_lane as usize) {
+                st.park(li);
                 had_work = true;
                 break;
             }
@@ -2880,6 +2945,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
         let off = forward_chunks(st, st.hold_lane, slot, st.hold_off, st.hold_len);
         if off < st.hold_len {
             st.hold_off = off;
+            st.unread_ready = true;
             return true; // still blocked — keep getting scheduled
         }
         st.hold_slot = -1;
@@ -3048,12 +3114,20 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
         let cap = st.recv_buf.len().min(stream_data_fits(room));
         if cap == 0 {
             // Destination full — don't read; let TCP backpressure the peer.
-            // But this is work pending, not work finished: the socket is
-            // readable and stays readable, and the room appears on a ring
-            // the runtime drains, which rings nobody. Reporting idle would
-            // end the transfer wherever the consumer first fell behind —
-            // the bytes already sent arrive, and the rest never do.
-            had_work = true; // still blocked — step again on a short beat
+            // But this is work pending, not work finished: the room appears
+            // on a ring the runtime drains, which rings this side only when
+            // asked (`Poll::Holding`). Reporting idle would end the transfer
+            // wherever the consumer first fell behind — the bytes already
+            // sent arrive, and the rest never do. The socket leaves the
+            // epoll set's reads until then, so the set still wakes the loop
+            // for every other connection; one the set reports although
+            // parked (a hangup) is left unread and armed.
+            if st.conns[i].rx_parked {
+                st.unread_ready = true;
+            } else {
+                st.park(i);
+            }
+            had_work = true;
             continue;
         }
         let n = libc::recv(
@@ -3075,6 +3149,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
                 st.hold_len = total;
                 // Every connection shares `recv_buf`, so no other one may be
                 // read while a tail is held in it.
+                st.unread_ready = true;
                 return true;
             }
             had_work = true;
@@ -3178,10 +3253,11 @@ impl Sockets {
             a.out.view = view(a.key);
         }
         self.moved = false;
+        self.unread_ready = false;
         // SAFETY: the engine's own descriptors and buffers, on the one
         // thread that steps it.
         let had_work = unsafe { step_inner(self) };
-        self.holding = had_work && !self.moved;
+        self.holding = had_work && !self.moved && self.unread_ready;
         if self.moved {
             Poll::Busy
         } else if had_work {
@@ -3483,6 +3559,7 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
             }
         }
 
+        st.resume_parked();
         st.poll_ready();
         if poll_accept(st) {
             had_work = true;

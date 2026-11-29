@@ -5,11 +5,9 @@
 // Wire shape modelled on the Web MIDI API + standard MIDI 1.0
 // channel-voice messages, pre-decoded so downstream consumers do
 // not need to bit-twiddle MIDI status bytes. Producers include
-// browser Web MIDI (`wasm_browser_midi_in`), Linux ALSA seq
-// (`linux_alsa_midi`), and class-compliant USB-MIDI hosts on
-// rp2350 and pi5 (`usb_midi_host`). Symmetric output drivers
-// (`wasm_browser_midi_out`, `linux_alsa_midi` in `out` mode,
-// `usb_midi_host` device-out) consume the same wire shape.
+// class-compliant USB-MIDI hosts on rp2350 and pi5 (`usb_midi_host`);
+// symmetric output drivers (`usb_midi_host` device-out) consume the same
+// wire shape.
 //
 // Frame format (fixed 4 bytes — covers every MIDI 1.0 channel-
 // voice message; SysEx is reserved for a separate streaming

@@ -400,7 +400,7 @@ and the module opens the value with `fluxor_rt::asset::open`, which tells
 the three forms apart: a program it reads in place where the kernel
 answers an address (flash on an RP board, the loaded node image on
 aarch64), a program it reads through `PROGRAM_READ` where there is none,
-or a file for the FS contract. On a native module the mark is one more key
+or a file for the FS contract. On a host-provider module the mark is one more key
 of the param's `[[params]]` entry, which must be a `str`. A graph that
 gives an asset to a param not marked is refused on every family, naming
 the module, the param and the manifest lines to add. The build records the
@@ -668,7 +668,7 @@ checks each one as the publish does. A stack document anywhere else is not
 published; a graph may still include it by path. Each stack is checked
 before anything is written: a document that does not parse, declares no
 `version`, is not at `packaging/stack/<name>.yaml`, or composes a module
-that is neither the project's own, nor pinned, nor a kernel native module
+that is neither the project's own, nor pinned, nor a host-provider module
 refuses the whole sweep.
 
 One stack publishes on its own with:
@@ -686,7 +686,7 @@ The publish:
 2. Resolves the stack's module references through the publishing
    project. For each distinct module type, it takes the project's own
    published modules (`<project>/meta:latest`), every target, or, failing
-   that, the module pins of the project's `fluxor.lock`. A kernel native module
+   that, the module pins of the project's `fluxor.lock`. A host-provider module
    needs no reference. A type that resolves neither way is refused, because
    the stack would name a module no consumer could find.
 3. Publishes one OCI artifact, kind `stack`, tagged

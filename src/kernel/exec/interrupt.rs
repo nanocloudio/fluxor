@@ -34,6 +34,12 @@
 //! actual cycles and tracks overruns. The `INTERRUPT_METRICS` syscall
 //! (`monitor::INTERRUPT_METRICS`) exposes per-module stats.
 //!
+//! A step is charged the cycles of its entry and nothing of the handler's
+//! ([`measured`]): the counter is read on either side of the call by code
+//! that, where the kernel executes in place (RP), runs from RAM. Kernel
+//! code fetched from flash inside the count would charge the module for
+//! cache misses that the other core's flash traffic decides.
+//!
 //! ## Faults
 //!
 //! A handler does no fault work in interrupt context. A step that answers
@@ -51,6 +57,7 @@ use fluxor_contracts::boot_config::ExecMode;
 
 use super::{irq, timer};
 use crate::kernel::exec::scheduler::ModuleId;
+use crate::kernel::module::loader::ModuleStepFn;
 
 /// Maximum number of bridge connections per interrupt-mode module.
 pub(super) const MAX_BRIDGES: usize = 4;
@@ -129,6 +136,28 @@ impl InterruptMetrics {
         }
         overrun
     }
+}
+
+/// Call a module's interrupt-mode entry and count the cycles it ran for:
+/// `(answer, cycles)`. `cycles` is the core's cycle counter
+/// ([`hal::cycle_counter`](crate::kernel::sys::hal::cycle_counter)), taken
+/// from the HAL table before the call.
+///
+/// Between the two reads there is the call and nothing else of the kernel's,
+/// and on RP this function and the counter read run from RAM: the only
+/// flash fetches counted are the module's own.
+///
+/// # Safety
+/// `entry` is a module's step or interrupt entry and `state` its instance
+/// block, as the dispatcher holds them.
+#[inline(never)]
+#[cfg_attr(feature = "rp", link_section = ".data.ram_func.interrupt_measured")]
+pub unsafe fn measured(entry: ModuleStepFn, state: *mut u8, cycles: fn() -> u32) -> (i32, u32) {
+    let before = cycles();
+    // SAFETY: the caller's contract.
+    let rc = unsafe { entry(state) };
+    let after = cycles();
+    (rc, after.wrapping_sub(before))
 }
 
 // ============================================================================

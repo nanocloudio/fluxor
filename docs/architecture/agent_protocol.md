@@ -196,7 +196,7 @@ own `as:`.
 
 The runtime carrying the transport is not the runtime carrying the workloads. A
 structural plan rebuilds a runtime's graph, sockets included, so a transport under
-`FLUXOR_PLAN` would lose its session to the commit it was asked for. `serve` runs
+`--plan` would lose its session to the commit it was asked for. `serve` runs
 its runtime with no plan. The workload runtime is started separately on the
 publish path, and it writes the owner facts beside that path which `OBSERVE`
 reads.

@@ -13,6 +13,8 @@ path = "src/main.rs"
 [dependencies]
 fluxor-abi = { path = "../../../crates/fluxor-abi" }
 fluxor-host-lane = { path = "../lane" }
+# Its argument's words.
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
 # The PKCS#11 bindings: the one third-party tree this provider exists to hold.
 cryptoki = "0.12.0"
 

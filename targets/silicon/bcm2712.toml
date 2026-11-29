@@ -38,6 +38,9 @@ dma_channels = 16
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
+# The kernel takes update images into its code region and rebuilds onto a
+# committed one.
+update_images = true
 # The step guard's default deadline on the Cortex-A76.
 step_deadline_us = 2000
 # The EL1 stack each core runs on: the primary's `__stack_start..__stack_end`

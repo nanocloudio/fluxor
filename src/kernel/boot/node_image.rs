@@ -1,7 +1,7 @@
 //! Node-image admission: the one check every node image passes before the
 //! kernel runs anything from it, wherever it came from (an RP flash slot, the
 //! payload a firmware image carries after the kernel, an OTA image staged in
-//! RAM, a Linux runtime's graph file).
+//! RAM, a process host's graph file).
 //!
 //! An image is admitted when its header (`abi::wire::node_image`) is well
 //! formed for the bytes that hold it, its ABI-surface pin equals this

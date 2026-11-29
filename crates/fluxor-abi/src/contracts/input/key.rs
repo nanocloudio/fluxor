@@ -18,7 +18,7 @@
 //
 // `key_code` is the W3C `KeyboardEvent.keyCode` (logical key after
 // keymap). `scan_code` is the physical scan code (USB HID usage,
-// or evdev keycode). The rule of thumb: games and emulators care about
+// or the host input device's own code). The rule of thumb: games and emulators care about
 // scan_code (physical, layout-independent); terminals and text editors
 // care about key_code.
 //

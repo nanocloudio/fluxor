@@ -174,6 +174,55 @@ pub struct WorkloadManifest {
     /// schema ([`crate::params`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ParamSpec>,
+    /// The host commands the package's modules run through the node's
+    /// command runner: the source manifest's `[host_process] allow`. A
+    /// launch gives the runtime exactly this list; a package without it
+    /// runs none.
+    #[serde(default, skip_serializing_if = "HostProcess::is_empty")]
+    pub host_process: HostProcess,
+}
+
+/// What a package may run on its host (`hostProcess`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostProcess {
+    /// Bare command names ([`is_host_command`]), each once.
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+impl HostProcess {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty()
+    }
+}
+
+/// Is `name` a host command a package may name: a bare executable name the
+/// host finds on its `PATH` — an ASCII letter or digit, then letters,
+/// digits, `.`, `_`, `+` or `-`, at most 64 bytes. A path is not one: where
+/// a tool lies is the host's, which a package cannot know.
+pub fn is_host_command(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && name.len() <= 64
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// What is wrong with a host-command allowlist: each entry that is not a
+/// command name, and each named twice.
+pub fn host_command_errors(allow: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, name) in allow.iter().enumerate() {
+        if !is_host_command(name) {
+            out.push(format!(
+                "'{name}' is not a command name (a bare name the host finds on its PATH: \
+                 ASCII letters, digits, '.', '_', '+' or '-', starting with a letter or digit, \
+                 at most 64 bytes)"
+            ));
+        } else if allow[..i].contains(name) {
+            out.push(format!("'{name}' is named twice"));
+        }
+    }
+    out
 }
 
 /// The resource-footprint document referenced by an implementation's
@@ -340,6 +389,9 @@ pub fn validate(m: &WorkloadManifest) -> ValidationReport {
     }
     if m.implementations.is_empty() {
         r.push("implementations: at least one is required");
+    }
+    for e in host_command_errors(&m.host_process.allow) {
+        r.push(format!("hostProcess.allow: {e}"));
     }
 
     for (i, imp) in m.implementations.iter().enumerate() {
@@ -579,6 +631,32 @@ mod tests {
         let json = serde_json::to_string(&m).unwrap();
         let m2 = parse_manifest(&json).unwrap();
         assert_eq!(m, m2);
+    }
+
+    #[test]
+    fn host_commands_are_omitted_when_none_and_checked_when_some() {
+        let mut m = parse_manifest(&quantum_manifest_json()).unwrap();
+        assert!(m.host_process.is_empty());
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("hostProcess"), "{json}");
+
+        m.host_process.allow = vec!["find".into(), "git".into()];
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(
+            json.contains(r#""hostProcess":{"allow":["find","git"]}"#),
+            "{json}"
+        );
+        assert_eq!(parse_manifest(&json).unwrap(), m);
+        assert!(validate(&m).is_ok());
+
+        m.host_process.allow = vec!["/bin/sh".into(), "git".into(), "git".into()];
+        let errors = validate(&m).errors;
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].contains("'/bin/sh' is not a command name"),
+            "{errors:?}"
+        );
+        assert!(errors[1].contains("'git' is named twice"), "{errors:?}");
     }
 
     #[test]

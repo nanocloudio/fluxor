@@ -1,7 +1,7 @@
 //! wasm StreamTime provider — exposes the browser audio sink's played-frame
 //! clock so `provider_query(-1, STREAM_TIME)` answers on wasm exactly as the
-//! Linux/RP2350 audio sinks do (mirrors
-//! `src/platform/linux/linux_audio.rs::linux_stream_time_dispatch`).
+//! Linux and RP2350 audio sinks do (on Linux the playback provider serves
+//! `stream_clock` through its host lane).
 //!
 //! The audio clock lives in JavaScript (`createAudioScheduler` / the `pcm-ring`
 //! AudioWorklet in `host_shims.js`); the `host_stream_time` import fills the
@@ -10,15 +10,17 @@
 //! `dev_stream_time`) and its presenter read, so the two share a single clock
 //! rather than private ones that can drift apart and deadlock.
 //!
-//! Unit contract (wasm): `consumed_units` is already in emulated-60 Hz frames
-//! and `units_per_sec_q16 = 60 << 16`, so a consumer's emulated-frame index is
-//! `consumed_units` directly (the portable form `consumed * 60 / (rate>>16)`
-//! reduces to `consumed` here). `t0_micros` is 0 until audio starts running.
+//! Unit contract: a unit is one sample frame, as every audio sink counts it:
+//! `consumed_units` is the frames played, `queued_units` the frames buffered
+//! ahead of the speaker, and `units_per_sec_q16` the playback rate `<< 16`; a
+//! consumer pacing at `fps` derives its frame index as
+//! `consumed * fps / (rate >> 16)`. `t0_micros` is 0 until audio starts
+//! running.
 
 use crate::kernel::sys::errno;
 
 /// PIO-side `STREAM_TIME` opcode that the `kernel::STREAM_TIME` syscall
-/// delegates to (`src/kernel/syscalls.rs`). Kept in sync with `linux_audio.rs`.
+/// delegates to (`src/kernel/syscalls.rs`).
 use crate::abi::registry::stream_clock::QUERY as STREAM_CLOCK_QUERY;
 
 extern "C" {
@@ -55,8 +57,7 @@ fn wasm_stream_time_dispatch(
 }
 
 /// Register the audio-clock StreamTime provider. Called once from
-/// `hal.rs::wasm_init_providers()` at kernel boot (mirrors
-/// `linux/runtime.rs:162` `provider::register(HAL_PIO, linux_stream_time_dispatch)`).
+/// `hal.rs::wasm_init_providers()` at kernel boot.
 pub fn register() {
     use crate::kernel::module::provider;
     use crate::kernel::module::provider::contract as dev_class;

@@ -794,6 +794,7 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
     smp: Some(&SMP),
     protection: Some(&PROTECTION),
     metal_device: Some(&METAL_DEVICE),
+    host_provider: None,
 };
 
 /// The step guard (advisory, on the generic timer) and the module timer,
@@ -803,7 +804,8 @@ static GUARD: Guard = Guard {
     step_arm: crate::arch::aarch64::guard::step_arm,
     step_disarm: crate::arch::aarch64::guard::step_disarm,
     step_post_check: crate::arch::aarch64::guard::step_post_check,
-    step_defer: crate::arch::aarch64::guard::step_defer,
+    step_pause: crate::arch::aarch64::guard::step_pause,
+    step_resume: crate::arch::aarch64::guard::step_resume,
     timer_init: bcm_module_timer_init,
     timer_start: bcm_module_timer_start,
     timer_stop: bcm_module_timer_stop,

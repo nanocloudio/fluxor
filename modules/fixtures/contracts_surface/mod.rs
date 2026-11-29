@@ -158,6 +158,7 @@ fn graphs(acc: &mut u32, b: &[u8], out: &mut [u8]) {
         name_hash: word(b, 20) as u32,
         domain: byte(b, 24),
         pre_pass: false,
+        host_provider: false,
         step_deadline_us: 0,
         burst_us: 0,
         fault_policy: graph::FaultPolicy::Skip,

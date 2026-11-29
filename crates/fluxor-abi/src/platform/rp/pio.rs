@@ -54,9 +54,15 @@ pub use super::super::super::registry::pio::CMD_LOAD_PROGRAM;
 /// in flight; `ETIMEDOUT` for a frame that stopped moving, given up. No
 /// `arg`.
 pub use super::super::super::registry::pio::CMD_POLL;
-/// Start one command frame. `data` in = the frame: `[tx_words u32 LE]`,
-/// that many words to send, then `[rx_words u32 LE]` to receive. The frame
-/// is copied in during the call; returns 0 once started. No `arg`.
+/// Start one command frame. `data` in = the frame: `[tx_words u32 LE]`
+/// (at least 1), that many words to send, then `[rx_words u32 LE]` to
+/// receive. The frame is copied in during the call; returns 0 once started,
+/// and the frame runs on DMA without further calls. No `arg`.
+///
+/// The slot's program runs from setup on and pulls, ahead of each frame's
+/// words, the bits to write and the bits to read (`tx_words * 32 - 1`,
+/// `max(rx_words, 1) * 32 - 1`) from its TX FIFO; it sends the words, then
+/// reads, then wraps back to wait for the next frame.
 pub use super::super::super::registry::pio::CMD_TRANSFER;
 
 // RX Stream (unidirectional input, continuous DMA capture — mic, ADC streams, etc.)

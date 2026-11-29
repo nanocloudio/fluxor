@@ -107,7 +107,7 @@ naming the term that replaced it; this table is the one place they stand.
 | `step_woken_modules` | a wake pass: `pass::run(d, PassKind::Wake(..))` |
 | `exec_order_offset` | `exec_offset`, the domain's rotation of its exec order |
 | kernel fan | a tee or merge module the composer inserts |
-| built-in module, built-ins, all-builtin (of modules) | native module, native modules, native-only; its manifest still says `builtin = true` |
+| built-in module, built-ins, all-builtin (of modules) | a module is code (a `.fmod`) or a host-provider module (`[host_provider]`); there is no built-in kind |
 | pump, main loop (for the domain loop) | domain loop. Data movers keep their own names: the cross-domain bridge pump, the interrupt bridge pump |
 | base graph, boot graph, system graph, root graph, application graph | node graph |
 | system owner, `OWNER_SYSTEM` | node owner, `OWNER_NODE` |

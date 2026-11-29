@@ -11,49 +11,20 @@
 # **Implementation status: every variant currently resolves to a
 # STUB module.** The shape of the stack is final (this is the
 # vocabulary future implementations will use), but no platform's
-# MIDI integration is wired through to real hardware yet:
+# MIDI integration is wired through to real hardware yet. The Linux
+# host and the browser have none: a graph naming `platform.midi` there
+# is refused (no variant matches) until a real binding exists.
 #
-#   - `wasm_browser_midi_{in,out}` — Web MIDI API not yet bridged.
-#   - `linux_alsa_midi` — ALSA seq client not yet implemented.
 #   - `usb_midi_host` — kernel-side USB host stack absent;
 #     `provider_open(USB_HOST, ...)` returns ENOSYS.
 #
-# Configs resolving to any variant load and run cleanly (the stubs
-# drain their input channels so producers don't backpressure) and
-# log a STUB marker per module on instantiation. Real MIDI activity
-# requires the per-target implementation to land — see each module's
-# `mod.rs` for the gap.
+# Configs resolving to a variant load and run cleanly (the stub drains
+# its input channel so producers don't backpressure) and log a STUB
+# marker on instantiation. Real MIDI activity requires the per-target
+# implementation to land — see the module's `mod.rs` for the gap.
 
 [stack]
 name = "midi"
-
-# ── Browser: Web MIDI API (input) — STUB
-[[variant]]
-match = { family = "wasm", direction = "in" }
-modules = [{ name = "midi", type = "wasm_browser_midi_in" }]
-wiring = []
-
-# ── Browser: Web MIDI API (output) — STUB
-[[variant]]
-match = { family = "wasm", direction = "out" }
-modules = [{ name = "midi", type = "wasm_browser_midi_out" }]
-wiring = []
-
-# ── Linux host: ALSA seq client — STUB
-[[variant]]
-match = { family = "linux", direction = "in" }
-modules = [{ name = "midi", type = "linux_alsa_midi", params = { mode = "in" } }]
-wiring = []
-
-[[variant]]
-match = { family = "linux", direction = "out" }
-modules = [{ name = "midi", type = "linux_alsa_midi", params = { mode = "out" } }]
-wiring = []
-
-[[variant]]
-match = { family = "linux", direction = "duplex" }
-modules = [{ name = "midi", type = "linux_alsa_midi", params = { mode = "duplex" } }]
-wiring = []
 
 # ── USB-MIDI class-compliant host on pico2w / pi5 — STUB
 # (kernel-side USB host stack absent; see usb_midi_host/mod.rs)

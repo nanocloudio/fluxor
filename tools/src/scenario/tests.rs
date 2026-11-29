@@ -17,6 +17,19 @@ mod tests {
     /// Returns `(TempDir, scenario_path)` — the caller must hold the
     /// `TempDir` for the lifetime of the test so the on-disk tree is
     /// cleaned up automatically when the test ends.
+    /// The tree's browser host files, installed in `dir` where `fluxor sync`
+    /// installs the pinned copies: beside the wasm kernel.
+    fn install_host_files(dir: &Path) {
+        let tree = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(fluxor_tools::store_publish::WASM_HOST_SOURCE);
+        let release = dir.join("target/wasm32-unknown-unknown/release");
+        fs::create_dir_all(&release).unwrap();
+        for file in fluxor_tools::store_publish::WASM_HOST_FILES {
+            fs::copy(tree.join(file), release.join(file)).unwrap();
+        }
+    }
+
     fn make_temp_tree(name: &str, scenario_yaml: &str) -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::Builder::new()
             .prefix(&format!("fluxor_scenario_test_{name}_"))
@@ -29,6 +42,7 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.join(".fluxor"), b"").unwrap();
+        install_host_files(dir);
         fs::create_dir_all(dir.join("viewer")).unwrap();
         fs::create_dir_all(dir.join("assets")).unwrap();
         let graph = dir.join("viewer/graph.yaml");
@@ -399,6 +413,7 @@ bindings:
         )
         .unwrap();
         fs::write(dir.join(".fluxor"), b"").unwrap();
+        install_host_files(dir);
         fs::create_dir_all(dir.join("decoder")).unwrap();
         fs::create_dir_all(dir.join("viewer")).unwrap();
         write!(
@@ -535,11 +550,14 @@ bindings:
             fs::read_link(root.join("fluxor.wasm")).unwrap(),
             project.join("target/wasm/graph.wasm")
         );
-        assert_eq!(
-            fs::read_to_string(root.join("host_shims.js")).unwrap(),
-            CANONICAL_HOST_SHIMS_JS_RAW
-        );
-        assert!(root.join("fluxor-worker.js").is_file());
+        let synced = project.join("target/wasm32-unknown-unknown/release");
+        for file in ["host_shims.js", "fluxor-worker.js"] {
+            assert_eq!(
+                fs::read(root.join(file)).unwrap(),
+                fs::read(synced.join(file)).unwrap(),
+                "{file}"
+            );
+        }
         let scenario: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("scenario.json")).unwrap()).unwrap();
         assert_eq!(scenario["bundle"], "/fluxor.wasm");
@@ -564,6 +582,57 @@ bindings:
         write_document_root(&s, &path).unwrap();
         assert!(!root.join("stale").exists());
         assert!(tmp.path().join("assets/a.png").is_file());
+    }
+
+    /// The page is served with the host files installed beside the wasm
+    /// kernel in the scenario's project, the pinned ones in a consumer, not
+    /// a copy the CLI carries; without them the root is refused, naming the
+    /// file and how to install it.
+    #[test]
+    fn the_document_root_serves_the_host_files_beside_the_kernel() {
+        let _g = cwd_lock();
+        let yaml = "\
+kind: scenario
+name: viewer
+components:
+  viewer:
+    graph: viewer/graph.yaml
+host:
+  port: 9876
+bindings:
+  - serve: viewer
+";
+        let (tmp, path) = make_temp_tree("synced_host", yaml);
+        let release = tmp.path().join("target/wasm32-unknown-unknown/release");
+        fs::write(release.join("host_shims.js"), "// the pinned shims\n").unwrap();
+        fs::write(release.join("fluxor-worker.js"), "// the pinned worker\n").unwrap();
+        fs::write(
+            release.join("runtime.html"),
+            format!("<html>{OVERLAY_MARKER}</html>"),
+        )
+        .unwrap();
+        fs::write(release.join("browser_overlay_runtime.js"), "/* overlay */").unwrap();
+        let s = parse(&path).unwrap();
+        let root = write_document_root(&s, &path).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("host_shims.js")).unwrap(),
+            "// the pinned shims\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("fluxor-worker.js")).unwrap(),
+            "// the pinned worker\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("index.html")).unwrap(),
+            "<html><script>\n/* overlay */\n</script></html>"
+        );
+
+        fs::remove_file(release.join("host_shims.js")).unwrap();
+        let e = write_document_root(&s, &path).unwrap_err().to_string();
+        assert!(
+            e.contains("host_shims.js") && e.contains("`fluxor sync`"),
+            "{e}"
+        );
     }
 
     /// Every `serve:` lands on the host: each prefix is a directory of the

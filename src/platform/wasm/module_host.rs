@@ -6,7 +6,9 @@
 //! validated the `.fmod` envelope and set the slot's grants, code region and
 //! type hash before this host's constructor runs.
 
-use super::{host_destroy_module, host_instantiate_module, host_invoke_module};
+use super::{
+    host_destroy_module, host_dispatch_module, host_instantiate_module, host_invoke_module,
+};
 use crate::abi::wire::fmod::header::{self as fmod_header, flag};
 use crate::kernel::exec::scheduler::{self, NativeInit, NativeVtable};
 use crate::kernel::module::loader::{LoadedModule, ModuleHeader};
@@ -93,9 +95,12 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
         rc
     };
 
+    // The host binds a module's `host_*` imports to the binding registered
+    // under the module's image name, and refuses one it has no binding for.
+    let name = module.image_name();
     // SAFETY: a wasm import reading `code_size` bytes of the module's
-    // payload, which the loader keeps mapped.
-    let handle = unsafe { host_instantiate_module(code, code_size, core::ptr::null(), 0) };
+    // payload and its name's bytes, both of which the loader keeps mapped.
+    let handle = unsafe { host_instantiate_module(code, code_size, name.as_ptr(), name.len()) };
     if handle < 0 {
         crate::error!("[wasm-kernel] module {slot}: host_instantiate_module failed ({handle})");
         return refuse(-1, handle);
@@ -161,7 +166,49 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
     // SAFETY: the caller's contract: `state` holds a `Hosted`, 8-byte
     // aligned.
     unsafe { core::ptr::write(state.cast::<Hosted>(), Hosted { handle, scratch }) };
+
+    // A module whose signed manifest names contracts serves them through
+    // its `module_provider_dispatch_wasm` export, which `dispatch` reaches
+    // through the host, registered with the facts the loader registers an
+    // in-place provider with.
+    // SAFETY: `state` is this slot's live state; `dispatch` reaches the
+    // instance while the slot holds it.
+    let provides = unsafe {
+        crate::kernel::module::loader::register_hosted_provider(
+            &module,
+            slot as crate::kernel::exec::scheduler::ModuleId,
+            dispatch,
+            state,
+        )
+    };
+    if provides.is_err() {
+        crate::error!("[wasm-kernel] module {slot}: its manifest's provides are malformed");
+        return refuse(handle, errno::EINVAL);
+    }
     0
+}
+
+/// A hosted provider's dispatch: the call goes to the module's instance,
+/// whose `module_provider_dispatch_wasm` export the host invokes with the
+/// call's spans copied into the module's memory and back.
+///
+/// # Safety
+/// `state` is the arena state `new` filled; `arg` and `data` are valid for
+/// their lengths for the call, in the kernel's memory.
+pub(super) unsafe extern "C" fn dispatch(
+    state: *mut u8,
+    handle: i32,
+    opcode: u32,
+    arg: *mut u8,
+    arg_len: usize,
+    data: *mut u8,
+    data_len: usize,
+) -> i32 {
+    // SAFETY: the state `new` filled.
+    let module = unsafe { (*state.cast::<Hosted>()).handle };
+    // SAFETY: a wasm import reading and writing the two spans the caller
+    // vouches for.
+    unsafe { host_dispatch_module(module, handle, opcode, arg, arg_len, data, data_len) }
 }
 
 /// Invoke the module's `module_step_wasm` export: a no-argument wasm32

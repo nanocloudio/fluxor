@@ -19,91 +19,9 @@ use crate::kernel::exec::scheduler;
 /// The chip facts generated from the host TOML.
 pub mod chip;
 
-mod canvas;
-
-mod camera;
-
-mod display_capture;
-
-mod scan_out;
-
-mod ws_source;
-
-mod dom_input;
-
-// Per-class input modules (capability-surface model). Each emits one
-// of the `crates/fluxor-abi/src/contracts/input/*` contracts; see the matching
-// `stacks/{gamepad,pointer,keyboard}.toml` for how `platform.gamepad:
-// {}` etc. select the right producer per-target. `dom_input` above
-// multiplexes keyboard events on a single channel; a graph that wants one
-// class wires the matching per-class module below via a
-// `platform.<class>: {}` stack reference.
-mod keyboard;
-
-mod pointer;
-
-mod gamepad;
-
-// Surface Traits authority — drains coalesced environment-plane snapshots
-// (viewport / orientation / size class / modality / audio) from the browser
-// host shim and emits `input::surface_traits::MSG_TRAITS` records.
-mod surface_traits;
-
-// Demo consumer of the Surface Traits surface — decodes MSG_TRAITS and
-// logs the fields, proving the round-trip end-to-end.
-mod surface_traits_probe;
-
-// The mirror of a drawn UI: checks `AccessibilityTree` batches, hands the
-// page the checked ones, and emits `AccessibilityActions` and `TextEvents`.
-mod accessibility;
-
-// Browser-side BUTTON capability driver — wasm equivalent of
-// `flash_rp` (rp BOOTSEL) and `modules/foundation/button` (rp GPIO).
-// Emits one-byte transitions (`input::button` raw contract) drained
-// from a host-side queue the runtime shell populates on canvas tap.
-// Downstream `gesture` does click counting + FMP mapping, identical
-// to every other platform's chain.
-mod button;
-
-mod action;
-
-mod midi;
-
-// DOM terminal — kernel-log-ring scrollback rendered into the page.
-// Drains via the same LOG_RING_DRAIN opcode (`diag::LOG_RING_DRAIN`) that
-// `log_net` uses on bcm2712/rp; multi-consumer-safe, so wiring a
-// terminal alongside `log_net` doesn't steal bytes.
-mod terminal;
-
-// Touch-overlay-to-gamepad transformer. Consumes pointer events,
-// emits gamepad MSG_STATE based on which on-screen region each
-// active pointer hits. Visual overlay (DPAD + face-button divs) is
-// rendered by the runtime shell from the same canonical region
-// table the module hit-tests against.
-pub(crate) mod touch_gamepad_overlay;
-
-mod audio;
-
-mod gpu;
-
-// The generic GPU provider, on the page's one shared WebGPU device.
-mod gpu_compute;
-
-mod websocket;
-
-mod fetch;
-
-mod http;
-
-mod ws;
-
-mod image_codec;
-
 mod fs;
 
 mod object;
-
-mod image_decode;
 
 mod namespace;
 
@@ -115,72 +33,13 @@ mod hal;
 // instantiated as its own wasm instance through the host.
 mod module_host;
 
-/// Lightweight TLV walker for native module params. Mirrors
-/// `src/platform/linux/native_params.rs::walk_tlv`. A native module
-/// receives its per-instance TLV blob as `NativeInit::params`; tags
-/// 10..0xEF are the manifest-declared params, tags 0xF0..0xFF are reserved.
-///
-/// Each tag a native module reads, and each port it binds by name through
-/// `scheduler::module_port`, comes from `crate::abi::platform::native::wasm`,
-/// which `fluxor abi-regen` generates from the `[[params]]` and `[[ports]]`
-/// tables of the wasm native module manifests.
-fn walk_tlv<F: FnMut(u8, &[u8])>(blob: &[u8], f: F) {
-    fluxor_contracts::params_tlv::walk_declared(blob, f);
-}
-
-fn tlv_u32(value: &[u8]) -> u32 {
-    let mut buf = [0u8; 4];
-    let n = value.len().min(4);
-    buf[..n].copy_from_slice(&value[..n]);
-    u32::from_le_bytes(buf)
-}
-
-/// Move fixed-size input records from a host queue to `chan`: pop one with
-/// `pop`, check it with `admit`, write it, repeat until the queue is empty
-/// or the channel refuses a record. A refused record stays in `held` and is
-/// written first on the next call, so a full channel delays input and never
-/// loses it (a lost key-up is a stuck key). A record `admit` refuses is
-/// dropped: it is not one the contract allows on the edge.
-///
-/// `held[0]` is the record's message type, which no contract allocates as
-/// zero: zero there means nothing is held.
-///
-/// # Safety
-/// `pop` is a host import that writes at most the `len` bytes it is given.
-unsafe fn relay_records<const N: usize>(
-    chan: i32,
-    held: &mut [u8; N],
-    pop: unsafe extern "C" fn(*mut u8, usize) -> i32,
-    admit: fn(&[u8; N]) -> bool,
-) {
-    loop {
-        if held[0] == 0 {
-            // SAFETY: the caller's contract; `held` is N writable bytes.
-            let n = unsafe { pop(held.as_mut_ptr(), N) };
-            if n <= 0 {
-                return;
-            }
-            if n as usize != N || !admit(held) {
-                held[0] = 0;
-                continue;
-            }
-        }
-        // SAFETY: `held` is N readable bytes.
-        let written = unsafe { crate::kernel::ipc::channel::channel_write(chan, held.as_ptr(), N) };
-        if written <= 0 {
-            return;
-        }
-        held[0] = 0;
-    }
-}
-
 // ── Host imports ─────────────────────────────────────────────────────
 //
 // The host (browser shim, wasmtime shim, edge runtime) provides these
 // functions. They are the kernel-uniform surface from
 // `wasm_platform.md` §6 plus the WASM-specific module-instantiation
-// imports. Browser-host native modules live in `src/platform/wasm/{...}.rs`
-// and import their own per-capability host functions directly.
+// imports. A browser surface is a module (`modules/platform/wasm/`) that
+// imports its own host binding; the kernel imports none of them.
 
 extern "C" {
     /// Emit a log line at `level` (0=trace, 1=debug, 2=info, 3=warn,
@@ -196,22 +55,25 @@ extern "C" {
     )]
     fn host_panic(ptr: *const u8, len: usize) -> !;
 
-    /// Instantiate a WASM module from `bytes_ptr[..bytes_len]`.
+    /// Instantiate a WASM module from `bytes_ptr[..bytes_len]`, the module
+    /// named `name_ptr[..name_len]` (its image name, UTF-8).
     /// Returns a non-negative module handle on success, negative
     /// errno on failure.
     ///
-    /// `imports_ptr` / `imports_len` are reserved; the kernel passes
-    /// `(null, 0)`. The host wires the PIC syscall surface by name
+    /// The host wires the PIC syscall surface by name
     /// (`env.channel_read`, `channel_write`, `channel_poll`,
     /// `provider_open`, `provider_call`, `provider_query`,
-    /// `provider_close`) into the import object at instantiation.
-    /// Heap functions live module-side and are not imported.
+    /// `provider_close`) into the import object at instantiation, and
+    /// every other `env.host_*` import the module declares from the host
+    /// binding registered under the module's name, bound to the module's
+    /// own memory; a module importing a function its binding lacks is
+    /// refused. Heap functions live module-side and are not imported.
     /// See `wasm_platform.md` §6 for the contract.
     fn host_instantiate_module(
         bytes_ptr: *const u8,
         bytes_len: usize,
-        imports_ptr: *const u8,
-        imports_len: usize,
+        name_ptr: *const u8,
+        name_len: usize,
     ) -> i32;
 
     /// Invoke an export of an instantiated module by name.
@@ -233,25 +95,23 @@ extern "C" {
     /// `host_invoke_module` calls with the same handle return an
     /// error.
     fn host_destroy_module(handle: i32) -> i32;
-}
 
-/// A 41-byte hand-encoded WASM module that exports a single
-/// no-argument function `answer` returning `i32` const `42`.
-/// Used to smoke-test the host_instantiate_module / host_invoke_module
-/// round-trip without depending on a full PIC-module build pipeline.
-///
-/// Module shape (binary format):
-///   magic:      00 61 73 6d
-///   version:    01 00 00 00
-///   type sec:   01 05 | 01 60 00 01 7f             ; () -> i32
-///   func sec:   03 02 | 01 00                       ; 1 func, type 0
-///   export sec: 07 0a | 01 06 a n s w e r 00 00     ; "answer" -> func 0
-///   code sec:   0a 06 | 01 04 00 41 2a 0b           ; const 42, end
-const MINIMAL_WASM_ANSWER: &[u8] = &[
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, 0x03,
-    0x02, 0x01, 0x00, 0x07, 0x0a, 0x01, 0x06, b'a', b'n', b's', b'w', b'e', b'r', 0x00, 0x00, 0x0a,
-    0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
-];
+    /// Call the provider dispatch of the module instance `module` on a
+    /// consumer's behalf: the host copies `arg[..arg_len]` and
+    /// `data[..data_len]` (kernel memory) into the module's dispatch scratch,
+    /// invokes its `module_provider_dispatch_wasm(handle, opcode, ...)`, and
+    /// copies both spans back whole. Answers the dispatch's result, or a
+    /// negative errno when the module has no dispatch or no scratch.
+    fn host_dispatch_module(
+        module: i32,
+        handle: i32,
+        opcode: u32,
+        arg: *mut u8,
+        arg_len: usize,
+        data: *mut u8,
+        data_len: usize,
+    ) -> i32;
+}
 
 // ── Log forwarding ───────────────────────────────────────────────────
 //
@@ -284,243 +144,9 @@ fn wasm_log_sink(
 // the graph `kernel_init` built (0 for a kernel with no bundled graph).
 static mut MODULE_COUNT: usize = 0;
 
-// ── Native modules ───────────────────────────────────────────────────
-//
-// Each browser-host bridge is a native module: a vtable in its own file,
-// registered under its name hash from the one table below. Its instance
-// lives on its own module heap, sized by its constructor; the arena state
-// holds the instance pointer (where every step reads it) and that heap's
-// arena, which its drop returns.
+// ── Module host ─────────────────────────────────────────────────────
 
-use crate::kernel::exec::scheduler::native::NativeNewFn;
-use crate::kernel::exec::scheduler::{native, NativeVtable};
-use crate::kernel::module::loader::ModuleStepFn;
-
-/// The wasm platform's native modules, registered once at init before the
-/// graph is prepared: a graph names each by its name hash, and the splice
-/// resolves it here when the loader does not.
-static NATIVE_MODULES: &[(u32, &NativeVtable)] = &[
-    (
-        crate::abi::platform::native::wasm::wasm_browser_canvas::NAME_HASH,
-        &canvas::WASM_BROWSER_CANVAS,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_camera::NAME_HASH,
-        &camera::WASM_BROWSER_CAMERA,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_display_capture::NAME_HASH,
-        &display_capture::WASM_BROWSER_DISPLAY_CAPTURE,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_scan_out::NAME_HASH,
-        &scan_out::WASM_BROWSER_SCAN_OUT,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_dom_input::NAME_HASH,
-        &dom_input::WASM_BROWSER_DOM_INPUT,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_keyboard::NAME_HASH,
-        &keyboard::WASM_BROWSER_KEYBOARD,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_pointer::NAME_HASH,
-        &pointer::WASM_BROWSER_POINTER,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_gamepad::NAME_HASH,
-        &gamepad::WASM_BROWSER_GAMEPAD,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_surface_traits::NAME_HASH,
-        &surface_traits::WASM_BROWSER_SURFACE_TRAITS,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_surface_traits_probe::NAME_HASH,
-        &surface_traits_probe::WASM_BROWSER_SURFACE_TRAITS_PROBE,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_accessibility::NAME_HASH,
-        &accessibility::WASM_BROWSER_ACCESSIBILITY,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_button::NAME_HASH,
-        &button::WASM_BROWSER_BUTTON,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_action::NAME_HASH,
-        &action::WASM_BROWSER_ACTION,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_midi_in::NAME_HASH,
-        &midi::WASM_BROWSER_MIDI_IN,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_midi_out::NAME_HASH,
-        &midi::WASM_BROWSER_MIDI_OUT,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_audio::NAME_HASH,
-        &audio::WASM_BROWSER_AUDIO,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_websocket::NAME_HASH,
-        &websocket::WASM_BROWSER_WEBSOCKET,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_ws_source::NAME_HASH,
-        &ws_source::WASM_BROWSER_WS_SOURCE,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_http::NAME_HASH,
-        &http::WASM_BROWSER_HTTP,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_ws::NAME_HASH,
-        &ws::WASM_BROWSER_WS,
-    ),
-    (
-        crate::abi::platform::native::wasm::host_browser_fetch::NAME_HASH,
-        &fetch::HOST_BROWSER_FETCH,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_image_codec::NAME_HASH,
-        &image_codec::WASM_BROWSER_IMAGE_CODEC,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_terminal::NAME_HASH,
-        &terminal::WASM_BROWSER_TERMINAL,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_touch_gamepad_overlay::NAME_HASH,
-        &touch_gamepad_overlay::WASM_BROWSER_TOUCH_GAMEPAD_OVERLAY,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_gpu::NAME_HASH,
-        &gpu::WASM_BROWSER_GPU,
-    ),
-    (
-        crate::abi::platform::native::wasm::wasm_browser_compute::NAME_HASH,
-        &gpu_compute::WASM_BROWSER_COMPUTE,
-    ),
-];
-
-/// Arena state of a native module whose instance lives on its own module
-/// heap. The instance pointer comes first: every step reads it from the
-/// start of its state.
-#[repr(C)]
-struct HeapInstance {
-    instance: *mut u8,
-    arena: *mut u8,
-    arena_size: usize,
-}
-
-/// The vtable of a native module built by `new` on its own heap and stepped
-/// by `step`. `state_bytes` is the native's declared state
-/// (`abi::platform::native::wasm::<name>::STATE_BYTES`), the figure the build
-/// charges it; a declaration that cannot hold a [`HeapInstance`] fails the
-/// build of the static that names it.
-const fn heap_native(new: NativeNewFn, step: ModuleStepFn, state_bytes: u32) -> NativeVtable {
-    assert!(
-        state_bytes as usize >= core::mem::size_of::<HeapInstance>(),
-        "a heap native's declared state holds its instance record"
-    );
-    NativeVtable {
-        new,
-        step,
-        refill: None,
-        flush: None,
-        isr_entry: None,
-        drop: Some(release_heap_instance),
-        state_size: state_bytes,
-    }
-}
-
-/// Heap bytes an instance that allocates one `S` and nothing else needs: the
-/// struct plus the heap's block header and alignment slack. Such a native's
-/// declared heap seat (`HEAP_SEAT`) is asserted to hold it.
-const fn heap_for<S>() -> usize {
-    core::mem::size_of::<S>() + 32
-}
-
-/// Seat a module heap for `slot`, sized by the native's seat rule `seat`
-/// (its `HEAP_SEAT`) for its `params` — the figure the build charges it
-/// (`fluxor_contracts::state_arena::heap_seat_bytes`) — build the instance on
-/// it with `build` (which allocates through the slot's heap and answers null
-/// when it cannot), and record both in `state`. `0`, or `ENOMEM` with nothing
-/// kept.
-///
-/// # Safety
-/// `state` is the zeroed arena state of a [`heap_native`] instance, and the
-/// current module is `slot` (as the constructor is called).
-unsafe fn seat_heap_instance(
-    state: *mut u8,
-    slot: usize,
-    seat: &[u32; 6],
-    params: &[u8],
-    build: impl FnOnce() -> *mut u8,
-) -> i32 {
-    let Some(heap_bytes) = fluxor_contracts::state_arena::heap_seat_bytes(seat, params) else {
-        crate::error!("[wasm-kernel] module {slot}: its heap seat overflows");
-        return crate::kernel::sys::errno::ENOMEM;
-    };
-    let Some(arena) = crate::kernel::mem::arena::STATE
-        .alloc_guarded(heap_bytes, crate::kernel::mem::arena::STATE_ALIGN)
-    else {
-        crate::error!("[wasm-kernel] module {slot}: no state arena for a {heap_bytes}-byte heap");
-        return crate::kernel::sys::errno::ENOMEM;
-    };
-    crate::kernel::mem::heap::init_module_heap(slot, arena, heap_bytes);
-    let instance = build();
-    if instance.is_null() {
-        crate::error!(
-            "[wasm-kernel] module {slot}: instance does not fit its {heap_bytes}-byte heap"
-        );
-        crate::kernel::mem::heap::reset_module_heap(slot);
-        // SAFETY: the range just allocated; nothing kept a pointer into it.
-        unsafe { crate::kernel::mem::arena::STATE.free_guarded(arena, heap_bytes) };
-        return crate::kernel::sys::errno::ENOMEM;
-    }
-    // SAFETY: the caller's contract: `state` holds a `HeapInstance`, 8-byte
-    // aligned.
-    unsafe {
-        core::ptr::write(
-            state.cast::<HeapInstance>(),
-            HeapInstance {
-                instance,
-                arena,
-                arena_size: heap_bytes,
-            },
-        )
-    };
-    0
-}
-
-/// # Safety
-/// `state` is the arena state [`seat_heap_instance`] filled; this is its one
-/// release, after the module's last step.
-unsafe fn release_heap_instance(state: *mut u8) {
-    // SAFETY: the caller's contract.
-    let seated = unsafe { core::ptr::read(state.cast::<HeapInstance>()) };
-    // SAFETY: the heap arena `seat_heap_instance` allocated; the instance on
-    // it is never stepped again.
-    unsafe { crate::kernel::mem::arena::STATE.free_guarded(seated.arena, seated.arena_size) };
-}
-
-/// The value of param `tag` in `params`, copied into `buf` (truncated to
-/// it); empty when the params name none.
-fn param_bytes<'b>(params: &[u8], tag: u8, buf: &'b mut [u8]) -> &'b [u8] {
-    let mut len = 0usize;
-    walk_tlv(params, |t, value| {
-        if t == tag {
-            let n = value.len().min(buf.len());
-            buf[..n].copy_from_slice(&value[..n]);
-            len = n;
-        }
-    });
-    &buf[..len]
-}
+use crate::kernel::exec::scheduler::native;
 
 /// Bytes the bundle tool wrote into the modules and config blobs: zero for
 /// an unbundled kernel (bare `firmware.wasm`).
@@ -537,7 +163,7 @@ fn embedded_lens() -> (usize, usize) {
 
 /// Install the embedded config and modules blobs and build the graph they
 /// compose: every module resolves in the loader (a wasm payload, through
-/// the module host) or the native table, or the graph is refused.
+/// the module host), or the graph is refused.
 ///
 /// The module count; 0 for an unbundled kernel or a refused graph.
 ///
@@ -595,11 +221,18 @@ pub extern "C" fn kernel_init() -> i32 {
     // hardware, so most HAL ops are no-ops; time + crypto bridge to
     // host imports.
     crate::kernel::boot(&hal::WASM_HAL_OPS);
+    // The node's plan state, owned here for the run.
+    crate::kernel::workload::owner_plan::install({
+        static mut PLANS: crate::kernel::workload::owner_plan::PlanStore =
+            crate::kernel::workload::owner_plan::PlanStore::new();
+        // SAFETY: boot, once, on the boot core: the one reference to it.
+        unsafe { &mut *core::ptr::addr_of_mut!(PLANS) }
+    });
 
-    // The native modules a graph may name, and the host every
-    // loader-resolved module (a wasm payload) instantiates through.
-    native::register_all(NATIVE_MODULES);
-    native::set_loaded_module_host(&module_host::WASM_MODULE_HOST);
+    // The host every loader-resolved module (a wasm payload) instantiates
+    // through: every module of a graph is one.
+    native::set_loaded_module_host(Some(&module_host::WASM_MODULE_HOST));
+    crate::kernel::module::provider::set_hosted_dispatch(Some(module_host::dispatch));
 
     // Build the graph the embedded blobs (rewritten in-place by the
     // bundle tool when building a `<config>.wasm`) compose. A bare
@@ -623,62 +256,6 @@ pub extern "C" fn kernel_init() -> i32 {
                 0,
             );
             scheduler::log_arena_usage();
-        }
-    }
-
-    // Smoke-test the host_instantiate_module / host_invoke_module
-    // round-trip with a 41-byte hand-encoded WASM module exporting
-    // `answer() -> i32 = 42`. Verifies the host's WASM-specific
-    // import surface (`wasm_platform.md` §6) for an imports-free
-    // module independent of the bundled-module path.
-    // SAFETY: host_instantiate_module / host_invoke_module are wasm
-    // imports; we pass static byte arrays for the module body and
-    // export name, and a small local ret_buf.
-    unsafe {
-        let handle = host_instantiate_module(
-            MINIMAL_WASM_ANSWER.as_ptr(),
-            MINIMAL_WASM_ANSWER.len(),
-            core::ptr::null(),
-            0,
-        );
-        if handle < 0 {
-            log_fmt2(
-                3,
-                "[wasm-kernel] host_instantiate_module failed handle=",
-                handle as i64 as u64,
-                "",
-                0,
-            );
-        } else {
-            let export_name = b"answer";
-            let mut ret_buf = [0u8; 4];
-            let n = host_invoke_module(
-                handle,
-                export_name.as_ptr(),
-                export_name.len(),
-                core::ptr::null(),
-                0,
-                ret_buf.as_mut_ptr(),
-                ret_buf.len(),
-            );
-            if n == 4 {
-                let value = i32::from_le_bytes(ret_buf);
-                log_fmt2(
-                    2,
-                    "[wasm-kernel] minimal module answer=",
-                    value as u64,
-                    " (expected 42)",
-                    0,
-                );
-            } else {
-                log_fmt2(
-                    3,
-                    "[wasm-kernel] host_invoke_module returned bytes=",
-                    n as i64 as u64,
-                    "",
-                    0,
-                );
-            }
         }
     }
 

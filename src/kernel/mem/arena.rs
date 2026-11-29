@@ -35,10 +35,10 @@
 //! and unlocked, because a module steps on one core.
 //!
 //! **Zeroing.** The state arena hands out zeroed memory, and how it knows
-//! memory is zero is the platform's: on Linux a freed region is returned to
-//! zero when it is freed (`madvise(MADV_DONTNEED)` on its whole pages, a
-//! memset of its partial edges) and so is everything below the clean mark at
-//! a reset; on aarch64 the DRAM is dirty, so the arena keeps a **zeroed
+//! memory is zero is the platform's: on a process host a freed region is
+//! returned to zero when it is freed (`platform::process::release_to_zero`,
+//! which hands its whole pages back to the host) and so is everything below
+//! the clean mark at a reset; on aarch64 the DRAM is dirty, so the arena keeps a **zeroed
 //! frontier** ahead of the memory it has handed out, advanced in the
 //! execution domains' slack ([`zero_in_slack`]), and a freed region waits on
 //! an in-zeroing list until a domain has zeroed it; elsewhere the zone starts
@@ -265,9 +265,9 @@ const GRANTS: bool = crate::kernel::config::ELASTIC_REGION_SIZE != 0
     || cfg!(feature = "kernel-vm");
 
 /// A freed region is returned to zero before it is reused (when it is freed
-/// on Linux, in a domain's slack on aarch64), so nothing on the free list is
+/// on a process host, in a domain's slack on aarch64), so nothing on the free list is
 /// dirty and no allocation from it zeroes.
-const ZERO_ON_FREE: bool = cfg!(any(feature = "host-linux", feature = "aarch64-metal"));
+const ZERO_ON_FREE: bool = cfg!(any(fluxor_process, feature = "aarch64-metal"));
 
 /// `bytes` rounded up to `align` (a power of two); `None` when that wraps.
 pub const fn footprint(bytes: usize, align: usize) -> Option<usize> {
@@ -313,14 +313,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         unsafe { &mut *self.inner.get() }
     }
 
-    /// The free extents' table, sized from the plan's defaults when no plan
-    /// has sized it.
+    /// The free extents' table, as the plan sized it.
     fn free_list<'a>(&self, inner: &'a mut Inner<F, G>) -> &'a mut FreeExtents<Table<Extent, F>> {
-        let pool = self.spec.free_pool;
-        inner
-            .free
-            .slots_mut()
-            .size_unplanned(|| ledger::ceiling(pool) as usize);
         &mut inner.free
     }
 
@@ -721,10 +715,11 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             }
         }
         if self.spec.zero == Zero::State {
-            #[cfg(feature = "host-linux")]
-            // SAFETY: the caller's region, referenced by nothing any more.
+            #[cfg(fluxor_process)]
+            // SAFETY: the caller's region of the zone, referenced by nothing
+            // any more.
             unsafe {
-                rezero(at as *mut u8, need)
+                crate::platform::process::release_to_zero(at as *mut u8, need)
             };
             #[cfg(feature = "aarch64-metal")]
             {
@@ -850,9 +845,9 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     /// module is live.
     pub fn reset(&self) {
         // Everything below the clean mark is returned to zero at once
-        // (Linux), so the next graph's allocations need none: outside the
+        // (a process host), so the next graph's allocations need none: outside the
         // lock, before the bookkeeping lets any of it go.
-        #[cfg(feature = "host-linux")]
+        #[cfg(fluxor_process)]
         if self.spec.zero == Zero::State {
             let clean = {
                 let g = self.lock.lock();
@@ -863,7 +858,7 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                 // SAFETY: the arena's own memory; at a rebuild nothing
                 // references any of it, and it stays allocated until the
                 // reset below.
-                unsafe { rezero(base as *mut u8, clean) };
+                unsafe { crate::platform::process::release_to_zero(base as *mut u8, clean) };
             }
         }
         #[cfg(feature = "aarch64-metal")]
@@ -906,10 +901,6 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     /// when the list is full.
     #[cfg(feature = "aarch64-metal")]
     fn queue_zeroing(&self, inner: &mut Inner<F, G>, at: usize, bytes: usize) -> bool {
-        let pool = self.spec.free_pool;
-        inner
-            .zeroing
-            .size_unplanned(|| ledger::ceiling(pool) as usize);
         if inner.zeroing_len >= inner.zeroing.len() {
             return false;
         }
@@ -1110,101 +1101,16 @@ pub unsafe fn guard_intact(ptr: *const u8, bytes: usize) -> bool {
     unsafe { core::ptr::read_unaligned(ptr.add(bytes) as *const u32) == GUARD }
 }
 
-// ── Linux: returning freed memory to zero ─────────────────────────────────
-
-/// The host page size, read once.
-#[cfg(feature = "host-linux")]
-fn page_size() -> usize {
-    static PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
-    let p = PAGE_SIZE.load(Ordering::Relaxed);
-    if p != 0 {
-        return p;
-    }
-    // SAFETY: `sysconf` reads a constant of the running kernel.
-    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    let n = if n > 0 { n as usize } else { 4096 };
-    PAGE_SIZE.store(n, Ordering::Relaxed);
-    n
-}
-
-/// Return `[ptr, ptr + len)` to zero: whole pages by
-/// `madvise(MADV_DONTNEED)` — the zone is private anonymous memory, whose
-/// released pages refault as zero — and the partial pages at either edge by a
-/// memset. A free costs a syscall, not a sweep.
-///
-/// # Safety
-/// The range lies inside the zone and nothing references it.
-#[cfg(feature = "host-linux")]
-unsafe fn rezero(ptr: *mut u8, len: usize) {
-    if len == 0 {
-        return;
-    }
-    let page = page_size();
-    let start = ptr as usize;
-    let end = start + len;
-    let first = start.next_multiple_of(page);
-    let last = end & !(page - 1);
-    if first < last {
-        // SAFETY: both edges lie inside the caller's range.
-        unsafe {
-            core::ptr::write_bytes(ptr, 0, first - start);
-            core::ptr::write_bytes(last as *mut u8, 0, end - last);
-        }
-        // SAFETY: `[first, last)` is whole pages inside the caller's range,
-        // which nothing references.
-        let rc = unsafe {
-            libc::madvise(
-                first as *mut libc::c_void,
-                last - first,
-                libc::MADV_DONTNEED,
-            )
-        };
-        if rc != 0 {
-            // SAFETY: as above.
-            unsafe { core::ptr::write_bytes(first as *mut u8, 0, last - first) };
-        }
-    } else {
-        // SAFETY: the caller's range.
-        unsafe { core::ptr::write_bytes(ptr, 0, len) };
-    }
-}
-
 // ── The instances ─────────────────────────────────────────────────────────
-
-/// A planned table sized on first use by `rows`, or on a static profile an
-/// array of `n`.
-macro_rules! planned_table {
-    (none, $init:expr, $rows:expr) => {{
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
-        {
-            Table::new_planned(|_| $init, $rows)
-        }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
-        {
-            let _ = $rows;
-            Table::from_array([])
-        }
-    }};
-    ($n:expr, $init:expr, $rows:expr) => {{
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
-        {
-            Table::new_planned(|_| $init, $rows)
-        }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
-        {
-            Table::from_array([const { $init }; $n])
-        }
-    }};
-}
 
 /// A table that holds nothing on any profile.
 macro_rules! empty_table {
     ($init:expr) => {{
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+        #[cfg(fluxor_planned_tables)]
         {
             Table::new(|_| $init)
         }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+        #[cfg(not(fluxor_planned_tables))]
         {
             Table::from_array([])
         }
@@ -1243,8 +1149,8 @@ pub static STATE: Arena<STATE_F, STATE_G> = Arena::new(
         policy: Policy::Extents,
         zero: Zero::State,
     },
-    crate::boot_table!(STATE_F, Extent::EMPTY, res::POOL_STATE_FREE_LIST),
-    planned_table!(STATE_G, Grant::EMPTY, state_grant_rows),
+    crate::boot_table!(STATE_F, Extent::EMPTY),
+    crate::boot_table!(STATE_G, Grant::EMPTY),
 );
 
 /// The channel buffer arena (`POOL_BUFFER_ARENA`).
@@ -1257,7 +1163,7 @@ pub static BUFFER: Arena<BUFFER_F, 0> = Arena::new(
         policy: Policy::Extents,
         zero: Zero::Caller,
     },
-    crate::boot_table!(BUFFER_F, Extent::EMPTY, res::POOL_BUFFER_FREE_LIST),
+    crate::boot_table!(BUFFER_F, Extent::EMPTY),
     empty_table!(Grant::EMPTY),
 );
 
@@ -1271,8 +1177,8 @@ pub static CODE: Arena<0, 0> = Arena::new(
         policy: Policy::Extents,
         zero: Zero::Caller,
     },
-    planned_table!(none, Extent::EMPTY, code_rows),
-    planned_table!(none, Grant::EMPTY, code_rows),
+    empty_table!(Extent::EMPTY),
+    empty_table!(Grant::EMPTY),
 );
 
 /// A platform's DMA arena: a bump over memory its physical placement fixes,
@@ -1389,21 +1295,5 @@ pub fn zero_state() -> (usize, usize, usize) {
     #[cfg(not(feature = "aarch64-metal"))]
     {
         (inner.mark, inner.mark, 0)
-    }
-}
-
-/// `(slack_zeroed, sync_zeroed)` bytes since boot: what the domains' slack
-/// zeroed, and what allocations had to zero themselves. `(0, 0)` off aarch64.
-pub fn zero_totals() -> (u64, u64) {
-    #[cfg(feature = "aarch64-metal")]
-    {
-        (
-            SLACK_ZEROED.load(Ordering::Relaxed),
-            SYNC_ZEROED.load(Ordering::Relaxed),
-        )
-    }
-    #[cfg(not(feature = "aarch64-metal"))]
-    {
-        (0, 0)
     }
 }

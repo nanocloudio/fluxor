@@ -18,7 +18,7 @@ use crate::hash::fnv1a_hash;
 
 /// The module layers, in layer-table order. A module lives in exactly one
 /// of these directories; the layer is its ownership/portability
-/// statement, never its delivery (`builtin = true` is a manifest key).
+/// statement, never its delivery (`[host_provider]` is a manifest table).
 ///
 /// This is the ONE list. Every consumer — the builder, manifest
 /// source-tree lookup, config module search roots, scenario
@@ -422,7 +422,7 @@ fn resolve_capability_facts(
 }
 
 /// Hold a module's facts to its params. `params` is the module's param
-/// schema (`define_params!` for a PIC module, `[[params]]` for a native one):
+/// schema (`define_params!` for a PIC module, `[[params]]` for a host-provider one):
 /// each param's name and whether it is an integer (`u8`, `u16`, `u32`).
 ///
 /// - A fact bound to a param (`{ param = "<name>" }`, in `[ports.facts]` or
@@ -1847,12 +1847,12 @@ pub fn grant_names(grants: [u64; 2]) -> Vec<&'static str> {
     out
 }
 
-/// Lowest tag a native module `[[params]]` entry may claim. Tags below this
+/// Lowest tag a host-provider module's `[[params]]` entry may claim. Tags below this
 /// belong to the TLV framing and to fixed low-numbered fields, so a
 /// parameter must not occupy them.
 pub const PARAM_TAG_MIN: u8 = 10;
 
-/// Highest tag a native module `[[params]]` entry may claim. 0xED..=0xFF are
+/// Highest tag a host-provider module's `[[params]]` entry may claim. 0xED..=0xFF are
 /// reserved for kernel, protection and policy metadata (0xED a workload's
 /// env bind record, 0xEE raw arena use, 0xEF the instance's heap cap, 0xFD
 /// voice-preset blobs, 0xFE TLV magic, 0xFF terminator among them).
@@ -1869,13 +1869,13 @@ pub enum ManifestParamType {
     Enum,
 }
 
-/// A single `[[params]]` entry from a native module's `manifest.toml`.
+/// A single `[[params]]` entry from a host-provider module's `manifest.toml`.
 /// Defaults are stored as 32-bit unsigned integers when numeric, or as
 /// a string for `str`/`enum`.
 #[derive(Debug, Clone)]
 pub struct ManifestParam {
     /// TLV tag — declared explicitly by the manifest (`tag = N`) and
-    /// permanent once a native module ships. The tag, not the declaration
+    /// permanent once a host-provider module ships. The tag, not the declaration
     /// position, is the wire identity of the parameter, so entries may
     /// be reordered or inserted without changing any encoding.
     /// Legal range is [`PARAM_TAG_MIN`]..=[`PARAM_TAG_MAX`]; tags below
@@ -2066,9 +2066,10 @@ pub struct LanesDecl {
     pub default: u8,
 }
 
-/// A native module served by a host provider (`[host_provider]`): an
-/// instance is built as a `host_lane` running `runtime`, which serves
-/// `serves` and carries the instance's ports as its port pairs.
+/// A module a host provider realises (`[host_provider]`): an instance is
+/// the provider `runtime`, which serves `serves` and carries the instance's
+/// ports on the lane channels `channels` names, the provider's argument
+/// written from the params `args` names.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostProvider {
@@ -2077,6 +2078,75 @@ pub struct HostProvider {
     /// Registry contracts the provider serves for the graph.
     #[serde(default)]
     pub serves: Vec<String>,
+    /// The lane's channels in the provider's table order: each carries an
+    /// input port of the module to the provider, an output port's records
+    /// from it, or both, as its table entry frames them.
+    #[serde(default)]
+    pub channels: Vec<HostProviderChannel>,
+    /// The params the provider's argument states, as `name=value` words in
+    /// this order.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// What a channel does with a record the provider cannot take yet:
+    /// `block`, `drop_oldest` or `drop_newest`.
+    #[serde(default = "HostProvider::default_overload")]
+    pub overload: String,
+    /// The named privileges the host grants the provider, beyond an
+    /// ordinary process of its host (`fluxor_contracts::host_lane::
+    /// privilege`): `network_admin`, `raw_frames`, `low_ports`. None by
+    /// default.
+    #[serde(default)]
+    pub privileges: Vec<String>,
+}
+
+impl HostProvider {
+    /// The channel entry of socket traffic: any `tlv16` record whole, as a
+    /// lane carries it (`fluxor_provider_net::serve::SOCKET_ENTRY`). Socket
+    /// traffic crosses on lanes alone, never on a channel of the table.
+    pub const SOCKET_ENTRY: &'static str = "NetProto:tlv16:65538";
+
+    fn default_overload() -> String {
+        "block".into()
+    }
+
+    /// The implementation record's privilege bits for the `privileges`
+    /// names; `Err` names the first one that is no privilege.
+    pub fn privilege_bits(&self) -> std::result::Result<u8, String> {
+        self.privileges.iter().try_fold(0u8, |bits, name| {
+            fluxor_contracts::host_lane::privilege::from_name(name)
+                .map(|b| bits | b)
+                .ok_or_else(|| name.clone())
+        })
+    }
+
+    /// The implementation record's code for an `overload` name
+    /// (`fluxor_contracts::host_provider::overload`); `None` for no name the
+    /// lane implements.
+    pub fn overload_code(name: &str) -> Option<u8> {
+        use fluxor_contracts::host_provider::overload;
+        match name {
+            "block" => Some(overload::BLOCK),
+            "drop_oldest" => Some(overload::DROP_OLDEST),
+            "drop_newest" => Some(overload::DROP_NEWEST),
+            _ => None,
+        }
+    }
+}
+
+/// One lane channel of a host provider (`[[host_provider.channels]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostProviderChannel {
+    /// The input port whose records go down this channel.
+    #[serde(default)]
+    pub input: Option<String>,
+    /// The output port this channel's records come up to.
+    #[serde(default)]
+    pub output: Option<String>,
+    /// The channel's table entry, `content_type:framing:max_record`
+    /// (`fluxor_contracts::channel_table`): what the provider states for it
+    /// in its `HELLO`.
+    pub entry: String,
 }
 
 /// `[lanes]` in a module's TOML.
@@ -2250,11 +2320,8 @@ pub struct Manifest {
     /// (parsed from TOML, not serialized to the binary `.fmod`). Consulted by
     /// `fluxor lint observability`.
     pub observability: Observability,
-    /// Module is built into the runtime (no .fmod file needed): a platform
-    /// native module, or one a host provider serves (`host_provider`).
-    pub builtin: bool,
-    /// `[host_provider]`: a built-in served by a host provider process. TOML
-    /// only.
+    /// `[host_provider]`: a host provider realises the module, which has no
+    /// `.fmod`. TOML only.
     pub host_provider: Option<HostProvider>,
     /// `[[variant]]` feature-set variants. Parsed from TOML, tools-side
     /// only, never serialized to binary — the binary manifest a variant
@@ -2350,13 +2417,18 @@ pub struct Manifest {
     /// module slower, or to leaving the one that is nearly over with no room.
     pub opt_level: Option<String>,
     /// Native parameter declarations from `[[params]]` (toml-only).
-    /// `.fmod` modules carry their schema embedded in the binary; native modules
+    /// `.fmod` modules carry their schema embedded in the binary; host-provider modules
     /// declare it here so the config tool can validate YAML and pack TLV.
     pub params: Vec<ManifestParam>,
     /// The params whose value the module opens as an asset
     /// (`[[params]] asset = true`), by name. A graph may give only these
     /// `${asset:<name>}`. TOML-only: the composer's check, never serialized.
     pub asset_params: Vec<String>,
+    /// The params a graph must give a PIC module (`[[params]] required =
+    /// true`), by name: the composer refuses an instance without one. A
+    /// host-provider module's required params are in `params`. TOML-only: the composer's
+    /// check, never serialized.
+    pub required_params: Vec<String>,
     /// How the module's timekeeping relates to the scheduler tick. Default
     /// `Unattested` (no declaration). The
     /// config validator rejects `TickCounted`/`Guaranteed` on any adaptive
@@ -2407,7 +2479,6 @@ impl Default for Manifest {
             capability_fact_params: std::collections::BTreeMap::new(),
             capabilities: Vec::new(),
             observability: Observability::default(),
-            builtin: false,
             host_provider: None,
             variants: Vec::new(),
             selected_variant: None,
@@ -2425,6 +2496,7 @@ impl Default for Manifest {
             opt_level: None,
             params: Vec::new(),
             asset_params: Vec::new(),
+            required_params: Vec::new(),
             timer_class: TimerClass::Unattested,
             step_period_ticks: 0,
             execution: None,
@@ -3591,39 +3663,85 @@ impl Manifest {
             }
         };
 
-        let builtin = toml_val.builtin.unwrap_or(false);
+        // A module with no `.fmod` is one a host provider realises, which its
+        // `[host_provider]` table says; no other implementation kind exists.
+        if toml_val.builtin.is_some() {
+            return Err(Error::Module(
+                "`builtin` is no manifest key: a module is code (a `.fmod`) or a host \
+                 provider's, which `[host_provider]` declares"
+                    .into(),
+            ));
+        }
+        let served = toml_val.host_provider.is_some();
+        if let Some(hp) = &toml_val.host_provider {
+            if HostProvider::overload_code(&hp.overload).is_none() {
+                return Err(Error::Module(format!(
+                    "`[host_provider] overload = \"{}\"`: one of `block`, `drop_oldest`, \
+                     `drop_newest`",
+                    hp.overload
+                )));
+            }
+            if let Err(name) = hp.privilege_bits() {
+                return Err(Error::Module(format!(
+                    "`[host_provider] privileges` names `{name}`: one of `network_admin`, \
+                     `raw_frames`, `low_ports`"
+                )));
+            }
+            if let Some(k) = hp
+                .channels
+                .iter()
+                .position(|c| c.entry.trim() == HostProvider::SOCKET_ENTRY)
+            {
+                return Err(Error::Module(format!(
+                    "`[host_provider] channels` entry {k} states socket traffic (`{}`): a \
+                     channel carries fixed-role records alone, and socket traffic reaches a \
+                     provider over lanes (`[lanes]`)",
+                    HostProvider::SOCKET_ENTRY
+                )));
+            }
+        }
 
         let raw_params = toml_val.params.unwrap_or_default();
-        // `[[params]]` is a native module's schema. A PIC (`.fmod`) module
+        // `[[params]]` is a host-provider module's schema. A PIC (`.fmod`) module
         // carries its schema in the binary (`define_params!`), and declaring
         // it again here would be a second source for one wire layout; its
-        // entries only mark the params that take an asset.
+        // entries only mark the params that take an asset and those a graph
+        // must give.
         let asset_params: Vec<String> = raw_params
             .iter()
             .filter(|p| p.asset)
             .map(|p| p.name.clone())
             .collect();
-        if !builtin {
+        let required_params: Vec<String> = if served {
+            Vec::new()
+        } else {
+            raw_params
+                .iter()
+                .filter(|p| p.required)
+                .map(|p| p.name.clone())
+                .collect()
+        };
+        if !served {
             if let Some(p) = raw_params.iter().find(|p| {
-                !p.asset
+                !(p.asset || p.required)
                     || p.tag.is_some()
                     || p.ptype.is_some()
                     || p.default.is_some()
                     || p.values.is_some()
                     || p.range.is_some()
                     || p.max.is_some()
-                    || p.required
             }) {
                 return Err(Error::Module(format!(
                     "param '{}': a PIC module embeds its param schema via `define_params!`; \
                      its manifest's [[params]] entries mark the params that take an asset \
-                     (`name = \"{}\"`, `asset = true`) and state nothing else. A full \
-                     [[params]] schema belongs to a native module (`builtin = true`).",
+                     (`name = \"{}\"`, `asset = true`) or that a graph must give \
+                     (`required = true`) and state nothing else. A full [[params]] schema \
+                     belongs to a host-provider module (`[host_provider]`).",
                     p.name, p.name,
                 )));
             }
         }
-        let raw_params = if builtin { raw_params } else { Vec::new() };
+        let raw_params = if served { raw_params } else { Vec::new() };
 
         let mut params: Vec<ManifestParam> = Vec::new();
         for p in raw_params {
@@ -3651,7 +3769,7 @@ impl Manifest {
             if let Some(prev) = params.iter().find(|q: &&ManifestParam| q.tag == tag) {
                 return Err(Error::Module(format!(
                     "param '{}': tag {tag} is already claimed by param '{}'. \
-                     Each native parameter needs its own tag — two entries \
+                     Each parameter needs its own tag — two entries \
                      sharing one tag collide on the wire.",
                     p.name, prev.name,
                 )));
@@ -4185,7 +4303,6 @@ impl Manifest {
             capability_fact_params,
             capabilities,
             observability,
-            builtin,
             host_provider: toml_val.host_provider,
             selected_variant: variants.iter().find(|v| v.default).map(|v| v.name.clone()),
             scoped_grants,
@@ -4205,13 +4322,14 @@ impl Manifest {
             opt_level,
             params,
             asset_params,
+            required_params,
             timer_class,
             step_period_ticks,
             execution,
         };
-        // A native module's schema is its `[[params]]`; a PIC module's is
+        // A host-provider module's schema is its `[[params]]`; a PIC module's is
         // embedded at build and checked there (`modules::pack`).
-        if manifest.builtin {
+        if manifest.host_provider.is_some() {
             let params: Vec<(&str, bool)> = manifest
                 .params
                 .iter()
@@ -4682,7 +4800,6 @@ impl Manifest {
             capability_fact_params: std::collections::BTreeMap::new(), // not serialized
             capabilities: Vec::new(), // not serialized in binary format
             observability: Observability::default(), // not serialized in binary format
-            builtin: false,
             host_provider: None,
             variants: Vec::new(), // toml-only, not serialized
             selected_variant: None,
@@ -4706,6 +4823,7 @@ impl Manifest {
             opt_level: None,           // toml-only, not serialized
             params: Vec::new(),        // toml-only, not serialized
             asset_params: Vec::new(),  // toml-only, not serialized
+            required_params: Vec::new(),
             // timer_class is a TOML-only build-time concern (drives the config
             // validator's adaptive-tick gate); not serialized into the binary, so
             // a binary-loaded manifest is Unattested (fail-closed) by default.
@@ -4915,8 +5033,8 @@ struct TomlManifest {
     capabilities: Option<Vec<String>>,
     /// `[observability]` table — instrument names this module emits.
     observability: Option<TomlObservability>,
-    /// Module is built into the kernel (no .fmod file needed).
-    builtin: Option<bool>,
+    /// Refused: a module's implementation kind is `[host_provider]` or code.
+    builtin: Option<toml::Value>,
     /// `[host_provider]`: served by a host provider process.
     host_provider: Option<HostProvider>,
     /// `[[variant]]` feature-set variants.
@@ -4964,7 +5082,7 @@ struct TomlManifest {
     /// `[[requires_when]]` — a target-provided capability this module needs
     /// only under one of its own parameter values. See `RequiresWhen`.
     requires_when: Option<Vec<TomlRequiresWhen>>,
-    /// `[[params]]` declarations — native modules only. PIC modules
+    /// `[[params]]` declarations — host-provider modules only. PIC modules
     /// embed schema in their .fmod and these are ignored.
     params: Option<Vec<TomlParam>>,
     /// `timer_class = "agnostic"|"wall_clock"|"tick_counted"|"guaranteed"` —
@@ -5339,9 +5457,9 @@ pub fn check_target_capabilities(manifest_requires: TomlRequires, runtime: &str)
 struct TomlParam {
     name: String,
     /// `tag = N` — the permanent TLV tag for this parameter. Required on
-    /// every native entry; see `ManifestParam::tag`.
+    /// every host-provider entry; see `ManifestParam::tag`.
     tag: Option<u8>,
-    /// One of: u8, u16, u32, str, enum. Stated by a native module; a PIC
+    /// One of: u8, u16, u32, str, enum. Stated by a host-provider module; a PIC
     /// module's entry carries none (its schema is `define_params!`'s).
     #[serde(rename = "type")]
     ptype: Option<String>,
@@ -7222,7 +7340,7 @@ default = true
     }
 
     #[test]
-    fn rejects_params_on_non_native_manifest() {
+    fn rejects_params_on_a_code_manifest() {
         let src = r#"
 version = "1.0.0"
 hardware_targets = ["linux"]
@@ -7247,12 +7365,162 @@ default = 1
         );
     }
 
+    /// A PIC manifest's `[[params]]` may mark a param required, alongside
+    /// one that takes an asset, and state nothing else about either.
     #[test]
-    fn accepts_params_on_native_manifest() {
+    fn a_pic_manifest_marks_its_required_params() {
+        let m = Manifest::from_toml_str_for_target(
+            "version = \"1.0.0\"\n[[params]]\nname = \"width\"\nrequired = true\n\n\
+             [[params]]\nname = \"file\"\nasset = true\n",
+            None,
+        )
+        .expect("parses");
+        assert_eq!(m.required_params, ["width"]);
+        assert_eq!(m.asset_params, ["file"]);
+        assert!(m.params.is_empty(), "a PIC module's schema is its own");
+        let err = Manifest::from_toml_str_for_target(
+            "version = \"1.0.0\"\n[[params]]\nname = \"width\"\nrequired = true\ntype = \"u16\"\n",
+            None,
+        )
+        .expect_err("a type is the schema's");
+        assert!(err.to_string().contains("state nothing else"), "{err}");
+    }
+
+    /// A minimal `[host_provider]` table, for manifests of a host-provider
+    /// module.
+    const HOST_PROVIDER: &str = "[host_provider]\nruntime = \"fluxor-provider-example\"\n";
+
+    /// `builtin` is no implementation kind: the parser refuses the key on
+    /// any manifest, naming the table that declares a module with no `.fmod`.
+    #[test]
+    fn builtin_is_no_manifest_key() {
+        for targets in [
+            "hardware_targets = [\"linux\"]\n",
+            "hardware_targets = [\"wasm\"]\n",
+            "",
+        ] {
+            for value in ["true", "false"] {
+                let err = Manifest::from_toml_str_for_target(
+                    &format!("version = \"1.0.0\"\n{targets}builtin = {value}\n"),
+                    None,
+                )
+                .expect_err(targets)
+                .to_string();
+                assert!(err.contains("[host_provider]"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_provider_module_parses_and_refuses_builtin() {
+        let served = r#"
+version = "1.0.0"
+hardware_targets = ["linux"]
+
+[host_provider]
+runtime = "fluxor-provider-example"
+channels = [{ output = "events", entry = "OctetStream:bytes:16" }]
+
+[[ports]]
+name = "events"
+direction = "output"
+content_type = "OctetStream"
+
+[[params]]
+name = "path"
+tag = 10
+type = "str"
+default = ""
+"#;
+        let m = Manifest::from_toml_str_for_target(served, None).expect("a served module parses");
+        assert!(m.host_provider.is_some(), "a served module has no `.fmod`");
+        assert_eq!(m.params.len(), 1, "it carries its own param schema");
+        // The target's `host_providers` fact gates where it composes, not
+        // its manifest's `hardware_targets`.
+        let wasm = served.replacen("[\"linux\"]", "[\"wasm\"]", 1);
+        Manifest::from_toml_str_for_target(&wasm, None).expect("parses on any runtime");
+        let both = served.replacen(
+            "version = \"1.0.0\"\n",
+            "version = \"1.0.0\"\nbuiltin = true\n",
+            1,
+        );
+        let err = Manifest::from_toml_str_for_target(&both, None)
+            .expect_err("`builtin` beside `[host_provider]` is refused")
+            .to_string();
+        assert!(err.contains("[host_provider]"), "{err}");
+    }
+
+    /// A channel of the table carries fixed-role records alone: one stating
+    /// socket traffic is refused.
+    #[test]
+    fn socket_traffic_on_a_channel_is_refused() {
+        let table = |entry: &str| {
+            format!(
+                "version = \"1.0.0\"\n{HOST_PROVIDER}channels = [\
+                 {{ output = \"addr_evt\", entry = \"NetProto:tlv16:265\" }}, \
+                 {{ output = \"net_out\", entry = \"{entry}\" }}]\n"
+            )
+        };
+        Manifest::from_toml_str_for_target(&table("NetProto:tlv16:1483"), None)
+            .expect("a fixed-role channel");
+        let err = Manifest::from_toml_str_for_target(&table("NetProto:tlv16:65538"), None)
+            .expect_err("socket traffic")
+            .to_string();
+        assert!(err.contains("entry 1 states socket traffic"), "{err}");
+    }
+
+    /// A host-provider module's overload is one the lane implements.
+    #[test]
+    fn a_host_provider_overload_is_one_the_lane_implements() {
+        for ok in ["block", "drop_oldest", "drop_newest"] {
+            Manifest::from_toml_str_for_target(
+                &format!("version = \"1.0.0\"\n{HOST_PROVIDER}overload = \"{ok}\"\n"),
+                None,
+            )
+            .expect(ok);
+        }
+        let err = Manifest::from_toml_str_for_target(
+            &format!("version = \"1.0.0\"\n{HOST_PROVIDER}overload = \"spill\"\n"),
+            None,
+        )
+        .expect_err("no such overload")
+        .to_string();
+        assert!(err.contains("spill"), "{err}");
+    }
+
+    /// A host-provider module's privileges are names the host grants; the
+    /// build refuses any other and carries the rest as record bits.
+    #[test]
+    fn a_host_provider_privilege_is_one_a_host_grants() {
+        use fluxor_contracts::host_lane::privilege as p;
+        let m = Manifest::from_toml_str_for_target(
+            &format!(
+                "version = \"1.0.0\"\n{HOST_PROVIDER}privileges = [\"network_admin\", \"low_ports\"]\n"
+            ),
+            None,
+        )
+        .expect("known privileges");
+        assert_eq!(
+            m.host_provider.unwrap().privilege_bits(),
+            Ok(p::NETWORK_ADMIN | p::LOW_PORTS)
+        );
+        let err = Manifest::from_toml_str_for_target(
+            &format!("version = \"1.0.0\"\n{HOST_PROVIDER}privileges = [\"sys_admin\"]\n"),
+            None,
+        )
+        .expect_err("no such privilege")
+        .to_string();
+        assert!(err.contains("sys_admin"), "{err}");
+    }
+
+    #[test]
+    fn accepts_params_on_host_provider_manifest() {
         let src = r#"
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
+
+[host_provider]
+runtime = "fluxor-provider-example"
 
 [[ports]]
 name = "stream"
@@ -7280,7 +7548,7 @@ type = "str"
 required = true
 "#;
         let m = parse_toml(src).expect("parse");
-        assert!(m.builtin);
+        assert!(m.host_provider.is_some());
         assert_eq!(m.params.len(), 3);
         // Tags come from the manifest, not from declaration position.
         assert_eq!(m.params[0].tag, 10);
@@ -7302,7 +7570,10 @@ required = true
     fn rejects_required_with_default() {
         let src = r#"
 version = "1.0.0"
-builtin = true
+hardware_targets = ["linux"]
+
+[host_provider]
+runtime = "fluxor-provider-example"
 
 [[params]]
 name = "path"
@@ -7669,98 +7940,13 @@ store_subscriptions = 1
         assert!(err.contains("not a runtime"), "{err}");
     }
 
-    // ── Native parameter schema lock ──────────────────────────────────
+    // ── Host-provider parameter tags ──────────────────────────────────
     //
-    // A native module's configuration reaches the platform as a TLV blob keyed
-    // by tag, so the `(name, type, tag)` tuple of every `[[params]]` entry
-    // is a wire contract: rename a parameter and a config stops resolving,
-    // change its type and the value is decoded as something else, move its
-    // tag and a deployed encoding starts meaning a different field.
-    //
-    // `RELEASED_LAYOUT` pins that tuple for every shipped native module.
-    // Changing a released parameter means changing this table in the same
-    // commit — an explicit, reviewable edit rather than a side effect of
-    // editing a manifest.
+    // A host-provider module's params are packed by tag and read back by the
+    // composer into its provider's argument; no kernel reads them.
 
-    /// The native manifest trees, relative to the repository root.
-    const NATIVE_TREES: [&str; 2] = ["modules/platform/linux", "modules/platform/wasm"];
-
-    /// Every released native parameter: `(module, name, type, tag)`.
-    ///
-    /// Adding a parameter adds a row. Removing one removes its row — and
-    /// retires its tag permanently, because a deployed config may still
-    /// carry it. Editing a row is a migration and needs to be justified as
-    /// one.
-    const RELEASED_LAYOUT: &[(&str, &str, &str, u8)] = &[
-        ("host_asset_index", "paths", "str", 10),
-        ("host_asset_source", "path", "str", 10),
-        ("host_lane", "runtime", "str", 10),
-        ("host_lane", "runtime_digest", "str", 17),
-        ("host_lane", "channels", "str", 11),
-        ("host_lane", "args", "str", 12),
-        ("host_lane", "overload", "enum", 13),
-        ("host_lane", "serves", "str", 14),
-        ("host_lane", "lane_target", "str", 15),
-        ("host_lane", "lanes", "u8", 16),
-        ("host_image_codec", "width", "u32", 10),
-        ("host_image_codec", "height", "u32", 11),
-        ("host_image_codec", "scale_mode", "enum", 12),
-        ("host_image_codec", "max_bytes", "u32", 13),
-        ("linux_alsa_midi", "mode", "enum", 10),
-        ("linux_alsa_midi", "port_filter", "str", 11),
-        ("linux_alsa_midi", "client_name", "str", 12),
-        ("linux_audio", "mode", "enum", 10),
-        ("linux_audio", "path", "str", 11),
-        ("linux_audio", "sample_rate", "u32", 12),
-        ("linux_audio", "channels", "u8", 13),
-        ("linux_display", "mode", "enum", 10),
-        ("linux_display", "path", "str", 11),
-        ("linux_display", "width", "u32", 12),
-        ("linux_display", "height", "u32", 13),
-        ("linux_display", "scale", "u32", 14),
-        ("linux_eth", "ifname", "str", 10),
-        ("linux_eth", "mac", "str", 11),
-        ("linux_eth", "mode", "enum", 12),
-        // Memory budgets are a deployment decision, not an adapter fact: an
-        // adapter will let a graph allocate until the host dies, so the
-        // ceiling admission enforces is configured rather than discovered.
-        ("linux_gpu", "resident_mb", "u32", 10),
-        ("linux_gpu", "staging_kb", "u32", 11),
-        ("linux_net", "max_conns", "u32", 10),
-        ("linux_net", "write_buf_kib", "u32", 11),
-        ("linux_net", "listen_backlog", "u32", 12),
-        ("linux_net", "lanes", "u8", 13),
-        ("linux_pointer", "path", "str", 10),
-        ("linux_pointer", "width", "u32", 11),
-        ("linux_pointer", "height", "u32", 12),
-        ("linux_pointer", "x_max", "u32", 13),
-        ("linux_pointer", "y_max", "u32", 14),
-        ("linux_surface_traits", "width", "u32", 10),
-        ("linux_surface_traits", "height", "u32", 11),
-        ("host_browser_fetch", "url", "str", 10),
-        ("wasm_browser_audio", "sample_rate", "u32", 10),
-        ("wasm_browser_audio", "channels", "u8", 11),
-        ("wasm_browser_audio", "lead_ms", "u8", 12),
-        ("wasm_browser_canvas", "width", "u16", 10),
-        ("wasm_browser_canvas", "height", "u16", 11),
-        ("wasm_browser_display_capture", "width", "u16", 10),
-        ("wasm_browser_display_capture", "height", "u16", 11),
-        ("wasm_browser_gpu", "width", "u16", 10),
-        ("wasm_browser_gpu", "height", "u16", 11),
-        ("wasm_browser_image_codec", "width", "u16", 10),
-        ("wasm_browser_image_codec", "height", "u16", 11),
-        ("wasm_browser_image_codec", "max_bytes", "u32", 12),
-        ("wasm_browser_midi_in", "port_filter", "str", 10),
-        ("wasm_browser_midi_in", "sysex", "enum", 11),
-        ("wasm_browser_midi_out", "port_filter", "str", 10),
-        ("wasm_browser_video_codec", "width", "u16", 10),
-        ("wasm_browser_video_codec", "height", "u16", 11),
-        ("wasm_browser_video_codec", "max_frame_bytes", "u32", 12),
-        ("wasm_browser_http", "origin", "str", 10),
-        ("wasm_browser_websocket", "url", "str", 10),
-        ("wasm_browser_ws", "origin", "str", 10),
-        ("wasm_browser_ws_source", "url", "str", 10),
-    ];
+    /// The host-provider manifest trees, relative to the repository root.
+    const HOST_PROVIDER_TREES: [&str; 1] = ["modules/platform/linux"];
 
     fn repo_root() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -7779,12 +7965,12 @@ store_subscriptions = 1
         }
     }
 
-    /// Load every native manifest that declares `[[params]]`, in tree
+    /// Load every host-provider manifest that declares `[[params]]`, in tree
     /// then directory order, as `(module, name, type, tag)` rows.
-    fn actual_native_layout() -> Vec<(String, String, &'static str, u8)> {
+    fn actual_host_provider_layout() -> Vec<(String, String, &'static str, u8)> {
         let root = repo_root();
         let mut rows = Vec::new();
-        for tree in NATIVE_TREES {
+        for tree in HOST_PROVIDER_TREES {
             let dir = root.join(tree);
             let mut modules: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
                 .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
@@ -7815,33 +8001,9 @@ store_subscriptions = 1
     }
 
     #[test]
-    fn released_native_parameters_match_the_pinned_schema() {
-        let expected: Vec<(String, String, &str, u8)> = RELEASED_LAYOUT
-            .iter()
-            .map(|(m, n, t, g)| ((*m).to_string(), (*n).to_string(), *t, *g))
-            .collect();
-
-        // Compare as sorted sets: the tag, not the declaration position,
-        // is the identity, so a reordered manifest must NOT register as a
-        // change.
-        let mut a = actual_native_layout();
-        let mut e = expected;
-        a.sort();
-        e.sort();
-        assert_eq!(
-            a, e,
-            "native parameter schema drifted.\n\
-             Each row is (module, name, type, tag) and is a wire contract: a\n\
-             rename, a type change, or a tag reassignment changes what a\n\
-             deployed config means. If the change is intended, migrate it\n\
-             deliberately and update RELEASED_LAYOUT in the same commit.",
-        );
-    }
-
-    #[test]
-    fn every_native_tag_is_unique_and_in_range() {
+    fn every_host_provider_tag_is_unique_and_in_range() {
         let mut seen: Vec<(String, u8)> = Vec::new();
-        for (module, name, _, tag) in actual_native_layout() {
+        for (module, name, _, tag) in actual_host_provider_layout() {
             assert!(
                 (PARAM_TAG_MIN..=PARAM_TAG_MAX).contains(&tag),
                 "{module}.{name}: tag {tag} outside {PARAM_TAG_MIN}..={PARAM_TAG_MAX}",
@@ -7856,7 +8018,7 @@ store_subscriptions = 1
     }
 
     fn native_with_params(params: &str) -> String {
-        format!("version = \"1.0.0\"\nbuiltin = true\n{params}")
+        format!("version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n{HOST_PROVIDER}{params}")
     }
 
     fn native_param_parse_err(params: &str) -> String {
@@ -7939,9 +8101,9 @@ store_subscriptions = 1
         );
     }
 
-    /// `build.rs` generates the tag constants the platform matches on from
-    /// these same manifests, so a second, hand-typed copy of a tag number
-    /// cannot exist to drift. Catch one being reintroduced.
+    /// No platform source reads a module's param tags: a host-provider
+    /// module's params reach its provider as words of its argument, by name.
+    /// Catch a tag constant being introduced there.
     #[test]
     fn no_platform_source_hand_writes_a_param_tag() {
         let root = repo_root().join("src/platform");
@@ -7984,9 +8146,9 @@ store_subscriptions = 1
         }
         assert!(
             offenders.is_empty(),
-            "hand-written parameter tag constant(s) in src/platform — take the \
-             value from `abi::platform::native`, which `fluxor abi-regen` \
-             generates from the manifests:\n{}",
+            "parameter tag constant(s) in src/platform — a host-provider \
+             module's params reach its provider as its argument (`provider_args` \
+             words), never by tag:\n{}",
             offenders.join("\n"),
         );
     }
@@ -8181,17 +8343,17 @@ store_subscriptions = 1
         );
     }
 
-    /// A native module's `[[params]]` are its schema, checked at load.
+    /// A host-provider module's `[[params]]` are its schema, checked at load.
     #[test]
-    fn a_native_module_binds_its_facts_to_its_own_params() {
+    fn a_host_provider_module_binds_its_facts_to_its_own_params() {
         let native = |fact: &str| {
             Manifest::from_toml_str_for_target(
                 &format!(
-                    "{}\n[[params]]\nname = \"interval_ms\"\ntag = 10\ntype = \"u32\"\n\
-                     default = 5000\n",
+                    "{}\n{HOST_PROVIDER}\n[[params]]\nname = \"interval_ms\"\ntag = 10\n\
+                     type = \"u32\"\ndefault = 5000\n",
                     sensor_manifest(fact).replacen(
                         "version = \"0.1.0\"\n",
-                        "version = \"0.1.0\"\nbuiltin = true\n",
+                        "version = \"0.1.0\"\nhardware_targets = [\"linux\"]\n",
                         1
                     )
                 ),

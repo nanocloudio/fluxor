@@ -18,7 +18,7 @@
 //! The `platform_init/arm/disarm` entry points are called by the HAL
 //! implementations and by the ISR vectors in the platform files.
 //!
-//! On the Linux and WASM hosts the guard hooks are inert, so an overrun is
+//! On a process host and on wasm the guard hooks are inert, so an overrun is
 //! not observed at all. The forced-return trampoline that rewrites a stacked
 //! PC belongs to the memory-protection fault path, not to this timer.
 
@@ -349,7 +349,7 @@ pub const BURST_MULTIPLIER: u32 = 8;
 
 /// Maximum cores the step-guard state arrays size for. Matches
 /// `scheduler::MAX_DOMAINS` (4); on single-core platforms (RP /
-/// Linux / WASM) only index 0 is used. Every step-guard atomic is
+/// a process host / wasm) only index 0 is used. Every step-guard atomic is
 /// indexed by `hal::core_id()` so two cores arming their own steps
 /// in parallel cannot clobber each other's guarded-module / timeout
 /// / MPU-fault state.
@@ -416,10 +416,9 @@ pub fn begin_step() {
 }
 
 /// The kernel held this core for `us` microseconds inside the running step.
-/// Called by the platform, on the core, where it moves the step's deadline
-/// past the same time.
+/// Kept by [`kernel_time`].
 #[inline]
-pub fn exclude(us: u32) {
+fn exclude(us: u32) {
     let slot = &EXCLUDED_US[cur_core()];
     slot.store(
         slot.load(Ordering::Relaxed).saturating_add(us),
@@ -440,6 +439,60 @@ pub fn excluded_us() -> u32 {
 #[inline]
 pub const fn charged(elapsed_us: u64, excluded_us: u32) -> u64 {
     elapsed_us.saturating_sub(excluded_us as u64)
+}
+
+/// How deep in [`kernel_time`] each core is, and when its outermost hold
+/// began.
+static HOLD_DEPTH: [crate::arch::atomic::AtomicU32; MAX_STEP_GUARD_CORES] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_STEP_GUARD_CORES];
+static HOLD_FROM: [AtomicU64; MAX_STEP_GUARD_CORES] =
+    [const { AtomicU64::new(0) }; MAX_STEP_GUARD_CORES];
+
+/// The kernel holds this core, inside whatever step it is running, until
+/// the returned token drops: a wait for another core or for a quiesce, a
+/// call served for another core, a flash operation. The one way kernel time
+/// is kept off a step.
+///
+/// The outermost hold stops the guard as it begins, so a deadline that comes
+/// due while the kernel holds the core is never taken as the step's timeout,
+/// whether interrupts are masked meanwhile or not; when it ends the deadline
+/// moves past the hold and the time is left out of what the step is charged.
+/// A hold inside another is part of it. A deadline the step had passed before
+/// the hold began is still its timeout.
+#[must_use = "the kernel holds the core until the token drops"]
+pub fn kernel_time() -> KernelTime {
+    let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
+    let core = cur_core();
+    let depth = HOLD_DEPTH[core].load(Ordering::Relaxed);
+    HOLD_DEPTH[core].store(depth + 1, Ordering::Relaxed);
+    if depth == 0 {
+        HOLD_FROM[core].store(hal::now_micros(), Ordering::Relaxed);
+        hal::step_guard_pause();
+    }
+    KernelTime {
+        _core_local: core::marker::PhantomData,
+    }
+}
+
+/// A hold from [`kernel_time`]. It ends on the core it began on.
+pub struct KernelTime {
+    _core_local: core::marker::PhantomData<*const ()>,
+}
+
+impl Drop for KernelTime {
+    fn drop(&mut self) {
+        let _masked = crate::kernel::sys::guard::KernelGuard::acquire();
+        let core = cur_core();
+        let depth = HOLD_DEPTH[core].load(Ordering::Relaxed).saturating_sub(1);
+        HOLD_DEPTH[core].store(depth, Ordering::Relaxed);
+        if depth != 0 {
+            return;
+        }
+        let held = hal::now_micros().saturating_sub(HOLD_FROM[core].load(Ordering::Relaxed));
+        let held = u32::try_from(held).unwrap_or(u32::MAX);
+        exclude(held);
+        hal::step_guard_resume(held);
+    }
 }
 
 #[inline(always)]

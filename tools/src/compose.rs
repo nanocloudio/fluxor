@@ -102,7 +102,7 @@ pub struct NodeCapacity {
 /// disagree.
 ///
 /// `linux` and `pi5`/`bcm2712` share one arm but not their figures: each is
-/// read from its own kernel profile (`profile_linux`, `profile_bcm2712`).
+/// read from its own kernel profile (`profile_process`, `profile_bcm2712`).
 /// `max_owners` is the kernel's owner-slot range, one on every kernel; the
 /// table a node actually holds is its boot plan's
 /// `owners` ceiling (the node owner's slot, its resident workloads and the owner
@@ -1696,7 +1696,7 @@ mod tests {
             );
         }
         for profile in [
-            "profile_linux",
+            "profile_process",
             "profile_bcm2712",
             "profile_uefi",
             "profile_wasm",
@@ -1798,9 +1798,9 @@ mod tests {
         // Module slots, per kernel profile, for every target that names it.
         assert_eq!(
             kernel_max_modules("linux") as u64,
-            k("profile_linux", "MAX_MODULES", "linux")
+            k("profile_process", "MAX_MODULES", "linux")
         );
-        for t in ["pi5", "bcm2712", "cm5"] {
+        for t in ["pi5", "bcm2712"] {
             assert_eq!(
                 kernel_max_modules(t) as u64,
                 k("profile_bcm2712", "MAX_MODULES", t)
@@ -1877,14 +1877,14 @@ mod tests {
 
         // The composer's node capacity rows.
         for (target, profile) in [
-            ("linux", "profile_linux"),
+            ("linux", "profile_process"),
             ("pi5", "profile_bcm2712"),
             ("bcm2712", "profile_bcm2712"),
         ] {
             let cap = capacity_for_profile(target).expect(target);
             assert_eq!(cap.max_owners as u64, extract(&owner, "MAX_OWNERS"));
             assert_eq!(cap.max_modules as u64, k(profile, "MAX_MODULES", target));
-            let toml = if profile == "profile_linux" {
+            let toml = if profile == "profile_process" {
                 "targets/host/linux.toml"
             } else {
                 "targets/silicon/bcm2712.toml"

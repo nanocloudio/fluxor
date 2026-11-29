@@ -1,10 +1,9 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
+
+# One host file as a byte stream on `stream`, read through the node's `fs`
+# provider (on a Linux node, the host's own filesystem). Done at end of
+# file, on a read error, and when the file cannot be opened (reported).
 
 [[ports]]
 name = "stream"
@@ -14,10 +13,12 @@ required = true
 
 [[params]]
 name = "path"
-tag = 10
-type = "str"
 required = true
+
+[[resources]]
+requires_contract = "fs"
+access = "read"
 
 # Module-scope observability — exempt.
 [observability]
-exempt = "host-side dev/test provider — runs on the build host, observed via host tooling, not part of the on-silicon data path"
+exempt = "host-side dev/test source — runs on the build host, observed via host tooling, not part of the on-silicon data path"

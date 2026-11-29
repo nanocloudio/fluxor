@@ -122,7 +122,13 @@ pub fn seed_entropy(firmware: &[u8]) -> (bool, bool) {
     sources
 }
 
+/// A draw from the pool. Its sources answer at boot or not at all, so a pool
+/// they did not seed then never will be: that is the source's failure
+/// (`ERROR`), not a wait (`EAGAIN`).
 fn csprng_fill(buf: &mut [u8]) -> i32 {
+    if !POOL.seeded() {
+        return crate::kernel::sys::errno::ERROR;
+    }
     POOL.fill(buf, &rndr().unwrap_or(0).to_le_bytes())
 }
 
@@ -182,6 +188,7 @@ pub static HAL_OPS: HalOps = HalOps {
     smp: Some(&super::entry::SMP),
     protection: None,
     metal_device: Some(&super::metal_device::METAL_DEVICE),
+    host_provider: None,
 };
 
 /// The step guard, advisory on the generic timer. This runtime runs no
@@ -191,7 +198,8 @@ static GUARD: Guard = Guard {
     step_arm: crate::arch::aarch64::guard::step_arm,
     step_disarm: crate::arch::aarch64::guard::step_disarm,
     step_post_check: crate::arch::aarch64::guard::step_post_check,
-    step_defer: crate::arch::aarch64::guard::step_defer,
+    step_pause: crate::arch::aarch64::guard::step_pause,
+    step_resume: crate::arch::aarch64::guard::step_resume,
     timer_init: || {},
     timer_start: |_| {},
     timer_stop: || {},

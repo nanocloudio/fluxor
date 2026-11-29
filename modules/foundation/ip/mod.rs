@@ -2972,14 +2972,20 @@ unsafe fn addr_evt_refused(s: &mut IpState, addr16: &[u8; 16], op: u8, reason: u
 }
 
 /// Mint an emission token: CSPRNG bytes mixed with the boot incarnation,
-/// so it is fresh per install and unmatchable across boots. `None` when
-/// either source is unavailable — an install then fails closed.
-unsafe fn mint_token(s: &IpState) -> Option<[u8; 16]> {
+/// so it is fresh per install and unmatchable across boots. `Err(EAGAIN)`
+/// while either source is still being seeded (the install waits); any other
+/// error when a source failed (the install fails closed).
+unsafe fn mint_token(s: &IpState) -> Result<[u8; 16], i32> {
+    const EAGAIN: i32 = abi::kernel_abi::errno::EAGAIN;
     let sys = &*s.syscalls;
     let mut t = [0u8; 16];
-    if dev_csprng_fill(sys, t.as_mut_ptr(), 16) < 0 {
+    let rc = dev_csprng_fill(sys, t.as_mut_ptr(), 16);
+    if rc == EAGAIN {
+        return Err(EAGAIN);
+    }
+    if rc < 0 {
         log_info(s, b"[ip] token: no entropy");
-        return None;
+        return Err(rc);
     }
     let Some(inc) = dev_boot_incarnation(sys) else {
         let mut probe = [0u8; 16];
@@ -2991,13 +2997,16 @@ unsafe fn mint_token(s: &IpState) -> Option<[u8; 16]> {
             core::ptr::null_mut(),
             0,
         );
+        if rc == EAGAIN {
+            return Err(EAGAIN);
+        }
         let mut line = *b"[ip] token: no boot incarnation rc=-000";
         let e = rc.unsigned_abs();
         line[36] = b'0' + ((e / 100) % 10) as u8;
         line[37] = b'0' + ((e / 10) % 10) as u8;
         line[38] = b'0' + (e % 10) as u8;
         log_info(s, &line);
-        return None;
+        return Err(abi::kernel_abi::errno::ERROR);
     };
     let mut i = 0;
     while i < 16 {
@@ -3005,9 +3014,9 @@ unsafe fn mint_token(s: &IpState) -> Option<[u8; 16]> {
         i += 1;
     }
     if t == [0u8; 16] {
-        return None;
+        return Err(abi::kernel_abi::errno::ERROR);
     }
-    Some(t)
+    Ok(t)
 }
 
 /// `ADDR_ARM` / `ADDR_FENCE`: the slot the token names, or the refusal.
@@ -3677,8 +3686,17 @@ unsafe fn mint_trace(s: &mut IpState, idx: usize, span: bool) {
         // accept is never mistaken for an unspanned slot.
         s.tcp_conns[idx].span_start_us = if now == 0 { 1 } else { now };
     }
-    dev_csprng_fill(sys, s.tcp_conns[idx].trace_id.as_mut_ptr(), 16);
-    dev_csprng_fill(sys, s.tcp_conns[idx].span_id.as_mut_ptr(), 8);
+    // Ids the pool cannot give: no trace context and no span (an all-zero
+    // trace id is "none" to every consumer).
+    if dev_csprng_fill(sys, s.tcp_conns[idx].trace_id.as_mut_ptr(), 16) < 0
+        || dev_csprng_fill(sys, s.tcp_conns[idx].span_id.as_mut_ptr(), 8) < 0
+    {
+        s.tcp_conns[idx].trace_id = [0; 16];
+        s.tcp_conns[idx].span_id = [0; 8];
+        s.tcp_conns[idx].span_start_us = 0;
+        s.tcp_conns[idx].sampled_flags = 0;
+        return;
+    }
     let trace_id = s.tcp_conns[idx].trace_id;
     s.tcp_conns[idx].sampled_flags = ingress_sample_decision(s.sample_permille, &trace_id);
 }
@@ -4532,9 +4550,12 @@ unsafe fn ensure_isn_secret(s: &mut IpState) -> bool {
         return true;
     }
     let sys = &*s.syscalls;
-    if dev_csprng_fill(sys, s.isn_secret.as_mut_ptr(), 16) < 0 {
+    let rc = dev_csprng_fill(sys, s.isn_secret.as_mut_ptr(), 16);
+    if rc < 0 {
         s.drops.entropy_unavailable = s.drops.entropy_unavailable.wrapping_add(1);
-        if !s.entropy_warned {
+        // `EAGAIN` is the pool still being seeded: a wait, not a failure,
+        // so it is neither logged nor latched.
+        if rc != abi::kernel_abi::errno::EAGAIN && !s.entropy_warned {
             s.entropy_warned = true;
             log_error(s, b"[ip] no entropy: tcp opens refused");
         }
@@ -9429,10 +9450,14 @@ unsafe fn apply_static_address(s: &mut IpState) {
 /// Arm the retransmission of the message just sent: due `retx_wait_ms`
 /// from now, randomised (RFC 2131 §4.1); the next wait doubles.
 unsafe fn dhcp_arm_retx(s: &mut IpState, now: u64) {
-    let mut r = [128u8; 1];
+    let mut r = [0u8; 1];
     // No randomness leaves the wait as it is: still on time.
-    let _ = dev_csprng_fill(&*s.syscalls, r.as_mut_ptr(), 1);
-    s.dhcp.retx_at_ms = now + dhcp::jittered(s.dhcp.retx_wait_ms, r[0]) as u64;
+    let wait = if dev_csprng_fill(&*s.syscalls, r.as_mut_ptr(), 1) >= 0 {
+        dhcp::jittered(s.dhcp.retx_wait_ms, r[0])
+    } else {
+        s.dhcp.retx_wait_ms
+    };
+    s.dhcp.retx_at_ms = now + wait as u64;
     s.dhcp.retx_wait_ms = dhcp::next_wait(s.dhcp.retx_wait_ms);
 }
 
@@ -9456,7 +9481,13 @@ unsafe fn step_dhcp(s: &mut IpState) {
             if s.dhcp.xid == 0 {
                 let sys = &*s.syscalls;
                 let mut xid_bytes = [0u8; 4];
-                if dev_csprng_fill(sys, xid_bytes.as_mut_ptr(), 4) < 0 {
+                let rc = dev_csprng_fill(sys, xid_bytes.as_mut_ptr(), 4);
+                if rc == abi::kernel_abi::errno::EAGAIN {
+                    // The kernel's pool is still being seeded: discover on
+                    // a later step, with an XID drawn from it.
+                    return;
+                }
+                if rc < 0 {
                     // Fall back to a step-count derivation if the CSPRNG is
                     // unavailable — better than 0 (which parse_dhcp_reply
                     // rejects) and better than reusing the boot constant.
@@ -10589,8 +10620,8 @@ unsafe fn addr_ctl_add(
     addr16: *const u8,
     prefix_len: u8,
     (owner_tag, owner_gen): (u16, u32),
-    flags: u8,
-    segment: u16,
+    (flags, segment): (u8, u16),
+    token: Option<[u8; 16]>,
 ) {
     let mut a16 = [0u8; 16];
     core::ptr::copy_nonoverlapping(addr16, a16.as_mut_ptr(), 16);
@@ -10613,7 +10644,14 @@ unsafe fn addr_ctl_add(
         }
     }
     if flags & netid::install::FAMILY6 != 0 {
-        addr_ctl_add6(s, &a16, prefix_len, (owner_tag, owner_gen), flags, segment);
+        addr_ctl_add6(
+            s,
+            &a16,
+            prefix_len,
+            (owner_tag, owner_gen),
+            (flags, segment),
+            token,
+        );
         return;
     }
     let ipv4 = u32::from_be_bytes([*addr16, *addr16.add(1), *addr16.add(2), *addr16.add(3)]);
@@ -10631,7 +10669,7 @@ unsafe fn addr_ctl_add(
         if !s.local_addrs[i].is_active() {
             // A token first: an install with no token would be one nobody
             // could ever fence, so it is refused rather than made.
-            let Some(token) = mint_token(s) else {
+            let Some(token) = token else {
                 log_info(s, b"[ip] addr_ctl add: no entropy for a token");
                 addr_evt_refused(s, &a16, IP_ADDR_ADD, netid::refusal::NO_ENTROPY);
                 return;
@@ -10682,8 +10720,8 @@ unsafe fn addr_ctl_add6(
     a16: &[u8; 16],
     prefix_len: u8,
     (owner_tag, owner_gen): (u16, u32),
-    flags: u8,
-    segment: u16,
+    (flags, segment): (u8, u16),
+    token: Option<[u8; 16]>,
 ) {
     if !v6t::V6T
         || ipv6::is_multicast(a16)
@@ -10698,7 +10736,7 @@ unsafe fn addr_ctl_add6(
         addr_ctl_readd(s, slot, a16, prefix_len, (owner_tag, owner_gen), segment);
         return;
     }
-    let Some(token) = mint_token(s) else {
+    let Some(token) = token else {
         log_info(s, b"[ip] addr_ctl add: no entropy for a token");
         addr_evt_refused(s, a16, IP_ADDR_ADD, netid::refusal::NO_ENTROPY);
         return;
@@ -10922,6 +10960,18 @@ unsafe fn service_addr_ctl(s: &mut IpState) {
     // waits for the next tick (the port is low-rate control, not data).
     let mut count = 0;
     while count <= MAX_LOCAL_ADDRS {
+        // An install needs its token before its command is taken: while the
+        // kernel's pool or the boot incarnation is still being seeded, the
+        // install stays queued for a later step rather than being refused.
+        let mut head = 0u8;
+        let mut token = None;
+        if (sys.channel_peek)(s.addr_ctl_chan, &mut head, 1) == 1 && head == IP_ADDR_ADD {
+            match mint_token(s) {
+                Ok(t) => token = Some(t),
+                Err(abi::kernel_abi::errno::EAGAIN) => break,
+                Err(_) => {}
+            }
+        }
         let mut frame = [0u8; ADDR_CTL_ACCEPTS_RECORD];
         let (msg_type, plen) =
             net_read_frame(sys, s.addr_ctl_chan, frame.as_mut_ptr(), frame.len());
@@ -10969,8 +11019,8 @@ unsafe fn service_addr_ctl(s: &mut IpState) {
                     buf.as_ptr(),
                     prefix_len,
                     (owner_tag, owner_gen),
-                    flags,
-                    segment,
+                    (flags, segment),
+                    token,
                 );
             }
             IP_OWNER_RESOLVER if plen >= netid::owner_resolver::OWNER => {

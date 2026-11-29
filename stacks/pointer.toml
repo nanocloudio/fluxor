@@ -22,7 +22,7 @@ match = { family = "wasm" }
 modules = [{ name = "pointer", type = "wasm_browser_pointer" }]
 wiring = []
 
-# ── Linux host: an evdev pointer device
+# ── Linux host: an evdev pointer device, read by `fluxor-provider-evdev`
 [[variant]]
 match = { family = "linux" }
 modules = [{ name = "pointer", type = "linux_pointer" }]

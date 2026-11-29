@@ -409,9 +409,9 @@ impl ParamSchema {
         Some(ParamSchema { params, name_map })
     }
 
-    /// Build a schema from a native module's `manifest.toml` `[[params]]`
-    /// section. This lets the same TLV packer used for `.fmod` modules
-    /// produce per-instance params for native modules (which have no
+    /// Build a schema from a host-provider module's `manifest.toml`
+    /// `[[params]]` section. This lets the same TLV packer used for `.fmod` modules
+    /// produce per-instance params for host-provider modules (which have no
     /// `.fmod` to embed schema bytes into). A manifest declaring no params
     /// gives the empty schema.
     pub fn from_manifest(m: &crate::manifest::Manifest) -> Self {
@@ -1666,7 +1666,7 @@ fn pack_voice_inner(
     Ok(pos)
 }
 
-/// The param schema of a resolved module: a native module's from its
+/// The param schema of a resolved module: a host-provider module's from its
 /// manifest's `[[params]]`; a built PIC module's from its `.fmod`
 /// ([`ParamSchema::empty`] when it declares none, so every key a graph sets
 /// is checked either way); `None` for a PIC module with no build at hand
@@ -1675,7 +1675,7 @@ fn pack_voice_inner(
 pub fn param_schema(
     a: &crate::module_resolver::ModuleArtifact,
 ) -> crate::error::Result<Option<ParamSchema>> {
-    if a.is_native() {
+    if a.is_host_provider() {
         return Ok(Some(ParamSchema::from_manifest(&a.manifest)));
     }
     if !a.is_built() {

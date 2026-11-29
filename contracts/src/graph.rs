@@ -64,7 +64,11 @@ const FLAGS_KNOWN: u16 = FLAG_CREATOR_AUTHORITY;
 
 /// Module flag: the module runs in its domain's pre-pass.
 pub const MODULE_FLAG_PRE_PASS: u8 = 0x01;
-const MODULE_FLAGS_KNOWN: u8 = MODULE_FLAG_PRE_PASS;
+/// Module flag: a host provider realises the module, as the implementation
+/// record in its params says (`crate::host_provider`), not code the kernel
+/// loads.
+pub const MODULE_FLAG_HOST_PROVIDER: u8 = 0x02;
+const MODULE_FLAGS_KNOWN: u8 = MODULE_FLAG_PRE_PASS | MODULE_FLAG_HOST_PROVIDER;
 
 /// Edge flag: a write on the edge wakes its consumer.
 pub const EDGE_FLAG_WAKE_ON_WRITE: u8 = 0x01;
@@ -136,6 +140,8 @@ pub struct ModuleRecord<'a> {
     pub name_hash: u32,
     pub domain: u8,
     pub pre_pass: bool,
+    /// A host provider realises the module ([`MODULE_FLAG_HOST_PROVIDER`]).
+    pub host_provider: bool,
     /// The declared step deadline; 0 takes the node's default.
     pub step_deadline_us: u32,
     /// The declared burst deadline; 0 takes the deadline's multiple.
@@ -502,6 +508,7 @@ impl<'a> Iterator for Modules<'a> {
             name_hash: le32(r, 4),
             domain: r[3],
             pre_pass: r[2] & MODULE_FLAG_PRE_PASS != 0,
+            host_provider: r[2] & MODULE_FLAG_HOST_PROVIDER != 0,
             step_deadline_us: le32(r, 8),
             burst_us: le32(r, 12),
             // `decode` refused every byte that names no policy.
@@ -813,7 +820,12 @@ pub fn encode_into(spec: &GraphSpec<'_>, out: &mut [u8]) -> Result<usize, Encode
         let len = MODULE_HEAD_LEN + m.params.len();
         // `check_spec` bounded every record to a u16.
         put16(out, off, len as u16);
-        out[off + 2] = if m.pre_pass { MODULE_FLAG_PRE_PASS } else { 0 };
+        out[off + 2] = if m.pre_pass { MODULE_FLAG_PRE_PASS } else { 0 }
+            | if m.host_provider {
+                MODULE_FLAG_HOST_PROVIDER
+            } else {
+                0
+            };
         out[off + 3] = m.domain;
         put32(out, off + 4, m.name_hash);
         put32(out, off + 8, m.step_deadline_us);

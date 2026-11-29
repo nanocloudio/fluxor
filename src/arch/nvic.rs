@@ -6,9 +6,6 @@
 //! `cargo test`. An off-by-one here writes to a register outside the
 //! architected NVIC block — precisely the failure that deserves a test, and
 //! precisely the test that would never have run had it lived next to the asm.
-//!
-//! Its tests live in `tests/harness/tests/arch_nvic.rs`, per the project's
-//! test-layout policy: production `src/` carries no inline tests.
 
 /// Interrupt Set-Enable Registers, 32 interrupts per register.
 pub const NVIC_ISER: usize = 0xE000_E100;

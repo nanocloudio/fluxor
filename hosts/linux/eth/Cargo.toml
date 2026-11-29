@@ -1,0 +1,24 @@
+[package]
+name              = "fluxor-provider-eth"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Host provider of a Linux frame driver: an AF_PACKET socket or a TAP as Ethernet frame records"
+
+[lib]
+name = "fluxor_provider_eth"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxor-provider-eth"
+path = "src/main.rs"
+
+[dependencies]
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+fluxor-host-lane = { path = "../lane" }
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+libc = "0.2.186"
+
+[lints]
+workspace = true

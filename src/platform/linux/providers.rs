@@ -4,6 +4,7 @@
 
 use crate::abi::fence::{DeviceId, Fence};
 use crate::kernel::module::user_span::UserSpan;
+use crate::platform::linux::state_cell::StateCell;
 
 /// Stable device id for the Linux host's local filesystem. One
 /// logical backing store from Fluxor's point of view, so a single
@@ -67,7 +68,7 @@ fn slot_index(handle: i32) -> usize {
     usize::try_from(handle).unwrap_or(usize::MAX)
 }
 
-static mut LINUX_FILES: [LinuxFileSlot; MAX_OPEN_FILES] = {
+static LINUX_FILES: StateCell<[LinuxFileSlot; MAX_OPEN_FILES]> = StateCell::new("LINUX_FILES", {
     const EMPTY: LinuxFileSlot = LinuxFileSlot {
         fd: -1,
         dir_ptr: 0,
@@ -76,7 +77,22 @@ static mut LINUX_FILES: [LinuxFileSlot; MAX_OPEN_FILES] = {
         owner: crate::kernel::workload::owner::OWNER_NODE,
     };
     [EMPTY; MAX_OPEN_FILES]
-};
+});
+
+/// The open slot `slot` names, if its caller's: what it holds, copied out so
+/// no reference to the table outlives the look.
+fn open_slot(slot: usize) -> Option<(i32, usize)> {
+    let files = LINUX_FILES.lock();
+    files
+        .get(slot)
+        .filter(|f| owned(f))
+        .map(|f| (f.fd, f.dir_ptr))
+}
+
+/// Whether the table has a free slot.
+fn slot_free() -> bool {
+    LINUX_FILES.lock().iter().any(|s| !s.in_use)
+}
 
 /// Whether `slot` is open and its caller's: the opener alone reaches a slot.
 fn owned(slot: &LinuxFileSlot) -> bool {
@@ -87,7 +103,7 @@ fn owned(slot: &LinuxFileSlot) -> bool {
 /// `ENOMEM` with `fd` closed when the table is full.
 unsafe fn claim_file_slot(fd: i32, owner: crate::kernel::workload::owner::OwnerHandle) -> i32 {
     use crate::kernel::sys::errno;
-    let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
+    let mut files = LINUX_FILES.lock();
     let Some(slot_idx) = files.iter().position(|s| !s.in_use) else {
         libc::close(fd);
         return errno::ENOMEM;
@@ -108,7 +124,7 @@ unsafe fn claim_dir_slot(
     owner: crate::kernel::workload::owner::OwnerHandle,
 ) -> i32 {
     use crate::kernel::sys::errno;
-    let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
+    let mut files = LINUX_FILES.lock();
     let Some(slot_idx) = files.iter().position(|s| !s.in_use) else {
         libc::closedir(dir);
         return errno::ENOMEM;
@@ -135,7 +151,7 @@ unsafe fn close_file_slot(slot: &mut LinuxFileSlot) {
 /// # Safety
 /// Single-threaded platform dispatch only.
 pub unsafe fn release_owner_files(owner: crate::kernel::workload::owner::OwnerHandle) {
-    let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
+    let mut files = LINUX_FILES.lock();
     for slot in files.iter_mut().filter(|s| s.in_use && s.owner == owner) {
         if slot.dir_ptr != 0 {
             libc::closedir(slot.dir_ptr as *mut libc::DIR);
@@ -160,8 +176,7 @@ unsafe fn record_slot_fence(slot: usize, fence: Fence) {
     if slot >= MAX_OPEN_FILES {
         return;
     }
-    let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
-    files[slot].last_fence = fence;
+    LINUX_FILES.lock()[slot].last_fence = fence;
 }
 
 /// Read back the fence advertised for `slot`'s most recent
@@ -172,15 +187,11 @@ pub fn slot_fence(handle: i32) -> Option<Fence> {
     if slot >= MAX_OPEN_FILES {
         return None;
     }
-    // SAFETY: `slot` is bounds-checked above; `LINUX_FILES` is a static
-    // array of plain-old-data `OpenFile` entries owned by this module.
-    unsafe {
-        let files = &*core::ptr::addr_of!(LINUX_FILES);
-        if !owned(&files[slot]) {
-            return None;
-        }
-        Some(files[slot].last_fence)
+    let files = LINUX_FILES.lock();
+    if !owned(&files[slot]) {
+        return None;
     }
+    Some(files[slot].last_fence)
 }
 
 /// Maximum FS path length the linux provider accepts. One byte
@@ -329,8 +340,7 @@ pub fn linux_fs_dispatch(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
 /// [`linux_fs_dispatch`]'s body.
 ///
 /// # Safety
-/// Scheduler thread only: touches `static mut` provider state without
-/// synchronization.
+/// Scheduler thread only: raw file system calls on the caller's buffers.
 unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     use crate::abi::contracts::storage::fs as dev_fs;
     use crate::abi::fence as dev_fence;
@@ -391,12 +401,9 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             if arg_len == 0 {
                 return errno::EINVAL;
             }
-            let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
-            let slot_idx = files.iter().position(|s| !s.in_use);
-            let slot_idx = match slot_idx {
-                Some(i) => i,
-                None => return errno::ENOMEM,
-            };
+            if !slot_free() {
+                return errno::ENOMEM;
+            }
 
             let mut path_buf = [0u8; 256];
             if let Err(e) = validate_fs_path(arg, &mut path_buf) {
@@ -428,12 +435,10 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                     // must not initialise a new world after a failed existing-file read.
                     return -*libc::__errno_location();
                 }
-                let _ = slot_idx;
                 // FS handles carry their contract in the tag; the
                 // vtable wrapper strips it on re-entry.
                 return claim_file_slot(fd_raw, owner);
             }
-            let _ = slot_idx;
             claim_file_slot(fd_raw, owner)
         }
         dev_fs::OPEN_CREATE => {
@@ -441,12 +446,9 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             if let Err(e) = validate_fs_path(arg, &mut path_buf) {
                 return e;
             }
-            let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
-            let slot_idx = files.iter().position(|s| !s.in_use);
-            let slot_idx = match slot_idx {
-                Some(i) => i,
-                None => return errno::ENOMEM,
-            };
+            if !slot_free() {
+                return errno::ENOMEM;
+            }
             // O_RDWR|O_CREAT, mode 0600. Distinct opcode from
             // OPEN — callers opt in to the create-on-missing
             // behaviour so OPEN keeps its "loud on missing"
@@ -459,7 +461,6 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             if fd_raw < 0 {
                 return errno::ENODEV;
             }
-            let _ = slot_idx;
             claim_file_slot(fd_raw, owner)
         }
         dev_fs::UNLINK => {
@@ -647,10 +648,9 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::PREALLOCATE => {
             let slot_idx = slot_index(handle);
-            let files = &*core::ptr::addr_of!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
+            let Some((fd, _)) = open_slot(slot_idx) else {
                 return errno::EINVAL;
-            }
+            };
             if arg_len < 4 {
                 return errno::EINVAL;
             }
@@ -658,7 +658,6 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             if capacity == 0 {
                 return errno::EINVAL;
             }
-            let fd = files[slot_idx].fd;
             let mut st = core::mem::zeroed::<libc::stat>();
             if libc::fstat(fd, &mut st) != 0 {
                 return -*libc::__errno_location();
@@ -698,18 +697,13 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::READ => {
             let slot_idx = slot_index(handle);
-            let files = &*core::ptr::addr_of!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
+            let Some((fd, _)) = open_slot(slot_idx) else {
                 return errno::EINVAL;
-            }
+            };
             if data.is_empty() {
                 return errno::EINVAL;
             }
-            let n = libc::read(
-                files[slot_idx].fd,
-                data.as_mut_ptr() as *mut libc::c_void,
-                data.len(),
-            );
+            let n = libc::read(fd, data.as_mut_ptr() as *mut libc::c_void, data.len());
             if n < 0 {
                 errno::ERROR
             } else {
@@ -722,14 +716,12 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::WRITE => {
             let slot_idx = slot_index(handle);
-            let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
+            let Some((fd, _)) = open_slot(slot_idx) else {
                 return errno::EINVAL;
-            }
+            };
             if data.is_empty() {
                 return errno::EINVAL;
             }
-            let fd = files[slot_idx].fd;
             let n = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
             if n < 0 {
                 errno::ERROR
@@ -741,14 +733,13 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::SEEK => {
             let slot_idx = slot_index(handle);
-            let files = &*core::ptr::addr_of!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
+            let Some((fd, _)) = open_slot(slot_idx) else {
                 return errno::EINVAL;
-            }
+            };
             let Some(offset) = dev_fs::seek::parse(arg).and_then(|v| i64::try_from(v).ok()) else {
                 return errno::EINVAL;
             };
-            let pos = libc::lseek(files[slot_idx].fd, offset, libc::SEEK_SET);
+            let pos = libc::lseek(fd, offset, libc::SEEK_SET);
             if pos < 0 {
                 errno::ERROR
             } else {
@@ -761,7 +752,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::CLOSE => {
             let slot_idx = slot_index(handle);
-            let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
+            let mut files = LINUX_FILES.lock();
             if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
                 // The fs contract's CLOSE answers 0 or EBADF.
                 return -9; // EBADF
@@ -781,15 +772,14 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::STAT => {
             let slot_idx = slot_index(handle);
-            let files = &*core::ptr::addr_of!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
+            let Some((fd, _)) = open_slot(slot_idx) else {
                 return errno::EINVAL;
-            }
+            };
             if arg_len != dev_fs::stat::LEN {
                 return errno::EINVAL;
             }
             let mut stat: libc::stat = core::mem::zeroed();
-            let ret = libc::fstat(files[slot_idx].fd, &mut stat);
+            let ret = libc::fstat(fd, &mut stat);
             if ret < 0 {
                 return errno::ERROR;
             }
@@ -805,11 +795,10 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::FSYNC => {
             let slot_idx = slot_index(handle);
-            let files = &*core::ptr::addr_of!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
+            let Some((fd, _)) = open_slot(slot_idx) else {
                 return errno::EINVAL;
-            }
-            let ret = libc::fsync(files[slot_idx].fd);
+            };
+            let ret = libc::fsync(fd);
             if ret < 0 {
                 errno::ERROR
             } else {
@@ -832,31 +821,24 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             if let Err(e) = validate_fs_path(arg, &mut path_buf) {
                 return e;
             }
-            let files = &mut *core::ptr::addr_of_mut!(LINUX_FILES);
-            let slot_idx = match files.iter().position(|s| !s.in_use) {
-                Some(i) => i,
-                None => return errno::ENOMEM,
-            };
+            if !slot_free() {
+                return errno::ENOMEM;
+            }
             let dir = libc::opendir(path_buf.as_ptr() as *const libc::c_char);
             if dir.is_null() {
                 return errno::ENODEV;
             }
-            let _ = slot_idx;
             claim_dir_slot(dir, owner)
         }
         dev_fs::READDIR => {
             let slot_idx = slot_index(handle);
-            let files = &*core::ptr::addr_of!(LINUX_FILES);
-            if slot_idx >= MAX_OPEN_FILES
-                || !owned(&files[slot_idx])
-                || files[slot_idx].dir_ptr == 0
-            {
+            let Some((_, dir_ptr)) = open_slot(slot_idx).filter(|&(_, d)| d != 0) else {
                 return errno::EINVAL;
-            }
+            };
             if data.len() < 2 {
                 return errno::EINVAL;
             }
-            let dir = files[slot_idx].dir_ptr as *mut libc::DIR;
+            let dir = dir_ptr as *mut libc::DIR;
 
             // Reserve 2 bytes for the count header.
             let mut out_pos: usize = 2;
@@ -970,17 +952,20 @@ struct LinuxProcSlot {
     owner: crate::kernel::workload::owner::OwnerHandle,
 }
 
-static mut LINUX_PROCS: [LinuxProcSlot; MAX_PROCS] = [const {
-    LinuxProcSlot {
-        exec: None,
-        in_use: false,
-        deadline: None,
-        staged: [0; crate::platform::linux::proc_executor::READ_CHUNK],
-        staged_len: 0,
-        staged_off: 0,
-        owner: crate::kernel::workload::owner::OWNER_NODE,
-    }
-}; MAX_PROCS];
+static LINUX_PROCS: StateCell<[LinuxProcSlot; MAX_PROCS]> = StateCell::new(
+    "LINUX_PROCS",
+    [const {
+        LinuxProcSlot {
+            exec: None,
+            in_use: false,
+            deadline: None,
+            staged: [0; crate::platform::linux::proc_executor::READ_CHUNK],
+            staged_len: 0,
+            staged_off: 0,
+            owner: crate::kernel::workload::owner::OWNER_NODE,
+        }
+    }; MAX_PROCS],
+);
 
 /// Whether `slot` is a live child of the calling owner's: the spawner alone
 /// reaches it.
@@ -1014,21 +999,21 @@ fn close_proc_slot(procs: &mut [LinuxProcSlot; MAX_PROCS], idx: usize, grace: st
 /// # Safety
 /// Single-threaded platform dispatch only.
 pub unsafe fn release_owner_procs(owner: crate::kernel::workload::owner::OwnerHandle) {
-    let procs = &mut *core::ptr::addr_of_mut!(LINUX_PROCS);
+    let mut procs = LINUX_PROCS.lock();
     for idx in 0..MAX_PROCS {
         if procs[idx].in_use && procs[idx].owner == owner {
-            close_proc_slot(procs, idx, std::time::Duration::from_millis(100));
+            close_proc_slot(&mut procs, idx, std::time::Duration::from_millis(100));
         }
     }
 }
 
 /// The node's command grant — WHAT `PROC_SPAWN` may run and how, configured
-/// for the runtime by the operator at launch: `FLUXOR_PROC_ALLOW` (the
-/// executables, separated by `,`, `:` or spaces; unset = none, so nothing
-/// runs), `FLUXOR_PROC_ROOT` (the working directory; unset = the runtime's
-/// own), `FLUXOR_PROC_ENV` (the environment names passed through; unset =
-/// `PATH HOME USER LANG LC_ALL TERM`) and `FLUXOR_PROC_TIMEOUT_MS` (unset =
-/// 120000). The allowlist is accident-prevention, NOT confinement (any tool
+/// for the runtime at launch: `--proc-allow` (the executables,
+/// comma-separated; none given, nothing runs — a package launch passes its
+/// `[host_process] allow` declaration and nothing else), `--proc-root`
+/// (the working directory; the runtime's own when absent), `--proc-env` (the
+/// environment names passed through; `PATH HOME USER LANG LC_ALL TERM` when
+/// absent) and `--proc-timeout-ms` (120000 when absent). The allowlist is accident-prevention, NOT confinement (any tool
 /// is RCE-equivalent — the node is the boundary); `root`/`env`/`timeout` are
 /// hygiene + blast-radius bounds.
 struct ProcGrant {
@@ -1041,12 +1026,7 @@ struct ProcGrant {
 fn proc_grant() -> &'static ProcGrant {
     static GRANT: std::sync::OnceLock<ProcGrant> = std::sync::OnceLock::new();
     GRANT.get_or_init(|| {
-        let split = |v: String| {
-            v.split([',', ' ', ':'])
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect::<std::vec::Vec<_>>()
-        };
+        let f = super::flags::get();
         let default_env = || {
             ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM"]
                 .iter()
@@ -1054,21 +1034,10 @@ fn proc_grant() -> &'static ProcGrant {
                 .collect::<std::vec::Vec<_>>()
         };
         ProcGrant {
-            root: std::env::var("FLUXOR_PROC_ROOT")
-                .ok()
-                .map(std::path::PathBuf::from),
-            allow: std::env::var("FLUXOR_PROC_ALLOW")
-                .ok()
-                .map(split)
-                .unwrap_or_default(),
-            env_allow: std::env::var("FLUXOR_PROC_ENV")
-                .ok()
-                .map(split)
-                .unwrap_or_else(default_env),
-            timeout_ms: std::env::var("FLUXOR_PROC_TIMEOUT_MS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(120_000),
+            root: f.proc_root.clone(),
+            allow: f.proc_allow.clone(),
+            env_allow: f.proc_env.clone().unwrap_or_else(default_env),
+            timeout_ms: f.proc_timeout_ms.unwrap_or(120_000),
         }
     })
 }
@@ -1081,9 +1050,7 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
     use crate::kernel::workload::extbridge::OverloadPolicy;
     use crate::platform::linux::proc_executor::{ProcExecutor, SpawnPolicy};
 
-    // SAFETY: provider dispatch runs on the scheduler thread, the only
-    // thread touching the process-slot table.
-    let procs = unsafe { &mut *core::ptr::addr_of_mut!(LINUX_PROCS) };
+    let mut procs = LINUX_PROCS.lock();
     match opcode {
         PROC_SPAWN => {
             let line = data.as_slice();
@@ -1198,7 +1165,7 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
         PROC_CLOSE => {
             let slot = usize::try_from(handle).unwrap_or(usize::MAX);
             if slot < MAX_PROCS && proc_owned(&procs[slot]) {
-                close_proc_slot(procs, slot, std::time::Duration::from_millis(100));
+                close_proc_slot(&mut procs, slot, std::time::Duration::from_millis(100));
             }
             0
         }

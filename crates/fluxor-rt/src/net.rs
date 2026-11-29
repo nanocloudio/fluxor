@@ -121,7 +121,9 @@ pub unsafe fn net_read_frame_sized(
 }
 
 /// Fill buffer with cryptographically secure random bytes.
-/// Returns 0 on success, negative errno on failure.
+/// Returns 0 on success, `EAGAIN` while the kernel's pool is still being
+/// seeded (nothing is written; ask again on a later step), another negative
+/// errno when the entropy source failed.
 #[inline(always)]
 pub unsafe fn dev_csprng_fill(sys: &SyscallTable, buf: *mut u8, len: usize) -> i32 {
     (sys.provider_call)(

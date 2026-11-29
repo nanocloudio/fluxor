@@ -859,11 +859,15 @@ pub unsafe extern "C" fn module_new(
     }
     if s.table_len > 0 {
         let mut seed = [0u8; 4];
+        // The flow table's hash seed: one an attacker could predict lets
+        // them aim collisions at a bucket, so without the pool's bytes the
+        // module refuses to construct.
         // SAFETY: a 4-byte buffer of ours.
-        if unsafe { dev_csprng_fill(sys, seed.as_mut_ptr(), 4) } < 0 {
-            // SAFETY: as above.
-            let t = unsafe { dev_millis(sys) } as u32;
-            seed = (t ^ 0x9e37_79b9).to_le_bytes();
+        if unsafe { dev_csprng_fill(sys, seed.as_mut_ptr(), 4) } != 0 {
+            let msg = b"[pkt_filter] refusing to construct: no entropy for the flow-table seed";
+            // SAFETY: a static message.
+            unsafe { dev_log(sys, 1, msg.as_ptr(), msg.len()) };
+            return -1;
         }
         s.seed = u32::from_le_bytes(seed);
         // SAFETY: the heap is this module's, sized by its manifest arena

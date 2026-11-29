@@ -239,6 +239,16 @@ returns, which would also stop USB.
   The next boot reports it (`[boot] the previous boot wedged instantiating
   module N`), which no log can: a wedge before the domain loop never services USB.
 - Deliberate reboots disarm it first.
+- On rp2350, where core 0 feeds it only while core 1 also passes, each core
+  keeps a record in RAM of the last point of its loop it reached (a module
+  step, a wait, a park, a spin for the lock between the cores, a call handed
+  to core 0, an XIP detach), what the point names and when
+  (`rp/trail.rs`). Core 0 logs both records once it has gone a second
+  without feeding for core 1's sake (`[trail] core 1 is not passing: …`).
+  The boot that finds the watchdog's reset copies them into the power
+  manager's scratch registers before it enters BOOTSEL, and the next boot
+  logs them (`[trail] the wedged boot: …`): the core whose last mark is
+  seconds older than the other's is the one that stopped.
 
 On bcm2712, each core's kernel stack sits above an unmapped 4 KiB guard page.
 An overrun faults there, and core 0 reports `[fault] core=N

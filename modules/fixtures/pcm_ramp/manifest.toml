@@ -1,0 +1,14 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+
+# Writes one second of interleaved stereo signed 16-bit PCM at 48 kHz to
+# `audio`, as fast as the channel takes it: frame n is the sample
+# `n & 0x7fff` on both channels. A test reads what an audio sink made of it.
+
+[[ports]]
+name = "audio"
+direction = "output"
+content_type = "AudioSample"
+
+[observability]
+exempt = "audio sink fixture; a test reads the file the sink writes"

@@ -17,6 +17,8 @@
 //! | 10   | `write_kernel`  | writes kernel RAM just below its own memory → abort       |
 //! | 11   | `device_window` | reads its device window's first register and logs it,    |
 //! |      |                 | then reads the byte just past the window → abort          |
+//! | 12   | `kernel_text`   | runs ungated (privileged) and writes the kernel's        |
+//! |      |                 | RAM-resident syscall entry → the node faults               |
 //!
 //! It is an ordinary SDK module: it reaches the kernel through the
 //! `SyscallTable` it was given, which for a gated module is the gateway's —
@@ -313,6 +315,16 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let past = (s.window_base as usize + s.window_size as usize) as *const u32;
                 s.sink = core::ptr::read_volatile(past) as u64;
                 StepReturn::error(-131) // read a register beside its window → breach
+            }
+            // Ungated, so privileged and handed the kernel's own table: write
+            // the RAM-resident syscall entry the table names, rewriting the
+            // word it already holds. The kernel's read-only RAM region must
+            // fault the write; returning means it was writable.
+            12 => {
+                let entry = (((*s.syscalls).provider_call as usize) & !1) as *mut u32;
+                let word = core::ptr::read_volatile(entry);
+                core::ptr::write_volatile(entry, word);
+                StepReturn::error(-126) // wrote the kernel's code → breach
             }
             _ => StepReturn::Continue,
         }

@@ -159,7 +159,7 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
             fault::apply_posted(sched, modules);
             fault::retire_isr_lines();
             // The primary-core calls other cores are waiting on.
-            #[cfg(all(feature = "smp", target_os = "none"))]
+            #[cfg(all(feature = "smp", not(fluxor_process)))]
             crate::kernel::exec::domains::serve_primary_calls();
         }
         if sched.domains[domain].exec_mode.is_interrupt() {
@@ -405,11 +405,9 @@ pub fn run(domain: usize, kind: PassKind<'_>) -> PassResult {
     }
     crate::kernel::ipc::lend::pump();
     let limit = u64::from(sched.domains[domain].budget_limit_us);
-    if limit > 0 {
-        crate::kernel::mem::arena::zero_in_slack(
-            limit.saturating_sub(sched.domains[domain].budget_consumed_us),
-        );
-    }
+    crate::kernel::mem::arena::zero_in_slack(
+        limit.saturating_sub(sched.domains[domain].budget_consumed_us),
+    );
 
     // ── 7. Deadline merge, bounded by the domain's armed timers ───────────
     let deadline_us = settle_deadline(domain, merge.finish(&bounds), bounds.floor_us);
@@ -514,7 +512,7 @@ fn step_graph(
         // the pre-pass slot's refill hooks.
         let refilled = e.slot == 0
             && step_domain_pipeline_refill(modules, sched, domain, &mut cx.active_count);
-        if !last_burst && !refilled && !forced_pass_pending(tick_pass) {
+        if !last_burst && !refilled {
             break;
         }
     }
@@ -526,15 +524,13 @@ fn step_graph(
     )
 }
 
-/// Has `domain` consumed more than its budget in the current pass? A limit
-/// of 0 disables the check.
+/// Has `domain` consumed more than its budget in the current pass?
 #[inline]
 pub(crate) fn domain_budget_exhausted(sched: &SchedulerState, domain_id: usize) -> bool {
     let Some(ds) = sched.domains.get(domain_id) else {
         return false;
     };
-    let limit = u64::from(ds.budget_limit_us);
-    limit != 0 && ds.budget_consumed_us > limit
+    ds.budget_consumed_us > u64::from(ds.budget_limit_us)
 }
 
 /// Multiplier above the per-domain budget at which the pass breaks rather
@@ -562,9 +558,6 @@ pub(crate) fn domain_budget_admits_repass(
         return true;
     };
     let limit = u64::from(ds.budget_limit_us);
-    if limit == 0 {
-        return true;
-    }
     let last_pass = ds.budget_consumed_us.saturating_sub(pass_start_us);
     ds.budget_consumed_us.saturating_add(last_pass) <= limit
 }
@@ -574,8 +567,8 @@ pub(crate) fn domain_budget_hard_overrun(sched: &SchedulerState, domain_id: usiz
     let Some(ds) = sched.domains.get(domain_id) else {
         return false;
     };
-    let limit = u64::from(ds.budget_limit_us);
-    limit != 0 && ds.budget_consumed_us > limit.saturating_mul(BUDGET_HARD_BREAK_MULTIPLIER)
+    ds.budget_consumed_us
+        > u64::from(ds.budget_limit_us).saturating_mul(BUDGET_HARD_BREAK_MULTIPLIER)
 }
 
 /// Count a budget overrun and log `MON_BUDGET_OVERRUN`, naming the three
@@ -675,15 +668,6 @@ pub fn domain_budget_us_consumed(domain_id: usize) -> u64 {
         .map_or(0, |d| d.budget_consumed_us)
 }
 
-/// Test-facing setter: a domain's budget limit without `prepare_graph`;
-/// `0` disables it.
-pub fn set_domain_budget_us_limit(domain_id: usize, limit_us: u32) {
-    // SAFETY: scheduler-thread mutation.
-    if let Some(d) = unsafe { (*core::ptr::addr_of_mut!(SCHED)).domains.get_mut(domain_id) } {
-        d.budget_limit_us = limit_us;
-    }
-}
-
 /// Whether a module of `domain_id` reported useful work during the current
 /// graph's walk (the pacer's work signal).
 pub fn domain_pacer_work_pending(domain_id: usize) -> bool {
@@ -694,18 +678,6 @@ pub fn domain_pacer_work_pending(domain_id: usize) -> bool {
             .get(domain_id.min(MAX_DOMAINS - 1))
     }
     .is_some_and(|d| d.pacer_work.load(Ordering::Relaxed))
-}
-
-/// Test-only: clear the work signal (a pass clears it per graph walk).
-pub fn clear_domain_pacer_work_for_test(domain_id: usize) {
-    // SAFETY: an atomic write.
-    if let Some(d) = unsafe {
-        (*core::ptr::addr_of!(SCHED))
-            .domains
-            .get(domain_id.min(MAX_DOMAINS - 1))
-    } {
-        d.pacer_work.store(false, Ordering::Relaxed);
-    }
 }
 
 /// Run `domain_id`'s pre-pass slot: each module once, the slot as a whole
@@ -1031,7 +1003,7 @@ pub(crate) fn step_one_module(
     }
     // Between steps, with no guard armed and no module mid-step, is where a
     // core parks for a step quiesce.
-    #[cfg(all(feature = "smp", target_os = "none"))]
+    #[cfg(all(feature = "smp", not(fluxor_process)))]
     crate::kernel::exec::domains::step_boundary();
     // Interrupt-mode modules run from their timer or IRQ, never from a pass.
     let domain = sched.domain_id[module_idx] as usize;
@@ -1086,7 +1058,14 @@ pub(crate) fn step_one_module(
     // for inside it (a flash operation, a park for another core's).
     let module_t0 = crate::kernel::sys::hal::now_micros();
     crate::kernel::sys::hal::stack_fence_arm(m.stack_bytes());
+    #[cfg(all(feature = "rp", feature = "smp"))]
+    crate::platform::rp::trail::mark(crate::platform::rp::trail::Point::Step, module_idx as u32);
     let outcome = as_module_step(|| m.step());
+    #[cfg(all(feature = "rp", feature = "smp"))]
+    crate::platform::rp::trail::mark(
+        crate::platform::rp::trail::Point::Stepped,
+        module_idx as u32,
+    );
     note_stack_fence(module_idx);
     record_step_time(
         module_idx,
@@ -1230,7 +1209,7 @@ fn step_burst(
         // here for a step quiesce, so a bursting module does not hold the
         // primary for the whole burst. The platform's park moves the burst
         // deadline past the time parked.
-        #[cfg(all(feature = "smp", target_os = "none"))]
+        #[cfg(all(feature = "smp", not(fluxor_process)))]
         crate::kernel::exec::domains::step_boundary();
         if step_guard::is_timed_out() {
             step_guard::disarm();
@@ -1250,26 +1229,24 @@ fn step_burst(
         // accumulator plus this step so far, against the limit.
         if let Some(ds) = sched.domains.get_mut(domain) {
             let limit = u64::from(ds.budget_limit_us);
-            if limit > 0 {
-                let elapsed_now = step_guard::charged(
-                    crate::kernel::sys::hal::now_micros().wrapping_sub(module_t0),
-                    step_guard::excluded_us(),
-                );
-                if ds.budget_consumed_us.saturating_add(elapsed_now) > limit {
-                    if let Some(sup) = ds.mon_throttle(MonLine::BurstAbort) {
-                        crate::warn!(
-                            "MON_BURST_BUDGET_ABORT module={} domain={} \
-                             elapsed_us={} consumed_us={} limit_us={} suppressed={}",
-                            module_idx,
-                            domain,
-                            elapsed_now,
-                            ds.budget_consumed_us,
-                            limit,
-                            sup,
-                        );
-                    }
-                    break;
+            let elapsed_now = step_guard::charged(
+                crate::kernel::sys::hal::now_micros().wrapping_sub(module_t0),
+                step_guard::excluded_us(),
+            );
+            if ds.budget_consumed_us.saturating_add(elapsed_now) > limit {
+                if let Some(sup) = ds.mon_throttle(MonLine::BurstAbort) {
+                    crate::warn!(
+                        "MON_BURST_BUDGET_ABORT module={} domain={} \
+                         elapsed_us={} consumed_us={} limit_us={} suppressed={}",
+                        module_idx,
+                        domain,
+                        elapsed_now,
+                        ds.budget_consumed_us,
+                        limit,
+                        sup,
+                    );
                 }
+                break;
             }
         }
         let Some(m) = modules[module_idx].as_module_mut() else {
@@ -1277,7 +1254,17 @@ fn step_burst(
         };
         let t0 = crate::kernel::sys::hal::now_micros();
         let excluded_before = step_guard::excluded_us();
+        #[cfg(all(feature = "rp", feature = "smp"))]
+        crate::platform::rp::trail::mark(
+            crate::platform::rp::trail::Point::Step,
+            module_idx as u32,
+        );
         let outcome = as_module_step(|| m.step());
+        #[cfg(all(feature = "rp", feature = "smp"))]
+        crate::platform::rp::trail::mark(
+            crate::platform::rp::trail::Point::Stepped,
+            module_idx as u32,
+        );
         note_stack_fence(module_idx);
         record_step_time(
             module_idx,
@@ -1356,24 +1343,6 @@ fn note_stack_fence(module_idx: usize) {
         crate::kernel::sys::hal::stack_fence_arm(0);
         step_guard::record_mpu_fault(module_idx);
     }
-}
-
-/// Least sub-passes per tick, whatever modules return. 1 is the baseline:
-/// only a `Burst` earns a re-pass. Raising it forces the first K
-/// unconditionally, so a reply path against the order finishes within the
-/// tick without any module opting in; fairness-neutral (every module steps
-/// K times), and the budget still bounds it.
-static FORCED_PIPELINE_PASSES: AtomicU32 = AtomicU32::new(1);
-
-/// Whether a sub-pass is owed to the forced count.
-#[inline]
-fn forced_pass_pending(tick_pass: u32) -> bool {
-    tick_pass < FORCED_PIPELINE_PASSES.load(Ordering::Relaxed)
-}
-
-/// Set the forced sub-pass count, clamped to `[1, MAX_PIPELINE_PASSES]`.
-pub fn set_forced_pipeline_passes(n: u32) {
-    FORCED_PIPELINE_PASSES.store(n.clamp(1, MAX_PIPELINE_PASSES), Ordering::Relaxed);
 }
 
 /// `StepEffect` codes reported via `REPORT_STEP_EFFECT`. Values are

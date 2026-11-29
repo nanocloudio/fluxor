@@ -116,7 +116,7 @@ host (§6):
 - `module_step_wasm() -> i32` — calls the module's `module_step`.
 
 Each module runs as its own wasm instance with its own linear memory;
-the kernel hosts it as a native module whose step invokes
+the kernel's module host instantiates it and steps it by invoking
 `module_step_wasm`. Its heap is a bump allocator over `memory.grow` in
 that memory, so heap calls never cross into the kernel.
 
@@ -208,8 +208,8 @@ back to the host:
 host_instantiate_module(
     bytes_ptr: *const u8,
     bytes_len: usize,
-    imports_ptr: *const u8,
-    imports_len: usize,
+    name_ptr: *const u8,           // the module's image name, UTF-8
+    name_len: usize,
 ) -> i32           // module_handle, or negative errno
 
 host_invoke_module(
@@ -223,16 +223,28 @@ host_invoke_module(
 ) -> i32                           // bytes written to ret_ptr, or negative errno
 
 host_destroy_module(handle: i32) -> i32
+
+host_dispatch_module(              // a consumer's call to a contract the
+    module: i32,                   // module provides: arg and data are
+    handle: i32,                   // copied into the module's dispatch
+    opcode: u32,                   // scratch and back
+    arg: *mut u8, arg_len: usize,
+    data: *mut u8, data_len: usize,
+) -> i32
 ```
 
 Exports are addressed by name; the host owns the export table and the
 kernel never sees indices. Invoking an export the module does not have
 is an error.
 
-`imports_ptr` / `imports_len` are reserved; the kernel passes
-`(null, 0)`. The host wires the module-side syscall surface by name
-under the `env` namespace, forwarding each import to the kernel export
-of the same name:
+The host wires the module-side syscall surface by name under the `env`
+namespace, forwarding each import to the kernel export of the same name,
+and every other `env` import the module declares from the host binding
+registered under the module's name, run against the module's own memory;
+a module importing anything else is refused. A module whose manifest
+`provides` a contract exports `module_provider_dispatch_wasm` and
+`module_dispatch_scratch_wasm` (`fluxor_rt::wasm_entry!(dispatch: f)`),
+and the kernel registers it as that contract's provider:
 
 ```text
 env.channel_read    →  kernel.exports.channel_read
@@ -265,9 +277,8 @@ Beyond the kernel-uniform set, each host adds a host-environment
 import set covering capabilities the WASM sandbox cannot provide
 directly: realtime audio, raster output, network, input, persistent
 storage. Those imports are the subject of the per-host doc and are
-used by native modules: native modules (vtables the platform registers
-at init) compiled into the kernel, the way `linux_audio` is a native module
-module on the Linux target.
+used by surface modules: each is a module the graph places, whose own
+`host_*` imports are its host binding; the kernel imports none of them.
 
 ---
 
@@ -364,7 +375,7 @@ The choice is a deployment decision, not an architectural one. See
 - A WASM-Fluxor peer joins an upstream native Fluxor peer through
   remote channels, using the same remote-channel transport modules.
 - Adding a new host environment requires a host shim plus
-  host-specific native modules, with no changes to the WASM kernel,
+  host-specific surface modules, with no changes to the WASM kernel,
   the module ABI, or the bundle format.
 
 ---
@@ -384,8 +395,8 @@ The choice is a deployment decision, not an architectural one. See
 ## 12. Related documentation
 
 - [abi_layers.md](abi_layers.md) — kernel ABI layers; WASM modules
-  reach the `kernel_abi` layer through imports, native modules through
-  `SyscallTable`.
+  reach the `kernel_abi` layer through imports, modules on the other
+  targets through `SyscallTable`.
 - [module_architecture.md](module_architecture.md) — module interface
   contract, identical across targets.
 - [protocol_surfaces.md](protocol_surfaces.md) — the remote-channel
@@ -395,4 +406,4 @@ The choice is a deployment decision, not an architectural one. See
 - [reconfigure.md](reconfigure.md) — drain and swap phases, which apply
   unchanged to WASM hosts.
 - [wasm_browser_host.md](wasm_browser_host.md) — browser host page,
-  shims, and native modules.
+  shims, and surface modules.

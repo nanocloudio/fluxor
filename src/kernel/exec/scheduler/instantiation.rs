@@ -85,7 +85,7 @@ pub(crate) fn finalize_module(
 
 /// Wallclock-paced scheduler heartbeat. Platforms call this once per
 /// tick from their outer loop; this is the single canonical emit
-/// point for `[sched] alive` across linux / wasm / rp / bcm.
+/// point for `[sched] alive` across every platform.
 ///
 /// Cadence: every 30 wallclock seconds at the active `tick_us` for
 /// the given domain (or the global `tick_us` for the default domain
@@ -93,8 +93,8 @@ pub(crate) fn finalize_module(
 /// `elapsed_ms` suffix — every supported platform's HAL implements
 /// it.
 ///
-/// `domain_id == None` is the flat / single-domain case (linux,
-/// wasm, rp, qemu): no `domain=` field is emitted. `Some(d)` is the
+/// `domain_id == None` is the flat / single-domain case (a process
+/// host, wasm, rp): no `domain=` field is emitted. `Some(d)` is the
 /// multi-domain case (bcm2712): the field is appended so per-core
 /// logs are distinguishable.
 pub fn maybe_emit_alive(tick: u64, domain_id: Option<usize>) {

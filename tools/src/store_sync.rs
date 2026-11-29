@@ -1887,6 +1887,118 @@ mod tests {
         );
     }
 
+    /// The browser host files publish as runtimes of the wasm kernel's
+    /// triple, at its epoch, and a consumer's sync writes each beside
+    /// `fluxor.wasm` in `target/wasm32-unknown-unknown/release/`, byte for
+    /// byte the tree's. A copy that is missing or older than the tree
+    /// refuses the publish, and without a built kernel none is published.
+    #[test]
+    fn the_browser_host_files_reach_a_consumer_beside_the_wasm_kernel() {
+        use crate::store_publish::{publish_project_to_store, WASM_HOST_FILES, WASM_HOST_SOURCE};
+        let _env = env_lock();
+        let scratch = tempfile::tempdir().unwrap();
+        let fluxor = scratch.path().join("fluxor");
+        fake_project(&fluxor, "fluxor", &[]);
+        let toml = std::fs::read_to_string(fluxor.join("fluxor.toml")).unwrap();
+        std::fs::write(
+            fluxor.join("fluxor.toml"),
+            format!("{toml}runtimes = [\"wasm32-unknown-unknown/fluxor.wasm\"]\n"),
+        )
+        .unwrap();
+        let source = fluxor.join(WASM_HOST_SOURCE);
+        let release = fluxor.join("target/wasm32-unknown-unknown/release");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&release).unwrap();
+        let bytes = |file: &str| format!("// {file}\n").into_bytes();
+        for file in WASM_HOST_FILES {
+            std::fs::write(source.join(file), bytes(file)).unwrap();
+            std::fs::write(release.join(file), bytes(file)).unwrap();
+        }
+        let consumer = scratch.path().join("consumer");
+        fake_project(&consumer, "consumer", &["fluxor"]);
+        let store_dir = scratch.path().join("store");
+        let _scope = EnvScope::set(&[
+            ("FLUXOR_STORE", &store_dir),
+            (
+                "FLUXOR_WORKSPACE",
+                &scratch.path().join("no-workspace.toml"),
+            ),
+        ]);
+        let host_tag = |file: &str| format!("fluxor/run/{file}-wasm32-unknown-unknown:latest");
+
+        // No kernel: the host files have nothing to sit beside.
+        let tags = publish_project_to_store(&fluxor, &["runtime"], false).unwrap();
+        assert!(
+            WASM_HOST_FILES.iter().all(|f| !tags.contains(&host_tag(f))),
+            "{tags:?}"
+        );
+
+        std::fs::write(release.join("fluxor.wasm"), b"\0asm kernel").unwrap();
+        std::fs::write(release.join("host_shims.js"), b"// an older shim\n").unwrap();
+        let err = publish_project_to_store(&fluxor, &["runtime"], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host_shims.js") && err.contains("not the tree's"),
+            "{err}"
+        );
+        std::fs::remove_file(release.join("host_shims.js")).unwrap();
+        let err = publish_project_to_store(&fluxor, &["runtime"], false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("host_shims.js") && err.contains("not beside it"),
+            "{err}"
+        );
+        let store = OciStore::open(store_dir.clone()).unwrap();
+        assert!(store
+            .resolve("fluxor/run/fluxor.wasm-wasm32-unknown-unknown:latest")
+            .is_err());
+
+        std::fs::write(release.join("host_shims.js"), bytes("host_shims.js")).unwrap();
+        let tags = publish_project_to_store(&fluxor, &["runtime"], false).unwrap();
+        for file in WASM_HOST_FILES {
+            assert!(tags.contains(&host_tag(file)), "{file}: {tags:?}");
+        }
+
+        let report = sync_project(&consumer, false).unwrap();
+        let wasm: Vec<&Artifact> = report
+            .entries
+            .iter()
+            .filter(|e| {
+                e.kind == "runtime" && e.target.as_deref() == Some("wasm32-unknown-unknown")
+            })
+            .collect();
+        assert_eq!(
+            wasm.len(),
+            WASM_HOST_FILES.len() + 1,
+            "{:?}",
+            report.entries
+        );
+        let epoch = |e: &Artifact| {
+            read_pinned_manifest(&store, e)
+                .unwrap()
+                .annotations
+                .get(ANN_ABI_SURFACE)
+                .cloned()
+                .unwrap()
+        };
+        let kernel = wasm.iter().find(|e| e.name == "fluxor.wasm").unwrap();
+        assert!(wasm.iter().all(|e| epoch(e) == epoch(kernel)));
+        let synced = consumer.join("target/wasm32-unknown-unknown/release");
+        assert_eq!(
+            std::fs::read(synced.join("fluxor.wasm")).unwrap(),
+            b"\0asm kernel"
+        );
+        for file in WASM_HOST_FILES {
+            assert_eq!(
+                std::fs::read(synced.join(file)).unwrap(),
+                std::fs::read(source.join(file)).unwrap(),
+                "{file}"
+            );
+        }
+    }
+
     /// A Fluxor checkout publishing the four crates every module links and,
     /// with `catalog`, its `stacks/`, `targets/` (the `rp2040` silicon
     /// descriptor) and native-module manifests as the catalog.

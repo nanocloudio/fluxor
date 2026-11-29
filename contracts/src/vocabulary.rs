@@ -65,8 +65,8 @@ pub const CAPABILITY_NAMES: &[&str] = &[
     "accessibility.tree",
     // MIDI surface — paired with the `input::midi` contract and the
     // `MidiEvents` content type. Declared by the per-platform MIDI drivers
-    // (Web MIDI on wasm, ALSA seq on linux, class-compliant USB-MIDI on
-    // rp2350 / bcm2712).
+    // (Web MIDI on wasm, a host's sequencer on a process host,
+    // class-compliant USB-MIDI on rp2350 / bcm2712).
     "midi.input",
     "midi.output",
     // Transport surfaces + continuity roles (protocol_surfaces.md,
@@ -105,11 +105,11 @@ pub const CAPABILITY_NAMES: &[&str] = &[
     "time.wall",
     // Whether the PLATFORM will verify a certificate chain and answer for
     // it — the `trust` contract (class 0x1D). Like `time.wall` this is a
-    // property of the target rather than something a graph declares: the
-    // linux host registers a provider and `bcm2712`, `rp` and `wasm` do
-    // not, and a manifest names it in `[[requires_when]]` so
+    // property of the target rather than something a graph declares: a
+    // process host's platform registers a provider and `bcm2712`, `rp` and
+    // `wasm` do not, and a manifest names it in `[[requires_when]]` so
     // `trust = "system"` is refused at compose where nothing can answer.
-    // True of the target, not of the machine: a linux host whose root
+    // True of the target, not of the machine: a host whose root
     // bundle is missing still answers, by refusing every chain. It carries
     // no facts: a verifier either answers or it does not.
     "trust.system",

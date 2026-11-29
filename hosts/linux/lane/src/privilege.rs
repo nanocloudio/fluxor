@@ -1,4 +1,6 @@
-//! What a provider process may do beyond an ordinary user's.
+//! The Linux binding of a provider's privilege
+//! (`fluxor_contracts::host_lane::privilege`): each named privilege is a set
+//! of capabilities.
 //!
 //! The runtime starts every provider with the capabilities its
 //! [`Privilege`] names and no others: the bounding set is cut to them (where
@@ -14,6 +16,8 @@
 //! provider then starts without it, finds it missing ([`require`]) and says
 //! `UNABLE` with the reason instead of `HELLO`, so the lane fails closed
 //! and the reason reaches the runtime's log.
+
+pub use fluxor_contracts::host_lane::privilege as named;
 
 /// Capability numbers (`linux/capability.h`).
 pub mod cap {
@@ -36,6 +40,16 @@ pub mod cap {
     }
 }
 
+/// The capabilities a named privilege is on Linux.
+pub const fn caps_of(bit: u8) -> &'static [u32] {
+    match bit {
+        named::NETWORK_ADMIN => &[cap::NET_ADMIN],
+        named::RAW_FRAMES => &[cap::NET_RAW],
+        named::LOW_PORTS => &[cap::NET_BIND_SERVICE],
+        _ => &[],
+    }
+}
+
 /// The capabilities a provider keeps, as a bit mask over capability
 /// numbers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,13 +61,19 @@ impl Privilege {
     /// Nothing beyond an ordinary process.
     pub const NONE: Privilege = Privilege { keep: 0 };
 
-    /// Keep exactly `caps`.
-    pub const fn of(caps: &[u32]) -> Privilege {
+    /// The capabilities of the named privileges `bits`
+    /// (`host_lane::privilege`).
+    pub const fn of(bits: u8) -> Privilege {
         let mut keep = 0u64;
-        let mut i = 0;
-        while i < caps.len() {
-            keep |= 1u64 << caps[i];
-            i += 1;
+        let mut b = 0;
+        while b < 8 {
+            let caps = caps_of(bits & (1 << b));
+            let mut i = 0;
+            while i < caps.len() {
+                keep |= 1u64 << caps[i];
+                i += 1;
+            }
+            b += 1;
         }
         Privilege { keep }
     }
@@ -101,15 +121,22 @@ pub fn effective() -> u64 {
     get().map_or(0, |(e, _)| e)
 }
 
-/// The provider's side: every capability in `caps` is effective, or the
+/// The provider's side: every named privilege in `bits` is held, or the
 /// reason it cannot serve.
-pub fn require(caps: &[u32]) -> Result<(), String> {
+pub fn require(bits: u8) -> Result<(), String> {
     let eff = effective();
-    for &c in caps {
-        if eff & (1u64 << c) == 0 {
+    for b in 0..8 {
+        let bit = bits & (1 << b);
+        if bit == 0 {
+            continue;
+        }
+        let caps = caps_of(bit);
+        if Privilege::of(bit).keep & !eff != 0 || caps.is_empty() {
+            let held_as: Vec<&str> = caps.iter().map(|&c| cap::name(c)).collect();
             return Err(format!(
-                "needs {} and was started without it (the runtime does not hold it)",
-                cap::name(c)
+                "needs {} ({}) and was started without it (the runtime does not hold it)",
+                named::name(bit),
+                held_as.join(", ")
             ));
         }
     }

@@ -4,8 +4,9 @@
 //! manifest, its rate classes and framing, the channel table a carrier
 //! declares, the isolation planner, the
 //! boot memory map, the boot configuration and owner plan codecs, the
-//! channel ring sizing rule, the state arena's carve rule, the params TLV and
-//! the owner-log ring format. Downstream
+//! channel ring sizing rule, the state arena's carve rule, the params TLV,
+//! a host provider's argument words, the host lane a host provider is
+//! reached over, and the owner-log ring format. Downstream
 //! implementers — sibling projects authoring module manifests, host
 //! tools — depend on this crate and use these names directly instead of
 //! duplicating them.
@@ -24,12 +25,17 @@ pub mod boot_config;
 pub mod channel_table;
 pub mod core_map;
 pub mod graph;
+pub mod host_lane;
+pub mod host_provider;
 pub mod isolation;
 #[cfg(feature = "alloc")]
 pub mod log_ring;
+pub mod node_facts;
 pub mod observability;
 pub mod owner_plan;
 pub mod params_tlv;
+#[cfg(feature = "alloc")]
+pub mod provider_args;
 pub mod ring_size;
 pub mod state_arena;
 pub mod vocabulary;
@@ -127,7 +133,7 @@ pub const CONTENT_TYPES: &[&str] = &[
     // Pre-decoded MIDI channel-voice events — fixed 4-byte frame per
     // `crates/fluxor-abi/src/contracts/input/midi.rs`. Carries
     // `[event_kind, channel, data1, data2]`. Producers: browser Web
-    // MIDI, Linux ALSA seq, class-compliant USB-MIDI hosts.
+    // MIDI, a host's sequencer, class-compliant USB-MIDI hosts.
     "MidiEvents",
     // Observability telemetry envelope — fixed-layout `TelemetryRecord`
     // (`crates/fluxor-abi/src/contracts/telemetry.rs`) carrying one metric or span

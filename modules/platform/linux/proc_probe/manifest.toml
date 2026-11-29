@@ -1,0 +1,35 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+timer_class = "agnostic"
+
+# Test applet for the node's command runner: its argv is one host
+# command line, run through `host_process::PROC_SPAWN`; what the command
+# prints goes to stdout and its exit code is the applet's. A spawn the node
+# refuses prints
+#
+#   proc_probe: refused rc=<errno>
+#
+# and exits 126, so a lane can tell a command that was not allowed from one
+# that ran and failed.
+grants = ["host_process.exec"]
+
+[[ports]]
+name = "args"
+direction = "input"
+content_type = "OctetStream"
+buffer_size = 1024
+
+[[ports]]
+name = "stdout"
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 4096
+
+[[ports]]
+name = "exit"
+direction = "output"
+content_type = "OctetStream"
+buffer_size = 16
+
+[observability]
+exempt = "test applet whose evidence is the command's output and exit code at the cli surface"

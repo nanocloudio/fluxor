@@ -62,8 +62,8 @@ debug with one.
 | Provider | Where | Backend | Advertises |
 |---|---|---|---|
 | `gpu_replay` | `modules/foundation/gpu_replay` | Byte arena, fixture transformation | compute, readback, device reset |
-| `linux_gpu` | `src/platform/linux/gpu.rs` (`--features host-gpu`) | wgpu on Vulkan, headless | compute, raster, compute→raster, readback, device reset |
-| `wasm_browser_compute` | `src/platform/wasm/gpu_compute.rs` | WebGPU, shared page device | compute, raster, compute→raster, readback, device reset |
+| `linux_gpu` | `hosts/linux/gpu/` (`fluxor-provider-gpu`, a host provider) | wgpu on Vulkan, headless | compute, raster, compute→raster, readback, device reset |
+| `wasm_browser_compute` | `modules/platform/wasm/wasm_browser_compute/mod.rs` | WebGPU, shared page device | compute, raster, compute→raster, readback, device reset |
 
 None of them advertises shared surfaces or preemption, because none implements
 them. A capability record is worth nothing if it reports the union of what some

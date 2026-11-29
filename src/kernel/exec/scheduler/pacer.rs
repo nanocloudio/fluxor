@@ -273,9 +273,7 @@ pub(crate) static mut GRAPH_PACERS: crate::kernel::mem::table::Table<
     { crate::kernel::workload::owner::OWNER_TABLE_SLOTS * MAX_DOMAINS },
 > = crate::boot_table!(
     crate::kernel::workload::owner::OWNER_TABLE_SLOTS * MAX_DOMAINS,
-    Pacer::new(),
-    crate::abi::contracts::resource::POOL_OWNERS,
-    MAX_DOMAINS
+    Pacer::new()
 );
 
 /// Size the pacer table for an owner table of `owners` slots: an instance

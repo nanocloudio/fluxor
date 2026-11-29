@@ -3460,6 +3460,37 @@ fn continuity_cont_out_full(s: &TlsState) -> bool {
     false
 }
 
+/// Whether the consumer's acknowledgements may be taken from a frozen
+/// clear_in: only a quiesce freezes it, and that waits for them. Every
+/// other reason holds the session's state still until the standby or
+/// the coordinator answers.
+fn continuity_acks_admitted(s: &TlsState) -> bool {
+    let mut i = 0;
+    while i < s.sessions.len() {
+        let c = &s.sessions[i].cont;
+        if s.sessions[i].state != SessionState::Idle
+            && (c.horizon_outstanding() || c.cut_pending || c.ku_answer_owed || c.abandon_blocks())
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Records handed up that the consumer has not yet acknowledged
+/// (`CMD_CURSOR_DELIVERED`, on a connection granted CURSORS), outside the
+/// strict profile. A record exported now would resume the stream at the
+/// standby past them under the last acknowledged cursor, though
+/// `MSG_CURSOR_RESUMED` promises their redelivery from that cursor's byte:
+/// a primary keeps no plaintext it handed up to carry, and without the
+/// strict profile's deltas the export is all the standby gets. So a
+/// quiesce is not drained, and a cut not taken, until the consumer has
+/// acknowledged them.
+fn unacknowledged_in(sess: &TlsSession) -> bool {
+    !sess.cont.strict() && sess.cont.pend_n > 0
+}
+
 /// The clear side is additionally frozen while a session quiesces.
 fn continuity_gate_clear_in(s: &TlsState) -> bool {
     let mut i = 0;
@@ -3660,7 +3691,8 @@ unsafe fn handle_quiesce(s: &mut TlsState, p: &[u8], begin: bool) {
     // redeliveries).
     let undelivered = (s.clear_pending_len > 0 && s.clear_pending_idx as usize == idx)
         || redelivery_pending(s, idx);
-    let pending_in: u32 = head_complete as u32 + undelivered as u32;
+    let pending_in: u32 =
+        head_complete as u32 + undelivered as u32 + unacknowledged_in(sess) as u32;
     let drained = pending_out == 0 && pending_in == 0 && !sess.cont.horizon_outstanding();
     body[0] = drained as u8;
     body[1..5].copy_from_slice(&pending_out.to_le_bytes());
@@ -3688,9 +3720,11 @@ unsafe fn handle_cut_export(s: &mut TlsState, p: &[u8]) {
     // Plaintext opened and not yet handed up (`record_scratch`), or
     // deliveries an activation still owes its worker, are past the read
     // sequence the record would carry and in no field of it: a cut now
-    // would lose them.
+    // would lose them. So would records handed up and not acknowledged
+    // (`unacknowledged_in`).
     let undelivered = (s.clear_pending_len > 0 && s.clear_pending_idx as usize == idx)
-        || redelivery_pending(s, idx);
+        || redelivery_pending(s, idx)
+        || unacknowledged_in(&s.sessions[idx]);
     if !session_movable(&s.sessions[idx])
         || s.sessions[idx].cont.horizon_outstanding()
         || s.sessions[idx].cont.abandon_pending

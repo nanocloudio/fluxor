@@ -47,13 +47,13 @@ rp2350-chip  | all(feature = "rp", not(feature = "chip-rp2040"))
 rp2350-abi   | fluxor_abi = "thumbv8m"
 non-rp2350-abi | not(fluxor_abi = "thumbv8m")
 off-host     | not(target_arch = "aarch64")
-linux        | feature = "host-linux"
-non-linux    | not(feature = "host-linux")
+process      | fluxor_process
+non-process  | not(fluxor_process)
 bcm2712      | feature = "chip-bcm2712"
 aarch64-metal | feature = "aarch64-metal"
 uefi         | feature = "host-uefi"
-boot-sized   | any(feature = "host-linux", feature = "aarch64-metal")
-static-tables | not(any(feature = "host-linux", feature = "aarch64-metal"))
+boot-sized   | any(fluxor_process, feature = "aarch64-metal")
+static-tables | not(any(fluxor_process, feature = "aarch64-metal"))
 wasm-kernel  | feature = "host-wasm"
 rp-large     | all(not(target_arch = "aarch64"),not(feature = "chip-rp2040"),not(feature = "chip-rp2350b"),)
 mcu-rp2040   | all(not(target_arch = "aarch64"), fluxor_abi = "thumbv6m")
@@ -66,7 +66,7 @@ The kernel's own capacity — `STATE_ARENA_SIZE`, `BUFFER_ARENA_SIZE`,
 `CODE_REGION_SIZE`, `MAX_MODULE_CONFIG_SIZE` (RP only), `LOG_RING_CAPACITY`,
 `ELASTIC_REGION_SIZE`, `HEAP_SEGMENTS`, `MAX_MODULES`, `MAX_BRIDGES`,
 `MAX_MODULE_CODE_SIZE` — is stated in `src/kernel/config.rs`, one profile per
-kernel platform (`profile_linux`, `profile_bcm2712`, `profile_uefi`,
+kernel platform (`profile_process`, `profile_bcm2712`, `profile_uefi`,
 `profile_wasm`, `profile_rp`; every profile's arenas come from its target
 TOML's `[kernel]` section through `platform::chip`, which build.rs
 generates). It is never
@@ -364,13 +364,13 @@ cannot be evaluated from its own file reads `—` and says why.
 |---|---|---|---|---|
 | Channel buffer arena | `BUFFER_ARENA_SIZE` | src/kernel/config.rs | — | Sized, from `[kernel] buffer_arena_kb` of the target TOML (host): a node's own graph plus the workload subgraphs it hosts, at 16–128 KiB per channel; the slack the node's graph leaves is what its workloads get. `fluxor build` and `fluxor build --check` add a graph's rings up by the rule the scheduler opens them by (`contracts/src/ring_size.rs`, which the composer links: each edge at the largest of its two ports' `buffer_size` and its `buffer_bytes`, rounded up to a power of two, 8 KiB where nothing sizes it; the edges joining fanned ports to their tees and merges; a mailbox group once for its mailbox-safe members; on bcm2712 and uefi a default consumer ring per cross-domain edge), print the largest rings, the total, its share of the arena and the slack, and refuse a graph that does not fit — this arena, or a `capacity: { buffer_arena }` envelope (the kernel places the arena at the plan's ceiling, so the entry is its size, larger or smaller) — naming its largest edges; the harness test `ring_demand` pins that sum to the arena `prepare_graph` uses. 8 MiB on wasm; the wasm arena is paged lazily by `memory.grow` so it costs nothing until used. 64 KiB on rp2350 and 16 KiB on rp2040, from the silicon TOML: there the default split of the kernel's static pool (`KERNEL_POOL_SIZE`), carved per graph at the plan's `buffer_arena` ceiling, so an envelope entry moves memory between it and the state arena and one past the pool is refused at boot naming `buffer_arena`. A workload admitted later whose rings do not fit is refused at its channel open |
 | RP kernel pool | `KERNEL_POOL_SIZE` | src/kernel/config.rs | — | Sized (RP only), from `[kernel] kernel_pool_kb` in the silicon TOML: 344 KiB on rp2350, 112 KiB on rp2040 — what `ram_static_max_kb` holds beside the kernel's fixed statics (~112 KiB and ~96 KiB), less ~8 KiB of slack the static-RAM gate measures. One `.bss` pool each graph's plan splits at boot (`kernel::mem::carve::begin_plan` / `place_arenas`, arithmetic in `kernel::mem::pool_plan`): the tables the plan sizes off the top (a full 32-module, 128-channel graph's take ~33 KiB), the buffer arena at its ceiling below them, the state arena the rest. A plan the pool cannot hold is refused at boot naming the pool that did not fit; `build.rs` refuses a pool that cannot hold the two default arenas side by side |
-| Elastic grants | `ELASTIC_REGION_SIZE` | src/kernel/config.rs | — | Policy, from `[kernel] elastic_region_kb` of the target TOML: the state-arena bytes every elastic pool may hold at once in 64 KiB-quantum grants, a ceiling inside the state arena rather than memory of its own. Oversubscribable: `ENOSPC` is the live granted bytes against it, and a torn-down module's grants serve any later grant. 16 MiB on the host, 2 MiB on wasm, 0 on RP, where `ELASTIC_ALLOC` denies |
+| Elastic grants | `ELASTIC_REGION_SIZE` | src/kernel/config.rs | — | Policy, from `[kernel] elastic_region_kb` of the target TOML: the state-arena bytes every elastic pool may hold at once in 64 KiB-quantum grants, a ceiling inside the state arena rather than memory of its own. Oversubscribable: `ENOSPC` is the live granted bytes against it, and a torn-down module's grants serve any later grant. 16 MiB on the host, 2 MiB on wasm, 0 on RP, where `ELASTIC_ALLOC` denies. A graph's `capacity: { elastic_region: 0 }` declares that it takes no grants: `ELASTIC_ALLOC` is refused `ENOSPC` and the build charges the state arena nothing for them |
 | RP override-merge buffer | `MAX_MODULE_CONFIG_SIZE` | src/kernel/config.rs | — | RP only, 16 KiB (rp2350) and 8 KiB (rp2040), from `[kernel] config_buffer_kb` in the silicon TOML, which `profile_rp` re-exports. Module params are borrowed from the config blob in place on every platform, so no profile bounds a module's params or the config's size: the blob's mapped length is the only bound (the file on Linux, the payload window below `.bss` on a RAM-loaded aarch64 image, the gap before the module blob on QEMU virt, the embedded blob on wasm, the graph slot or the flash below the slots on RP). This buffer is the only copy of params the kernel makes: the RP flash parameter store merges a module's stored overrides over its compiled params here, and only for a module that has an override. A merge that does not fit refuses the instance with a logged error; it is never truncated. Linux merges into a buffer grown to the merge |
 | Module heap segments | `HEAP_SEGMENTS` | src/kernel/config.rs | 8 | Derived, not tuned: every carve past the declared first segment is at least `cap >> (HEAP_SEGMENTS - 1)` (and the 64 KiB quantum) and at least doubles what is committed, so eight carves reach any cap and the last slot takes what is left. Above 1 a module heap commits its declared size whole at instantiation (which the build charges) and the room the graph's per-instance `heap.arena_bytes` grants above it only as the module allocates, up to that cap; growth past the cap, or past what the state arena holds, returns null, is counted (`grow_denied`) and logged. 8 on linux, bcm2712 and uefi; 1 on wasm and RP, which commit every heap whole at instantiation as their state-arena budgets plan |
 | Store read slots | `reads` (param) | modules/foundation/store/mod.rs | — | Declared input, default 8: `GET`-opened read slots one `store` instance holds at once, from its heap. A slot holds one value snapshot the caller drains by `RANGE_GET`, so the table bounds how many reads it can have in flight; an open past it is `ENOMEM` |
 | Store streaming-write slots | `writes` (param) | modules/foundation/store/mod.rs | — | Declared input, default 2: `PUT_STREAMED_OPEN`-opened write slots one `store` instance holds at once, from its heap — one slot per operation in flight; an open past it is `ENOMEM` |
-| Host-process sandboxes | `MAX_SANDBOXES` | src/platform/linux/host_backend.rs | 4096 | The sandbox-index range; the table is sized at boot (the `sandboxes` pool). Every sandbox the Linux host-process backend holds is a workload with an owner, and a finished one is held until destroyed — an orchestrator keeps a terminated workload's status and logs for as long as the workload it belongs to exists — so the pool's derived part is the owner table's workload slots and its reserve (by default 64, `DEFAULT_RESERVES`) is headroom on top, taking by default only what this range leaves beside the derived part; an explicit `capacity: { sandboxes }` past the range is refused at boot, and the composer's boot plan names it. Slots are committed a segment at a time as spawns need them. The range keeps `workload.rs`'s workload index (`MAX_WORKLOADS`, a table sized with this one) below the graph backend's slots and `fx<stem>w<idx>` inside IFNAMSIZ (const-asserted). A spawn past the ceiling is `ENOMEM`, counted against `sandboxes` |
-| Host-process PTY sessions | `MAX_TTY_SESSIONS` | src/platform/linux/host_backend.rs | 4096 | The session-id range; the table is sized at boot (the `tty_sessions` pool, by default 8): interactive terminals (an interactive exec, an attach) open at once across every sandbox of the Linux host-process backend, each a pseudo-terminal and a child pumped every step; a one-shot `EXEC` takes none. An open past the ceiling is `ENOMEM`, counted against `tty_sessions` |
+| Host-process sandboxes | `sandbox_range` | targets/host/linux.toml | 4096 | The sandbox-index range (`MAX_SANDBOXES`, generated from the host's `[kernel] sandbox_range`, which the composer reads too); the table is sized at boot (the `sandboxes` pool). Every sandbox the Linux host-process backend holds is a workload with an owner, and a finished one is held until destroyed — an orchestrator keeps a terminated workload's status and logs for as long as the workload it belongs to exists — so the pool's derived part is the owner table's workload slots and its reserve (by default 64, `DEFAULT_RESERVES`) is headroom on top, taking by default only what this range leaves beside the derived part; an explicit `capacity: { sandboxes }` past the range is refused at boot, and the composer's boot plan names it. Slots are committed a segment at a time as spawns need them. The range keeps `workload.rs`'s workload index (`MAX_WORKLOADS`, a table sized with this one) below the graph backend's slots and `fx<stem>w<idx>` inside IFNAMSIZ (const-asserted). A spawn past the ceiling is `ENOMEM`, counted against `sandboxes` |
+| Host-process PTY sessions | `terminal_session_range` | targets/host/linux.toml | 4096 | The session-id range (`MAX_TTY_SESSIONS`, generated from the host's `[kernel] terminal_session_range`); the table is sized at boot (the `tty_sessions` pool, by default 8): interactive terminals (an interactive exec, an attach) open at once across every sandbox of the Linux host-process backend, each a pseudo-terminal and a child pumped every step; a one-shot `EXEC` takes none. An open past the ceiling is `ENOMEM`, counted against `tty_sessions` |
 | Workload user database read | `USER_DB_MAX` | src/platform/linux/host_backend.rs | 4194304 | Policy: the largest user or group database in a workload's root that the Linux host-process backend parses when it resolves an OCI user. A larger one is never read in part: resolution fails `E2BIG` with a `[host_process] … larger than 4194304 bytes` warning, for every user including `root` and the runtime's own identity. A database that cannot be read to its end fails with the read's errno and a warning. The database is parsed as bytes, line by line: a line that is not UTF-8 is skipped, the count logged, and the rest of the database resolves |
 | Workload `/dev` size | `DEV_SIZE` | src/platform/linux/host_backend.rs | 65536 | Policy: the bytes the memory filesystem at an isolated host-process workload's `/dev` may hold. It holds only mount points and links, which take no block, so this bounds what the workload writes there itself; a write past it is `ENOSPC` in the workload |
 | Workload `/dev` files | `DEV_INODES` | src/platform/linux/host_backend.rs | 1024 | Policy: the files and directories the memory filesystem at a workload's `/dev` may hold, the device nodes and links included, so a workload cannot spend kernel memory there one empty file at a time |
@@ -383,19 +383,19 @@ cannot be evaluated from its own file reads `—` and says why.
 | Linux host open files | `MAX_OPEN_FILES` | src/platform/linux/providers.rs | 256 | Policy: files and directory streams the Linux `fs` provider holds open at once for the whole node, sized for a replicated-state consumer's three handles a group beside everything else a node opens. An `OPEN`, `OPEN_CREATE` or `OPENDIR` past it is refused `ENOMEM` and the descriptor it opened is closed. The provider serves the node's authority alone; workloads open through the workload layer, which holds them to its own `max_open_per_owner`. Each open file is a route in the `handles` pool, which the table's size counts toward |
 | Linux host path argument | `LINUX_FS_PATH_MAX` | src/platform/linux/providers.rs | 255 | Policy: the longest path the Linux `fs` provider accepts, one byte short of its 256-byte scratch so the path is passed to libc NUL-terminated. A longer path is refused `E2BIG` on a single-path op, host or workload, and a `LINK` or `RENAME` with either path longer is refused `EINVAL`; a path is never truncated |
 | Linux host child processes | `MAX_PROCS` | src/platform/linux/providers.rs | 8 | Policy: commands the node runs itself (`host_process::PROC_SPAWN`) at once across the node; a spawn past it is refused `ENOMEM` before anything is started |
-| Linux net connection-table ceiling | `MAX_CONNS_CAP` | hosts/linux/net/src/sockets.rs | 65535 | Policy: the largest `max_conns` the Linux network provider's sockets take (`MAX_CONNS_DEFAULT`, 128, when the graph sets none), because `net_proto` carries the slot index as a `u16`; the smallest is 2 (`MAX_CONNS_MIN`). `fluxor build` refuses a value outside `[2, 65535]` from `linux_net`'s manifest `range`, numeric strings and values past `u32` included. A value outside it that reaches the provider is refused: the provider says `UNABLE` with `max_conns …`, the `host_lane` instance is refused with that reason, and nothing is adjusted. With every slot in use a listen or UDP bind is refused `ENOBUFS`, a dial `ENOMEM`, and an accepted connection is closed at once with a `[linux_net] connection table full` warning |
+| Linux net connection-table ceiling | `MAX_CONNS_CAP` | hosts/linux/net/src/sockets.rs | 65535 | Policy: the largest `max_conns` the Linux network provider's sockets take (`MAX_CONNS_DEFAULT`, 128, when the graph sets none), because `net_proto` carries the slot index as a `u16`; the smallest is 2 (`MAX_CONNS_MIN`). `fluxor build` refuses a value outside `[2, 65535]` from `linux_net`'s manifest `range`, numeric strings and values past `u32` included. A value outside it that reaches the provider is refused: the provider says `UNABLE` with `max_conns …`, the instance is refused with that reason, and nothing is adjusted. With every slot in use a listen or UDP bind is refused `ENOBUFS`, a dial `ENOMEM`, and an accepted connection is closed at once with a `[linux_net] connection table full` warning |
 | Linux net command frame | `CMD_MAX` | hosts/linux/net/src/sockets.rs | 49152 | Policy: the largest command payload the Linux network provider's sockets act on (its command scratch; `linux_net`'s `net_in` declares `accepts_record` = 3 + this), and the headroom its write backlog keeps: no command is acted on while a connection's backlog could not take one more frame of this size within `write_buf_kib`. A larger frame (a socket lane carries any `tlv16` record whole) is logged and answered `EMSGSIZE` in its requester's shape: `MSG_ERROR` on the tag of a `CMD_CONNECT_TO` (its last two bytes); `MSG_ERROR` with tag 0 for a bind, `DG_MSG_ERROR` (endpoint 0xFF) for a datagram bind; `DG_MSG_ERROR` on the endpoint of a datagram send or close; `MSG_ERROR` on the connection of a `CMD_SEND` or `CMD_CLOSE`, and an oversized `CMD_SEND` then closes its connection (`MSG_CLOSED`), since the stream has lost bytes. A connection or endpoint the lane may not act on is left untouched and unnamed |
 | Linux net queued control frames | `PENDING_CTRL_CAP` | hosts/linux/net/src/sockets.rs | 256 | Policy: control frames (`MSG_CONNECTED`, `MSG_CLOSED`, `MSG_ERROR`, `MSG_BOUND`, `MSG_ACCEPTED`, `MSG_PEER`, `MSG_BIND_REFUSED`, `DG_MSG_*` other than arrivals) held for one destination while its ring is full, flushed in order before each step. No queued frame is evicted. At the cap the destination's lanes pause: their commands stay on their lanes' rings and their listeners' connections in the host's accept queue until the consumer reads, so a wedged consumer back-pressures its producer. Past the cap a queue grows only by what the lane's existing slots still owe (at most a connect result, a peer report and a close each) and so stays within `PENDING_CTRL_CAP + 2 + 3 × max_conns`; a frame refused there is counted (`ctrl_refused`) and logged at error |
 | Linux net queued control frame | `CTRL_FRAME_MAX` | hosts/linux/net/src/sockets.rs | — | Derived: the largest frame a control-queue slot holds, the peer report (`MSG_PEER`: the 3-byte header and `net_proto::PEER_LEN`). Every control frame is checked against it at compile time, so none is too large to build or queue. Data is never queued: a datagram arrival that its lane's ring cannot take, that would overtake a queued control frame, or that is larger than one frame carries (16373 bytes of data; a larger one is received cut and never delivered) is not delivered and is counted on its endpoint and per instance, with a warning at each power-of-two count |
 | Linux net resolver cache | `DNS_CACHE_SLOTS` | hosts/linux/net/src/sockets.rs | 32 | Policy: names one Linux network provider keeps a resolved answer for, each for `DNS_CACHE_TTL` (60 s). A name past it evicts the entry soonest to expire, an expired one first, and the evicted name is resolved again on its next dial: past it a dial costs a lookup, never a failure |
 | Linux net dial candidates | `MAX_DIAL_CANDIDATES` | hosts/linux/net/src/sockets.rs | 4 | Policy: addresses one name is dialled at. Every address `getaddrinfo` returns is taken, interleaved by family, then cut to four, so a host that answers several addresses of one family ahead of the other is dialled over both; the cache holds the same four. An address past them is never tried: when all four fail the dial ends in one `MSG_ERROR` carrying the last connect errno |
 | Linux net accepts per step | `PER_TICK_ACCEPT_BUDGET` | hosts/linux/net/src/sockets.rs | 32 | Policy: connections accepted from one listener in one step, so a 32-client connect burst clears in one pass while no burst owns the step. A connection past it waits in the host's listen backlog and is accepted on a later step, the epoll set being level triggered |
-| Linux net lanes | `MAX_LANES` | hosts/linux/net/src/sockets.rs | 256 | Format: lanes one provider serves at once — the node graph's, one per `to: linux_net.net_in` edge (one for every edge marked `edge_class: merge` together), and its workloads' — one per dynamic-lane key (a byte), each with its own events, pending control queue and commanding owner, drained in attach order; the runtime adds no more than the instance's `lanes` (the workloads' 32 by default plus the node graph's), and an add past either is refused `ENOSPC`, which `host_lane` reports by closing the lane's events |
+| Linux net lanes | `MAX_LANES` | hosts/linux/net/src/sockets.rs | 256 | Format: lanes one provider serves at once — the node graph's, one per `to: linux_net.net_in` edge (one for every edge marked `edge_class: merge` together), and its workloads' — one per dynamic-lane key (a byte), each with its own events, pending control queue and commanding owner, drained in attach order; the runtime adds no more than the instance's `lanes` (the workloads' 32 by default plus the node graph's), and an add past either is refused `ENOSPC`, which the runtime reports by closing the lane's events |
 | Linux net datagram endpoint slots | `DG_ENDPOINT_SLOTS` | hosts/linux/net/src/sockets.rs | 256 | Format: the connection slots a datagram endpoint takes, below 256 because its id is a byte; a datagram bind with every such slot in use is refused `ENOBUFS` |
 | Linux net lane inbox | `INBOX_RECORDS` | hosts/linux/net/src/sockets.rs | 32 | Policy: command records one lane holds taken off its ring and not yet acted on (with `INBOX_BYTES`, 192 KiB); past it the provider takes no more from that ring, which backs up to the runtime and the producer |
 | Linux host lane workload grants | `GRANTS_MAX` | src/platform/linux/host_lane.rs | 512 | Policy: grant bytes a host lane tells its provider for one workload lane's owner; an owner whose grants under the committed plan are longer is gated as granted nothing (every new bind of a gated endpoint refused `EACCES`) |
-| Host lane port pairs | `PORT_CHANNELS` | src/platform/linux/host_lane.rs | 8 | Policy: port pairs one `host_lane` instance carries, as many as `remote_channel`, so one channel table describes a channel set whether its peer is a node or a process; a `channels` table naming more is refused when the instance is built |
-| Host lane port record | `PORT_RECORD_MAX` | src/platform/linux/host_lane.rs | 16777216 | Policy: the largest record a `host_lane` port channel may declare (16 MiB); a `channels` entry declaring more is refused when the instance is built |
+| Host provider channels | `MAX_CHANNELS` | contracts/src/host_provider.rs | 16 | Derived, not chosen: the channels one host-provider instance carries, one per port index a graph edge can name; the composer refuses a record naming more, and so does its decoder |
+| Host lane port record | `PORT_RECORD_MAX` | src/platform/linux/host_lane.rs | 16777216 | Policy: the largest record a host-provider module's lane channel may declare (16 MiB); a `channels` entry declaring more is refused when the instance is built |
 | Host lane records per pass | `RECORD_BURST` | hosts/linux/lane/src/provider.rs | 64 | Policy: records a provider's serve loop takes off one port or lane ring in one pass before going round the others, so one busy ring cannot hold up the rest |
 | Workload open files | `max_open_per_owner` (param) | modules/foundation/owner_fs/mod.rs | — | Declared input, default 32: files one workload holds open through the node's workload `fs` layer at once, so no workload can take the slot table the other workloads open from; an open past it is `ENFILE`-class refusal (`ENOMEM`) |
 | HTTP concurrent connections | `MAX_CONCURRENT_CONNS` | crates/fluxor-abi/src/config.rs | 256 | Policy: the http module's own table, below `MAX_TCP_CONNS`; an accept past it is closed before any request is read. The embedded 4 is sized against the 8-slot TCP table in that profile; the one-session TLS table beneath it bounds HTTPS. 4 on embedded. |
@@ -549,56 +549,56 @@ covers — which is what makes "an id-shaped ceiling found in source but absent
 here is a bug" a measured number rather than a sentence.
 
 ```limit-register
-STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | linux
+STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | process
 STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | bcm2712
 STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | uefi
 STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | wasm-kernel
 STATE_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::STATE_ARENA_SIZE | rp
-BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | linux
+BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | process
 BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | bcm2712
 BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | uefi
 BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | wasm-kernel
 BUFFER_ARENA_SIZE | src/kernel/config.rs | crate::platform::chip::BUFFER_ARENA_SIZE | rp
-CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | linux
+CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | process
 CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | bcm2712
 CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | uefi
 CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | wasm-kernel
 CODE_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::CODE_REGION_SIZE | rp
 MAX_MODULE_CONFIG_SIZE | src/kernel/config.rs | crate::platform::chip::MAX_MODULE_CONFIG_SIZE | rp
 KERNEL_POOL_SIZE | src/kernel/config.rs | crate::platform::chip::KERNEL_POOL_SIZE | rp
-HEAP_SEGMENTS | src/kernel/config.rs | 8 | linux
+HEAP_SEGMENTS | src/kernel/config.rs | 8 | process
 HEAP_SEGMENTS | src/kernel/config.rs | 8 | bcm2712
 HEAP_SEGMENTS | src/kernel/config.rs | 8 | uefi
 HEAP_SEGMENTS | src/kernel/config.rs | 1 | wasm-kernel
 HEAP_SEGMENTS | src/kernel/config.rs | 1 | rp
-LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | linux
+LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | process
 LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | bcm2712
 LOG_RING_CAPACITY | src/kernel/config.rs | 65536 | uefi
 LOG_RING_CAPACITY | src/kernel/config.rs | 16384 | wasm-kernel
 LOG_RING_CAPACITY | src/kernel/config.rs | crate::platform::chip::LOG_RING_CAPACITY | rp
-TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | linux
+TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | process
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | bcm2712
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | uefi
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | super::telemetry_ring_for(MAX_MODULES) | wasm-kernel
 TELEMETRY_RING_CAPACITY | src/kernel/config.rs | crate::platform::chip::TELEMETRY_RING_CAPACITY | rp
-ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | linux
+ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | process
 ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | bcm2712
 ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | uefi
 ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | wasm-kernel
 ELASTIC_REGION_SIZE | src/kernel/config.rs | crate::platform::chip::ELASTIC_REGION_SIZE | rp
 BUFFER_FREE_EXTENTS | src/kernel/config.rs | GRAPH_EDGES + 1 | wasm-kernel
 ELASTIC_GRANTS | src/kernel/config.rs | ELASTIC_REGION_SIZE / ELASTIC_QUANTUM | wasm-kernel
-MAX_MODULES | src/kernel/config.rs | 4096 | linux
+MAX_MODULES | src/kernel/config.rs | 4096 | process
 MAX_MODULES | src/kernel/config.rs | 1024 | bcm2712
 MAX_MODULES | src/kernel/config.rs | 1024 | uefi
 MAX_MODULES | src/kernel/config.rs | 48 | wasm-kernel
 MAX_MODULES | src/kernel/config.rs | 32 | rp
-MAX_BRIDGES | src/kernel/config.rs | 16 | linux
+MAX_BRIDGES | src/kernel/config.rs | 16 | process
 MAX_BRIDGES | src/kernel/config.rs | 16 | bcm2712
 MAX_BRIDGES | src/kernel/config.rs | 16 | uefi
 MAX_BRIDGES | src/kernel/config.rs | 16 | wasm-kernel
 MAX_BRIDGES | src/kernel/config.rs | 8 | rp
-MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | linux
+MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | process
 MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | bcm2712
 MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | uefi
 MAX_MODULE_CODE_SIZE | src/kernel/config.rs | 1024 * 1024 | wasm-kernel
@@ -920,7 +920,7 @@ MAX_LANES | hosts/linux/net/src/sockets.rs | 256 | *
 DG_ENDPOINT_SLOTS | hosts/linux/net/src/sockets.rs | 256 | *
 INBOX_RECORDS | hosts/linux/net/src/sockets.rs | 32 | *
 GRANTS_MAX | src/platform/linux/host_lane.rs | 512 | *
-PORT_CHANNELS | src/platform/linux/host_lane.rs | 8 | *
+MAX_CHANNELS | contracts/src/host_provider.rs | 16 | *
 PORT_RECORD_MAX | src/platform/linux/host_lane.rs | 16 << 20 | *
 RECORD_BURST | hosts/linux/lane/src/provider.rs | 64 | *
 MAX_CROSS_CHANNELS | src/kernel/exec/domains/cross.rs | 256 | *
@@ -994,8 +994,10 @@ MAX_PARAM_STRING_BYTES | tools/src/params.rs | 4096 | *
 MAX_PARAM_NAME_BYTES | tools/src/params.rs | 64 | *
 SCOPE_MAX | crates/fluxor-abi/src/contracts/storage/object.rs | 255 | *
 MAX_ADMITTED_ENDPOINTS | crates/fluxor-abi/src/contracts/net/net_proto.rs | 8 | *
-MAX_SANDBOXES | src/platform/linux/host_backend.rs | 4096 | *
-MAX_TTY_SESSIONS | src/platform/linux/host_backend.rs | 4096 | *
+sandbox_range | targets/host/linux.toml | 4096 | *
+terminal_session_range | targets/host/linux.toml | 4096 | *
+MAX_SANDBOXES | src/platform/linux/host_backend.rs | crate::platform::chip::MAX_SANDBOXES | *
+MAX_TTY_SESSIONS | src/platform/linux/host_backend.rs | crate::platform::chip::MAX_TTY_SESSIONS | *
 USER_DB_MAX | src/platform/linux/host_backend.rs | 4 << 20 | *
 DEV_SIZE | src/platform/linux/host_backend.rs | 64 << 10 | *
 DEV_INODES | src/platform/linux/host_backend.rs | 1024 | *

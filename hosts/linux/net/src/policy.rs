@@ -2,7 +2,7 @@
 //! with `nft -f -` ([`crate::nft`]), atomically — the whole table is one nft
 //! transaction, so a policy is never half-installed.
 //!
-//! `FLUXOR_NET_POLICY_DRYRUN=<dir>` writes each table's script to
+//! The `net_policy_dryrun` setting (`<dir>`) writes each table's script to
 //! `<dir>/<table>.nft` instead of applying it, and clears `caps::ENFORCED`:
 //! the tables are accepted and nothing is claimed about the traffic.
 //!
@@ -62,9 +62,10 @@ struct Vip {
 }
 
 fn dry_run_dir() -> Option<String> {
-    std::env::var("FLUXOR_NET_POLICY_DRYRUN")
-        .ok()
-        .filter(|d| !d.is_empty())
+    crate::settings::get()
+        .net_policy_dryrun
+        .as_ref()
+        .map(|d| d.to_string_lossy().into_owned())
 }
 
 /// What this platform realizes. `ENFORCED` only when the rule tool is

@@ -121,7 +121,7 @@ platform) implements the vtable, and consumers reach it through
 | `WORKLOAD` | `0x0017` | Kernel (platform backends) | Platform-neutral isolated-workload surface (opcode class 0x17xx): run an isolated workload with a declared capability envelope. |
 | `STREAM_CLOCK` | `0x0013` | Kernel (platform) | Generic stream-clock capability (opcode class 0x13xx) answering the `STREAM_TIME` audio-clock query independently of PIO hardware. |
 | `STREAM_SELECT` | `0x0003` | PIC (`flash_rp`, `host_asset_index`, `synth_source`) — an edge contract | Restart the stream a producer writes on one edge at a position the consumer names (opcode class 0x03xx): the consumer binds `[PORT][in][index]` to the producer at the other end of its input port and calls `SELECT`; the producer is handed its own output port ref as the handle, drops what it had pending, writes the selected item and ends it with `SET_HUP`. A position the producer does not hold is `EINVAL`. |
-| `TRUST` | `0x0014` | Kernel (platform) | Platform certificate-chain verification (opcode class 0x14xx): the platform answers for a chain, or refuses every chain. Registered where a system trust store exists and absent otherwise, which is why a graph names it in `[[requires_when]]`. |
+| `TRUST` | `0x0014` | Module (`trust_store`) | Certificate-chain verification against a host's public root store (opcode class 0x14xx): the provider answers for a chain, or refuses every chain. The composer adds `trust_store` to a host graph that names `trust = "system"`; a target that cannot hold a root store lacks `trust.system`, which is why a graph names it in `[[requires_when]]`. |
 | `NET_POLICY` | `0x0015` | Kernel (platform) | Packet policy and service NAT (opcode class 0x15xx): a consumer states what traffic is allowed and where a virtual address leads, and the platform decides how — the host's packet filter on Linux, the in-graph packet filter on bare metal. Tables are replaced whole and atomically, each REPLACE advancing the table's generation. A provider that records a table it cannot act on leaves the `ENFORCED` capability bit clear rather than implying enforcement. |
 | `NET_ROUTE` | `0x0016` | Kernel (platform), realized by the platform or by a registered net-identity module | Node reachability (opcode class 0x16xx): the node's segments (each a local network whose gateway the node holds), peer routes (another node's segment, reached through that node) and held addresses (answered for the node with no workload owning them). Each table is replaced whole and atomically by a single bound writer and persists across that writer's exit and graph rebuilds; `READ` reports each entry as realized, pending, fenced, refused (with a reason) or unknown, so a realization the host defeats is reported rather than lost. |
 
@@ -231,12 +231,12 @@ opened it, under that module's owner: any other caller is answered
 `EACCES`, and the session closes when its opener's owner is released or
 its workload destroyed. A node command runs with the node's authority, so
 only the node and an owner acting with it spawn one; what it may run is
-the operator's configuration of the runtime (`FLUXOR_PROC_ALLOW`, empty
-unless set).
+the operator's configuration of the runtime (`fluxor-linux --proc-allow`,
+none unless given).
 
 `HOST_MOUNT` (`0x0019`) is host-scoped the same way: mounting a block
 device onto a directory under the operator's mount root
-(`FLUXOR_MOUNT_ROOT`) and unmounting it, with semantic constants at
+(`fluxor-linux --mount-root`) and unmounting it, with semantic constants at
 `abi::platform::linux::host_mount`. The platform holds the policy — the
 source must be a block device, every mount point lies under the root, every
 mount is `nodev,nosuid`, no symlink under the root is followed — and answers
@@ -423,13 +423,18 @@ pointing at `grants`; `grants` rejects a name the registry does not have.
 
 ### Manifest schema — native module params (`[[params]]`)
 
-Native modules (those with `builtin = true`) declare their parameter
-schema directly in `manifest.toml`:
+A host-provider module (`[host_provider]`), having no `.fmod`, declares its
+parameter schema directly in `manifest.toml`:
 
 ```toml
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
+
+[host_provider]
+runtime = "fluxor-provider-window"
+channels = [{ input = "pixels", entry = "VideoRaster:bytes:262144" }]
+args = ["width"]
+overload = "block"
 
 [[ports]]
 name = "pixels"
@@ -456,6 +461,12 @@ tag = 12
 type = "str"
 required = true
 ```
+
+`[host_provider] privileges` names what the host grants the provider beyond
+an ordinary process of its host (`network_admin`, `raw_frames`,
+`low_ports`; none by default). The build refuses any other name and carries
+them in the module's implementation record, so the image pins them; the
+runtime grants exactly those and no others.
 
 Param types: `u8`, `u16`, `u32`, `str`, `enum`. Every param carries an
 explicit tag — `tag = N` in `[[params]]`, the leading literal in a
@@ -507,22 +518,17 @@ terminator: the SDK's `parse_tlv`, the kernel's tag scans, the native-module
 walkers, the runtime-override merges, the extended-entry scanners (tls,
 quic) and the tools.
 
-#### Runtime feature cross-check
+#### Host providers
 
-`fluxor build` (linux family) queries the local `fluxor-linux` binary
-via `--print-features` and rejects YAML that asks for an optional
-backend the binary doesn't provide. The binary reports every optional
-backend it carries; the rows below are the subset a config can select,
-and so the subset there is anything to cross-check:
-
-| YAML                                | Required feature  |
-|-------------------------------------|-------------------|
-| `type = "host_image_codec"`         | `host-image`      |
-| `linux_display.mode = "window"`     | `host-window`     |
-| `linux_audio.mode = "playback"`     | `host-playback`   |
-
-The error message names the exact `cargo build` invocation that adds
-the missing feature.
+`fluxor-linux` is one binary with no optional backend. A display, an audio
+device and a GPU are host providers (`hosts/linux/{window,playback,gpu}`),
+processes of their own published beside the runtime; the modules they
+realise (`linux_display`, `linux_audio`, `linux_gpu`, `linux_net`) declare
+`[host_provider]`, and the build writes each instance's implementation
+record. The node image pins each provider binary (the record's pin):
+a project that builds the provider pins what it built, any other the one
+its `fluxor.lock` names, and the runtime refuses an instance whose provider
+is absent or is another binary.
 
 ## Capacity profiles — `abi::config`
 
@@ -556,7 +562,7 @@ buffer, the log ring, the elastic region, heap segments, module and bridge
 slots, the code-size ceiling — is NOT in this file. (Module params need no
 arena: the kernel borrows them from the config blob in place.) It lives in
 `src/kernel/config.rs`, one profile per kernel platform
-(`profile_linux`, `profile_bcm2712`, `profile_uefi`, `profile_wasm`,
+(`profile_process`, `profile_bcm2712`, `profile_uefi`, `profile_wasm`,
 `profile_rp`),
 selected by the platform feature; the RP arenas come from the silicon
 TOMLs through `build.rs` → `chip_generated.rs` → `platform::chip`.
@@ -702,8 +708,9 @@ In-repo modules live in one of four trees; app modules live in sibling
 repositories. The tree enforces where a module is *allowed* to reach,
 not what it *happens* to touch. `drivers/`, `foundation/`, and
 `fixtures/` hold PIC modules loaded at runtime as `.fmod` artefacts;
-`modules/platform/<platform>/` holds descriptors for native modules compiled
-directly into the kernel binary.
+`modules/platform/<platform>/` holds a platform's own modules: `.fmod`s
+that bind its host surfaces, descriptors of the modules its host providers
+serve, and the seam the runtime implements itself.
 
 ### Drivers — `modules/drivers/`
 
@@ -753,34 +760,35 @@ preserves that tree's stable-vocabulary property (shadowing a
 foundation name is a build error; a fixture name carries no such
 weight). Fixtures are not publishable via `fluxor publish`.
 
-### Native — `modules/platform/<platform>/<name>/`
+### Platform — `modules/platform/<platform>/<name>/`
 
-Manifest-only descriptors for kernel-resident native modules — modules
-whose Rust code is linked into the kernel binary rather than shipped
-as a `.fmod`. Each subdirectory holds `manifest.toml` (read by the
-config tool for validation and TLV packing) and `README.md`. The
-implementation lives under `src/platform/<platform>/<name>.rs`.
+A platform's host surfaces. Each is a `.fmod` (a `mod.rs` beside the
+manifest), or a manifest-only descriptor of a module a host provider serves
+(`[host_provider]`: the build writes the instance's implementation record,
+and the host's host-provider hook runs that provider, a process of its own
+under `hosts/<platform>/`). A descriptor's `manifest.toml` is read by the
+config tool for validation and the provider's argument.
 
 The platform subdirectory makes the binding explicit:
 
 | Subtree                 | Binding                                                                                  | Examples                                                |
 |-------------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------|
-| `modules/platform/linux/` | Linux-host APIs (winit, CPAL/ALSA, libc syscalls) plus host-agnostic `std` native modules, and native modules a host provider serves (`[host_provider]`) | `host_lane`, `linux_display`, `linux_audio`, `host_asset_source`, `host_image_codec`; `linux_net` (served by `fluxor-provider-net`) |
+| `modules/platform/linux/` | The host: the modules its host providers realise (`[host_provider]`), and `.fmod`s over its `fs` binding | `linux_display`, `linux_audio`, `linux_gpu`, `linux_net`, `linux_pointer` and `linux_surface_traits`, `linux_eth` and the key-custody token (served by `fluxor-provider-window`, `-playback`, `-gpu`, `-net`, `-evdev`, `-eth`, `-hsm`); PIC modules over the `fs` contract: `host_asset_source`, `host_asset_index` |
 | `modules/platform/wasm/`  | Browser APIs (Canvas, WebAudio, DOM, fetch)                                            | `wasm_browser_canvas`, `wasm_browser_audio`, `wasm_browser_keyboard`, `host_browser_fetch` |
 
-Native vs PIC is a **deployment** distinction: native modules compile
-into the kernel because their platform lacks a PIC loader (wasm) or
-sits below it (Linux runtime sinks). Selection is orthogonal —
+Served vs PIC is a **deployment** distinction: a host provider holds what
+a module cannot (a window system, a sound device, a terminal, a frame
+socket), out of the runtime's process. Selection is orthogonal —
 `stacks/*.toml` route logical surfaces (`display`, `audio`, `net`) to
-either a PIC driver or a native module via board/family/platform match
+either a PIC driver or a served module via board/family/platform match
 keys, with no per-stack-file knowledge of the deployment shape. The
 multi-platform model is documented in
 [wasm_platform.md](wasm_platform.md) and
 [wasm_browser_host.md](wasm_browser_host.md).
 
-Native manifests carry `builtin = true`. Their `[[params]]` schema
-is read by the config tool and packed into the same TLV stream PIC
-modules use; the kernel's deserialiser is identical for both kinds.
+A served module's manifest carries `[host_provider]`. Its `[[params]]`
+schema is read by the config tool, which states the params as words of the
+provider's argument; the kernel reads only its own tags and the record.
 See "Manifest schema — native module params" above for the schema
 language.
 

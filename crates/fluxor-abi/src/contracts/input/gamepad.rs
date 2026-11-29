@@ -5,9 +5,9 @@
 // Wire shape modelled on the W3C Gamepad API: up to 16 digital
 // buttons + up to 4 analog axes per device, plus connection
 // metadata. Producers include hardware USB-HID gamepads (pico2w,
-// pi5), Linux libinput / evdev, the browser's Gamepad API
-// (wasm_browser_gamepad), and pointer-mapped overlay transformers
-// (wasm_browser_touch_gamepad_overlay).
+// pi5), a host provider reading the host's input devices, the browser's
+// Gamepad API (wasm_browser_gamepad), and pointer-mapped overlay
+// transformers (touch_gamepad_overlay).
 //
 // Consumers (games, emulators, UI input handlers) read from any
 // channel with this contract — same wire shape regardless of which

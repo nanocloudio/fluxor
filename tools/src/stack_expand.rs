@@ -371,6 +371,9 @@ pub fn expand_platform_stacks(
         Some(p) => p.clone(),
         None => {
             fluxor_tools::stack::strip_stack_member_marks(config);
+            // `trust = "system"` is answered by a `trust_store`, added where
+            // the graph needs one and declares none.
+            crate::config::resolve_system_trust(config, target)?;
             crate::config::order_for_construction(config, r)?;
             return Ok(auto_added);
         }
@@ -468,6 +471,10 @@ pub fn expand_platform_stacks(
     if let Some(obj) = config.as_object_mut() {
         obj.remove("platform");
     }
+
+    // `trust = "system"` is answered by a `trust_store`, added where the
+    // graph needs one and declares none — stack-injected modules included.
+    crate::config::resolve_system_trust(config, target)?;
 
     // ── Digest injection: a graph that carries the `otel` export engine
     // gets the build-time id-table digest injected as its `table_digest`

@@ -1,11 +1,5 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
-
 # Native GPU compute and raster over wgpu/Vulkan, headless.
 #
 # The generic GPU contract (`crates/fluxor-abi/src/contracts/gpu.rs`) on a real
@@ -17,16 +11,29 @@ state_bytes_64 = 1
 #
 # Validation, handles, views, sealing, residency, fences, dependency order,
 # candidate-output commit and epochs are the shared cores — the same code the
-# `gpu_replay` provider runs, so both answer one lifetime corpus. This native module
+# `gpu_replay` provider runs, so both answer one lifetime corpus. The provider
 # owns only what wgpu owns: adapters, buffers, shader modules, pipelines,
-# encoders and mapped memory, all on a dedicated thread so adapter creation and
-# shader compilation never land in a cooperative step.
+# encoders and mapped memory, all on a device thread of its own so adapter
+# creation and shader compilation never hold up its lane.
 #
-# Requires `--features host-gpu`. Built without it the module still loads and
-# still frames the protocol, answering every request with a rejection rather
-# than accepting work nothing will run or discarding it silently.
+# A machine with no Vulkan adapter still frames the protocol, answering every
+# request with a rejection rather than accepting work nothing will run or
+# discarding it silently.
 
 capabilities = ["gpu.compute", "gpu.render"]
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-gpu`, `commands` down
+# and `outcomes` up.
+[host_provider]
+runtime = "fluxor-provider-gpu"
+channels = [
+  { input = "commands", entry = "GpuCommand:bytes:32768" },
+  { output = "outcomes", entry = "GpuOutcome:bytes:65536" },
+]
+args = ["resident_mb", "staging_kb"]
+# Work is never dropped: a full lane holds the producer.
+overload = "block"
 
 [capability_facts."gpu.compute"]
 backend  = "wgpu_native"

@@ -48,11 +48,8 @@ const NONE: Admitted = Admitted {
 };
 
 /// One entry per owner slot.
-static mut ADMITTED: crate::kernel::mem::table::Table<Admitted, OWNER_TABLE_SLOTS> = crate::boot_table!(
-    OWNER_TABLE_SLOTS,
-    NONE,
-    crate::abi::contracts::resource::POOL_OWNERS
-);
+static mut ADMITTED: crate::kernel::mem::table::Table<Admitted, OWNER_TABLE_SLOTS> =
+    crate::boot_table!(OWNER_TABLE_SLOTS, NONE);
 
 /// Size the table to the owner table's `owners` slots, every entry empty: a
 /// rebuilt graph's owners are admitted again.

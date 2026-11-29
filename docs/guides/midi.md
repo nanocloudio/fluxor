@@ -8,10 +8,7 @@ consume it (synths, sequencers, MIDI routers) live in the grove
 repository.
 
 Source: `stacks/midi.toml`, `crates/fluxor-abi/src/contracts/input/midi.rs`,
-`modules/foundation/usb_midi_host/`,
-`modules/platform/linux/linux_alsa_midi/`,
-`modules/platform/wasm/wasm_browser_midi_in/` and
-`wasm_browser_midi_out/`.
+`modules/foundation/usb_midi_host/`.
 
 ## Transport surface
 
@@ -27,11 +24,10 @@ Every variant exchanges the `input::midi` contract on its `events`
 ports: pre-decoded 4-byte channel-voice messages, carried on channels
 with content type `MidiEvents`. The stack resolves:
 
-- `linux_alsa_midi` on the Linux host, with the params `mode` (following
-  the requested direction), `port_filter` (an ALSA `client:port` name;
-  empty selects the first match) and `client_name`;
-- `wasm_browser_midi_in` / `wasm_browser_midi_out` in the browser;
 - `usb_midi_host` on pico2w and pi5.
+
+The browser and the Linux host have no MIDI binding: a graph naming
+`platform.midi` there matches no variant and is refused.
 
 Every variant is a stub: no MIDI traffic flows. A stub registers so a
 graph that requests MIDI composes, loads and runs; it logs a `STUB`

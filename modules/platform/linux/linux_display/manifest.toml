@@ -1,14 +1,27 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
 # Host display: a raster sink with frame memory. File mode writes each
-# presented frame to disk, window mode shows it in a host window, and the
-# mode is chosen by the `mode` param, so the capabilities name both.
+# presented frame to disk, window mode shows it in a host window, null mode
+# drops it, and the mode is chosen by the `mode` param, so the capabilities
+# name both.
 capabilities = ["video.raster", "video.scanout", "display.scanout", "presentation.clock"]
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-window`, each port one
+# lane channel, the params below the provider's argument.
+[host_provider]
+runtime = "fluxor-provider-window"
+channels = [
+  { input = "pixels", entry = "VideoRaster:bytes:262144" },
+  { input = "tree", entry = "AccessibilityTree:bytes:65536" },
+  { output = "pointer", entry = "PointerEvents:bytes:16" },
+  { output = "keys", entry = "KeyEvents:bytes:8" },
+  { output = "text", entry = "TextEvents:bytes:1036" },
+  { output = "traits", entry = "SurfaceTraits:bytes:24" },
+]
+args = ["mode", "path", "width", "height", "scale"]
+# A frame is never dropped part-way: a full lane holds the rasteriser.
+overload = "block"
 
 # Every record on `pixels` is a region header
 # (`abi::contracts::video_raster`) and that region's pixels, in RGB565 or
@@ -74,6 +87,17 @@ required = false
 name = "text"
 direction = "output"
 content_type = "TextEvents"
+required = false
+
+
+# `traits`: the extent the display presents, as a `SurfaceTraits` record
+# (`abi::contracts::input::surface_traits`) whose viewport is the surface:
+# once at the start and whenever a window's size changes. Wire it to
+# `linux_surface_traits.display` for the surface's authority to report it.
+[[ports]]
+name = "traits"
+direction = "output"
+content_type = "SurfaceTraits"
 required = false
 
 [[params]]

@@ -1,13 +1,12 @@
 //! Flattened Device Tree (FDT) reader.
 //!
-//! The DTB pointer handed to the kernel by firmware is stashed in
-//! `_boot_dtb_ptr`; this module walks the blob to answer property queries.
-//! Minimal: no heap, no materialised tree — a streaming walker over the FDT
+//! A platform booted with a device tree hands its blob here; this module
+//! walks it to answer property queries. Minimal: no heap, no materialised tree — a streaming walker over the FDT
 //! structure block, every read bounds-checked against the blob, so a
 //! malformed tree answers `None` and never faults.
 //!
 //! Two questions are asked of it:
-//! - the board's Ethernet MAC ([`read_ethernet_mac`]);
+//! - the board's Ethernet MAC ([`mac_in`]);
 //! - the board's memory ([`memory_facts`]): the `/memory` nodes, the
 //!   `/reserved-memory` children and the header's memory-reservation block,
 //!   the initramfs `/chosen` names, the blob's own bytes, and the DMA windows
@@ -43,10 +42,6 @@ pub const MAX_MEMORY_RANGES: usize = 16;
 /// the facts are marked incomplete, because a reservation dropped is memory
 /// the kernel would write over.
 pub const MAX_RESERVED_RANGES: usize = 32;
-
-extern "C" {
-    static _boot_dtb_ptr: u64;
-}
 
 /// One physical range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,29 +307,8 @@ fn walk<'a>(structs: &'a [u8], strings: &'a [u8], mut f: impl FnMut(Event<'a>) -
     }
 }
 
-/// Return the DTB base pointer, or None if no DTB was captured at boot or
-/// the magic bytes don't match.
-fn boot_blob() -> Option<&'static [u8]> {
-    // SAFETY: `_boot_dtb_ptr` is written once at boot, before any reader.
-    let p = unsafe { core::ptr::read_volatile(&raw const _boot_dtb_ptr) };
-    if p == 0 || p == u64::MAX {
-        return None;
-    }
-    // SAFETY: the boot path recorded the pointer the firmware handed over,
-    // which lies in mapped DRAM.
-    unsafe { blob_at(p as usize as *const u8) }
-}
-
-/// Return the ethernet MAC address from the DTB, if present.
-///
-/// Walks the structure block looking for any node carrying a
-/// `local-mac-address` property of exactly 6 bytes, and returns the first
-/// match. Returns None if no such property is found or no DTB is attached.
-pub fn read_ethernet_mac() -> Option<[u8; 6]> {
-    mac_in(boot_blob()?)
-}
-
-/// [`read_ethernet_mac`] over a given blob.
+/// The Ethernet MAC `blob` states: the first node carrying a
+/// `local-mac-address` property of exactly 6 bytes, or `None`.
 pub fn mac_in(blob: &[u8]) -> Option<[u8; 6]> {
     let (structs, strings, _) = blocks(blob)?;
     let mut mac = None;
@@ -572,15 +546,6 @@ pub fn memory_facts(blob: &[u8]) -> Option<MemoryFacts> {
         _ => facts.mark_incomplete(INCOMPLETE_INITRD),
     }
     Some(facts)
-}
-
-/// [`memory_facts`] of the blob the firmware handed over at `ptr`.
-///
-/// # Safety
-/// As [`blob_at`].
-pub unsafe fn memory_facts_at(ptr: *const u8) -> Option<MemoryFacts> {
-    // SAFETY: the caller's contract.
-    memory_facts(unsafe { blob_at(ptr) }?)
 }
 
 /// The largest stretch of `memory` in `[floor, top)` that no `reserved`

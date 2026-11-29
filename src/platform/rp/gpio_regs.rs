@@ -290,7 +290,7 @@ mod rp {
     ///
     /// # Safety
     /// As [`set_function`].
-    #[inline]
+    #[inline(always)]
     pub unsafe fn set_level(pin: u8, high: bool) {
         let (bank, bit) = addr::bank_and_bit(pin);
         let reg = if high { SioReg::Set } else { SioReg::Clr };
@@ -308,7 +308,7 @@ mod rp {
     ///
     /// # Safety
     /// As [`set_function`].
-    #[inline]
+    #[inline(always)]
     pub unsafe fn read_level(pin: u8) -> bool {
         let (bank, bit) = addr::bank_and_bit(pin);
         let off = if bank == 0 {

@@ -6,9 +6,8 @@
 // The key vault's hardware custody. A `key_custody` provider holds keys the
 // caller can never read: it generates them, signs and agrees with them,
 // reads their public halves, finds a persisted one again by name and
-// destroys them. P-256 only. On Linux the provider is a host process
-// (`fluxor-provider-hsm`, a PKCS#11 token) served through `host_lane
-// serves = "key_custody"`; the caller is the key vault, which claims the
+// destroys them. P-256 only. The provider is a host provider (a PKCS#11
+// token); the caller is the key vault, which claims the
 // contract (`[[resources]] requires_contract = "key_custody"`).
 //
 // ## Call shape

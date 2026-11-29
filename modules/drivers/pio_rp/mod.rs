@@ -3,8 +3,10 @@
 //! Handles three PIO service modes via polling + kernel bridges:
 //!   - **TX Stream** (mode 0): double-buffered DMA to PIO TX FIFO
 //!   - **Cmd** (mode 1): bidirectional PIO transfers (gSPI-style): the
-//!     state machine is seeded with the frame's bit counts by forced
-//!     instructions, then two DMA channels move the frame through its FIFOs
+//!     state machine runs from setup on, stalled on its empty TX FIFO
+//!     between frames; a frame is two DMA channel starts, the TX channel
+//!     feeding the frame's bit counts and words, the RX channel draining
+//!     what comes back
 //!   - **RX Stream** (mode 2): continuous DMA capture from PIO RX FIFO
 //!
 //! Consumers (i2s, cyw43, st7701s, mic_source) call through the HAL_PIO
@@ -13,7 +15,7 @@
 //!
 //! All hardware access goes through kernel bridges:
 //!   - PIO register bridge (`pio_raw::*`, `rp_raw::PIO_SM_EXEC`-`rp_raw::PIO_SM_RESTART`): SM config,
-//!     instruction memory, forced instructions, TX FIFO writes
+//!     instruction memory, forced instructions
 //!   - PLATFORM_DMA `channel::*`: the command transfers' two channels
 //!   - PLATFORM_DMA_FD `fd::*` (`platform_dma_fd::CREATE`-`platform_dma_fd::QUEUE`): DMA fd lifecycle + transfers
 //!   - HANDLE_POLL (`kernel::HANDLE_POLL`): non-blocking DMA completion check
@@ -78,9 +80,13 @@ const STREAM_BUF_WORDS: usize = if TINY_ARENA { 512 } else { 2048 };
 /// can never run past the scratch it lands in. The same on every die: a
 /// frame is the same size on a small arena.
 const CMD_FRAME_WORDS: usize = 400;
-/// Words a command transfer adds around the frame: the command word on the
-/// way out; the response, a padding word and the status word on the way in.
+/// Words a command transfer adds around the frame: the two bit counts and
+/// the command word on the way out; the response, a padding word and the
+/// status word on the way in.
 const CMD_HEADER_WORDS: usize = 4;
+/// Words ahead of the caller's frame in the TX scratch: the write and read
+/// bit counts (each less one) the command program pulls first.
+const CMD_COUNT_WORDS: usize = 2;
 /// TX scratch per command slot: the words the DMA pushes to the state machine.
 const CMD_TX_WORDS: usize = CMD_FRAME_WORDS + CMD_HEADER_WORDS;
 /// RX scratch per command slot: the words the DMA pulls from the state machine.
@@ -127,7 +133,7 @@ use abi::platform::rp::pio_raw::{
     INPUT_SYNC_BYPASS as PIO_INPUT_SYNC_BYPASS, INSTR_ALLOC as PIO_INSTR_ALLOC,
     INSTR_FREE as PIO_INSTR_FREE, INSTR_WRITE as PIO_INSTR_WRITE, PIN_LEVEL as PIO_PIN_LEVEL,
     PIN_SETUP as PIO_PIN_SETUP, SM_ENABLE as PIO_SM_ENABLE, SM_EXEC as PIO_SM_EXEC,
-    SM_RESTART as PIO_SM_RESTART, SM_WRITE_REG as PIO_SM_WRITE_REG, TXF_WRITE as PIO_TXF_WRITE,
+    SM_RESTART as PIO_SM_RESTART, SM_WRITE_REG as PIO_SM_WRITE_REG,
 };
 // pio_rp uses BOTH DMA families:
 //   * `dma_fd::*` for stream transfers (ping-pong queued) — see the
@@ -235,10 +241,11 @@ struct CmdSlot {
     lend_tx: i32,
     lend_rx: i32,
     /// The transfer in flight: the words it receives, its frame's total
-    /// bytes, and when it started (µs).
+    /// bytes, and when a poll first found it still moving (µs; 0 until
+    /// then).
     xfer_rx_words: u32,
     xfer_total: u32,
-    xfer_started_us: u64,
+    xfer_moving_since_us: u64,
     program: PioProgram,
     tx_scratch: [u32; CMD_TX_WORDS],
     rx_scratch: [u32; CMD_RX_WORDS],
@@ -247,16 +254,15 @@ struct CmdSlot {
 /// Cookie of a command slot's scratch lend on each of its channels.
 const CMD_LEND: u32 = 1;
 
-/// `OUT X, 32`: consume a FIFO word into the X scratch register.
-const PIO_OUT_X_32: u16 = 0x6020;
-/// `OUT Y, 32`.
-const PIO_OUT_Y_32: u16 = 0x6040;
-/// `SET PINDIRS, 1`: drive the data pin.
-const PIO_SET_PINDIRS_1: u16 = 0xE081;
+/// A command machine's SHIFTCTRL: autopull and autopush, MSB first, 32-bit
+/// thresholds.
+const CMD_SHIFTCTRL: u32 = (1 << 17) | (1 << 16);
+/// SHIFTCTRL `FJOIN_RX`: changing it empties both FIFOs.
+const SHIFTCTRL_FJOIN_RX: u32 = 1 << 31;
 
-/// Longest a command transfer may run before `CMD_POLL` gives it up. A full
-/// frame at the slowest configured clock is well under a millisecond, so
-/// this only fires for a transfer that has stopped.
+/// Longest a command transfer may be seen moving before `CMD_POLL` gives it
+/// up. A full frame at the slowest configured clock is well under a
+/// millisecond, so this only fires for a transfer that has stopped.
 const XFER_LIMIT_US: u64 = 50_000;
 
 // ============================================================================
@@ -344,20 +350,6 @@ unsafe fn pio_sm_exec(sys: &SyscallTable, pio: PioRef, sm: u8, instr: u16) {
     *p.add(2) = ib[0];
     *p.add(3) = ib[1];
     (sys.provider_call)(pio.h, PIO_SM_EXEC, p, 4, core::ptr::null_mut(), 0);
-}
-
-#[inline(always)]
-unsafe fn pio_txf_write(sys: &SyscallTable, pio: PioRef, sm: u8, value: u32) {
-    let v = value.to_le_bytes();
-    let mut buf = [pio.num, sm, v[0], v[1], v[2], v[3]];
-    (sys.provider_call)(
-        pio.h,
-        PIO_TXF_WRITE,
-        buf.as_mut_ptr(),
-        6,
-        core::ptr::null_mut(),
-        0,
-    );
 }
 
 #[inline(always)]
@@ -710,13 +702,7 @@ unsafe fn configure_cmd_sm(sys: &SyscallTable, slot: &CmdSlot, origin: u8) {
     // CLKDIV
     pio_sm_write_reg(sys, pio, sm, REG_CLKDIV, slot.clock_div << 8);
 
-    // SHIFTCTRL: autopull+autopush, MSB-first, 32-bit thresholds
-    let mut shiftctrl: u32 = 0;
-    shiftctrl |= 1 << 17; // AUTOPULL
-    shiftctrl |= 1 << 16; // AUTOPUSH
-                          // OUT_SHIFTDIR=0, IN_SHIFTDIR=0 (MSB first)
-                          // PULL_THRESH=0 (=32), PUSH_THRESH=0 (=32)
-    pio_sm_write_reg(sys, pio, sm, REG_SHIFTCTRL, shiftctrl);
+    pio_sm_write_reg(sys, pio, sm, REG_SHIFTCTRL, CMD_SHIFTCTRL);
 
     // Force data+clk pins as output LOW
     // Set data pin direction
@@ -760,7 +746,32 @@ unsafe fn configure_cmd_sm(sys: &SyscallTable, slot: &CmdSlot, origin: u8) {
     let entry = origin + slot.program.wrap_target;
     pio_sm_exec(sys, pio, sm, entry as u16); // JMP entry
 
-    // SM stays disabled — enabled per-transfer
+    // The machine is enabled once its channels are lent their scratch
+    // (`cmd_setup_step`); from then on it waits at its entry, stalled on
+    // the empty TX FIFO, for the next frame's bit counts.
+}
+
+/// Put a command machine back at its entry with both FIFOs empty, after a
+/// transfer that stopped part way (its channels already aborted): whatever
+/// it had pulled or pushed of that frame is dropped.
+unsafe fn rearm_cmd_sm(sys: &SyscallTable, slot: &CmdSlot) {
+    let pio = slot.pio;
+    let sm = slot.sm_num;
+    let sm_mask = 1u8 << sm;
+    pio_sm_enable(sys, pio, sm_mask, false);
+    pio_sm_write_reg(
+        sys,
+        pio,
+        sm,
+        REG_SHIFTCTRL,
+        CMD_SHIFTCTRL | SHIFTCTRL_FJOIN_RX,
+    );
+    pio_sm_write_reg(sys, pio, sm, REG_SHIFTCTRL, CMD_SHIFTCTRL);
+    pio_sm_restart(sys, pio, sm_mask);
+    pio_sm_exec(sys, pio, sm, 0xE080); // SET PINDIRS, 0: release the data pin
+    let entry = slot.instr_origin + slot.program.wrap_target;
+    pio_sm_exec(sys, pio, sm, entry as u16); // JMP entry
+    pio_sm_enable(sys, pio, sm_mask, true);
 }
 
 /// Configure SM for RX streaming (autopush, MSB-first, join RX FIFO)
@@ -1281,95 +1292,59 @@ pub unsafe extern "C" fn pio_dispatch(
                 return -5;
             }
 
-            let tx_len = data_len;
-            // Read tx_words from first 4 bytes of the frame
-            let tx_src = data as *const u8;
-            let tx_words = u32::from_le_bytes([
-                core::ptr::read_volatile(tx_src),
-                core::ptr::read_volatile(tx_src.add(1)),
-                core::ptr::read_volatile(tx_src.add(2)),
-                core::ptr::read_volatile(tx_src.add(3)),
-            ]) as usize;
-
-            // Read rx_words from offset 4 + tx_words*4
-            let rw_off = 4 + tx_words * 4;
-            let rx_words = if rw_off + 4 <= tx_len {
-                u32::from_le_bytes([
-                    core::ptr::read_volatile(tx_src.add(rw_off)),
-                    core::ptr::read_volatile(tx_src.add(rw_off + 1)),
-                    core::ptr::read_volatile(tx_src.add(rw_off + 2)),
-                    core::ptr::read_volatile(tx_src.add(rw_off + 3)),
-                ]) as usize
-            } else {
-                0
+            let frame = data_bytes;
+            let word_at = |at: usize| match frame.get(at..at + 4) {
+                Some(w) => u32::from_le_bytes([w[0], w[1], w[2], w[3]]) as usize,
+                None => 0,
             };
-
-            if tx_words > CMD_TX_WORDS || rx_words > CMD_RX_WORDS || rw_off > tx_len {
+            let tx_words = word_at(0);
+            let rw_off = 4 + tx_words * 4;
+            if tx_words == 0 || tx_words + CMD_COUNT_WORDS > CMD_TX_WORDS || rw_off > data_len {
                 return -22;
             }
-
-            // Copy TX data to aligned scratch
-            let scratch = (*cp).tx_scratch.as_mut_ptr();
-            if tx_words > 0 {
-                // Zero last word (partial fill)
-                core::ptr::write_volatile(scratch.add(tx_words - 1), 0);
-                let tx_data_bytes = tx_words << 2; // tx_words * 4
-                let src = tx_src.add(4);
-                let dst = scratch as *mut u8;
-                let mut b = 0usize;
-                while b < tx_data_bytes {
-                    core::ptr::write_volatile(dst.add(b), core::ptr::read_volatile(src.add(b)));
-                    b += 1;
-                }
+            let rx_words = word_at(rw_off);
+            if rx_words > CMD_RX_WORDS {
+                return -22;
             }
-
-            let write_bits = if tx_words > 0 { (tx_words << 5) - 1 } else { 0 };
-            // Always do at least 1 word RX (PIO program needs full TX→RX cycle)
+            // The program completes the full TX→RX cycle, so at least one
+            // word always comes back.
             let read_words = if rx_words > 0 { rx_words } else { 1 };
-            let read_bits = (read_words << 5) - 1;
 
-            let origin = (*cp).instr_origin;
+            // The TX scratch is the frame the machine pulls: the bits to
+            // write and the bits to read (each less one), then the words.
+            let scratch = (*cp).tx_scratch.as_mut_ptr();
+            *scratch = ((tx_words << 5) - 1) as u32;
+            *scratch.add(1) = ((read_words << 5) - 1) as u32;
+            core::ptr::copy_nonoverlapping(
+                frame.as_ptr().add(4),
+                scratch.add(CMD_COUNT_WORDS) as *mut u8,
+                tx_words << 2,
+            );
+
+            // Both directions on their own channels, and return without
+            // waiting. RX is armed first, so its DREQ watches the FIFO
+            // before the machine fills it.
             let pio = (*cp).pio;
-            let sm = (*cp).sm_num;
-            let sm_mask = 1u8 << sm;
-
-            // Seed X with the bits to write and Y with the bits to read, each
-            // pushed through the TX FIFO and consumed by a forced OUT; drive
-            // the data pin for the TX phase; jump to the program; enable the
-            // machine. Each forced instruction retires long before the next
-            // call reaches the block.
-            pio_sm_enable(sys, pio, sm_mask, false);
-            pio_txf_write(sys, pio, sm, write_bits as u32);
-            pio_sm_exec(sys, pio, sm, PIO_OUT_X_32);
-            pio_txf_write(sys, pio, sm, read_bits as u32);
-            pio_sm_exec(sys, pio, sm, PIO_OUT_Y_32);
-            pio_sm_exec(sys, pio, sm, PIO_SET_PINDIRS_1);
-            pio_sm_exec(sys, pio, sm, origin as u16);
-            pio_sm_enable(sys, pio, sm_mask, true);
-
-            // Both directions at once, on their own channels, and return
-            // without waiting: the machine stalls on its empty TX FIFO until
-            // the TX channel feeds it. RX is armed first, so its DREQ watches
-            // the FIFO before TX fills it; it runs even for a write-only
-            // frame, since the program completes the full TX→RX cycle.
-            let tx_dreq = (pio.num << 3) + sm;
+            let tx_dreq = (pio.num << 3) + (*cp).sm_num;
             let rc = raw_dma_start(sys, (*cp).dma_h_rx, read_words as u32, tx_dreq + 4);
             if rc < 0 {
                 return rc;
             }
-            if tx_words > 0 {
-                let rc = raw_dma_start(sys, (*cp).dma_h_tx, tx_words as u32, tx_dreq);
-                if rc < 0 {
-                    raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::ABORT);
-                    return rc;
-                }
+            let rc = raw_dma_start(
+                sys,
+                (*cp).dma_h_tx,
+                (tx_words + CMD_COUNT_WORDS) as u32,
+                tx_dreq,
+            );
+            if rc < 0 {
+                raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::ABORT);
+                return rc;
             }
-            (*cp).xfer_started_us = dev_micros(sys);
-            // Started, not finished. RX lands in the RX scratch as the
-            // transfer runs; `CMD_POLL` copies it out once both DMA channels
-            // have stopped.
+            // Started, not finished: `CMD_POLL` copies the RX scratch out
+            // once the RX channel has stopped.
+            (*cp).xfer_moving_since_us = 0;
             (*cp).xfer_rx_words = rx_words as u32;
-            (*cp).xfer_total = tx_len as u32 + ((rx_words as u32) << 2);
+            (*cp).xfer_total = data_len as u32 + ((rx_words as u32) << 2);
             (*cp).state = SLOT_BUSY;
             0
         }
@@ -1377,8 +1352,13 @@ pub unsafe extern "C" fn pio_dispatch(
             // Completion of the transfer started by `CMD_TRANSFER`: `EAGAIN`
             // while it runs, the byte count once it has finished and its RX
             // words have been copied to `data`, 0 when nothing is in flight,
-            // and `ETIMEDOUT` once it has run past [`XFER_LIMIT_US`] (both
-            // channels aborted), or a channel's refusal.
+            // and `ETIMEDOUT` once it has been seen moving for
+            // [`XFER_LIMIT_US`] (both channels aborted, the machine
+            // re-armed), or a channel's refusal.
+            //
+            // The RX channel alone is asked: the machine reads only after
+            // it has pulled every word the TX channel feeds it, so RX
+            // stopping means both have.
             const EAGAIN: i32 = -11;
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
@@ -1388,18 +1368,26 @@ pub unsafe extern "C" fn pio_dispatch(
             if (*cp).state != SLOT_BUSY {
                 return if (*cp).state == SLOT_READY { 0 } else { -5 };
             }
-            let tx = raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::BUSY);
             let rx = raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::BUSY);
-            if tx < 0 || rx < 0 {
+            if rx < 0 {
+                raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::ABORT);
+                rearm_cmd_sm(sys, &*cp);
                 (*cp).state = SLOT_READY;
-                return if tx < 0 { tx } else { rx };
+                return rx;
             }
-            if tx == 1 || rx == 1 {
-                if dev_micros(sys).wrapping_sub((*cp).xfer_started_us) <= XFER_LIMIT_US {
+            if rx == 1 {
+                let now = dev_micros(sys);
+                if (*cp).xfer_moving_since_us == 0 {
+                    (*cp).xfer_moving_since_us = now.max(1);
                     return EAGAIN;
                 }
+                if now.wrapping_sub((*cp).xfer_moving_since_us) <= XFER_LIMIT_US {
+                    return EAGAIN;
+                }
+                let tx = raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::BUSY);
                 raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::ABORT);
                 raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::ABORT);
+                rearm_cmd_sm(sys, &*cp);
                 (*cp).state = SLOT_READY;
                 let line = if tx == 1 {
                     b"[pio] cmd transfer timed out, tx busy".as_slice()
@@ -1410,23 +1398,14 @@ pub unsafe extern "C" fn pio_dispatch(
                 return abi::errno::ETIMEDOUT;
             }
             (*cp).state = SLOT_READY;
-            let rx_words = (*cp).xfer_rx_words as usize;
-            let rx_ptr = data;
-            let rx_len = data_len;
-            if rx_words > 0 && !rx_ptr.is_null() && rx_len > 0 {
-                let rx_scratch = (*cp).rx_scratch.as_ptr();
-                let copy_len = if (rx_words << 2) < rx_len {
-                    rx_words << 2
-                } else {
-                    rx_len
-                };
-                let src = rx_scratch as *const u8;
-                let dst = rx_ptr;
-                let mut b = 0usize;
-                while b < copy_len {
-                    core::ptr::write_volatile(dst.add(b), core::ptr::read_volatile(src.add(b)));
-                    b += 1;
-                }
+            let rx_bytes = ((*cp).xfer_rx_words as usize) << 2;
+            let n = if rx_bytes < data_len {
+                rx_bytes
+            } else {
+                data_len
+            };
+            if n > 0 && !data.is_null() {
+                core::ptr::copy_nonoverlapping((*cp).rx_scratch.as_ptr() as *const u8, data, n);
             }
             (*cp).xfer_total as i32
         }
@@ -1799,6 +1778,9 @@ unsafe fn cmd_setup_step(sys: &SyscallTable, cp: *mut CmdSlot) {
                     log_rc(sys, b"[pio] cmd lend refused rc=-", rc);
                 }
             }
+            // From here the machine runs: it stalls at its entry on the
+            // empty TX FIFO until a transfer's channels feed it.
+            pio_sm_enable(sys, (*cp).pio, 1 << (*cp).sm_num, true);
             (*cp).program_loaded = 1;
             (*cp).program_status = 2;
             (*cp).setup = SETUP_DONE;

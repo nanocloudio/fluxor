@@ -31,10 +31,98 @@
 //   `module_step_wasm() -> i32`
 //      Reads the state pointer stashed by `module_init_wasm` and
 //      delegates to the module's `module_step`.
+//
+// A module that provides a contract ends with
+//
+//     fluxor_rt::wasm_entry!(dispatch: my_dispatch);
+//
+// naming its `module_provider_dispatch` function (at the crate root), and
+// gets two more exports, through which the host calls it on a consumer's
+// behalf:
+//
+//   `module_dispatch_scratch_wasm(len) -> ptr`
+//      A region of `len` bytes in the module's own memory the host copies
+//      a call's `arg` and `data` spans into (and back out of); the same
+//      region every call, extended in place when a call needs more. Null
+//      when the memory cannot grow, or while a dispatch is running (its
+//      spans live in the region).
+//
+//   `module_provider_dispatch_wasm(handle, op, arg, arg_len, data, data_len) -> i32`
+//      The dispatch on the module's state, with spans in its own memory.
+//      A call that arrives while one is running (a provider whose dispatch
+//      calls, through the kernel, back into itself) is refused with EBUSY:
+//      its spans would overwrite the running call's.
 
 #[macro_export]
 macro_rules! wasm_entry {
     () => {
+        $crate::wasm_entry!(@entry {});
+    };
+    (dispatch: $dispatch:ident) => {
+        $crate::wasm_entry!(@entry {
+            static mut SCRATCH: *mut u8 = core::ptr::null_mut();
+            static mut SCRATCH_CAP: usize = 0;
+            static mut DISPATCHING: bool = false;
+
+            /// The scratch region, at least `len` bytes. The region is the
+            /// module's last pages: a larger call grows the memory by what it
+            /// lacks, and the region extends in place. Only when something
+            /// else has grown the memory since does a larger call take fresh
+            /// pages, to which the region moves.
+            #[no_mangle]
+            pub extern "C" fn module_dispatch_scratch_wasm(len: u32) -> *mut u8 {
+                let page = $crate::WASM_PAGE_BYTES;
+                let len = len as usize;
+                unsafe {
+                    if DISPATCHING {
+                        return core::ptr::null_mut();
+                    }
+                    if len <= SCRATCH_CAP {
+                        return SCRATCH;
+                    }
+                    let end = core::arch::wasm32::memory_size(0) * page;
+                    let at_end = !SCRATCH.is_null() && SCRATCH as usize + SCRATCH_CAP == end;
+                    let need = if at_end { len - SCRATCH_CAP } else { len };
+                    let pages = need.div_ceil(page);
+                    let prev = core::arch::wasm32::memory_grow(0, pages);
+                    if prev == usize::MAX {
+                        return core::ptr::null_mut();
+                    }
+                    if !at_end {
+                        SCRATCH = (prev * page) as *mut u8;
+                        SCRATCH_CAP = 0;
+                    }
+                    SCRATCH_CAP += pages * page;
+                    SCRATCH
+                }
+            }
+
+            #[no_mangle]
+            pub extern "C" fn module_provider_dispatch_wasm(
+                handle: i32,
+                op: u32,
+                arg: *mut u8,
+                arg_len: usize,
+                data: *mut u8,
+                data_len: usize,
+            ) -> i32 {
+                let state = unsafe { STATE_PTR };
+                if state.is_null() {
+                    return $crate::abi::registry::errno::EINVAL;
+                }
+                unsafe {
+                    if DISPATCHING {
+                        return $crate::abi::registry::errno::EBUSY;
+                    }
+                    DISPATCHING = true;
+                    let rc = super::$dispatch(state, handle, op, arg, arg_len, data, data_len);
+                    DISPATCHING = false;
+                    rc
+                }
+            }
+        });
+    };
+    (@entry { $($extra:tt)* }) => {
         #[cfg(target_arch = "wasm32")]
         mod __wasm_entry {
             // Module handler signatures (PIC ABI):
@@ -177,6 +265,8 @@ macro_rules! wasm_entry {
                     unsafe { core::mem::transmute(module_step as *const ()) };
                 f(state as *mut core::ffi::c_void).raw()
             }
+
+            $($extra)*
         }
     };
 }

@@ -1,0 +1,19 @@
+//! `fluxor-provider-window` — a Linux display as a host provider.
+//!
+//! A graph's `linux_display` runs as a `host_lane` in front of this
+//! process. Its `pixels` records arrive whole on the lane and are composed
+//! into a retained picture ([`display_surface`]); each presented frame goes
+//! to the mode the graph chose: a window, a numbered PPM file, or nowhere.
+//! In window mode the window is an input source too ([`window_input`]), and
+//! the application's accessibility tree places its input method
+//! ([`ime_target`]). The extent the display presents goes up as a
+//! `SurfaceTraits` record for the surface's authority to report.
+//!
+//! The pure parts are this library, so they are exercised without a window;
+//! the binary owns the window and the lane.
+
+pub mod display_surface;
+pub mod ime_target;
+pub mod window_input;
+
+pub mod display;

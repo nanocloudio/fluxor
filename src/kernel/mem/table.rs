@@ -4,7 +4,7 @@
 //! event and timer slots, the owner table — is a [`Table`]. Its storage is a
 //! platform choice, made here and nowhere else:
 //!
-//! - **Linux** sizes every table from the graph it boots
+//! - **A process host** sizes every table from the graph it boots
 //!   (`resource_ledger::plan`). [`Table::reserve`] allocates the table's
 //!   ceiling — what the graph derives plus its live-add reserve — as one
 //!   block, which the host backs with pages only as slots are written, and
@@ -36,11 +36,8 @@
 //! a walk iterates the live count (`table.len()`), never a compiled constant,
 //! and `table[i]` past it is a bounds error exactly as it is for an array.
 //!
-//! A table no plan has sized yet (a kernel driven without a booted graph, as a
-//! harness does) sizes itself on its first read: to its pool's plan ceiling
-//! when it names one, else to nothing. A plan that reaches the table first
-//! sizes it to the plan's ceiling directly; one that comes after a first-use
-//! sizing keeps the slots that sizing committed.
+//! A table no plan has sized holds no slots: every platform plans its tables
+//! while it prepares its first graph, before anything reads them.
 //!
 //! A reservation larger than the table's block moves the table to a new block.
 //! What becomes of the old one is the platform's:
@@ -51,7 +48,7 @@
 //!   graph's tables held. That is sound because a reservation runs only
 //!   where no other core can still read the table, and the move masks its
 //!   own core's interrupts (see [`Table::reserve`]).
-//! - **Linux** frees it to the host's allocator at once. The hosted runtime
+//! - **A process host** frees it to the host's allocator at once. The platform
 //!   reads its tables from the scheduler thread alone, which runs the
 //!   reservation between passes (see [`Table::reserve`]).
 //! - **RP** leaves it in the pool until the next plan, which frees the whole
@@ -60,8 +57,8 @@
 //! A rebuild that asks no more than the table holds reuses it in place.
 //!
 //! [`ParseTable`] is the parse-side counterpart for the boot config's module
-//! and edge lists: it grows as the parser (or a test that builds a config by
-//! hand) writes entries, and reads past its end as the table's empty value.
+//! and edge lists: it grows as the parser writes entries, and reads past its
+//! end as the table's empty value.
 //! On aarch64 its storage is a transient carve block, returned for reuse when
 //! the list is dropped, so a rebuild reuses the last parse's memory. RP keeps
 //! the format's array: the config blob's graph section is laid out for its
@@ -96,74 +93,37 @@ pub enum TableError {
 
 /// Build a [`Table`] whose every slot starts as `$init` (a constant
 /// expression). `$n` is the compiled size the static backend holds.
-///
-/// With a third argument, a resource-pool id, a planned table that no plan has
-/// sized sizes itself on first use to that pool's ceiling — the plan's
-/// defaults — all committed: a kernel used without a booted graph (a harness
-/// driving one subsystem) still has its tables. A booted kernel plans every
-/// table before anything reads it.
 #[macro_export]
 macro_rules! boot_table {
     ($n:expr, $init:expr) => {{
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+        #[cfg(fluxor_planned_tables)]
         {
             $crate::kernel::mem::table::Table::new(|_| $init)
         }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+        #[cfg(not(fluxor_planned_tables))]
         {
-            $crate::kernel::mem::table::Table::from_array([const { $init }; $n])
-        }
-    }};
-    ($n:expr, $init:expr, $pool:expr) => {{
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
-        {
-            $crate::kernel::mem::table::Table::new_planned(
-                |_| $init,
-                || $crate::kernel::sys::resource_ledger::ceiling($pool) as usize,
-            )
-        }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
-        {
-            let _ = $pool;
-            $crate::kernel::mem::table::Table::from_array([const { $init }; $n])
-        }
-    }};
-    // `$per` slots per slot of `$pool`: a table keyed by a pool's index and a
-    // second, bounded one (an owner slot and an execution domain).
-    ($n:expr, $init:expr, $pool:expr, $per:expr) => {{
-        #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
-        {
-            $crate::kernel::mem::table::Table::new_planned(
-                |_| $init,
-                || $crate::kernel::sys::resource_ledger::ceiling($pool) as usize * $per,
-            )
-        }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
-        {
-            let _ = ($pool, $per);
             $crate::kernel::mem::table::Table::from_array([const { $init }; $n])
         }
     }};
 }
 
-// ── Linux, aarch64 and RP: sized from the plan ────────────────────────────
+// ── Process hosts, aarch64 and RP: sized from the plan ────────────────────
 //
 // The bookkeeping is one non-generic core ([`Raw`]): only the slot writes
-// ([`fill_impl`]) and, on Linux, the drop are per element type. A kernel has
+// ([`fill_impl`]) and, on a process host, the drop are per element type. A kernel has
 // some fifty tables of different types; a generic body per type is what an
 // RP2040's flash cannot spare. A read is one comparison of the state word
 // against the current sized tag, then the slice.
 
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+#[cfg(fluxor_planned_tables)]
 mod imp {
     use super::{segments, TableError};
     use crate::arch::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
     use core::marker::PhantomData;
 
-    /// `Raw::state`: no reservation yet; a first-use sizing in progress; any
-    /// value from 2 up is sized, under the sized tag it holds ([`sized`]).
+    /// `Raw::state`: no reservation yet; any value from 2 up is sized, under
+    /// the sized tag it holds ([`sized`]).
     const UNSIZED: u32 = 0;
-    const SIZING: u32 = 1;
 
     /// The state word of a table sized now. On RP it moves with the carve
     /// plan (`kernel::mem::zone::sized_tag`): a table sized under an older
@@ -180,17 +140,9 @@ mod imp {
         }
     }
 
-    fn no_default() -> usize {
-        0
-    }
-
-    /// Bytes of table blocks the host's allocator holds for the kernel's
-    /// tables now, every table together (Linux).
-    #[cfg(feature = "host-linux")]
-    pub(super) static HOST_BLOCK_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-    /// A block of `bytes` at `align` from the host's allocator on Linux.
-    #[cfg(feature = "host-linux")]
+    /// A block of `bytes` at `align` from the host's allocator on a process
+    /// host.
+    #[cfg(fluxor_process)]
     fn alloc_block(bytes: usize, align: usize) -> Result<*mut u8, TableError> {
         let layout =
             std::alloc::Layout::from_size_align(bytes, align).map_err(|_| TableError::NoMemory)?;
@@ -200,7 +152,6 @@ mod imp {
         if fresh.is_null() {
             Err(TableError::NoMemory)
         } else {
-            HOST_BLOCK_BYTES.fetch_add(bytes, Ordering::Relaxed);
             Ok(fresh)
         }
     }
@@ -210,13 +161,12 @@ mod imp {
     ///
     /// # Safety
     /// `ptr` is that block, and nothing can still read or write it.
-    #[cfg(feature = "host-linux")]
+    #[cfg(fluxor_process)]
     unsafe fn free_block(ptr: *mut u8, bytes: usize, align: usize) {
         if let Ok(layout) = std::alloc::Layout::from_size_align(bytes, align) {
             // SAFETY: the caller's contract; `ptr` was allocated with this
             // layout.
             unsafe { std::alloc::dealloc(ptr, layout) };
-            HOST_BLOCK_BYTES.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
@@ -259,14 +209,12 @@ mod imp {
         ceiling: AtomicUsize,
         /// Committed slots: `[0, len)` are initialised.
         len: AtomicUsize,
-        /// [`UNSIZED`], [`SIZING`] or a sized tag.
+        /// [`UNSIZED`] or a sized tag.
         state: AtomicU32,
         /// Held while slots are being committed, so two growers never
         /// initialise the same slot under a reader one of them already
         /// exposed it to.
         growing: AtomicBool,
-        /// Slots a table no plan has sized takes on first use.
-        default_len: fn() -> usize,
         /// Write slots `[from, to)` of the block with the table's initial
         /// values (`fill_impl` for the element type).
         fill: unsafe fn(&Raw, usize, usize),
@@ -321,80 +269,33 @@ mod imp {
         #[inline]
         fn revalidate(&self) {
             #[cfg(feature = "rp")]
-            {
-                let s = self.state.load(Ordering::Acquire);
-                if s > SIZING && s != sized() {
-                    self.len.store(0, Ordering::Release);
-                    self.ceiling.store(0, Ordering::Relaxed);
-                    self.reserved.store(0, Ordering::Relaxed);
-                    self.ptr.store(self.dangling, Ordering::Release);
-                    self.state.store(UNSIZED, Ordering::Release);
-                }
-            }
-        }
-
-        /// The slow half of a read: revalidate, then size on first use.
-        #[cold]
-        #[inline(never)]
-        fn ready(&self) {
-            self.revalidate();
             if self.state.load(Ordering::Acquire) != sized() {
-                self.size_on_first_use();
+                self.forget_stale();
             }
         }
 
-        /// Size an unplanned table on its first use (see `new_planned`).
+        /// The slow half of [`Raw::revalidate`]: forget a table sized under
+        /// an older tag; an unsized one is left as it is.
+        #[cfg(feature = "rp")]
         #[cold]
         #[inline(never)]
-        fn size_on_first_use(&self) {
-            match self
-                .state
-                .compare_exchange(UNSIZED, SIZING, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    let n = (self.default_len)();
-                    // SAFETY: an unsized table has no slots, so nothing holds a
-                    // reference into it.
-                    if unsafe { self.reserve_inner(n) }.is_ok() {
-                        let _ = self.grow(n);
-                    }
-                    self.state.store(sized(), Ordering::Release);
-                }
-                Err(_) => {
-                    while self.state.load(Ordering::Acquire) != sized() {
-                        core::hint::spin_loop();
-                    }
-                }
+        fn forget_stale(&self) {
+            if self.state.load(Ordering::Acquire) != UNSIZED {
+                self.len.store(0, Ordering::Release);
+                self.ceiling.store(0, Ordering::Relaxed);
+                self.reserved.store(0, Ordering::Relaxed);
+                self.ptr.store(self.dangling, Ordering::Release);
+                self.state.store(UNSIZED, Ordering::Release);
             }
         }
 
         #[inline(never)]
         unsafe fn reserve(&self, ceiling: usize) -> Result<(), TableError> {
             self.revalidate();
-            // A plan that sizes the table first takes it straight to the
-            // plan's ceiling, so its first-use default is never allocated
-            // beside it; one that comes after a first-use sizing keeps the
-            // slots that sizing committed.
-            loop {
-                match self.state.compare_exchange(
-                    UNSIZED,
-                    SIZING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        // SAFETY: the caller's contract; an unsized table has
-                        // no slots, so nothing holds a reference into it.
-                        let r = unsafe { self.reserve_inner(ceiling) };
-                        self.state.store(sized(), Ordering::Release);
-                        return r;
-                    }
-                    Err(SIZING) => core::hint::spin_loop(),
-                    Err(_) => break,
-                }
-            }
             // SAFETY: the caller's contract.
-            unsafe { self.reserve_inner(ceiling) }
+            let r = unsafe { self.reserve_inner(ceiling) };
+            self.state.store(sized(), Ordering::Release);
+            r
         }
 
         unsafe fn reserve_inner(&self, ceiling: usize) -> Result<(), TableError> {
@@ -428,7 +329,7 @@ mod imp {
                 self.ptr.store(fresh, Ordering::Release);
                 self.reserved.store(ceiling, Ordering::Relaxed);
                 // The old block is freed: to the carve zone on aarch64, to the
-                // host's allocator on Linux. Its values moved to `fresh`
+                // host's allocator on a process host. Its values moved to `fresh`
                 // bitwise and are not dropped there.
                 #[cfg(feature = "aarch64-metal")]
                 if reserved > 0 {
@@ -445,7 +346,7 @@ mod imp {
                 if let Some(state) = masked {
                     restore_interrupts(state);
                 }
-                #[cfg(feature = "host-linux")]
+                #[cfg(fluxor_process)]
                 if reserved > 0 {
                     // SAFETY: `old` is the block `alloc_block` allocated for
                     // `reserved` slots, and `reserve`'s contract holds: no
@@ -465,9 +366,6 @@ mod imp {
         #[inline(never)]
         fn grow(&self, n: usize) -> Result<(), TableError> {
             self.revalidate();
-            if self.state.load(Ordering::Acquire) == UNSIZED {
-                self.size_on_first_use();
-            }
             if n <= self.len.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -500,34 +398,11 @@ mod imp {
             self.len.store(target, Ordering::Release);
             Ok(())
         }
-
-        #[cold]
-        #[inline(never)]
-        fn size_unplanned(&self, n: usize) {
-            if self
-                .state
-                .compare_exchange(UNSIZED, SIZING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                // SAFETY: an unsized table has no slots, so nothing can hold a
-                // reference into it.
-                if unsafe { self.reserve_inner(n) }.is_ok() {
-                    let _ = self.grow(n);
-                }
-                self.state.store(sized(), Ordering::Release);
-            }
-        }
     }
 
     impl<T, const N: usize> Table<T, N> {
         /// An empty table whose slot `i` starts as `init(i)`.
         pub const fn new(init: fn(usize) -> T) -> Self {
-            Self::new_planned(init, no_default)
-        }
-
-        /// An empty table that, if no plan sizes it before its first use,
-        /// sizes itself to `default_len()` slots, all committed.
-        pub const fn new_planned(init: fn(usize) -> T, default_len: fn() -> usize) -> Self {
             let dangling = core::ptr::NonNull::<T>::dangling().as_ptr() as *mut u8;
             Self {
                 raw: Raw {
@@ -537,7 +412,6 @@ mod imp {
                     len: AtomicUsize::new(0),
                     state: AtomicU32::new(UNSIZED),
                     growing: AtomicBool::new(false),
-                    default_len,
                     fill: fill_impl::<T, N>,
                     size: core::mem::size_of::<T>(),
                     align: core::mem::align_of::<T>(),
@@ -549,13 +423,9 @@ mod imp {
             }
         }
 
-        /// The most slots `grow` may commit. A planned table no plan has sized
-        /// takes its plan default first, as a read of its slots does, so the
-        /// ceiling is never reported as 0 for a table that would hold more.
+        /// The most slots `grow` may commit: 0 before a plan sizes the table.
         pub fn ceiling(&self) -> usize {
-            if self.raw.state.load(Ordering::Acquire) != sized() {
-                self.raw.ready();
-            }
+            self.raw.revalidate();
             self.raw.ceiling.load(Ordering::Relaxed)
         }
 
@@ -605,29 +475,15 @@ mod imp {
         /// - A table a lock guards (the net-attach lane tables) is reserved
         ///   under that lock, which every reader of it holds.
         ///
-        /// On Linux the old block is freed to the host's allocator at once,
-        /// and the contract holds because the hosted runtime reads its tables
-        /// from one thread:
-        ///
-        /// - The scheduler (every module step, and every syscall and
-        ///   provider call a module makes) runs on the main thread
-        ///   (`platform/linux.rs`), and a rebuild is taken there between
-        ///   passes (`take_rebuild_request` in the domain loop), when no pass
-        ///   holds a slice. Each pass borrows the tables afresh.
-        /// - Every other thread of the runtime exchanges with the scheduler
-        ///   through state of its own and never reads a kernel table: the
-        ///   process executor's pipe pumps and the CLI's stdin and stdout
-        ///   pumps move bytes through an `ExtBridge`; the `host_mount`
-        ///   workers run host filesystem calls and publish a result slot; the
-        ///   resolver, GPU and display threads take jobs and frames over
-        ///   channels or a mutex; the `net_route` prober and announcer read
-        ///   the platform's own route state under its mutex; the audio
-        ///   callback drains a sample queue. Their log records reach the
-        ///   owner-attribution tee, which reads the module owner table only
-        ///   on the scheduler thread (`SCHED_TID`) and returns before it on
-        ///   any other.
-        /// - The stop-signal handler (`stop.rs`) stores atomics, or restores
-        ///   the terminal and re-raises; it reads no kernel table.
+        /// On a process host the old block is freed to the host's allocator
+        /// at once, and the contract holds because the platform reads the
+        /// kernel's tables from one thread: the scheduler (every module
+        /// step, and every syscall and provider call a module makes) runs on
+        /// it, and a rebuild is taken there between passes
+        /// (`take_rebuild_request` in the domain loop), when no pass holds a
+        /// slice. Every other thread the platform runs exchanges with the
+        /// scheduler through state of its own and reads no kernel table; the
+        /// platform's entry states each one.
         ///
         /// RP keeps the old block (see the module documentation).
         pub unsafe fn reserve(&self, ceiling: usize) -> Result<(), TableError> {
@@ -645,23 +501,9 @@ mod imp {
             self.raw.grow(n)
         }
 
-        /// Size a table that no plan has sized yet — a kernel used without a
-        /// booted graph (a harness driving one subsystem) — to `n` slots, all
-        /// committed. A table a plan has sized is left alone.
-        #[inline]
-        pub fn size_unplanned(&self, n: impl FnOnce() -> usize) {
-            if self.raw.state.load(Ordering::Acquire) != sized() {
-                self.raw.revalidate();
-                if self.raw.state.load(Ordering::Acquire) == UNSIZED {
-                    self.raw.size_unplanned(n());
-                }
-            }
-        }
-
-        /// The committed slots, for a reader in interrupt context: never sizes
-        /// the table. A table no plan or first use has sized reads as empty,
-        /// and so does one an older plan sized (RP), so an IRQ path never
-        /// reaches the carve allocator.
+        /// The committed slots, for a reader in interrupt context: a table no
+        /// plan has sized reads as empty, and so does one an older plan sized
+        /// (RP), without the revalidation a scheduler-side read makes.
         #[inline]
         pub fn committed(&self) -> &[T] {
             if self.raw.state.load(Ordering::Acquire) != sized() {
@@ -684,9 +526,7 @@ mod imp {
 
         #[inline]
         pub(super) fn slice(&self) -> &[T] {
-            if self.raw.state.load(Ordering::Acquire) != sized() {
-                self.raw.ready();
-            }
+            self.raw.revalidate();
             let len = self.raw.len.load(Ordering::Acquire);
             // SAFETY: `[0, len)` of the block is initialised, the pointer is
             // aligned and non-null (the dangling one when the table is empty),
@@ -699,16 +539,14 @@ mod imp {
 
         #[inline]
         pub(super) fn slice_mut(&mut self) -> &mut [T] {
-            if self.raw.state.load(Ordering::Acquire) != sized() {
-                self.raw.ready();
-            }
+            self.raw.revalidate();
             let len = *self.raw.len.get_mut();
             // SAFETY: as `slice`, with `&mut self` making the borrow unique.
             unsafe { core::slice::from_raw_parts_mut(*self.raw.ptr.get_mut() as *mut T, len) }
         }
     }
 
-    #[cfg(feature = "host-linux")]
+    #[cfg(fluxor_process)]
     impl<T, const N: usize> Drop for Table<T, N> {
         fn drop(&mut self) {
             let reserved = *self.raw.reserved.get_mut();
@@ -728,7 +566,7 @@ mod imp {
 
 // ── wasm: the profile's static array ──────────────────────────────────────
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+#[cfg(not(fluxor_planned_tables))]
 mod imp {
     use super::TableError;
 
@@ -751,7 +589,7 @@ mod imp {
         /// Admit a ceiling of `ceiling` slots: the table already holds `N`.
         ///
         /// # Safety
-        /// None on this backend; `unsafe` for parity with the Linux one.
+        /// None on this backend; `unsafe` for parity with the planned one.
         pub unsafe fn reserve(&self, ceiling: usize) -> Result<(), TableError> {
             if ceiling > N {
                 Err(TableError::Ceiling)
@@ -759,9 +597,6 @@ mod imp {
                 Ok(())
             }
         }
-
-        /// A static table is sized by its type.
-        pub fn size_unplanned(&self, _n: impl FnOnce() -> usize) {}
 
         /// Every slot: a static table is whole from the start.
         #[inline]
@@ -791,13 +626,6 @@ mod imp {
 }
 
 pub use imp::Table;
-
-/// Bytes the host's allocator holds for the kernel's table blocks now, every
-/// table together (Linux): what a test reads to see a moved block freed.
-#[cfg(feature = "host-linux")]
-pub fn host_block_bytes() -> usize {
-    imp::HOST_BLOCK_BYTES.load(crate::arch::atomic::Ordering::Relaxed)
-}
 
 impl<T, const N: usize> Deref for Table<T, N> {
     type Target = [T];
@@ -834,13 +662,13 @@ impl<T, const N: usize> AsMut<[T]> for Table<T, N> {
 /// edges. Writing slot `i` makes the list at least `i + 1` long (up to the
 /// format's ceiling `N`); reading past the end reads the empty value. On the
 /// static platforms it is an array of `N`.
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 pub struct ParseTable<T: Copy, const N: usize> {
     items: std::vec::Vec<T>,
     empty: T,
 }
 
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 impl<T: Copy, const N: usize> ParseTable<T, N> {
     /// An empty list whose unwritten slots read as `empty`.
     pub const fn new(empty: T) -> Self {
@@ -869,7 +697,7 @@ impl<T: Copy, const N: usize> ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     type Output = T;
     #[inline]
@@ -878,7 +706,7 @@ impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     fn index_mut(&mut self, i: usize) -> &mut T {
         assert!(i < N, "parse table index {i} past its format ceiling {N}");
@@ -892,7 +720,7 @@ impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
 /// Range indexing as an array's: over the entries written.
 macro_rules! parse_table_ranges {
     ($($r:ty),*) => {$(
-        #[cfg(feature = "host-linux")]
+        #[cfg(fluxor_process)]
         impl<T: Copy, const N: usize> Index<$r> for ParseTable<T, N> {
             type Output = [T];
             #[inline]
@@ -900,7 +728,7 @@ macro_rules! parse_table_ranges {
                 &self.items[r]
             }
         }
-        #[cfg(feature = "host-linux")]
+        #[cfg(fluxor_process)]
         impl<T: Copy, const N: usize> IndexMut<$r> for ParseTable<T, N> {
             #[inline]
             fn index_mut(&mut self, r: $r) -> &mut [T] {
@@ -918,7 +746,7 @@ parse_table_ranges!(
     core::ops::RangeToInclusive<usize>
 );
 
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     type Target = [T];
     #[inline]
@@ -927,7 +755,7 @@ impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -935,7 +763,7 @@ impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     }
 }
 
-#[cfg(feature = "host-linux")]
+#[cfg(fluxor_process)]
 impl<T: Copy, const N: usize> Clone for ParseTable<T, N> {
     fn clone(&self) -> Self {
         Self {
@@ -1227,13 +1055,13 @@ impl<T: Clone> DerefMut for Scratch<T> {
 }
 
 /// The static platforms' parse table: the array of `N`.
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 #[derive(Clone, Copy)]
 pub struct ParseTable<T: Copy, const N: usize> {
     items: [T; N],
 }
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 impl<T: Copy, const N: usize> ParseTable<T, N> {
     /// `N` slots of `empty`.
     pub const fn new(empty: T) -> Self {
@@ -1249,7 +1077,7 @@ impl<T: Copy, const N: usize> ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     type Output = T;
     #[inline]
@@ -1258,7 +1086,7 @@ impl<T: Copy, const N: usize> Index<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     #[inline]
     fn index_mut(&mut self, i: usize) -> &mut T {
@@ -1266,7 +1094,7 @@ impl<T: Copy, const N: usize> IndexMut<usize> for ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     type Target = [T];
     #[inline]
@@ -1275,7 +1103,7 @@ impl<T: Copy, const N: usize> Deref for ParseTable<T, N> {
     }
 }
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+#[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
 impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [T] {
@@ -1285,14 +1113,14 @@ impl<T: Copy, const N: usize> DerefMut for ParseTable<T, N> {
 
 // ── Scratch ───────────────────────────────────────────────────────────────
 
-/// Build-time scratch of `n` slots of `$init`: a `Vec` on Linux (where `n` is
+/// Build-time scratch of `n` slots of `$init`: a `Vec` on a process host (where `n` is
 /// the graph's live count), a transient carve block on aarch64, the static
 /// size `$cap` on the other platforms. Graph preparation and live adds use
 /// it; a step never does.
 #[macro_export]
 macro_rules! scratch {
     ($init:expr; $cap:expr, $n:expr) => {{
-        #[cfg(feature = "host-linux")]
+        #[cfg(fluxor_process)]
         {
             let _ = $cap;
             ::std::vec![$init; $n]
@@ -1302,7 +1130,7 @@ macro_rules! scratch {
             let _ = $cap;
             $crate::kernel::mem::table::Scratch::new($init, $n)
         }
-        #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal")))]
+        #[cfg(not(any(fluxor_process, feature = "aarch64-metal")))]
         {
             let _ = $n;
             [$init; $cap]

@@ -4,7 +4,7 @@
 //! Modules execute in place and the loader applies no relocations
 //! (`docs/architecture/module_architecture.md`), so code that arrives at run
 //! time is copied whole into a region of the code region — 64 KiB granules,
-//! the largest page an aarch64 Linux kernel uses, so protecting one region
+//! the largest page an aarch64 host uses, so protecting one region
 //! never changes a neighbour's on any host — its module table is validated
 //! exactly as the boot table is (`ModuleLoader::init_from_blob_with_len`),
 //! and the region is made executable (`hal::code_region_protect`: D-/I-cache
@@ -52,14 +52,11 @@ use crate::kernel::sys::errno;
 use crate::kernel::sys::hal;
 
 /// Update images the code region holds at once where the kernel takes them
-/// (bcm2712 and Linux, whose run loops rebuild onto a committed image): the
-/// live one and one being streamed. The plan sizes the region for them beside
-/// the packs its `code_region` reserve holds (`resource_ledger`).
-pub const UPDATE_IMAGES: usize = if cfg!(any(feature = "chip-bcm2712", feature = "host-linux")) {
-    2
-} else {
-    0
-};
+/// (the target TOML's `[kernel] update_images`: its run loop rebuilds onto a
+/// committed image): the live one and one being streamed. The plan sizes the
+/// region for them beside the packs its `code_region` reserve holds
+/// (`resource_ledger`).
+pub const UPDATE_IMAGES: usize = if cfg!(fluxor_update_images) { 2 } else { 0 };
 
 /// The largest update image: the loader's bound on a module table
 /// (`MAX_MODULES_BLOB_SIZE`), header and config included. A stream whose
@@ -167,22 +164,13 @@ struct Packs {
     loaders: Table<ModuleLoader, PACKS>,
 }
 
-/// Packs a table no plan has sized takes on first use: one per owner the
-/// plan's defaults seat, and one being staged.
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
-fn default_packs() -> usize {
-    packs_for(crate::kernel::sys::resource_ledger::ceiling(
-        crate::abi::contracts::resource::POOL_OWNERS,
-    ) as usize)
-}
-
-#[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+#[cfg(fluxor_planned_tables)]
 static mut PACK_STATE: Packs = Packs {
-    packs: Table::new_planned(|_| Pack::EMPTY, default_packs),
-    loaders: Table::new_planned(|_| ModuleLoader::new(), default_packs),
+    packs: Table::new(|_| Pack::EMPTY),
+    loaders: Table::new(|_| ModuleLoader::new()),
 };
 
-#[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+#[cfg(not(fluxor_planned_tables))]
 static mut PACK_STATE: Packs = Packs {
     packs: Table::from_array([Pack::EMPTY; PACKS]),
     loaders: Table::from_array([const { ModuleLoader::new() }; PACKS]),

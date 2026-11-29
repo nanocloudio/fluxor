@@ -3,8 +3,8 @@
 //! A record is formatted once and handed to the sink. The default sink is
 //! the kernel log ring ([`super::log_ring`]): the record's text and `\r\n`,
 //! pushed whole, which every drain (`log_net`, the console drains, panic
-//! dumps) reads. A hosted platform installs its own sink at boot (Linux:
-//! the run-time filter, stderr and the owner rings; wasm: the host's log
+//! dumps) reads. A hosted platform installs its own sink at boot (a process
+//! host: the run-time filter, stderr and the owner rings; wasm: the host's log
 //! import), and a host test installs one to watch the kernel's records.
 //!
 //! [`MAX_LEVEL`] is the target's `[kernel] log_level`: a record below it is
@@ -36,7 +36,7 @@ impl Level {
         }
     }
 
-    /// The level's name in capitals, as a Linux log line prints it.
+    /// The level's name in capitals, as a log line prints it.
     pub const fn name(self) -> &'static str {
         match self {
             Level::Error => "ERROR",

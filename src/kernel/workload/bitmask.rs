@@ -4,9 +4,6 @@
 //! `ModuleMask` generalises that bitmap to any `MAX_MODULES` by backing it with
 //! `[u64; MODULE_MASK_WORDS]`, while collapsing to a single word — identical
 //! codegen to a bare `u64` — when `MAX_MODULES <= 64`.
-//!
-//! The `from_u64`/`as_u64` shims bridge call sites that still hold a bare `u64`
-//! mask, so each can adopt `ModuleMask` independently.
 
 use crate::kernel::boot::config::MAX_MODULES;
 
@@ -121,20 +118,6 @@ impl ModuleMask {
     #[inline]
     pub fn as_words(&self) -> &[u64; MODULE_MASK_WORDS] {
         &self.words
-    }
-
-    /// Build from a raw `u64` (migration shim for the single-word case).
-    #[inline]
-    pub fn from_u64(bits: u64) -> Self {
-        let mut m = Self::EMPTY;
-        m.words[0] = bits;
-        m
-    }
-
-    /// Low 64 bits (migration shim for call sites still on `u64`).
-    #[inline]
-    pub fn as_u64(&self) -> u64 {
-        self.words[0]
     }
 
     /// Word `i` of the mask (`0` beyond `MODULE_MASK_WORDS`), low word

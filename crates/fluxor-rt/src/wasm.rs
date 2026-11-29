@@ -178,3 +178,41 @@ pub static WASM_SYSCALLS: SyscallTable = SyscallTable {
 // passes `&WASM_SYSCALLS` to the module's `module_new`. On native
 // targets the kernel passes its own `SyscallTable` pointer. Same
 // source on both targets.
+
+/// Move fixed-size records from a host binding's queue to `chan`: pop one
+/// with `pop`, check it with `admit`, write it, repeat until the queue is
+/// empty or the channel refuses a record. A refused record stays in `held`
+/// and is written first on the next call, so a full channel delays input
+/// and never loses it (a lost key-up is a stuck key). A record `admit`
+/// refuses is dropped: it is not one the contract allows on the edge.
+///
+/// `held[0]` is the record's message type, which no contract allocates as
+/// zero: zero there means nothing is held.
+///
+/// # Safety
+/// `pop` is a host import that writes at most the `len` bytes it is given.
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn relay_host_records<const N: usize>(
+    sys: &SyscallTable,
+    chan: i32,
+    held: &mut [u8; N],
+    pop: unsafe extern "C" fn(*mut u8, usize) -> i32,
+    admit: fn(&[u8; N]) -> bool,
+) {
+    loop {
+        if held[0] == 0 {
+            let n = pop(held.as_mut_ptr(), N);
+            if n <= 0 {
+                return;
+            }
+            if n as usize != N || !admit(held) {
+                held[0] = 0;
+                continue;
+            }
+        }
+        if (sys.channel_write)(chan, held.as_ptr(), N) <= 0 {
+            return;
+        }
+        held[0] = 0;
+    }
+}

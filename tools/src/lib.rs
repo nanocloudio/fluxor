@@ -25,7 +25,6 @@ pub mod agent_protocol;
 pub mod asset_bank;
 pub mod ci;
 pub mod collect;
-pub mod native_params;
 // `fluxor.toml`'s schema, gated by `fluxor ci`'s `fluxor-toml-schema`
 // phase: which keys a project must carry, which its shape forbids, and
 // the one meaning each key has.

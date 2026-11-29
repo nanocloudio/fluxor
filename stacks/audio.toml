@@ -24,12 +24,12 @@ modules = [
 ]
 wiring = []
 
-# ── Linux: hosted built-in (CPAL playback, or WAV / raw capture) ────────
-# `mode: playback` streams to the host audio device via CPAL/ALSA
-# (requires `fluxor-linux` built with `--features host-playback`;
-# `fluxor build` rejects playback mode against a binary lacking the
-# feature). `mode: wav` writes a RIFF/WAVE file; `mode: raw` writes
-# little-endian PCM; `mode: null` drains for backpressure tests.
+# ── Linux: the host audio provider (playback, or WAV / raw capture) ────
+# `linux_audio` is realised as `fluxor-provider-playback` (its
+# manifest's `[host_provider]`): `mode: playback` streams to the host's
+# output device, `mode: wav` writes a RIFF/WAVE file, `mode: raw` writes
+# little-endian PCM, `mode: null` drains at the stream's rate. Every mode
+# is the same provider; none is code in `fluxor-linux`.
 [[variant]]
 match = { family = "linux", sink = "host" }
 modules = [

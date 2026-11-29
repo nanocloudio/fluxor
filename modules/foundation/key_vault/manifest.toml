@@ -7,7 +7,7 @@ hardware_targets = ["rp2350", "rp2040", "bcm2712", "linux", "uefi"]
 # Labelled keys persist as sealed records in an FXVS A/B image on the block
 # source wired to `blocks`; with nothing wired, keys live as long as the
 # instance. With `custody = token`, identity keys are generated and held by
-# the `key_custody` provider (a host PKCS#11 token behind `host_lane`).
+# the `key_custody` provider (a host PKCS#11 token behind a host provider).
 provides = ["key_vault"]
 provider_contracts = ["key_vault"]
 

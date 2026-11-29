@@ -11,8 +11,7 @@
 //! arithmetic is exercised on a host build — the arithmetic is where the
 //! backwards jump lives, and it cannot be tested on the silicon that has it.
 //! The arithmetic therefore compiles on every target; only the register
-//! reads below are `rp`-gated, so `tests/harness/tests/rp_timer_wrap.rs`
-//! can reach them from a host build.
+//! reads below are `rp`-gated.
 //!
 //! # One clock
 //!
@@ -96,8 +95,12 @@ pub const fn alarm_value(now_us: u64, deadline_us: u64) -> (u32, bool) {
 /// `TIMERAWH`/`TIMERAWL` are read-only raw views with no latching side
 /// effect, so reading them is sound regardless of which alarms are owned
 /// elsewhere.
+///
+/// The HAL's clock (`Time::now_micros`) is this function by address, which
+/// every module's `MICROS` and `MILLIS` reaches: it runs from RAM.
 #[cfg(feature = "rp")]
 #[inline]
+#[link_section = ".data.ram_func.now_us"]
 pub fn now_us() -> u64 {
     use crate::platform::chip::MONOTONIC_BASE;
     use crate::platform::rp::regs::read32;
@@ -122,7 +125,7 @@ pub fn now_us() -> u64 {
 #[cfg(feature = "rp")]
 #[inline]
 pub fn now_ms() -> u64 {
-    now_us() / 1_000
+    crate::kernel::sys::hal::millis_of_micros(now_us())
 }
 
 // ── Scheduler deadline alarm ─────────────────────────────────────────
@@ -378,7 +381,7 @@ pub mod alarm {
 
         /// Current low word of the raw counter, the value alarms compare
         /// against.
-        #[inline]
+        #[inline(always)]
         pub fn now_raw_lo(self) -> u32 {
             // SAFETY: generated base plus this block's own offset.
             unsafe { read32(addr::TIMERAWL + self.base) }
@@ -449,7 +452,7 @@ pub mod alarm {
     }
 
     /// Current low word of the raw monotonic counter.
-    #[inline]
+    #[inline(always)]
     pub fn now_raw_lo() -> u32 {
         MONOTONIC.now_raw_lo()
     }

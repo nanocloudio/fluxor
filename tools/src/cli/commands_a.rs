@@ -506,8 +506,8 @@ fn check_code_ceiling(
 /// build error with the numbers shown.
 ///
 /// Every instance is charged what the kernel carves for it
-/// ([`instance_state_charge`]): a native module its declared state, a module
-/// its state (and, where the kernel commits it at load, its heap), each
+/// ([`instance_state_charge`]): a host-provider module the state the host's
+/// hook takes (`host_provider::STATE_BYTES`), a module its state (and, where the kernel commits it at load, its heap), each
 /// allocation by the arena's carve rule.
 ///
 /// Modules that publish no figure are counted and named. On a target without
@@ -563,11 +563,9 @@ fn check_state_budget(
     let levels = module_levels(config, target);
     let default = graph_default_level(config, target);
     let kernel = KernelCarves {
-        runtime: target.runtime(),
         commits_heaps,
         elastic: crate::capacity::kernel_elastic_heaps(target.runtime()),
         module_host: crate::capacity::kernel_module_host(target.runtime()),
-        natives: crate::capacity::kernel_natives(target.runtime()),
     };
     // A gated module on a page-table target is isolated: its state, heap and
     // EL0 stack take whole pages of their own of the state arena.
@@ -575,29 +573,30 @@ fn check_state_budget(
         target.isolation.planner_model(),
         Some(fluxor_contracts::isolation::RegionModel::Pages)
     );
-    let native_names = native_names(config);
-    for (hash, params) in instances {
-        let Some(m) = by_hash.get(&hash) else {
-            // Not a module the image carries: one of the kernel's natives,
-            // charged the state its vtable takes.
-            let Some(bytes) = kernel.native(hash, params) else {
-                let name = native_names
-                    .get(&hash)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{hash:#010x}"));
-                return Err(Error::Config(format!(
-                    "`{name}` is neither a module the image carries nor a native module {}'s \
-                     kernel instantiates, so the kernel would refuse it at load",
-                    target.id
-                )));
-            };
+    let instance_names = instance_names(config);
+    let name_of = |hash: u32| {
+        instance_names
+            .get(&hash)
+            .cloned()
+            .unwrap_or_else(|| format!("{hash:#010x}"))
+    };
+    for (hash, host_provider, params) in instances {
+        if host_provider {
+            // A host provider realises it: charged the state the host's hook
+            // takes, by kind.
+            let bytes = crate::capacity::state_carve(u64::from(
+                fluxor_contracts::host_provider::STATE_BYTES,
+            ));
             total += bytes;
-            let name = native_names
-                .get(&hash)
-                .cloned()
-                .unwrap_or_else(|| format!("{hash:#010x}"));
-            rows.push((name, bytes));
+            rows.push((name_of(hash), bytes));
             continue;
+        }
+        let Some(m) = by_hash.get(&hash) else {
+            return Err(Error::Config(format!(
+                "`{}` is neither a module the image carries nor one a host provider realises, \
+                 so the kernel would refuse it at load",
+                name_of(hash)
+            )));
         };
         let state = m.manifest.state_bytes_64 as u64 * 64;
         let heap = crate::config::heap_cap_offset(params)
@@ -731,9 +730,7 @@ fn check_state_budget(
 
 /// What a target's kernel carves from the state arena when it instantiates a
 /// graph, by the arena's carve rule (`capacity::state_carve`).
-struct KernelCarves<'a> {
-    /// The target's runtime.
-    runtime: &'a str,
+struct KernelCarves {
     /// The kernel commits a module's heap whole at instantiation.
     commits_heaps: bool,
     /// The kernel grows heaps in segments, `(segments, quantum)`, past the
@@ -742,26 +739,9 @@ struct KernelCarves<'a> {
     /// Every module runs through a module host taking `(state, scratch)`
     /// from the arena in place of the module's own (wasm).
     module_host: Option<(u64, u64)>,
-    /// The natives the kernel instantiates, `(name hash, state bytes)`.
-    natives: &'static [(u32, u32)],
 }
 
-impl KernelCarves<'_> {
-    /// A native instance of type `hash` with `params`: its vtable's state, and
-    /// the module heap it seats for its instance where it seats one. `None`
-    /// for a type the kernel has no native of.
-    fn native(&self, hash: u32, params: &[u8]) -> Option<u64> {
-        use crate::capacity::state_carve;
-        let state = self
-            .natives
-            .iter()
-            .find(|&&(h, _)| h == hash)
-            .map(|&(_, bytes)| state_carve(bytes as u64))?;
-        let seat =
-            crate::capacity::kernel_native_seat(self.runtime, hash, params).map_or(0, state_carve);
-        Some(state + seat)
-    }
-
+impl KernelCarves {
     /// A module instance of `state` bytes with a heap cap of `heap` bytes and
     /// a declared heap of `declared` bytes (its type's arena, or the size its
     /// params give), `raw` when it declares raw arena use (params tag 0xEE).
@@ -817,9 +797,9 @@ fn raw_arena(params: &[u8]) -> bool {
     false
 }
 
-/// The graph's native instance types by name hash, for the state table's
-/// rows: every `modules:` entry's `type` (else its `name`).
-fn native_names(config: &serde_json::Value) -> std::collections::HashMap<u32, String> {
+/// The graph's instance types by name hash, for the state table's rows:
+/// every `modules:` entry's `type` (else its `name`).
+fn instance_names(config: &serde_json::Value) -> std::collections::HashMap<u32, String> {
     config
         .get("modules")
         .and_then(|m| m.as_array())
@@ -2052,12 +2032,21 @@ mod state_budget_tests {
     /// A built config holding one module record per instance:
     /// `(type, params TLV)`.
     fn image(instances: &[(&str, &[u8])]) -> Vec<u8> {
+        let flagged: Vec<(&str, bool, &[u8])> =
+            instances.iter().map(|&(ty, p)| (ty, false, p)).collect();
+        image_of(&flagged)
+    }
+
+    /// A built config holding one module record per instance:
+    /// `(type, a host provider realises it, params TLV)`.
+    fn image_of(instances: &[(&str, bool, &[u8])]) -> Vec<u8> {
         use fluxor_contracts::boot_config::{encode, BootConfigSpec, DomainRecord};
         use fluxor_contracts::graph::{GraphSpec, ModuleRecord};
         let modules: Vec<ModuleRecord<'_>> = instances
             .iter()
-            .map(|&(ty, params)| ModuleRecord {
+            .map(|&(ty, host_provider, params)| ModuleRecord {
                 name_hash: crate::hash::fnv1a_hash(ty.as_bytes()),
+                host_provider,
                 params,
                 ..ModuleRecord::default()
             })
@@ -2472,22 +2461,22 @@ mod state_budget_tests {
         fluxor_contracts::state_arena::carve_bytes(n as usize).expect("carves") as u64
     }
 
-    /// A graph of natives and a module is charged exactly what the kernel
-    /// carves for it: each native the state its vtable takes (its manifest's
-    /// `STATE_BYTES`), the module its state, each by the carve rule, beside
-    /// the elastic ceiling. An envelope of exactly that admits the graph; a
-    /// byte less is refused.
+    /// A graph of a host-provider module and a module is charged exactly
+    /// what the kernel carves for it: the host-provider instance the state
+    /// its kind takes (`host_provider::STATE_BYTES`), the module its state,
+    /// each by the carve rule, beside the elastic ceiling. An envelope of
+    /// exactly that admits the graph; a byte less is refused.
     #[test]
-    fn natives_and_modules_are_charged_what_the_kernel_carves() {
-        use fluxor_abi::platform::native::linux::{cli_in, cli_out};
+    fn host_providers_and_modules_are_charged_what_the_kernel_carves() {
+        use fluxor_contracts::host_provider::STATE_BYTES;
         let target = linux();
         let mods = [module("sensor", 320)];
-        let graph = image(&[("cli_in", &[]), ("sensor", &[]), ("cli_out", &[])]);
-        let carves = carve(cli_in::STATE_BYTES) + carve(320) + carve(cli_out::STATE_BYTES);
-        assert_eq!(carves, 72 + 328 + 72);
+        let graph = image_of(&[("pointer_provider", true, &[]), ("sensor", false, &[])]);
+        let carves = carve(STATE_BYTES) + carve(320);
+        assert_eq!(carves, 72 + 328);
         let need = carves + elastic("linux");
         let cfg = json!({
-            "modules": [{"name": "cli_in"}, {"name": "sensor"}, {"name": "cli_out"}],
+            "modules": [{"name": "pointer", "type": "pointer_provider"}, {"name": "sensor"}],
             "capacity": {"state_arena": need},
         });
         check_state_budget(&mods, &cfg, &graph, &target).expect("exactly the carves fits");
@@ -2499,23 +2488,53 @@ mod state_budget_tests {
             e.contains(&format!("needs {need} B")) && e.contains("over by 1 B"),
             "{e}"
         );
+        // Charged by its flag, not by its name: the same type unflagged is
+        // no module the image carries.
+        let unflagged = image_of(&[("pointer_provider", false, &[]), ("sensor", false, &[])]);
+        let cfg = json!({"modules": [{"name": "pointer", "type": "pointer_provider"}]});
+        let e = check_state_budget(&mods, &cfg, &unflagged, &target)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`pointer_provider`"), "{e}");
     }
 
-    /// A type that is neither a module of the image nor one of the target's
-    /// natives is refused by name: the kernel would refuse it at load.
+    /// `elastic_region: 0` declares that the graph takes no elastic grants:
+    /// the state arena is charged the carves alone, so an envelope of exactly
+    /// them admits the graph and a byte less is refused.
     #[test]
-    fn an_unknown_native_is_refused() {
+    fn a_zero_elastic_ceiling_is_charged_nothing() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let target = crate::target::load_target("bcm2712", &root).expect("bcm2712 target");
+        let mods = [module("sensor", 320)];
+        let graph = image(&[("sensor", &[])]);
+        let need = carve(320);
+        let cfg = json!({"capacity": {"state_arena": need, "elastic_region": 0}});
+        check_state_budget(&mods, &cfg, &graph, &target).expect("the carves alone fit");
+        let cfg = json!({"capacity": {"state_arena": need - 1, "elastic_region": 0}});
+        let e = check_state_budget(&mods, &cfg, &graph, &target)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("needs {need} B")) && e.contains("over by 1 B"),
+            "{e}"
+        );
+    }
+
+    /// A type that is neither a module of the image nor one a host provider
+    /// realises is refused by name: the kernel would refuse it at load.
+    #[test]
+    fn an_unknown_instance_is_refused() {
         let target = linux();
-        let cfg = json!({"modules": [{"name": "no_such_native"}]});
+        let cfg = json!({"modules": [{"name": "no_such_module"}]});
         let e = check_state_budget(
             &[module("a", 64)],
             &cfg,
-            &image(&[("a", &[]), ("no_such_native", &[])]),
+            &image(&[("a", &[]), ("no_such_module", &[])]),
             &target,
         )
         .unwrap_err()
         .to_string();
-        assert!(e.contains("`no_such_native`"), "{e}");
+        assert!(e.contains("`no_such_module`"), "{e}");
     }
 
     /// On an elastic profile the kernel commits a module's declared heap whole
@@ -2645,33 +2664,17 @@ mod state_budget_tests {
     }
 
     /// On wasm every module runs through the module host, which carves its
-    /// own state and a scratch heap per module; the module's state lives in
-    /// its own linear memory. Natives are charged their declared state and
-    /// the heap they seat, sized from the instance's own params.
+    /// own state and a scratch heap per module; the module's state and heap
+    /// live in its own linear memory, so the host's carves are all a module
+    /// takes from the arena.
     #[test]
-    fn wasm_charges_the_module_host_and_natives() {
-        use fluxor_abi::platform::native::wasm::wasm_browser_canvas as canvas;
+    fn wasm_charges_the_module_host_for_every_module() {
         let target = wasm();
         let (host, scratch) =
             crate::capacity::kernel_module_host("wasm").expect("wasm hosts its modules");
-        // `z` publishes no state size: its state lives in its own linear
-        // memory, so the host's carve is all it takes from the arena.
         let mods = [module_with_heap("a", 4096, 8192), module("z", 0)];
-        // width 320 (tag 10), height 200 (tag 11).
-        let wh: &[u8] = &[
-            0xFE, 0x01, 10, 0, 10, 2, 0x40, 0x01, 11, 2, 0xC8, 0x00, 0xFF, 0x00,
-        ];
-        let graph = image(&[("a", &[]), ("z", &[]), ("wasm_browser_canvas", wh)]);
-        let [base, per_pixel, ..] = canvas::HEAP_SEAT;
-        let seat = base + per_pixel * 320 * 200;
-        assert_eq!(
-            fluxor_contracts::state_arena::heap_seat_bytes(&canvas::HEAP_SEAT, wh),
-            Some(seat as usize)
-        );
-        let need = 2 * (carve(host as u32) + carve(scratch as u32))
-            + carve(canvas::STATE_BYTES)
-            + carve(seat)
-            + elastic("wasm");
+        let graph = image(&[("a", &[]), ("z", &[])]);
+        let need = 2 * (carve(host as u32) + carve(scratch as u32)) + elastic("wasm");
         let cfg = json!({"capacity": {"state_arena": need}});
         check_state_budget(&mods, &cfg, &graph, &target).expect("exactly the carves fits");
         let cfg = json!({"capacity": {"state_arena": need - 1}});

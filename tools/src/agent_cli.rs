@@ -7,7 +7,7 @@
 //!
 //! `fluxor agent commit` — reconcile a single-workload desired state into a durable
 //! generation store and publish the committed plan blob for the Linux
-//! runtime's `FLUXOR_PLAN` staging. Prints the workload handle
+//! runtime's `--plan` staging. Prints the workload handle
 //! (`fluxor://<owner-uid-hex>/<generation>`) on stdout for the caller to track.
 //!
 //! `fluxor agent serve` and `fluxor agent call` — the agent protocol
@@ -74,7 +74,7 @@ pub struct ServeArgs {
     /// Generation-store directory (created if absent).
     #[arg(long)]
     pub store: PathBuf,
-    /// Path to publish the committed plan blob to (FLUXOR_PLAN target).
+    /// Path to publish the committed plan blob to (`fluxor-linux --plan` target).
     #[arg(long)]
     pub publish: PathBuf,
     /// Directory of workload packages, one per `<workload digest hex>/`.
@@ -234,7 +234,7 @@ pub struct CommitArgs {
     /// Generation-store directory (created if absent).
     #[arg(long)]
     pub store: PathBuf,
-    /// Path to publish the committed plan blob to (FLUXOR_PLAN target).
+    /// Path to publish the committed plan blob to (`fluxor-linux --plan` target).
     #[arg(long)]
     pub publish: PathBuf,
     /// Owner uid as 32 hex chars (dashes allowed).

@@ -50,14 +50,21 @@ use crate::kernel::module::gateway;
 use crate::platform::chip;
 use fluxor_contracts::isolation::{region_plan, Access, RegionModel, Span};
 
-/// How this die draws regions, from the silicon TOML.
+/// The MPU region the kernel's read-only RAM takes ([`protect_kernel_ro`]):
+/// the last, which outranks every other where they overlap.
+pub const KERNEL_RO_REGION: u8 = chip::ISOLATION_REGIONS - 1;
+
+/// Regions a gated module's domain may use: every other one.
+pub const MODULE_REGIONS: u8 = KERNEL_RO_REGION;
+
+/// How this die draws a gated module's regions, from the silicon TOML.
 pub const MODEL: RegionModel = if chip::ISOLATION_PMSAV8 {
     RegionModel::Pmsav8 {
-        regions: chip::ISOLATION_REGIONS,
+        regions: MODULE_REGIONS,
     }
 } else {
     RegionModel::Pmsav7 {
-        regions: chip::ISOLATION_REGIONS,
+        regions: MODULE_REGIONS,
     }
 };
 
@@ -500,7 +507,7 @@ unsafe fn program(d: &Domain) {
     unsafe {
         w(reg::MPU_CTRL, 0);
         crate::arch::cortex_m::dsb();
-        for n in 0..chip::ISOLATION_REGIONS as usize {
+        for n in 0..MODULE_REGIONS as usize {
             w(reg::MPU_RNR, n as u32);
             if n < d.count as usize {
                 w(reg::MPU_RBAR, d.regs[n].0);
@@ -516,10 +523,72 @@ unsafe fn program(d: &Domain) {
     }
 }
 
-unsafe fn mpu_off() {
+/// Clear the module's regions, leaving the kernel's read-only RAM region
+/// and the privileged default map.
+unsafe fn mpu_kernel_only() {
     // SAFETY: privileged.
     unsafe {
         w(reg::MPU_CTRL, 0);
+        crate::arch::cortex_m::dsb();
+        for n in 0..u32::from(MODULE_REGIONS) {
+            w(reg::MPU_RNR, n);
+            w(reg::MPU_RLAR_RASR, 0);
+        }
+        // PRIVDEFENA | ENABLE.
+        w(reg::MPU_CTRL, 0b101);
+        crate::arch::cortex_m::dsb();
+        crate::arch::cortex_m::isb();
+    }
+}
+
+unsafe extern "C" {
+    /// The kernel's RAM that is read-only once `Reset` has copied `.data`
+    /// (`link-rp.x`): the functions that run from RAM and the tables they
+    /// read.
+    static __kernel_ro_start: u8;
+    static __kernel_ro_end: u8;
+}
+
+/// The (RBAR, RLAR/RASR) pair of the kernel's read-only RAM region:
+/// privileged read and execute, no write, nothing unprivileged.
+fn kernel_ro_regs() -> (u32, u32) {
+    let start = core::ptr::addr_of!(__kernel_ro_start) as u32;
+    let end = core::ptr::addr_of!(__kernel_ro_end) as u32;
+    if chip::ISOLATION_PMSAV8 {
+        // AP=0b10: read-only, privileged only; XN clear; AttrIndx 0.
+        ((start & !0x1F) | (0b10 << 1), ((end - 1) & !0x1F) | 1)
+    } else {
+        // A power-of-two region from `start`, its subregions past the end
+        // disabled. The linker opens RAM with the block and ends it on the
+        // largest subregion (2 KiB), so no writable byte shares one.
+        let len = end - start;
+        let size = len.next_power_of_two().max(256);
+        let sub = size / 8;
+        let srd = (0xFFu32 << len.div_ceil(sub)) & 0xFF;
+        let size_field = size.trailing_zeros() - 1;
+        // AP=0b101: read-only, privileged only; XN clear; normal memory.
+        (
+            start,
+            (0b101 << 24) | (0b00_1100 << 16) | (srd << 8) | (size_field << 1) | 1,
+        )
+    }
+}
+
+/// Make the kernel's RAM-resident code and tables read-only on this core:
+/// one MPU region, privileged read and execute only, with the MPU on and the
+/// privileged default map behind it. A write from privileged code faults.
+/// Each core runs it for its own MPU, after `Reset` has copied `.data`.
+pub fn protect_kernel_ro() {
+    let (rbar, rasr) = kernel_ro_regs();
+    // SAFETY: privileged; the region only takes away write access to code
+    // and tables nothing writes after `Reset`.
+    unsafe {
+        w(reg::MPU_CTRL, 0);
+        crate::arch::cortex_m::dsb();
+        w(reg::MPU_RNR, u32::from(KERNEL_RO_REGION));
+        w(reg::MPU_RBAR, rbar);
+        w(reg::MPU_RLAR_RASR, rasr);
+        w(reg::MPU_CTRL, 0b101);
         crate::arch::cortex_m::dsb();
         crate::arch::cortex_m::isb();
     }
@@ -617,6 +686,7 @@ pub fn init_core() {
             w(reg::MPU_MAIR0, 0x0000_0444);
         }
     }
+    protect_kernel_ro();
 }
 
 // ── Entry ───────────────────────────────────────────────────────────
@@ -717,7 +787,7 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
         unsafe {
             (*cb).outcome = outcome;
             (*cb).active = 0;
-            mpu_off();
+            mpu_kernel_only();
         }
         RETURN
     };

@@ -6,7 +6,7 @@
 // envelope," realized by two backends chosen by placement, never by the
 // consumer:
 //   * fmod-graph backend    — MPU/EL0 + owner (bare metal),
-//   * host-process backend  — OS process isolation (Linux).
+//   * host-process backend  — OS process isolation (a process host).
 //
 // The consumer (e.g. a workload manager) says WHAT to run and THE ENVELOPE, never
 // HOW to isolate it or ON WHICH PLATFORM. Consistency rule: the same spec must
@@ -27,10 +27,9 @@
 //
 //   HOST-PROCESS MECHANICS ARE NOT HERE: command execution, PTY sessions,
 //     stdout/stderr drains, and rootfs bundles are one backend's
-//     implementation vocabulary. They live in the host-scoped class
-//     `abi::platform::linux::host_process`, which takes this contract's
-//     handles in its handle slot — registered only where a
-//     host platform exists; an unregistered class returns ENOSYS. The
+//     implementation vocabulary. They live in a host platform's own
+//     host-process class, which takes this contract's handles in its
+//     handle slot — registered only where such a platform exists; an unregistered class returns ENOSYS. The
 //     `source_kind` byte here defines only the native artifacts
 //     (`SOURCE_FMOD_GRAPH = 0`, `SOURCE_FMOD_PACK = 2`); other kinds are
 //     backend-defined.
@@ -43,7 +42,7 @@
 //     hardening knobs with no portable meaning. fluxor defines only the
 //     envelope MECHANISM — it validates shape and routes a namespace to the
 //     matching backend, and never enumerates keys. So this contract names zero
-//     platform concepts (`seccomp`/`caps`/`selinux` are vocabulary in the Linux
+//     platform concepts (`seccomp`/`caps`/`selinux` are vocabulary in a host
 //     backend's own docs, not here).
 //
 // Load-bearing invariant: the header alone must fully establish the isolation
@@ -111,8 +110,8 @@ pub use super::super::registry::workload::SIGNAL;
 /// back. `ENOENT` when nothing carries the identity.
 pub use super::super::registry::workload::DESTROY;
 
-// The host-process mechanics (exec, PTY, read) are the `host_process`
-// contract, `abi::platform::linux::host_process`.
+// The host-process mechanics (exec, terminal sessions, read) are a host
+// platform's own host-process class, never this contract's.
 
 /// `LANE` — one of the caller's own lanes into a workload it staged from an
 /// fmod graph: an edge of its composed graph whose endpoint is the caller
@@ -274,8 +273,8 @@ pub const POSTURE_SHARED: u8 = 0;
 /// bounded by its deadline times its restart rate. A metal backend realizes
 /// a `SHARED` request at this posture (a posture is a floor).
 pub const POSTURE_ISOLATED: u8 = 1;
-/// `isolated` + reduced attack surface (Linux: reduced syscall + privilege
-/// surface; metal: strongest isolation-region config). Backend refinements
+/// `isolated` + reduced attack surface (a process host: reduced system-call
+/// and privilege surface; metal: strongest isolation-region config). Backend refinements
 /// are options entries. A backend advertises it in [`CAPS`] only where it realizes
 /// it; a request that widens the reduced surface back out (an opt-out a
 /// backend's source offers for a privileged workload) is `EINVAL` at this
@@ -540,8 +539,8 @@ pub mod owners {
         h[H_PLAN_DIGEST..H_PLAN_DIGEST + 32].copy_from_slice(plan_digest);
     }
 }
-// Every other source kind is backend-defined (the linux host-process source kind is
-// `abi::platform::linux::host_process::SOURCE_HOST_PROCESS`).
+// Every other source kind is backend-defined (a host platform's host-process
+// class states its own).
 
 // ---- WAIT state byte ----
 pub const STATE_RUNNING: u8 = 0;

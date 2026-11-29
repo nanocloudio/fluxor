@@ -1,67 +1,67 @@
-//! One direction of one lane channel: a single-producer single-consumer ring
-//! in a sealed `memfd` both processes map.
+//! The Linux binding of one lane ring (`fluxor_contracts::host_lane::ring`):
+//! the ring's region is a `memfd` both processes map, sealed
+//! `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` before the peer sees it, so
+//! its size is fixed for good; the receiving side checks the seals, the size
+//! and the header before it maps it. The layout, the record framing and the
+//! capacity rule are the contract's, re-exported here.
 //!
-//! ```text
-//! [0..4)   "FXLN"
-//! [4..8)   capacity: u32 LE   — bytes of data area, a multiple of 4
-//! [8..12)  max_record: u32 LE — the channel's largest record
-//! [16..24) producer index: u64, atomic (bytes ever committed)
-//! [24..32) consumer index: u64, atomic (bytes ever released)
-//! [32..36) waiting: u32, atomic — the consumer is asleep on the doorbell
-//! [64..)   data area
-//! ```
-//!
-//! A record is `[len:u32 LE][bytes]` padded to 4 and never split: when it
-//! would straddle the end of the data area, a pad marker (`len =
-//! u32::MAX`) fills the rest and the record starts at 0. A record that
-//! does not fit whole is refused whole; the overload policy above the ring
-//! decides whether to drop it or hold it. The capacity is at least
-//! `2 · (max_record + 4)`, so a record always fits once the ring drains.
-//!
-//! Commit is the `Release` store of the producer index alone: a producer
-//! that dies mid-write leaves nothing visible. Each side keeps private
-//! copies of the capacity, the maximum and its own index, and treats the
-//! mapping as hostile: the peer's index must be monotonic and within
-//! capacity, a record's length is read once, and its bytes are copied out
-//! before anything parses them.
+//! Each side keeps private copies of the capacity, the maximum and its own
+//! index, and treats the mapping as hostile: the peer's index must be
+//! monotonic and within capacity, a record's length is read once, and its
+//! bytes are copied out before anything parses them.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
-/// The header's leading bytes.
-pub const MAGIC: [u8; 4] = *b"FXLN";
-/// Bytes before the data area.
-pub const HEADER: usize = 64;
-/// The length of a pad marker.
-pub const PAD: u32 = u32::MAX;
+pub use fluxor_contracts::host_lane::ring::{
+    capacity_for, footprint, HEADER, MAGIC, OFF_CAP, OFF_CONS, OFF_MAX, OFF_PROD, OFF_WAIT, PAD,
+};
 
-/// Where each header field sits.
-pub const OFF_CAP: usize = 4;
-pub const OFF_MAX: usize = 8;
-pub const OFF_PROD: usize = 16;
-pub const OFF_CONS: usize = 24;
-pub const OFF_WAIT: usize = 32;
+// What this binding adds to the contract's ring, until the `host_lane`
+// contract takes it at the next epoch. Neither changes what a module sees:
+// modules never see a lane.
+
+/// `[36..40) room: u32, atomic` — the producer, refused for want of room,
+/// is asleep until the consumer releases a record, and the consumer then
+/// rings `RING`/`LANE_RING` once. In the header's unassigned bytes.
+pub const OFF_ROOM: usize = 36;
+const _: () = assert!(OFF_ROOM >= OFF_WAIT + 4 && OFF_ROOM + 4 <= HEADER);
+
+/// The most data area a ring takes beyond [`capacity_for`]: what one
+/// direction of a lane holds in flight at most.
+pub const CAPACITY_MAX: usize = 16 << 20;
+
+/// The data area of a ring for a channel of `max_record` that should hold
+/// `want` bytes (the graph edge's buffer behind it): `want` rounded up to
+/// 4, at least [`capacity_for`] and at most [`CAPACITY_MAX`] unless that
+/// least is more. The side that makes a ring chooses its capacity, stated
+/// in its header, so a bulk stream crosses an edge's worth per exchange.
+pub const fn capacity_with(max_record: u32, want: usize) -> usize {
+    let least = capacity_for(max_record);
+    let want = if want > CAPACITY_MAX {
+        CAPACITY_MAX
+    } else {
+        (want + 3) & !3
+    };
+    if want > least {
+        want
+    } else {
+        least
+    }
+}
+
+/// Whether `cap` is a data area a ring for a channel of `max_record` may
+/// have: a multiple of 4, at least [`capacity_for`], and no more than
+/// [`capacity_with`] gives.
+pub const fn capacity_ok(max_record: u32, cap: usize) -> bool {
+    cap.is_multiple_of(4)
+        && cap >= capacity_for(max_record)
+        && cap <= capacity_with(max_record, CAPACITY_MAX)
+}
 
 /// The seals a ring's `memfd` carries before the peer sees it: its size is
 /// fixed and the seals themselves are.
 const SEALS: libc::c_int = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
-
-/// What a record of `len` bytes takes of the ring: its length word and its
-/// bytes, padded to 4.
-pub const fn footprint(len: usize) -> usize {
-    4 + ((len + 3) & !3)
-}
-
-/// The data area a channel of `max_record` gets: room for two records at
-/// the maximum, so one always fits once the ring has drained.
-pub const fn capacity_for(max_record: u32) -> usize {
-    let two = 2 * footprint(max_record as usize);
-    if two < 256 {
-        256
-    } else {
-        two
-    }
-}
 
 /// Why a ring could not be made or attached, or what the peer did to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,11 +141,12 @@ fn errno() -> i32 {
         .unwrap_or(libc::EIO)
 }
 
-/// Make a ring for a channel of `max_record`: a sealed `memfd` holding the
-/// header and the data area, and its mapping. Returns the descriptor to
-/// hand the peer and the producer or consumer half this side keeps.
-fn create(max_record: u32) -> Result<(OwnedFd, Mapping, u64), RingError> {
-    let cap = capacity_for(max_record);
+/// Make a ring for a channel of `max_record` holding `want` bytes
+/// ([`capacity_with`]): a sealed `memfd` holding the header and the data
+/// area, and its mapping. Returns the descriptor to hand the peer and the
+/// producer or consumer half this side keeps.
+fn create(max_record: u32, want: usize) -> Result<(OwnedFd, Mapping, u64), RingError> {
+    let cap = capacity_with(max_record, want);
     let len = HEADER + cap;
     // SAFETY: a static NUL-terminated name and flags; the result is checked.
     let raw = unsafe {
@@ -177,12 +178,14 @@ fn create(max_record: u32) -> Result<(OwnedFd, Mapping, u64), RingError> {
     map.u64_at(OFF_PROD).store(0, Ordering::Relaxed);
     map.u64_at(OFF_CONS).store(0, Ordering::Relaxed);
     map.u32_at(OFF_WAIT).store(0, Ordering::Relaxed);
+    map.u32_at(OFF_ROOM).store(0, Ordering::Relaxed);
     fence(Ordering::Release);
     Ok((fd, map, cap as u64))
 }
 
 /// Map a ring the peer made for a channel of `max_record`, refusing one
-/// that is not sealed, not the size its header states, or whose header
+/// that is not sealed, whose data area is not one such a ring may have
+/// ([`capacity_ok`]), not the size its header states, or whose header
 /// disagrees with the channel.
 fn attach(fd: &OwnedFd, max_record: u32) -> Result<(Mapping, u64), RingError> {
     // SAFETY: integer arguments on a descriptor we hold.
@@ -197,8 +200,8 @@ fn attach(fd: &OwnedFd, max_record: u32) -> Result<(Mapping, u64), RingError> {
         return Err(RingError::Os(errno()));
     }
     let size = st.st_size as usize;
-    let cap = capacity_for(max_record);
-    if size != HEADER + cap {
+    let cap = size.saturating_sub(HEADER);
+    if size < HEADER || !capacity_ok(max_record, cap) {
         return Err(RingError::Shape);
     }
     let map = Mapping::map(fd, size)?;
@@ -234,10 +237,15 @@ pub enum Push {
 }
 
 impl Producer {
-    /// Make a ring for a channel of `max_record` this side produces into;
-    /// the descriptor goes to the consumer.
+    /// Make a ring for a channel of `max_record` this side produces into,
+    /// of the least capacity; the descriptor goes to the consumer.
     pub fn create(max_record: u32) -> Result<(Producer, OwnedFd), RingError> {
-        let (fd, map, cap) = create(max_record)?;
+        Producer::with_capacity(max_record, 0)
+    }
+
+    /// As [`Producer::create`], holding `want` bytes ([`capacity_with`]).
+    pub fn with_capacity(max_record: u32, want: usize) -> Result<(Producer, OwnedFd), RingError> {
+        let (fd, map, cap) = create(max_record, want)?;
         Ok((Producer::over(map, cap, max_record), fd))
     }
 
@@ -311,6 +319,19 @@ impl Producer {
     pub fn take_waiting(&self) -> bool {
         fence(Ordering::SeqCst);
         self.map.u32_at(OFF_WAIT).swap(0, Ordering::SeqCst) != 0
+    }
+
+    /// Mark this side asleep until the consumer frees room: it rings once
+    /// it releases a record. The caller tries its commit once more after
+    /// this and before it sleeps.
+    pub fn set_room_waiting(&self) {
+        self.map.u32_at(OFF_ROOM).store(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Mark this side awake.
+    pub fn clear_room_waiting(&self) {
+        self.map.u32_at(OFF_ROOM).store(0, Ordering::SeqCst);
     }
 
     /// Whether everything committed has been released by the consumer.
@@ -405,10 +426,15 @@ pub enum Pop {
 }
 
 impl Consumer {
-    /// Make a ring for a channel of `max_record` this side consumes from;
-    /// the descriptor goes to the producer.
+    /// Make a ring for a channel of `max_record` this side consumes from,
+    /// of the least capacity; the descriptor goes to the producer.
     pub fn create(max_record: u32) -> Result<(Consumer, OwnedFd), RingError> {
-        let (fd, map, cap) = create(max_record)?;
+        Consumer::with_capacity(max_record, 0)
+    }
+
+    /// As [`Consumer::create`], holding `want` bytes ([`capacity_with`]).
+    pub fn with_capacity(max_record: u32, want: usize) -> Result<(Consumer, OwnedFd), RingError> {
+        let (fd, map, cap) = create(max_record, want)?;
         Ok((Consumer::over(map, cap, max_record), fd))
     }
 
@@ -505,6 +531,13 @@ impl Consumer {
         }
     }
 
+    /// Whether the producer is asleep waiting for room, clearing the flag:
+    /// the consumer rings once per sleep, however many records it releases.
+    pub fn take_room_waiting(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.map.u32_at(OFF_ROOM).swap(0, Ordering::SeqCst) != 0
+    }
+
     /// Mark this side asleep on the doorbell. The caller looks at the ring
     /// once more after this and before it sleeps.
     pub fn set_waiting(&self) {
@@ -515,5 +548,32 @@ impl Consumer {
     /// Mark this side awake.
     pub fn clear_waiting(&self) {
         self.map.u32_at(OFF_WAIT).store(0, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// This binding's additions to the contract's ring, locked: a change
+    /// here is a change the runtime and every provider must make together.
+    #[test]
+    fn the_bindings_ring_additions_are_locked() {
+        assert_eq!(OFF_ROOM, 36);
+        assert_eq!(CAPACITY_MAX, 16 << 20);
+        assert_eq!(capacity_with(1000, 0), 2008);
+        assert_eq!(capacity_with(1000, 65_533), 65_536);
+        assert_eq!(capacity_with(1000, usize::MAX), 16 << 20);
+        assert_eq!(capacity_with(16 << 20, 0), 2 * ((16 << 20) + 4));
+        assert!(capacity_ok(1000, 2008) && capacity_ok(1000, 16 << 20));
+        assert!(!capacity_ok(1000, 2004));
+        assert!(!capacity_ok(1000, 4098));
+        assert!(!capacity_ok(1000, (16 << 20) + 4));
+    }
+
+    #[test]
+    fn ready_follows_the_contracts_last_kind() {
+        assert_eq!(crate::control::READY, 17);
+        assert_eq!(crate::control::READY, fluxor_contracts::host_lane::EXIT + 1);
     }
 }

@@ -196,11 +196,9 @@ mod handles {
     const MAX: usize = crate::kernel::config::static_slots(POOL_HANDLES);
     /// `(module + 1) << 32 | handle`; 0 is a free slot.
     static MINTED: crate::kernel::mem::table::Table<AtomicU64, MAX> =
-        crate::boot_table!(MAX, AtomicU64::new(0), POOL_HANDLES);
+        crate::boot_table!(MAX, AtomicU64::new(0));
 
     fn slots() -> &'static [AtomicU64] {
-        MINTED
-            .size_unplanned(|| crate::kernel::sys::resource_ledger::ceiling(POOL_HANDLES) as usize);
         &MINTED
     }
 

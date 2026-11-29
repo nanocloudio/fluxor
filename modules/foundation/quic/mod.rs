@@ -3952,11 +3952,16 @@ unsafe fn alloc_server_connection(s: &mut QuicState, ip: &[u8; 16], port: u16) -
             // start the span clock when telemetry is wired. Head-sampling is
             // decided once here and latched in `sampled_flags`; the close path
             // emits the span. Zero-cost (no mint) when no consumer is subscribed.
-            if dev_telemetry_enabled(sys) {
-                dev_csprng_fill(sys, conn.trace_id.as_mut_ptr(), 16);
-                dev_csprng_fill(sys, conn.span_id.as_mut_ptr(), 8);
+            // Ids the pool cannot give leave the connection unsampled.
+            if dev_telemetry_enabled(sys)
+                && dev_csprng_fill(sys, conn.trace_id.as_mut_ptr(), 16) >= 0
+                && dev_csprng_fill(sys, conn.span_id.as_mut_ptr(), 8) >= 0
+            {
                 conn.sampled_flags = ingress_sample_decision(permille, &conn.trace_id);
                 conn.span_start_us = dev_micros(sys);
+            } else {
+                conn.trace_id = [0; 16];
+                conn.span_id = [0; 8];
             }
 
             // Assign ECDH keypair.

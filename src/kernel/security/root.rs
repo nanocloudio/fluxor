@@ -9,7 +9,7 @@
 //! runs gated or not at all; a node image must carry a signature by it.
 //!
 //! What binds the image to the device is the target's boot chain (RP2350
-//! secure boot, Pi 5 signed boot, UEFI Secure Boot, the Linux binary's
+//! secure boot, Pi 5 signed boot, UEFI Secure Boot, a hosted runtime binary's
 //! provenance), not this item.
 
 use crate::abi::wire::image_root as item;

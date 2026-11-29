@@ -778,6 +778,13 @@ extern "C" fn uefi_main(info: *const BootInfo) -> ! {
     crate::kernel::sys::log_ring::activate_local();
 
     crate::kernel::boot(&hal::HAL_OPS);
+    // The node's plan state, owned here for the run.
+    crate::kernel::workload::owner_plan::install({
+        static mut PLANS: crate::kernel::workload::owner_plan::PlanStore =
+            crate::kernel::workload::owner_plan::PlanStore::new();
+        // SAFETY: boot, once, on the boot core: the one reference to it.
+        unsafe { &mut *core::ptr::addr_of_mut!(PLANS) }
+    });
     crate::kernel::exec::step_guard::init();
     if !step_guard_self_test(&clock) {
         con.puts("[boot] error step_guard not_caught\n");

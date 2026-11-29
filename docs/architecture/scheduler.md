@@ -650,6 +650,12 @@ line is masked at the interrupt controller in the handler itself
 level-triggered line cannot refire before thread context sees the latch.
 The binding stays until thread context.
 
+A step's cycles are the core's cycle counter read on either side of the
+module's entry, with nothing of the handler's between the two reads. On RP,
+where the kernel executes in place, the measuring call and the counter
+read run from RAM: the count holds the module's own instructions and its
+own flash fetches, never the kernel's.
+
 The domain's next pass, on its own core, takes the latch: `Done`
 finalizes the module; an error or overrun goes through the module's fault
 policy as for a stepped module (fault record, `MON_FAULT`; `Skip`

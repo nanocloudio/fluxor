@@ -441,6 +441,9 @@ struct TomlTargetMeta {
     runtime: String,
     /// The module ABI it loads: its artefact shelf, store tag and pin.
     module_abi: String,
+    /// Its platform runs host-provider modules (`[host_provider]`).
+    #[serde(default)]
+    host_providers: bool,
 }
 
 #[derive(Deserialize)]
@@ -588,6 +591,10 @@ pub struct TargetDescriptor {
     /// `[target].module_abi`: the bytes this target loads — its artefact
     /// shelf (`target/fluxor/<abi>/modules`), store tag and pin.
     pub module_abi: String,
+    /// `[target].host_providers`: the platform realises a host-provider
+    /// module (`[host_provider]`), an executable the host runs. A graph
+    /// composing one for a target without it is refused.
+    pub host_providers: bool,
     /// Board description, if loaded via board file
     pub board_description: Option<String>,
     /// Build configuration (None for validation-only targets)
@@ -1155,6 +1162,7 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
         board_description: None,
         runtime: silicon.target.runtime,
         module_abi: silicon.target.module_abi,
+        host_providers: silicon.target.host_providers,
         build,
         max_pin: silicon.gpio.max_pin.unwrap_or(29),
         reserved_pins: Vec::new(),

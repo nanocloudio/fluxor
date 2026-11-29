@@ -1,0 +1,38 @@
+[package]
+name              = "fluxor-provider-gpu"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Host provider of the GPU contract on Linux: compute and offscreen raster over wgpu on Vulkan"
+
+# The library is the device ([`GpuProvider`]: command bytes in, outcome
+# bytes out), driven against a real adapter by its own tests; the binary
+# serves it through a host lane.
+[lib]
+name = "fluxor_provider_gpu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxor-provider-gpu"
+path = "src/main.rs"
+
+[dependencies]
+# The GPU contract's shared cores (validation, handles, fences, epochs) and
+# the ABI surface digest its HELLO states.
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+fluxor-sdk = { path = "../../../crates/fluxor-sdk" }
+fluxor-host-lane = { path = "../lane" }
+# Its argument's words.
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+# wgpu on Vulkan, compute and offscreen raster only. `default-features =
+# false` drops every backend but Vulkan and every shader front end but WGSL:
+# the provider advertises WGSL as its one program target, so compiling
+# SPIR-V or GLSL support in would be weight behind a door it keeps shut.
+# `pollster` blocks the device thread on wgpu's async calls, never the serve
+# loop, which is the reason that thread exists.
+wgpu = { version = "26.0.1", default-features = false, features = ["vulkan", "wgsl"] }
+pollster = "0.4.0"
+
+[lints]
+workspace = true

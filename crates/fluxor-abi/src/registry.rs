@@ -2,8 +2,8 @@
 // By `fluxor abi-regen` from `registry.toml`. Edit that file and
 // regenerate; never edit this one.
 //
-// Scalars and `match` lookups only: nothing here places an address in
-// a module's `.rodata`.
+// Scalars, scalar tables and `match` lookups only: nothing here places
+// an address in a module's `.rodata`.
 
 /// Bumped by hand when a meaning changes without a number changing.
 pub const SEMANTIC_EPOCH: u32 = 1;
@@ -1071,6 +1071,8 @@ pub fn module_providable(id: u16) -> bool {
             | 0x000e
             | 0x000f
             | 0x0012
+            | 0x0013
+            | 0x0014
             | 0x0015
             | 0x0016
             | 0x0026
@@ -1452,469 +1454,247 @@ pub enum OpGrant {
     Grant(u8),
 }
 
-/// The grant `op` needs, or `None` when the registry does not list it:
-/// an op the registry does not list does not exist.
-pub fn op_grant(op: u32) -> Option<OpGrant> {
-    match op {
-        0x0001 => Some(OpGrant::Free),
-        0x0006 => Some(OpGrant::Free),
-        0x0008 => Some(OpGrant::Free),
-        0x0009 => Some(OpGrant::Free),
-        0x000a => Some(OpGrant::Free),
-        0x000b => Some(OpGrant::Free),
-        0x000c => Some(OpGrant::Free),
-        0x000d => Some(OpGrant::Free),
-        0x002a => Some(OpGrant::Free),
-        0x002b => Some(OpGrant::Free),
-        0x002c => Some(OpGrant::Free),
-        0x002d => Some(OpGrant::Free),
-        0x002e => Some(OpGrant::Free),
-        0x002f => Some(OpGrant::Free),
-        0x0030 => Some(OpGrant::Free),
-        0x0031 => Some(OpGrant::Free),
-        0x0033 => Some(OpGrant::Free),
-        0x003a => Some(OpGrant::Free),
-        0x003b => Some(OpGrant::Free),
-        0x003c => Some(OpGrant::Free),
-        0x003d => Some(OpGrant::Free),
-        0x0040 => Some(OpGrant::Free),
-        0x0041 => Some(OpGrant::Free),
-        0x0042 => Some(OpGrant::Free),
-        0x0043 => Some(OpGrant::Free),
-        0x0045 => Some(OpGrant::Free),
-        0x0046 => Some(OpGrant::Free),
-        0x0050 => Some(OpGrant::Free),
-        0x0052 => Some(OpGrant::Grant(grant::KERNEL_SIGNAL_CORE)),
-        0x0053 => Some(OpGrant::Free),
-        0x0054 => Some(OpGrant::Free),
-        0x0055 => Some(OpGrant::Free),
-        0x0056 => Some(OpGrant::Grant(grant::SEAL_KEY)),
-        0x0057 => Some(OpGrant::Free),
-        0x0058 => Some(OpGrant::Free),
-        0x0059 => Some(OpGrant::Free),
-        0x005a => Some(OpGrant::Free),
-        0x0066 => Some(OpGrant::Grant(grant::KERNEL_SERIAL)),
-        0x00fe => Some(OpGrant::Free),
-        0x0100 => Some(OpGrant::Free),
-        0x0101 => Some(OpGrant::Free),
-        0x0102 => Some(OpGrant::Free),
-        0x0103 => Some(OpGrant::Free),
-        0x0104 => Some(OpGrant::Free),
-        0x0105 => Some(OpGrant::Free),
-        0x0107 => Some(OpGrant::Free),
-        0x010c => Some(OpGrant::Free),
-        0x0110 => Some(OpGrant::Free),
-        0x0111 => Some(OpGrant::Free),
-        0x0112 => Some(OpGrant::Free),
-        0x0113 => Some(OpGrant::Free),
-        0x0114 => Some(OpGrant::Free),
-        0x0202 => Some(OpGrant::Free),
-        0x0203 => Some(OpGrant::Free),
-        0x0204 => Some(OpGrant::Free),
-        0x0205 => Some(OpGrant::Free),
-        0x0206 => Some(OpGrant::Free),
-        0x0207 => Some(OpGrant::Free),
-        0x0208 => Some(OpGrant::Free),
-        0x0209 => Some(OpGrant::Free),
-        0x020a => Some(OpGrant::Grant(grant::TIMER_DISCIPLINE)),
-        0x0300 => Some(OpGrant::Contract(0x0003)),
-        0x0400 => Some(OpGrant::Free),
-        0x0401 => Some(OpGrant::Free),
-        0x0402 => Some(OpGrant::Free),
-        0x0403 => Some(OpGrant::Free),
-        0x0451 => Some(OpGrant::Grant(grant::EVENT_BIND_IRQ)),
-        0x0500 => Some(OpGrant::Contract(0x0005)),
-        0x0501 => Some(OpGrant::Contract(0x0005)),
-        0x0502 => Some(OpGrant::Contract(0x0005)),
-        0x0503 => Some(OpGrant::Contract(0x0005)),
-        0x0504 => Some(OpGrant::Contract(0x0005)),
-        0x0505 => Some(OpGrant::Contract(0x0005)),
-        0x0506 => Some(OpGrant::Contract(0x0005)),
-        0x0507 => Some(OpGrant::Contract(0x0005)),
-        0x0508 => Some(OpGrant::Contract(0x0005)),
-        0x0509 => Some(OpGrant::Contract(0x0005)),
-        0x050a => Some(OpGrant::Contract(0x0005)),
-        0x050b => Some(OpGrant::Contract(0x0005)),
-        0x050c => Some(OpGrant::Contract(0x0005)),
-        0x050d => Some(OpGrant::Contract(0x0005)),
-        0x050e => Some(OpGrant::Contract(0x0005)),
-        0x050f => Some(OpGrant::Contract(0x0005)),
-        0x0510 => Some(OpGrant::Contract(0x0005)),
-        0x0511 => Some(OpGrant::Contract(0x0005)),
-        0x0512 => Some(OpGrant::Contract(0x0005)),
-        0x0513 => Some(OpGrant::Contract(0x0005)),
-        0x0514 => Some(OpGrant::Contract(0x0005)),
-        0x0515 => Some(OpGrant::Contract(0x0005)),
-        0x0516 => Some(OpGrant::Contract(0x0005)),
-        0x0517 => Some(OpGrant::Contract(0x0005)),
-        0x0518 => Some(OpGrant::Contract(0x0005)),
-        0x0600 => Some(OpGrant::Contract(0x0006)),
-        0x0601 => Some(OpGrant::Contract(0x0006)),
-        0x0602 => Some(OpGrant::Contract(0x0006)),
-        0x0603 => Some(OpGrant::Contract(0x0006)),
-        0x0604 => Some(OpGrant::Contract(0x0006)),
-        0x0605 => Some(OpGrant::Contract(0x0006)),
-        0x0606 => Some(OpGrant::Contract(0x0006)),
-        0x0607 => Some(OpGrant::Contract(0x0006)),
-        0x060a => Some(OpGrant::Contract(0x0006)),
-        0x0700 => Some(OpGrant::Contract(0x0007)),
-        0x0701 => Some(OpGrant::Contract(0x0007)),
-        0x0702 => Some(OpGrant::Contract(0x0007)),
-        0x0703 => Some(OpGrant::Contract(0x0007)),
-        0x0704 => Some(OpGrant::Contract(0x0007)),
-        0x0705 => Some(OpGrant::Contract(0x0007)),
-        0x0706 => Some(OpGrant::Contract(0x0007)),
-        0x0707 => Some(OpGrant::Contract(0x0007)),
-        0x0708 => Some(OpGrant::Contract(0x0007)),
-        0x0709 => Some(OpGrant::Contract(0x0007)),
-        0x070a => Some(OpGrant::Contract(0x0007)),
-        0x07ff => Some(OpGrant::Contract(0x0007)),
-        0x0800 => Some(OpGrant::Contract(0x0008)),
-        0x0801 => Some(OpGrant::Contract(0x0008)),
-        0x0802 => Some(OpGrant::Contract(0x0008)),
-        0x0803 => Some(OpGrant::Contract(0x0008)),
-        0x0804 => Some(OpGrant::Contract(0x0008)),
-        0x0805 => Some(OpGrant::Contract(0x0008)),
-        0x0806 => Some(OpGrant::Contract(0x0008)),
-        0x0807 => Some(OpGrant::Contract(0x0008)),
-        0x0900 => Some(OpGrant::Contract(0x0009)),
-        0x0901 => Some(OpGrant::Contract(0x0009)),
-        0x0903 => Some(OpGrant::Contract(0x0009)),
-        0x0904 => Some(OpGrant::Contract(0x0009)),
-        0x0905 => Some(OpGrant::Contract(0x0009)),
-        0x0906 => Some(OpGrant::Contract(0x0009)),
-        0x0907 => Some(OpGrant::Contract(0x0009)),
-        0x090a => Some(OpGrant::Contract(0x0009)),
-        0x090b => Some(OpGrant::Contract(0x0009)),
-        0x0910 => Some(OpGrant::Contract(0x0009)),
-        0x0911 => Some(OpGrant::Contract(0x0009)),
-        0x0912 => Some(OpGrant::Contract(0x0009)),
-        0x0913 => Some(OpGrant::Contract(0x0009)),
-        0x0914 => Some(OpGrant::Contract(0x0009)),
-        0x0915 => Some(OpGrant::Contract(0x0009)),
-        0x0916 => Some(OpGrant::Contract(0x0009)),
-        0x0920 => Some(OpGrant::Contract(0x0009)),
-        0x0921 => Some(OpGrant::Contract(0x0009)),
-        0x0922 => Some(OpGrant::Contract(0x0009)),
-        0x0923 => Some(OpGrant::Contract(0x0009)),
-        0x0924 => Some(OpGrant::Contract(0x0009)),
-        0x0925 => Some(OpGrant::Contract(0x0009)),
-        0x0927 => Some(OpGrant::Contract(0x0009)),
-        0x0a00 => Some(OpGrant::Contract(0x000a)),
-        0x0a01 => Some(OpGrant::Contract(0x000a)),
-        0x0a02 => Some(OpGrant::Contract(0x000a)),
-        0x0a03 => Some(OpGrant::Contract(0x000a)),
-        0x0a04 => Some(OpGrant::Contract(0x000a)),
-        0x0a05 => Some(OpGrant::Contract(0x000a)),
-        0x0b00 => Some(OpGrant::Contract(0x000b)),
-        0x0b01 => Some(OpGrant::Contract(0x000b)),
-        0x0b02 => Some(OpGrant::Contract(0x000b)),
-        0x0b03 => Some(OpGrant::Contract(0x000b)),
-        0x0b04 => Some(OpGrant::Contract(0x000b)),
-        0x0c00 => Some(OpGrant::Contract(0x000c)),
-        0x0c01 => Some(OpGrant::Contract(0x000c)),
-        0x0c02 => Some(OpGrant::Contract(0x000c)),
-        0x0c03 => Some(OpGrant::Contract(0x000c)),
-        0x0c04 => Some(OpGrant::Contract(0x000c)),
-        0x0d00 => Some(OpGrant::Contract(0x000d)),
-        0x0d01 => Some(OpGrant::Contract(0x000d)),
-        0x0d02 => Some(OpGrant::Contract(0x000d)),
-        0x0d03 => Some(OpGrant::Contract(0x000d)),
-        0x0d04 => Some(OpGrant::Contract(0x000d)),
-        0x0d05 => Some(OpGrant::Contract(0x000d)),
-        0x0d06 => Some(OpGrant::Contract(0x000d)),
-        0x0d07 => Some(OpGrant::Contract(0x000d)),
-        0x0d08 => Some(OpGrant::Contract(0x000d)),
-        0x0d09 => Some(OpGrant::Contract(0x000d)),
-        0x0d0a => Some(OpGrant::Contract(0x000d)),
-        0x0d0b => Some(OpGrant::Contract(0x000d)),
-        0x0d0c => Some(OpGrant::Contract(0x000d)),
-        0x0d0d => Some(OpGrant::Contract(0x000d)),
-        0x0d0e => Some(OpGrant::Contract(0x000d)),
-        0x0d0f => Some(OpGrant::Contract(0x000d)),
-        0x0d10 => Some(OpGrant::Contract(0x000d)),
-        0x0d11 => Some(OpGrant::Contract(0x000d)),
-        0x0d12 => Some(OpGrant::Contract(0x000d)),
-        0x0d13 => Some(OpGrant::Contract(0x000d)),
-        0x0d14 => Some(OpGrant::Contract(0x000d)),
-        0x0d15 => Some(OpGrant::Contract(0x000d)),
-        0x0dff => Some(OpGrant::Contract(0x000d)),
-        0x0e00 => Some(OpGrant::Contract(0x000e)),
-        0x0e01 => Some(OpGrant::Contract(0x000e)),
-        0x0e02 => Some(OpGrant::Contract(0x000e)),
-        0x0e03 => Some(OpGrant::Contract(0x000e)),
-        0x0e04 => Some(OpGrant::Contract(0x000e)),
-        0x0e05 => Some(OpGrant::Contract(0x000e)),
-        0x0e06 => Some(OpGrant::Contract(0x000e)),
-        0x0e07 => Some(OpGrant::Contract(0x000e)),
-        0x0e08 => Some(OpGrant::Contract(0x000e)),
-        0x0eff => Some(OpGrant::Contract(0x000e)),
-        0x0f20 => Some(OpGrant::Contract(0x000f)),
-        0x0f21 => Some(OpGrant::Contract(0x000f)),
-        0x0f22 => Some(OpGrant::Contract(0x000f)),
-        0x0f23 => Some(OpGrant::Contract(0x000f)),
-        0x0f24 => Some(OpGrant::Contract(0x000f)),
-        0x0f25 => Some(OpGrant::Contract(0x000f)),
-        0x0f26 => Some(OpGrant::Contract(0x000f)),
-        0x0f27 => Some(OpGrant::Contract(0x000f)),
-        0x0f28 => Some(OpGrant::Contract(0x000f)),
-        0x0f29 => Some(OpGrant::Contract(0x000f)),
-        0x0f2a => Some(OpGrant::Contract(0x000f)),
-        0x0f2b => Some(OpGrant::Contract(0x000f)),
-        0x0f2c => Some(OpGrant::Contract(0x000f)),
-        0x0fff => Some(OpGrant::Contract(0x000f)),
-        0x103e => Some(OpGrant::Free),
-        0x104d => Some(OpGrant::Contract(0x0010)),
-        0x104e => Some(OpGrant::Contract(0x0010)),
-        0x104f => Some(OpGrant::Contract(0x0010)),
-        0x1124 => Some(OpGrant::Free),
-        0x1125 => Some(OpGrant::Grant(grant::RESOURCE_POOL_SAMPLE)),
-        0x1126 => Some(OpGrant::Grant(grant::RESOURCE_OWNER_CHARGE)),
-        0x1127 => Some(OpGrant::Grant(grant::RESOURCE_OWNER_CHARGE)),
-        0x113f => Some(OpGrant::Free),
-        0x1234 => Some(OpGrant::Free),
-        0x1235 => Some(OpGrant::Free),
-        0x1236 => Some(OpGrant::Free),
-        0x1300 => Some(OpGrant::Contract(0x0013)),
-        0x1400 => Some(OpGrant::Contract(0x0014)),
-        0x1500 => Some(OpGrant::Grant(grant::NET_POLICY_REPLACE)),
-        0x1501 => Some(OpGrant::Grant(grant::NET_POLICY_REPLACE)),
-        0x1502 => Some(OpGrant::Contract(0x0015)),
-        0x1503 => Some(OpGrant::Contract(0x0015)),
-        0x15ff => Some(OpGrant::Contract(0x0015)),
-        0x1600 => Some(OpGrant::Grant(grant::NET_ROUTE_TABLE)),
-        0x1601 => Some(OpGrant::Grant(grant::NET_ROUTE_TABLE)),
-        0x1602 => Some(OpGrant::Grant(grant::NET_ROUTE_TABLE)),
-        0x1603 => Some(OpGrant::Grant(grant::NET_ROUTE_TABLE)),
-        0x1604 => Some(OpGrant::Grant(grant::NET_ROUTE_TABLE)),
-        0x16ff => Some(OpGrant::Contract(0x0016)),
-        0x1700 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1701 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1702 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1703 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1704 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1705 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x170b => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x170c => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x170d => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1712 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1714 => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x17ff => Some(OpGrant::Grant(grant::WORKLOAD_CREATE)),
-        0x1800 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1801 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1802 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1803 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1804 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1805 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1806 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1807 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1808 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1809 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x18ff => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x1900 => Some(OpGrant::Grant(grant::HOST_MOUNT_MOUNT)),
-        0x1901 => Some(OpGrant::Grant(grant::HOST_MOUNT_MOUNT)),
-        0x1902 => Some(OpGrant::Contract(0x0019)),
-        0x1903 => Some(OpGrant::Grant(grant::HOST_MOUNT_MOUNT)),
-        0x1904 => Some(OpGrant::Grant(grant::HOST_MOUNT_MOUNT)),
-        0x1905 => Some(OpGrant::Grant(grant::HOST_MOUNT_MOUNT)),
-        0x1906 => Some(OpGrant::Grant(grant::HOST_MOUNT_MOUNT)),
-        0x19ff => Some(OpGrant::Contract(0x0019)),
-        0x1a00 => Some(OpGrant::Contract(0x001a)),
-        0x1a01 => Some(OpGrant::Contract(0x001a)),
-        0x1ca0 => Some(OpGrant::Contract(0x001c)),
-        0x1ca1 => Some(OpGrant::Contract(0x001c)),
-        0x1ca2 => Some(OpGrant::Contract(0x001c)),
-        0x1ca3 => Some(OpGrant::Contract(0x001c)),
-        0x1ca4 => Some(OpGrant::Contract(0x001c)),
-        0x1ca5 => Some(OpGrant::Contract(0x001c)),
-        0x1ca6 => Some(OpGrant::Contract(0x001c)),
-        0x1df0 => Some(OpGrant::Contract(0x001d)),
-        0x1df1 => Some(OpGrant::Contract(0x001d)),
-        0x1df2 => Some(OpGrant::Contract(0x001d)),
-        0x1df3 => Some(OpGrant::Contract(0x001d)),
-        0x1df4 => Some(OpGrant::Contract(0x001d)),
-        0x1e80 => Some(OpGrant::Contract(0x001e)),
-        0x1e81 => Some(OpGrant::Contract(0x001e)),
-        0x1e82 => Some(OpGrant::Contract(0x001e)),
-        0x1e83 => Some(OpGrant::Contract(0x001e)),
-        0x1e84 => Some(OpGrant::Contract(0x001e)),
-        0x1f85 => Some(OpGrant::Contract(0x001f)),
-        0x1f86 => Some(OpGrant::Contract(0x001f)),
-        0x1f87 => Some(OpGrant::Contract(0x001f)),
-        0x1f88 => Some(OpGrant::Contract(0x001f)),
-        0x1f89 => Some(OpGrant::Contract(0x001f)),
-        0x1f8a => Some(OpGrant::Contract(0x001f)),
-        0x1f8b => Some(OpGrant::Contract(0x001f)),
-        0x1f8c => Some(OpGrant::Contract(0x001f)),
-        0x2020 => Some(OpGrant::Grant(grant::RECONFIGURE_OTA)),
-        0x2021 => Some(OpGrant::Grant(grant::RECONFIGURE_OTA)),
-        0x2022 => Some(OpGrant::Grant(grant::RECONFIGURE_OWNER)),
-        0x2023 => Some(OpGrant::Contract(0x0020)),
-        0x2047 => Some(OpGrant::Grant(grant::RECONFIGURE_OWNER)),
-        0x2048 => Some(OpGrant::Grant(grant::RECONFIGURE_OWNER)),
-        0x2049 => Some(OpGrant::Grant(grant::RECONFIGURE_OWNER)),
-        0x204a => Some(OpGrant::Grant(grant::RECONFIGURE_OWNER)),
-        0x2068 => Some(OpGrant::Contract(0x0020)),
-        0x2069 => Some(OpGrant::Contract(0x0020)),
-        0x206a => Some(OpGrant::Contract(0x0020)),
-        0x206b => Some(OpGrant::Contract(0x0020)),
-        0x206c => Some(OpGrant::Contract(0x0020)),
-        0x206d => Some(OpGrant::Contract(0x0020)),
-        0x206e => Some(OpGrant::Contract(0x0020)),
-        0x206f => Some(OpGrant::Contract(0x0020)),
-        0x2132 => Some(OpGrant::Contract(0x0021)),
-        0x2152 => Some(OpGrant::Contract(0x0021)),
-        0x2153 => Some(OpGrant::Contract(0x0021)),
-        0x2154 => Some(OpGrant::Contract(0x0021)),
-        0x2155 => Some(OpGrant::Contract(0x0021)),
-        0x2156 => Some(OpGrant::Contract(0x0021)),
-        0x2157 => Some(OpGrant::Contract(0x0021)),
-        0x21e8 => Some(OpGrant::Free),
-        0x2244 => Some(OpGrant::Free),
-        0x22e0 => Some(OpGrant::Contract(0x0022)),
-        0x22e1 => Some(OpGrant::Contract(0x0022)),
-        0x22e2 => Some(OpGrant::Contract(0x0022)),
-        0x22e3 => Some(OpGrant::Contract(0x0022)),
-        0x2310 => Some(OpGrant::Contract(0x0023)),
-        0x2338 => Some(OpGrant::Contract(0x0023)),
-        0x2339 => Some(OpGrant::Contract(0x0023)),
-        0x24e4 => Some(OpGrant::Grant(grant::METAL_DEVICE_MMIO)),
-        0x24e5 => Some(OpGrant::Grant(grant::METAL_DEVICE_MMIO)),
-        0x24e6 => Some(OpGrant::Grant(grant::METAL_DEVICE_DMA)),
-        0x24e7 => Some(OpGrant::Grant(grant::METAL_DEVICE_DMA)),
-        0x24e8 => Some(OpGrant::Grant(grant::METAL_DEVICE_MMIO)),
-        0x24ea => Some(OpGrant::Grant(grant::METAL_DEVICE_DMA)),
-        0x24eb => Some(OpGrant::Grant(grant::METAL_DEVICE_DMA)),
-        0x24ec => Some(OpGrant::Grant(grant::METAL_DEVICE_DMA)),
-        0x24f5 => Some(OpGrant::Grant(grant::METAL_DEVICE_PCIE)),
-        0x24f6 => Some(OpGrant::Grant(grant::METAL_DEVICE_PCIE)),
-        0x24f7 => Some(OpGrant::Grant(grant::METAL_DEVICE_PCIE)),
-        0x2564 => Some(OpGrant::Contract(0x0025)),
-        0x2600 => Some(OpGrant::Contract(0x0026)),
-        0x2601 => Some(OpGrant::Contract(0x0026)),
-        0x2602 => Some(OpGrant::Contract(0x0026)),
-        0x2603 => Some(OpGrant::Contract(0x0026)),
-        0x2604 => Some(OpGrant::Contract(0x0026)),
-        0x2605 => Some(OpGrant::Contract(0x0026)),
-        0x2750 => Some(OpGrant::Contract(0x0027)),
-        0x2751 => Some(OpGrant::Contract(0x0027)),
-        0x2760 => Some(OpGrant::Contract(0x0027)),
-        0x2761 => Some(OpGrant::Contract(0x0027)),
-        0x2762 => Some(OpGrant::Contract(0x0027)),
-        0x2763 => Some(OpGrant::Contract(0x0027)),
-        0x2770 => Some(OpGrant::Contract(0x0027)),
-        0x2771 => Some(OpGrant::Contract(0x0027)),
-        0x2772 => Some(OpGrant::Contract(0x0027)),
-        0x2773 => Some(OpGrant::Contract(0x0027)),
-        0x2774 => Some(OpGrant::Contract(0x0027)),
-        0x2775 => Some(OpGrant::Contract(0x0027)),
-        0x2776 => Some(OpGrant::Contract(0x0027)),
-        0x2777 => Some(OpGrant::Contract(0x0027)),
-        0x2778 => Some(OpGrant::Contract(0x0027)),
-        0x2779 => Some(OpGrant::Contract(0x0027)),
-        0x277a => Some(OpGrant::Contract(0x0027)),
-        0x277b => Some(OpGrant::Contract(0x0027)),
-        0x277c => Some(OpGrant::Contract(0x0027)),
-        0x277f => Some(OpGrant::Contract(0x0027)),
-        0x27a0 => Some(OpGrant::Contract(0x0027)),
-        0x27a1 => Some(OpGrant::Contract(0x0027)),
-        0x27a2 => Some(OpGrant::Contract(0x0027)),
-        0x27a3 => Some(OpGrant::Contract(0x0027)),
-        0x27a4 => Some(OpGrant::Contract(0x0027)),
-        0x27b0 => Some(OpGrant::Contract(0x0027)),
-        0x27b1 => Some(OpGrant::Contract(0x0027)),
-        0x27b2 => Some(OpGrant::Contract(0x0027)),
-        0x27b3 => Some(OpGrant::Contract(0x0027)),
-        0x27b4 => Some(OpGrant::Contract(0x0027)),
-        0x27c0 => Some(OpGrant::Contract(0x0027)),
-        0x27c1 => Some(OpGrant::Contract(0x0027)),
-        0x27c2 => Some(OpGrant::Contract(0x0027)),
-        0x27c3 => Some(OpGrant::Contract(0x0027)),
-        0x27d0 => Some(OpGrant::Contract(0x0027)),
-        0x27d1 => Some(OpGrant::Contract(0x0027)),
-        0x27d2 => Some(OpGrant::Contract(0x0027)),
-        0x2800 => Some(OpGrant::Contract(0x0028)),
-        0x2801 => Some(OpGrant::Contract(0x0028)),
-        0x2802 => Some(OpGrant::Contract(0x0028)),
-        0x2803 => Some(OpGrant::Contract(0x0028)),
-        0x2804 => Some(OpGrant::Contract(0x0028)),
-        0x2900 => Some(OpGrant::Free),
-        0x2901 => Some(OpGrant::Grant(grant::LEND_BORROW)),
-        0x2902 => Some(OpGrant::Grant(grant::LEND_BORROW)),
-        0x2903 => Some(OpGrant::Free),
-        0x2a00 => Some(OpGrant::Contract(0x002a)),
-        0x2a01 => Some(OpGrant::Contract(0x002a)),
-        0x2a02 => Some(OpGrant::Contract(0x002a)),
-        0x2a03 => Some(OpGrant::Contract(0x002a)),
-        0x2a04 => Some(OpGrant::Contract(0x002a)),
-        0x2b00 => Some(OpGrant::Contract(0x002b)),
-        0x2c00 => Some(OpGrant::Contract(0x002c)),
-        0x2c01 => Some(OpGrant::Contract(0x002c)),
-        0x2c02 => Some(OpGrant::Contract(0x002c)),
-        _ => None,
+/// Each class's registered ops: `OP_CLASS[class] = (first, count)` names
+/// `OP_LOW[first..first + count]`, their low bytes ascending. An op's
+/// position in `OP_LOW` is its index in [`OP_WORD`].
+pub const OP_CLASS: OpClassTable = [
+    (0, 39),
+    (39, 13),
+    (52, 9),
+    (61, 1),
+    (62, 5),
+    (67, 25),
+    (92, 9),
+    (101, 12),
+    (113, 8),
+    (121, 23),
+    (144, 6),
+    (150, 5),
+    (155, 5),
+    (160, 23),
+    (183, 10),
+    (193, 14),
+    (207, 4),
+    (211, 5),
+    (216, 3),
+    (219, 1),
+    (220, 1),
+    (221, 5),
+    (226, 6),
+    (232, 12),
+    (244, 11),
+    (255, 8),
+    (263, 2),
+    (265, 0),
+    (265, 7),
+    (272, 5),
+    (277, 5),
+    (282, 8),
+    (290, 16),
+    (306, 8),
+    (314, 5),
+    (319, 3),
+    (322, 11),
+    (333, 1),
+    (334, 6),
+    (340, 37),
+    (377, 5),
+    (382, 4),
+    (386, 5),
+    (391, 1),
+    (392, 3),
+];
+
+/// Ops the registry lists.
+pub const OP_COUNT: usize = 395;
+
+/// Every op's low byte, by class (see [`OP_CLASS`]).
+pub const OP_LOW: OpLowTable = [
+    0x01, 0x06, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
+    0x33, 0x3a, 0x3b, 0x3c, 0x3d, 0x40, 0x41, 0x42, 0x43, 0x45, 0x46, 0x50, 0x52, 0x53, 0x54, 0x55,
+    0x56, 0x57, 0x58, 0x59, 0x5a, 0x66, 0xfe, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x0c, 0x10,
+    0x11, 0x12, 0x13, 0x14, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x00, 0x00, 0x01,
+    0x02, 0x03, 0x51, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+    0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x00, 0x01, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x0a, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+    0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x01, 0x03, 0x04, 0x05, 0x06, 0x07,
+    0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x27,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x01, 0x02, 0x03, 0x04,
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0xff, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0xff, 0x3e,
+    0x4d, 0x4e, 0x4f, 0x24, 0x25, 0x26, 0x27, 0x3f, 0x34, 0x35, 0x36, 0x00, 0x00, 0x00, 0x01, 0x02,
+    0x03, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0b, 0x0c,
+    0x0d, 0x12, 0x14, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xff, 0x00,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xff, 0x00, 0x01, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+    0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+    0x8b, 0x8c, 0x20, 0x21, 0x22, 0x23, 0x47, 0x48, 0x49, 0x4a, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d,
+    0x6e, 0x6f, 0x32, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0xe8, 0x44, 0xe0, 0xe1, 0xe2, 0xe3, 0x10,
+    0x38, 0x39, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xea, 0xeb, 0xec, 0xf5, 0xf6, 0xf7, 0x64, 0x00, 0x01,
+    0x02, 0x03, 0x04, 0x05, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+    0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xb0, 0xb1, 0xb2,
+    0xb3, 0xb4, 0xc0, 0xc1, 0xc2, 0xc3, 0xd0, 0xd1, 0xd2, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x01,
+    0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x02,
+];
+
+/// The shape of [`OP_CLASS`], for a copy of it.
+pub type OpClassTable = [(u16, u8); CONTRACTS_ASSIGNED];
+
+/// The shape of [`OP_LOW`], for a copy of it.
+pub type OpLowTable = [u8; OP_COUNT];
+
+/// Every op's grant, handle use and flags in one word (see [`op_word`]).
+pub const OP_WORD: [u16; OP_COUNT] = [
+    0x0f00, 0x0f00, 0x0f00, 0x0f00, 0x0f00, 0x0f00, 0x0f00, 0x0f00, 0x0000, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0000, 0x0f00, 0x0f00, 0x0f00, 0x0000, 0x0f00, 0x0000, 0x0000, 0x0100, 0x0200, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0081, 0x0400, 0x0f00, 0x0000, 0x0090, 0x0000, 0x0000, 0x0000,
+    0x0000, 0x0080, 0x0300, 0x1400, 0x0200, 0x0200, 0x0200, 0x0200, 0x0200, 0x0200, 0x0000, 0x0200,
+    0x0200, 0x0200, 0x0200, 0x0200, 0x0000, 0x0000, 0x1400, 0x1300, 0x0300, 0x2300, 0x0000, 0x0000,
+    0x0082, 0x0343, 0x1400, 0x0300, 0x0300, 0x2300, 0x1f93, 0x0445, 0x0345, 0x0345, 0x0545, 0x2345,
+    0x0445, 0x0345, 0x0045, 0x0445, 0x0445, 0x0045, 0x0345, 0x0045, 0x0345, 0x0345, 0x0745, 0x0345,
+    0x0345, 0x0745, 0x0345, 0x0345, 0x0345, 0x0345, 0x0745, 0x0345, 0x0446, 0x2346, 0x0346, 0x0346,
+    0x0346, 0x0346, 0x0446, 0x0446, 0x4746, 0x0447, 0x2347, 0x0347, 0x0347, 0x0347, 0x0347, 0x0347,
+    0x0347, 0x0347, 0x0347, 0x0547, 0x0547, 0x0448, 0x2348, 0x0348, 0x0348, 0x0348, 0x0348, 0x0348,
+    0x0348, 0x0449, 0x0349, 0x0349, 0x0349, 0x0349, 0x2349, 0x0549, 0x0349, 0x0349, 0x0449, 0x0349,
+    0x0349, 0x0349, 0x0349, 0x2349, 0x0349, 0x0449, 0x0349, 0x0349, 0x0349, 0x0349, 0x2349, 0x0349,
+    0x044a, 0x234a, 0x034a, 0x034a, 0x034a, 0x034a, 0x044b, 0x234b, 0x034b, 0x034b, 0x034b, 0x044c,
+    0x234c, 0x034c, 0x034c, 0x034c, 0x164d, 0x034d, 0x034d, 0x234d, 0x034d, 0x034d, 0x034d, 0x164d,
+    0x034d, 0x164d, 0x054d, 0x054d, 0x054d, 0x054d, 0x034d, 0x034d, 0x034d, 0x034d, 0x054d, 0x054d,
+    0x054d, 0x054d, 0x054d, 0x064e, 0x034e, 0x054e, 0x054e, 0x054e, 0x464e, 0x234e, 0x054e, 0x054e,
+    0x054e, 0x054f, 0x064f, 0x054f, 0x034f, 0x054f, 0x234f, 0x064f, 0x034f, 0x034f, 0x234f, 0x054f,
+    0x064f, 0x054f, 0x054f, 0x0000, 0x0050, 0x0150, 0x0150, 0x0000, 0x0083, 0x0092, 0x0092, 0x0000,
+    0x0000, 0x0000, 0x0000, 0x0553, 0x0054, 0x0084, 0x0084, 0x0055, 0x0055, 0x0555, 0x0085, 0x0085,
+    0x0085, 0x0085, 0x0085, 0x0556, 0x0487, 0x0387, 0x0387, 0x0387, 0x0587, 0x0087, 0x0387, 0x0387,
+    0x0387, 0x0487, 0x0087, 0x0587, 0x0889, 0x0889, 0x0989, 0x0389, 0x0389, 0x2389, 0x0489, 0x0389,
+    0x0389, 0x2389, 0x0589, 0x008a, 0x008a, 0x0059, 0x008a, 0x008a, 0x008a, 0x008a, 0x0559, 0x005a,
+    0x005a, 0x045c, 0x235c, 0x035c, 0x035c, 0x035c, 0x475c, 0x035c, 0x005d, 0x005d, 0x045d, 0x235d,
+    0x035d, 0x045e, 0x235e, 0x035e, 0x035e, 0x035e, 0x045f, 0x035f, 0x035f, 0x235f, 0x035f, 0x035f,
+    0x035f, 0x035f, 0x008c, 0x008c, 0x008b, 0x0060, 0x008b, 0x008b, 0x008b, 0x008b, 0x0060, 0x0060,
+    0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0f61, 0x0561, 0x0061, 0x0161, 0x0161, 0x0061,
+    0x0161, 0x0000, 0x0400, 0x0362, 0x0362, 0x0362, 0x0362, 0x0063, 0x0063, 0x0063, 0x038d, 0x038d,
+    0x048f, 0x038f, 0x048d, 0x038f, 0x038f, 0x048f, 0x008e, 0x008e, 0x008e, 0x0065, 0x0466, 0x0366,
+    0x0366, 0x0366, 0x0466, 0x2366, 0x0467, 0x2367, 0x0067, 0x0067, 0x0367, 0x0367, 0x0367, 0x0367,
+    0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0067,
+    0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367,
+    0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0568, 0x0568, 0x0568, 0x0568, 0x0568, 0x1700, 0x0091,
+    0x0091, 0x2300, 0x036a, 0x036a, 0x036a, 0x036a, 0x036a, 0x036b, 0x166c, 0x036c, 0x236c,
+];
+
+/// What each contract's ops need unless an op says otherwise, as an
+/// [`op_word`] grant.
+pub const CONTRACT_GRANT: [u16; CONTRACTS_ASSIGNED] = [
+    0x0000, 0x0000, 0x0000, 0x0043, 0x0000, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049, 0x004a, 0x004b,
+    0x004c, 0x004d, 0x004e, 0x004f, 0x0050, 0x0000, 0x0000, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
+    0x0089, 0x0059, 0x005a, 0x005b, 0x005c, 0x005d, 0x005e, 0x005f, 0x0060, 0x0061, 0x0062, 0x0063,
+    0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0000, 0x006a, 0x006b, 0x006c,
+];
+
+/// The fields of an [`OP_WORD`] entry.
+pub mod op_word {
+    use super::{gate::HandleUse, OpGrant};
+
+    /// Bits 6..8: whose grant. Nothing.
+    pub const FREE: u16 = 0x00;
+    /// The contract's own bit; bits 0..6 hold the id.
+    pub const CONTRACT: u16 = 0x40;
+    /// An op-level grant; bits 0..6 hold its bit.
+    pub const GRANT: u16 = 0x80;
+    /// Bits 8..12: the gate rule's handle use, [`NO_RULE`] without one.
+    pub const NO_RULE: u16 = 0xF;
+    /// The op waits on the owner admission gate.
+    pub const ADMITS: u16 = 1 << 12;
+    /// The op's gate rule releases the handle it names.
+    pub const CLOSES: u16 = 1 << 13;
+    /// The handle the op's gate rule mints signals its minter.
+    pub const SIGNALS: u16 = 1 << 14;
+
+    // Ids are dense, so this bounds every id below the grant field's 64.
+    const _: () = assert!(super::CONTRACTS_ASSIGNED <= 64);
+
+    /// The grant a word names.
+    #[inline(always)]
+    pub const fn grant(w: u16) -> OpGrant {
+        match w & 0xC0 {
+            FREE => OpGrant::Free,
+            CONTRACT => OpGrant::Contract(w & 0x3F),
+            _ => OpGrant::Grant((w & 0x3F) as u8),
+        }
     }
+
+    /// The handle use of the op's gate rule, `None` without one.
+    #[inline(always)]
+    pub const fn handle(w: u16) -> Option<HandleUse> {
+        match (w >> 8) & 0xF {
+            0 => Some(HandleUse::Global),
+            1 => Some(HandleUse::Value),
+            2 => Some(HandleUse::Channel),
+            3 => Some(HandleUse::Minted),
+            4 => Some(HandleUse::Mints),
+            5 => Some(HandleUse::Scoped),
+            6 => Some(HandleUse::ScopedMints),
+            7 => Some(HandleUse::MintedMints),
+            8 => Some(HandleUse::Accepted),
+            9 => Some(HandleUse::AcceptedMints),
+            _ => None,
+        }
+    }
+}
+
+/// `op`'s index in [`OP_WORD`] under the tables `classes` and `lows`,
+/// laid out as [`OP_CLASS`] and [`OP_LOW`] (a caller may hold copies of
+/// its own), or `None` when the registry does not list it. A class
+/// holds at most a few dozen ops, so the search is a handful of steps.
+#[inline(always)]
+pub fn op_index_in(classes: &OpClassTable, lows: &OpLowTable, op: u32) -> Option<usize> {
+    if op > 0xFFFF {
+        return None;
+    }
+    let &(first, count) = classes.get((op >> 8) as usize)?;
+    let low = op as u8;
+    let (mut lo, mut hi) = (first as usize, first as usize + count as usize);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let v = *lows.get(mid)?;
+        if v == low {
+            return Some(mid);
+        }
+        if v < low {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+/// `op`'s index in [`OP_WORD`], or `None` when the registry does not
+/// list it: an op the registry does not list does not exist.
+#[inline]
+pub fn op_index(op: u32) -> Option<usize> {
+    op_index_in(&OP_CLASS, &OP_LOW, op)
+}
+
+/// `op`'s [`OP_WORD`] entry.
+#[inline]
+pub fn op_word_of(op: u32) -> Option<u16> {
+    op_index(op).map(|i| OP_WORD[i])
+}
+
+/// The grant `op` needs, or `None` when the registry does not list it.
+pub fn op_grant(op: u32) -> Option<OpGrant> {
+    op_word_of(op).map(op_word::grant)
 }
 
 /// What a contract's ops need unless an op says otherwise, or `None`
 /// for an id the registry does not assign.
 pub fn contract_grant(id: u16) -> Option<OpGrant> {
-    match id {
-        0x0000 => Some(OpGrant::Free),
-        0x0001 => Some(OpGrant::Free),
-        0x0002 => Some(OpGrant::Free),
-        0x0003 => Some(OpGrant::Contract(0x0003)),
-        0x0004 => Some(OpGrant::Free),
-        0x0005 => Some(OpGrant::Contract(0x0005)),
-        0x0006 => Some(OpGrant::Contract(0x0006)),
-        0x0007 => Some(OpGrant::Contract(0x0007)),
-        0x0008 => Some(OpGrant::Contract(0x0008)),
-        0x0009 => Some(OpGrant::Contract(0x0009)),
-        0x000a => Some(OpGrant::Contract(0x000a)),
-        0x000b => Some(OpGrant::Contract(0x000b)),
-        0x000c => Some(OpGrant::Contract(0x000c)),
-        0x000d => Some(OpGrant::Contract(0x000d)),
-        0x000e => Some(OpGrant::Contract(0x000e)),
-        0x000f => Some(OpGrant::Contract(0x000f)),
-        0x0010 => Some(OpGrant::Contract(0x0010)),
-        0x0011 => Some(OpGrant::Free),
-        0x0012 => Some(OpGrant::Free),
-        0x0013 => Some(OpGrant::Contract(0x0013)),
-        0x0014 => Some(OpGrant::Contract(0x0014)),
-        0x0015 => Some(OpGrant::Contract(0x0015)),
-        0x0016 => Some(OpGrant::Contract(0x0016)),
-        0x0017 => Some(OpGrant::Contract(0x0017)),
-        0x0018 => Some(OpGrant::Grant(grant::HOST_PROCESS_EXEC)),
-        0x0019 => Some(OpGrant::Contract(0x0019)),
-        0x001a => Some(OpGrant::Contract(0x001a)),
-        0x001b => Some(OpGrant::Contract(0x001b)),
-        0x001c => Some(OpGrant::Contract(0x001c)),
-        0x001d => Some(OpGrant::Contract(0x001d)),
-        0x001e => Some(OpGrant::Contract(0x001e)),
-        0x001f => Some(OpGrant::Contract(0x001f)),
-        0x0020 => Some(OpGrant::Contract(0x0020)),
-        0x0021 => Some(OpGrant::Contract(0x0021)),
-        0x0022 => Some(OpGrant::Contract(0x0022)),
-        0x0023 => Some(OpGrant::Contract(0x0023)),
-        0x0024 => Some(OpGrant::Contract(0x0024)),
-        0x0025 => Some(OpGrant::Contract(0x0025)),
-        0x0026 => Some(OpGrant::Contract(0x0026)),
-        0x0027 => Some(OpGrant::Contract(0x0027)),
-        0x0028 => Some(OpGrant::Contract(0x0028)),
-        0x0029 => Some(OpGrant::Free),
-        0x002a => Some(OpGrant::Contract(0x002a)),
-        0x002b => Some(OpGrant::Contract(0x002b)),
-        0x002c => Some(OpGrant::Contract(0x002c)),
-        _ => None,
-    }
+    CONTRACT_GRANT.get(id as usize).map(|&w| op_word::grant(w))
 }
 
 /// Whether an opcode creates work or a held resource, and so waits on
 /// the owner admission gate.
 pub fn op_admits(op: u32) -> bool {
-    matches!(
-        op,
-        0x0100 | 0x0204 | 0x0205 | 0x0400 | 0x0451 | 0x0d00 | 0x0d07 | 0x0d09 | 0x2900 | 0x2c00
-    )
+    op_word_of(op).is_some_and(|w| w & op_word::ADMITS != 0)
 }
 
 /// The shape of every call a module may make, and what the gateway serves

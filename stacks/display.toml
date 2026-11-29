@@ -31,11 +31,12 @@ modules = [
 ]
 wiring = []
 
-# ── Linux: hosted built-in (winit + softbuffer window, or file capture) ─
-# `mode: window` opens a host window via winit + softbuffer (requires
-# `fluxor-linux` built with `--features host-window`; `fluxor build`
-# rejects window mode against a binary lacking the feature). `mode: file`
-# writes PPM frames to `path`; `mode: null` drains for performance tests.
+# ── Linux: the host display provider (a window, or file capture) ───────
+# `linux_display` is realised as `fluxor-provider-window` (its
+# manifest's `[host_provider]`): `mode: window` opens a host window,
+# `mode: file` writes PPM frames to `path`, `mode: null` drains for
+# performance tests. Every mode is the same provider; none is code in
+# `fluxor-linux`.
 [[variant]]
 match = { family = "linux", sink = "host" }
 modules = [

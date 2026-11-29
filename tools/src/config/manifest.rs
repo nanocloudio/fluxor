@@ -39,8 +39,8 @@ fn resolve_port_spec<'a>(
              doesn't exist;\n\
              \x20\x20- the project / install roots don't include the module's source tree \
              (run `fluxor inspect` to see the search paths in use);\n\
-             \x20\x20- the module is a native module whose feature isn't compiled into this \
-             `fluxor` binary."
+             \x20\x20- the module is a host-provider module whose manifest is not in \
+             Fluxor's catalog (the install root)."
         )
     })?;
 

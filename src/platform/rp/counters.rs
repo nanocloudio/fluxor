@@ -25,6 +25,7 @@ pub const XIP_CTR_ACC: usize = 0x10;
 /// `sys_mhz` megahertz. Wrapping: the difference of two counts taken less
 /// than 2^32 cycles apart is the cycles between them, across a wrap of
 /// either the timer or the product.
+#[inline(always)]
 pub const fn cycles_from_timer(timer_us: u32, sys_mhz: u32) -> u32 {
     timer_us.wrapping_mul(sys_mhz)
 }
@@ -57,8 +58,9 @@ mod on_chip {
     }
 
     /// The calling core's cycle count: what the interrupt-mode budget
-    /// subtracts two reads of.
-    #[inline]
+    /// subtracts two reads of. Inlined whole, so a caller in RAM reads the
+    /// counter without a fetch from flash.
+    #[inline(always)]
     pub fn cycle_count() -> u32 {
         #[cfg(not(armv6m))]
         // SAFETY: DWT CYCCNT, this core's own, enabled at boot.

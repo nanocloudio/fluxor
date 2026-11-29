@@ -53,24 +53,6 @@ pub unsafe fn static_config() -> &'static Config {
     &*p
 }
 
-/// Install a fully-formed `Config` directly into the static slot. Used
-/// by integration tests that drive `prepare_graph` against a synthetic
-/// graph without round-tripping through the binary serializer.
-///
-/// # Safety
-/// Overwrites `STATIC_CONFIG`. Caller must ensure no other reference to
-/// `STATIC_CONFIG` is live (no module is mid-step, no other thread is
-/// reading config). Test-only on hosted; reconfigure-time on bare metal.
-pub unsafe fn install_static_config(cfg: Config) {
-    // SAFETY: caller upholds the `# Safety` invariant — no concurrent
-    // reader of STATIC_CONFIG is alive.
-    let dst = unsafe {
-        let p = &raw mut STATIC_CONFIG;
-        &mut *p
-    };
-    *dst = cfg;
-}
-
 /// Populate the static config + loader from in-memory blobs.
 ///
 /// `config_ptr` points to an FXCF boot-config blob; `modules_ptr` to a
@@ -133,8 +115,8 @@ pub unsafe fn populate_static_state(
 /// module-table region. Both lengths are the hard upper bound the
 /// parser uses when validating section offsets — a header that claims
 /// a body larger than the actual blob fails deterministically rather
-/// than wandering past the mapping. Hosted targets (Linux: `Vec<u8>`
-/// from disk; WASM: a static `[u8; N]`) call this variant.
+/// than wandering past the mapping. Hosted targets (a process host: a
+/// `Vec<u8>` from disk; wasm: a static `[u8; N]`) call this variant.
 ///
 /// # Safety
 /// `modules_ptr` must point at a valid module-table blob whose

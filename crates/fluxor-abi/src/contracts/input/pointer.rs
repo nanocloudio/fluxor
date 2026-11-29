@@ -4,8 +4,8 @@
 //
 // Wire shape modelled on the W3C Pointer Events spec: unified
 // surface for mouse, touch, and stylus input. Producers include
-// the browser DOM (wasm_browser_pointer), Linux evdev (linux_pointer),
-// a host window, and touchscreen drivers. Pointer-mapped overlay
+// the browser DOM (wasm_browser_pointer), a host provider reading the
+// host's input devices, a host window, and touchscreen drivers. Pointer-mapped overlay
 // transformers (touch_gamepad_overlay, touch_keyboard_overlay) CONSUME
 // this contract and emit something else.
 //

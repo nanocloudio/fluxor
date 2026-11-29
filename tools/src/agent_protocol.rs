@@ -858,7 +858,6 @@ pub fn spawn_transport(runtime: &Path, image: &Path, log: Stdio) -> io::Result<C
     let mut cmd = Command::new(runtime);
     cmd.arg("--image")
         .arg(image)
-        .env_remove("FLUXOR_PLAN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(log);

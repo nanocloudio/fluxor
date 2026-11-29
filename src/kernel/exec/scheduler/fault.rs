@@ -105,11 +105,11 @@ fn detect_caused_by(sched: &SchedulerState, module_idx: usize, now_ms: u64) -> M
 /// the fault is taken.
 #[inline]
 fn posts_to_primary(domain: usize) -> bool {
-    #[cfg(all(feature = "smp", target_os = "none"))]
+    #[cfg(all(feature = "smp", not(fluxor_process)))]
     {
         crate::kernel::exec::domains::domain_core(domain) != 0
     }
-    #[cfg(not(all(feature = "smp", target_os = "none")))]
+    #[cfg(not(all(feature = "smp", not(fluxor_process))))]
     {
         let _ = domain;
         false

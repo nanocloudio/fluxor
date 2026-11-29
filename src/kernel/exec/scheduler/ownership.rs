@@ -260,7 +260,7 @@ pub fn owner_modules_quiescent(handle: OwnerHandle) -> bool {
 
 /// Owner of the module that PRODUCES into channel `ch` — the carried-
 /// attribution source for provider modules that serve multiple owners over
-/// per-edge lanes (`linux_net` stamps each bind
+/// per-edge lanes (the host's net provider stamps each bind
 /// with its commanding lane's owner). `OWNER_NODE` when no edge produces
 /// into the channel or the producer is node-owned. Scheduler thread only,
 /// resolved at instantiation (after plan apply) and re-resolved on rebuild.
@@ -309,7 +309,7 @@ pub fn channel_facts(ch: i32, caller: usize) -> Option<(u16, u8)> {
 /// Owner attribution for a module: `(owner_uid, slot, generation)`, or `None` if
 /// the module is node-owned or its owner stamp is stale (slot reused at a
 /// newer generation): a stale stamp attributes to nobody. Used by
-/// the Linux log tee to attribute an on-step log record to its owner. Scheduler
+/// a process host's log tee to attribute an on-step log record to its owner. Scheduler
 /// thread only.
 pub fn module_owner_attribution(module_idx: usize) -> Option<([u8; 16], u16, u32)> {
     let handle = module_owner(module_idx);
@@ -326,35 +326,6 @@ pub fn module_owner_attribution(module_idx: usize) -> Option<([u8; 16], u16, u32
         return None; // stale stamp: module belongs to the slot's previous owner
     }
     Some((e.owner_uid, handle.slot, handle.generation))
-}
-
-/// Test-only: force module `idx`'s fault state so status-aggregation tests
-/// can stage `Terminated`/`Recovering` modules without driving the full
-/// step-guard fault path (which requires a running step loop).
-#[doc(hidden)]
-pub fn force_module_fault_state_for_test(module_idx: usize, state: FaultState, fault_kind: u8) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: single-threaded test context; module_idx bounded.
-    unsafe {
-        let p = &raw mut SCHED;
-        (&mut (*p).fault_info)[module_idx].state = state;
-        (&mut (*p).fault_info)[module_idx].last_fault_type = fault_kind;
-    }
-}
-
-/// Test-only: force module `idx`'s `finished` flag (StepOutcome::Done).
-#[doc(hidden)]
-pub fn force_module_finished_for_test(module_idx: usize, finished: bool) {
-    if module_idx >= module_slots() {
-        return;
-    }
-    // SAFETY: single-threaded test context; module_idx bounded.
-    unsafe {
-        let p = &raw mut SCHED;
-        (&mut (*p).finished)[module_idx] = finished;
-    }
 }
 
 /// Request a graph rebuild from the boot configuration. The per-platform

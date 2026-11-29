@@ -819,7 +819,7 @@ pub mod board_fact {
 }
 
 /// The next lane change the kernel queued for the calling module: a node
-/// module that serves lanes (`ip`; `linux_net`'s `host_lane`), whose every
+/// module that serves lanes (`ip`; `linux_net`), whose every
 /// consumer — a node-graph module under the node owner (slot 0) or a
 /// workload's module under its own — reaches it by a lane.
 /// `handle = -1`; `arg` out = one [`lane`] record. Returns

@@ -9,7 +9,7 @@ use super::*;
 /// Size every boot-sized kernel table from the plan `config` derives
 /// (`resource_ledger::plan`): the scheduler's per-module and per-edge tables,
 /// the channel slots, events, timers, owners, tracked handles, the
-/// state-arena free list, the `net.policy` store and, on Linux and bcm2712,
+/// state-arena free list, the `net.policy` store and, on a process host and bcm2712,
 /// the control-plane store's tables. On a static profile it checks that each
 /// table already holds its plan. `Err` has logged the refusal, naming the
 /// pool.
@@ -479,13 +479,10 @@ pub fn module_irq(module_idx: usize) -> Option<u16> {
     }
 }
 
-/// Assign an `irq` IRQ number to a module. Production path is
-/// `parse_protection_config`'s TLV-tag 0xFC handler at module
-/// instantiation; conformance tests call this directly to plant an
-/// IRQ on a slot without going through a YAML/TLV cycle. `u16::MAX`
-/// clears the override (the same sentinel `module_irq` uses to mean
-/// "unset").
-pub fn set_module_irq(module_idx: usize, irq: u16) {
+/// Assign an `irq` IRQ number to a module, from its params' tag 0xFC at
+/// instantiation. `u16::MAX` clears it (the sentinel `module_irq` reads as
+/// unset).
+pub(crate) fn set_module_irq(module_idx: usize, irq: u16) {
     if module_idx >= module_slots() {
         return;
     }
@@ -495,12 +492,10 @@ pub fn set_module_irq(module_idx: usize, irq: u16) {
     }
 }
 
-/// Set the `timer` cycle budget override for a module. `0` clears
-/// the override so the kernel falls back to
-/// `DEFAULT_ISR_BUDGET_CYCLES`. Production path is
-/// `parse_protection_config`'s TLV-tag 0xFB handler at module
-/// instantiation; conformance tests call this directly.
-pub fn set_module_isr_budget_cycles(module_idx: usize, budget_cycles: u32) {
+/// Set a module's interrupt-mode cycle budget, from its params' tag 0xFB at
+/// instantiation. `0` clears it, so the module takes
+/// `DEFAULT_ISR_BUDGET_CYCLES`.
+pub(crate) fn set_module_isr_budget_cycles(module_idx: usize, budget_cycles: u32) {
     if module_idx >= module_slots() {
         return;
     }
@@ -510,17 +505,9 @@ pub fn set_module_isr_budget_cycles(module_idx: usize, budget_cycles: u32) {
     }
 }
 
-/// Public accessor for the resolved per-module `timer`/`irq` ISR budget
-/// (override if set, else `DEFAULT_ISR_BUDGET_CYCLES`). Lets conformance
-/// tests observe the result of the TLV-tag-0xFB parse → `set_*` round trip
-/// without exposing the private override array.
-pub fn module_isr_budget_cycles(module_idx: usize) -> u32 {
-    resolved_isr_budget_cycles(module_idx)
-}
-
-/// Read the resolved `timer` budget for a module: the per-module
-/// override if non-zero, otherwise `DEFAULT_ISR_BUDGET_CYCLES`.
-fn resolved_isr_budget_cycles(module_idx: usize) -> u32 {
+/// The resolved interrupt-mode cycle budget of a module: its own if its
+/// params gave one, otherwise `DEFAULT_ISR_BUDGET_CYCLES`.
+pub(crate) fn resolved_isr_budget_cycles(module_idx: usize) -> u32 {
     if module_idx >= module_slots() {
         return DEFAULT_ISR_BUDGET_CYCLES;
     }

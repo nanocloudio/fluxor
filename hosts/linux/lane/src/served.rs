@@ -105,8 +105,29 @@ pub mod net {
     pub const ROUTE_ARG_MAX: usize = 4;
 }
 
+/// A media stream's clock as a host provider serves it (`stream_clock`): the
+/// playback provider answers from the samples it has consumed.
+pub mod stream_clock {
+    /// `stream_clock` call and answer records.
+    pub const CALL_CT: &[u8] = b"StreamClockCall";
+    pub const ANSWER_CT: &[u8] = b"StreamClockAnswer";
+    /// The longest `arg` its one op takes: the 24-byte snapshot it answers.
+    pub const ARG_MAX: usize = 24;
+}
+
 /// The lane facts of contract `id`, if a lane can carry it.
 pub fn served(id: u16) -> Option<ServedContract> {
+    if id == fluxor_abi::registry::stream_clock::ID {
+        return Some(ServedContract {
+            id,
+            call_ct: stream_clock::CALL_CT,
+            answer_ct: stream_clock::ANSWER_CT,
+            arg_max: stream_clock::ARG_MAX,
+            data_max: 0,
+            mints: [u32::MAX, u32::MAX],
+            destroy: u32::MAX,
+        });
+    }
     if id == fluxor_abi::registry::key_custody::ID {
         return Some(ServedContract {
             id,

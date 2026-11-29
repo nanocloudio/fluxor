@@ -73,6 +73,9 @@ pub mod timer;
 /// RP timer ownership rules, which the build script applies to the silicon
 /// TOML.
 pub mod timer_ledger;
+/// Where each core last was, in a record a reset leaves in place.
+#[cfg(all(feature = "rp", feature = "smp"))]
+pub mod trail;
 /// RP fallback UART console: the log path that survives a USB stack that
 /// will not enumerate.
 #[cfg(feature = "rp")]

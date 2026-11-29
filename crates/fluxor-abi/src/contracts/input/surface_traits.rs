@@ -12,8 +12,8 @@
 //
 // Producers: the browser authority (wasm_browser_surface_traits, driven by
 // resize / visualViewport / matchMedia / getGamepads / AudioContext), the
-// Linux display authority (linux_display geometry + evdev modality
-// enumeration), and bare-metal panels (static board manifest declaration).
+// host authority (a host provider: the display's geometry and the host's
+// input devices), and bare-metal panels (static board manifest declaration).
 // Consumers read the same wire shape regardless of which authority is on
 // the other end — the capability-surface model.
 //
@@ -139,7 +139,7 @@ pub const fn dpr_eighths_for(ratio_milli: u32) -> u8 {
 
 // ── Size-class thresholds (px) with hysteresis ───────────────────────
 // Single source of truth for every authority. The browser shim mirrors
-// these constants in JS; the Linux / panel authorities call
+// these constants in JS; the host / panel authorities call
 // `size_class_for` directly. Hysteresis prevents a viewport hovering on
 // a breakpoint from thrashing the class (and thus the epoch) every
 // frame: a wider band must be crossed to *enter* the larger class than

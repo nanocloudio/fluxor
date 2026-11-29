@@ -11,7 +11,7 @@
 use crate::arch::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::interrupt::{
-    bridge_row, claim_slot, enter, leave, InterruptMetrics, SlotLatch, MAX_BRIDGES,
+    bridge_row, claim_slot, enter, leave, measured, InterruptMetrics, SlotLatch, MAX_BRIDGES,
 };
 use crate::kernel::exec::scheduler::{ModuleId, MAX_DOMAINS, NO_MODULE};
 use crate::kernel::module::loader::ModuleStepFn;
@@ -157,9 +157,9 @@ pub(super) unsafe fn clear_slots() {
 
 /// The `timer` handler — steps every registered `timer` module.
 ///
-/// Called from the platform's module-timer interrupt, or its poll. Reads the
-/// cycle counter before/after each module step for timing metrics. A step's
-/// answer and budget check go to the slot's latch.
+/// Called from the platform's module-timer interrupt, or its poll. Counts
+/// the cycles of each module step ([`measured`]) for timing metrics. A
+/// step's answer and budget check go to the slot's latch.
 ///
 /// Sets `scheduler::current_module_index` to the slot's module index for
 /// the duration of each step so the runtime EACCES gate
@@ -201,16 +201,15 @@ unsafe fn step_slots(only: Option<u8>) {
     let count = COUNT as usize;
     let slots = &raw mut SLOTS;
     let saved_module = crate::kernel::exec::scheduler::current_module_index();
+    let cycles = hal::cycle_counter();
     for slot in (*slots).iter_mut().take(count) {
         if !slot.latch.is_active() || only.is_some_and(|core| slot.core != core) {
             continue;
         }
 
         crate::kernel::exec::scheduler::set_current_module(slot.module_index as usize);
-        let before = hal::read_cycle_count();
-        let rc = (slot.step_fn)(slot.state_ptr);
-        let after = hal::read_cycle_count();
-        let overrun = slot.metrics.record(after.wrapping_sub(before));
+        let (rc, used) = measured(slot.step_fn, slot.state_ptr, cycles);
+        let overrun = slot.metrics.record(used);
         let _ = slot.latch.settle(rc, overrun);
     }
     crate::kernel::exec::scheduler::set_current_module(saved_module);

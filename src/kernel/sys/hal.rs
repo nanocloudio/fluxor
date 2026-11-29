@@ -37,6 +37,13 @@ pub struct HalOps {
     /// Device registers, DMA memory and the scan-before-bind PCI table for
     /// `metal_device`; `None` where the machine serves no such contract.
     pub metal_device: Option<&'static crate::kernel::module::metal_device::MetalDeviceOps>,
+    /// How the host realises a host-provider module: the instance it builds
+    /// from the module's implementation record (`fluxor_contracts::
+    /// host_provider`), which starts the provider and carries the module's
+    /// ports and contracts over a lane to it. Its state is
+    /// `host_provider::STATE_BYTES`. `None` where the host runs no provider
+    /// processes, and a host-provider module is refused there.
+    pub host_provider: Option<&'static crate::kernel::exec::scheduler::NativeVtable>,
 }
 
 /// The interrupt controller and the scheduler's wake.
@@ -69,7 +76,9 @@ pub struct Time {
     /// Microseconds since boot, monotonic, on every core.
     pub now_micros: fn() -> u64,
     /// The core's cycle counter (DWT `CYCCNT`, `CNTPCT_EL0`), for the
-    /// interrupt modes' budgets.
+    /// interrupt modes' budgets, which read it on either side of a module's
+    /// entry (`interrupt::measured`). Where kernel code executes in place,
+    /// it runs from RAM, so the read adds no flash fetch to the count.
     pub read_cycle_count: fn() -> u32,
     /// A calendar clock the host keeps: `(unix_ms, sync)`, where `sync` is
     /// `(synchronised, max_error_us)` or `None` when the host cannot tell.
@@ -103,7 +112,11 @@ pub struct Mem {
     /// The pipeline barrier after a call into module code, with the
     /// interrupt mask it may have left restored.
     pub pic_barrier: fn(),
-    /// Fill `buf` from the platform's entropy source. 0, or a negative errno.
+    /// Fill `buf` with random bytes: on metal from the kernel's random pool,
+    /// which the platform's entropy sources seed (`kernel::security::rng`),
+    /// on a host from its OS. 0; `EAGAIN` while a source is still seeding the
+    /// pool; another negative errno when the source failed. A refused draw
+    /// leaves no usable bytes in `buf`.
     pub csprng_fill: fn(buf: &mut [u8]) -> i32,
 }
 
@@ -126,9 +139,20 @@ pub struct Guard {
     /// Check the step's elapsed time after it returned, where the guard is
     /// advisory (AArch64).
     pub step_post_check: fn(),
-    /// Move the armed deadline `us` later: time the kernel held this core
-    /// (a wait for another core, a call served for it) is not the step's.
-    pub step_defer: fn(us: u32),
+    /// Stop charging the armed step: the kernel holds this core from here
+    /// (a wait for another core, a call served for one, a flash operation).
+    /// No deadline is taken as the step's timeout until `step_resume`.
+    /// Called with interrupts masked, by [`step_guard::kernel_time`] alone.
+    ///
+    /// [`step_guard::kernel_time`]: crate::kernel::exec::step_guard::kernel_time
+    pub step_pause: fn(),
+    /// Charge the armed step again, its deadline `held_us` later than it was:
+    /// the time since `step_pause` was the kernel's. A deadline the step had
+    /// already passed before the pause is still a timeout. Called with
+    /// interrupts masked, by [`step_guard::kernel_time`] alone.
+    ///
+    /// [`step_guard::kernel_time`]: crate::kernel::exec::step_guard::kernel_time
+    pub step_resume: fn(held_us: u32),
     /// Bring up the module timer (the `timer` mode's cadence).
     pub timer_init: fn(),
     /// Start it at `period_us`.
@@ -363,12 +387,61 @@ pub fn now_micros() -> u64 {
 /// Milliseconds since boot, from the same clock as [`now_micros`].
 #[inline(always)]
 pub fn now_millis() -> u64 {
-    now_micros() / 1_000
+    millis_of_micros(now_micros())
 }
 
+/// `us / 1000`. A 64-bit target divides natively. A Cortex-M0+ has no
+/// divide instruction at all, and the library's 64-bit division costs it
+/// hundreds of cycles on every `MILLIS`, so there it is [`div_1000_mul`].
 #[inline(always)]
-pub fn read_cycle_count() -> u32 {
-    (ops().time.read_cycle_count)()
+pub fn millis_of_micros(us: u64) -> u64 {
+    #[cfg(armv6m)]
+    {
+        div_1000_mul(us)
+    }
+    #[cfg(not(armv6m))]
+    {
+        us / 1_000
+    }
+}
+
+/// `x / 1000` from 32-bit multiplies alone, exact for every `u64`.
+///
+/// With `x = hi·2³² + lo`, `hi = 1000·qh + rh` and `lo = 1000·ql + rl`, and
+/// `2³² = 1000·4294967 + 296`:
+/// `x = 1000·(qh·2³² + rh·4294967 + ql) + (rh·296 + rl)`, and the last term
+/// is below 297,000, so one more 32-bit quotient finishes it. Each 32-bit
+/// quotient is the high word of a multiply by `⌈2³⁸/1000⌉`, shifted.
+#[inline(always)]
+pub const fn div_1000_mul(x: u64) -> u64 {
+    /// `n / 1000` for any `u32`: `(n · 0x10624DD3) >> 38`.
+    #[inline(always)]
+    const fn div32(n: u32) -> u32 {
+        mul_hi(n, 0x1062_4DD3) >> 6
+    }
+    let (hi, lo) = ((x >> 32) as u32, x as u32);
+    let (qh, ql) = (div32(hi), div32(lo));
+    let (rh, rl) = (hi - qh * 1000, lo - ql * 1000);
+    let w = rh * 296 + rl;
+    ((qh as u64) << 32) + (rh * 4_294_967) as u64 + ql as u64 + div32(w) as u64
+}
+
+/// The high word of `a · b`, from 16-bit halves: what a core with only a
+/// 32-bit `MULS` has for a 32×32→64 multiply.
+#[inline(always)]
+pub const fn mul_hi(a: u32, b: u32) -> u32 {
+    let (a0, a1) = (a & 0xFFFF, a >> 16);
+    let (b0, b1) = (b & 0xFFFF, b >> 16);
+    let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+    let mid = (p00 >> 16) + (p01 & 0xFFFF) + (p10 & 0xFFFF);
+    p11 + (p01 >> 16) + (p10 >> 16) + (mid >> 16)
+}
+
+/// The core's cycle counter, as the function that reads it: taken from the
+/// table once, before a measured call, so the table read is not counted.
+#[inline(always)]
+pub fn cycle_counter() -> fn() -> u32 {
+    ops().time.read_cycle_count
 }
 
 /// The host's calendar clock, where it keeps one (see [`Time::wall`]).
@@ -454,11 +527,19 @@ pub fn step_guard_post_check() {
     }
 }
 
-/// See [`Guard::step_defer`].
+/// See [`Guard::step_pause`].
 #[inline(always)]
-pub fn step_guard_defer(us: u32) {
+pub fn step_guard_pause() {
     if let Some(g) = ops().guard {
-        (g.step_defer)(us)
+        (g.step_pause)()
+    }
+}
+
+/// See [`Guard::step_resume`].
+#[inline(always)]
+pub fn step_guard_resume(held_us: u32) {
+    if let Some(g) = ops().guard {
+        (g.step_resume)(held_us)
     }
 }
 
@@ -505,7 +586,14 @@ pub fn smp() -> Option<&'static Smp> {
 /// The core this is called on: 0 on a machine with one.
 #[inline(always)]
 pub fn core_id() -> usize {
-    smp().map_or(0, |s| (s.core_id)())
+    #[cfg(feature = "smp")]
+    {
+        smp().map_or(0, |s| (s.core_id)())
+    }
+    #[cfg(not(feature = "smp"))]
+    {
+        0
+    }
 }
 
 // ── Module protection ─────────────────────────────────────────────────
@@ -595,6 +683,12 @@ pub fn stack_fence_arm(depth: usize) {
 #[inline]
 pub fn stack_fence_intact() -> bool {
     ops().protection.is_none_or(|p| (p.stack_fence_intact)())
+}
+
+/// How the host realises a host-provider module, where it can.
+#[inline]
+pub fn host_provider() -> Option<&'static crate::kernel::exec::scheduler::NativeVtable> {
+    ops().host_provider
 }
 
 /// The platform's `metal_device` table, where it serves one.

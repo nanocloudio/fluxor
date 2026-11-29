@@ -80,12 +80,15 @@ cycles = "system"
 # otherwise answer ENOSYS at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
-platform = ["fs", "image_decode", "storage.namespace", "storage.object"]
+platform = ["fs", "storage.namespace", "storage.object"]
 
 [kernel]
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
+# The kernel's tables are the profile's compiled arrays, whole from the
+# start, rather than sized at boot from the graph's plan.
+tables = "static"
 # The module state arena: two allocations per hosted module (its host
 # instance state and its scratch heap), and whatever a console-emulator graph
 # streams a 32 MiB cartridge into. Paged in by `memory.grow` as it is touched.

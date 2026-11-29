@@ -1,12 +1,6 @@
 version = "1.0.0"
 hardware_targets = ["linux"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: the pointer
-# to its host instance. `fluxor abi-regen` emits it as `STATE_BYTES`, which
-# the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
-
-# Native Linux pointer/touch input authority: the evdev source of
+# Linux pointer/touch input authority: the evdev source of
 # `PointerEvents`. Reads Linux `input_event` records from an evdev device
 # (`/dev/input/eventN`) and writes pointer records
 # (`abi::contracts::input::pointer`) on `events`, so an application that
@@ -19,12 +13,24 @@ state_bytes_64 = 1
 # the surface. The wheel maps to `KIND_WHEEL` records in 1/120 detent:
 # `REL_WHEEL_HI_RES` and `REL_HWHEEL_HI_RES` as they are, `REL_WHEEL` and
 # `REL_HWHEEL` times 120 from a device that sends no high-resolution code.
-# Positive `dy` scrolls toward the end, positive `dx` toward the right. At
-# most one wheel record is sent a step, the step's movement summed.
+# Positive `dy` scrolls toward the end, positive `dx` toward the right. One
+# wheel record carries the movement summed between two sends.
 #
-# A record the channel refuses is held and offered again; while records
-# wait the device is not read. `path` may also be a FIFO carrying the same
-# `input_event` byte layout, for a run with no hardware.
+# A record the lane refuses is held and offered again; while records wait
+# the device is not read. `path` may also be a FIFO carrying the same
+# `input_event` byte layout, for a run with no hardware; a FIFO whose
+# writer has closed it is read again every 100 ms. A device that cannot be
+# opened is reported and sends nothing this run.
+
+# A host provider serves it, out of the runtime's process: the build realises
+# an instance as `fluxor-provider-evdev`, its port one
+# lane channel, the params below the provider's argument.
+[host_provider]
+runtime = "fluxor-provider-evdev"
+channels = [{ output = "events", entry = "PointerEvents:bytes:16" }]
+args = ["path", "width", "height", "x_max", "y_max"]
+# Input is delayed by a slow consumer, never lost.
+overload = "block"
 
 [[ports]]
 name = "events"

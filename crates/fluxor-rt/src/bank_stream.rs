@@ -936,8 +936,8 @@ macro_rules! bank_stream {
                         // drain the buffered file's bytes before the player
                         // pushes the next file. Without this, the player
                         // streams at channel-write speed and consumers can
-                        // exceed their max-bytes ceilings (see
-                        // host_image_codec's 16 MiB limit). `interval_ms = 0`
+                        // exceed their max-bytes ceilings (an image
+                        // codec's ingest cap). `interval_ms = 0`
                         // keeps legacy back-to-back behaviour.
                         if s.interval_ms > 0 {
                             let now = dev_millis(s.sys());

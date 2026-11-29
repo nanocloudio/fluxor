@@ -5,12 +5,12 @@
 // The bare-metal realization of the `workload` contract: a workload is an owned
 // module subgraph, staged onto the live graph via the already-built owner /
 // live-graph primitives.
-// This is the metal twin of `platform::linux::workload` (the host-process
-// backend). It lives in `src/kernel` — not `src/platform/bcm2712` — because the
+// A process host's platform has a host-process backend of its own beside it.
+// It lives in `src/kernel` — not `src/platform/bcm2712` — because the
 // logic is kernel-generic: splice/`free_owner`/`owner_pause`
-// reach the run loop on **host-linux** too, so the harness drives this dispatch
-// end-to-end there (the metal registration in `bcm2712::bcm_init_providers` is a
-// thin wrapper that installs `workload_dispatch` as the 0x1A provider).
+// reach the run loop on a process host too, so this dispatch runs end-to-end
+// there (the metal registration in `bcm2712::bcm_init_providers` is a thin
+// wrapper that installs `workload_dispatch` as the 0x1A provider).
 //
 // Per-op mapping:
 //   CREATE  — decode the `source_ref` composed graph → the splice; stage paused
@@ -49,7 +49,7 @@ use crate::kernel::module::user_span::UserSpan;
 use crate::kernel::sys::errno;
 use crate::kernel::workload::owner::{OwnerHandle, OWNER_NODE, OWNER_TABLE_SLOTS};
 
-/// One admitted metal workload: its owner subgraph. Mirrors the Linux
+/// One admitted metal workload: its owner subgraph. Mirrors a process host's
 /// `WorkloadSlot`, minus the host-process backend index (the subgraph *is* the
 /// backend). Bounded by the owner table — at most one workload per owner slot.
 #[derive(Clone, Copy)]
@@ -87,11 +87,8 @@ const WL_EMPTY: WorkloadSlot = WorkloadSlot {
 /// Where tables are sized at boot it is sized to the owner table ([`size`]).
 const MAX_WORKLOADS: usize = OWNER_TABLE_SLOTS;
 
-static mut FMOD_WORKLOADS: crate::kernel::mem::table::Table<WorkloadSlot, MAX_WORKLOADS> = crate::boot_table!(
-    MAX_WORKLOADS,
-    WL_EMPTY,
-    crate::abi::contracts::resource::POOL_OWNERS
-);
+static mut FMOD_WORKLOADS: crate::kernel::mem::table::Table<WorkloadSlot, MAX_WORKLOADS> =
+    crate::boot_table!(MAX_WORKLOADS, WL_EMPTY);
 
 /// Who holds each workload slot's handle: the owner of the module that
 /// created it. Only that owner, or a caller acting with the node's
@@ -179,14 +176,11 @@ const STAGING_SLOTS: usize = if OWNER_TABLE_SLOTS > 1 { 1 } else { 0 };
 
 /// The staging slot, sized from the plan ([`size`]).
 static mut STAGING: crate::kernel::mem::table::Table<Staging, STAGING_SLOTS> = {
-    #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+    #[cfg(fluxor_planned_tables)]
     {
-        crate::kernel::mem::table::Table::new_planned(
-            |_| Staging::EMPTY,
-            || staging_for(splice::add_capacity()),
-        )
+        crate::kernel::mem::table::Table::new(|_| Staging::EMPTY)
     }
-    #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+    #[cfg(not(fluxor_planned_tables))]
     {
         crate::kernel::mem::table::Table::from_array([const { Staging::EMPTY }; STAGING_SLOTS])
     }
@@ -194,14 +188,11 @@ static mut STAGING: crate::kernel::mem::table::Table<Staging, STAGING_SLOTS> = {
 
 /// The pending `CREATE`'s copy of its subgraph, sized with the staging slot.
 static mut PENDING_BLOB: crate::kernel::mem::table::Table<u8, { STAGING_SLOTS * BLOB_BYTES }> = {
-    #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+    #[cfg(fluxor_planned_tables)]
     {
-        crate::kernel::mem::table::Table::new_planned(
-            |_| 0,
-            || staging_for(splice::add_capacity()) * BLOB_BYTES,
-        )
+        crate::kernel::mem::table::Table::new(|_| 0)
     }
-    #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+    #[cfg(not(fluxor_planned_tables))]
     {
         crate::kernel::mem::table::Table::from_array([0; STAGING_SLOTS * BLOB_BYTES])
     }
@@ -583,7 +574,7 @@ unsafe fn parse_create<'a>(buf: &'a [u8], pack_bytes: &'a [u8]) -> Result<Create
     // ── Header validation (cheap, before any owner is allocated). Honest,
     //    fail-closed: this backend realizes only what CAPS advertises.
     // Backend selection is by source kind: only the fmod-graph source resolves
-    // to the metal backend (a host-process source → the Linux host-process backend).
+    // to the metal backend (a host-process source → a process host's host-process backend).
     if h.source_kind != wl::SOURCE_FMOD_GRAPH && h.source_kind != wl::SOURCE_FMOD_PACK {
         return Err(errno::ENOSYS);
     }
@@ -849,11 +840,7 @@ unsafe fn slot_owner(raw: i32) -> Option<OwnerHandle> {
 ///     → `(STATE_SIGNALLED, last_fault_kind)` — the fmod analogue of a kill,
 ///   * owner paused → `(STATE_PAUSED, 0)`,
 ///   * otherwise (Active, no fault; Draining still serves) → `(STATE_RUNNING, 0)`.
-///
-/// A pure function of the snapshot, so the fault→SIGNALLED mapping is
-/// unit-testable against a synthetic `OwnerLiveStatus` (a real in-harness module
-/// fault is impractical to induce for the metal path).
-pub fn wait_state_map(rec: Option<&OwnerLiveStatus>) -> (u8, i32) {
+fn wait_state_map(rec: Option<&OwnerLiveStatus>) -> (u8, i32) {
     match rec {
         None => (wl::STATE_EXITED, 0),
         Some(s) => {
@@ -888,8 +875,8 @@ fn workload_wait(owner: Option<OwnerHandle>, out: &mut [u8]) -> i32 {
 
 /// The one posture this node realizes for a graph workload: a metal node
 /// with a protection backend runs every module a workload brings
-/// unprivileged (`POSTURE_ISOLATED`, the admission in `splice`), the Linux
-/// runtime in its own process (`POSTURE_SHARED`), a node with no backend
+/// unprivileged (`POSTURE_ISOLATED`, the admission in `splice`), a process
+/// host's runtime in its own process (`POSTURE_SHARED`), a node with no backend
 /// none.
 fn realized_posture() -> Option<u8> {
     crate::kernel::exec::scheduler::splice::node_workload_gate().posture()
@@ -959,8 +946,8 @@ pub fn write_option_directory(out: &mut [u8], dir: &[(&[u8], &[&[u8]])]) -> usiz
 
 /// The metal `workload` (0x1A) provider dispatch. CREATE/CAPS/OPTIONS are the
 /// `handle = -1` globals; lifecycle ops are handed the workload slot's index
-/// (what a workload handle's route carries). Matches `provider::ProviderDispatch` and the Linux
-/// `linux_workload_dispatch` signature.
+/// (what a workload handle's route carries). Matches `provider::ProviderDispatch`, as a process
+/// host's own workload dispatch does.
 ///
 /// # Safety
 /// Scheduler-thread dispatch only: touches `static mut` provider state and the

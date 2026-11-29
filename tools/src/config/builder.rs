@@ -15,6 +15,9 @@ pub(crate) struct ModuleEntry {
     pub domain: u8,
     /// It runs in its domain's pre-pass (`pre_pass` in its manifest).
     pub pre_pass: bool,
+    /// A host provider realises it (`[host_provider]`): its params carry the
+    /// implementation record ([`realize_host_providers`]).
+    pub host_provider: bool,
     /// Its step deadline, burst deadline and fault policy.
     pub budget: crate::add_subgraph::StepBudget,
     /// Its params TLV.
@@ -1460,7 +1463,7 @@ pub(crate) fn resolve_domain_id(module: &Value, config: &Value) -> Result<u8> {
     )))
 }
 
-/// Any YAML key on a native module entry that the schema does not know
+/// Any YAML key on a host-provider module entry that the schema does not know
 /// is rejected: a PIC module ignores a key it does not know, so the
 /// manifest is the contract and a typo would otherwise silently use the
 /// default. Structural metadata (name, type, …) is skipped.
@@ -1949,7 +1952,7 @@ fn stack_param_skew(module: &Value, module_name: &str, param: &str) -> Option<St
 
 /// Reject any YAML key on a module entry that the schema doesn't know
 /// about. Hard-fails for both `.fmod` modules (schema embedded in the
-/// .fmod) and native modules (schema in `manifest.toml [[params]]`).
+/// .fmod) and host-provider modules (schema in `manifest.toml [[params]]`).
 ///
 /// The candidate-name check mirrors `build_params_from_schema`'s
 /// flattening: nested objects expand to dotted/underscored variants,
@@ -2101,8 +2104,8 @@ fn format_hint(suggestion: Option<&str>, schema: &schema::ParamSchema) -> String
 /// "Empty" means the YAML supplied a string that's `""` — for required
 /// string params there is no useful fallback, and silently passing the
 /// empty value through to the runtime would defeat the point of the
-/// flag (e.g. `host_asset_source.path = ""` would land at
-/// `File::open("")`). Defaults aren't a fallback for required params
+/// flag (e.g. `host_asset_source.path = ""` would open no file).
+/// Defaults aren't a fallback for required params
 /// — by definition there isn't one.
 fn validate_required_params(
     module: &Value,
@@ -2114,17 +2117,19 @@ fn validate_required_params(
         None => return Ok(()),
     };
     let inner = obj.get("params").and_then(|v| v.as_object());
-    for p in &manifest.params {
-        if !p.required {
-            continue;
-        }
+    let required = manifest
+        .params
+        .iter()
+        .filter(|p| p.required)
+        .map(|p| &p.name)
+        .chain(manifest.required_params.iter());
+    for name in required {
         let value = obj
-            .get(&p.name)
-            .or_else(|| inner.and_then(|i| i.get(&p.name)));
+            .get(name)
+            .or_else(|| inner.and_then(|i| i.get(name)));
         let Some(v) = value else {
             return Err(Error::Config(format!(
-                "module '{}': required param '{}' is missing from YAML",
-                module_name, p.name,
+                "module '{module_name}': required param '{name}' is missing from YAML"
             )));
         };
         // Strings (including the enum default representation) must
@@ -2133,8 +2138,7 @@ fn validate_required_params(
         if let Some(s) = v.as_str() {
             if s.is_empty() {
                 return Err(Error::Config(format!(
-                    "module '{}': required param '{}' is empty",
-                    module_name, p.name,
+                    "module '{module_name}': required param '{name}' is empty"
                 )));
             }
         }
@@ -2146,8 +2150,8 @@ fn validate_required_params(
 /// default that the YAML didn't supply. Honours the transparent
 /// `params: { ... }` wrapper — values inside it are picked up first.
 /// Result: every declared param has a value (YAML override or default),
-/// so the packer emits a TLV entry for each one and native modules don't
-/// need to re-encode defaults in code.
+/// so the packer emits a TLV entry for each one and the provider's argument
+/// states each, with no defaults re-encoded in the provider's code.
 fn inject_manifest_defaults(module: &Value, manifest: &crate::manifest::Manifest) -> Value {
     let mut clone = module.clone();
     let Some(obj) = clone.as_object_mut() else {
@@ -2699,19 +2703,19 @@ fn build_module_entry_in(
     // schema params (e.g. `broker: "host:port"` in mqtt). Expand them
     // into the flat fields the schema knows about before packing.
     let normalized_module = expand_compound_yaml_fields(type_name, module, config);
-    let normalized_module = pin_host_lane(type_name, normalized_module, r)?;
     let normalized_module = render_module_bytes(name, normalized_module, r)?;
-    // PIC modules embed their schema in the `.fmod`; native modules declare
-    // it in their manifest's `[[params]]`. Both feed the same TLV packer, so
-    // the wire format is identical at the kernel boundary; a native module's
-    // params also take its manifest's defaults, ranges and requirements.
+    // PIC modules embed their schema in the `.fmod`; host-provider modules
+    // declare it in their manifest's `[[params]]`. Both feed the same TLV
+    // packer; a host-provider module's params also take its manifest's
+    // defaults, ranges and requirements, and the composer reads them back
+    // into its provider's argument (`realize_host_providers`).
     let resolved = crate::module_resolver::entry_identity(module)
         .map(|(_, ty, variant)| r.resolve(ty, variant))
         .transpose()?
         .flatten();
-    let native = resolved.as_ref().filter(|a| a.is_native());
+    let served = resolved.as_ref().filter(|a| a.is_host_provider());
     let pic_schema = match &resolved {
-        Some(a) if !a.is_native() => schema::param_schema(a)?,
+        Some(a) if !a.is_host_provider() => schema::param_schema(a)?,
         _ => None,
     };
     // On a module whose schema declares `trust` (tls, quic) the key is a
@@ -2746,6 +2750,19 @@ fn build_module_entry_in(
     // as unknown above it, and nothing is packed.
     if let Some(param_schema) = pic_schema {
         validate_yaml_params(module, &param_schema, type_name)?;
+        if let Some(manifest) = manifests.get(name) {
+            if let Some(stray) = manifest
+                .required_params
+                .iter()
+                .find(|p| param_schema.find(p).is_none())
+            {
+                return Err(Error::Config(format!(
+                    "module '{type_name}': its manifest requires param '{stray}', which its \
+                     param schema does not declare"
+                )));
+            }
+            validate_required_params(module, manifest, type_name)?;
+        }
         params_len = if param_schema.params.is_empty() {
             0
         } else {
@@ -2760,15 +2777,13 @@ fn build_module_entry_in(
             .map_err(|e| out_of_room_or(out_of_room, e))?
         };
         schema::check_bounds(&param_schema, &entry[..params_len], name).map_err(Error::Config)?;
-    } else if let Some(native) = native {
-        let manifest = &native.manifest;
+    } else if let Some(served) = served {
+        let manifest = &served.manifest;
         let param_schema = schema::ParamSchema::from_manifest(manifest);
         validate_yaml_params(module, &param_schema, type_name)?;
         validate_required_params(module, manifest, type_name)?;
         // Inject manifest defaults into a YAML clone so every declared
-        // param produces a TLV entry. The native module's step function
-        // reads values straight off the wire, with no defaults
-        // duplicated in Rust.
+        // param produces a TLV entry, which the provider's argument states.
         let module_with_defaults = inject_manifest_defaults(packed_module, manifest);
         params_len = if param_schema.params.is_empty() {
             0
@@ -3334,6 +3349,7 @@ fn build_module_entry_in(
         id,
         domain,
         pre_pass,
+        host_provider: false,
         budget,
         params: entry,
     })
@@ -3617,7 +3633,7 @@ fn check_verify_uri(uri: &str) -> std::result::Result<(), String> {
 mod tests {
     use super::*;
 
-    /// A ranged native param is checked on the packed value, and a value
+    /// A ranged host-provider param is checked on the packed value, and a value
     /// its type cannot carry is refused before it is packed: past `u32` it
     /// is not wrapped into range, a numeric string (what a stack's `user:`
     /// source resolves to) is checked like a number, and a negative or

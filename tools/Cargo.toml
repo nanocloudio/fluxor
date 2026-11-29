@@ -95,6 +95,11 @@ rustls = { version = "0.23.40", default-features = false, features = ["std", "tl
 # per-invocation with `--ca <pem>`.
 webpki-roots = "0.26.11"
 
+[build-dependencies]
+# build.rs embeds the target catalog: each board's silicon or host is read
+# from its TOML.
+toml = "1.1.2"
+
 [dev-dependencies]
 # The module runtime, for the tests that mount a module source as its
 # `.fmod` build compiles it.

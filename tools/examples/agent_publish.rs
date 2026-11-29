@@ -1,12 +1,12 @@
 //! End-to-end node-agent delivery driver:
 //! reconcile a desired state into a durable FsStorage generation store, then
-//! publish the committed plan for the Linux runtime's FLUXOR_PLAN staging.
+//! publish the committed plan for the Linux runtime's `--plan` staging.
 //!
 //! Usage:
 //!   cargo run -p fluxor-tools --example agent_publish -- <store-dir> <plan-out>
 //!
 //! Then boot the graph with the published plan:
-//!   FLUXOR_PLAN=<plan-out> fluxor run examples/hello/linux.yaml
+//!   fluxor run examples/hello/linux.yaml --runtime-flag=--plan=<plan-out>
 
 #![allow(
     clippy::print_stderr,

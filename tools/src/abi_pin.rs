@@ -68,18 +68,12 @@ pub fn has_abi_surface(repo: &Path) -> bool {
 pub fn compute(repo: &Path) -> Result<PinPlan> {
     use sha2::{Digest, Sha256};
 
-    // The registry and the native modules' facts are generated first: the
-    // pin covers the generated files.
+    // The registry is generated first: the pin covers the generated file.
     let gen_path = crate::abi_registry::gen_path(repo);
     let generated = crate::abi_registry::generate(repo)?;
-    let native_path = crate::native_params::gen_path(repo);
-    let native = crate::native_params::generate(repo)?;
     let srcpin = crate::hash::compute_contracts_platform_src_hash_with(
         repo,
-        &[
-            (gen_path.clone(), generated.clone()),
-            (native_path.clone(), native.clone()),
-        ],
+        &[(gen_path.clone(), generated.clone())],
     )?;
 
     let mut h = Sha256::new();
@@ -101,12 +95,7 @@ pub fn compute(repo: &Path) -> Result<PinPlan> {
 
     Ok(PinPlan {
         digest_hex,
-        edits: vec![
-            (gen_path, generated),
-            (native_path, native),
-            (srcpin_file, sp),
-            (hash_file, hs),
-        ],
+        edits: vec![(gen_path, generated), (srcpin_file, sp), (hash_file, hs)],
     })
 }
 

@@ -1,4 +1,4 @@
-#![cfg_attr(not(feature = "host-linux"), no_std)]
+#![cfg_attr(not(fluxor_process), no_std)]
 #![allow(
     unsafe_code,
     reason = "kernel + driver platform: MMIO, raw pointers, FFI, and bare-metal boot paths pervade the crate"

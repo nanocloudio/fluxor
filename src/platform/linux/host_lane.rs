@@ -1,16 +1,24 @@
-//! `host_lane` — a host provider process behind ports or contracts.
+//! How the Linux runtime realises a host-provider module
+//! (`HalOps::host_provider`): the provider process behind its ports and
+//! contracts, reached over a host lane.
 //!
-//! The instance starts its provider (`runtime`, a binary beside this
-//! runtime's own) when it is built and stops it when it is dropped, which
-//! is before the graph's state is reset on a rebuild and when its owner is
-//! released. Between the two it is a carrier:
+//! The instance starts its provider (the record's runtime, a binary beside
+//! this runtime's own, pinned by its digest) when it is built and stops it
+//! when it is dropped, which is before the graph's state is reset on a
+//! rebuild and when its owner is released. Between the two it is a carrier:
 //!
-//! - **Ports.** Port pair *i* (`chN` in, `chN_rx` out) is lane channel *i*
-//!   of the `channels` table. Each step takes whole records off `chN` and
-//!   commits them to the provider's ring, and takes the provider's records
-//!   off its ring onto `chN_rx`. A record the provider's ring cannot take is
-//!   held or dropped by `overload`; a record `chN_rx` cannot take stays on
-//!   the ring, so the provider sees the backpressure.
+//! - **Ports.** Lane channel *i* carries the module ports its record names:
+//!   each step takes whole records off the input port and commits them to
+//!   the provider's ring — a mailbox edge's record, one producer write, as
+//!   the run of the channel's records it holds, a byte stream's in pieces
+//!   of its largest — and takes the provider's records off its ring onto
+//!   the output port. A record the provider's ring cannot take is held or
+//!   dropped by the record's overload; a record the output cannot take
+//!   stays on the ring, so the provider sees the backpressure.
+//! - **Start.** The instance is built once the provider has said `READY`,
+//!   and the records it committed before then (how things stand as it
+//!   starts: a surface's traits, a sink's format) are on its output ports
+//!   before the graph's first step.
 //! - **Contracts.** For each contract in `serves`, the instance is that
 //!   contract's provider: a call reaches the provider with the calling
 //!   module's identity filled in from the kernel's tables, and is answered
@@ -20,8 +28,8 @@
 //!   process as the host-process backend starts it — its init's pid and a
 //!   `NETLINK_ROUTE` socket this runtime opens inside its network namespace
 //!   — and when it is gone ([`owner_facts`]).
-//! - **Dynamic lanes.** An instance with `lanes` is a lane target under the
-//!   name `lane_target`: each lane attached there (`kernel::workload::lanes`),
+//! - **Dynamic lanes.** An instance whose record states lanes is a lane
+//!   target under the module's own name: each lane attached there (`kernel::workload::lanes`),
 //!   under the owner of the module writing its commands, becomes a dynamic lane of the provider's in attach order, its
 //!   commands carried down and its events up whole, `tlv16`-framed, as port
 //!   records are; detached and drained with its owner. A lane the provider
@@ -33,10 +41,19 @@
 //!   owner is told to the provider, which lets go of what it holds for it
 //!   before the release completes.
 //!
-//! A provider keeps the capabilities [`provider_privilege`] names for it
-//! and no others. A provider that exits closes the lane: calls out answer
-//! `EIO`, records for it are held or dropped by `overload`, and `events`
-//! says `closed`. Nothing a provider does can take the scheduler down with
+//! - **Ends.** A provider that takes ends is told when each wired input is
+//!   over — every predecessor of the instance has finished, the channel is
+//!   empty and nothing is staged, or at once once it is empty when the
+//!   provider asked to settle — and says when each of its outputs is over.
+//!   Such an instance with no wired inputs, contracts or lanes retires once
+//!   every output is over and on its channel. The provider of the run's
+//!   terminal ([`provider_terminal`]) may end the run with a status
+//!   ([`run_exit`]); the instance then retires and stops it.
+//!
+//! A provider keeps the named privileges its implementation record grants
+//! (`[host_provider] privileges` of its manifest; each a set of
+//! capabilities, `fluxor_host_lane::privilege::caps_of`) and no others. A provider that exits closes the lane: calls out answer
+//! `EIO` and records for it are held or dropped by the overload. Nothing a provider does can take the scheduler down with
 //! it.
 
 use std::ffi::OsString;
@@ -44,21 +61,16 @@ use std::time::Duration;
 
 use fluxor_contracts::channel_table::{self, framing, Entry};
 use fluxor_host_lane::control::{gate, Gate, OwnerFact};
-use fluxor_host_lane::privilege::{cap, Privilege};
-use fluxor_host_lane::runtime::{CallReq, Lane, SendError, Spec};
+use fluxor_host_lane::privilege::Privilege;
+use fluxor_host_lane::runtime::{first_record, CallReq, Lane, SendError, Spec};
 
-use crate::abi::platform::native::linux::host_lane as tags;
 use crate::kernel::exec::scheduler::{self, ModuleId};
 use crate::kernel::ipc::channel;
 use crate::kernel::module::provider;
 use crate::kernel::sys::errno;
 use crate::kernel::workload::owner::OwnerHandle;
 
-use super::native_params::{instance_state, tlv_str, tlv_u8, walk_tlv, HostNative};
-
-/// Port pairs one instance carries: as many as `remote_channel`, so one
-/// table describes a channel set whether its peer is a node or a process.
-pub const PORT_CHANNELS: usize = 8;
+use fluxor_contracts::host_provider;
 
 /// Largest record a port channel may declare.
 pub const PORT_RECORD_MAX: u32 = 16 << 20;
@@ -81,90 +93,148 @@ const LANE_CHANNEL: &str = "NetProto:tlv16:65538";
 /// as granted nothing.
 const GRANTS_MAX: usize = 512;
 
-/// Records moved per port per step, each way.
-const BURST: usize = 32;
+/// Records a dynamic lane moves per step, each way: a lane's records are a
+/// workload's commands and events, never a bulk stream.
+const LANE_BURST: usize = 32;
 
-/// `overload` values.
-mod overload {
-    pub const BLOCK: u8 = 0;
-    pub const DROP_OLDEST: u8 = 1;
-    pub const DROP_NEWEST: u8 = 2;
-}
-
-/// `events` records.
-pub mod event {
-    /// The lane is open.
-    pub const OPENED: u8 = 1;
-    /// The provider exited or broke the protocol; nothing crosses now.
-    pub const CLOSED: u8 = 2;
-}
+use host_provider::overload;
 
 /// The environment a provider is started with: the names it may read from
-/// this runtime's, and nothing else. Secrets reach a provider this way and
-/// never as params, which land in the node image.
+/// this runtime's, and nothing else. What is passed is the operating
+/// system's environment a provider's own library needs and secrets, which
+/// reach a provider this way and never as params, which land in the node
+/// image. The runtime's own settings are told ([`provider_told`]); the
+/// log filter is the one more name every provider is given ([`provider_log`]).
 fn provider_env(runtime: &str) -> &'static [&'static str] {
     match runtime {
         "fluxor-provider-hsm" => &["FLUXOR_HSM_USER_PIN", "SOFTHSM2_CONF"],
-        // The search path its rule tool is found on; the instance's names on
-        // its host and where the host registry and tunables live; the policy
-        // dry-run directory.
-        "fluxor-provider-net" => &[
-            "PATH",
-            "FLUXOR_STATE_DIR",
-            "FLUXOR_INSTANCE",
-            "FLUXOR_RUN_DIR",
-            "FLUXOR_TUNABLE_DIR",
-            "FLUXOR_NET_POLICY_DRYRUN",
+        // The search path its rule tool is found on.
+        "fluxor-provider-net" => &["PATH"],
+        // The window system's sockets and the session's authority.
+        "fluxor-provider-window" => &[
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "XAUTHORITY",
         ],
+        // The sound server a device library may route through, and where
+        // its per-user configuration lies.
+        "fluxor-provider-playback" => &["XDG_RUNTIME_DIR", "HOME"],
+        // Where the Vulkan loader finds its drivers.
+        "fluxor-provider-gpu" => &["VK_ICD_FILENAMES", "VK_DRIVER_FILES", "XDG_DATA_DIRS"],
         _ => &[],
     }
 }
 
-/// What this runtime tells a provider of its own, beside [`provider_env`]:
-/// the network provider, in node-agent mode, is told the directory the
-/// owner facts land in (beside the owner plan, `FLUXOR_PLAN`), and writes
-/// its bound-endpoint report there
-/// (`abi::platform::linux::bound_endpoints`).
-fn provider_told(runtime: &str) -> Vec<(OsString, OsString)> {
-    use crate::abi::platform::linux::bound_endpoints;
-    if runtime != "fluxor-provider-net" {
-        return Vec::new();
+/// The log filter (`FLUXOR_LOG`) every provider runs with. Its stderr is
+/// this runtime's, so it takes this runtime's filter; in an applet run,
+/// where this runtime's own records reach stderr only as errors and the
+/// rest go to the run's file, which a provider does not write, it logs
+/// errors only, unless the person asked to see every record
+/// (`--exec-log-stderr`).
+fn provider_log() -> Option<OsString> {
+    let f = super::flags::get();
+    if f.exec.is_some() && !f.exec_log_stderr {
+        return Some(OsString::from("error"));
     }
-    let Some(plan) = std::env::var_os("FLUXOR_PLAN") else {
-        return Vec::new();
-    };
-    let plan = std::path::Path::new(&plan);
-    let dir = match plan.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => std::path::Path::new("."),
-    };
-    match std::path::absolute(dir) {
-        Ok(dir) => vec![(
-            OsString::from(bound_endpoints::DIR_ENV),
-            dir.into_os_string(),
-        )],
-        Err(e) => {
-            crate::warn!("[host_lane] owner facts directory unknown: {e}");
-            Vec::new()
-        }
-    }
+    std::env::var_os("FLUXOR_LOG")
 }
 
-/// The capabilities a provider keeps; every other is dropped before it
-/// runs. The network provider administers links, addresses, routes and the
-/// node's `nft` tables (`CAP_NET_ADMIN`), sends link-layer frames of its
-/// own — the forwarding probe, a held address's announcement
-/// (`CAP_NET_RAW`) — and binds the host ports its graph's sockets ask for,
-/// those below 1024 included (`CAP_NET_BIND_SERVICE`); it enters no
-/// namespace itself — this runtime hands it a netlink socket inside each
-/// owner's — so it holds no `CAP_SYS_ADMIN`.
-fn provider_privilege(runtime: &str) -> Privilege {
-    match runtime {
-        "fluxor-provider-net" => {
-            Privilege::of(&[cap::NET_ADMIN, cap::NET_RAW, cap::NET_BIND_SERVICE])
-        }
-        _ => Privilege::NONE,
+/// What this runtime tells a provider of its own, as its second argument
+/// (`fluxor_host_lane::provider::told`): every provider the runtime's clock
+/// origin, so the times it states are the runtime's; one whose mailbox
+/// ports graph edges size, each port's record bound
+/// (`fluxor_host_lane::provider::MAILBOX_BYTES`); the network provider
+/// the runtime's settings it acts on (`--state-dir`, `--instance`,
+/// `--run-dir`, `--tunable-dir`, `--net-policy-dryrun`) and, in node-agent
+/// mode, the directory the owner facts land in (beside `--plan`), where it
+/// writes its bound-endpoint report (`fluxor_contracts::node_facts::bound_endpoints`).
+fn provider_told(runtime: &str, mailbox_bytes: &[(usize, u32)]) -> Result<String, String> {
+    let origin = super::hal::clock_origin_us().to_string();
+    let mut words: Vec<(&str, String)> = vec![("clock_origin_us", origin)];
+    if !mailbox_bytes.is_empty() {
+        let sizes: Vec<String> = mailbox_bytes
+            .iter()
+            .map(|(i, n)| format!("{i}:{n}"))
+            .collect();
+        words.push((fluxor_host_lane::provider::MAILBOX_BYTES, sizes.join(",")));
     }
+    if provider_terminal(runtime) {
+        words.push(("argv", super::flags::get().app_args.join("\0")));
+    }
+    if runtime == "fluxor-provider-net" {
+        let f = super::flags::get();
+        // A provider's argument is text: a directory whose name is not is
+        // refused, never told mangled.
+        let path = |flag: &str, p: &Option<std::path::PathBuf>| match p {
+            None => Ok(None),
+            Some(p) => p.to_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                format!(
+                    "{flag} {} is not UTF-8, which a provider is told in",
+                    p.display()
+                )
+            }),
+        };
+        for (k, v) in [
+            ("state_dir", path("--state-dir", &f.state_dir)?),
+            ("instance", f.instance.clone()),
+            ("run_dir", path("--run-dir", &f.run_dir)?),
+            ("tunable_dir", path("--tunable-dir", &f.tunable_dir)?),
+            (
+                "net_policy_dryrun",
+                path("--net-policy-dryrun", &f.net_policy_dryrun)?,
+            ),
+        ] {
+            if let Some(v) = v {
+                words.push((k, v));
+            }
+        }
+        if let Some(plan) = &f.plan {
+            let dir = match plan.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d,
+                _ => std::path::Path::new("."),
+            };
+            let dir = std::path::absolute(dir)
+                .map_err(|e| format!("the owner facts directory beside --plan: {e}"))?;
+            let dir = path("the owner facts directory", &Some(dir))?.unwrap_or_default();
+            words.push(("facts_dir", dir));
+        }
+    }
+    Ok(fluxor_contracts::provider_args::encode(
+        words.iter().map(|(k, v)| (*k, v.as_str())),
+    ))
+}
+
+/// What a provider is granted: exactly the named privileges its
+/// implementation record carries (`[host_provider] privileges` of its
+/// manifest), each the capabilities the Linux binding maps it to, and no
+/// other.
+pub fn granted(privileges: u8) -> Privilege {
+    Privilege::of(privileges)
+}
+
+/// Whether `runtime` serves the run's terminal: it shares the runtime's
+/// standard input and output and its foreground, and may end the run.
+fn provider_terminal(runtime: &str) -> bool {
+    runtime == "fluxor-provider-terminal"
+}
+
+/// The status a terminal provider ended the run with, once one has.
+static RUN_EXIT: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+
+/// The status the run's terminal ended it with: a plain run exits with it.
+/// `None` while the run goes on.
+pub fn run_exit() -> Option<i32> {
+    *RUN_EXIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn set_run_exit(status: i32) {
+    RUN_EXIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert(status);
 }
 
 /// Every live instance, for [`stop_all`].
@@ -179,18 +249,70 @@ extern "C" fn stop_all_at_exit() {
     stop_all();
 }
 
-/// Stop every live instance's provider: each is told `STOP` and takes down
-/// what it holds on the host before it exits. The runtime's exit runs this
-/// (also by `atexit`): a provider killed with its runtime instead leaves
-/// its host state for its next start to reconcile.
+/// Stop every live instance's provider: first every byte still waiting on
+/// an instance's input channels, or staged by it, is moved onto its
+/// provider's rings (by the stop's drain deadline, [`super::stop::flush_deadline`]),
+/// so a sink holds everything its producers wrote; then each provider is
+/// told `STOP` and takes down what it holds on the host before it exits.
+/// The runtime's exit runs this (also by `atexit`): a provider killed with
+/// its runtime instead leaves its host state for its next start to
+/// reconcile.
 pub fn stop_all() {
     let all = std::mem::take(&mut *live());
-    for p in all {
+    flush_inputs(&all, super::stop::flush_deadline());
+    // Every provider is asked before any is waited for.
+    for &p in &all {
         // SAFETY: an address in `LIVE` is a boxed instance not yet dropped
         // (its drop removes it); the process is ending, and nothing steps it
         // after this.
         let st = unsafe { &mut *(p as *mut HostLane) };
+        st.lane.ask_stop();
+    }
+    for p in all {
+        // SAFETY: as above.
+        let st = unsafe { &mut *(p as *mut HostLane) };
         st.lane.stop();
+    }
+}
+
+/// Move what waits on every input of the instances at `all` onto their
+/// providers' rings as the providers take it, until none waits or
+/// `deadline` passes; what is left then is dropped, and said, per port.
+fn flush_inputs(all: &[usize], deadline: std::time::Instant) {
+    loop {
+        let mut left = 0usize;
+        for &p in all {
+            // SAFETY: as in `stop_all`: a live boxed instance, stepped by
+            // nothing now.
+            let st = unsafe { &mut *(p as *mut HostLane) };
+            for i in 0..st.lane.ports() {
+                if st.ins[i] >= 0 && !st.lane.is_closed() {
+                    st.pump_in(i);
+                    left += st.waiting_in(i);
+                }
+            }
+        }
+        if left == 0 {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    for &p in all {
+        // SAFETY: as above.
+        let st = unsafe { &mut *(p as *mut HostLane) };
+        for i in 0..st.lane.ports() {
+            let n = if st.ins[i] >= 0 { st.waiting_in(i) } else { 0 };
+            if n > 0 {
+                crate::warn!(
+                    "[host_lane] module {}: {n} byte(s) on port {i} never reached the provider \
+                     before the stop's deadline; dropped",
+                    st.slot
+                );
+            }
+        }
     }
 }
 
@@ -223,16 +345,19 @@ struct DynLane {
 pub struct HostLane {
     slot: usize,
     lane: Lane,
-    ins: [i32; PORT_CHANNELS],
-    outs: [i32; PORT_CHANNELS],
-    events: i32,
+    ins: [i32; host_provider::MAX_CHANNELS],
+    outs: [i32; host_provider::MAX_CHANNELS],
     overload: u8,
     /// A record taken off `chN` that the provider's ring has not taken.
-    staged: [Option<Vec<u8>>; PORT_CHANNELS],
+    staged: [Option<Vec<u8>>; host_provider::MAX_CHANNELS],
     /// A record taken off the provider's ring that `chN_rx` has not taken.
-    held: [Option<Vec<u8>>; PORT_CHANNELS],
-    dropped: [u64; PORT_CHANNELS],
-    malformed: [u64; PORT_CHANNELS],
+    held: [Option<Vec<u8>>; host_provider::MAX_CHANNELS],
+    dropped: [u64; host_provider::MAX_CHANNELS],
+    malformed: [u64; host_provider::MAX_CHANNELS],
+    /// Per port, the most bytes one step moves each way: twice what its
+    /// rings hold, so a step drains what is there without chasing a
+    /// provider that keeps producing.
+    step_bytes: [usize; host_provider::MAX_CHANNELS],
     serves: Vec<u16>,
     /// Callers that hold something at the provider: told to it when they go.
     callers: Vec<(u16, u32)>,
@@ -240,128 +365,80 @@ pub struct HostLane {
     /// they were last compared at.
     told: Vec<(OwnerHandle, u32)>,
     facts_seen: u64,
-    opened_said: bool,
     closed_said: bool,
     rx: Vec<u8>,
     /// Per wired input port, its producer's owner and the gate flags last
     /// told for it.
-    port_gates: [Option<(OwnerHandle, u8)>; PORT_CHANNELS],
+    port_gates: [Option<(OwnerHandle, u8)>; host_provider::MAX_CHANNELS],
     /// The workload lanes this instance carries, when it is a lane target.
     lanes: Vec<DynLane>,
     lane_entry: Entry,
     lane_rx: Vec<u8>,
+    /// It serves the run's terminal ([`provider_terminal`]).
+    terminal: bool,
+    /// Retired: the step answers done.
+    retired: bool,
 }
 
-/// Parse `serves`: comma-separated registry names of contracts a lane can
-/// carry.
-fn parse_serves(text: &str) -> Result<Vec<u16>, String> {
-    let mut out = Vec::new();
-    for name in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let id = crate::abi::registry::contract_id(name)
-            .ok_or_else(|| format!("`serves` names {name:?}, which is no contract"))?;
-        if fluxor_host_lane::served::served(id).is_none() {
-            return Err(format!(
-                "`serves` names {name:?}, which a host lane does not carry"
-            ));
-        }
-        if out.contains(&id) {
-            return Err(format!("`serves` names {name:?} twice"));
-        }
-        out.push(id);
-    }
-    Ok(out)
-}
-
-/// The 32 bytes 64 hex digits spell; `None` for anything else.
-fn digest_of_hex(hex: &str) -> Option<[u8; 32]> {
-    let b = hex.as_bytes();
-    if b.len() != 64 {
-        return None;
-    }
-    let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = (nib(b[2 * i])? << 4) | nib(b[2 * i + 1])?;
-    }
-    Some(out)
-}
-
-fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
-    let mut runtime = String::new();
-    let mut channels = String::new();
-    let mut args = String::new();
-    let mut overload = overload::DROP_OLDEST;
-    let mut serves_text = String::new();
-    let mut lane_target = String::new();
-    let mut lanes_cap = 0usize;
-    let mut pin_hex = String::new();
-    walk_tlv(params, |tag, value| match tag {
-        tags::TAG_RUNTIME => runtime = tlv_str(value).to_string(),
-        tags::TAG_CHANNELS => channels = tlv_str(value).to_string(),
-        tags::TAG_ARGS => args = tlv_str(value).to_string(),
-        tags::TAG_OVERLOAD => overload = tlv_u8(value),
-        tags::TAG_SERVES => serves_text = tlv_str(value).to_string(),
-        tags::TAG_LANE_TARGET => lane_target = tlv_str(value).to_string(),
-        tags::TAG_LANES => lanes_cap = usize::from(tlv_u8(value)),
-        tags::TAG_RUNTIME_DIGEST => pin_hex = tlv_str(value).to_string(),
-        _ => {}
-    });
+fn build(slot: usize, name_hash: u32, params: &[u8]) -> Result<Box<HostLane>, i32> {
     let refuse = |why: &str| {
-        crate::error!("[inst] module {slot} = host_lane refused: {why}");
+        crate::error!("[inst] module {slot} = host provider refused: {why}");
         errno::EINVAL
     };
+    let record = host_provider::find_in_params(params)
+        .ok_or_else(|| refuse("its params carry no implementation record"))
+        .and_then(|r| {
+            host_provider::decode(r)
+                .map_err(|e| refuse(&format!("its implementation record is malformed: {e:?}")))
+        })?;
+    let runtime = record.runtime.to_string();
     if !runtime_name_ok(&runtime) {
-        return Err(refuse("`runtime` must name one binary beside the runtime"));
-    }
-    let Some(pin) = digest_of_hex(&pin_hex) else {
         return Err(refuse(
-            "`runtime_digest` is not the 64 hex digits of the provider binary's SHA-256: \
-             the node image pins the provider it runs",
-        ));
-    };
-    if !matches!(
-        overload,
-        overload::BLOCK | overload::DROP_OLDEST | overload::DROP_NEWEST
-    ) {
-        return Err(refuse(
-            "`overload` is not block, drop_oldest or drop_newest",
+            "its runtime must name one binary beside the runtime",
         ));
     }
-    let mut table = [Entry::EMPTY; PORT_CHANNELS];
-    let n_ports = if channels.trim().is_empty() {
-        0
-    } else {
-        channel_table::parse_into(channels.as_bytes(), PORT_RECORD_MAX, &mut table)
-            .map_err(|e| refuse(&format!("`channels` refused: {e:?}")))?
+    let Some(pin) = record.pin else {
+        return Err(refuse(
+            "its record pins no provider binary: the node image pins the provider it runs",
+        ));
     };
-    let serves = parse_serves(&serves_text).map_err(|why| refuse(&why))?;
+    let overload = record.overload;
+    let privileges = record.privileges;
+    let lanes_cap = usize::from(record.lanes);
+    let mut table = [Entry::EMPTY; host_provider::MAX_CHANNELS];
+    let mut ins = [-1i32; host_provider::MAX_CHANNELS];
+    let mut outs = [-1i32; host_provider::MAX_CHANNELS];
+    let n_ports = record.channel_count();
+    for (i, c) in record.channels().enumerate() {
+        let mut one = [Entry::EMPTY; 1];
+        channel_table::parse_into(c.entry.as_bytes(), PORT_RECORD_MAX, &mut one)
+            .map_err(|e| refuse(&format!("channel {i} refused: {e:?}")))?;
+        table[i] = one[0];
+        if c.input != host_provider::NO_PORT {
+            ins[i] = scheduler::module_port(slot, (0, c.input));
+        }
+        if c.output != host_provider::NO_PORT {
+            outs[i] = scheduler::module_port(slot, (1, c.output));
+        }
+    }
+    let mut serves = Vec::new();
+    for c in record.serves() {
+        if fluxor_host_lane::served::served(c).is_none() || serves.contains(&c) {
+            return Err(refuse(&format!(
+                "it serves contract {c:#06x}, which a lane does not carry or names twice"
+            )));
+        }
+        serves.push(c);
+    }
     if n_ports == 0 && serves.is_empty() && lanes_cap == 0 {
         return Err(refuse(
-            "neither `channels`, `serves` nor `lanes`: the lane would carry nothing",
+            "no channel, no contract and no lane: the provider would carry nothing",
         ));
     }
-    if (lanes_cap > 0) == lane_target.is_empty() {
-        return Err(refuse(
-            "`lanes` and `lane_target` go together: dynamic lanes are reached by the target's name",
-        ));
-    }
+    let args = record.args.to_string();
     let mut lane_entry = [Entry::EMPTY; 1];
     channel_table::parse_into(LANE_CHANNEL.as_bytes(), PORT_RECORD_MAX, &mut lane_entry)
         .map_err(|e| refuse(&format!("the lane channel refused: {e:?}")))?;
-
-    let mut ins = [-1i32; PORT_CHANNELS];
-    let mut outs = [-1i32; PORT_CHANNELS];
-    for i in 0..PORT_CHANNELS {
-        ins[i] = scheduler::module_port(slot, (tags::PORT_CH0.0, tags::PORT_CH0.1 + i as u8));
-        outs[i] =
-            scheduler::module_port(slot, (tags::PORT_CH0_RX.0, tags::PORT_CH0_RX.1 + i as u8));
-        if i >= n_ports && (ins[i] >= 0 || outs[i] >= 0) {
-            return Err(refuse(&format!(
-                "port pair {i} is wired but `channels` has no entry {i}"
-            )));
-        }
-    }
-    let events = scheduler::module_port(slot, tags::PORT_EVENTS);
 
     // Beside this runtime, where `fluxor sync` puts a project's runtimes.
     let binary = match std::env::current_exe() {
@@ -370,30 +447,60 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
     };
     if !binary.is_file() {
         crate::error!(
-            "[inst] module {slot} = host_lane refused: no provider `{runtime}` at {}",
+            "[inst] module {slot} = host provider refused: no provider `{runtime}` at {}",
             binary.display()
         );
         return Err(errno::ENOENT);
     }
-    let mut env: Vec<(OsString, OsString)> = provider_env(&runtime)
+    let env: Vec<(OsString, OsString)> = provider_env(&runtime)
         .iter()
         .filter_map(|&name| std::env::var_os(name).map(|v| (OsString::from(name), v)))
+        .chain(provider_log().map(|v| (OsString::from("FLUXOR_LOG"), v)))
         .collect();
-    env.extend(provider_told(&runtime));
+    // Each port's rings hold what the graph edges behind it buffer, so a
+    // bulk stream crosses a whole edge's worth per exchange.
+    let ring_bytes: Vec<usize> = (0..n_ports)
+        .map(|i| {
+            [ins[i], outs[i]]
+                .iter()
+                .filter(|&&ch| ch >= 0)
+                .map(|&ch| channel::channel_ring_bytes(ch) as usize)
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    // A mailbox port's record is one write of the graph edge behind it,
+    // whole: it carries what that edge holds, whatever the manifest's
+    // bound, and the provider is told so (`provider::sized_ports`).
+    let mut mailbox_bytes = Vec::new();
+    for (i, e) in table.iter_mut().enumerate().take(n_ports) {
+        if e.framing == framing::MAILBOX && ring_bytes[i] > 0 {
+            e.max_record = ring_bytes[i].min(PORT_RECORD_MAX as usize) as u32;
+            mailbox_bytes.push((i, e.max_record));
+        }
+    }
+    let told = provider_told(&runtime, &mailbox_bytes).map_err(|why| refuse(&why))?;
+    let mut step_bytes = [0usize; host_provider::MAX_CHANNELS];
+    for (i, b) in step_bytes.iter_mut().enumerate().take(n_ports) {
+        *b = 2 * fluxor_host_lane::ring::capacity_with(table[i].max_record, ring_bytes[i]);
+    }
     let lane = Lane::open(Spec {
         binary,
         args,
+        told,
         env,
         ports: table[..n_ports].to_vec(),
+        ring_bytes,
         contracts: serves.clone(),
         digest: crate::abi::abi_surface::ABI_SURFACE_DIGEST,
         pin,
         hello_timeout: HELLO_TIMEOUT,
-        privilege: provider_privilege(&runtime),
+        privilege: granted(privileges),
         lanes: lanes_cap,
+        terminal: provider_terminal(&runtime),
     })
     .map_err(|e| {
-        crate::error!("[inst] module {slot} = host_lane refused: `{runtime}`: {e}");
+        crate::error!("[inst] module {slot} = host provider refused: `{runtime}`: {e}");
         errno::EIO
     })?;
     let max = table[..n_ports]
@@ -406,23 +513,24 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         lane,
         ins,
         outs,
-        events,
         overload,
         staged: Default::default(),
         held: Default::default(),
-        dropped: [0; PORT_CHANNELS],
-        malformed: [0; PORT_CHANNELS],
+        dropped: [0; host_provider::MAX_CHANNELS],
+        malformed: [0; host_provider::MAX_CHANNELS],
+        step_bytes,
         serves,
         callers: Vec::new(),
         told: Vec::new(),
         facts_seen: u64::MAX,
-        opened_said: false,
         closed_said: false,
         rx: vec![0u8; max],
-        port_gates: [None; PORT_CHANNELS],
+        port_gates: [None; host_provider::MAX_CHANNELS],
         lanes: Vec::new(),
         lane_entry: lane_entry[0],
         lane_rx: vec![0u8; lane_entry[0].max_record as usize],
+        terminal: provider_terminal(&runtime),
+        retired: false,
     });
     if !st.serves.is_empty() {
         let state = (&raw mut *st).cast::<u8>();
@@ -438,7 +546,7 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
             if rc < 0 {
                 provider::release_module_providers(slot as ModuleId);
                 crate::error!(
-                    "[inst] module {slot} = host_lane refused: contract {c:#06x} could not be \
+                    "[inst] module {slot} = host provider refused: contract {c:#06x} could not be \
                      registered (rc={rc})"
                 );
                 return Err(rc);
@@ -451,15 +559,12 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         }
     }
     if lanes_cap > 0 {
-        let rc = crate::kernel::workload::lanes::declare(
-            slot,
-            crate::abi::wire::fnv1a32(lane_target.as_bytes()),
-            lanes_cap,
-        );
+        let rc = crate::kernel::workload::lanes::declare(slot, name_hash, lanes_cap);
         if rc != 0 {
             provider::release_module_providers(slot as ModuleId);
             crate::error!(
-                "[inst] module {slot} = host_lane refused: lane target `{lane_target}` (rc={rc})"
+                "[inst] module {slot} = host provider refused: its lanes could not be declared \
+                 (rc={rc})"
             );
             return Err(rc);
         }
@@ -469,6 +574,13 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         if st.ins[i] >= 0 {
             let owner = scheduler::channel_producer_owner(st.ins[i]);
             st.tell_gate(gate::PORT, i as u8, owner);
+        }
+    }
+    // The provider's starting records (it said `READY` once they were on
+    // its rings), on their ports before the graph's first step.
+    for i in 0..n_ports {
+        if st.outs[i] >= 0 {
+            st.pump_out(i);
         }
     }
     {
@@ -482,18 +594,12 @@ fn build(slot: usize, params: &[u8]) -> Result<Box<HostLane>, i32> {
         live().push((&raw mut *st) as usize);
     }
     crate::info!(
-        "[inst] module {slot} = host_lane (native) runtime={runtime} ports={n_ports} serves={:?} lanes={lanes_cap} pid={} incarnation={:02x?}",
+        "[inst] module {slot} = host provider runtime={runtime} ports={n_ports} serves={:?} lanes={lanes_cap} pid={} incarnation={:02x?}",
         st.serves,
         st.lane.pid().unwrap_or(0),
         &st.lane.incarnation()[..4]
     );
     Ok(st)
-}
-
-impl HostNative for HostLane {
-    fn build(slot: usize, params: &[u8]) -> Result<Box<Self>, i32> {
-        build(slot, params)
-    }
 }
 
 impl Drop for HostLane {
@@ -515,43 +621,79 @@ impl Drop for HostLane {
     }
 }
 
-/// The `host_lane` native module.
-pub static HOST_LANE: scheduler::NativeVtable =
-    super::native_params::host_vtable::<HostLane>(host_lane_step, tags::STATE_BYTES);
+/// How this host realises a host-provider module (`HalOps::host_provider`):
+/// an instance that starts the provider its implementation record names and
+/// carries the module's ports and contracts over the lane to it. Its arena
+/// state holds the pointer to the instance.
+pub static HOST_PROVIDER: scheduler::NativeVtable = scheduler::NativeVtable {
+    new: host_provider_new,
+    step: host_lane_step,
+    refill: None,
+    flush: None,
+    isr_entry: None,
+    drop: Some(host_provider_drop),
+    state_size: host_provider::STATE_BYTES,
+};
 
-/// Write one `events` record, if the port is wired. `true` once written.
-fn say(events: i32, ev: u8) -> bool {
-    if events < 0 {
-        return true;
+const _: () = assert!(
+    host_provider::STATE_BYTES as usize >= core::mem::size_of::<*mut HostLane>(),
+    "the declared state holds the instance pointer"
+);
+
+/// # Safety
+/// `state` is `STATE_BYTES` zeroed, 8-byte aligned bytes of the arena,
+/// the constructor's alone.
+unsafe fn host_provider_new(state: *mut u8, init: &scheduler::NativeInit<'_>) -> i32 {
+    match build(init.slot, init.name_hash, init.params) {
+        Ok(b) => {
+            // SAFETY: the state holds one pointer.
+            unsafe { core::ptr::write(state.cast::<*mut HostLane>(), Box::into_raw(b)) };
+            0
+        }
+        Err(rc) => rc,
     }
-    // SAFETY: a one-byte stack record.
-    unsafe { channel::channel_write(events, &ev, 1) == 1 }
 }
 
-/// The next whole record waiting on channel `ch`, framed as `e` says; a
+/// # Safety
+/// `state` holds the pointer `host_provider_new` wrote.
+unsafe fn host_provider_drop(state: *mut u8) {
+    // SAFETY: the pointer `Box::into_raw` produced.
+    drop(unsafe { Box::from_raw(core::ptr::read(state.cast::<*mut HostLane>())) });
+}
+
+/// The instance the arena state points at.
+///
+/// # Safety
+/// `state` holds the pointer `host_provider_new` wrote, and the instance is
+/// the caller's for the borrow.
+unsafe fn instance_state<'a>(state: *mut u8) -> &'a mut HostLane {
+    // SAFETY: the caller's contract.
+    unsafe { &mut *core::ptr::read(state.cast::<*mut HostLane>()) }
+}
+
+/// The next unit waiting on channel `ch`, a lane channel framed as `e`: on
+/// a mailbox edge, its next record whole, which is one producer write
+/// whatever `e` says; otherwise the next record of the ring as `e` frames
+/// it. It crosses as the lane records [`first_record`] cuts from it. A ring
 /// record the framing cannot have counts in `malformed`.
 fn take_framed(ch: i32, e: &Entry, malformed: &mut u64) -> Option<Vec<u8>> {
     {
         let max = e.max_record as usize;
-        match e.framing {
-            framing::MAILBOX => {
-                let n = channel::channel_record_len(ch);
-                if n <= 0 {
-                    return None;
-                }
-                let mut rec = vec![0u8; n as usize];
-                // SAFETY: a buffer of the record's length.
-                let r = unsafe { channel::channel_read(ch, rec.as_mut_ptr(), rec.len()) };
-                if r <= 0 {
-                    return None;
-                }
-                rec.truncate(r as usize);
-                if rec.len() > max {
-                    *malformed += 1;
-                    return None;
-                }
-                Some(rec)
+        if e.framing == framing::MAILBOX || channel::channel_is_mailbox(ch) {
+            let n = channel::channel_record_len(ch);
+            if n <= 0 {
+                return None;
             }
+            let mut rec = vec![0u8; n as usize];
+            // SAFETY: a buffer of the record's length.
+            let r = unsafe { channel::channel_read(ch, rec.as_mut_ptr(), rec.len()) };
+            if r <= 0 {
+                return None;
+            }
+            rec.truncate(r as usize);
+            return Some(rec);
+        }
+        match e.framing {
             framing::BYTES => {
                 let n = channel::channel_readable_bytes(ch).min(max);
                 if n == 0 {
@@ -575,9 +717,16 @@ fn take_framed(ch: i32, e: &Entry, malformed: &mut u64) -> Option<Vec<u8>> {
                 }
                 let want = e.record_len(&hdr[..h]);
                 if want < h as u64 || want > max as u64 {
-                    // A record this edge's framing cannot have: the stream
+                    // A record this edge's framing cannot have. Whole, it
+                    // goes alone and the stream stays in step; otherwise it
                     // cannot be resynchronised, so what is buffered goes.
-                    channel::channel_discard(ch, channel::channel_readable_bytes(ch));
+                    let buffered = channel::channel_readable_bytes(ch);
+                    let drop = if want >= h as u64 && want <= buffered as u64 {
+                        want as usize
+                    } else {
+                        buffered
+                    };
+                    channel::channel_discard(ch, drop);
                     *malformed += 1;
                     return None;
                 }
@@ -604,22 +753,55 @@ impl HostLane {
         take_framed(self.ins[i], &e, &mut self.malformed[i])
     }
 
-    /// Port `i`, graph to provider.
-    fn pump_in(&mut self, i: usize) {
-        for _ in 0..BURST {
+    /// Bytes port `i` holds for its provider and has not committed: what is
+    /// staged and what waits on its channel.
+    fn waiting_in(&self, i: usize) -> usize {
+        let ch = self.ins[i];
+        let staged = self.staged[i].as_ref().map_or(0, Vec::len);
+        let queued = if channel::channel_is_mailbox(ch) {
+            usize::try_from(channel::channel_record_len(ch)).unwrap_or(0)
+        } else {
+            channel::channel_readable_bytes(ch)
+        };
+        staged + queued
+    }
+
+    /// Port `i`, graph to provider: each unit taken crosses as the lane
+    /// records [`first_record`] cuts from it, and what the ring has not
+    /// taken stays staged. A unit that cannot begin with a record of the
+    /// port's framing goes whole and counts in `malformed`.
+    fn pump_in(&mut self, i: usize) -> usize {
+        let Some(e) = self.lane.port_entry(i).copied() else {
+            return 0;
+        };
+        let mut moved = 0usize;
+        while moved < self.step_bytes[i] {
             if self.staged[i].is_none() {
                 match self.take_record(i) {
                     Some(r) => self.staged[i] = Some(r),
-                    None => return,
+                    None => return moved,
                 }
             }
-            let Some(rec) = self.staged[i].take() else {
-                return;
+            let Some(mut rec) = self.staged[i].take() else {
+                return moved;
             };
-            match self.lane.send(i, &rec) {
-                Ok(()) => continue,
+            let Some(n) = first_record(&e, &rec) else {
+                self.malformed[i] += 1;
+                moved += rec.len();
+                continue;
+            };
+            match self.lane.send(i, &rec[..n]) {
+                Ok(()) => {
+                    moved += n;
+                    if n < rec.len() {
+                        rec.drain(..n);
+                        self.staged[i] = Some(rec);
+                    }
+                    continue;
+                }
                 Err(SendError::TooBig | SendError::NoPort) => {
                     self.malformed[i] += 1;
+                    moved += rec.len();
                     continue;
                 }
                 Err(SendError::Full | SendError::Closed) => {}
@@ -628,46 +810,68 @@ impl HostLane {
                 overload::DROP_OLDEST => match self.take_record(i) {
                     Some(newer) => {
                         self.dropped[i] += 1;
+                        moved += rec.len();
                         self.staged[i] = Some(newer);
                     }
                     None => {
                         self.staged[i] = Some(rec);
-                        return;
+                        return moved;
                     }
                 },
                 overload::DROP_NEWEST => {
                     self.staged[i] = Some(rec);
                     match self.take_record(i) {
-                        Some(_) => self.dropped[i] += 1,
-                        None => return,
+                        Some(newer) => {
+                            self.dropped[i] += 1;
+                            moved += newer.len();
+                        }
+                        None => return moved,
                     }
                 }
                 _ => {
                     self.staged[i] = Some(rec);
-                    return;
+                    return moved;
                 }
             }
         }
+        moved
     }
 
     /// Port `i`, provider to graph.
-    fn pump_out(&mut self, i: usize) {
+    fn pump_out(&mut self, i: usize) -> usize {
         let ch = self.outs[i];
-        for _ in 0..BURST {
+        let mut moved = 0usize;
+        while moved < self.step_bytes[i] {
             if let Some(rec) = self.held[i].take() {
                 // SAFETY: a live buffer of the record's length.
                 let w = unsafe { channel::channel_write(ch, rec.as_ptr(), rec.len()) };
                 if w != rec.len() as i32 {
+                    if rec.len() > channel::channel_ring_bytes(ch) as usize {
+                        // It can never fit: holding it would hold the port
+                        // for ever.
+                        self.malformed[i] += 1;
+                        crate::error!(
+                            "[host_lane] module {}: a {}-byte record on port {i} is longer than \
+                             its channel holds ({} bytes); dropped",
+                            self.slot,
+                            rec.len(),
+                            channel::channel_ring_bytes(ch)
+                        );
+                        moved += rec.len();
+                        continue;
+                    }
                     self.held[i] = Some(rec);
-                    return;
+                    return moved;
                 }
+                moved += rec.len();
                 continue;
             }
             match self.lane.recv(i, &mut self.rx) {
                 Ok(Some(n)) => self.held[i] = Some(self.rx[..n].to_vec()),
-                _ => return,
+                _ => return moved,
             }
         }
+        moved
     }
 
     /// Bring the provider's owner facts up to [`owner_facts`]: new owners
@@ -701,7 +905,7 @@ impl HostLane {
                     slot: o.slot,
                     generation: o.generation,
                     owner_uid: uid,
-                    pid,
+                    process: pid,
                 },
                 netlink.as_ref(),
             );
@@ -756,7 +960,7 @@ impl HostLane {
     /// Tell the provider every gate whose owner's admission or authority
     /// moved since it was last told.
     fn refresh_gates(&mut self) {
-        for i in 0..PORT_CHANNELS {
+        for i in 0..host_provider::MAX_CHANNELS {
             if let Some((owner, told)) = self.port_gates[i] {
                 if !owner.is_node() && gate_flags(owner) != told {
                     self.tell_gate(gate::PORT, i as u8, owner);
@@ -895,16 +1099,25 @@ impl HostLane {
     /// sees the back-pressure.
     fn pump_lane(&mut self, k: usize) {
         let mut dropped = 0u64;
-        for _ in 0..BURST {
+        for _ in 0..LANE_BURST {
             let l = &mut self.lanes[k];
             if l.staged.is_none() {
                 l.staged = take_framed(l.commands, &self.lane_entry, &mut dropped);
             }
-            let Some(rec) = l.staged.take() else {
+            let Some(mut rec) = l.staged.take() else {
                 break;
             };
-            match self.lane.lane_send(l.key, &rec) {
-                Ok(()) => {}
+            let Some(n) = first_record(&self.lane_entry, &rec) else {
+                dropped += 1;
+                continue;
+            };
+            match self.lane.lane_send(l.key, &rec[..n]) {
+                Ok(()) => {
+                    if n < rec.len() {
+                        rec.drain(..n);
+                        self.lanes[k].staged = Some(rec);
+                    }
+                }
                 Err(SendError::TooBig | SendError::NoPort) => dropped += 1,
                 Err(SendError::Full | SendError::Closed) => {
                     self.lanes[k].staged = Some(rec);
@@ -912,7 +1125,7 @@ impl HostLane {
                 }
             }
         }
-        for _ in 0..BURST {
+        for _ in 0..LANE_BURST {
             let l = &mut self.lanes[k];
             if let Some(rec) = l.held.take() {
                 // SAFETY: a live buffer of the record's length.
@@ -936,6 +1149,52 @@ impl HostLane {
                 self.lanes[k].owner_key
             );
         }
+    }
+
+    /// End each wired input that is over: every predecessor of the instance
+    /// has finished (or the provider asked to settle), its channel is empty
+    /// and nothing taken from it waits to be committed.
+    fn end_inputs(&mut self) {
+        let due = self.lane.settle_asked()
+            || scheduler::module_completion_predecessors_finished(self.slot);
+        if !due {
+            return;
+        }
+        for i in 0..self.lane.ports() {
+            let ch = self.ins[i];
+            if ch < 0 || self.lane.input_ended(i) || self.staged[i].is_some() {
+                continue;
+            }
+            let r = channel::channel_poll(ch, channel::POLL_IN);
+            if r >= 0 && (r as u32 & channel::POLL_IN) != 0 {
+                continue;
+            }
+            let _ = self.lane.end_input(i);
+        }
+    }
+
+    /// Whether this instance's work is over by its outputs: it takes no
+    /// input, serves nothing and carries no lanes, and the provider has
+    /// ended every output, whose records are all on their channels.
+    fn outputs_over(&mut self) -> bool {
+        if !self.serves.is_empty() || self.lane.lanes_capacity() > 0 {
+            return false;
+        }
+        let n = self.lane.ports();
+        if self.ins[..n].iter().any(|&c| c >= 0) {
+            return false;
+        }
+        (0..n).all(|i| {
+            self.lane.output_ended(i)
+                && (self.outs[i] < 0 || (self.held[i].is_none() && self.lane.output_drained(i)))
+        })
+    }
+
+    /// Retire: the provider is asked to stop (it is waited for when the
+    /// instance is dropped or the runtime ends), and the step answers done.
+    fn retire(&mut self) {
+        self.retired = true;
+        self.lane.ask_stop();
     }
 
     /// Tell the provider about callers that are gone.
@@ -971,9 +1230,9 @@ fn refuse_lane(commands: i32, events: i32) {
 /// `state` is this instance's arena state, the step's alone.
 unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
     // SAFETY: the kernel hands the step its own instance's state.
-    let st = unsafe { instance_state::<HostLane>(state) };
-    if !st.opened_said {
-        st.opened_said = say(st.events, event::OPENED);
+    let st = unsafe { instance_state(state) };
+    if st.retired {
+        return 1;
     }
     if !st.serves.is_empty() {
         st.lane
@@ -988,18 +1247,50 @@ unsafe extern "C" fn host_lane_step(state: *mut u8) -> i32 {
     for k in 0..st.lanes.len() {
         st.pump_lane(k);
     }
+    let mut moved = 0;
     for i in 0..st.lane.ports() {
         if st.ins[i] >= 0 {
-            st.pump_in(i);
+            moved += st.pump_in(i);
         }
         if st.outs[i] >= 0 {
-            st.pump_out(i);
+            moved += st.pump_out(i);
+        }
+    }
+    if moved > 0 {
+        // Records crossed: the graph around the lane has work, and the
+        // pacer keeps stepping it at its tick rather than relaxing.
+        scheduler::report_step_effect(st.slot, scheduler::step_effect::WORK_DONE);
+    }
+    if st.lane.takes_ends() {
+        st.end_inputs();
+        if let Some(status) = st.lane.exit_status() {
+            if st.terminal {
+                crate::info!(
+                    "[host_lane] module {}: the run is over (status {status})",
+                    st.slot
+                );
+                set_run_exit(status);
+                st.retire();
+                return 1;
+            }
+            crate::error!(
+                "[host_lane] module {}: its provider ended the run, which only the run's \
+                 terminal may; the lane is closed",
+                st.slot
+            );
+            st.lane.stop();
+        } else if st.outputs_over() {
+            st.retired = true;
+            return 1;
         }
     }
     if st.lane.is_closed() && !st.closed_said {
-        st.closed_said = say(st.events, event::CLOSED);
-        if st.closed_said {
-            crate::warn!("[host_lane] module {}: lane closed", st.slot);
+        st.closed_said = true;
+        crate::warn!("[host_lane] module {}: lane closed", st.slot);
+        if st.terminal {
+            // The terminal's provider went without ending the run: the run
+            // cannot be said to have finished well.
+            set_run_exit(1);
         }
     }
     0

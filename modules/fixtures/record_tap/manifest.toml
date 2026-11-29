@@ -1,0 +1,20 @@
+version = "1.0.0"
+hardware_targets = ["rp2350", "bcm2712", "linux", "wasm"]
+
+# Logs what arrives on `data`, one line per read, so a test can see the
+# records a producer wrote:
+#
+#   [tap <label>] <hex of the bytes read, up to 64 of them>
+#
+# Each read takes at most `record` bytes (default 64), so a producer of
+# fixed-size records shows one record per line.
+
+[[ports]]
+name = "data"
+direction = "input"
+content_type = "OctetStream"
+required = true
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "test fixture; its '[tap]' log lines are the observable"

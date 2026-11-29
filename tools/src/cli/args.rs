@@ -210,10 +210,18 @@ enum Commands {
         /// at least one `.fmod`; it is never silently replaced.
         #[arg(long, value_name = "DIR")]
         module_root: Option<PathBuf>,
-        /// Program argv, after `--`. Forwarded to the graph's `cli_in`
-        /// exactly as `fluxor exec` forwards an applet's, so a graph that
-        /// takes arguments can be run from its source as well as from an
-        /// installed package. Linux graphs only: nothing else has an argv.
+        /// One flag for the `fluxor-linux` this run starts, as the runtime
+        /// takes it (`--runtime-flag=--plan=<path>`, `--runtime-flag
+        /// --drain-ms=300`): the plan, state and registry directories, the
+        /// node's command grant (`fluxor-linux --help`). Repeatable. A
+        /// linux graph only.
+        #[arg(long = "runtime-flag", value_name = "FLAG", allow_hyphen_values = true)]
+        runtime_flags: Vec<String>,
+        /// Program argv, after `--`. Forwarded to the graph's or package's
+        /// `cli_in` exactly as `fluxor exec` forwards an applet's, so a
+        /// program that takes arguments can be run from its source as well
+        /// as installed. Linux graphs and packages only: nothing else has
+        /// an argv.
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -1089,9 +1097,9 @@ enum ModulesAction {
     /// Inventory every module discovered under the layer directories —
     /// `<layer>/<name>/manifest.toml`.
     ///
-    /// A declaration-only manifest — a kernel-resident native module, with
-    /// no PIC artefact to build — is marked `entry=<builtin>` in the
-    /// text output and carries `builtin: true` in `--json`.
+    /// A `[host_provider]` manifest — a module a host provider realises,
+    /// with no PIC artefact to build — is marked `entry=<host provider>` in
+    /// the text output and carries `host_provider: true` in `--json`.
     List {
         #[arg(long)]
         project_root: Option<PathBuf>,

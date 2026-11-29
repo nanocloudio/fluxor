@@ -1,0 +1,47 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+
+# The `trust` contract over the host's public root store: `tls` under
+# `trust = "system"` hands this module the peer's chain, the name it dialled
+# and the time it believes, and is told TRUSTED or REFUSED with the checks
+# applied. No anchor crosses the contract.
+#
+# The composer adds one to a host graph that names `trust = "system"` and
+# declares none; a graph declares its own to name the bundle (`bundle`).
+# Unnamed, the bundle is the first of the distributions' locations that
+# opens: /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt,
+# /etc/ssl/ca-bundle.pem, /etc/ssl/cert.pem. It is read once, at
+# construction, through the `fs` contract (PEM, or concatenated DER); until
+# the read ends VERIFY answers EAGAIN, and a bundle that cannot be read
+# leaves every chain refused as unknown-ca.
+#
+# The verdict: an unordered chain of up to ten certificates is built into a
+# path of at most six intermediates to an anchor of the store, a bounded
+# share per VERIFY call (EAGAIN until done, so a handshake is never held past
+# its step budget); validity,
+# basicConstraints, pathLenConstraint, keyUsage keyCertSign, serverAuth
+# extended key usage and RFC 5280 name constraints (dNSName, iPAddress, URI)
+# are applied along it, and the name is matched against the leaf's SANs.
+# Revocation is not consulted, and the `checks` of every verdict say so.
+provides = ["trust"]
+provider_contracts = ["trust"]
+
+# The bundle, read at construction.
+[[resources]]
+requires_contract = "fs"
+access = "read"
+
+[capacities]
+# Three tables from the heap: the decoded store (`bundle_kb` KiB; a
+# distribution bundle of ~150 roots decodes to ~160 KiB), the anchor table
+# (`anchors` entries of 20 bytes) and the walks in flight (`jobs` entries of
+# at most 768 bytes: the path, its cursors and every signature verdict).
+heap_per_param = { base = 256, params = [
+    { tag = 2, default = 256, bytes_each = 1024 },
+    { tag = 3, default = 256, bytes_each = 20 },
+    { tag = 4, default = 8, bytes_each = 768 },
+] }
+
+[observability]
+exempt = "a verifier: its '[trust_store]' store line, and the consumer's own line for each verdict, are the observable"
+horizon = "exact"

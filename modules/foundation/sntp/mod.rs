@@ -406,7 +406,10 @@ unsafe fn report(sys: &SyscallTable, head: &[u8], kv: &[(&[u8], i64)]) {
     dev_log(sys, 3, msg.as_ptr(), len);
 }
 
-unsafe fn nonce(sys: &SyscallTable, out: &mut [u8; 8]) {
+/// A request's origin nonce from the kernel's random pool, or `false` when
+/// the pool gave none: a guessable nonce would let a forged reply through
+/// the origin check, so the request waits instead.
+unsafe fn nonce(sys: &SyscallTable, out: &mut [u8; 8]) -> bool {
     let rc = (sys.provider_call)(
         -1,
         abi::kernel_abi::RANDOM_FILL,
@@ -415,11 +418,7 @@ unsafe fn nonce(sys: &SyscallTable, out: &mut [u8; 8]) {
         out.as_mut_ptr(),
         out.len(),
     );
-    if rc < 0 {
-        // No entropy source: still unique per request, which is what the
-        // origin check needs against stale replies.
-        *out = dev_micros(sys).to_le_bytes();
-    }
+    rc >= 0
 }
 
 /// Send every configured server that has not been sent this round and may
@@ -431,7 +430,9 @@ unsafe fn send_pending(sys: &SyscallTable, s: &mut State, now_ms: u64) {
             continue;
         }
         let mut n = [0u8; 8];
-        nonce(sys, &mut n);
+        if !nonce(sys, &mut n) {
+            return; // no entropy yet: retry next step
+        }
         let mut pkt = [0u8; NTP_LEN];
         pkt[0] = 0x23; // LI 0, VN 4, mode 3 (client)
         for (k, &b) in n.iter().enumerate() {

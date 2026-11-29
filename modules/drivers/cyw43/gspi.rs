@@ -4,15 +4,15 @@
 //!
 //! # Transaction Flow
 //!
-//! A gSPI transaction (synchronous — completes in one call):
-//! 1. CS assert (GPIO low)
-//! 2. Send 32-bit command word + optional data via PIO DMA (blocking)
-//! 3. Receive response data via PIO DMA (if read command)
-//! 4. CS deassert (GPIO high)
+//! A gSPI transaction spans steps and never waits inside one:
+//! 1. `txn_write`/`txn_read`: CS assert (GPIO low), then one `CMD_TRANSFER`
+//!    starts the whole frame (command word, payload out or in, status) on
+//!    `pio_rp`'s DMA channels, leaving txn_step = WaitPio
+//! 2. `txn_poll` on a later step: one `CMD_POLL`, `EAGAIN` while the frame
+//!    moves; once done the response is in `rxn_buf` and CS is deasserted
 //!
-//! txn_write/txn_read execute the full transfer inline, then leave the
-//! transaction at txn_step = WaitPio so every caller finishes the same way:
-//! txn_poll reports the already-known result without a further kernel call.
+//! One transaction is in flight at a time; every path that starts one owns
+//! its completion and polls it from its own state.
 
 use super::abi::contracts::hal::gpio as dev_gpio;
 use super::abi::platform::rp::pio as dev_pio;
@@ -85,16 +85,15 @@ pub enum TxnStep {
     Done = 2,
 }
 
-/// Execute a gSPI write transaction (synchronous).
+/// Start a gSPI write transaction.
 ///
-/// Builds command + data into the TX buffer and executes PIO DMA inline.
-/// CS is asserted before and deasserted after the transfer.
-/// Returns 0 on success, <0 on error.
+/// Builds command + data into the TX buffer, asserts CS and starts the
+/// transfer, which runs on DMA. Returns 0 once started, <0 on error.
 ///
 /// TX buffer layout: [tx_words(4)] [cmd(4)] [data(padded)] [rx_words=0(4)]
 ///
-/// Leaves txn_step = WaitPio; call `txn_poll()` to retrieve the result
-/// (it returns immediately, with no kernel call).
+/// Leaves txn_step = WaitPio; `txn_poll()` collects the result on a later
+/// step and releases CS.
 pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &[u8]) -> i32 {
     let sys = &*s.syscalls;
 
@@ -186,7 +185,6 @@ pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &
         (tx_bytes as u32) as usize,
     );
 
-    // Deassert CS — transfer completes synchronously
     if result < 0 {
         // Not started: nothing is on the bus, so release it now.
         {
@@ -204,16 +202,16 @@ pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &
     }
 
     s.txn_step = TxnStep::WaitPio;
+    s.bus_used = true;
     s.txn_len = size as u16;
     s.txn_rx_skip_words = 0; // no RX phase for writes
     0
 }
 
-/// Execute a gSPI read transaction (synchronous).
+/// Start a gSPI read transaction.
 ///
-/// Builds command into TX buffer and executes PIO DMA inline (TX + RX).
-/// CS is asserted before and deasserted after the transfer.
-/// Returns 0 on success, <0 on error.
+/// Builds command into TX buffer, asserts CS and starts the transfer (TX +
+/// RX), which runs on DMA. Returns 0 once started, <0 on error.
 ///
 /// TX buffer layout: [tx_words=1(4)] [cmd(4)] [rx_words(4)]
 ///
@@ -309,7 +307,6 @@ pub unsafe fn txn_read(s: &mut Cyw43State, function: u32, address: u32, read_len
         (tx_bytes as u32) as usize,
     );
 
-    // Deassert CS — transfer completes synchronously
     if result < 0 {
         // Not started: nothing is on the bus, so release it now.
         {
@@ -327,6 +324,7 @@ pub unsafe fn txn_read(s: &mut Cyw43State, function: u32, address: u32, read_len
     }
 
     s.txn_step = TxnStep::WaitPio;
+    s.bus_used = true;
     s.txn_len = read_len as u16;
     0
 }
@@ -356,6 +354,7 @@ pub unsafe fn txn_poll(s: &mut Cyw43State) -> i32 {
     if rc == EAGAIN {
         return 0;
     }
+    s.bus_used = true;
     {
         let mut _l = [1u8];
         (sys.provider_call)(
@@ -386,29 +385,6 @@ pub unsafe fn txn_poll(s: &mut Cyw43State) -> i32 {
         return rc;
     }
     s.txn_len as i32
-}
-
-/// Run a transaction in flight to completion.
-///
-/// For bring-up, where the caller has nothing else to do and a bounded spin
-/// is simpler than a state machine: firmware upload, backplane windows,
-/// the ioctls that configure association. The bound is generous against
-/// the longest frame and exists so that a transfer the kernel has given up
-/// on cannot hold the step for ever.
-pub unsafe fn txn_wait(s: &mut Cyw43State) -> i32 {
-    let mut spins = 0u32;
-    loop {
-        let r = txn_poll(s);
-        if r != 0 {
-            return r;
-        }
-        spins += 1;
-        if spins > 2_000_000 {
-            super::log_error(s, b"[cyw43] txn wait: gave up");
-            txn_reset(s);
-            return -1;
-        }
-    }
 }
 
 /// Reset transaction state (e.g., after error).
@@ -517,7 +493,6 @@ pub unsafe fn bus_write32_swapped_start(s: &mut Cyw43State, addr: u32, value: u3
         16,
     );
 
-    // Deassert CS — transfer completes synchronously
     if result < 0 {
         // Not started: nothing is on the bus, so release it now.
         {
@@ -535,6 +510,7 @@ pub unsafe fn bus_write32_swapped_start(s: &mut Cyw43State, addr: u32, value: u3
     }
 
     s.txn_step = TxnStep::WaitPio;
+    s.bus_used = true;
     s.txn_len = 4;
     s.txn_rx_skip_words = 0;
     0
@@ -598,7 +574,6 @@ pub unsafe fn bus_read32_swapped_start(s: &mut Cyw43State, addr: u32) -> i32 {
         12,
     );
 
-    // Deassert CS — transfer completes synchronously
     if result < 0 {
         // Not started: nothing is on the bus, so release it now.
         {
@@ -616,6 +591,7 @@ pub unsafe fn bus_read32_swapped_start(s: &mut Cyw43State, addr: u32) -> i32 {
     }
 
     s.txn_step = TxnStep::WaitPio;
+    s.bus_used = true;
     s.txn_len = 4;
     0
 }
@@ -751,73 +727,6 @@ pub unsafe fn bp_write_block_start(
 ) -> i32 {
     let slice = core::slice::from_raw_parts(data, len);
     txn_write(s, FUNC_BACKPLANE, addr & BP_WIN_MASK, slice)
-}
-
-// ============================================================================
-// Synchronous Convenience Wrappers
-// ============================================================================
-
-/// Synchronous gSPI write — txn_write + txn_poll in one call.
-/// Returns >0 on success, <0 on error. Leaves txn in Idle state.
-pub unsafe fn txn_write_sync(s: &mut Cyw43State, function: u32, address: u32, data: &[u8]) -> i32 {
-    let r = txn_write(s, function, address, data);
-    if r < 0 {
-        return r;
-    }
-    txn_wait(s)
-}
-
-/// Synchronous gSPI read — txn_read + txn_poll in one call.
-/// RX data available in s.rxn_buf via rxn_u32/rxn_payload_ptr after return.
-/// Returns >0 on success (bytes read), <0 on error.
-pub unsafe fn txn_read_sync(
-    s: &mut Cyw43State,
-    function: u32,
-    address: u32,
-    read_len: usize,
-) -> i32 {
-    let r = txn_read(s, function, address, read_len);
-    if r < 0 {
-        return r;
-    }
-    txn_wait(s)
-}
-
-/// Synchronous backplane window set.
-/// Returns 0 if already in correct window, >0 if window was changed.
-pub unsafe fn bp_set_window_sync(s: &mut Cyw43State, addr: u32) -> i32 {
-    let window = addr & !BP_WIN_MASK;
-    if window == s.bp_window {
-        return 0;
-    }
-    let win_bytes = [
-        ((window >> 8) & 0xFF) as u8,
-        ((window >> 16) & 0xFF) as u8,
-        ((window >> 24) & 0xFF) as u8,
-    ];
-    let r = txn_write_sync(s, FUNC_BACKPLANE, REG_BP_WIN, &win_bytes);
-    if r < 0 {
-        return r;
-    }
-    s.bp_window = window;
-    1
-}
-
-/// Synchronous backplane block write (for firmware/NVRAM upload).
-/// Handles window setting + data write in one call.
-pub unsafe fn bp_write_block_sync(
-    s: &mut Cyw43State,
-    addr: u32,
-    data: *const u8,
-    len: usize,
-) -> i32 {
-    let r = bp_set_window_sync(s, addr);
-    if r < 0 {
-        return r;
-    }
-
-    let slice = core::slice::from_raw_parts(data, len);
-    txn_write_sync(s, FUNC_BACKPLANE, addr & BP_WIN_MASK, slice)
 }
 
 // ============================================================================

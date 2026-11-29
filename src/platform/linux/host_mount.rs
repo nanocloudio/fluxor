@@ -2,7 +2,7 @@
 //!
 //! Mounts a block device onto a directory under the operator's mount root,
 //! and unmounts it. The platform holds the policy: every mount point lies
-//! under the root (`FLUXOR_MOUNT_ROOT`, default `/var/lib/fluxor/mounts`), the
+//! under the root (`--mount-root`, default `/var/lib/fluxor/mounts`), the
 //! source must be a block device, and every mount is `nodev,nosuid`. Answers
 //! are the kernel's errno, so a caller tells a missing privilege (`EPERM`)
 //! from a device that will not mount.
@@ -162,7 +162,6 @@ impl Job {
 }
 
 /// Bounded table of off-thread jobs. Jobs are kept in start order.
-#[doc(hidden)]
 pub struct JobTable {
     jobs: Mutex<Vec<Job>>,
     max_jobs: usize,
@@ -290,7 +289,7 @@ fn run_off_thread(op: u32, arg: &[u8], check: impl FnOnce() -> Result<Work, i32>
     TABLE.run(caller_key(), op, arg, Instant::now(), check)
 }
 
-/// The mount root (`FLUXOR_MOUNT_ROOT`, default `/var/lib/fluxor/mounts`):
+/// The mount root (`--mount-root`, default `/var/lib/fluxor/mounts`):
 /// where every mount, projection and volume tree of this provider lies, and
 /// so where workloads write.
 pub fn mount_root() -> &'static Path {
@@ -300,8 +299,9 @@ pub fn mount_root() -> &'static Path {
 fn root() -> &'static Path {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
-        std::env::var_os("FLUXOR_MOUNT_ROOT")
-            .map(PathBuf::from)
+        super::flags::get()
+            .mount_root
+            .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT))
     })
 }
@@ -411,7 +411,6 @@ fn privileges() -> u32 {
 }
 
 /// What `/proc/self/mountinfo` says of the topmost mount at a directory.
-#[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct MountEntry {
     /// Device number of the mounted filesystem, `(major, minor)`.
@@ -422,7 +421,6 @@ pub struct MountEntry {
 
 /// The topmost mount whose mount point is exactly `dir` in `info` (the text
 /// of `/proc/self/mountinfo`), or `None` when nothing is mounted there.
-#[doc(hidden)]
 pub fn mount_entry(info: &str, dir: &Path) -> Option<MountEntry> {
     let want = dir.as_os_str().as_bytes();
     info.lines()
@@ -441,7 +439,6 @@ pub fn mount_entry(info: &str, dir: &Path) -> Option<MountEntry> {
 }
 
 /// A mount point as `/proc/self/mountinfo` lists it.
-#[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct MountPoint {
     pub path: PathBuf,
@@ -458,7 +455,6 @@ impl MountPoint {
 
 /// Every mount in `info` whose mount point is `dir` or lies beneath it, in
 /// the table's order (a mount stacked over another comes after it).
-#[doc(hidden)]
 pub fn mounts_under(info: &str, dir: &Path) -> Vec<MountPoint> {
     info.lines()
         .filter_map(|l| {
@@ -755,7 +751,6 @@ fn statx_at(dir: &OwnedFd, name: Option<&CString>) -> Result<Option<libc::statx>
 }
 
 /// A mount as `/proc/self/mountinfo` lists it by its id.
-#[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct MountRow {
     pub path: PathBuf,
@@ -783,7 +778,6 @@ impl MountRow {
 
 /// The mount whose id is `id` in `info` (the text of
 /// `/proc/self/mountinfo`), the id `statx` reports as `stx_mnt_id`.
-#[doc(hidden)]
 pub fn mount_with_id(info: &str, id: u64) -> Option<MountRow> {
     info.lines().find_map(|l| {
         let f: Vec<&str> = l.split(' ').collect();
@@ -1374,7 +1368,6 @@ fn page() -> u64 {
 /// entry and for the projection's own names (a long link takes one), and a
 /// file for each entry, each directory, each top-level link and the
 /// projection's own names.
-#[doc(hidden)]
 pub fn memory_need(entries: &[(Vec<Vec<u8>>, u64)]) -> (u64, u64) {
     let page = page();
     let mut bytes = page * (entries.len() as u64 + 4);

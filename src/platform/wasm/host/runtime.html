@@ -80,7 +80,7 @@
     }
     /* Touch-gamepad overlay surface.
        Fixed 960×540 virtual coordinate space — same units the
-       wasm_browser_touch_gamepad_overlay module hit-tests against.
+       touch_gamepad_overlay module hit-tests against.
        Each child .overlay-btn is absolutely positioned in that
        space; the shell installs pointer listeners on this surface
        that translate clientX/clientY to surface-local coords before
@@ -565,28 +565,14 @@
 
     // ── Input: keyboard + on-screen touch controls ────────────────────
     //
-    // `wasm_browser_dom_input` drains this queue via `host_input_pop`.
-    // The wire shape it expects: a `keyCode` whose bit 15 is the
-    // pressed/released flag (host_input_pop writes key_lo/key_hi; the
-    // consumer reads `pressed = key_hi & 0x80`, `code = low 15 bits`).
-    // This queue is passed to buildHostImports below.
-    //
     // Keys come from the keyboard producer in host_shims.js
     // (`installKeyboard`): it queues each key for the KEY capability driver
     // (`wasm_browser_keyboard` ← `__fluxor_keyboard_queue`, input::key
     // records, one task after the keydown so a key the mirror's text field
-    // turned into text carries KEY_TEXT) and reports it here for this
-    // queue. Each driver drains its own queue, so a graph chooses exactly
-    // one source per port.
-    const inputQueue = [];
-    const PRESSED_BIT = 0x8000;
+    // turned into text carries KEY_TEXT).
     let keyboard = null;
     window.__fluxorShimReady.then(() => {
-      keyboard = window.fluxor.installKeyboard(window, {
-        onKey: (code, down) => window.fluxor.putDomInput(inputQueue, [
-          { keyCode: (code & 0x7fff) | (down ? PRESSED_BIT : 0), modifiers: 0 },
-        ]),
-      });
+      keyboard = window.fluxor.installKeyboard(window, {});
     });
     // A key with no DOM event behind it: an on-screen control.
     function pushKey(code, down) {
@@ -781,7 +767,7 @@
     }
 
     // Canonical touch-gamepad-overlay region table. MUST match
-    // `src/platform/wasm/touch_gamepad_overlay.rs::REGIONS`
+    // `modules/platform/wasm/touch_gamepad_overlay/mod.rs::REGIONS`
     // byte-for-byte — the module hit-tests against the Rust copy;
     // this JS copy drives the visual overlay. The coverage test
     // at `tools/tests/wasm_touch_overlay_layout.rs` parses both
@@ -910,7 +896,7 @@
 
     function buildOverlayButtons(el) {
       // Render the canonical region table as labelled buttons. The
-      // hit-testing happens in the wasm_browser_touch_gamepad_overlay
+      // hit-testing happens in the touch_gamepad_overlay
       // module against an identical region table on the Rust side;
       // these DOM elements are purely visual landmarks.
       for (const r of TOUCH_OVERLAY_REGIONS) {
@@ -1105,7 +1091,7 @@
             layoutMirror();
             break;
           case 'a11y': accessibilityMessage(m, displayEl); break;
-          case 'audio': { audio.schedule(new Int16Array(m.pcm), m.sampleRate, m.channels); worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), cursor: audio.frameCursor(), ready: audio.ready() }); break; }
+          case 'audio': { audio.schedule(new Int16Array(m.pcm), m.sampleRate, m.channels); worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), played: audio.played(), ready: audio.ready() }); break; }
         }
       };
       worker.onerror = (ev) => append(`[worker error] ${ev.message || ev}`, 'err');
@@ -1130,16 +1116,16 @@
         // Also push the audio frame cursor: the Worker owns the GPU present (the
         // OffscreenCanvas is there) but the AudioContext is on the page, so the page
         // sends the master clock; the Worker presents the cursor-selected frame.
-        worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), cursor: audio.frameCursor(), ready: audio.ready() });
+        worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), played: audio.played(), ready: audio.ready() });
       }, 10);
 
-      // Forward input the page captures — the wasm_browser_dom_input queue and
-      // every per-class queue (keyboard, pointer, button, gamepad, action, surface
-      // traits, the mirror's text edits and accessibility actions) — to the
-      // Worker; it repopulates the queues host_shims' *_pop functions drain.
+      // Forward every per-class queue the page captures (keyboard, pointer,
+      // button, gamepad, action, surface traits, the mirror's text edits and
+      // accessibility actions) to the Worker; it repopulates the queues
+      // host_shims' *_pop functions drain.
       const fwd = () => {
         if (!workerRef) return;
-        window.fluxor.postInputBatch(window, inputQueue, (m) => worker.postMessage(m));
+        window.fluxor.postInputBatch(window, (m) => worker.postMessage(m));
         setTimeout(fwd, 16);
       };
       fwd();
@@ -1201,10 +1187,6 @@
         assetBank: bundleAssetBank,
         manifestUrl: window.__fluxorBase + 'fluxor-manifest.json',
         onNamespaceReady: (p) => { namespaceReady = p; },
-        // Feeds wasm_browser_dom_input via host_input_pop (keyboard +
-        // on-screen touch controls). Without this the queue is empty and
-        // the player has no input.
-        inputQueue,
       });
 
       // Gate startup on namespace hydration, but bound the wait so a
@@ -1457,7 +1439,7 @@
         // Surface Traits authority: publish the
         // environment plane regardless of whether the overlay mounted — a
         // chrome-less player still adapts. Harmless if no module drains the
-        // queue. Only the `wasm_browser_surface_traits` native module consumes it.
+        // queue. Only the `wasm_browser_surface_traits` module consumes it.
         if (window.FluxorOverlay && window.FluxorOverlay.installSurfaceTraits) {
           window.__fluxor_surface_traits = window.FluxorOverlay.installSurfaceTraits(window);
         }

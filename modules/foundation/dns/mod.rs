@@ -1574,8 +1574,12 @@ unsafe fn begin_query_span(s: &DnsState) -> Option<QuerySpan> {
     }
     let mut trace_id = [0u8; 16];
     let mut span_id = [0u8; 8];
-    dev_csprng_fill(sys, trace_id.as_mut_ptr(), 16);
-    dev_csprng_fill(sys, span_id.as_mut_ptr(), 8);
+    // Ids the pool cannot give: no span for this query.
+    if dev_csprng_fill(sys, trace_id.as_mut_ptr(), 16) < 0
+        || dev_csprng_fill(sys, span_id.as_mut_ptr(), 8) < 0
+    {
+        return None;
+    }
     let flags = ingress_sample_decision(s.sample_permille, &trace_id);
     let start_us = if flags & abi::contracts::telemetry::TRACE_FLAGS_SAMPLED != 0 {
         dev_micros(sys)

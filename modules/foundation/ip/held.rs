@@ -101,7 +101,7 @@ unsafe fn install(s: &mut IpState, ip: u32, armed: bool) {
         // Reported `table_full` (`entry_state`).
         return;
     }
-    let Some(token) = mint_token(s) else {
+    let Ok(token) = mint_token(s) else {
         return;
     };
     s.addr_generation = s.addr_generation.wrapping_add(1);

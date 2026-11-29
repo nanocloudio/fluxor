@@ -74,7 +74,7 @@ pub(crate) const BUFFER_GROUPS: usize = rings::buffer_groups(MAX_GRAPH_EDGES);
 /// static profiles it is the compiled channel count.
 pub const MAX_CHANNELS: usize = MAX_GRAPH_EDGES;
 
-/// A scheduler table with one slot per module: boot-sized on Linux, aarch64
+/// A scheduler table with one slot per module: boot-sized on a process host, aarch64
 /// bare metal and RP, the profile's static array on wasm
 /// (`kernel::mem::table`).
 pub type ModTable<T> = crate::kernel::mem::table::Table<T, MAX_MODULES>;
@@ -84,16 +84,16 @@ pub type EdgeTable<T> = crate::kernel::mem::table::Table<T, MAX_CHANNELS>;
 /// Module slots live now: what the boot plan committed, grown by live adds.
 /// Every walk over modules runs to this, never to `MAX_MODULES`. On the
 /// static profiles it is the compiled table size.
-#[inline]
+#[inline(always)]
 pub fn module_slots() -> usize {
-    #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+    #[cfg(fluxor_planned_tables)]
     {
         // SAFETY: a length read of the scheduler's module table; it changes
         // only while a graph is prepared or a subgraph is added, on the
         // scheduler thread.
         unsafe { (&*core::ptr::addr_of!(SCHED)).modules.len() }
     }
-    #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+    #[cfg(not(fluxor_planned_tables))]
     {
         MAX_MODULES
     }
@@ -104,12 +104,12 @@ pub fn module_slots() -> usize {
 /// index reads as out of range.
 #[inline]
 pub fn committed_module_slots() -> usize {
-    #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+    #[cfg(fluxor_planned_tables)]
     {
         // SAFETY: as `module_slots`.
         unsafe { (&*core::ptr::addr_of!(SCHED)).modules.committed().len() }
     }
-    #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+    #[cfg(not(fluxor_planned_tables))]
     {
         MAX_MODULES
     }
@@ -118,12 +118,12 @@ pub fn committed_module_slots() -> usize {
 /// Edge slots live now (see [`module_slots`]).
 #[inline]
 pub fn edge_slots() -> usize {
-    #[cfg(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp"))]
+    #[cfg(fluxor_planned_tables)]
     {
         // SAFETY: as `module_slots`.
         unsafe { (&*core::ptr::addr_of!(SCHED)).edges.len() }
     }
-    #[cfg(not(any(feature = "host-linux", feature = "aarch64-metal", feature = "rp")))]
+    #[cfg(not(fluxor_planned_tables))]
     {
         MAX_CHANNELS
     }
@@ -373,8 +373,7 @@ impl Edge {
 /// default ring (`CHANNEL_BUFFER_SIZE`) where nothing sizes the edge. The
 /// composer replays graph preparation over the same rule
 /// (`fluxor_contracts::graph::plan`) and refuses at build a graph whose rings do not
-/// fit the target's buffer arena; the harness test `ring_demand` pins the
-/// two together.
+/// fit the target's buffer arena, so the two agree.
 ///
 /// ## Mailbox (zero-copy) aliasing
 ///
@@ -697,16 +696,12 @@ pub use live_reconfig::{
 };
 pub use multigraph::{
     admit_resident_workloads_from_config, arena_get, channel_caller, channel_port_lookup,
-    clear_module_ready, deny_interrupt_mode_syscall, domain_count, domain_exec_mode,
-    domain_exec_order_at, domain_module_count, downstream_latency, get_fault_stats,
-    module_domain_id, module_fault_info, module_fault_state, module_finished,
-    module_is_interrupt_mode, module_is_ready, module_state_snapshot, query_module_state,
-    query_step_histogram, rebuild_resident_graph_index, record_step_time, report_module_latency,
-    resident_graph_count, set_domain_exec_mode, set_module_deferred_ready, set_module_domain,
-    set_module_fault_policy, set_module_quarantine_partner, set_module_step_deadline,
-    set_module_step_deadline_burst, set_module_step_period, set_module_step_phase,
-    set_module_upstream_bits, set_module_upstream_mask, ModuleStateSnapshot, PacerLine,
-    PACER_LOG_INTERVAL_US,
+    deny_interrupt_mode_syscall, domain_count, domain_exec_mode, domain_exec_order_at,
+    domain_module_count, downstream_latency, get_fault_stats, module_domain_id, module_fault_info,
+    module_is_interrupt_mode, module_state_snapshot, query_module_state, query_step_histogram,
+    rebuild_resident_graph_index, record_step_time, refuse_interrupt_mode_syscall,
+    report_module_latency, resident_graph_count, syscall_caller, ModuleStateSnapshot, PacerLine,
+    SyscallCaller, PACER_LOG_INTERVAL_US,
 };
 pub(crate) use multigraph::{
     graph_inbound_readable, log_pacer_line, mark_graph_stepped, owner_graph_paused, resident_graph,
@@ -731,15 +726,17 @@ pub(crate) use pass::MAX_PIPELINE_PASSES;
 pub use pass::{
     domain_budget_overruns, domain_budget_us_consumed, domain_pacer_work_pending,
     domain_pre_pass_at, domain_pre_pass_count, domain_pre_pass_overruns, pass_count,
-    report_step_effect, run, set_domain_budget_us_limit, set_forced_pipeline_passes, step_effect,
-    take_domain_wakes, tick_all, wake_all, PassKind, PassResult,
+    report_step_effect, run, step_effect, take_domain_wakes, tick_all, wake_all, PassKind,
+    PassResult,
 };
 pub use setup::{
-    build_graph, instantiate_graph, log_arena_usage, module_irq, module_isr_budget_cycles,
-    prepare_graph, pump_isr_bridges, set_module_irq, set_module_isr_budget_cycles, setup,
-    size_kernel_tables, DEFAULT_ISR_BUDGET_CYCLES,
+    build_graph, instantiate_graph, log_arena_usage, module_irq, prepare_graph, pump_isr_bridges,
+    setup, size_kernel_tables, DEFAULT_ISR_BUDGET_CYCLES,
 };
-pub(crate) use setup::{register_isr_module, wire_isr_bridges, IsrRegistration};
+pub(crate) use setup::{
+    register_isr_module, resolved_isr_budget_cycles, set_module_irq, set_module_isr_budget_cycles,
+    wire_isr_bridges, IsrRegistration,
+};
 pub(crate) use state::{as_module_step, ArenaInfo, MonLine, SCHED};
 pub use state::{
     caller_module_index, clear_instantiation_state, copy_module_params, current_module_grants,
@@ -750,13 +747,13 @@ pub use state::{
     module_state_footprint, module_type_hash, sched_mut, set_caller_module, set_current_module,
     set_graph_sample_rate, set_instantiation_state, set_module_arena, set_module_grants,
     set_module_params, set_module_type_hash, set_owner_idle_safe, store_dynamic_module,
-    store_native_module, syscall_flow_budget, syscall_input_flow_budget, take_module_arena,
-    tick_us, with_module_context, GraphSnapshot, SchedulerState,
+    syscall_flow_budget, syscall_input_flow_budget, take_module_arena, tick_us,
+    with_module_context, GraphSnapshot, SchedulerState,
 };
 use static_storage::MAX_PORTS;
 pub use static_storage::{
-    install_static_config, populate_static_state, populate_static_state_with_len, static_config,
-    static_config_mut, static_loader, static_loader_mut, ModulePorts,
+    populate_static_state, populate_static_state_with_len, static_config, static_config_mut,
+    static_loader, static_loader_mut, ModulePorts,
 };
 pub(crate) use static_storage::{STATIC_CONFIG, STATIC_LOADER};
 pub use wiring::{instantiate_one_module, populate_module_ports_from_edges, InstantiateResult};

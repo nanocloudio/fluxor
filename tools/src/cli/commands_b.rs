@@ -244,7 +244,7 @@ fn check_arenas_unbuilt(
             continue;
         };
         let ty = m.get("type").and_then(|t| t.as_str()).unwrap_or(name);
-        if let Some(manifest) = manifests.get(name).filter(|mf| !mf.builtin) {
+        if let Some(manifest) = manifests.get(name).filter(|mf| mf.host_provider.is_none()) {
             facts.insert(
                 crate::hash::fnv1a_hash(ty.as_bytes()),
                 crate::ring_demand::ModuleFacts {
@@ -1360,9 +1360,9 @@ fn module_table_bytes(
     let mut graph = r.graph_modules(&crate::module_resolver::image_entries(&config)?)?;
     graph.add_types(&r, &config::fan_types(config_data)?)?;
     let modules = graph.table()?;
-    // A config of native modules only (e.g. linux_display + host_image_codec)
-    // leaves `modules` empty; emit a valid 16-byte header-only table so the
-    // host loader sees module_count=0 and instantiates only native modules.
+    // A config of host-provider modules only leaves `modules` empty; emit a
+    // valid 16-byte header-only table so the host loader sees
+    // module_count=0 and loads no code.
     let programs = crate::modules::collect_programs(&config)?;
     let table = crate::modules::build_module_table_with_programs(&modules, &programs)?;
     Ok((
@@ -1662,12 +1662,6 @@ fn build_one_from(
                     module_build_target
                 )));
             }
-            // Cross-check the YAML against the linux binary's
-            // compiled-in features (host-image / host-window /
-            // host-playback). A YAML that asks for a backend the
-            // binary can't provide fails here with the matching
-            // `cargo build` command in the error message.
-            validate_linux_runtime_features(yaml_path)?;
             // One node image: the config first, so a graph the builder
             // refuses (an anchor file that does not load, say) leaves nothing
             // behind. Signed with the workspace key when there is one, which

@@ -1563,7 +1563,7 @@ pub fn pack_fmod(
     // The module header (`fluxor_abi::wire::fmod::header`). Its flag bits
     // are the manifest's facts, plus `DRAIN` / `ISR` for the entry points the
     // module defines.
-    use fluxor_abi::wire::fmod::header::{flag, Header, NAME_LEN};
+    use fluxor_abi::wire::fmod::header::{flag, Header};
     let defines = |entry: &str| exports.iter().any(|(n, _, _)| n == entry);
     let mut flags = module_manifest.facts.header_flags();
     if defines("module_drain") {
@@ -1572,9 +1572,7 @@ pub fn pack_fmod(
     if defines("module_isr_entry") {
         flags |= flag::ISR;
     }
-    let mut name_bytes = [0u8; NAME_LEN];
-    let copy_len = name.len().min(NAME_LEN - 1);
-    name_bytes[..copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
+    let name_bytes = header_name(name)?;
     // `step_period` counts SCHEDULER TICKS, so on a mechanism-(b) domain —
     // one whose tick cadence the pacer varies — the wall-clock period it
     // implies (step_period_ticks × domain_tick_us) warps. The adaptive
@@ -1623,6 +1621,23 @@ pub fn pack_fmod(
         exports,
         total_size,
     })
+}
+
+/// The header's name field for module `name`: its bytes and a terminating
+/// zero. A name that does not fit is refused, never cut: the kernel and the
+/// browser host know a module by the name its image holds.
+fn header_name(name: &str) -> Result<[u8; fluxor_abi::wire::fmod::header::NAME_LEN]> {
+    use fluxor_abi::wire::fmod::header::NAME_LEN;
+    if name.len() >= NAME_LEN {
+        return Err(Error::Module(format!(
+            "module name `{name}` is {} bytes; a module name is at most {} bytes",
+            name.len(),
+            NAME_LEN - 1
+        )));
+    }
+    let mut bytes = [0u8; NAME_LEN];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    Ok(bytes)
 }
 
 /// Pack a wasm32 module into a `.fmod` envelope.
@@ -1752,10 +1767,8 @@ pub fn pack_fmod_wasm(
 
     // The same header as a PIC module's, with `WASM_PAYLOAD` set and no
     // exports: the wasm kernel calls the module by export name.
-    use fluxor_abi::wire::fmod::header::{flag, Header, NAME_LEN};
-    let mut name_bytes = [0u8; NAME_LEN];
-    let copy_len = name.len().min(NAME_LEN - 1);
-    name_bytes[..copy_len].copy_from_slice(&name.as_bytes()[..copy_len]);
+    use fluxor_abi::wire::fmod::header::{flag, Header};
+    let name_bytes = header_name(name)?;
     let header = Header {
         magic: MODULE_MAGIC,
         version: TABLE_VERSION,
@@ -1839,6 +1852,22 @@ fn param_schema_in_wasm(wasm: &[u8]) -> std::result::Result<Option<Vec<u8>>, Str
 
 #[cfg(test)]
 mod tests {
+
+    /// A module's header holds its whole name, zero-terminated; a name that
+    /// would not fit is refused rather than cut to a different name.
+    #[test]
+    fn a_module_name_is_held_whole_or_refused() {
+        use super::header_name;
+        let held = header_name("wasm_browser_button").expect("fits");
+        assert_eq!(&held[..19], b"wasm_browser_button");
+        assert!(held[19..].iter().all(|&b| b == 0));
+        assert!(
+            header_name(&"n".repeat(31)).is_ok(),
+            "31 bytes and the terminator fit"
+        );
+        let err = header_name("wasm_browser_touch_gamepad_overlay").expect_err("34 bytes");
+        assert!(err.to_string().contains("at most 31 bytes"), "{err}");
+    }
 
     /// `module_facts!`'s record bounds and the manifest's port figures are
     /// one figure: a drift, an entry naming no port, and a NetProto port with

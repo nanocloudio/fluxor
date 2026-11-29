@@ -1,10 +1,11 @@
 //! The runtime's end of a lane: start the provider, check what it says it
 //! is, hand it its rings, and move records and calls across.
 //!
-//! Nothing here blocks for long. Starting a provider waits for its `HELLO`
-//! up to [`Spec::hello_timeout`]; a call waits for its answer only as long
-//! as the caller allows, then answers `EAGAIN` and is collected by the
-//! identical repeat — the key vault's resumable rule.
+//! Nothing here blocks for long. Starting a provider waits for its `HELLO`,
+//! and then for its `READY`, each up to [`Spec::hello_timeout`]; a call
+//! waits for its answer only as long as the caller allows, then answers
+//! `EAGAIN` and is collected by the identical repeat — the key vault's
+//! resumable rule.
 //!
 //! ## Calls
 //!
@@ -53,7 +54,7 @@ pub const CALL_IDLE: Duration =
     Duration::from_millis(fluxor_abi::contracts::key_vault::sign::JOB_IDLE_MS);
 
 /// How long a stopping provider is given to exit before it is killed.
-const STOP_GRACE: Duration = Duration::from_millis(500);
+const STOP_GRACE: Duration = Duration::from_millis(fluxor_contracts::host_lane::STOP_GRACE_MS);
 
 /// What a lane is started from.
 pub struct Spec {
@@ -61,10 +62,17 @@ pub struct Spec {
     pub binary: PathBuf,
     /// Its own parameter string.
     pub args: String,
+    /// What the runtime tells it of its own ([`crate::provider::told`]).
+    pub told: String,
     /// The whole environment it starts with.
     pub env: Vec<(OsString, OsString)>,
     /// The port channels, index = port pair.
     pub ports: Vec<Entry>,
+    /// Per port, the bytes each of its rings holds at least: what the graph
+    /// edges behind it buffer, so a bulk stream crosses in one exchange. A
+    /// port past the end of the list gets the least its records allow
+    /// (`ring::capacity_for`).
+    pub ring_bytes: Vec<usize>,
     /// The contracts the provider must serve.
     pub contracts: Vec<u16>,
     /// The ABI surface digest the provider must have been built against.
@@ -72,12 +80,17 @@ pub struct Spec {
     /// The SHA-256 of the provider binary the node image pins: any other
     /// binary at the path is refused before it runs.
     pub pin: [u8; 32],
-    /// How long the provider has to say `HELLO`.
+    /// How long the provider has to say `HELLO`, and again, once accepted,
+    /// to say `READY`.
     pub hello_timeout: Duration,
     /// The capabilities the provider keeps.
     pub privilege: Privilege,
     /// The most dynamic lanes this lane carries; 0 for none.
     pub lanes: usize,
+    /// The provider serves the run's terminal: it shares the runtime's
+    /// standard input and output and its session's foreground, and is
+    /// stopped by the runtime alone ([`crate::spawn::Launch::terminal`]).
+    pub terminal: bool,
 }
 
 /// Why a lane did not open.
@@ -98,6 +111,9 @@ pub enum OpenError {
     Refused(u8),
     /// It said `UNABLE`: it cannot serve as started, for the reason given.
     Unable(String),
+    /// Accepted, it exited, broke the protocol, or did not say `READY` in
+    /// time.
+    Ready(&'static str),
     /// The rings could not be made or handed over.
     Rings(std::io::Error),
 }
@@ -126,6 +142,7 @@ impl std::fmt::Display for OpenError {
                 }
             ),
             OpenError::Unable(why) => write!(f, "the provider cannot serve: {why}"),
+            OpenError::Ready(why) => write!(f, "no READY from the provider: {why}"),
             OpenError::Rings(e) => write!(f, "the rings could not be handed over: {e}"),
         }
     }
@@ -216,6 +233,14 @@ pub struct Lane {
     wants: u8,
     lanes_cap: usize,
     lanes: Vec<RtLane>,
+    /// Per port, whether the provider has ended its output.
+    up_ended: Vec<bool>,
+    /// Per port, whether this side has ended its input.
+    down_ended: Vec<bool>,
+    /// The provider asked to settle.
+    settle: bool,
+    /// The run's status, as the provider said it.
+    exit: Option<i32>,
 }
 
 /// The table a spec states: its ports both ways, then each contract's call
@@ -233,6 +258,38 @@ pub fn table_of(ports: &[Entry], contracts: &[u16]) -> Result<Vec<LaneEntry>, Op
         table.extend_from_slice(&s.entries());
     }
     Ok(table)
+}
+
+/// How many leading bytes of `taken` cross the lane as one record on a
+/// channel framed as `e`, or `None` when `taken` cannot begin with one.
+///
+/// What the runtime takes off a graph channel is one unit of that channel:
+/// a whole record of a ring framed as `e`, or a mailbox edge's record, which
+/// is one producer write whatever `e` says. Such a write may carry several
+/// of `e`'s records, or, on a byte stream, more than its largest piece, so
+/// it crosses as a run of lane records, each cut here:
+///
+/// - `bytes`: up to `max_record` bytes, as any split of a stream is;
+/// - `mailbox`: all of it, refused over `max_record`;
+/// - a length framing: the record its header states, refused when the
+///   header is short or states a length under itself, over `max_record`
+///   or past the end of `taken`.
+pub fn first_record(e: &Entry, taken: &[u8]) -> Option<usize> {
+    use fluxor_contracts::channel_table::framing;
+    let max = e.max_record as usize;
+    if taken.is_empty() {
+        return None;
+    }
+    match e.framing {
+        framing::BYTES => Some(taken.len().min(max)),
+        framing::MAILBOX => (taken.len() <= max).then_some(taken.len()),
+        _ => {
+            let h = e.header_len();
+            let hdr = taken.get(..h)?;
+            let want = usize::try_from(e.record_len(hdr)).ok()?;
+            (want >= h && want <= max && want <= taken.len()).then_some(want)
+        }
+    }
 }
 
 /// The SHA-256 of the provider binary at `path`: what a node image pins
@@ -255,8 +312,10 @@ impl Lane {
                 binary: spec.binary,
                 pin: spec.pin,
                 args: spec.args,
+                told: spec.told,
                 env: spec.env,
                 privilege: spec.privilege,
+                terminal: spec.terminal,
             },
             theirs,
         )
@@ -281,6 +340,10 @@ impl Lane {
             wants: 0,
             lanes_cap: spec.lanes.min(usize::from(u16::MAX)),
             lanes: Vec::new(),
+            up_ended: vec![false; spec.ports.len()],
+            down_ended: vec![false; spec.ports.len()],
+            settle: false,
+            exit: None,
         };
         let mut at = spec.ports.len();
         for &c in &spec.contracts {
@@ -289,14 +352,51 @@ impl Lane {
                 at += 2;
             }
         }
-        lane.handshake(&spec.digest, &spec.contracts, spec.hello_timeout)?;
+        lane.handshake(
+            &spec.digest,
+            &spec.contracts,
+            &spec.ring_bytes,
+            spec.hello_timeout,
+        )?;
+        lane.await_ready(spec.hello_timeout)?;
         Ok(lane)
+    }
+
+    /// Wait for the provider's `READY`: its starting records are then on
+    /// its rings ([`Lane::recv`] finds them). What it says before is taken
+    /// as it would be later.
+    fn await_ready(&mut self, timeout: Duration) -> Result<(), OpenError> {
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0u8; 64];
+        loop {
+            match self.ctl.try_recv(&mut buf) {
+                Ok(Recv::Packet(n, _)) if buf[..n] == [control::READY] => return Ok(()),
+                Ok(Recv::Packet(n, _)) => {
+                    if !self.on_packet(&buf[..n]) {
+                        self.close();
+                        return Err(OpenError::Ready("it broke the protocol"));
+                    }
+                }
+                Ok(Recv::Empty) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(OpenError::Ready("none within the timeout"));
+                    }
+                    self.ctl.wait(deadline - now);
+                }
+                Ok(Recv::Closed) | Err(_) => {
+                    self.close();
+                    return Err(OpenError::Ready("the provider exited"));
+                }
+            }
+        }
     }
 
     fn handshake(
         &mut self,
         digest: &[u8; 32],
         contracts: &[u16],
+        ring_bytes: &[usize],
         timeout: Duration,
     ) -> Result<(), OpenError> {
         let mut buf = vec![0u8; control::PACKET_MAX];
@@ -336,29 +436,38 @@ impl Lane {
         }
         // One ring per (entry, dir): DOWN rings this side produces into,
         // UP rings it consumes from.
-        let mut accept = vec![control::ACCEPT, 0];
+        let mut rings = Vec::new();
         let mut fds = Vec::new();
         for (i, le) in self.table.iter().enumerate() {
             let max = le.entry.max_record;
+            let want = ring_bytes
+                .get(i)
+                .filter(|_| i < self.ports)
+                .copied()
+                .unwrap_or(0);
             if le.dirs & dir::DOWN != 0 {
-                let (p, fd) = Producer::create(max).map_err(ring_io)?;
+                let (p, fd) = Producer::with_capacity(max, want).map_err(ring_io)?;
                 self.down.push(Some(p));
-                accept.extend_from_slice(&[i as u8, dir::DOWN]);
+                rings.push((i as u8, dir::DOWN));
                 fds.push(fd);
             } else {
                 self.down.push(None);
             }
             if le.dirs & dir::UP != 0 {
-                let (c, fd) = Consumer::create(max).map_err(ring_io)?;
+                let (c, fd) = Consumer::with_capacity(max, want).map_err(ring_io)?;
                 self.up.push(Some(c));
-                accept.extend_from_slice(&[i as u8, dir::UP]);
+                rings.push((i as u8, dir::UP));
                 fds.push(fd);
             } else {
                 self.up.push(None);
             }
         }
-        accept[1] = fds.len() as u8;
-        accept.extend_from_slice(&(self.lanes_cap as u16).to_le_bytes());
+        let accept = control::Accept {
+            rings,
+            lanes: self.lanes_cap as u16,
+        }
+        .encode()
+        .ok_or(OpenError::Refused(control::refuse::TABLE))?;
         self.incarnation = hello.incarnation;
         self.wants = hello.wants;
         let raw: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
@@ -406,13 +515,106 @@ impl Lane {
         let mut buf = [0u8; 64];
         loop {
             match self.ctl.try_recv(&mut buf) {
-                Ok(Recv::Packet(..)) => {}
+                Ok(Recv::Packet(n, _)) => {
+                    if !self.on_packet(&buf[..n]) {
+                        self.close();
+                        return;
+                    }
+                }
                 Ok(Recv::Empty) => return,
                 Ok(Recv::Closed) | Err(_) => {
                     self.close();
                     return;
                 }
             }
+        }
+    }
+
+    /// One packet from the provider: doorbells (nothing to do; rings are
+    /// read every step) and, from a provider that takes them, ends, a
+    /// settle and the run's exit. `false` for a packet the protocol does
+    /// not allow.
+    fn on_packet(&mut self, p: &[u8]) -> bool {
+        let ends = self.wants & wants::ENDS != 0;
+        match p.first() {
+            Some(&control::END) if ends => match (p.get(1), p.get(2), p.len()) {
+                (Some(&i), Some(&dir::UP), 3) if usize::from(i) < self.ports => {
+                    self.up_ended[usize::from(i)] = true;
+                    true
+                }
+                _ => false,
+            },
+            Some(&control::SETTLE) if ends && p.len() == 1 => {
+                self.settle = true;
+                true
+            }
+            Some(&control::EXIT) if ends && p.len() == 5 => {
+                self.exit
+                    .get_or_insert(i32::from_le_bytes([p[1], p[2], p[3], p[4]]));
+                true
+            }
+            Some(&(control::END | control::SETTLE | control::EXIT | control::READY)) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether the provider takes ends ([`wants::ENDS`]).
+    pub fn takes_ends(&self) -> bool {
+        self.wants & wants::ENDS != 0
+    }
+
+    /// Whether the provider has ended port `i`'s output. Its last records
+    /// may still be on the ring: the output is over once this is true and
+    /// [`Lane::recv`] then finds none.
+    pub fn output_ended(&self, i: usize) -> bool {
+        self.up_ended.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether port `i`'s ring from the provider holds no record now.
+    pub fn output_drained(&mut self, i: usize) -> bool {
+        match self.up.get_mut(i) {
+            Some(Some(c)) => !c.ready().unwrap_or(false),
+            _ => true,
+        }
+    }
+
+    /// Whether this side has ended port `i`'s input.
+    pub fn input_ended(&self, i: usize) -> bool {
+        self.down_ended.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether the provider asked to settle.
+    pub fn settle_asked(&self) -> bool {
+        self.settle
+    }
+
+    /// The run's status, once the provider has said it.
+    pub fn exit_status(&self) -> Option<i32> {
+        self.exit
+    }
+
+    /// End port `i`'s input: no more records follow those committed. Only
+    /// to a provider that takes ends; `EINVAL` otherwise, and for no such
+    /// port.
+    pub fn end_input(&mut self, i: usize) -> Result<(), i32> {
+        if !self.takes_ends() || i >= self.ports {
+            return Err(errno::EINVAL);
+        }
+        if self.closed || self.down_ended[i] {
+            return Ok(());
+        }
+        self.down_ended[i] = true;
+        self.ctl
+            .send(&[control::END, i as u8, dir::DOWN], &[])
+            .map_err(|_| errno::EIO)
+    }
+
+    /// Ask the provider to stop without waiting for it: [`Lane::stop`]
+    /// then waits. Lets a runtime ask every provider before it waits for
+    /// any.
+    pub fn ask_stop(&mut self) {
+        if !self.closed {
+            let _ = self.ctl.send(&[control::STOP], &[]);
         }
     }
 
@@ -475,8 +677,18 @@ impl Lane {
         Ok(())
     }
 
+    /// Wake the provider, asleep until a ring it produces into has room:
+    /// a doorbell on that ring (`kind` `RING` with an entry, `LANE_RING`
+    /// with a lane's key).
+    fn ring_room(&mut self, kind: u8, at: u8) {
+        if !self.closed && self.ctl.send(&[kind, at, dir::UP], &[]).is_err() {
+            self.close();
+        }
+    }
+
     /// Take the provider's next record on port `i` into `out` (at least the
-    /// port's maximum long).
+    /// port's maximum long). Its producer, asleep until room is freed, is
+    /// woken.
     pub fn recv(&mut self, i: usize, out: &mut [u8]) -> Result<Option<usize>, SendError> {
         if i >= self.ports {
             return Err(SendError::NoPort);
@@ -484,7 +696,12 @@ impl Lane {
         let Some(Some(c)) = self.up.get_mut(i) else {
             return Err(SendError::NoPort);
         };
-        match c.pop(out) {
+        let popped = c.pop(out);
+        let room = matches!(popped, Ok(Some(_))) && c.take_room_waiting();
+        if room {
+            self.ring_room(control::RING, i as u8);
+        }
+        match popped {
             Ok(r) => Ok(r),
             Err(crate::ring::Pop::Short) => Err(SendError::TooBig),
             Err(crate::ring::Pop::Hostile) => {
@@ -682,7 +899,11 @@ impl Lane {
                 let Some(Some(c)) = self.up.get_mut(at) else {
                     break;
                 };
-                let n = match c.pop(&mut self.rx) {
+                let popped = c.pop(&mut self.rx);
+                if matches!(popped, Ok(Some(_))) && c.take_room_waiting() {
+                    self.ring_room(control::RING, at as u8);
+                }
+                let n = match popped {
                     Ok(Some(n)) => n,
                     Ok(None) => break,
                     Err(_) => {
@@ -868,6 +1089,10 @@ impl Lane {
                     {
                         return true;
                     }
+                    if !self.on_packet(&buf[..n]) {
+                        self.close();
+                        return true;
+                    }
                 }
                 Ok(Recv::Empty) => {
                     let now = Instant::now();
@@ -1001,7 +1226,12 @@ impl Lane {
         let Some(l) = self.lanes.iter_mut().find(|l| l.key == key) else {
             return Err(SendError::NoPort);
         };
-        match l.up.pop(out) {
+        let popped = l.up.pop(out);
+        let room = matches!(popped, Ok(Some(_))) && l.up.take_room_waiting();
+        if room {
+            self.ring_room(control::LANE_RING, key);
+        }
+        match popped {
             Ok(r) => Ok(r),
             Err(crate::ring::Pop::Short) => Err(SendError::TooBig),
             Err(crate::ring::Pop::Hostile) => {

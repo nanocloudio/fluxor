@@ -4,30 +4,37 @@ Linux-only native audio sink. Consumes signed-16-bit little-endian
 PCM (interleaved stereo by default) on its `audio` input and either
 captures to a file, discards, or plays through the host audio device.
 
+## A host provider
+
+The sink runs out of the runtime's process: the build realises each instance as
+`fluxor-provider-playback` (`hosts/linux/playback/`),
+published beside `fluxor-linux` and found there. `fluxor-linux` holds no
+audio code; the provider holds the sound device.
+
 ## Modes
 
-| Mode       | Behaviour                                                                              | Build                          |
-|------------|----------------------------------------------------------------------------------------|--------------------------------|
-| `wav`      | append samples to a WAV file at `<path>`; header refreshed periodically                | always                         |
-| `raw`      | append little-endian PCM samples directly to `<path>` (no header)                      | always                         |
-| `null`     | drain and discard — useful for backpressure tests                                      | always                         |
-| `playback` | stream samples to the host audio device via CPAL (ALSA on Linux)                       | `--features host-playback`     |
+| Mode       | Behaviour                                                                              |
+|------------|----------------------------------------------------------------------------------------|
+| `wav`      | append samples to a WAV file at `<path>`; header refreshed about once a second         |
+| `raw`      | append little-endian PCM samples directly to `<path>` (no header)                      |
+| `null`     | drain and discard at the stream's rate, as a device would                              |
+| `playback` | stream samples to the host's default output device (ALSA on Linux)                     |
 
-Build interactive support:
+Every mode but `playback` is paced by the clock: a stream plays once 100 ms
+of it is waiting (or its first sample has waited 100 ms), as a device's
+buffer would let it, and then takes what is due since the first stream
+started; between streams a file mode writes silence for what is due, so
+`STREAM_TIME` counts frames at the format's rate in every mode and a
+stream lands in the file whole. A stopped sink writes every sample it took
+before it closes the file. In
+`playback` the provider holds at most ~250 ms ahead of the device and holds
+the producer back beyond that; if the device runs dry it plays silence and
+logs a rate-limited underrun warning. A mode that cannot start (no output
+device, a path that cannot be created) refuses the instance.
 
-```
-cargo build --release --bin fluxor-linux \
-  --no-default-features --features host-playback \
-  --target aarch64-unknown-linux-gnu
-```
-
-`fluxor build` rejects `mode = "playback"` when the local
-`fluxor-linux` binary lacks `host-playback`, naming the exact `cargo
-build` invocation that adds the feature.
-
-The playback queue is capped at ~250 ms of audio: if the producer
-outruns the device, the oldest samples are dropped. If the device runs
-dry it plays silence and logs a rate-limited underrun warning.
+The sink serves the graph's `stream_clock` (the frames consumed, at the
+configured rate) unless another module of the graph does, and states the
+stream's format on its optional `traits` output for `linux_surface_traits`.
 
 ## Configuration
 

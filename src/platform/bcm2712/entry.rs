@@ -294,7 +294,7 @@ mod eth {
 // releases every core into the image.
 
 // DTB pointer handed to us by the firmware. `main` records it once the
-// MMU is up; `kernel::boot::dtb::read_ethernet_mac` consults it. Placed in
+// MMU is up; `chip::ethernet_mac` reads the tree it points at. Placed in
 // `.data` with a non-zero sentinel to keep it out of `.bss` (which the
 // boot code zeros).
 #[no_mangle]
@@ -517,6 +517,13 @@ pub extern "C" fn main(dtb_phys: u64) -> ! {
     // HAL ops, syscall table, providers, then the BCM2712
     // generic-timer-backed step guard.
     crate::kernel::boot(&BCM2712_HAL_OPS);
+    // The node's plan state, owned here for the run.
+    crate::kernel::workload::owner_plan::install({
+        static mut PLANS: crate::kernel::workload::owner_plan::PlanStore =
+            crate::kernel::workload::owner_plan::PlanStore::new();
+        // SAFETY: boot, once, on the boot core: the one reference to it.
+        unsafe { &mut *core::ptr::addr_of_mut!(PLANS) }
+    });
     crate::kernel::exec::step_guard::init();
 
     // --- Config-driven module graph ---

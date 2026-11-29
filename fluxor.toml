@@ -10,11 +10,11 @@ version  = "0.0.1"
 # sweep publishes only the binaries named here, plus the CLI itself; a
 # binary synced in from upstream is never swept up by it. A host provider
 # (`hosts/linux/<provider>/`) is a runtime of its own, synced beside
-# `fluxor-linux`, where `host_lane` finds it. A bare name is
+# `fluxor-linux`, where the runtime finds it. A bare name is
 # built for the host; `<triple>/<name>` for another triple. The browser
 # kernel is pinned like any runtime, so `fluxor sync` gives every
 # consumer the kernel that matches the SDK its modules build against.
-runtimes = ["fluxor-linux", "fluxor-provider-hsm", "fluxor-provider-net", "wasm32-unknown-unknown/fluxor.wasm"]
+runtimes = ["fluxor-linux", "fluxor-provider-eth", "fluxor-provider-evdev", "fluxor-provider-gpu", "fluxor-provider-hsm", "fluxor-provider-net", "fluxor-provider-playback", "fluxor-provider-terminal", "fluxor-provider-window", "wasm32-unknown-unknown/fluxor.wasm"]
 
 [required]
 # Wire-ABI pin checked by `fluxor ci`'s version-skew phase: it equals
@@ -106,6 +106,9 @@ limit_register_coverage = "fail"
 # with no display: a draw list rasterised a band at a time and presented
 # whole, a menu over a moving picture, a pointer press reaching a drawn
 # button, and the host's device pixel ratio.
+# `tests/host/linux_audio_wav_e2e.sh` runs an audio graph through the
+# playback provider in wav mode: the file holds the PCM sample for sample,
+# is real time long, and the sink's format reaches the surface authority.
 # `tests/host/wasm_raster_mirror_e2e.sh` and
 # `tests/host/wasm_a11y_fixture_e2e.sh` build the wasm kernel, build a graph
 # of browser-host modules into a bundle and run it under `node` against the
@@ -114,11 +117,19 @@ limit_register_coverage = "fail"
 # and their input. `tests/host/wasm_draw_vectors_e2e.sh` runs every
 # draw-list conformance vector through the wasm rasteriser module under
 # `node`, in both pixel formats, against the digests the vectors state.
+# `tests/host/wasm_input_e2e.sh` runs each browser input surface module
+# under the wasm kernel: what the page queues reaches a `record_tap`.
+# `tests/host/wasm_provider_e2e.sh` runs a consumer against hosted
+# `image_decode` providers: the call reaches the provider and back, and a
+# provider that traps is faulted while the kernel keeps stepping.
+# `tests/host/wasm_host_files_e2e.sh` publishes the wasm kernel and its
+# browser host files to an isolated store and syncs a scratch consumer: each
+# lands beside `fluxor.wasm`, byte-identical to the tree's.
 # `tests/host/raster_vectors_cortex_m.sh` builds the reference rasteriser as
 # Cortex-M object code for each RP target and runs every vector under
 # `qemu-system-arm`. Each of these fails, not skips, without its engine
 # (`node`, QEMU): a script that exits 0 without running reads as a pass.
-scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/raster_vectors_cortex_m.sh"]
+scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/raster_vectors_cortex_m.sh"]
 
 [ci.cargo]
 # Where the cargo phase runs. fluxor's workspace root is the bare-metal

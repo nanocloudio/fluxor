@@ -1468,6 +1468,26 @@ pub fn parse_certificate_msg(data: &[u8]) -> Option<&[u8]> {
     Some(&data[pos..pos + cert_len])
 }
 
+/// The `PROFILE_CA_URI` name rule applied to the leaf of a Certificate
+/// message whose chain was decided by another verifier (the platform's
+/// `trust` provider), which knows nothing of URIs.
+pub fn leaf_uri_reason(cert_msg_body: &[u8], expected_uri: &[u8]) -> u32 {
+    let Some(leaf_der) = parse_certificate_msg(cert_msg_body) else {
+        return CERT_ERR_MSG_MALFORMED;
+    };
+    let Some(leaf) = parse_certificate(leaf_der) else {
+        return CERT_ERR_MALFORMED;
+    };
+    if leaf.ext_len == 0 {
+        return uri_rule(leaf_der, None, expected_uri);
+    }
+    let exts = parse_extensions(leaf_der, leaf.ext_off, leaf.ext_len);
+    if exts.malformed {
+        return CERT_ERR_MALFORMED;
+    }
+    uri_rule(leaf_der, exts.san, expected_uri)
+}
+
 /// Parse a CertificateVerify body: `algorithm(2) || signature<0..2^16-1>`.
 /// The signature must fill the message exactly — trailing bytes would
 /// be data the transcript covers but no field names.

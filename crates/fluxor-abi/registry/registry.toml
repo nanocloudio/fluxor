@@ -1689,8 +1689,11 @@ route = "class"
   gate = { handle = "global", arg = "in", max = 1 }
 
 [[contract]]
+# A media stream's clock, served by the audio sink: on a host, its
+# playback host provider.
 name = "stream_clock"
 id = 0x13
+module_provided = true
 
   [[contract.op]]
   name = "QUERY"
@@ -1698,9 +1701,13 @@ id = 0x13
   gate = { handle = "scoped", arg = "out", max = 24 }
 
 [[contract]]
+# Certificate-chain verification against a host's public root store, served
+# by `trust_store`, which the composer adds to a host graph naming
+# `trust = "system"`.
 name = "trust"
 id = 0x14
 manifest = true
+module_provided = true
 
   [[contract.op]]
   name = "VERIFY"
@@ -2787,8 +2794,8 @@ route = "class"
 
 [[contract]]
 # Custody of P-256 keys in a host-side token (`contracts::key_custody`):
-# six ops on flat records, served by a `key_custody` provider process behind
-# `host_lane serves = "key_custody"` and called by the key vault.
+# six ops on flat records, served by a host-provider module (a token) and
+# called by the key vault.
 name = "key_custody"
 id = 0x26
 manifest = true

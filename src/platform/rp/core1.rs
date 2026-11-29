@@ -38,6 +38,7 @@ use crate::kernel::exec::scheduler;
 use crate::platform::chip;
 use crate::platform::rp::regs::{read32, write32};
 use crate::platform::rp::timer::alarm::SECONDARY;
+use crate::platform::rp::trail::{self, Point};
 
 /// The domain core 1 runs, from the target's map.
 pub const DOMAIN: Option<usize> = core_map::secondary_domain(&chip::DOMAIN_CORES, 1);
@@ -171,16 +172,16 @@ fn ram_park(watch: &AtomicU32, record: &AtomicU32, value: u32) {
 /// parked.
 fn park(generation_word: &AtomicU32, parked_word: &AtomicU32, generation: u32) {
     // The time parked is core 0's, not the module's whose burst this core
-    // may be in: its deadline moves past it before interrupts return, so a
-    // guard alarm that came due while parked is not taken as a timeout.
+    // may be in.
+    let held = crate::kernel::exec::step_guard::kernel_time();
     crate::arch::cortex_m::interrupt_free(|| {
-        let parked_at = SECONDARY.now_raw_lo();
+        trail::mark_on(1, Point::Park, generation);
         ram_park(generation_word, parked_word, generation);
-        let parked_for = SECONDARY.now_raw_lo().wrapping_sub(parked_at);
-        crate::platform::rp::step_guard::rp_step_guard_defer(parked_for);
+        trail::mark_on(1, Point::Unparked, generation);
         // A park for a flash write ends with the cache empty.
         crate::platform::rp::step_guard::park_ended();
     });
+    drop(held);
     apply_if_changed();
 }
 
@@ -560,7 +561,9 @@ fn wait() {
         SECONDARY.set_target_from_now(idx, IDLE_BOUND_US);
         SECONDARY.set_enabled(idx, true);
     }
+    trail::mark_on(1, Point::Wait, 0);
     crate::arch::cortex_m::wfe();
+    trail::mark_on(1, Point::Woke, 0);
 }
 
 fn set_tick(_core_id: usize, period_us: u32) {
@@ -575,7 +578,9 @@ fn after_pass(_domain_id: usize, _core_id: usize, _mode: ExecMode, _passes: u32)
 
 /// What the RP2350 supplies to the shared domain loop. Core 1 runs the loop;
 /// core 0 runs its own, over its domains, and uses the quiesce and the
-/// bridges through the same seam.
+/// bridges through the same seam. In RAM, beside the syscall path that asks
+/// it for the calling core.
+#[link_section = ".data.kernel_ro.smp_ops"]
 pub static SMP: crate::kernel::sys::hal::Smp = crate::kernel::sys::hal::Smp {
     core_id: chip::core_id,
     signal,
@@ -602,6 +607,7 @@ pub unsafe extern "C" fn TIMER0_IRQ_2() {
     let idx = chip::SECONDARY_TIMER_ALARM_SCHEDULER;
     SECONDARY.ack(idx);
     count_interrupt();
+    trail::beat(1);
     let period = TICK_PERIOD_US.load(Ordering::Relaxed);
     if period != 0 {
         // From the target that fired, not from the counter: the cadence

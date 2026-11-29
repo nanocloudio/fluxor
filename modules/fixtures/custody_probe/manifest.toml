@@ -4,7 +4,7 @@ hardware_targets = ["bcm2712", "linux"]
 # Does a graph reach a host provider's contract? Calls `key_custody` the way
 # the key vault does — through `provider_call`, repeating each call while it
 # answers EAGAIN — against whatever serves the contract in the graph
-# (`host_lane serves = "key_custody"` in front of `fluxor-provider-hsm`):
+# (the host-provider module of a PKCS#11 token):
 # GENERATE an unnamed P-256 key, SIGN a fixed digest, read its PUBLIC half,
 # DESTROY it, and report once:
 #

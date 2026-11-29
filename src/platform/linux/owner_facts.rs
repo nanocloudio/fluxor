@@ -1,13 +1,14 @@
 // Owner facts writer — where the kernel's owner facts land on a Linux node.
 //
-// In node-agent mode (FLUXOR_PLAN set) the runtime writes the kernel's
+// In node-agent mode (`--plan`) the runtime writes the kernel's
 // `workload::OWNERS` answer verbatim beside the plan it consumes
-// (`abi::platform::linux::owner_facts` has the file's name and head),
+// (`fluxor_contracts::node_facts::owner_facts` has the file's name and head;
+// the writer head's pid and start ticks are `abi::platform::linux::writer`),
 // atomically replaced whenever the answer changes. Nothing here derives a
 // phase, counts a restart or keeps a record past the kernel's: rendering,
 // history and retention are the node agent's.
 
-use crate::abi::platform::linux::owner_facts as file;
+use fluxor_contracts::node_facts::{owner_facts as file, Writer};
 
 /// Writes the owner facts file next to the published plan. Created only in
 /// node-agent mode; `tick()` is cheap when nothing changed (byte compare).
@@ -21,15 +22,16 @@ pub struct OwnerFactsWriter {
 }
 
 impl OwnerFactsWriter {
-    /// `plan_path` is the FLUXOR_PLAN file; the facts file lives beside it.
+    /// `plan_path` is the `--plan` file; the facts file lives beside it.
     pub fn new(plan_path: &std::path::Path) -> Self {
         let dir = plan_path.parent().unwrap_or(std::path::Path::new("."));
         let pid = std::process::id();
         let mut head = [0u8; file::HEAD_LEN];
-        head[..4].copy_from_slice(&file::MAGIC);
-        head[file::PID..file::PID + 4].copy_from_slice(&pid.to_le_bytes());
-        head[file::PID_START_TICKS..file::PID_START_TICKS + 8]
-            .copy_from_slice(&proc_start_ticks(pid).unwrap_or(0).to_le_bytes());
+        Writer {
+            writer: pid,
+            writer_start: proc_start_ticks(pid).unwrap_or(0),
+        }
+        .write_head(file::MAGIC, &mut head);
         OwnerFactsWriter {
             path: dir.join(file::FILE_NAME),
             head,
@@ -75,14 +77,13 @@ impl OwnerFactsWriter {
     }
 }
 
-/// Start time of `pid` in clock ticks since boot — field 22 of
-/// `/proc/<pid>/stat`, parsed from after the LAST `)` so a comm containing
-/// spaces or parens cannot shift the fields.
+/// Start time of `pid` in clock ticks since boot
+/// (`abi::platform::linux::writer`).
 fn proc_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let tail = &stat[stat.rfind(')')? + 1..];
-    // `state` is field 3; `starttime` is field 22.
-    tail.split_whitespace().nth(19)?.parse().ok()
+    use crate::abi::platform::linux::writer;
+    let stat =
+        std::fs::read_to_string(format!("{}{pid}{}", writer::STAT_DIR, writer::STAT_FILE)).ok()?;
+    writer::start_from_stat(&stat)
 }
 
 /// Temp write + fsync + atomic rename + parent fsync: a reader never sees

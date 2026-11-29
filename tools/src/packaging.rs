@@ -176,9 +176,22 @@ pub struct HealthTable {
     pub liveness: Option<String>,
 }
 
+/// `[host_process]` — the host commands the package's modules run through
+/// the node's command runner (`host_process::PROC_SPAWN`). Each is a bare
+/// command name the host finds on its `PATH`; a launch gives the runtime
+/// exactly this list and nothing else runs. Declaring any needs a module of
+/// the package holding the `host_process.exec` grant.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostProcessTable {
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
 /// A package's source manifest, `workload.toml`: identity, one
 /// `[[implementation]]` per target, and what the graph cannot declare
-/// (`[[export]]`, `[resources]`, `[health]`). Unknown keys are refused.
+/// (`[[export]]`, `[resources]`, `[health]`, `[host_process]`). Unknown keys
+/// are refused.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceManifest {
@@ -191,6 +204,8 @@ pub struct SourceManifest {
     pub resources: ResourcesTable,
     #[serde(default)]
     pub health: HealthTable,
+    #[serde(default)]
+    pub host_process: HostProcessTable,
 }
 
 /// Parse and check a source manifest: its shape, a workload name, a role of
@@ -222,6 +237,9 @@ pub fn parse_source_manifest(text: &str) -> Result<SourceManifest, String> {
     }
     if m.implementations.is_empty() {
         return Err("source manifest declares no [[implementation]]".into());
+    }
+    if let Some(e) = crate::workload::host_command_errors(&m.host_process.allow).first() {
+        return Err(format!("[host_process] allow: {e}"));
     }
     Ok(m)
 }

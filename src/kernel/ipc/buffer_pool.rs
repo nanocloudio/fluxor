@@ -58,9 +58,7 @@
 //!
 //! Both modes use the same arena-allocated buffer.
 
-use crate::arch::atomic::{
-    AtomicBool, AtomicI16, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering,
-};
+use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::mem::arena::{Owner, BUFFER};
@@ -86,13 +84,12 @@ pub const MAX_BUFFER_SLOTS: usize = MAX_CHANNELS;
 // (`ChannelSlot.buffer_slot`) with `-1` reserved as the unallocated
 // sentinel; the valid range is therefore `[0, i16::MAX]`. Widening
 // `MAX_BUFFER_SLOTS` past this range requires widening
-// `ChannelSlot.buffer_slot` and `BufferRegistrySlot.owner_channel`
-// together; the assert below fails the build if that invariant is
-// broken.
+// `ChannelSlot.buffer_slot`; the assert below fails the build if that
+// invariant is broken.
 const _: () = assert!(
     MAX_BUFFER_SLOTS <= i16::MAX as usize + 1,
     "MAX_BUFFER_SLOTS exceeds i16 sentinel-aware range; widen ChannelSlot.buffer_slot \
-     and BufferRegistrySlot.owner_channel storage before increasing this limit"
+     storage before increasing this limit"
 );
 
 /// The ring a channel opened without a size gets: the module ABI's
@@ -185,8 +182,6 @@ const STATE_CLOSING: u8 = 6;
 
 /// Success
 pub const BUF_OK: i32 = errno::OK;
-/// Nothing to lend now.
-pub const BUF_EAGAIN: i32 = errno::EAGAIN;
 /// Invalid argument
 pub const BUF_EINVAL: i32 = errno::EINVAL;
 /// Record in the wrong state, or lent to someone else.
@@ -209,9 +204,6 @@ struct BufferRegistrySlot {
     len: AtomicU32,
     /// Record state (FREE/IDLE/WRITING/READY/READING/CLOSING)
     state: AtomicU8,
-    /// Owner channel slot (-1 if not associated). Stored as `i16` so the
-    /// full configured `MAX_CHANNELS` range fits without silent narrowing.
-    owner_channel: AtomicI16,
     /// The current WRITING began as an in-place acquire.
     inplace: AtomicBool,
     /// An in-place writer has processed the record.
@@ -223,7 +215,7 @@ struct BufferRegistrySlot {
 // SAFETY: The `data_ptr` UnsafeCell is mutated only via dedicated
 // state-transitioning helpers (claim/release/migrate) that take
 // `&mut self` from the global registry while holding the
-// `state`/`owner_channel` atomic guards. All other fields are atomics.
+// `state` atomic guard. All other fields are atomics.
 unsafe impl Sync for BufferRegistrySlot {}
 
 impl BufferRegistrySlot {
@@ -233,7 +225,6 @@ impl BufferRegistrySlot {
             capacity: AtomicU32::new(0),
             len: AtomicU32::new(0),
             state: AtomicU8::new(STATE_FREE),
-            owner_channel: AtomicI16::new(-1),
             inplace: AtomicBool::new(false),
             processed: AtomicBool::new(false),
             holder: AtomicU16::new(NO_MODULE),
@@ -243,11 +234,6 @@ impl BufferRegistrySlot {
     #[inline]
     fn state(&self) -> u8 {
         self.state.load(Ordering::Acquire)
-    }
-
-    #[inline]
-    fn owner(&self) -> i16 {
-        self.owner_channel.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -264,14 +250,13 @@ impl BufferRegistrySlot {
     }
 
     /// Assign arena-allocated memory to this slot.
-    fn assign(&self, ptr: *mut u8, capacity: usize, channel: i16) {
+    fn assign(&self, ptr: *mut u8, capacity: usize) {
         // SAFETY: the caller claimed this slot (FREE -> IDLE) and has
         // not yet published it to a channel, so nothing else reads it.
         unsafe {
             *self.data_ptr.get() = ptr;
         }
         self.capacity.store(capacity as u32, Ordering::Release);
-        self.owner_channel.store(channel, Ordering::Release);
         self.len.store(0, Ordering::Release);
         self.inplace.store(false, Ordering::Release);
         self.processed.store(false, Ordering::Release);
@@ -297,7 +282,6 @@ impl BufferRegistrySlot {
     /// that wins the slot after it reads FREE finds nothing of the old
     /// buffer to clobber its own.
     fn reset(&self) {
-        self.owner_channel.store(-1, Ordering::Release);
         self.capacity.store(0, Ordering::Release);
         self.len.store(0, Ordering::Release);
         self.inplace.store(false, Ordering::Release);
@@ -321,11 +305,8 @@ impl BufferRegistrySlot {
 /// One registry slot per channel slot: sized with the channel table
 /// (`channel::size`) where the plan sizes it, the profile's static array on
 /// wasm.
-static BUFFER_REGISTRY: crate::kernel::mem::table::Table<BufferRegistrySlot, MAX_BUFFER_SLOTS> = crate::boot_table!(
-    MAX_BUFFER_SLOTS,
-    BufferRegistrySlot::new(),
-    crate::abi::contracts::resource::POOL_CHANNELS
-);
+static BUFFER_REGISTRY: crate::kernel::mem::table::Table<BufferRegistrySlot, MAX_BUFFER_SLOTS> =
+    crate::boot_table!(MAX_BUFFER_SLOTS, BufferRegistrySlot::new());
 
 /// Reserve the registry for `ceiling` slots (the channel table's) and commit
 /// `live`.
@@ -358,13 +339,15 @@ fn valid_slot(slot: i32) -> bool {
 ///
 /// `capacity` specifies the buffer size in bytes (e.g. 2048 for audio, 256 for events).
 /// Returns buffer slot index, or -1 if no slot or arena space available.
+/// `channel` is the channel the buffer is for, named in the warning a full
+/// registry logs: the registry keeps no back-reference to it.
 pub fn alloc_streaming(channel: i16, capacity: usize) -> i32 {
     for (i, slot) in BUFFER_REGISTRY.iter().enumerate() {
         if slot.cas(STATE_FREE, STATE_IDLE) {
             let buf = alloc_buffer(capacity);
             match buf {
                 Some(ptr) => {
-                    slot.assign(ptr, capacity, channel);
+                    slot.assign(ptr, capacity);
                     return i as i32;
                 }
                 None => {
@@ -440,11 +423,6 @@ pub fn get_streaming_ptr(slot: i32) -> *mut u8 {
         return core::ptr::null_mut();
     }
     buf.data_ptr()
-}
-
-/// Whether the slot's record is IDLE.
-pub fn is_streaming(slot: i32) -> bool {
-    valid_slot(slot) && BUFFER_REGISTRY[slot as usize].state() == STATE_IDLE
 }
 
 /// Whether a mailbox holds a published record (READY).
@@ -667,18 +645,6 @@ pub fn get_capacity(slot: i32) -> u32 {
         return 0;
     }
     BUFFER_REGISTRY[slot as usize].get_capacity()
-}
-
-/// Whether a channel's record is published (READY).
-pub fn has_ready(channel: i16) -> bool {
-    BUFFER_REGISTRY
-        .iter()
-        .any(|s| s.owner() == channel && s.state() == STATE_READY)
-}
-
-/// Check if registry has any free slots
-pub fn has_free() -> bool {
-    BUFFER_REGISTRY.iter().any(|s| s.state() == STATE_FREE)
 }
 
 /// Snapshot of buffer-pool slot occupancy. Counters are `usize` so a

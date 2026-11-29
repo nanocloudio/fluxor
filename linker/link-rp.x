@@ -95,17 +95,29 @@ SECTIONS
     {
         . = ALIGN(4);
         __sdata = .;
-        *(.data .data.*);
-        /* Functions that must execute with flash disconnected — the ROM
-         * flash wrappers. They live in flash and run from RAM, so they
-         * belong in `.data`, and `tools/img` checks that they ended up
-         * above 0x20000000. */
+        /* The kernel's RAM that is read-only once `Reset` has copied it:
+         * functions that run from RAM (the ROM flash wrappers, which must
+         * execute with flash disconnected, and the syscall path, which a
+         * module's step would otherwise evict from the XIP cache) and the
+         * tables they read. After boot one MPU region makes it read-only
+         * and executable, privileged only (`protection::protect_kernel_ro`).
+         * It opens `.data` at the start of RAM, so it is aligned for that
+         * region; it ends on 2 KiB, the subregion of the largest region a
+         * PMSAv6/v7 MPU draws it with, so no writable data shares one. */
+        __kernel_ro_start = .;
         *(.data.ram_func .data.ram_func.*);
+        *(.data.kernel_ro .data.kernel_ro.*);
+        . = ALIGN(2048);
+        __kernel_ro_end = .;
+        *(.data .data.*);
         . = ALIGN(4);
         __edata = .;
     } > RAM AT > FLASH
 
     __sidata = LOADADDR(.data);
+
+    ASSERT(__kernel_ro_start == ORIGIN(RAM), "the kernel's read-only RAM must open RAM, aligned for its MPU region")
+    ASSERT(__kernel_ro_end - __kernel_ro_start <= 16K, "the kernel's read-only RAM outgrew the 16 KiB region a PMSAv6/v7 MPU draws it with")
 
     .bss (NOLOAD) : ALIGN(4)
     {

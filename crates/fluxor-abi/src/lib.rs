@@ -255,17 +255,13 @@ pub mod platform {
     }
     /// Linux host-platform mechanics (host-process ops; see the file header).
     pub mod linux {
-        pub mod bound_endpoints;
         pub mod host_mount;
         pub mod host_process;
-        pub mod owner_facts;
+        pub mod writer;
     }
     pub mod bcm2712 {
         pub mod nic_ring;
     }
-    /// The native modules' name hashes, params tags and port bindings,
-    /// generated from their manifests (`fluxor abi-regen`).
-    pub mod native;
 }
 
 // ─── Top-level conveniences ──────────────────────────────────────────

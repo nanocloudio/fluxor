@@ -39,8 +39,8 @@ pub mod pic_barrier;
 pub mod vector;
 
 /// The FP/SIMD frame around a call into module code from an AArch64 IRQ.
-/// Compiled for every AArch64 build, hosted ones included, so the harness
-/// drives the frame the kernel uses.
+/// Compiled for every AArch64 build, hosted ones included: the frame is the
+/// same wherever the kernel runs.
 #[cfg(target_arch = "aarch64")]
 pub mod fp_frame;
 

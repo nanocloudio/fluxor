@@ -581,13 +581,12 @@ fn scan_module_structure(project_root: &Path, report: &mut Report) {
         let manifest = fs::read_to_string(entry.path()).unwrap_or_default();
 
         // Entry file must exist (`entry = "..."` override, default
-        // mod.rs) — except for `builtin = true` manifests, which are
-        // declarations of kernel-side implementations and carry no
-        // module source of their own.
-        let is_native = manifest
+        // mod.rs) — except for a module a host provider realises
+        // (`[host_provider]`), which carries no module source of its own.
+        let is_host_provider = manifest
             .lines()
             .map(str::trim)
-            .any(|l| l.starts_with("builtin") && l.contains("true"));
+            .any(|l| l == "[host_provider]");
         let entry_file = manifest
             .lines()
             .find_map(|l| {
@@ -597,7 +596,7 @@ fn scan_module_structure(project_root: &Path, report: &mut Report) {
                     .map(|v| v.trim().trim_matches('"').to_string())
             })
             .unwrap_or_else(|| "mod.rs".to_string());
-        if !is_native && !module_dir.join(&entry_file).is_file() {
+        if !is_host_provider && !module_dir.join(&entry_file).is_file() {
             push(
                 module_rel.clone(),
                 format!("module entry file `{entry_file}` missing"),

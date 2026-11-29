@@ -12,12 +12,13 @@
 //     batches are posted to it, and its actions and text edits come back with
 //     the rest of the input.
 //   - fetch / WebSocket / crypto / performance / OPFS all exist in Workers.
-//   - audio has no AudioContext in a Worker, so host_audio_play / host_audio_lead_us
-//     are overridden to postMessage PCM to the page (which schedules it) and to read
-//     back a cached audio-clock lead.
+//   - audio has no AudioContext in a Worker, so the shim's audio out (`audioOut`)
+//     posts PCM to the page (which schedules it) and reads back the page's last
+//     audio-clock report.
 //   - input + logs cross via postMessage.
 //
-// host_shims.js is reused unchanged except for the `offscreenSurface` opt — the few
+// host_shims.js is reused unchanged except for the `offscreenSurface` and `audioOut`
+// opts — the few
 // `window.`/`document.` references it makes are satisfied by the shims set up below
 // (self.window = self + a minimal document stub) before it is imported.
 
@@ -40,13 +41,11 @@ self.document = {
 };
 
 let kernel = null;
-let inputQueue = [];
 let cachedAudioLeadUs = 0n;   // updated from the page's audio scheduler
-let cachedAudioCursor = -1;   // audio playback frame cursor (the A/V present master clock)
+let cachedAudioPlayed = null; // { frames, rate } played (the A/V present master clock)
 let cachedAudioReady = false; // page AudioContext running + worklet connected
 let booted = false;
 
-function mem() { return new Uint8Array(kernel.exports.memory.buffer); }
 
 function workerErrorText(e) {
   if (!e) return '(no error object)';
@@ -69,23 +68,22 @@ self.addEventListener('unhandledrejection', (e) => {
 self.onmessage = async (e) => {
   const m = e.data;
   if (m.type === 'input') {
-    // Repopulate the queues host_shims' host_*_pop functions drain. `dom` is the
-    // wasm_browser_dom_input queue injected into buildHostImports; `queues` holds
-    // every per-class queue the page captured (keyboard, pointer, button, gamepad,
-    // action, surface traits, text, accessibility actions), which land in the
-    // self.__fluxor_*_queue globals host_shims drains (window === self here).
+    // Repopulate the queues host_shims' host_*_pop functions drain: `queues`
+    // holds every per-class queue the page captured (keyboard, pointer, button,
+    // gamepad, action, surface traits, text, accessibility actions), which land
+    // in the self.__fluxor_*_queue globals host_shims drains (window === self
+    // here).
     // Every queue is capped: a class no module in the graph drains loses its
     // oldest records instead of growing. The page posts input only after `boot`,
     // whose handler loads host_shims before it first yields.
     if (self.fluxor) {
-      self.fluxor.putDomInput(inputQueue, m.dom);
       self.fluxor.putInputQueues(self, m.queues);
     }
     return;
   }
   if (m.type === 'audio-lead') {
     cachedAudioLeadUs = BigInt(Math.max(0, Math.floor(m.leadUs || 0)));
-    if (m.cursor != null) cachedAudioCursor = m.cursor;
+    cachedAudioPlayed = m.played || null;
     cachedAudioReady = !!m.ready;
     return;
   }
@@ -102,7 +100,7 @@ self.onmessage = async (e) => {
       onLog: (level, msg) => postMessage({ type: 'log', level, msg }),
       onPanic: (msg) => postMessage({ type: 'panic', msg }),
       onCanvasFrame: (w, h) => postMessage({ type: 'canvas-frame', w, h }),
-      // The accessibility mirror is DOM, so it is on the page: what the native
+      // The accessibility mirror is DOM, so it is on the page: what the
       // module says to it (`{ type: 'a11y', open }`, `{ type: 'a11y', bytes }`,
       // each batch already checked) crosses here.
       onAccessibility: (msg) => postMessage(msg, msg.bytes ? [msg.bytes.buffer] : []),
@@ -118,42 +116,27 @@ self.onmessage = async (e) => {
       // this; the Worker must too (it owns kernel_step) — else the index
       // races the first LIST. Captured here, awaited before `runPump()`.
       onNamespaceReady: (p) => { namespaceReadyP = p; },
-      inputQueue,
+      // Audio has no AudioContext in a Worker: PCM goes to the page (which owns
+      // the AudioContext), and the lead, readiness and played frames are the
+      // page's last report.
+      audioOut: {
+        schedule: (i16, sampleRate, channels) => {
+          const copy = new Int16Array(i16); // detach for transfer
+          postMessage({ type: 'audio', pcm: copy.buffer, sampleRate, channels }, [copy.buffer]);
+          // The page's ring report comes back asynchronously. Consume local
+          // transport credit now so repeated audio_step calls in one Worker
+          // burst stop at the 120 ms lead target rather than flooding the
+          // MessagePort/ring.
+          const frames = Math.floor(copy.length / Math.max(1, channels | 0));
+          if (sampleRate > 0 && frames > 0) {
+            cachedAudioLeadUs += BigInt(Math.round(frames * 1000000 / sampleRate));
+          }
+        },
+        ready: () => cachedAudioReady,
+        leadUs: () => cachedAudioLeadUs,
+        played: () => cachedAudioPlayed,
+      },
     });
-
-    // Audio has no AudioContext in a Worker: forward PCM to the page (which owns
-    // the AudioContext) and read back the cached audio-clock lead for pacing.
-    imports.env.host_audio_play = (ptr, len, sampleRate, channels) => {
-      const src = new Uint8Array(kernel.exports.memory.buffer, ptr, len);
-      const copy = new Uint8Array(len); copy.set(src); // detach for transfer
-      postMessage({ type: 'audio', pcm: copy.buffer, sampleRate, channels }, [copy.buffer]);
-      // The main-thread ring report comes back asynchronously. Consume local
-      // transport credit now so repeated audio_step calls in one Worker burst stop
-      // at the 120 ms lead target rather than flooding the MessagePort/ring.
-      const frameBytes = Math.max(1, (channels | 0) * 2);
-      const frames = Math.floor(len / frameBytes);
-      if (sampleRate > 0 && frames > 0) {
-        cachedAudioLeadUs += BigInt(Math.round(frames * 1000000 / sampleRate));
-      }
-    };
-    imports.env.host_audio_ready = () => cachedAudioReady ? 1 : 0;
-    imports.env.host_audio_lead_us = () => cachedAudioLeadUs;
-    // Audio-clock StreamTime authority (provider_query(-1, STREAM_TIME)) — the same
-    // 24-byte layout as the in-process host_stream_time, from the pushed cursor, so
-    // the producer + presenter read ONE clock in worker mode too.
-    imports.env.host_stream_time = (ptr) => {
-      const started = cachedAudioCursor >= 0;
-      const dv = new DataView(kernel.exports.memory.buffer, ptr, 24);
-      dv.setBigUint64(0, started ? BigInt(cachedAudioCursor) : 0n, true);
-      // queued = downstream audio backlog in 60Hz frames (see the in-process
-      // writeStreamTime) — from the page-pushed lead, so the presenter's
-      // newest-minus-queued pairing works identically in worker mode.
-      const lead = Number(cachedAudioLeadUs);
-      dv.setUint32(8, started && lead > 0 ? Math.round(lead / 16667) : 0, true);
-      dv.setUint32(12, (60 << 16) >>> 0, true);
-      dv.setBigUint64(16, started ? 1n : 0n, true);
-      return started ? 1 : 0;
-    };
 
     kernel = await WebAssembly.instantiate(m.module, imports);
     const initRet = kernel.exports.kernel_init();
@@ -190,7 +173,7 @@ function runPump() {
     if (i >= STEP_MAX || performance.now() - start >= STEP_BUDGET_MS) diagBudgetBound++;
     // (Present is driven by the app graph's modules — e.g. a PRESENT command
     // on the generic compute driver — paced on the audio clock fed here from
-    // cachedAudioCursor; no present call needed in the pump.)
+    // cachedAudioPlayed; no present call needed in the pump.)
     const now = performance.now();
     if (now - diagLast >= 2000) {
       const dt = (now - diagLast) / 1000;

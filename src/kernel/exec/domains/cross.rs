@@ -335,35 +335,6 @@ impl CrossDomainChannel {
         Some(len)
     }
 
-    /// Try to receive data from the channel (consumer side).
-    ///
-    /// Returns `Some(len)` with data copied into `dst`, or `None` if empty.
-    pub fn try_recv(&self, dst: &mut [u8]) -> Option<usize> {
-        let tail = self.tail.val.load(Ordering::Relaxed);
-        let head = self.head.val.load(Ordering::Acquire);
-
-        if tail == head {
-            return None; // Ring is empty
-        }
-
-        let slot_idx = (tail & RING_MASK) as usize;
-        let (len, copy_len);
-        // SAFETY: SPSC consumer — slot was published by producer with
-        // Release; `copy_len` bounded by `dst.len()` and `SLOT_DATA_SIZE`.
-        unsafe {
-            let slot_ptr = &self.slots[slot_idx] as *const RingSlot;
-            len = core::ptr::read_volatile(core::ptr::addr_of!((*slot_ptr).len)) as usize;
-            copy_len = len.min(dst.len()).min(SLOT_DATA_SIZE);
-            let data_src = core::ptr::addr_of!((*slot_ptr).data) as *const u8;
-            core::ptr::copy_nonoverlapping(data_src, dst.as_mut_ptr(), copy_len);
-        }
-
-        // Advance tail (Release so producer sees the freed slot)
-        self.tail.val.store(tail.wrapping_add(1), Ordering::Release);
-
-        Some(copy_len)
-    }
-
     /// Whether the ring has no free slot.
     pub fn is_full(&self) -> bool {
         let head = self.head.val.load(Ordering::Relaxed);

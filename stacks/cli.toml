@@ -1,5 +1,6 @@
 # The `cli` stack: one line — `platform: { cli: {} }`
-# — turns a graph into a CLI on Linux. Injects the built-in host I/O surface;
+# — turns a graph into a CLI on Linux. Injects the terminal's modules, which
+# the host provider `fluxor-provider-terminal` serves;
 # the app graph wires whichever ports it uses (unused wires drop in the
 # two-pass expansion):
 #

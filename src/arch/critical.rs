@@ -31,8 +31,14 @@ pub fn with<R>(f: impl FnOnce() -> R) -> R {
     // The mask instructions touch no memory, so nothing else orders the
     // section's accesses after the mask and before the unmask.
     compiler_fence(Ordering::SeqCst);
-    #[cfg(feature = "smp")]
+    #[cfg(all(feature = "smp", not(feature = "rp")))]
     let took = LOCK.acquire(crate::platform::chip::core_id() as u32);
+    #[cfg(all(feature = "smp", feature = "rp"))]
+    let took = {
+        let core = crate::platform::chip::core_id();
+        LOCK.try_acquire(core as u32)
+            .unwrap_or_else(|holder| contended(core, holder))
+    };
     let r = f();
     #[cfg(feature = "smp")]
     if took {
@@ -45,6 +51,20 @@ pub fn with<R>(f: impl FnOnce() -> R) -> R {
         unsafe { super::cortex_m::enable_interrupts() };
     }
     r
+}
+
+/// Wait for the lock the other core holds, with the wait in this core's
+/// trail: a core that never comes back from it names the other core as the
+/// one holding the lock, and the point it spun from. In RAM, as a section may
+/// be entered with execute-in-place detached.
+#[cfg(all(feature = "smp", feature = "rp"))]
+#[inline(never)]
+#[link_section = ".data.ram_func.fluxor_critical_contended"]
+fn contended(core: usize, holder: u32) -> bool {
+    crate::platform::rp::trail::lock_spin(core, holder);
+    let took = LOCK.acquire(core as u32);
+    crate::platform::rp::trail::lock_taken(core);
+    took
 }
 
 /// Critical sections entered at the outermost level since boot, on either

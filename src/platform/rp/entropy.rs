@@ -1,45 +1,32 @@
-//! RP entropy sources and the conditioning between them and callers.
+//! RP entropy sources and the kernel pool they seed.
 //!
-//! # What was here before
+//! Every byte a caller draws comes from the kernel's random pool
+//! (`kernel::security::rng::Pool`), never from a source directly, and the
+//! pool is seeded at boot, before any module is constructed, so a draw from
+//! `module_new` succeeds.
 //!
-//! One function, used for key material on both chips:
-//!
-//! ```text
-//! while bit < 8 {
-//!     byte = (byte << 1) | pac::ROSC.randombit().read().randombit();
-//!     bit += 1;
-//! }
-//! ```
-//!
-//! documented as "genuine hardware entropy suitable for seeding
-//! cryptographic keys". It was neither, for three independent reasons.
-//!
-//! **It sampled far too fast.** The ring oscillator ticks a few times per
-//! microsecond; the SDK paces `RANDOMBIT` reads at one per 10 µs and says
-//! why. That loop reads it back to back — at 150 MHz, several reads per
-//! *tick*. Consecutive bits are therefore overwhelmingly the same sampled
-//! oscillator state, so a "random" byte is mostly runs of one value.
-//!
-//! **It applied no conditioning.** Raw oscillator bits went straight into
-//! key material. The SDK hashes every entropy source before use; a raw ring
-//! oscillator is a biased source, not a uniform one.
-//!
-//! **It ignored the hardware.** RP2350 has a real TRNG with continuous
-//! health tests. Both chips were using the ring oscillator regardless.
-//!
-//! # What is here now
-//!
-//! A source with a declared quality grade, and a conditioning step that no
-//! caller can skip:
-//!
-//! - **RP2350** reads its TRNG, and a health-test failure is reported rather
-//!   than averaged away.
-//! - **RP2040** has no TRNG. It paces the ring oscillator as the datasheet
-//!   requires and declares itself [`Quality::ConditionedRosc`] — not a
-//!   hardware CSPRNG, because it is not one.
-//!
-//! Both feed SHA-256 conditioning, so what reaches a caller is a uniform
-//! function of the collected entropy rather than the raw source.
+//! - **RP2350** has a TRNG with continuous health tests. Boot seeds the pool
+//!   from 64 TRNG bytes, and every draw stirs in 16 more; a block arrives in
+//!   tens of microseconds, so a draw fits a step. A health-test failure is
+//!   reported, never averaged away. Both cores may draw, so the TRNG is driven
+//!   under the kernel's cross-core critical section.
+//! - **RP2040** has no TRNG, only the ring oscillator's `RANDOMBIT`. Each
+//!   sample is credited with 1/8 bit ([`ROSC_CREDIT_PER_BYTE`] per byte of
+//!   eight), so the pool's 256-bit seed takes 2,048 samples. Boot takes them
+//!   back to back at [`ROSC_MIN_SAMPLE_US`] (~21 ms, before the graph is
+//!   built and outside any step); the domain loop then takes at most one a
+//!   pass, at least that interval apart and in practice a tick (1 ms) apart,
+//!   which reseeds the pool every 2,048 passes. The oscillator free-runs on
+//!   its own ring, asynchronous to the crystal-derived system clock; 10 µs is
+//!   many oscillator periods, so the phase each sample lands on carries the
+//!   jitter accumulated since the last, and sampling no faster than that is
+//!   what keeps consecutive bits from being the same oscillator state. Every
+//!   raw bit passes the SP 800-90B Repetition Count and Adaptive Proportion
+//!   Tests ([`RoscHealth`]) before it is conditioned; a failure stops the
+//!   source for good, so a pool it has not seeded stays unseeded and a draw
+//!   answers `EAGAIN`. The source declares itself
+//!   [`Quality::ConditionedRosc`], not a hardware CSPRNG, because it is not
+//!   one.
 
 /// How good the underlying entropy source is.
 ///
@@ -63,6 +50,164 @@ pub enum Quality {
 /// returns the same oscillator state more than once — which reads as a run
 /// of identical bits and is not entropy at all.
 pub const ROSC_MIN_SAMPLE_US: u64 = 10;
+
+/// Entropy credited to one byte of ring-oscillator samples: 1/8 bit a
+/// sample. The pool's 256-bit seed therefore takes 2,048 samples.
+pub const ROSC_CREDIT_PER_BYTE: u32 = 1;
+
+/// The min-entropy per raw sample the health tests are cut for, as the
+/// denominator of 1/8.
+pub const ROSC_MIN_ENTROPY_INV: u32 = 8;
+
+/// The Repetition Count Test's cutoff (SP 800-90B §4.4.1): a run of this
+/// many identical samples fails. `C = 1 + ⌈-log2(α) / H⌉` with `α = 2^-20`
+/// and `H = 1/8`: `1 + 20·8 = 161`.
+pub const RCT_CUTOFF: u32 = 1 + 20 * ROSC_MIN_ENTROPY_INV;
+
+/// The Adaptive Proportion Test's window for a binary source (§4.4.2).
+pub const APT_WINDOW: u32 = 1024;
+
+/// The Adaptive Proportion Test's cutoff: a window in which the first
+/// sample's value occurs this often fails. `1 + CRITBINOM(1024, 2^-H, 1-α)`
+/// with `H = 1/8` (`2^-H` = 0.91700…) and `α = 2^-20`: the smallest `c` with
+/// `P(Bin(1024, 0.917) ≥ c) ≤ 2^-20` is 979 (`P(X ≥ 979)` = 5.98e-7,
+/// `P(X ≥ 978)` > 9.54e-7).
+pub const APT_CUTOFF: u32 = 979;
+
+/// The SP 800-90B continuous health tests on the raw `RANDOMBIT` stream:
+/// the Repetition Count Test and the Adaptive Proportion Test, cut for
+/// `H = 1/8` at `α = 2^-20`.
+pub struct RoscHealth {
+    rct_last: bool,
+    rct_run: u32,
+    apt_first: bool,
+    apt_seen: u32,
+    apt_count: u32,
+}
+
+impl RoscHealth {
+    pub const fn new() -> Self {
+        Self {
+            rct_last: false,
+            rct_run: 0,
+            apt_first: false,
+            apt_seen: 0,
+            apt_count: 0,
+        }
+    }
+
+    /// Test one raw sample: `false` when it fails either test.
+    pub fn check(&mut self, bit: bool) -> bool {
+        if self.rct_run > 0 && bit == self.rct_last {
+            self.rct_run += 1;
+        } else {
+            self.rct_last = bit;
+            self.rct_run = 1;
+        }
+        if self.apt_seen == 0 {
+            self.apt_first = bit;
+            self.apt_count = 0;
+        }
+        self.apt_seen += 1;
+        if bit == self.apt_first {
+            self.apt_count += 1;
+        }
+        let failed = self.rct_run >= RCT_CUTOFF || self.apt_count >= APT_CUTOFF;
+        if self.apt_seen == APT_WINDOW {
+            self.apt_seen = 0;
+        }
+        !failed
+    }
+}
+
+impl Default for RoscHealth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The ring oscillator sampled at its pace: at most one bit every
+/// [`ROSC_MIN_SAMPLE_US`], health-tested, eight to a byte. Offered on every
+/// pass of a loop; it never waits. A health-test failure stops it for good.
+pub struct RoscCollector {
+    /// When the last sample was taken; `None` before the first.
+    last_us: Option<u64>,
+    acc: u8,
+    bits: u8,
+    health: RoscHealth,
+    failures: u32,
+}
+
+impl RoscCollector {
+    pub const fn new() -> Self {
+        Self {
+            last_us: None,
+            acc: 0,
+            bits: 0,
+            health: RoscHealth::new(),
+            failures: 0,
+        }
+    }
+
+    /// Take a sample at `now_us` if the interval since the last one has
+    /// passed and the source has not failed: `read` gives the bit, and is
+    /// called only then. Returns the byte the sample completes.
+    #[inline]
+    pub fn offer(&mut self, now_us: u64, read: impl FnOnce() -> bool) -> Option<u8> {
+        if self.failures != 0 {
+            return None;
+        }
+        if let Some(last) = self.last_us {
+            if now_us.wrapping_sub(last) < ROSC_MIN_SAMPLE_US {
+                return None;
+            }
+        }
+        self.last_us = Some(now_us);
+        let bit = read();
+        if !self.health.check(bit) {
+            self.failures += 1;
+            self.acc = 0;
+            self.bits = 0;
+            return None;
+        }
+        self.acc = (self.acc << 1) | u8::from(bit);
+        self.bits += 1;
+        if self.bits < 8 {
+            return None;
+        }
+        self.bits = 0;
+        Some(core::mem::take(&mut self.acc))
+    }
+
+    /// Whether a health test has failed: the source is stopped.
+    pub fn failed(&self) -> bool {
+        self.failures != 0
+    }
+}
+
+impl Default for RoscCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Seed `pool` from a ring oscillator at boot: samples taken back to back at
+/// their pace (`now` the microsecond clock, `read` one `RANDOMBIT`), each
+/// byte conditioned in with [`ROSC_CREDIT_PER_BYTE`], until the pool is
+/// seeded or the source fails its health test. Returns whether it seeded.
+pub fn seed_from_rosc(
+    pool: &crate::kernel::security::rng::Pool,
+    collector: &mut RoscCollector,
+    mut now: impl FnMut() -> u64,
+    mut read: impl FnMut() -> bool,
+) -> bool {
+    while !pool.seeded() && !collector.failed() {
+        if let Some(b) = collector.offer(now(), &mut read) {
+            pool.absorb(&[b], ROSC_CREDIT_PER_BYTE);
+        }
+    }
+    pool.seeded()
+}
 
 /// TRNG register offsets (RP2350). Host-testable.
 pub mod trng_reg {
@@ -113,8 +258,10 @@ mod rp {
     #[cfg(not(feature = "chip-rp2040"))]
     use super::trng_reg;
     use super::Quality;
-    #[cfg(feature = "chip-rp2040")]
-    use super::ROSC_MIN_SAMPLE_US;
+    use crate::kernel::security::rng::Pool;
+
+    /// The kernel's random pool on this chip.
+    static POOL: Pool = Pool::new();
 
     /// This platform's entropy quality.
     pub const fn quality() -> Quality {
@@ -138,12 +285,149 @@ mod rp {
         Timeout,
     }
 
-    /// Collect raw entropy into `out`, returning how many bytes were filled.
+    /// The ring oscillator's collector: boot's, then the domain loop's.
+    #[cfg(feature = "chip-rp2040")]
+    static mut COLLECTOR: super::RoscCollector = super::RoscCollector::new();
+
+    /// One `RANDOMBIT` sample offered to the collector, and the byte it
+    /// completes conditioned into the pool. Logs a health-test failure once.
     ///
-    /// This is the *source*, not the answer: callers go through
-    /// [`fill_conditioned`], which hashes what this produces.
+    /// # Safety
+    /// The caller is the collector's only user: boot, then core 0's domain
+    /// loop.
+    #[cfg(feature = "chip-rp2040")]
+    unsafe fn rosc_sample() {
+        use crate::platform::chip::{ROSC_BASE, ROSC_RANDOMBIT_OFFSET};
+        use crate::platform::rp::regs::read32;
+        let now = crate::platform::rp::timer::now_us();
+        // SAFETY: the caller's contract.
+        let collector = unsafe { &mut *core::ptr::addr_of_mut!(COLLECTOR) };
+        if collector.failed() {
+            return;
+        }
+        let byte = collector.offer(now, || {
+            let addr = ROSC_BASE as usize + ROSC_RANDOMBIT_OFFSET as usize;
+            // SAFETY: the generated ROSC base and offset for this silicon;
+            // RANDOMBIT is read-only.
+            unsafe { read32(addr) & 1 != 0 }
+        });
+        if let Some(b) = byte {
+            POOL.absorb(&[b], super::ROSC_CREDIT_PER_BYTE);
+        }
+        if collector.failed() {
+            crate::error!(
+                "[entropy] ring oscillator failed its health test; the source is stopped"
+            );
+        }
+    }
+
+    /// Seed the pool before any module is constructed: on RP2040, 2,048
+    /// ring-oscillator samples taken back to back at their pace; on RP2350,
+    /// 64 TRNG bytes. A source that fails leaves the pool unseeded, and every
+    /// draw answers `EAGAIN` (RP2040) or `ERROR` (RP2350). Returns the
+    /// microseconds it took.
+    pub fn seed_at_boot() -> u64 {
+        let t0 = crate::platform::rp::timer::now_us();
+        #[cfg(feature = "chip-rp2040")]
+        {
+            use crate::platform::chip::{ROSC_BASE, ROSC_RANDOMBIT_OFFSET};
+            use crate::platform::rp::regs::read32;
+            let addr = ROSC_BASE as usize + ROSC_RANDOMBIT_OFFSET as usize;
+            // SAFETY: boot, before the domain loop: the collector's only user.
+            let collector = unsafe { &mut *core::ptr::addr_of_mut!(COLLECTOR) };
+            let seeded =
+                super::seed_from_rosc(&POOL, collector, crate::platform::rp::timer::now_us, || {
+                    // SAFETY: the generated ROSC base and offset for this
+                    // silicon; RANDOMBIT is read-only.
+                    unsafe { read32(addr) & 1 != 0 }
+                });
+            if !seeded {
+                crate::error!(
+                    "[entropy] ring oscillator failed its health test; the pool is not seeded"
+                );
+            }
+        }
+        #[cfg(not(feature = "chip-rp2040"))]
+        if let Err(e) = crate::arch::critical::with(trng_seed) {
+            crate::error!("[entropy] TRNG did not seed the pool: {e:?}");
+        }
+        let took = crate::platform::rp::timer::now_us().wrapping_sub(t0);
+        crate::info!("[entropy] pool seeded={} in {took} us", POOL.seeded());
+        took
+    }
+
+    /// One pass's share of the background collection: a `RANDOMBIT` sample
+    /// if the interval since the last has passed, which reseeds the pool
+    /// every 2,048. Core 0's domain loop calls it every pass. RP2350's draws
+    /// stir in TRNG bytes instead, so this is empty there.
+    #[inline]
+    pub fn poll() {
+        // SAFETY: core 0's domain loop, the collector's user after boot.
+        #[cfg(feature = "chip-rp2040")]
+        unsafe {
+            rosc_sample()
+        };
+    }
+
+    /// Fill `out` from the pool: 0, `EAGAIN` while it is not yet seeded, or
+    /// `ERROR` when the source failed.
+    pub fn fill(out: &mut [u8]) -> i32 {
+        #[cfg(feature = "chip-rp2040")]
+        {
+            POOL.fill(out, &[])
+        }
+        #[cfg(not(feature = "chip-rp2040"))]
+        {
+            match crate::arch::critical::with(|| trng_fill(out)) {
+                Ok(rc) => rc,
+                Err(e) => {
+                    crate::error!("[entropy] refusing to produce key material: {e:?}");
+                    crate::kernel::sys::errno::ERROR
+                }
+            }
+        }
+    }
+
+    /// Bytes of TRNG output the pool is seeded with, and stirred with per
+    /// draw.
     #[cfg(not(feature = "chip-rp2040"))]
-    fn collect_raw(out: &mut [u8]) -> Result<usize, EntropyError> {
+    const SEED_BYTES: usize = 64;
+    #[cfg(not(feature = "chip-rp2040"))]
+    const STIR_BYTES: usize = 16;
+
+    /// Seed the pool from the TRNG if it is not yet. The caller holds the
+    /// cross-core critical section: the TRNG is one block both cores reach.
+    #[cfg(not(feature = "chip-rp2040"))]
+    fn trng_seed() -> Result<(), EntropyError> {
+        if !POOL.seeded() {
+            let mut seed = [0u8; SEED_BYTES];
+            let r = collect_raw(&mut seed);
+            if r.is_ok() {
+                POOL.seed(&[&seed], true);
+            }
+            seed.fill(0);
+            r?;
+        }
+        Ok(())
+    }
+
+    /// Seed if need be, stir in fresh TRNG bytes, and draw. The caller holds
+    /// the cross-core critical section.
+    #[cfg(not(feature = "chip-rp2040"))]
+    fn trng_fill(out: &mut [u8]) -> Result<i32, EntropyError> {
+        trng_seed()?;
+        let mut fresh = [0u8; STIR_BYTES];
+        let r = collect_raw(&mut fresh);
+        let rc = r.map(|()| POOL.fill(out, &fresh));
+        fresh.fill(0);
+        rc
+    }
+
+    /// Fill `out` with raw TRNG blocks, failing closed on a health-test
+    /// failure or a block that never comes. The caller holds the cross-core
+    /// critical section.
+    #[cfg(not(feature = "chip-rp2040"))]
+    fn collect_raw(out: &mut [u8]) -> Result<(), EntropyError> {
         use crate::platform::chip::TRNG_BASE;
         use crate::platform::rp::regs::{read32, wait_until, write32};
 
@@ -187,72 +471,6 @@ mod rp {
                 // Reading all six EHR words re-arms the source.
             }
             write32(base + trng_reg::RND_SOURCE_ENABLE, 0);
-        }
-        Ok(filled)
-    }
-
-    /// Collect raw entropy from the ring oscillator, paced.
-    ///
-    /// RP2040 has no TRNG. The pacing is not optional: sampling faster than
-    /// the oscillator ticks returns the same state repeatedly, which is a
-    /// run of identical bits rather than entropy.
-    #[cfg(feature = "chip-rp2040")]
-    fn collect_raw(out: &mut [u8]) -> Result<usize, EntropyError> {
-        use crate::platform::chip::{ROSC_BASE, ROSC_RANDOMBIT_OFFSET};
-        use crate::platform::rp::regs::read32;
-
-        let addr = ROSC_BASE as usize + ROSC_RANDOMBIT_OFFSET as usize;
-        for byte in out.iter_mut() {
-            let mut acc = 0u8;
-            for _ in 0..8 {
-                let t0 = crate::platform::rp::timer::now_us();
-                // SAFETY: the generated ROSC base and offset for this
-                // silicon; RANDOMBIT is read-only.
-                acc = (acc << 1) | (unsafe { read32(addr) } as u8 & 1);
-                // Wait out the oscillator's minimum sample interval. The
-                // whole value of this source depends on this delay.
-                while crate::platform::rp::timer::now_us().wrapping_sub(t0) < ROSC_MIN_SAMPLE_US {}
-            }
-            *byte = acc;
-        }
-        Ok(out.len())
-    }
-
-    /// Bytes of raw source material collected per 32 bytes of output.
-    ///
-    /// Two-to-one, so the hash is compressing rather than stretching: a
-    /// biased source carries less entropy per bit than its width suggests,
-    /// and taking the same number of bytes out as went in would quietly
-    /// assume otherwise.
-    const RAW_PER_BLOCK: usize = 64;
-
-    /// Fill `buf` with conditioned entropy.
-    ///
-    /// Raw source bytes are hashed rather than handed over. The source is
-    /// biased — a ring oscillator certainly, a TRNG block plausibly — and a
-    /// hash turns a biased-but-unpredictable input into a uniform output.
-    /// Every caller goes through here; there is no raw path out.
-    pub fn fill_conditioned(buf: &mut [u8]) -> Result<(), EntropyError> {
-        use crate::kernel::security::crypto::sha256::Sha256;
-
-        let mut written = 0;
-        let mut counter: u32 = 0;
-        while written < buf.len() {
-            let mut raw = [0u8; RAW_PER_BLOCK];
-            collect_raw(&mut raw)?;
-
-            let mut h = Sha256::new();
-            h.update(&raw);
-            // A counter so two blocks drawn from identical raw material
-            // cannot be identical, which the continuous test would flag as
-            // a failure it is not.
-            h.update(&counter.to_le_bytes());
-            let block = h.finalize();
-            counter = counter.wrapping_add(1);
-
-            let n = core::cmp::min(block.len(), buf.len() - written);
-            buf[written..written + n].copy_from_slice(&block[..n]);
-            written += n;
         }
         Ok(())
     }

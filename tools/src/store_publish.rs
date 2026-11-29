@@ -129,7 +129,7 @@ type SourceParts = Vec<(PathBuf, Option<&'static str>)>;
 /// tests — so `fluxor sync`
 /// stages each at `target/fluxor/<name>/` where the module build compiles it
 /// to an rlib; and `fluxor-catalog`, its `stacks/`, `targets/` and the
-/// manifests of the native modules its runtimes carry (`modules/platform/`),
+/// manifests of the host-provider modules its runtimes carry (`modules/platform/`),
 /// which a consumer resolves stacks, target descriptors and those modules'
 /// ports from once synced. A
 /// sibling publishes `modules/common/**` as `<project>-common`, unprefixed.
@@ -173,7 +173,7 @@ fn source_candidates(pr: &Path, project_name: &str) -> Vec<(String, SourceParts)
 /// would reach a consumer with no manifest, one refusal per module. A
 /// consumer composes a stack from the published catalog and wires the
 /// modules it injects by their ports. A Fluxor module ships its manifest
-/// either as a native module's manifest under `modules/platform/`, which
+/// either as a host-provider module's manifest under `modules/platform/`, which
 /// the catalog carries, or inside the `.fmod` artifact of a module Fluxor
 /// publishes. A module Fluxor does not own is the consumer's to supply, from
 /// its own tree or a dependency's pins. Empty when every Fluxor module a
@@ -198,13 +198,14 @@ pub fn catalog_stack_refusals(pr: &Path) -> Result<Vec<String>> {
         type_name: Option<String>,
     }
 
-    let native = pr.join("modules/platform");
+    let platform = pr.join("modules/platform");
     // Fluxor's modules whose manifest reaches no consumer, with why.
     let mut unshipped = std::collections::BTreeMap::new();
     for m in crate::modules_build::list(pr)? {
-        let why = if m.builtin {
-            (!m.manifest.starts_with(&native))
-                .then_some("a native module outside modules/platform/, which the catalog carries")
+        let why = if m.host_provider {
+            (!m.manifest.starts_with(&platform)).then_some(
+                "a host-provider module outside modules/platform/, which the catalog carries",
+            )
         } else {
             crate::manifest::publish_withheld(&m.manifest)?
                 .is_some()
@@ -290,11 +291,11 @@ pub fn project_input_digests(pr: &Path) -> Result<BTreeMap<String, String>> {
         ref_roots.extend(ws.workspace.members.iter().cloned());
     }
     for m in crate::modules_build::list(pr)? {
-        // `builtin = true` manifests are declarations of kernel-side
-        // implementations: they build no `.fmod`, so publish emits no
-        // artifact to carry their input digest. Including them here
-        // would report a staleness no publish could ever clear.
-        if m.builtin {
+        // A host provider realises a host-provider module: it builds no
+        // `.fmod`, so publish emits no artifact to carry its input digest.
+        // Including it here would report a staleness no publish could ever
+        // clear.
+        if m.host_provider {
             continue;
         }
         // A withheld module is outside the published set for the same
@@ -462,11 +463,22 @@ pub fn publish_project_into(
         std::collections::BTreeSet::new()
     };
 
-    let retire = if want("fmod") {
+    let mut retire = if want("fmod") {
         modules_to_retire(&store, &pr, &identity.name, &withheld, &declared)?
     } else {
         Vec::new()
     };
+    if want("runtime") {
+        let expected = runtimes_to_publish(&pr, &identity)?;
+        retire.extend(runtimes_to_retire(
+            &store.read_index()?,
+            &identity.name,
+            &identity.runtimes,
+            &expected,
+        ));
+        retire.sort();
+        retire.dedup();
+    }
     let mut prepared: Vec<Prepared> = Vec::new();
 
     let meta_for = |name: &str, input_hex: Option<&str>, ci: &BTreeMap<String, String>| {
@@ -678,7 +690,7 @@ pub fn publish_project_into(
         // for one module must fail the publish, not thin it.
         let mut missing: Vec<String> = Vec::new();
         for m in crate::modules_build::list(&pr)? {
-            if m.builtin || withheld.contains_key(&m.name) {
+            if m.host_provider || withheld.contains_key(&m.name) {
                 continue;
             }
             // The same rule the build uses: a module belongs on every
@@ -729,7 +741,15 @@ pub fn publish_project_into(
     if want("runtime") {
         for (target, name, placement) in runtimes_to_publish(&pr, &identity)? {
             let bin = placement.path(&pr, &target, &name);
-            if !bin.is_file() {
+            if WASM_HOST_FILES.contains(&name.as_str()) {
+                if !placement.path(&pr, &target, WASM_KERNEL).is_file() {
+                    if verbose {
+                        println!("runtime {name}: {WASM_KERNEL} for {target} not built — skipped");
+                    }
+                    continue;
+                }
+                require_host_file_current(&pr, &bin, &name)?;
+            } else if !bin.is_file() {
                 if verbose {
                     println!("runtime {name}: not built at {} — skipped", bin.display());
                 }
@@ -892,12 +912,37 @@ pub fn publish_project_into(
 /// The kernel image files of a board, as `tools/firmware.sh` writes them.
 pub const BOARD_KERNEL_FILES: [&str; 2] = ["firmware.elf", "firmware.bin"];
 
+/// The wasm kernel's runtime name, a `<triple>/fluxor.wasm` entry of
+/// `[project].runtimes`.
+pub const WASM_KERNEL: &str = "fluxor.wasm";
+
+/// Where the browser host files live in the Fluxor tree.
+pub const WASM_HOST_SOURCE: &str = "src/platform/wasm/host";
+
+/// The files a browser page loads beside the wasm kernel: the shell, the
+/// kernel's import surface and its module and surface bindings, the worker,
+/// the overlay renderer, and the endpoint runtime with its stylesheet.
+/// `tools/firmware.sh wasm` copies each from [`WASM_HOST_SOURCE`] beside
+/// `fluxor.wasm` in `target/<triple>/release/`; they publish as runtimes of
+/// the same triple, so `fluxor sync` installs them beside the kernel they
+/// were built with, at its epoch.
+pub const WASM_HOST_FILES: [&str; 6] = [
+    "runtime.html",
+    "host_shims.js",
+    "fluxor-worker.js",
+    "browser_overlay_runtime.js",
+    "endpoint_runtime.js",
+    "browser_surface.css",
+];
+
 /// Every runtime a project publishes, as `(target, name, placement)`:
 /// its `[project].runtimes` binaries ([`runtime_entry`]); for fluxor, the
-/// CLI, and each board's kernel image ([`BOARD_KERNEL_FILES`] under
-/// `target/<board>/`) for every board in its target registry, so a
-/// consumer builds a firmware image — and runs a board's rig scenario —
-/// from what `fluxor sync` materialises, with no Fluxor checkout.
+/// CLI, the browser host files ([`WASM_HOST_FILES`]) beside each wasm
+/// kernel it declares, and each board's kernel image
+/// ([`BOARD_KERNEL_FILES`] under `target/<board>/`) for every board in its
+/// target registry, so a consumer builds a firmware image, runs a board's
+/// rig scenario and serves a browser page from what `fluxor sync`
+/// materialises, with no Fluxor checkout.
 fn runtimes_to_publish(
     pr: &Path,
     identity: &crate::project::ProjectIdentity,
@@ -911,6 +956,11 @@ fn runtimes_to_publish(
     let mut out = Vec::new();
     for entry in names {
         let (triple, name) = runtime_entry(&entry, &host)?;
+        if identity.name == "fluxor" && name == WASM_KERNEL {
+            for file in WASM_HOST_FILES {
+                out.push((triple.clone(), file.to_string(), RuntimePlacement::Release));
+            }
+        }
         out.push((triple, name, RuntimePlacement::Release));
     }
     if identity.name == "fluxor" {
@@ -927,6 +977,30 @@ fn runtimes_to_publish(
         }
     }
     Ok(out)
+}
+
+/// A browser host file publishes with the wasm kernel it sits beside, and
+/// only as the tree's bytes: the copy `tools/firmware.sh wasm` placed must
+/// be there and equal [`WASM_HOST_SOURCE`]`/<name>`. A kernel published
+/// without its host files, or beside a copy older than the tree, would give
+/// consumers an import surface the kernel was not built with.
+fn require_host_file_current(pr: &Path, built: &Path, name: &str) -> Result<()> {
+    let source = pr.join(WASM_HOST_SOURCE).join(name);
+    let tree = std::fs::read(&source)
+        .map_err(|e| Error::Config(format!("browser host file {}: {e}", source.display())))?;
+    match std::fs::read(built) {
+        Ok(bytes) if bytes == tree => Ok(()),
+        Ok(_) => Err(Error::Config(format!(
+            "{} is not the tree's {WASM_HOST_SOURCE}/{name} — run `make firmware TARGET=wasm` \
+             before publishing",
+            built.display()
+        ))),
+        Err(_) => Err(Error::Config(format!(
+            "the wasm kernel is built but {} is not beside it — run \
+             `make firmware TARGET=wasm` before publishing",
+            built.display()
+        ))),
+    }
 }
 
 /// Artefact names whose module manifest declares `[publish] withheld`,
@@ -1008,9 +1082,16 @@ fn modules_to_retire(
         {
             continue;
         }
-        // A module tag is `<target>/<name>:<ver>`. Source trees
-        // (`<project>/src/...`), runtimes (`<project>/run/...`) and the
-        // project index are not module artefacts and are left alone.
+        // Only module artefacts: stacks, source trees, runtimes and the
+        // project index each have their own owner in the publish.
+        if d.annotations
+            .get(crate::oci_store::ANN_KIND)
+            .map(String::as_str)
+            != Some("module")
+        {
+            continue;
+        }
+        // A module tag is `<target>/<name>:<ver>`.
         let Some((body, _ver)) = reference.rsplit_once(':') else {
             continue;
         };
@@ -1039,6 +1120,104 @@ fn modules_to_retire(
     Ok(stale)
 }
 
+/// Whether `s` reads as a target triple: an architecture the toolchains
+/// name, then at least two more fields (`aarch64-unknown-none`,
+/// `wasm32-unknown-unknown`). A runtime name's own dashes
+/// (`provider-net-...`) never start with an architecture.
+fn is_target_triple(s: &str) -> bool {
+    const ARCHES: [&str; 9] = [
+        "aarch64",
+        "x86_64",
+        "i686",
+        "arm",
+        "armv7",
+        "thumbv6m",
+        "thumbv7em",
+        "thumbv8m.main",
+        "wasm32",
+    ];
+    let mut fields = s.split('-');
+    fields
+        .next()
+        .is_some_and(|a| ARCHES.contains(&a) || a.starts_with("riscv"))
+        && fields.count() >= 2
+}
+
+/// The runtime tags this project no longer produces, each with the reason.
+///
+/// A runtime tag is `fluxor/run/<name>-<target>:<ver>`, filed under the
+/// publishing project. Two kinds leave: a board kernel image
+/// ([`BOARD_KERNEL_FILES`]) for a board the target registry no longer
+/// declares, and a release binary whose name `[project].runtimes` no longer
+/// lists. Without this a retired board's last image would stay in the
+/// project index at the epoch it was built with, and every consumer's
+/// `fluxor update` would pin it beside the current set. A release binary for
+/// another host triple is kept: this tree declares names, not the hosts the
+/// owner builds on. Matching only ever errs towards keeping a tag.
+fn runtimes_to_retire(
+    index: &crate::oci_store::ImageIndex,
+    project: &str,
+    runtimes: &[String],
+    expected: &[(String, String, crate::oci_store::RuntimePlacement)],
+) -> Vec<(String, &'static str)> {
+    // An empty expected set looks like a failed enumeration: retire nothing.
+    if expected.is_empty() {
+        return Vec::new();
+    }
+    let boards: std::collections::BTreeSet<&str> = expected
+        .iter()
+        .filter(|(_, name, _)| BOARD_KERNEL_FILES.contains(&name.as_str()))
+        .map(|(target, _, _)| target.as_str())
+        .collect();
+    let mut names: Vec<String> = runtimes
+        .iter()
+        .map(|e| {
+            e.rsplit_once('/')
+                .map_or(e.as_str(), |(_, n)| n)
+                .to_string()
+        })
+        .collect();
+    names.extend(expected.iter().map(|(_, n, _)| n.clone()));
+    let mut stale = Vec::new();
+    for d in &index.manifests {
+        let Some(reference) = d.annotations.get(crate::oci_store::ANN_REF_NAME) else {
+            continue;
+        };
+        if d.annotations
+            .get(crate::oci_store::ANN_PROJECT)
+            .map(String::as_str)
+            != Some(project)
+        {
+            continue;
+        }
+        let Some((body, _ver)) = reference.rsplit_once(':') else {
+            continue;
+        };
+        let Some(rest) = body.strip_prefix("fluxor/run/") else {
+            continue;
+        };
+        if let Some(board) = BOARD_KERNEL_FILES
+            .iter()
+            .find_map(|f| rest.strip_prefix(f).and_then(|r| r.strip_prefix('-')))
+        {
+            if !boards.contains(board) {
+                stale.push((reference.clone(), "board no longer declared"));
+            }
+            continue;
+        }
+        if !names.iter().any(|n| {
+            rest.strip_prefix(n.as_str())
+                .and_then(|r| r.strip_prefix('-'))
+                .is_some_and(is_target_triple)
+        }) {
+            stale.push((reference.clone(), "runtime no longer declared"));
+        }
+    }
+    stale.sort();
+    stale.dedup();
+    stale
+}
+
 /// Record a green `fluxor ci` run: the per-artifact input digests the
 /// gate just covered, written to `target/fluxor/.ci-green.toml`.
 pub fn write_ci_green_stamp(project_root: &Path) -> Result<PathBuf> {
@@ -1060,6 +1239,91 @@ pub fn write_ci_green_stamp(project_root: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A runtime tag for a board the registry no longer declares, or for a
+    /// runtime name the project no longer lists, retires with the publish;
+    /// a declared board's images, a release binary for another host triple
+    /// and another project's runtimes stay.
+    #[test]
+    fn runtimes_the_tree_no_longer_produces_retire() {
+        use super::runtimes_to_retire;
+        use crate::oci_store::{
+            Annotations, Descriptor, ImageIndex, RuntimePlacement, ANN_PROJECT, ANN_REF_NAME,
+            MT_OCI_INDEX, MT_OCI_MANIFEST,
+        };
+        let tag = |project: &str, r: &str| {
+            let mut a = Annotations::new();
+            a.insert(ANN_PROJECT.into(), project.into());
+            a.insert(ANN_REF_NAME.into(), r.into());
+            Descriptor {
+                media_type: MT_OCI_MANIFEST.into(),
+                digest: "sha256:00".into(),
+                size: 0,
+                annotations: a,
+            }
+        };
+        let index = ImageIndex {
+            schema_version: 2,
+            media_type: MT_OCI_INDEX.into(),
+            manifests: vec![
+                tag("fluxor", "fluxor/run/firmware.bin-pi5:0.0.1"),
+                tag("fluxor", "fluxor/run/firmware.elf-pi5:latest"),
+                tag("fluxor", "fluxor/run/firmware.bin-qemu-virt:0.0.1"),
+                tag("fluxor", "fluxor/run/firmware.elf-qemu-virt:latest"),
+                tag(
+                    "fluxor",
+                    "fluxor/run/fluxor-node-aarch64-unknown-none:0.0.1",
+                ),
+                tag("fluxor", "fluxor/run/fluxor-node-x86_64-unknown-none:0.0.1"),
+                tag("fluxor", "fluxor/run/fluxor-aarch64-unknown-none:0.0.1"),
+                tag(
+                    "fluxor",
+                    "fluxor/run/fluxor-provider-midi-aarch64-unknown-none:0.0.1",
+                ),
+                tag("fluxor", "aarch64/tls:0.0.1"),
+                tag("acorn", "fluxor/run/acorn-agent-aarch64-unknown-none:0.0.1"),
+            ],
+        };
+        let expected = vec![
+            (
+                "aarch64-unknown-none".to_string(),
+                "fluxor-node".to_string(),
+                RuntimePlacement::Release,
+            ),
+            (
+                "aarch64-unknown-none".to_string(),
+                "fluxor".to_string(),
+                RuntimePlacement::Release,
+            ),
+            (
+                "pi5".to_string(),
+                "firmware.elf".to_string(),
+                RuntimePlacement::Board,
+            ),
+            (
+                "pi5".to_string(),
+                "firmware.bin".to_string(),
+                RuntimePlacement::Board,
+            ),
+        ];
+        let runtimes = vec!["fluxor-node".to_string()];
+        let got: Vec<String> = runtimes_to_retire(&index, "fluxor", &runtimes, &expected)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "fluxor/run/firmware.bin-qemu-virt:0.0.1".to_string(),
+                "fluxor/run/firmware.elf-qemu-virt:latest".to_string(),
+                "fluxor/run/fluxor-provider-midi-aarch64-unknown-none:0.0.1".to_string(),
+            ]
+        );
+        assert!(
+            runtimes_to_retire(&index, "fluxor", &runtimes, &[]).is_empty(),
+            "an empty expected set retires nothing"
+        );
+    }
     use super::publish_project_to_store;
     use std::collections::BTreeMap;
 
@@ -1555,7 +1819,7 @@ mod tests {
 
     /// Fluxor publishes the three module crates as their own trees,
     /// unprefixed, `fluxor-contracts` = its `Cargo.toml` and `src/**`, and
-    /// `fluxor-catalog` = its `stacks/`, `targets/` and native-module
+    /// `fluxor-catalog` = its `stacks/`, `targets/` and host-provider
     /// manifests (`modules/platform/`) in one tree.
     #[test]
     fn fluxor_publishes_the_module_crates_contracts_and_catalog() {
@@ -1653,7 +1917,7 @@ mod tests {
     }
 
     /// A stack may inject a module its consumer supplies, but not one of
-    /// Fluxor's own whose manifest no consumer receives: a native module's
+    /// Fluxor's own whose manifest no consumer receives: a host-provider module's
     /// manifest outside `modules/platform/` is refused, naming the stack and
     /// the module; under `modules/platform/` it ships.
     #[test]
@@ -1696,6 +1960,54 @@ mod tests {
         assert_eq!(
             super::catalog_stack_refusals(pr).unwrap(),
             Vec::<String>::new()
+        );
+    }
+
+    /// Fluxor's runtime set carries every browser host file beside the wasm
+    /// kernel, at the path `fluxor sync` installs the kernel: one triple, one
+    /// release directory. A project that declares no wasm kernel carries none.
+    #[test]
+    fn the_wasm_kernel_publishes_with_its_browser_host_files() {
+        use super::{runtimes_to_publish, WASM_HOST_FILES, WASM_KERNEL};
+        use crate::oci_store::RuntimePlacement;
+        let scratch = tempfile::tempdir().unwrap();
+        let pr = scratch.path();
+        let set = |runtimes: &str| {
+            std::fs::write(
+                pr.join("fluxor.toml"),
+                format!(
+                    "[project]\nname = \"fluxor\"\nversion = \"0.0.1\"\nruntimes = {runtimes}\n"
+                ),
+            )
+            .unwrap();
+            let identity = crate::publish::require_project_identity(pr).unwrap();
+            runtimes_to_publish(pr, &identity).unwrap()
+        };
+        let with = set("[\"wasm32-unknown-unknown/fluxor.wasm\"]");
+        let kernel = with.iter().find(|(_, n, _)| n == WASM_KERNEL).unwrap();
+        let kernel_path = kernel.2.path(pr, &kernel.0, &kernel.1);
+        assert_eq!(
+            kernel_path,
+            pr.join("target/wasm32-unknown-unknown/release/fluxor.wasm")
+        );
+        for file in WASM_HOST_FILES {
+            let (target, name, placement) = with
+                .iter()
+                .find(|(_, n, _)| n == file)
+                .unwrap_or_else(|| panic!("{file} not published: {with:?}"));
+            assert_eq!(*placement, RuntimePlacement::Release, "{file}");
+            assert_eq!(
+                placement.path(pr, target, name),
+                kernel_path.with_file_name(file),
+                "{file} lands beside the kernel"
+            );
+        }
+        let without = set("[\"fluxor-node\"]");
+        assert!(
+            without
+                .iter()
+                .all(|(_, n, _)| !WASM_HOST_FILES.contains(&n.as_str())),
+            "{without:?}"
         );
     }
 

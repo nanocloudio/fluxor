@@ -55,13 +55,38 @@ impl CoreLock {
         {
             core::hint::spin_loop();
         }
+        self.count_taken();
+        true
+    }
+
+    /// Take the lock for `core` if no other core holds it: `Ok` as
+    /// [`Self::acquire`] answers, or `Err` with the holder's word (its core
+    /// plus one) and nothing taken, for a caller that notes the wait before
+    /// it spins in [`Self::acquire`].
+    #[inline]
+    pub fn try_acquire(&self, core: u32) -> Result<bool, u32> {
+        let me = core + 1;
+        match self
+            .holder
+            .compare_exchange(FREE, me, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => {
+                self.count_taken();
+                Ok(true)
+            }
+            Err(holder) if holder == me => Ok(false),
+            Err(holder) => Err(holder),
+        }
+    }
+
+    #[inline]
+    fn count_taken(&self) {
         // Only the holder writes the count, so a plain load and store keeps
         // it exact.
         self.taken.store(
             self.taken.load(Ordering::Relaxed).wrapping_add(1),
             Ordering::Relaxed,
         );
-        true
     }
 
     /// Release the lock. Called by the core whose [`Self::acquire`] returned

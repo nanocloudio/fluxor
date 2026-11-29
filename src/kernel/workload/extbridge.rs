@@ -1,7 +1,7 @@
 //! Bounded external-node bridge.
 //!
 //! The data path between a graph-resident proxy module and an external-hosted
-//! process (Linux OCI/`linux.oci` executor). The §6.8 contract this enforces:
+//! process (a process host's external executor). The §6.8 contract this enforces:
 //! every bridge is a **bounded queue with a declared overload policy** — it may
 //! reject or throttle the external producer, drop per policy, or mark the
 //! workload NotReady, but it may **never block `module_step` or grow without
@@ -152,18 +152,6 @@ impl<const CAP: usize> ExtBridge<CAP> {
 
     pub fn is_empty(&self) -> bool {
         self.len_bytes() == 0
-    }
-
-    /// Whether a frame carrying `payload` bytes would currently fit (frame
-    /// header included). A single-producer caller can consult this **before**
-    /// consuming bytes from an upstream source, so a would-be-rejected push
-    /// never forces it to drop already-read bytes. Sound for the SPSC producer:
-    /// between this check and the matching `push_frame`, `tail` can only advance
-    /// (the consumer popping), which only frees space — so a frame that fits
-    /// here still fits at push time.
-    pub fn has_room_for(&self, payload: usize) -> bool {
-        let need = HDR + payload;
-        need <= CAP && CAP - self.len_bytes() >= need
     }
 
     /// NotReady latch state (workload health aggregation reads this).

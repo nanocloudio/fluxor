@@ -224,6 +224,11 @@ fn rp_pic_barrier() {
 
 use crate::platform::rp::step_guard as step_guard_backend;
 
+/// In RAM, as `interrupt::measured` is: the interrupt-mode budget reads it
+/// on either side of a module's entry, and a flash fetch here would be
+/// counted against the module.
+#[inline(never)]
+#[link_section = ".data.ram_func.read_cycle_count"]
 fn rp_read_cycle_count() -> u32 {
     crate::platform::rp::counters::cycle_count()
 }
@@ -278,37 +283,23 @@ fn rp_seal_provenance() -> crate::kernel::sys::seal_provenance::SealProvenance {
     crate::kernel::sys::seal_provenance::SealProvenance::None
 }
 
-/// Fill a buffer with conditioned entropy.
+/// Fill a buffer from the kernel's random pool ([`rp_entropy`]), which
+/// RP2350's TRNG seeds on the first draw and RP2040's ring oscillator seeds
+/// in the background from boot.
 ///
-/// Delegates to [`rp_entropy`], which owns the source choice: RP2350's
-/// hardware TRNG with its health tests, or RP2040's ring oscillator paced as
-/// the datasheet requires. Either way the raw source is hashed before it
-/// reaches a caller.
-///
-/// **Fails closed.** A health-test failure or a source timeout returns an
-/// error rather than whatever bytes were collected. The alternative is worse
-/// than useless: output from a failed source still looks random to anyone not
-/// testing for it, so a silent fallback would hide exactly the condition the
-/// health test exists to surface.
-///
-/// Returns 0 on success, negative errno on failure — the
-/// [`Mem::csprng_fill`] contract. A byte count is not a success value
-/// here: callers test the result against 0, so returning `len` reads as a
-/// failure for every non-empty fill.
+/// Returns 0, `EAGAIN` while the pool is not yet seeded, or another negative
+/// errno when the source failed: the [`Mem::csprng_fill`] contract. **Fails
+/// closed**: on any error the buffer is zeroed, so a caller that ignores the
+/// return value finds no plausible-looking key material.
 ///
 /// [`Mem::csprng_fill`]: crate::kernel::sys::hal::Mem::csprng_fill
 /// [`rp_entropy`]: crate::platform::rp::entropy
 fn rp_csprng_fill(out: &mut [u8]) -> i32 {
-    match crate::platform::rp::entropy::fill_conditioned(out) {
-        Ok(()) => 0,
-        Err(e) => {
-            // Leave no usable bytes behind: a caller that ignores the return
-            // value must not find plausible-looking key material.
-            out.fill(0);
-            crate::error!("[entropy] refusing to produce key material: {e:?}");
-            crate::kernel::sys::errno::ERROR
-        }
+    let rc = crate::platform::rp::entropy::fill(out);
+    if rc != 0 {
+        out.fill(0);
     }
+    rc
 }
 
 /// Module protection: unprivileged gated modules behind the MPU gateway,
@@ -333,7 +324,8 @@ static GUARD: Guard = Guard {
     step_disarm: step_guard_backend::rp_step_guard_disarm,
     // The alarm forces the step out; there is nothing to check after it.
     step_post_check: || {},
-    step_defer: step_guard_backend::rp_step_guard_defer,
+    step_pause: step_guard_backend::rp_step_guard_pause,
+    step_resume: step_guard_backend::rp_step_guard_resume,
     timer_init: rp_module_timer_init,
     timer_start: rp_module_timer_start,
     timer_stop: rp_module_timer_stop,
@@ -341,6 +333,9 @@ static GUARD: Guard = Guard {
     timer_poll: || {},
 };
 
+/// In RAM: the clock every `MICROS` reads is reached through it, and a
+/// table in flash is one more cache line a module's step can evict.
+#[link_section = ".data.kernel_ro.hal_ops"]
 pub(super) static RP_HAL_OPS: HalOps = HalOps {
     irq: Irq {
         disable: rp_disable_interrupts,
@@ -400,4 +395,5 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
     smp: None,
     protection: Some(&PROTECTION),
     metal_device: None,
+    host_provider: None,
 };

@@ -39,47 +39,9 @@ fluxor-contracts = { path = "contracts", default-features = false }
 fluxor-abi = { path = "crates/fluxor-abi" }
 fluxor-sdk = { path = "crates/fluxor-sdk" }
 # The host lane: the rings and control socket between this runtime and a
-# host provider process (`host_lane`). Linux only.
+# host provider process. Linux only.
 fluxor-host-lane = { path = "hosts/linux/lane", optional = true }
 libc = { version = "0.2.186", optional = true }
-
-# ── host-window: linux_display interactive backend ─────────────────────
-# Pure-Rust window stack: winit owns the OS surface, softbuffer blits a
-# CPU framebuffer into it. Both gated behind the `host-window` feature
-# so the default `host-linux` build doesn't pull them in.
-winit = { version = "0.30.13", optional = true }
-softbuffer = { version = "0.4.8", optional = true }
-
-# ── host-playback: linux_audio interactive backend ─────────────────────
-# CPAL is the cross-platform audio dep — Linux uses ALSA under the
-# hood. Gated behind `host-playback` so file-mode capture builds stay
-# dep-free.
-cpal = { version = "0.15.3", optional = true }
-
-# ── host-gpu: linux_gpu native compute backend ─────────────────────────
-# wgpu on Vulkan, compute only. `default-features = false` drops every
-# backend but Vulkan and every shader front end but WGSL: the provider
-# advertises WGSL as its one program target, so compiling SPIR-V or GLSL
-# support in would be weight behind a door it keeps shut. `pollster`
-# blocks the dedicated GPU thread on wgpu's async calls — never the
-# cooperative step, which is the whole reason that thread exists.
-wgpu = { version = "26.0.1", default-features = false, features = ["vulkan", "wgsl"], optional = true }
-pollster = { version = "0.4.0", optional = true }
-
-# The trust contract's Linux provider. On Linux there is no OS verification
-# API to call -- `rustls-platform-verifier` itself falls back to webpki over
-# the system roots there -- so this IS the platform path, not a substitute
-# for it: full path building, name constraints, EKU and expiry, which is
-# precisely what `tls`'s own verifier does not do and why the contract
-# refuses to hand anchors back instead.
-rustls = { version = "0.23.40", default-features = false, features = ["std", "tls12", "ring"], optional = true }
-rustls-pki-types = { version = "1.14.1", optional = true }
-rustls-pemfile = { version = "2.2.0", optional = true }
-
-# ── host-image: host_image_codec (JPEG/PNG/BMP → RGB565) ───────────────
-# `image` brings every default decoder; trimmed to JPEG/PNG/BMP/GIF
-# below since fluxor's display sinks consume RGB565 from any of them.
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp", "gif"], optional = true }
 
 [features]
 default = ["chip-rp2350b"]
@@ -134,11 +96,7 @@ aarch64-metal = [
 
 # Linux hosted (aarch64 userspace). Uses std.
 # Loads real PIC .fmod modules and runs the same scheduler/graph model.
-host-linux = ["libc", "dep:fluxor-host-lane", "fluxor-contracts/alloc", "trust-system"]
-# The `trust` contract's Linux provider. Separable from host-linux so a build
-# that does not want the verifier's dependency tree can drop it and have
-# `trust = "system"` refuse at compose instead of at runtime.
-trust-system = ["rustls", "rustls-pki-types", "rustls-pemfile"]
+host-linux = ["libc", "dep:fluxor-host-lane", "fluxor-contracts/alloc"]
 
 # WASM target. Builds the kernel as a wasm32-unknown-unknown library.
 # A small bootstrap shim (browser, wasmtime, edge) provides the host
@@ -151,29 +109,6 @@ host-wasm = []
 # UEFI-booted bare metal (aarch64): the kernel entry the UEFI loader jumps
 # to, with the machine as the loader read it from the firmware.
 host-uefi = ["aarch64-metal", "smp"]
-
-# Optional `linux_display` backend: open a real window via winit and
-# blit each RGB565 frame through softbuffer. Off by default; file +
-# null modes always available.
-host-window = ["host-linux", "winit", "softbuffer"]
-
-# Optional `linux_audio` backend: stream PCM into the host audio
-# device via CPAL. Off by default; wav + raw + null capture always
-# available.
-host-playback = ["host-linux", "cpal"]
-
-# Native GPU compute provider (`linux_gpu`). Off by default: wgpu is a
-# large dependency, and a headless server build that never opens an
-# adapter should not carry it. Without the feature the module still
-# loads and still frames the protocol — it refuses every request with
-# a reason, which is a fact a graph can act on, rather than silently
-# accepting work nothing will run.
-host-gpu = ["host-linux", "wgpu", "pollster"]
-
-# Optional `host_image_codec` built-in: decode JPEG/PNG/BMP/GIF into
-# RGB565 frames, sized to a target width/height. Lets hosted graphs
-# feed real images into the display sink without a board codec.
-host-image = ["host-linux", "image"]
 
 [build-dependencies]
 # The domain-to-core map's rules, which the build script holds a target's
@@ -222,7 +157,7 @@ split-debuginfo = "unpacked"
 opt-level = 1
 
 [workspace]
-members = ["contracts", "crates/fluxor-abi", "crates/fluxor-launcher", "crates/fluxor-rt", "crates/fluxor-sdk", "crates/fluxor-uefi-loader", "hosts/linux/hsm", "hosts/linux/lane", "hosts/linux/net", "tools", "tools/rig-observers"]
+members = ["contracts", "crates/fluxor-abi", "crates/fluxor-launcher", "crates/fluxor-rt", "crates/fluxor-sdk", "crates/fluxor-uefi-loader", "hosts/linux/eth", "hosts/linux/evdev", "hosts/linux/gpu", "hosts/linux/hsm", "hosts/linux/lane", "hosts/linux/net", "hosts/linux/playback", "hosts/linux/terminal", "hosts/linux/window", "tools", "tools/rig-observers"]
 # `tests/harness` is a self-contained sub-workspace (its Cargo.toml
 # declares its own `[workspace]`) that depends on the crates above
 # via path. It is intentionally not a member here — host integration

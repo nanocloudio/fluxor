@@ -4011,46 +4011,42 @@ access = "read"
         validate_single_provider(&json!({}), &names(&["nvme", "fat32"]), &m, linux()).unwrap();
     }
 
-    /// A host lane serving a contract is its default provider, as a module
-    /// that declares it is: a Linux graph composing `ip` (which provides
-    /// `net_route` and `net_policy` on every target) and the host network
-    /// provider has two, and is refused naming both. Either alone composes.
+    /// A host-provider module serving a contract is its default provider, as
+    /// a module that declares it is: a graph composing two host-provider
+    /// modules that both serve `key_custody` has two, and is refused naming
+    /// both. Either alone composes, and so does one beside a module providing
+    /// other contracts.
     #[test]
-    fn a_host_lane_serving_a_contract_counts_as_its_provider() {
-        use crate::manifest::{ManifestParam, ManifestParamType};
-        let lane = Manifest {
-            builtin: true,
-            params: vec![ManifestParam {
-                tag: 14,
-                name: "serves".into(),
-                ptype: ManifestParamType::Str,
-                default_num: 0,
-                default_str: String::new(),
-                enum_values: Vec::new(),
-                range: None,
-                required: false,
-            }],
+    fn a_host_provider_serving_a_contract_counts_as_its_provider() {
+        let custody = |runtime: &str| Manifest {
+            host_provider: Some(crate::manifest::HostProvider {
+                runtime: runtime.into(),
+                serves: vec!["key_custody".into()],
+                channels: Vec::new(),
+                args: Vec::new(),
+                overload: "block".into(),
+                privileges: Vec::new(),
+            }),
             ..Manifest::default()
         };
         let mut m = HashMap::new();
         m.insert("ip".to_string(), prov(&["net_route", "net_policy"]));
-        m.insert("net".to_string(), lane);
-        let cfg = json!({"modules": [
-            {"name": "ip"},
-            {"name": "net", "serves": "net_route,net_policy"},
-        ]});
-        let e = validate_single_provider(&cfg, &names(&["ip", "net"]), &m, linux()).unwrap_err();
+        m.insert("hsm".to_string(), custody("fluxor-provider-hsm"));
+        m.insert("token".to_string(), custody("fluxor-provider-token"));
+        let cfg = json!({"modules": [{"name": "hsm"}, {"name": "token"}]});
+        let e =
+            validate_single_provider(&cfg, &names(&["hsm", "token"]), &m, linux()).unwrap_err();
         let s = format!("{e:?}");
-        assert!(s.contains("`ip`") && s.contains("`net`"), "names both: {s}");
+        assert!(s.contains("`hsm`") && s.contains("`token`"), "names both: {s}");
         assert!(s.contains("host provider"), "says why: {s}");
-        validate_single_provider(&cfg, &names(&["net"]), &m, linux()).expect("the lane alone");
-        validate_single_provider(&cfg, &names(&["ip"]), &m, linux()).expect("ip alone");
-        let other = json!({"modules": [{"name": "net", "serves": "key_custody"}]});
-        validate_single_provider(&other, &names(&["ip", "net"]), &m, linux())
-            .expect("a lane serving another contract");
+        validate_single_provider(&cfg, &names(&["hsm"]), &m, linux()).expect("hsm alone");
+        validate_single_provider(&cfg, &names(&["token"]), &m, linux()).expect("token alone");
+        let other = json!({"modules": [{"name": "ip"}, {"name": "hsm"}]});
+        validate_single_provider(&other, &names(&["ip", "hsm"]), &m, linux())
+            .expect("a host provider serving another contract");
     }
 
-    /// A built-in a host provider serves (`linux_net`) is the default
+    /// A module a host provider realises (`linux_net`) is the default
     /// provider of the contracts its manifest names only where no other
     /// module of the graph provides them: beside `ip` it serves its sockets
     /// alone, and the graph composes; two of it both serve them, and are
@@ -4058,10 +4054,13 @@ access = "read"
     #[test]
     fn a_host_provider_serves_only_what_no_other_module_provides() {
         let net = Manifest {
-            builtin: true,
             host_provider: Some(crate::manifest::HostProvider {
                 runtime: "fluxor-provider-net".into(),
                 serves: vec!["net_route".into(), "net_policy".into()],
+                channels: Vec::new(),
+                args: Vec::new(),
+                overload: "block".into(),
+                privileges: Vec::new(),
             }),
             ..Manifest::default()
         };
@@ -5503,7 +5502,7 @@ mod rate_class_resolution_tests {
     #[test]
     fn producer_rate_class_default_used_when_consumer_declares_none() {
         // An `http_ingress.net_out → linux_net.net_in` edge: the consumer
-        // (a fluxor native module) declares no default, so the producer's own
+        // (a host-provider module) declares no default, so the producer's own
         // `rate_class_default` is what applies.
         let from = with_default(port("NetProto"), fluxor_contracts::RateClass::Transaction);
         let to = port("NetProto"); // no rate_class_default — e.g. linux_net.net_in
@@ -5656,6 +5655,8 @@ mod capacity_envelope_tests {
 
     /// An entry is a reserve (a size, for a pool the config cannot derive),
     /// and a table pool's reserve may be zero where an arena's size may not.
+    /// `elastic_region` is a ceiling inside the state arena, and 0 declares
+    /// no elastic grants: it is carried as an entry of 0, not dropped.
     /// Whether the kernel can hold it is the boot plan's question
     /// (`boot_plan_tests`), not the envelope's.
     #[test]
@@ -5672,6 +5673,20 @@ mod capacity_envelope_tests {
         let cfg = json!({"capacity": {"buffer_arena": 0}});
         let err = build_capacity_envelope(&cfg, Some("linux")).expect_err("an empty arena");
         assert!(format!("{err:?}").contains("positive"));
+        for pool in ["state_arena", "code_region"] {
+            let cfg = json!({"capacity": {pool: 0}});
+            let err = build_capacity_envelope(&cfg, Some("pi5")).expect_err("an empty arena");
+            assert!(format!("{err:?}").contains("positive"), "{pool}: {err:?}");
+        }
+        let cfg = json!({"capacity": {"elastic_region": 0}});
+        let sec = build_capacity_envelope(&cfg, Some("pi5")).expect("no elastic grants");
+        assert_eq!(
+            sec,
+            [boot_config::PoolEntry {
+                pool: crate::capacity::pool_id("elastic_region").expect("pool"),
+                n: 0
+            }]
+        );
     }
 
     /// A pool the target's kernel has no table for — host-process sandboxes
@@ -6887,7 +6902,7 @@ mod asset_param_tests {
     }
 
     /// A PIC manifest's `[[params]]` marks asset params and states nothing
-    /// else; a native module's schema marks a `str` param.
+    /// else; a host-provider module's schema marks a `str` param.
     #[test]
     fn the_manifest_states_asset_params_in_their_place() {
         let bad = |body: &str| {
@@ -6900,17 +6915,19 @@ mod asset_param_tests {
             bad("[[params]]\nname = \"fonts\"\nasset = true\ntag = 7\ntype = \"str\"\n")
                 .contains("state nothing else")
         );
-        let native = "builtin = true\n[[params]]\nname = \"path\"\ntag = 10\ntype = \"str\"\nasset = true\n\n\
+        let served = "hardware_targets = [\"linux\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n[[params]]\nname = \"path\"\ntag = 10\ntype = \"str\"\nasset = true\n\n\
                       [[params]]\nname = \"rate\"\ntag = 11\ntype = \"u32\"\ndefault = 1\n";
-        let m = pic(native);
+        let m = pic(served);
         assert_eq!(m.asset_params, ["path"]);
         assert_eq!(m.params.len(), 2);
         assert!(bad(
-            "builtin = true\n[[params]]\nname = \"rate\"\ntag = 11\ntype = \"u32\"\nasset = true\n"
+            "hardware_targets = [\"linux\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n\
+             [[params]]\nname = \"rate\"\ntag = 11\ntype = \"u32\"\nasset = true\n"
         )
         .contains("marks a `str` param"));
         assert!(
-            bad("builtin = true\n[[params]]\nname = \"rate\"\ntag = 11\n")
+            bad("hardware_targets = [\"linux\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n\
+                 [[params]]\nname = \"rate\"\ntag = 11\n")
                 .contains("missing `type`")
         );
     }
@@ -7968,6 +7985,7 @@ mod config_decode_tests {
                 name_hash: 0x1111_1111,
                 domain: 0,
                 pre_pass: false,
+                host_provider: false,
                 step_deadline_us: 1500,
                 burst_us: 9000,
                 fault_policy: FaultPolicy::Tolerate,
@@ -9091,22 +9109,27 @@ mod boot_composition_tests {
             .collect()
     }
 
-    /// The `host_lane` params of the composed module at `i`, by tag.
-    fn lane_params(
-        g: &graph::ComposedGraph<'_>,
+    /// The host network module the lane tests compose.
+    const NET: &str = "linux_net";
+
+    /// The implementation record of the composed module at `i`, which a host
+    /// provider realises: the module is flagged so under its own type's name
+    /// hash `ty`, its params state none of its declared params, and its
+    /// record decodes.
+    fn provider_record<'a>(
+        g: &graph::ComposedGraph<'a>,
         i: usize,
-    ) -> std::collections::BTreeMap<u8, Vec<u8>> {
+        ty: &str,
+    ) -> fluxor_contracts::host_provider::Record<'a> {
         let m = g.modules().nth(i).expect("the module");
-        assert_eq!(
-            m.name_hash,
-            fnv1a_hash(b"host_lane"),
-            "built as a host lane"
-        );
-        let mut tags = std::collections::BTreeMap::new();
-        fluxor_contracts::params_tlv::walk_declared(m.params, |tag, v| {
-            tags.insert(tag, v.to_vec());
-        });
-        tags
+        assert!(m.host_provider, "flagged host-provider");
+        assert_eq!(m.name_hash, fnv1a_hash(ty.as_bytes()), "under its own name hash");
+        let mut declared = Vec::new();
+        fluxor_contracts::params_tlv::walk_declared(m.params, |tag, _| declared.push(tag));
+        assert!(declared.is_empty(), "no declared param reaches the kernel: {declared:?}");
+        let bytes = fluxor_contracts::host_provider::find_in_params(m.params)
+            .expect("its params carry the record");
+        fluxor_contracts::host_provider::decode(bytes).expect("the record decodes")
     }
 
     /// The lane end of a composed edge, `(key, target)`, if it has one.
@@ -9138,15 +9161,15 @@ mod boot_composition_tests {
         })
     }
 
-    /// `linux_net` is built as the `host_lane` that runs its host provider:
-    /// its one static pair address control, and every socket consumer a
-    /// lane of its own — keyed in wiring order, its events back to its
-    /// producer, no tee and no merge — reached by the `linux_net` lane
-    /// target, which serves them beside its workload lanes. The provider is
-    /// told the instance's sizes and the contracts it serves, and nothing of
-    /// lanes or pairs.
+    /// `linux_net` is realised by its host provider: its one channel address
+    /// control (the module's own `addr_ctl` and `addr_evt` ports), and every
+    /// socket consumer a lane of its own — keyed in wiring order, its events
+    /// back to its producer, no tee and no merge — reached by the `linux_net`
+    /// lane target, which serves them beside its workload lanes. The provider
+    /// is told the instance's sizes and the contracts it serves, and nothing
+    /// of lanes or channels.
     #[test]
-    fn linux_net_is_a_host_lane_and_each_producer_a_lane_of_its_own() {
+    fn linux_net_is_a_host_provider_and_each_producer_a_lane_of_its_own() {
         let config = json!({
             "modules": [
                 {"name": "linux_net", "max_conns": 200},
@@ -9165,7 +9188,7 @@ mod boot_composition_tests {
         let cfg = boot_config::decode(&blob).expect("decodes");
         let g = cfg.graph().composed();
         assert_eq!(g.modules().count(), 3, "no tee and no merge");
-        let target = fluxor_abi::wire::fnv1a32(b"linux_net");
+        let target = fluxor_abi::wire::fnv1a32(NET.as_bytes());
         let lane = |key| graph::Endpoint::Lane { key, target };
         let ends: Vec<(graph::Endpoint, graph::Endpoint)> =
             g.edges().map(|e| (e.from, e.to)).collect();
@@ -9179,18 +9202,35 @@ mod boot_composition_tests {
             ],
             "lane k for the k-th producer; each consumer reads its own lane"
         );
-        let t = lane_params(&g, 0);
-        let s = |tag: u8| String::from_utf8(t[&tag].clone()).unwrap();
-        assert_eq!(s(10), "fluxor-provider-net");
-        assert_eq!(s(11), "NetProto:tlv16:265", "the static pair is address control alone");
+        let t = provider_record(&g, 0, NET);
+        assert_eq!(t.runtime, "fluxor-provider-net");
+        let channels: Vec<_> = t.channels().collect();
         assert_eq!(
-            s(12),
-            "max_conns=200 write_buf_kib=128 listen_backlog=128 serves=net_route,net_policy"
+            channels,
+            vec![fluxor_contracts::host_provider::Channel {
+                entry: "NetProto:tlv16:265",
+                input: 1,
+                output: 1,
+            }],
+            "one channel, address control alone: the module's `addr_ctl` in, `addr_evt` out"
         );
-        assert_eq!(t[&13], vec![0], "a full lane holds its producer");
-        assert_eq!(s(14), "net_route,net_policy");
-        assert_eq!(s(15), "linux_net");
-        assert_eq!(t[&16], vec![32 + 2], "its workload lanes and the graph's two");
+        assert_eq!(
+            t.args,
+            "module_type=linux_net max_conns=200 write_buf_kib=128 listen_backlog=128 \
+             serves=net_route,net_policy",
+            "the module it realises first, then its params and the contracts it serves"
+        );
+        assert_eq!(
+            t.overload,
+            fluxor_contracts::host_provider::overload::BLOCK,
+            "a full lane holds its producer"
+        );
+        assert_eq!(
+            t.serves().collect::<Vec<_>>(),
+            ["net_route", "net_policy"]
+                .map(|c| fluxor_abi::registry::contract_id(c).expect("a registry contract"))
+        );
+        assert_eq!(t.lanes, 32 + 2, "its workload lanes and the graph's two");
     }
 
     /// Eight producers, and forty — far past what any static table carried
@@ -9214,7 +9254,7 @@ mod boot_composition_tests {
                     "{n}: lane {k}'s events to its producer"
                 );
             }
-            assert_eq!(lane_params(&g, 0)[&16], vec![(32 + n) as u8]);
+            assert_eq!(provider_record(&g, 0, NET).lanes, (32 + n) as u8);
         }
     }
 
@@ -9243,7 +9283,7 @@ mod boot_composition_tests {
         let blob = generate(&config).expect("generates");
         let cfg = boot_config::decode(&blob).expect("decodes");
         let g = cfg.graph().composed();
-        let target = fluxor_abi::wire::fnv1a32(b"linux_net");
+        let target = fluxor_abi::wire::fnv1a32(NET.as_bytes());
         let lane = graph::Endpoint::Lane { key: 0, target };
         let mut fans: Vec<u32> = g.modules().skip(4).map(|m| m.name_hash).collect();
         fans.sort_unstable();
@@ -9256,11 +9296,12 @@ mod boot_composition_tests {
             g.edges().all(|e| lane_of(&e).is_none_or(|(k, _)| k == 0)),
             "one lane"
         );
-        assert_eq!(lane_params(&g, 0)[&16], vec![33]);
+        assert_eq!(provider_record(&g, 0, NET).lanes, 33);
     }
 
     /// A consumer of `net_out` that produces into no lane of its own reads
-    /// the shared lane; address-control events leave the static pair.
+    /// the shared lane; address-control events leave the module's own
+    /// `addr_evt` port, which its provider's channel carries.
     #[test]
     fn a_consumer_of_no_lane_reads_the_shared_lane() {
         let config = json!({
@@ -9280,7 +9321,7 @@ mod boot_composition_tests {
         let blob = generate(&config).expect("generates");
         let cfg = boot_config::decode(&blob).expect("decodes");
         let g = cfg.graph().composed();
-        let target = fluxor_abi::wire::fnv1a32(b"linux_net");
+        let target = fluxor_abi::wire::fnv1a32(NET.as_bytes());
         let lane = graph::Endpoint::Lane { key: 0, target };
         assert_eq!(g.edges().filter(|e| e.from == lane).count(), 1, "the lane's events, teed");
         let static_out: Vec<u8> = g
@@ -9288,10 +9329,10 @@ mod boot_composition_tests {
             .filter(|e| e.from.new_index() == Some(0))
             .map(|e| e.from_port)
             .collect();
-        assert_eq!(static_out, vec![0], "the address events leave pair 0");
+        assert_eq!(static_out, vec![1], "the address events leave `addr_evt` (output 1)");
         assert!(
             g.edges().all(|e| e.to.new_index() != Some(0)),
-            "nothing reaches a static input pair"
+            "nothing reaches a carried input"
         );
     }
 
@@ -9381,50 +9422,19 @@ mod boot_composition_tests {
         assert!(generate(&config).is_ok(), "255 lanes are served");
     }
 
-    /// A static `host_lane` pair carries fixed-role channels alone: one that
-    /// states socket traffic is refused at build.
+    /// An image to run pins its host provider's binary in the module's
+    /// implementation record; a check composes it the same and pins nothing,
+    /// so no host starts its provider; a composition to run inside a check
+    /// pins again. A graph stating a pin is refused, by a check as by a run.
     #[test]
-    fn socket_traffic_on_a_static_pair_is_refused() {
-        let config = json!({
-            "modules": [{
-                "name": "carrier",
-                "type": "host_lane",
-                "runtime": "fluxor-provider-net",
-                "channels": "NetProto:tlv16:265;NetProto:tlv16:65538",
-            }],
-            "wiring": [],
-        });
-        let e = generate(&config).unwrap_err().to_string();
-        assert!(e.contains("socket traffic on its static pair 1"), "{e}");
-    }
-
-    /// A `host_lane` of an image to run pins its provider binary (tag 17); a
-    /// check composes it the same and pins nothing, so no runtime runs its
-    /// image; a composition to run inside a check pins again.
-    #[test]
-    fn a_check_composes_host_lanes_without_a_provider_pin() {
-        let config = json!({
-            "modules": [{
-                "name": "carrier",
-                "type": "host_lane",
-                "runtime": "fluxor-provider-net",
-                "channels": "NetProto:tlv16:265",
-            }],
-            "wiring": [],
-        });
+    fn a_check_composes_host_providers_without_a_provider_pin() {
+        let config = json!({"modules": [{"name": NET}], "wiring": []});
         let pin = |blob: Vec<u8>| {
             let cfg = boot_config::decode(&blob).expect("decodes");
-            let modules: Vec<_> = cfg.graph().composed().modules().collect();
-            let mut digest = None;
-            fluxor_contracts::params_tlv::walk_declared(modules[0].params, |tag, v| {
-                if tag == 17 {
-                    digest = Some(v.to_vec());
-                }
-            });
-            digest
+            provider_record(&cfg.graph().composed(), 0, NET).pin
         };
         let run = pin(generate(&config).expect("an image to run composes"));
-        assert_eq!(run.map(|d| d.len()), Some(64), "the run pins the provider");
+        assert!(run.is_some(), "the run pins the provider");
         let check = compose_as_check(|| generate(&config)).expect("a check composes");
         assert_eq!(pin(check), None, "a check pins nothing");
         let inner = compose_as_check(|| compose_to_run(|| generate(&config)))
@@ -9432,8 +9442,10 @@ mod boot_composition_tests {
         assert!(pin(inner).is_some(), "a run inside a check pins");
         let mut stated = config.clone();
         stated["modules"][0]["runtime_digest"] = json!("00");
+        let e = generate(&stated).unwrap_err().to_string();
+        assert!(e.contains("runtime_digest"), "a run refuses a stated pin: {e}");
         let e = compose_as_check(|| generate(&stated)).unwrap_err().to_string();
-        assert!(e.contains("states `runtime_digest`"), "a check refuses as a run does: {e}");
+        assert!(e.contains("runtime_digest"), "a check refuses as a run does: {e}");
     }
 
     /// A launch's image pins the provider beside the runtime that launch
@@ -9441,25 +9453,10 @@ mod boot_composition_tests {
     /// different pin on the next launch's image.
     #[test]
     fn a_launch_pins_the_provider_beside_the_runtime_it_runs() {
-        let config = json!({
-            "modules": [{
-                "name": "carrier",
-                "type": "host_lane",
-                "runtime": "fluxor-provider-net",
-                "channels": "NetProto:tlv16:265",
-            }],
-            "wiring": [],
-        });
+        let config = json!({"modules": [{"name": NET}], "wiring": []});
         let pin = |blob: Vec<u8>| {
             let cfg = boot_config::decode(&blob).expect("decodes");
-            let modules: Vec<_> = cfg.graph().composed().modules().collect();
-            let mut digest = None;
-            fluxor_contracts::params_tlv::walk_declared(modules[0].params, |tag, v| {
-                if tag == 17 {
-                    digest = Some(String::from_utf8(v.to_vec()).expect("hex"));
-                }
-            });
-            digest
+            provider_record(&cfg.graph().composed(), 0, NET).pin
         };
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("fluxor-linux");
@@ -9470,7 +9467,7 @@ mod boot_composition_tests {
             let image = compose_on_runtime(&runtime, || generate(&config)).expect("composes");
             assert_eq!(
                 pin(image),
-                Some(crate::hash::hex(&crate::crypto::sha256(bytes))),
+                Some(crate::crypto::sha256(bytes)),
                 "the pin is the provider beside the runtime the launch runs"
             );
         }
@@ -9480,6 +9477,305 @@ mod boot_composition_tests {
         .unwrap_err()
         .to_string();
         assert!(gone.contains("elsewhere/fluxor-provider-net"), "{gone}");
+    }
+
+    /// A project that consumes a host provider pins the one its
+    /// `fluxor.lock` names: the binary beside the runtime is held to the
+    /// lock's content address and its SHA-256 is the pin. A provider the
+    /// lock does not name, or a binary other than the lock's, refuses the
+    /// image.
+    #[test]
+    fn a_consumer_pins_the_provider_its_lock_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("fluxor.toml"),
+            "[project]\nname = \"consumer\"\nversion = \"0.0.1\"\n",
+        )
+        .unwrap();
+        let triple = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+        let runtime = root.join(format!("target/{triple}/release/fluxor-linux"));
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"runtime").unwrap();
+        let provider = runtime.with_file_name("fluxor-provider-window");
+        std::fs::write(&provider, b"the pinned provider").unwrap();
+        let hex = crate::hash::hex(&crate::crypto::sha256(b"the pinned provider"));
+        let content = crate::oci_store::sha256_hex_prefixed(format!("sha256:{hex}").as_bytes());
+        let lock = |content: &str| {
+            format!(
+                "[[artifact]]\nkind = \"runtime\"\nname = \"fluxor-provider-window\"\n\
+                 project = \"fluxor\"\ntarget = \"{triple}\"\ndigest = \"sha256:{}\"\n\
+                 reference = \"fluxor/run/fluxor-provider-window-{triple}:0.0.1\"\n\
+                 content = \"{content}\"\n",
+                "ab".repeat(32)
+            )
+        };
+        let pin = || {
+            for_target(Some("linux"), &self::root(), || {
+                compose_on_runtime(&runtime, || provider_pin("fluxor-provider-window", root))
+            })
+        };
+
+        // Not in the lock: refused, naming the lock.
+        let e = pin().unwrap_err().to_string();
+        assert!(e.contains("is not in") && e.contains("fluxor.lock"), "{e}");
+
+        // In the lock: the pin is the binary's SHA-256.
+        std::fs::write(root.join("fluxor.lock"), lock(&content)).unwrap();
+        assert_eq!(pin().unwrap().map(|p| crate::hash::hex(&p)), Some(hex.clone()));
+
+        // Another binary beside the runtime than the lock's: refused.
+        std::fs::write(&provider, b"a rebuilt provider").unwrap();
+        let e = pin().unwrap_err().to_string();
+        assert!(e.contains("is not the `fluxor-provider-window`"), "{e}");
+
+        // The lock's binary absent: refused, saying where it was looked for.
+        std::fs::remove_file(&provider).unwrap();
+        let e = pin().unwrap_err().to_string();
+        assert!(e.contains("fluxor sync") && e.contains("fluxor-provider-window"), "{e}");
+
+        // A graph that names no target pins nothing it could tell: refused.
+        let e = compose_on_runtime(&runtime, || provider_pin("fluxor-provider-window", root))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("names no target"), "{e}");
+
+        // A check pins nothing and reads no lock.
+        std::fs::remove_file(root.join("fluxor.lock")).unwrap();
+        assert_eq!(
+            compose_as_check(|| provider_pin("fluxor-provider-window", root)).unwrap(),
+            None
+        );
+    }
+
+    /// Realise one instance of a host-provider module of `manifest` with
+    /// params `tlv` on a target `(name, host_providers)`, composed as a check.
+    fn realize_one(
+        manifest: &str,
+        tlv: Vec<u8>,
+        target: (&str, bool),
+    ) -> Result<ModuleEntry> {
+        let root = root();
+        let r = crate::module_resolver::ModuleResolver::for_project(
+            &root,
+            crate::module_resolver::Abi::Module("aarch64".into()),
+            None,
+        )?;
+        let manifest = Manifest::from_toml_str_for_target(manifest, None)?;
+        let mut entries = vec![ModuleEntry {
+            name_hash: fnv1a_hash(b"probe_provider"),
+            id: 0,
+            domain: 0,
+            pre_pass: false,
+            host_provider: false,
+            budget: Default::default(),
+            params: tlv,
+        }];
+        let names = vec!["p".to_string()];
+        let types = vec!["probe_provider".to_string()];
+        let manifests = HashMap::from([("p".to_string(), manifest)]);
+        compose_as_check(|| {
+            realize_host_providers(&mut entries, &names, &types, &manifests, &[], &[], target, &r)
+        })?;
+        Ok(entries.remove(0))
+    }
+
+    const PROBE_PROVIDER: &str = "version = \"1.0.0\"\n[host_provider]\n\
+                                  runtime = \"fluxor-provider-probe\"\nargs = [\"path\"]\n\n\
+                                  [[params]]\nname = \"path\"\ntag = 10\ntype = \"str\"\n\
+                                  default = \"\"\n";
+
+    /// A realised instance keeps its own name hash, is flagged, and keeps the
+    /// kernel's reserved tags (protection level 0xF5 here) before the record;
+    /// its declared params reach its provider as words, never the kernel.
+    #[test]
+    fn a_realised_instance_keeps_its_reserved_tags_and_carries_its_record() {
+        // `path = "/x"` (tag 10) and a reserved level tag (0xF5).
+        let tlv = vec![0xFE, 0x01, 0, 0, 10, 2, b'/', b'x', 0xF5, 1, 2, 0xFF, 0x00];
+        let e = realize_one(PROBE_PROVIDER, tlv, ("host", true)).expect("realises");
+        assert!(e.host_provider);
+        assert_eq!(e.name_hash, fnv1a_hash(b"probe_provider"));
+        let mut basic = Vec::new();
+        let end = fluxor_contracts::params_tlv::terminator_at(&e.params, e.params.len())
+            .expect("a basic section");
+        let mut p = 4;
+        while p < end {
+            basic.push((e.params[p], e.params[p + 2..p + 2 + usize::from(e.params[p + 1])].to_vec()));
+            p += 2 + usize::from(e.params[p + 1]);
+        }
+        assert_eq!(basic, vec![(0xF5, vec![2])], "the reserved tag alone");
+        let record = fluxor_contracts::host_provider::decode(
+            fluxor_contracts::host_provider::find_in_params(&e.params).expect("the record"),
+        )
+        .expect("decodes");
+        assert_eq!(record.runtime, "fluxor-provider-probe");
+        assert_eq!(record.args, "module_type=probe_provider path=/x");
+        assert_eq!(record.pin, None, "a check pins nothing");
+    }
+
+    /// A target whose descriptor states no `host_providers` refuses a
+    /// host-provider module, naming the module and the target.
+    #[test]
+    fn a_target_without_host_providers_refuses_one() {
+        let tlv = vec![0xFE, 0x01, 0, 0, 0xFF, 0x00];
+        let e = realize_one(PROBE_PROVIDER, tlv, ("bare", false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("module 'p'") && e.contains("target `bare`") && e.contains("host_providers"),
+            "{e}"
+        );
+        // The hosted target states the fact (every composition above runs
+        // there); the others run none.
+        let loaded = |t: &str| crate::target::load_target(t, &root()).expect(t).host_providers;
+        for t in ["wasm", "bcm2712", "rp2350"] {
+            assert!(!loaded(t), "{t} runs none");
+        }
+    }
+
+    /// A param bound from the node's environment cannot reach a host
+    /// provider, whose argument is written at composition: refused.
+    #[test]
+    fn an_env_bound_param_of_a_host_provider_module_is_refused() {
+        let bind = fluxor_contracts::graph::env_bind::BIND_TAG;
+        let tlv = vec![0xFE, 0x01, 0, 0, bind, 2, 10, 0, 0xFF, 0x00];
+        let e = realize_one(PROBE_PROVIDER, tlv, ("host", true))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("module 'p'") && e.contains("${env:"), "{e}");
+    }
+
+    /// A param the provider's argument would state under a word the
+    /// composer or the runtime writes of its own is refused.
+    #[test]
+    fn a_provider_param_named_as_a_reserved_word_is_refused() {
+        for word in fluxor_contracts::provider_args::RESERVED {
+            let hp = crate::manifest::HostProvider {
+                runtime: "fluxor-provider-window".into(),
+                serves: Vec::new(),
+                channels: Vec::new(),
+                args: vec!["mode".into(), (*word).into()],
+                overload: "block".into(),
+                privileges: Vec::new(),
+            };
+            let e = check_provider_args("display", &hp).unwrap_err().to_string();
+            assert!(e.contains(&format!("names `{word}`")), "{e}");
+        }
+        let fine = crate::manifest::HostProvider {
+            runtime: "fluxor-provider-window".into(),
+            serves: Vec::new(),
+            channels: Vec::new(),
+            args: vec!["mode".into(), "path".into()],
+            overload: "block".into(),
+            privileges: Vec::new(),
+        };
+        assert!(check_provider_args("display", &fine).is_ok());
+    }
+
+    /// Runtimes are fluxor's alone: a project other than fluxor whose
+    /// `[project].runtimes` names a provider is still held to its lock, and
+    /// refused when the lock does not name it.
+    #[test]
+    fn a_sibling_naming_a_provider_runtime_is_still_held_to_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("fluxor.toml"),
+            "[project]\nname = \"truffle\"\nversion = \"0.0.1\"\n\
+             runtimes = [\"fluxor-provider-window\"]\n",
+        )
+        .unwrap();
+        let runtime = root.join("target/aarch64-unknown-linux-gnu/release/fluxor-linux");
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"runtime").unwrap();
+        std::fs::write(runtime.with_file_name("fluxor-provider-window"), b"its own build").unwrap();
+        let e = for_target(Some("linux"), &self::root(), || {
+            compose_on_runtime(&runtime, || provider_pin("fluxor-provider-window", root))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("is not in") && e.contains("fluxor.lock"), "{e}");
+    }
+
+    /// A display the stack places on Linux is realised by its host provider:
+    /// the module keeps its own name hash and its edges their own port
+    /// indices, its record carries the channel table its manifest names (each
+    /// channel with the port it carries), and the provider's argument is
+    /// written from its params and the ports the graph wired.
+    #[test]
+    fn a_display_is_realised_by_its_host_provider() {
+        use fluxor_contracts::host_provider::{Channel, NO_PORT};
+        let config = json!({
+            "target": "linux",
+            "modules": [
+                {"name": "source", "type": "draw_list_source", "width": 320, "height": 200},
+                {"name": "raster", "type": "draw_raster", "width": 320, "height": 200,
+                 "format": "rgb565", "band_bytes": 15360},
+                {"name": "traits", "type": "linux_surface_traits"},
+                {"name": "display", "type": "linux_display", "mode": "null",
+                 "width": 320, "height": 200},
+                {"name": "probe", "type": "surface_traits_probe"},
+            ],
+            "wiring": [
+                {"from": "source.draw", "to": "raster.draw"},
+                {"from": "raster.pixels", "to": "display.pixels"},
+                {"from": "display.traits", "to": "traits.display"},
+                {"from": "traits.events", "to": "probe.events"},
+            ],
+        });
+        let blob = compose_as_check(|| generate(&config)).expect("composes");
+        let cfg = boot_config::decode(&blob).expect("decodes");
+        let g = cfg.graph().composed();
+        let flagged: Vec<u32> = g
+            .modules()
+            .filter(|m| m.host_provider)
+            .map(|m| m.name_hash)
+            .collect();
+        let ty = |i: usize| config["modules"][i]["type"].as_str().unwrap();
+        assert_eq!(
+            flagged,
+            [ty(2), ty(3)].map(|t| fnv1a_hash(t.as_bytes())),
+            "the display and the surface's authority are both host-provider modules"
+        );
+        let t = provider_record(&g, 3, ty(3));
+        assert_eq!(t.runtime, "fluxor-provider-window");
+        assert_eq!(t.pin, None, "a check pins nothing");
+        let entry = |entry, input, output| Channel {
+            entry,
+            input,
+            output,
+        };
+        assert_eq!(
+            t.channels().collect::<Vec<_>>(),
+            vec![
+                entry("VideoRaster:bytes:262144", 0, NO_PORT),
+                entry("AccessibilityTree:bytes:65536", 1, NO_PORT),
+                entry("PointerEvents:bytes:16", NO_PORT, 0),
+                entry("KeyEvents:bytes:8", NO_PORT, 1),
+                entry("TextEvents:bytes:1036", NO_PORT, 2),
+                entry("SurfaceTraits:bytes:24", NO_PORT, 3),
+            ]
+        );
+        let edges: Vec<_> = g.edges().collect();
+        assert_eq!(
+            (edges[1].to, edges[1].to_port),
+            (graph::Endpoint::New(3), 0),
+            "into the display's own `pixels`"
+        );
+        assert_eq!(
+            (edges[2].from, edges[2].from_port),
+            (graph::Endpoint::New(3), 3),
+            "out of the display's own `traits`"
+        );
+        let args = fluxor_contracts::provider_args::parse(t.args).unwrap();
+        let arg = |k: &str| args.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(arg("module_type"), Some(ty(3)));
+        assert_eq!(arg("mode"), Some("null"));
+        assert_eq!(arg("width"), Some("320"));
+        assert_eq!(arg("height"), Some("200"));
+        assert_eq!(arg("wired"), Some("pixels,traits"));
+        assert_eq!(arg("serves"), None, "the display serves no contract");
+        assert_eq!(t.serves_count(), 0);
     }
 
     /// The node graph arrives composed: an output wired to two inputs gets a

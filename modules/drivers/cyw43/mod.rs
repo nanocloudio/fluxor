@@ -1,7 +1,9 @@
 //! CYW43 WiFi Driver PIC Module
 //!
 //! Hardware driver for the CYW43439 WiFi chip (Pico W).
-//! Implements gSPI communication as a sync state machine driven by `module_step()`.
+//! Implements gSPI communication as a state machine driven by `module_step()`:
+//! a step starts at most one bus transaction and collects it on a later
+//! step, so no step waits on the bus.
 //!
 //! # State Machine
 //!
@@ -134,6 +136,12 @@ pub struct Cyw43State {
 
     // Firmware upload tracking
     pub fw_offset: u32,
+    /// What the upload transaction in flight writes (`UPLOAD_*`).
+    pub upload_txn: u8,
+    /// The level the LED write in flight sets.
+    pub led_txn_val: u8,
+    /// Bytes of the image the upload data write in flight covers.
+    pub upload_len: u16,
 
     // SDPCM state
     pub sdpcm_seq: u8,
@@ -263,7 +271,19 @@ pub struct Cyw43State {
     pub bt_in_chan: i32,           // in[2]: HCI commands from host
     pub bt_out_chan: i32,          // out[4]: HCI events/data to host
     pub frame_pending_bt_rx: bool, // F3 read in progress
-    _pad7: [u8; 3],
+    /// The transaction in flight is a WiFi operation's ioctl.
+    pub op_txn: bool,
+    /// The transaction in flight is the LED state machine's.
+    pub led_txn: bool,
+    /// A running step has started or collected a transaction: it does
+    /// nothing more on the bus (`step_running`).
+    pub bus_used: bool,
+    /// A status read announced a frame, read on a later step.
+    pub rx_read_due: bool,
+    /// `last_status` was read since the last F2 write: a frame may go on
+    /// what it says.
+    pub status_fresh: bool,
+    _pad8: [u8; 2],
 
     // Ioctl response tracking
     pub pending_ioctl_id: u16,     // CDC id of last sent ioctl
@@ -340,19 +360,14 @@ const LED_OP_INIT_OUT: u8 = 4; // Clear GPIO_OUTPUT bit 0 (LED off)
 const LED_OP_SEND_WINDOW: u8 = 5; // Set backplane window (if needed)
 const LED_OP_SEND_WRITE: u8 = 6; // Write GPIO_OUTPUT bit 0
 
-/// Most backplane chunks uploaded per `module_step` call during firmware
-/// load. Each chunk is a synchronous 64-byte gSPI backplane write preceded
-/// by a window set.
-const FW_CHUNKS_PER_STEP: u32 = 8;
-
-/// Microseconds of a step the firmware and NVRAM uploads spend before they
-/// yield, a quarter of the default step deadline. A chunk's cost is not a
-/// constant: on an XIP part it depends on what the instruction cache holds
-/// while the firmware streams out of the same flash (on RP2040 the same
-/// eight chunks take ~0.7 ms in one kernel layout and past 2 ms in another),
-/// so a count alone does not bound the step. The upload stops at whichever
-/// comes first, after at least one chunk.
-const UPLOAD_STEP_BUDGET_US: u64 = 500;
+// What the upload transaction in flight writes. An upload runs one
+// transaction a step: the one in flight is collected, then the next is
+// started, so no step waits on the bus.
+const UPLOAD_IDLE: u8 = 0;
+/// The backplane window register, ahead of data outside the current window.
+const UPLOAD_WINDOW: u8 = 1;
+/// A chunk of the image (at most `FW_CHUNK_SIZE`, the backplane's block).
+const UPLOAD_DATA: u8 = 2;
 
 // ============================================================================
 // Module API
@@ -1588,36 +1603,72 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
     }
 }
 
-/// Upload firmware into the chip's ATCM RAM.
+/// Collect the upload transaction in flight. `Ok(true)` when a data write
+/// completed (its `upload_len` bytes are on the chip), `Ok(false)` when
+/// nothing completed this step or a window write did, `Err` on a bus error.
+unsafe fn upload_collect(s: &mut Cyw43State) -> Result<bool, ()> {
+    if s.upload_txn == UPLOAD_IDLE {
+        return Ok(false);
+    }
+    let r = gspi::txn_poll(s);
+    if r == 0 {
+        return Ok(false);
+    }
+    let was = s.upload_txn;
+    s.upload_txn = UPLOAD_IDLE;
+    if r < 0 {
+        return Err(());
+    }
+    if was == UPLOAD_WINDOW {
+        gspi::bp_window_done(s);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Start the next upload transaction for `len` bytes (one chunk) at
+/// backplane `addr`: the window register first when `addr` lies outside the
+/// current window, else the data, recorded as covering `advance` bytes of
+/// the image.
+unsafe fn upload_start(
+    s: &mut Cyw43State,
+    addr: u32,
+    data: *const u8,
+    len: usize,
+    advance: u16,
+) -> Result<(), ()> {
+    let r = gspi::bp_set_window(s, addr);
+    if r < 0 {
+        return Err(());
+    }
+    if r > 0 {
+        s.upload_txn = UPLOAD_WINDOW;
+        return Ok(());
+    }
+    if gspi::bp_write_block_start(s, addr, data, len) < 0 {
+        return Err(());
+    }
+    s.upload_txn = UPLOAD_DATA;
+    s.upload_len = advance;
+    Ok(())
+}
+
+/// Upload firmware into the chip's ATCM RAM, one 64-byte backplane write
+/// (or window change) a step.
 unsafe fn step_load_fw(s: &mut Cyw43State) -> StepReturn {
     let fw = FIRMWARE;
     let fw_len = fw.len() as u32;
 
-    // Upload FW_CHUNKS_PER_STEP chunks per step() call, yielding to the
-    // scheduler between batches. This prevents the ~180ms blocking stall
-    // that would starve all other modules during firmware upload.
-    let sys = &*s.syscalls;
-    let t0 = dev_micros(sys);
-    let mut chunks_done = 0u32;
-    while s.fw_offset < fw_len
-        && chunks_done < FW_CHUNKS_PER_STEP
-        && (chunks_done == 0 || dev_micros(sys).wrapping_sub(t0) < UPLOAD_STEP_BUDGET_US)
-    {
-        let addr = ATCM_RAM_BASE + s.fw_offset;
-        let remaining = fw_len - s.fw_offset;
-        let chunk = if remaining > FW_CHUNK_SIZE as u32 {
-            FW_CHUNK_SIZE
-        } else {
-            remaining as usize
-        };
-        let fw_ptr = fw.as_ptr().add(s.fw_offset as usize);
-        let r = gspi::bp_write_block_sync(s, addr, fw_ptr, chunk);
-        if r < 0 {
+    match upload_collect(s) {
+        Err(()) => {
             s.phase = Cyw43Phase::Error;
             return StepReturn::error(-1);
         }
-        s.fw_offset += chunk as u32;
-        chunks_done += 1;
+        Ok(true) => s.fw_offset += s.upload_len as u32,
+        Ok(false) => {}
+    }
+    if s.upload_txn != UPLOAD_IDLE {
+        return StepReturn::Continue;
     }
 
     if s.fw_offset >= fw_len {
@@ -1625,74 +1676,84 @@ unsafe fn step_load_fw(s: &mut Cyw43State) -> StepReturn {
         s.phase = Cyw43Phase::LoadNvram;
         s.substep = 0;
         s.fw_offset = 0;
+        return StepReturn::Continue;
+    }
+
+    let remaining = fw_len - s.fw_offset;
+    let chunk = if remaining > FW_CHUNK_SIZE as u32 {
+        FW_CHUNK_SIZE
+    } else {
+        remaining as usize
+    };
+    let addr = ATCM_RAM_BASE + s.fw_offset;
+    let fw_ptr = fw.as_ptr().add(s.fw_offset as usize);
+    if upload_start(s, addr, fw_ptr, chunk, chunk as u16).is_err() {
+        s.phase = Cyw43Phase::Error;
+        return StepReturn::error(-1);
     }
     StepReturn::Continue
 }
 
-/// Upload NVRAM to the end of chip RAM and write its length magic word.
-/// Same loop-optimized state machine as step_load_fw.
+/// Upload NVRAM to the end of chip RAM, then write its length magic word,
+/// one backplane transaction a step like `step_load_fw`.
+///
+/// substep 0 uploads the image, substep 1 writes the magic word.
 unsafe fn step_load_nvram(s: &mut Cyw43State) -> StepReturn {
     let nvram = NVRAM;
     let nvram_len_aligned = ((nvram.len() + 3) & !3) as u32;
     let nvram_base_addr = ATCM_RAM_BASE + CHIP_RAM_SIZE - 4 - nvram_len_aligned;
+    let magic_addr = ATCM_RAM_BASE + CHIP_RAM_SIZE - 4;
 
-    // Upload NVRAM data chunks (chunked like FW upload for consistency)
-    let sys = &*s.syscalls;
-    let t0 = dev_micros(sys);
-    let mut chunks_done = 0u32;
-    while s.fw_offset < nvram_len_aligned
-        && chunks_done < FW_CHUNKS_PER_STEP
-        && (chunks_done == 0 || dev_micros(sys).wrapping_sub(t0) < UPLOAD_STEP_BUDGET_US)
-    {
-        let addr = nvram_base_addr + s.fw_offset;
-        let remaining = nvram_len_aligned - s.fw_offset;
-        let chunk = if remaining > FW_CHUNK_SIZE as u32 {
-            FW_CHUNK_SIZE
-        } else {
-            remaining as usize
-        };
-        let actual_chunk = chunk.min(nvram.len().saturating_sub(s.fw_offset as usize));
-        let r = if actual_chunk > 0 {
-            let nvram_ptr = nvram.as_ptr().add(s.fw_offset as usize);
-            gspi::bp_write_block_sync(s, addr, nvram_ptr, actual_chunk)
-        } else {
-            let zeros = [0u8; 4];
-            gspi::bp_write_block_sync(s, addr, zeros.as_ptr(), chunk)
-        };
-        if r < 0 {
+    let mut wrote = match upload_collect(s) {
+        Err(()) => {
             s.phase = Cyw43Phase::Error;
             return StepReturn::error(-1);
         }
-        s.fw_offset += chunk as u32;
-        chunks_done += 1;
+        Ok(w) => w,
+    };
+    if s.upload_txn != UPLOAD_IDLE {
+        return StepReturn::Continue;
     }
 
-    if s.fw_offset < nvram_len_aligned {
-        return StepReturn::Continue; // More chunks to upload next step
+    if s.substep == 0 {
+        if wrote {
+            s.fw_offset += s.upload_len as u32;
+        }
+        if s.fw_offset < nvram_len_aligned {
+            // The aligned tail past the image is the zero padding
+            // `txn_write` adds to the last chunk.
+            let remaining = nvram_len_aligned - s.fw_offset;
+            let chunk = if remaining > FW_CHUNK_SIZE as u32 {
+                FW_CHUNK_SIZE
+            } else {
+                remaining as usize
+            };
+            let actual = chunk.min(nvram.len().saturating_sub(s.fw_offset as usize));
+            let addr = nvram_base_addr + s.fw_offset;
+            let ptr = nvram.as_ptr().add(s.fw_offset as usize);
+            if upload_start(s, addr, ptr, actual, chunk as u16).is_err() {
+                s.phase = Cyw43Phase::Error;
+                return StepReturn::error(-1);
+            }
+            return StepReturn::Continue;
+        }
+        s.substep = 1;
+        wrote = false;
     }
 
-    // Write NVRAM length magic word (sync)
-    let magic_addr = ATCM_RAM_BASE + CHIP_RAM_SIZE - 4;
+    if wrote {
+        log_info(s, b"[cyw43] nvram done, wait ready");
+        s.phase = Cyw43Phase::WaitReady;
+        s.substep = 0;
+        s.fw_offset = 0;
+        return StepReturn::Continue;
+    }
     let nvram_len_words = nvram_len_aligned / 4;
-    let magic = (!nvram_len_words << 16) | nvram_len_words;
-
-    let r = gspi::bp_set_window_sync(s, magic_addr);
-    if r < 0 {
+    let magic = ((!nvram_len_words << 16) | nvram_len_words).to_le_bytes();
+    if upload_start(s, magic_addr, magic.as_ptr(), magic.len(), 0).is_err() {
         s.phase = Cyw43Phase::Error;
         return StepReturn::error(-1);
     }
-
-    let magic_data = magic.to_le_bytes();
-    let r = gspi::txn_write_sync(s, FUNC_BACKPLANE, magic_addr & BP_WIN_MASK, &magic_data);
-    if r < 0 {
-        s.phase = Cyw43Phase::Error;
-        return StepReturn::error(-1);
-    }
-
-    log_info(s, b"[cyw43] nvram done, wait ready");
-    s.phase = Cyw43Phase::WaitReady;
-    s.substep = 0;
-    s.fw_offset = 0;
     StepReturn::Continue
 }
 
@@ -2807,107 +2868,114 @@ unsafe fn step_register_netif(s: &mut Cyw43State) -> StepReturn {
 /// matching on the CDC id field is what concurrent ioctls would require.
 /// Poll chip status, start F2/F3 reads, handle read completions.
 unsafe fn step_rx(s: &mut Cyw43State) {
-    // Poll chip status for incoming frames (only when no txn in progress)
-    // A transaction nobody is waiting for — started by a path that assumed
-    // it would finish inside the start — would otherwise hold the bus for
-    // ever: nothing polls it, so it never completes, so nothing else can
-    // start. Finish it here and discard the result; the caller that
-    // abandoned it has already moved on.
-    if s.txn_step == gspi::TxnStep::WaitPio && !s.frame_pending_rx && s.substep == 0 {
-        let r = gspi::txn_poll(s);
-        if r == 0 {
+    // ── Collect: the receive path's transaction in flight ──
+    if s.txn_step == gspi::TxnStep::WaitPio && !s.bus_used {
+        if s.frame_pending_rx {
+            // The status read: what it says is acted on at a later step.
+            let r = gspi::txn_poll(s);
+            if r > 0 {
+                s.frame_pending_rx = false;
+                s.last_status = gspi::rxn_u32(s);
+                s.rx_read_due = true;
+                s.status_fresh = true;
+            } else if r < 0 {
+                s.frame_pending_rx = false;
+            }
+        } else if s.substep == 10 {
+            // An F2 (WiFi) frame read.
+            let r = gspi::txn_poll(s);
+            if r > 0 {
+                s.substep = 0;
+                process_rx_frame(s);
+            } else if r < 0 {
+                s.substep = 0;
+            }
+        } else if s.substep == 11 {
+            // An F3 (BT) frame read: stub, discarded.
+            if gspi::txn_poll(s) != 0 {
+                s.substep = 0;
+            }
+        } else if !(s.frame_pending_tx || s.op_txn || s.led_txn) {
+            // A transaction nobody is waiting for would otherwise hold the
+            // bus for ever: nothing polls it, so it never completes, so
+            // nothing else can start. Finish it here and discard the
+            // result. One whose starter collects it itself (TX, a WiFi
+            // op's ioctl, the LED) is left to it.
+            if gspi::txn_poll(s) > 0 {
+                s.orphan_txns = s.orphan_txns.wrapping_add(1);
+            }
+        }
+    }
+
+    // ── Start: on a bus this step has not used yet ──
+    if s.txn_step != gspi::TxnStep::Idle || s.bus_used || s.frame_pending_rx || s.substep != 0 {
+        return;
+    }
+    if s.rx_read_due {
+        // The status just read announced a frame: read it.
+        s.rx_read_due = false;
+        let status = s.last_status;
+        let f2_avail = status & STATUS_F2_PKT_AVAILABLE != 0;
+        let f3_avail = status & STATUS_F3_PKT_AVAILABLE != 0;
+        // Round-robin: even turns → F2 first, odd → F3 first
+        let try_f2_first = s.poll_turn & 1 == 0;
+        let mut started = false;
+        if try_f2_first {
+            if f2_avail {
+                started = try_start_f2_read(s, status);
+            }
+            if f3_avail && !started {
+                started = try_start_f3_read(s, status);
+            }
+        } else {
+            if f3_avail {
+                started = try_start_f3_read(s, status);
+            }
+            if f2_avail && !started {
+                started = try_start_f2_read(s, status);
+            }
+        }
+        if started {
+            s.poll_turn = s.poll_turn.wrapping_add(1);
             return;
         }
-        if r > 0 {
-            s.orphan_txns = s.orphan_txns.wrapping_add(1);
-        }
     }
-    if s.txn_step == gspi::TxnStep::Idle && !s.frame_pending_rx && s.substep == 0 {
-        // The chip raises its data line between transfers when it has a
-        // packet for us (`REG_BUS_INTERRUPT_ENABLE`, set during bring-up).
-        // With the line low, no packet known to be waiting, and nothing of
-        // ours to send, the status register has nothing to say, and reading
-        // it is a full bus transaction — four provider calls and a DMA
-        // round trip — spent on every idle step.
-        let idle_line = !s.tx_waiting
-            && s.last_status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE) == 0
-            && {
-                let sys = &*s.syscalls;
-                (sys.provider_call)(
-                    s.pio_handle,
-                    dev_pio::CMD_LEVEL,
-                    core::ptr::null_mut(),
-                    0,
-                    core::ptr::null_mut(),
-                    0,
-                ) == 0
-            };
-        if !idle_line {
-            let r = gspi::bus_read32_start(s, REG_BUS_STATUS);
-            if r >= 0 {
-                s.frame_pending_rx = true;
-            } else {
-                s.status_start_fail = s.status_start_fail.wrapping_add(1);
-                s.status_start_rc = r;
-            }
-        }
+    // A frame waiting to go, on a fresh status that takes it: the bus is
+    // the TX path's this step (`step_tx`).
+    let tx_ready = s.wifi_active
+        && s.tx_waiting
+        && s.status_fresh
+        && !s.frame_pending_tx
+        && s.last_status & STATUS_F2_RX_READY != 0
+        && s.last_status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE) == 0;
+    if tx_ready {
+        return;
     }
-
-    // Check for status read completion — start F2 or F3 read
-    if s.frame_pending_rx {
-        let r = gspi::txn_poll(s);
-        if r > 0 {
-            s.frame_pending_rx = false;
-            let status = gspi::rxn_u32(s);
-            s.last_status = status;
-
-            let f2_avail = status & STATUS_F2_PKT_AVAILABLE != 0;
-            let f3_avail = status & STATUS_F3_PKT_AVAILABLE != 0;
-
-            // Round-robin: even turns → F2 first, odd → F3 first
-            let try_f2_first = s.poll_turn & 1 == 0;
-            let mut started = false;
-
-            if try_f2_first {
-                if f2_avail && !started {
-                    started = try_start_f2_read(s, status);
-                }
-                if f3_avail && !started {
-                    started = try_start_f3_read(s, status);
-                }
-            } else {
-                if f3_avail && !started {
-                    started = try_start_f3_read(s, status);
-                }
-                if f2_avail && !started {
-                    started = try_start_f2_read(s, status);
-                }
-            }
-
-            if started {
-                s.poll_turn = s.poll_turn.wrapping_add(1);
-            }
-        } else if r < 0 {
-            s.frame_pending_rx = false;
-        }
-    }
-
-    // Handle F2 (WiFi) frame read completion
-    if s.substep == 10 {
-        let r = gspi::txn_poll(s);
-        if r > 0 {
-            s.substep = 0;
-            process_rx_frame(s);
-        } else if r < 0 {
-            s.substep = 0;
-        }
-    }
-
-    // Handle F3 (BT) frame read completion — stub: log and discard
-    if s.substep == 11 {
-        let r = gspi::txn_poll(s);
-        if r != 0 {
-            s.substep = 0;
+    // The chip raises its data line between transfers when it has a
+    // packet for us (`REG_BUS_INTERRUPT_ENABLE`, set during bring-up).
+    // With the line low, no packet known to be waiting, and nothing of
+    // ours to send, the status register has nothing to say, and reading
+    // it is a full bus transaction spent on every idle step.
+    let idle_line = !s.tx_waiting
+        && s.last_status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE) == 0
+        && {
+            let sys = &*s.syscalls;
+            (sys.provider_call)(
+                s.pio_handle,
+                dev_pio::CMD_LEVEL,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+            ) == 0
+        };
+    if !idle_line {
+        let r = gspi::bus_read32_start(s, REG_BUS_STATUS);
+        if r >= 0 {
+            s.frame_pending_rx = true;
+        } else {
+            s.status_start_fail = s.status_start_fail.wrapping_add(1);
+            s.status_start_rc = r;
         }
     }
 }
@@ -2931,6 +2999,26 @@ unsafe fn step_wifi_ops(s: &mut Cyw43State) {
         }
     }
 
+    // An op's ioctl in flight is collected here; the op's next ioctl waits
+    // for a later step, so `step_rx` gets the idle bus first, as it would
+    // between any two ioctls.
+    if s.op_txn {
+        if s.bus_used {
+            return;
+        }
+        let r = gspi::txn_poll(s);
+        if r == 0 {
+            return;
+        }
+        s.op_txn = false;
+        if r < 0 && s.pending_wifi_op != wifi_ops::WifiOp::None {
+            log_error(s, b"[cyw43] wifi op fail");
+            s.pending_wifi_op = wifi_ops::WifiOp::None;
+            s.wifi_substep = 0;
+        }
+        return;
+    }
+
     // Drive pending WiFi operation
     // An op runs only on an idle bus. `step_rx` may have a status read in
     // flight from this very step, and an op's first ioctl would be refused
@@ -2949,13 +3037,21 @@ unsafe fn step_wifi_ops(s: &mut Cyw43State) {
         s.delay_start = 0;
         log_info(s, b"[cyw43] comeback: link up, wait over");
     }
-    if s.pending_wifi_op != wifi_ops::WifiOp::None && s.txn_step == gspi::TxnStep::Idle {
+    if s.pending_wifi_op != wifi_ops::WifiOp::None
+        && s.txn_step == gspi::TxnStep::Idle
+        && !s.bus_used
+    {
         let result = match s.pending_wifi_op {
             wifi_ops::WifiOp::Connect => wifi_ops::step_connect(s),
             wifi_ops::WifiOp::Disconnect => wifi_ops::step_disconnect(s),
             wifi_ops::WifiOp::Scan => wifi_ops::step_scan(s),
             _ => 1,
         };
+        // The bus was idle, so a transaction in flight now is the op's
+        // ioctl, collected above on a later step.
+        if s.txn_step == gspi::TxnStep::WaitPio {
+            s.op_txn = true;
+        }
 
         let completed_op = s.pending_wifi_op;
         if result > 0 {
@@ -2997,6 +3093,8 @@ unsafe fn step_tx(s: &mut Cyw43State) {
 
     // TX fairness: defer TX when F2/F3 RX packets are pending.
     let gate_open = s.txn_step == gspi::TxnStep::Idle
+        && !s.bus_used
+        && s.status_fresh
         && !s.frame_pending_tx
         && s.substep == 0
         && (s.last_status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE)) == 0;
@@ -3057,6 +3155,7 @@ unsafe fn step_tx(s: &mut Cyw43State) {
                 let r = gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total);
                 if r >= 0 {
                     s.frame_pending_tx = true;
+                    s.status_fresh = false;
                     s.tx_write_ok = s.tx_write_ok.wrapping_add(1);
                 } else {
                     s.tx_write_fail = s.tx_write_fail.wrapping_add(1);
@@ -3065,8 +3164,8 @@ unsafe fn step_tx(s: &mut Cyw43State) {
         }
     }
 
-    // Check TX completion
-    if s.frame_pending_tx {
+    // Check TX completion, on a later step than the start
+    if s.frame_pending_tx && !s.bus_used {
         let r = gspi::txn_poll(s);
         if r != 0 {
             s.frame_pending_tx = false;
@@ -3082,98 +3181,102 @@ unsafe fn step_tx(s: &mut Cyw43State) {
 /// Only issue gSPI transactions when the physical LED state needs to change.
 /// Default period = 20 steps = 50Hz at 1ms step rate (above flicker threshold).
 unsafe fn step_led(s: &mut Cyw43State) {
-    if s.led_chan < 0 || s.substep != 0 {
+    if s.led_chan < 0 {
         return;
     }
 
-    // --- gSPI state machine for LED GPIO control ---
+    // --- The LED transaction in flight: collected, then the op advances ---
+    if s.led_txn && !s.bus_used {
+        let r = gspi::txn_poll(s);
+        if r != 0 {
+            s.led_txn = false;
+            s.led_op = if r < 0 {
+                LED_OP_IDLE
+            } else {
+                match s.led_op {
+                    LED_OP_INIT_WINDOW => {
+                        gspi::bp_window_done(s);
+                        LED_OP_INIT_CONTROL
+                    }
+                    LED_OP_INIT_CONTROL => LED_OP_INIT_OUTEN,
+                    LED_OP_INIT_OUTEN => LED_OP_INIT_OUT,
+                    LED_OP_INIT_OUT => {
+                        s.led_gpio_ready = true;
+                        s.led_state = 0;
+                        s.led_pwm_counter = 0;
+                        if s.led_pwm_period == 0 {
+                            s.led_pwm_period = 20;
+                        }
+                        log_info(s, b"[cyw43] led bp ready");
+                        LED_OP_IDLE
+                    }
+                    LED_OP_SEND_WINDOW => {
+                        gspi::bp_window_done(s);
+                        LED_OP_SEND_WRITE
+                    }
+                    LED_OP_SEND_WRITE => {
+                        s.led_state = s.led_txn_val;
+                        LED_OP_IDLE
+                    }
+                    _ => LED_OP_IDLE,
+                }
+            };
+        }
+    }
+    if s.substep != 0 {
+        return;
+    }
+
+    // --- gSPI state machine for LED GPIO control: each op one transaction,
+    // started on an idle bus and collected above on a later step ---
+    let idle = s.txn_step == gspi::TxnStep::Idle && !s.led_txn && !s.bus_used;
     match s.led_op {
         LED_OP_IDLE => {
             if !s.led_gpio_ready {
                 s.led_op = LED_OP_INIT_WINDOW;
             }
         }
-        LED_OP_INIT_WINDOW => {
-            if s.txn_step == gspi::TxnStep::Idle {
-                let r = gspi::bp_set_window(s, CHIPCOMMON_GPIO_CONTROL);
-                if r > 0 {
-                    gspi::txn_wait(s);
-                    gspi::bp_window_done(s);
-                    s.led_op = LED_OP_INIT_CONTROL;
-                } else if r == 0 {
-                    s.led_op = LED_OP_INIT_CONTROL;
+        LED_OP_INIT_WINDOW | LED_OP_SEND_WINDOW if idle => {
+            let addr = if s.led_op == LED_OP_INIT_WINDOW {
+                CHIPCOMMON_GPIO_CONTROL
+            } else {
+                CHIPCOMMON_GPIO_OUTPUT
+            };
+            let r = gspi::bp_set_window(s, addr);
+            if r > 0 {
+                s.led_txn = true;
+            } else if r == 0 {
+                s.led_op = if s.led_op == LED_OP_INIT_WINDOW {
+                    LED_OP_INIT_CONTROL
                 } else {
-                    s.led_op = LED_OP_IDLE;
-                }
-            }
-        }
-        LED_OP_INIT_CONTROL => {
-            if s.txn_step == gspi::TxnStep::Idle {
-                let r = gspi::bp_write32_start(s, CHIPCOMMON_GPIO_CONTROL, 0);
-                if r >= 0 {
-                    gspi::txn_wait(s);
-                    s.led_op = LED_OP_INIT_OUTEN;
-                } else {
-                    s.led_op = LED_OP_IDLE;
-                }
-            }
-        }
-        LED_OP_INIT_OUTEN => {
-            if s.txn_step == gspi::TxnStep::Idle {
-                let r = gspi::bp_write32_start(s, CHIPCOMMON_GPIO_OUTPUT_EN, 1);
-                if r >= 0 {
-                    gspi::txn_wait(s);
-                    s.led_op = LED_OP_INIT_OUT;
-                } else {
-                    s.led_op = LED_OP_IDLE;
-                }
-            }
-        }
-        LED_OP_INIT_OUT => {
-            if s.txn_step == gspi::TxnStep::Idle {
-                let r = gspi::bp_write32_start(s, CHIPCOMMON_GPIO_OUTPUT, 0);
-                if r >= 0 {
-                    gspi::txn_wait(s);
-                    s.led_gpio_ready = true;
-                    s.led_state = 0;
-                    s.led_pwm_counter = 0;
-                    if s.led_pwm_period == 0 {
-                        s.led_pwm_period = 20;
-                    }
-                    log_info(s, b"[cyw43] led bp ready");
-                }
+                    LED_OP_SEND_WRITE
+                };
+            } else {
                 s.led_op = LED_OP_IDLE;
             }
         }
-        LED_OP_SEND_WINDOW => {
-            if s.txn_step == gspi::TxnStep::Idle {
-                let r = gspi::bp_set_window(s, CHIPCOMMON_GPIO_OUTPUT);
-                if r > 0 {
-                    gspi::txn_wait(s);
-                    gspi::bp_window_done(s);
-                    s.led_op = LED_OP_SEND_WRITE;
-                } else if r == 0 {
-                    s.led_op = LED_OP_SEND_WRITE;
-                } else {
-                    s.led_op = LED_OP_IDLE;
+        LED_OP_INIT_CONTROL | LED_OP_INIT_OUTEN | LED_OP_INIT_OUT | LED_OP_SEND_WRITE if idle => {
+            let (reg, val) = match s.led_op {
+                LED_OP_INIT_CONTROL => (CHIPCOMMON_GPIO_CONTROL, 0),
+                LED_OP_INIT_OUTEN => (CHIPCOMMON_GPIO_OUTPUT_EN, 1),
+                LED_OP_INIT_OUT => (CHIPCOMMON_GPIO_OUTPUT, 0),
+                _ => {
+                    // Target from the current PWM state.
+                    let period = s.led_pwm_period as u16;
+                    let duty_steps = ((s.led_brightness as u16 * period) + 127) / 255;
+                    let target_on = s.led_pwm_counter < duty_steps as u8;
+                    (CHIPCOMMON_GPIO_OUTPUT, u32::from(target_on))
                 }
-            }
-        }
-        LED_OP_SEND_WRITE => {
-            if s.txn_step == gspi::TxnStep::Idle {
-                // Compute target from current PWM state
-                let period = s.led_pwm_period as u16;
-                let duty_steps = ((s.led_brightness as u16 * period) + 127) / 255;
-                let target_on = s.led_pwm_counter < duty_steps as u8;
-                let val: u32 = if target_on { 1 } else { 0 };
-                let r = gspi::bp_write32_start(s, CHIPCOMMON_GPIO_OUTPUT, val);
-                if r >= 0 {
-                    gspi::txn_wait(s);
-                    s.led_state = val as u8;
-                }
+            };
+            if gspi::bp_write32_start(s, reg, val) >= 0 {
+                s.led_txn = true;
+                s.led_txn_val = val as u8;
+            } else {
                 s.led_op = LED_OP_IDLE;
             }
         }
+        LED_OP_INIT_WINDOW | LED_OP_SEND_WINDOW | LED_OP_INIT_CONTROL | LED_OP_INIT_OUTEN
+        | LED_OP_INIT_OUT | LED_OP_SEND_WRITE => {}
         _ => {
             s.led_op = LED_OP_IDLE;
         }
@@ -3266,7 +3369,12 @@ unsafe fn announce_mac(s: &mut Cyw43State) -> bool {
 }
 
 unsafe fn step_running(s: &mut Cyw43State) -> StepReturn {
+    // One bus action a step: each path below starts a transaction or
+    // collects one only while the bus is untouched this step. On RP2040 a
+    // provider call costs tens of microseconds and every transaction several
+    // of them, so two in a step crowd the step deadline.
     s.out_stalled = false;
+    s.bus_used = false;
 
     if s.mac_announce_due != 0 && announce_mac(s) {
         s.mac_announce_due = 0;

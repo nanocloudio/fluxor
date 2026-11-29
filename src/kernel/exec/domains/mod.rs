@@ -25,10 +25,10 @@ pub mod primary_call;
 #[cfg(target_has_atomic = "32")]
 pub mod quiesce;
 
-#[cfg(all(feature = "smp", target_os = "none"))]
+#[cfg(all(feature = "smp", not(fluxor_process)))]
 pub mod cross;
 
-#[cfg(all(feature = "smp", target_os = "none"))]
+#[cfg(all(feature = "smp", not(fluxor_process)))]
 pub use self::smp::*;
 
 /// The core this build runs `domain` on.
@@ -49,16 +49,16 @@ pub const fn core_domains(core: usize) -> u8 {
 
 /// The loop, the instantiation and the quiesce entry points of a kernel that
 /// runs domains on more than one core.
-#[cfg(all(feature = "smp", target_os = "none"))]
+#[cfg(all(feature = "smp", not(fluxor_process)))]
 mod smp;
 
 /// Park every other core for a structural change: on a kernel that runs
 /// every domain on core 0 there is none, and nothing is parked.
-#[cfg(not(all(feature = "smp", target_os = "none")))]
+#[cfg(not(all(feature = "smp", not(fluxor_process))))]
 pub fn quiesce_peers() -> bool {
     false
 }
 
 /// Release the cores [`quiesce_peers`] parked: none on a one-core kernel.
-#[cfg(not(all(feature = "smp", target_os = "none")))]
+#[cfg(not(all(feature = "smp", not(fluxor_process))))]
 pub fn release_quiesce() {}

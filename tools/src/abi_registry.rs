@@ -241,6 +241,10 @@ pub struct Gate {
 /// Longest `arg` record any op takes: the gateway's copy for a gated caller.
 pub const ARG_MAX: usize = 1024;
 
+/// Contract ids and op-level grant bits an `op_word` can name: its grant
+/// field holds six bits.
+pub const OP_WORD_IDS: u8 = 64;
+
 #[derive(Debug, Deserialize, Clone)]
 #[serde(untagged)]
 pub enum GateMax {
@@ -381,6 +385,12 @@ pub fn validate(r: &Registry) -> Result<()> {
         if u16::from(c.id) >= mc {
             bad.push(format!(
                 "contract `{}`: id {:#x} is not below max_contracts {mc}",
+                c.name, c.id
+            ));
+        }
+        if c.id >= OP_WORD_IDS {
+            bad.push(format!(
+                "contract `{}`: id {:#x} does not fit an op word's 6-bit grant field",
                 c.name, c.id
             ));
         }
@@ -799,8 +809,8 @@ pub fn emit(r: &Registry) -> String {
          // By `fluxor abi-regen` from `registry.toml`. Edit that file and\n\
          // regenerate; never edit this one.\n\
          //\n\
-         // Scalars and `match` lookups only: nothing here places an address in\n\
-         // a module's `.rodata`.\n"
+         // Scalars, scalar tables and `match` lookups only: nothing here places\n\
+         // an address in a module's `.rodata`.\n"
     );
     let _ = writeln!(
         w,
@@ -1216,48 +1226,155 @@ pub fn emit(r: &Registry) -> String {
          \x20   /// The contract's own grant: its id's bit in the first word.\n    Contract(u16),\n\
          \x20   /// An op-level grant: its bit in the second word.\n    Grant(u8),\n}}\n"
     );
-    let _ = writeln!(
-        w,
-        "/// The grant `op` needs, or `None` when the registry does not list it:\n\
-         /// an op the registry does not list does not exist.\n\
-         pub fn op_grant(op: u32) -> Option<OpGrant> {{\n    match op {{"
-    );
-    for (code, c, op) in &ops {
-        let g = match c.op_grant(op) {
-            None => format!("OpGrant::Contract({:#06x})", c.id),
-            Some("none") => "OpGrant::Free".to_string(),
-            Some(g) => format!("OpGrant::Grant(grant::{})", shout(g)),
-        };
-        let _ = writeln!(w, "        {code:#06x} => Some({g}),");
-    }
-    let _ = writeln!(w, "        _ => None,\n    }}\n}}\n");
-    let _ = writeln!(
-        w,
-        "/// What a contract's ops need unless an op says otherwise, or `None`\n\
-         /// for an id the registry does not assign.\n\
-         pub fn contract_grant(id: u16) -> Option<OpGrant> {{\n    match id {{"
-    );
+    // The per-op tables: each class's registered low bytes ascending in
+    // `OP_LOW`, an op's position there its index in `OP_WORD`.
+    // The grant field of an `op_word`: 0x00 nothing, 0x40 | id the
+    // contract's bit, 0x80 | bit an op-level grant (see the emitted
+    // `op_word` module).
+    let grant_wire = |g: Option<&str>, id: u8| -> u16 {
+        match g {
+            None => 0x40 | u16::from(id),
+            Some("none") => 0x00,
+            Some(g) => {
+                let bit = r.grant.iter().find(|x| x.name == g).map_or(0, |x| x.bit);
+                0x80 | u16::from(bit)
+            }
+        }
+    };
+    let mut class_rows = Vec::new();
+    let mut lows = Vec::new();
+    let mut words = Vec::new();
     for c in &by_id {
-        let g = match c.grant.as_deref() {
-            None => format!("OpGrant::Contract({:#06x})", c.id),
-            Some("none") => "OpGrant::Free".to_string(),
-            Some(g) => format!("OpGrant::Grant(grant::{})", shout(g)),
-        };
-        let _ = writeln!(w, "        {:#06x} => Some({g}),", c.id);
+        let mut mine: Vec<&Op> = c.op.iter().collect();
+        mine.sort_by_key(|o| o.op);
+        class_rows.push(format!("({}, {})", lows.len(), mine.len()));
+        for op in mine {
+            lows.push(format!("{:#04x}", op.op));
+            let handle = match &op.gate {
+                Some(g) => HANDLES
+                    .iter()
+                    .position(|(k, _)| *k == g.handle)
+                    .unwrap_or(0),
+                None => 0xF,
+            };
+            let mut word = grant_wire(c.op_grant(op), c.id) | ((handle as u16) << 8);
+            if op.admission {
+                word |= 1 << 12;
+            }
+            if op.gate.is_some() && op.closes {
+                word |= 1 << 13;
+            }
+            if op.gate.is_some() && op.signals {
+                word |= 1 << 14;
+            }
+            words.push(format!("{word:#06x}"));
+        }
     }
-    let _ = writeln!(w, "        _ => None,\n    }}\n}}\n");
     let _ = writeln!(
         w,
-        "/// Whether an opcode creates work or a held resource, and so waits on\n\
-         /// the owner admission gate.\n\
-         pub fn op_admits(op: u32) -> bool {{\n    matches!(\n        op,"
+        "/// Each class's registered ops: `OP_CLASS[class] = (first, count)` names\n\
+         /// `OP_LOW[first..first + count]`, their low bytes ascending. An op's\n\
+         /// position in `OP_LOW` is its index in [`OP_WORD`].\n\
+         pub const OP_CLASS: OpClassTable = [{}];\n\n\
+         /// Ops the registry lists.\n\
+         pub const OP_COUNT: usize = {};\n\n\
+         /// Every op's low byte, by class (see [`OP_CLASS`]).\n\
+         pub const OP_LOW: OpLowTable = [{}];\n\n\
+         /// The shape of [`OP_CLASS`], for a copy of it.\n\
+         pub type OpClassTable = [(u16, u8); CONTRACTS_ASSIGNED];\n\n\
+         /// The shape of [`OP_LOW`], for a copy of it.\n\
+         pub type OpLowTable = [u8; OP_COUNT];\n\n\
+         /// Every op's grant, handle use and flags in one word (see [`op_word`]).\n\
+         pub const OP_WORD: [u16; OP_COUNT] = [{}];\n",
+        class_rows.join(", "),
+        lows.len(),
+        lows.join(", "),
+        words.join(", ")
     );
-    let admits: Vec<String> = ops
+    let contract_words: Vec<String> = by_id
         .iter()
-        .filter(|(_, _, op)| op.admission)
-        .map(|(code, _, _)| format!("{code:#06x}"))
+        .map(|c| format!("{:#06x}", grant_wire(c.grant.as_deref(), c.id)))
         .collect();
-    let _ = writeln!(w, "        {}\n    )\n}}\n", admits.join(" | "));
+    let _ = writeln!(
+        w,
+        "/// What each contract's ops need unless an op says otherwise, as an\n\
+         /// [`op_word`] grant.\n\
+         pub const CONTRACT_GRANT: [u16; CONTRACTS_ASSIGNED] = [{}];\n",
+        contract_words.join(", ")
+    );
+    let handle_arms: Vec<String> = HANDLES
+        .iter()
+        .enumerate()
+        .map(|(i, (_, v))| format!("            {i} => Some(HandleUse::{v}),"))
+        .collect();
+    let _ = writeln!(
+        w,
+        "/// The fields of an [`OP_WORD`] entry.\n\
+         pub mod op_word {{\n\
+         \x20   use super::{{gate::HandleUse, OpGrant}};\n\n\
+         \x20   /// Bits 6..8: whose grant. Nothing.\n    pub const FREE: u16 = 0x00;\n\
+         \x20   /// The contract's own bit; bits 0..6 hold the id.\n    pub const CONTRACT: u16 = 0x40;\n\
+         \x20   /// An op-level grant; bits 0..6 hold its bit.\n    pub const GRANT: u16 = 0x80;\n\
+         \x20   /// Bits 8..12: the gate rule's handle use, [`NO_RULE`] without one.\n\
+         \x20   pub const NO_RULE: u16 = 0xF;\n\
+         \x20   /// The op waits on the owner admission gate.\n    pub const ADMITS: u16 = 1 << 12;\n\
+         \x20   /// The op's gate rule releases the handle it names.\n    pub const CLOSES: u16 = 1 << 13;\n\
+         \x20   /// The handle the op's gate rule mints signals its minter.\n    pub const SIGNALS: u16 = 1 << 14;\n\n\
+         \x20   // Ids are dense, so this bounds every id below the grant field's 64.\n\
+         \x20   const _: () = assert!(super::CONTRACTS_ASSIGNED <= 64);\n\n\
+         \x20   /// The grant a word names.\n\
+         \x20   #[inline(always)]\n\
+         \x20   pub const fn grant(w: u16) -> OpGrant {{\n\
+         \x20       match w & 0xC0 {{\n\
+         \x20           FREE => OpGrant::Free,\n\
+         \x20           CONTRACT => OpGrant::Contract(w & 0x3F),\n\
+         \x20           _ => OpGrant::Grant((w & 0x3F) as u8),\n\
+         \x20       }}\n\
+         \x20   }}\n\n\
+         \x20   /// The handle use of the op's gate rule, `None` without one.\n\
+         \x20   #[inline(always)]\n\
+         \x20   pub const fn handle(w: u16) -> Option<HandleUse> {{\n\
+         \x20       match (w >> 8) & 0xF {{\n{}\n            _ => None,\n        }}\n\
+         \x20   }}\n}}\n",
+        handle_arms.join("\n")
+    );
+    let _ = writeln!(
+        w,
+        "/// `op`'s index in [`OP_WORD`] under the tables `classes` and `lows`,\n\
+         /// laid out as [`OP_CLASS`] and [`OP_LOW`] (a caller may hold copies of\n\
+         /// its own), or `None` when the registry does not list it. A class\n\
+         /// holds at most a few dozen ops, so the search is a handful of steps.\n\
+         #[inline(always)]\n\
+         pub fn op_index_in(classes: &OpClassTable, lows: &OpLowTable, op: u32) -> Option<usize> {{\n\
+         \x20   if op > 0xFFFF {{\n        return None;\n    }}\n\
+         \x20   let &(first, count) = classes.get((op >> 8) as usize)?;\n\
+         \x20   let low = op as u8;\n\
+         \x20   let (mut lo, mut hi) = (first as usize, first as usize + count as usize);\n\
+         \x20   while lo < hi {{\n\
+         \x20       let mid = lo + (hi - lo) / 2;\n\
+         \x20       let v = *lows.get(mid)?;\n\
+         \x20       if v == low {{\n            return Some(mid);\n        }}\n\
+         \x20       if v < low {{\n            lo = mid + 1;\n        }} else {{\n            hi = mid;\n        }}\n\
+         \x20   }}\n\
+         \x20   None\n}}\n\n\
+         /// `op`'s index in [`OP_WORD`], or `None` when the registry does not\n\
+         /// list it: an op the registry does not list does not exist.\n\
+         #[inline]\n\
+         pub fn op_index(op: u32) -> Option<usize> {{\n    op_index_in(&OP_CLASS, &OP_LOW, op)\n}}\n\n\
+         /// `op`'s [`OP_WORD`] entry.\n\
+         #[inline]\n\
+         pub fn op_word_of(op: u32) -> Option<u16> {{\n    op_index(op).map(|i| OP_WORD[i])\n}}\n\n\
+         /// The grant `op` needs, or `None` when the registry does not list it.\n\
+         pub fn op_grant(op: u32) -> Option<OpGrant> {{\n    op_word_of(op).map(op_word::grant)\n}}\n\n\
+         /// What a contract's ops need unless an op says otherwise, or `None`\n\
+         /// for an id the registry does not assign.\n\
+         pub fn contract_grant(id: u16) -> Option<OpGrant> {{\n\
+         \x20   CONTRACT_GRANT.get(id as usize).map(|&w| op_word::grant(w))\n}}\n\n\
+         /// Whether an opcode creates work or a held resource, and so waits on\n\
+         /// the owner admission gate.\n\
+         pub fn op_admits(op: u32) -> bool {{\n\
+         \x20   op_word_of(op).is_some_and(|w| w & op_word::ADMITS != 0)\n}}\n"
+    );
 
     // Gateway rules.
     let _ = writeln!(
@@ -1409,6 +1526,50 @@ mod tests {
     #[test]
     fn the_registry_is_valid() {
         validate(&parse(&registry()).unwrap()).unwrap();
+    }
+
+    /// The generated per-op tables answer every opcode as the TOML declares
+    /// it: each listed op's grant, admission, gate handle use and rule flags,
+    /// and `None` for every other value of the 16-bit opcode space and past it.
+    #[test]
+    fn the_op_tables_answer_every_opcode_as_the_toml_declares() {
+        use fluxor_abi::registry::{self as gen, gate, op_word, OpGrant};
+        let r = parse(&registry()).unwrap();
+        let grant_of = |g: Option<&str>, id: u8| match g {
+            None => OpGrant::Contract(u16::from(id)),
+            Some("none") => OpGrant::Free,
+            Some(name) => OpGrant::Grant(r.grant.iter().find(|x| x.name == name).unwrap().bit),
+        };
+        let mut listed = std::collections::BTreeMap::new();
+        for c in &r.contract {
+            assert_eq!(
+                gen::contract_grant(u16::from(c.id)),
+                Some(grant_of(c.grant.as_deref(), c.id)),
+                "contract {}",
+                c.name
+            );
+            for op in &c.op {
+                listed.insert(c.opcode(op), (c, op));
+            }
+        }
+        for code in 0..=0x1_0000u32 {
+            let word = gen::op_word_of(code);
+            let Some((c, op)) = listed.get(&code) else {
+                assert_eq!(word, None, "{code:#06x} is not listed");
+                assert_eq!(gen::op_grant(code), None);
+                assert!(!gen::op_admits(code));
+                continue;
+            };
+            let w = word.unwrap_or_else(|| panic!("{code:#06x} is listed"));
+            assert_eq!(gen::op_grant(code), Some(grant_of(c.op_grant(op), c.id)));
+            assert_eq!(gen::op_admits(code), op.admission, "{code:#06x}");
+            let rule = gate::op_rule(code);
+            assert_eq!(op_word::handle(w), rule.map(|r| r.handle), "{code:#06x}");
+            assert_eq!(w & op_word::CLOSES != 0, rule.is_some_and(|r| r.closes));
+            assert_eq!(w & op_word::SIGNALS != 0, rule.is_some_and(|r| r.signals));
+        }
+        assert_eq!(gen::op_word_of(u32::MAX), None);
+        assert_eq!(gen::OP_COUNT, listed.len());
     }
 
     /// A contract takes another's handle in its handle slot only through a

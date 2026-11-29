@@ -45,10 +45,33 @@ with a letter or digit, at most 64 bytes: it becomes a directory name and a
 store tag. A workload that keeps state composes a `store` module in its
 graph and names its directory with the `store` instance's `dir` param (a
 `${param:<name>}` when a run chooses it); nothing in the environment moves it.
-`[[export]]`, `[resources]` and `[health]` declare what the graph cannot:
-an endpoint's binding, a capacity override, the health signals. Unknown
-keys anywhere in the manifest are refused. A `[params]` table is refused
-too: a package's params are its graph's.
+`[[export]]`, `[resources]`, `[health]` and `[host_process]` declare what
+the graph cannot: an endpoint's binding, a capacity override, the health
+signals, the host commands its modules run. Unknown keys anywhere in the
+manifest are refused. A `[params]` table is refused too: a package's params
+are its graph's.
+
+## Host commands
+
+A module that runs a command on its host (`host_process::PROC_SPAWN`,
+grant `host_process.exec`) runs only the commands its package declares:
+
+```toml
+[host_process]
+allow = ["find", "git"]
+```
+
+Each entry is a bare command name the host finds on its `PATH` (ASCII
+letters, digits, `.`, `_`, `+` or `-`, starting with a letter or digit, at
+most 64 bytes), named once; a path is refused. The list is carried in the
+package's `workload.json` as `hostProcess.allow`, so it is read and pinned
+with the package, and `fluxor run` and `fluxor exec` give the runtime
+exactly that list (`--proc-allow`). A package that declares none runs none:
+its spawns are refused. A declaration in a package none of whose modules
+holds `host_process.exec` is refused when the package is built, and again
+when it is launched. The working directory a command runs in is the
+directory the run was started in, and how long it may run is the runtime's
+(120 s); neither is the package's to declare.
 
 ## The graph and its params
 
@@ -119,8 +142,10 @@ placeholder it forwards into an include left for a run to render, so its
 module references and state sum cover the stacks' modules
 ([stacks.md](../architecture/stacks.md#workload-packages)). A built-in the
 graph names (`cli_in`, `cli_out`, `linux_net`, …) is part of every runtime
-— a native module, or a host provider beside the runtime (`linux_net`'s
-`fluxor-provider-net`): the package pins no `.fmod` for it.
+— a host provider beside the runtime (`cli_in`'s and `cli_out`'s
+`fluxor-provider-terminal`, `linux_net`'s `fluxor-provider-net`): the package
+pins no `.fmod` for it, and the project that runs it pins the provider in its
+`fluxor.lock`.
 
 ## Publish, reference, run
 

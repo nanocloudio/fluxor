@@ -157,121 +157,6 @@ fn collect_yaml_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Cross-check a Linux YAML config against the `fluxor-linux` binary's
-/// compiled-in features. Module types and per-mode values that need an
-/// optional backend are matched against the feature set the binary
-/// reports via `--print-features`; any mismatch fails the build with
-/// the matching `cargo build` invocation in the error message.
-///
-/// Skipped silently when the binary is absent (`build_one` errors on
-/// that path before we reach here) or when `--print-features` exits
-/// non-zero (the binary is too old to expose its feature set).
-fn validate_linux_runtime_features(yaml_path: &std::path::Path) -> Result<()> {
-    let linux_bin = crate::project::linux_runtime(&crate::project::root_for_config(yaml_path));
-    if !linux_bin.exists() {
-        return Ok(());
-    }
-
-    let output = std::process::Command::new(&linux_bin)
-        .arg("--print-features")
-        .output()
-        .map_err(|e| {
-            Error::Config(format!(
-                "failed to query features from {}: {}",
-                linux_bin.display(),
-                e
-            ))
-        })?;
-    if !output.status.success() {
-        eprintln!(
-            "warning: {} --print-features failed; skipping feature cross-check",
-            linux_bin.display()
-        );
-        return Ok(());
-    }
-    let features: std::collections::HashSet<String> = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-
-    // Parse the YAML and walk modules. We don't reuse the full
-    // generation pipeline — we just need module type + relevant fields.
-    let project_root = crate::project::root_for_config(yaml_path);
-    let mut config = stack_expand::load_graph(yaml_path, &project_root)?;
-    let target_desc = resolve_target(&config, None, &project_root)?;
-    let r = crate::module_resolver::ModuleResolver::for_graph(
-        &config,
-        yaml_path,
-        Some(&target_desc),
-        None,
-    )?;
-    stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
-
-    let modules = match config.get("modules").and_then(|m| m.as_array()) {
-        Some(m) => m,
-        None => return Ok(()),
-    };
-    for entry in modules {
-        let name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("<unnamed>");
-        let module_type = entry.get("type").and_then(|v| v.as_str()).unwrap_or(name);
-
-        // Module-presence checks: if the YAML uses a module type that
-        // requires a feature absent from the binary, fail.
-        let required_for_type: Option<&str> = match module_type {
-            "host_image_codec" => Some("host-image"),
-            _ => None,
-        };
-        if let Some(feat) = required_for_type {
-            if !features.contains(feat) {
-                return Err(Error::Config(format!(
-                    "module '{name}' (type '{module_type}') requires `fluxor-linux` to be built \
-                     with `--features {feat}` — current binary lacks it. \
-                     Rebuild with: cargo build --release --bin fluxor-linux \
-                     --no-default-features --features {feat} \
-                     --target aarch64-unknown-linux-gnu",
-                )));
-            }
-        }
-
-        // Per-mode-value checks for native modules where the mode picks an
-        // optional backend.
-        let mode_value = entry
-            .get("mode")
-            .or_else(|| {
-                entry
-                    .get("params")
-                    .and_then(|p| p.as_object())
-                    .and_then(|p| p.get("mode"))
-            })
-            .and_then(|v| v.as_str());
-        let required_for_mode: Option<&str> = match (module_type, mode_value) {
-            ("linux_display", Some("window")) => Some("host-window"),
-            ("linux_audio", Some("playback")) => Some("host-playback"),
-            _ => None,
-        };
-        if let Some(feat) = required_for_mode {
-            if !features.contains(feat) {
-                return Err(Error::Config(format!(
-                    "module '{}' (type '{}', mode '{}') requires `fluxor-linux` \
-                     to be built with `--features {}` — current binary lacks it. \
-                     Either change `mode:` or rebuild with: cargo build --release \
-                     --bin fluxor-linux --no-default-features --features {} \
-                     --target aarch64-unknown-linux-gnu",
-                    name,
-                    module_type,
-                    mode_value.unwrap_or(""),
-                    feat,
-                    feat,
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Optional flags accepted by `fluxor run` for scenario YAMLs. For
 /// graph YAMLs they are all ignored (and we error out if the user
 /// passed one alongside a graph — see [`cmd_run_dispatch`]).
@@ -293,7 +178,9 @@ struct RunFlags {
     module_root: Option<PathBuf>,
     /// `--param` / `--params`: a service workload package's run-time values.
     params: workload_src::RunParams,
-    /// Program argv after `--`, forwarded to the graph's `cli_in`.
+    /// `--runtime-flag`: flags for the `fluxor-linux` a graph run starts.
+    runtime_flags: Vec<String>,
+    /// Program argv after `--`, forwarded to the graph's or package's `cli_in`.
     args: Vec<String>,
 }
 
@@ -342,17 +229,26 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
             &config_path.to_string_lossy(),
         )?)
     };
-    if let Some(package) = pinned
-        .as_deref()
-        .or_else(|| workload_src::is_package_path(config_path).then_some(config_path.as_path()))
-    {
+    if let Some(package) = pinned.or_else(|| workload_src::package_at(config_path)) {
         if flags.any_scenario_flag() {
             return Err(Error::Config(
                 "fluxor run <package>: scenario-only flags do not apply to a workload package"
                     .into(),
             ));
         }
-        return workload_src::run_package(package, &flags.params, flags.ca.as_deref(), verbose);
+        if !flags.runtime_flags.is_empty() {
+            return Err(Error::Config(
+                "fluxor run <package>: --runtime-flag applies to a linux graph, not a package"
+                    .into(),
+            ));
+        }
+        return workload_src::run_package(
+            &package,
+            &flags.args,
+            &flags.params,
+            flags.ca.as_deref(),
+            verbose,
+        );
     }
     // A graph renders with the run's values, as a package does: the graph's
     // own `params:` declares what it takes. A graph carrying an inline
@@ -385,6 +281,15 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
         ));
     }
 
+    if !flags.runtime_flags.is_empty()
+        && (scenario::is_scenario_file(config_path)
+            || scenario::synthesize_from_graph(config_path)?.is_some())
+    {
+        return Err(Error::Config(
+            "fluxor run --runtime-flag applies to a linux graph, not a scenario".into(),
+        ));
+    }
+
     if scenario::is_scenario_file(config_path) {
         return cmd_run_scenario(config_path, &flags, verbose);
     }
@@ -412,6 +317,7 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
         config_path,
         flags.ca.as_deref(),
         flags.module_root.as_deref(),
+        &flags.runtime_flags,
         &flags.args,
         verbose,
     )
@@ -515,13 +421,13 @@ fn cmd_run_scenario(scenario_path: &Path, flags: &RunFlags, _verbose: bool) -> R
 }
 
 /// While held, what this process writes to stdout goes to stderr.
-struct StdoutToStderr {
+pub(crate) struct StdoutToStderr {
     /// The process's own stdout, kept to put back.
     saved: i32,
 }
 
 impl StdoutToStderr {
-    fn hold() -> Self {
+    pub(crate) fn hold() -> Self {
         use std::io::Write;
         let _ = std::io::stdout().flush();
         // SAFETY: `dup` and `dup2` over the process's standard descriptors;
@@ -1208,6 +1114,7 @@ fn cmd_run(
     config_path: &Path,
     ca: Option<&Path>,
     module_root: Option<&Path>,
+    runtime_flags: &[String],
     app_args: &[String],
     verbose: bool,
 ) -> Result<()> {
@@ -1246,6 +1153,11 @@ fn cmd_run(
             "fluxor run --ca: operator anchors apply to linux runs only".into(),
         ));
     }
+    if !runtime_flags.is_empty() && result.family != "linux" {
+        return Err(Error::Config(
+            "fluxor run --runtime-flag: runtime flags apply to linux runs only".into(),
+        ));
+    }
 
     match result.family.as_str() {
         "linux" => {
@@ -1280,7 +1192,7 @@ fn cmd_run(
             );
 
             let mut cmd = std::process::Command::new(&linux_bin);
-            cmd.arg("--image").arg(&image);
+            cmd.arg("--image").arg(&image).args(runtime_flags);
             // Everything after `--` is the program's, passed on exactly as
             // `fluxor exec` passes an applet's. Without this a graph that
             // takes arguments could only be run once installed, which made
@@ -2038,7 +1950,7 @@ fn cmd_modules_list(project_root: Option<&Path>, json: bool) -> Result<()> {
                 "manifest": s.manifest.to_string_lossy(),
                 "hardware_targets": s.hardware_targets,
                 "type_id": s.type_id,
-                "builtin": s.builtin,
+                "host_provider": s.host_provider,
             })).collect::<Vec<_>>(),
         });
         println!(
@@ -2054,10 +1966,10 @@ fn cmd_modules_list(project_root: Option<&Path>, json: bool) -> Result<()> {
         } else {
             s.hardware_targets.join(",")
         };
-        // A `builtin = true` module is compiled into the kernel and
-        // has no entry file to name.
-        let entry = if s.builtin {
-            "<builtin>".to_string()
+        // A host provider realises a `[host_provider]` module, which has
+        // no entry file to name.
+        let entry = if s.host_provider {
+            "<host provider>".to_string()
         } else {
             s.entry.display().to_string()
         };

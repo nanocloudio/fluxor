@@ -5,13 +5,11 @@
 //! the loopback test contract ([`fluxor_host_lane::served::loopback`]). Its
 //! argument, `;`-separated words, selects what a test observes:
 //! `lie-digest` states another ABI surface digest in its `HELLO`;
-//! `require=net_admin` makes `CAP_NET_ADMIN` a capability it cannot serve
-//! without; `no-lanes` takes no dynamic lanes.
-
-#![allow(
-    clippy::print_stderr,
-    reason = "a provider process reports why it stopped on its stderr, the runtime's"
-)]
+//! `require=net_admin` makes network administration a privilege it cannot serve
+//! without; `no-lanes` takes no dynamic lanes; `ends` takes ends: an
+//! input's end is echoed as the end of that port's output (after its
+//! records), a record `settle` asks to settle and a record `exit:<n>` ends
+//! the run with status `n`.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -19,7 +17,7 @@ use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use fluxor_host_lane::control::{lane, wants, OwnerFact};
-use fluxor_host_lane::privilege::cap;
+use fluxor_host_lane::privilege::named;
 use fluxor_host_lane::provider::{args, Call, Handler, Identity, Outbox, Poll, Provider, Reply};
 use fluxor_host_lane::served::loopback;
 
@@ -37,6 +35,8 @@ struct Loopback {
     lanes: Vec<(u8, bool)>,
     lane_held: VecDeque<(u8, Vec<u8>)>,
     incarnation: [u8; 16],
+    /// Ports whose input has ended, their output's end owed.
+    ends_owed: Vec<usize>,
 }
 
 /// `CapEff`, `CapBnd`, `CapAmb` and `NoNewPrivs` of this process.
@@ -165,6 +165,15 @@ impl Handler for Loopback {
     }
 
     fn record(&mut self, i: usize, rec: &[u8], out: &mut Outbox<'_>) {
+        if rec == b"settle" {
+            out.settle();
+        } else if let Some(n) = rec
+            .strip_prefix(b"exit:")
+            .and_then(|n| std::str::from_utf8(n).ok())
+            .and_then(|n| n.parse().ok())
+        {
+            out.exit(n);
+        }
         if !self.held.is_empty() || out.send(i, rec).is_err() {
             self.held.push_back((i, rec.to_vec()));
         }
@@ -183,7 +192,7 @@ impl Handler for Loopback {
         self.owners
             .retain(|&(s, g, ..)| (s, g) != (fact.slot, fact.generation));
         self.owners
-            .push((fact.slot, fact.generation, fact.pid, proto));
+            .push((fact.slot, fact.generation, fact.process, proto));
     }
 
     fn owner_gone(&mut self, slot: u16, generation: u32) {
@@ -217,6 +226,11 @@ impl Handler for Loopback {
         }
     }
 
+    fn ended(&mut self, i: usize, out: &mut Outbox<'_>) {
+        self.ends_owed.push(i);
+        let _ = self.poll(out);
+    }
+
     fn poll(&mut self, out: &mut Outbox<'_>) -> Poll {
         while let Some((i, rec)) = self.held.front() {
             if out.send(*i, rec).is_err() {
@@ -224,6 +238,14 @@ impl Handler for Loopback {
             }
             self.held.pop_front();
         }
+        let held = &self.held;
+        self.ends_owed.retain(|&i| {
+            if held.iter().any(|(k, _)| *k == i) {
+                return true;
+            }
+            let _ = out.end(i);
+            false
+        });
         while let Some((k, rec)) = self.lane_held.front() {
             if out.lane_send(*k, rec).is_err() {
                 break;
@@ -245,26 +267,29 @@ fn main() {
     if words.contains(&"lie-digest") {
         digest[0] ^= 0xFF;
     }
-    let requires: &[u32] = if words.contains(&"require=net_admin") {
-        &[cap::NET_ADMIN]
+    let requires = if words.contains(&"require=net_admin") {
+        named::NETWORK_ADMIN
     } else {
-        &[]
+        0
     };
-    let takes = if words.contains(&"no-lanes") {
+    let mut takes = if words.contains(&"no-lanes") {
         wants::OWNERS
     } else {
         wants::OWNERS | wants::LANES
     };
+    if words.contains(&"ends") {
+        takes |= wants::ENDS;
+    }
     let id = Identity {
         contracts: &[loopback::CONTRACT],
         ports: loopback::PORTS,
-        requires_caps: requires,
+        requires,
         wants: takes,
     };
     let mut p = match Provider::connect(&id, digest) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("fluxor-lane-loopback: {e}");
+            fluxor_host_lane::error!("{e}");
             std::process::exit(2);
         }
     };
@@ -273,7 +298,7 @@ fn main() {
         ..Loopback::default()
     };
     if let Err(e) = p.serve(&mut h) {
-        eprintln!("fluxor-lane-loopback: {e}");
+        fluxor_host_lane::error!("{e}");
         std::process::exit(1);
     }
 }

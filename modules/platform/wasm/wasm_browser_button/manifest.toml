@@ -1,22 +1,14 @@
 version = "1.0.0"
 hardware_targets = ["wasm"]
-builtin = true
-# An instance's state in the kernel's arena, in 64-byte units: its
-# heap-seated instance record. `fluxor abi-regen` emits it as `STATE_BYTES`,
-# which the kernel's vtable and the build's state-arena charge both read.
-state_bytes_64 = 1
 
-# Browser-side BUTTON capability driver — the wasm equivalent of
-# `flash_rp` (rp BOOTSEL) and `modules/foundation/button` (rp GPIO).
-# Drains a host-side queue populated by the runtime shell when the
-# user taps an interactive surface, and emits the canonical
-# `input::button` raw transition contract on `raw`: one byte per
-# debounced edge (0x01=pressed, 0x00=released).
+# The page's button — the wasm equivalent of `flash_rp` (rp BOOTSEL) and
+# `modules/foundation/button` (rp GPIO). Moves the edges the page queues
+# when the user taps the interactive surface to `raw`, the canonical
+# `input::button` raw transition contract: one byte per edge
+# (0x01=pressed, 0x00=released).
 #
-# Downstream `gesture` does click counting + FMP mapping — same
-# module + parameters every other platform's chain uses. One
-# driver per platform exposing the same capability is the whole
-# point.
+# Downstream `gesture` does click counting + FMP mapping — same module +
+# parameters every other platform's chain uses.
 
 [[ports]]
 name = "raw"
@@ -27,10 +19,3 @@ required = true
 # Module-scope observability — exempt.
 [observability]
 exempt = "browser-API shim (wasm) — observed via browser devtools; carries input events / media samples / canvas rasters / WS frames, not a measurable on-device byte stream"
-
-[capacities]
-# The module heap the kernel seats for an instance, from the state arena:
-# its instance, as the kernel lays it out on wasm32. `fluxor abi-regen` emits it as
-# `HEAP_SEAT`, which the kernel seats by and the build charges by
-# (`fluxor_contracts::state_arena::heap_seat_bytes`).
-heap_seat = 40

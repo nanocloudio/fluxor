@@ -25,7 +25,7 @@ use crate::kernel::sys::hal;
 use crate::kernel::workload::bitmask::{ModuleMask, MODULE_MASK_WORDS};
 
 /// Events held at once across all modules: the profile's static table, or
-/// where the plan sizes it (Linux, bcm2712, RP) the plan's `events` pool
+/// where the plan sizes it (a process host, bcm2712, RP) the plan's `events` pool
 /// (`size`), which has no structural source and is its envelope entry or
 /// default.
 pub const MAX_EVENTS: usize =
@@ -88,11 +88,8 @@ const EVENT: u16 = crate::abi::registry::event::ID;
 // Static state
 // ============================================================================
 
-static EVENT_SLOTS: crate::kernel::mem::table::Table<EventSlot, MAX_EVENTS> = crate::boot_table!(
-    MAX_EVENTS,
-    EventSlot::new(),
-    crate::abi::contracts::resource::POOL_EVENTS
-);
+static EVENT_SLOTS: crate::kernel::mem::table::Table<EventSlot, MAX_EVENTS> =
+    crate::boot_table!(MAX_EVENTS, EventSlot::new());
 
 /// Size the event table to `n` slots, all live: events have no structural
 /// source, so the plan's ceiling is the table.
@@ -104,12 +101,8 @@ pub unsafe fn size(n: usize) -> Result<(), crate::kernel::mem::table::TableError
     EVENT_SLOTS.grow(n)
 }
 
-/// The event table, sized from the plan's defaults when no plan has sized it.
+/// The event table, as the plan sized it.
 fn slots() -> &'static [EventSlot] {
-    EVENT_SLOTS.size_unplanned(|| {
-        crate::kernel::sys::resource_ledger::ceiling(crate::abi::contracts::resource::POOL_EVENTS)
-            as usize
-    });
     &EVENT_SLOTS
 }
 
@@ -445,7 +438,7 @@ pub fn doorbell_release(doorbell: i32) {
 // ============================================================================
 
 /// Non-clearing peek at the wake-pending bitmask. Used by platforms
-/// that pace with a spin loop (Linux `tick_us <= 200` path) to yield
+/// that pace with a spin loop (a process host's `tick_us <= 200` path) to yield
 /// the spin budget early when an event fires, without consuming the
 /// bits — the next iteration's wake pass still takes them and runs the
 /// woken modules.
@@ -506,15 +499,6 @@ pub fn latch_module_wake(module_idx: usize) -> bool {
     }
     EVENT_WAKE_PENDING[module_idx / 64].fetch_or(1u64 << (module_idx % 64), Ordering::Release);
     true
-}
-
-/// Test-only: latch a module's wake bit directly, as if an event owned by it
-/// fired. Lets the multi-graph pass tests exercise the woken-idle-graph
-/// resumption path without registering a real event. Mirrors the
-/// wake-latch `event_signal` performs; a later `take_wake_in_mask` consumes it
-/// identically.
-pub fn signal_module_wake_for_test(module_idx: usize) {
-    relatch_module_wake(module_idx);
 }
 
 /// Atomically read-and-clear the wake-pending bits for the modules in `mask`,

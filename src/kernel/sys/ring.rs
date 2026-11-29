@@ -299,7 +299,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
     }
 
     /// Back to the state [`new`](Self::new) builds: no history, every
-    /// consumer inactive. For a harness that reuses the ring across cases.
+    /// consumer inactive.
     pub fn reset(&self) {
         let _g = self.lock();
         self.head.store(0, Ordering::Release);

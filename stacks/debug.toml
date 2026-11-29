@@ -106,7 +106,7 @@ wiring = [
 #
 # `platform.debug: { to: console }` is the wasm-family default. The
 # kernel's `log::*` macros are already routed to `host_log` on the
-# wasm platform (see `src/platform/wasm.rs::WASM_LOGGER`), which the
+# wasm platform (see `src/platform/wasm/mod.rs::wasm_log_sink`), which the
 # JS shim implements by writing to `console.log` / `.warn` / `.error`
 # (level 0..4). So `to: console` is a no-module variant — it just
 # declares the intent so the validator knows what the user asked for

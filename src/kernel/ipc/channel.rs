@@ -363,13 +363,10 @@ impl ChannelSlot {
 }
 
 /// The channel slot table: reserved at boot to the plan's `channels` ceiling
-/// and committed as channels open (`size`) on Linux, bcm2712 and RP, the
+/// and committed as channels open (`size`) on a process host, bcm2712 and RP, the
 /// profile's static array on wasm.
-static CHANNELS: crate::kernel::mem::table::Table<ChannelSlot, MAX_CHANNELS> = crate::boot_table!(
-    MAX_CHANNELS,
-    ChannelSlot::new(),
-    crate::abi::contracts::resource::POOL_CHANNELS
-);
+static CHANNELS: crate::kernel::mem::table::Table<ChannelSlot, MAX_CHANNELS> =
+    crate::boot_table!(MAX_CHANNELS, ChannelSlot::new());
 
 /// The channel contract's id: the contract field of every channel handle.
 const CHANNEL: u16 = crate::abi::registry::channel::ID;
@@ -582,43 +579,6 @@ pub fn close_as(handle: i32, caller: ModuleId) -> i32 {
             CHAN_OK
         }
         Err(e) => e,
-    }
-}
-
-/// Snapshot of channel slot table usage. Used by diagnostics and
-/// harness tests that need to assert slot-table state without
-/// reaching into the private `CHANNELS` static.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChannelStats {
-    /// Slots available for `channel_open`: committed slots in
-    /// `ChannelState::Free`, and the slots below the table's ceiling not yet
-    /// committed (an open commits them as it needs them).
-    pub free: usize,
-    /// Slots open.
-    pub open: usize,
-    /// The channel table's ceiling: the slots this graph's plan sized it for.
-    pub capacity: usize,
-}
-
-/// Return current occupancy of the channel slot table. Snapshots are
-/// non-atomic — under concurrent load `free + open` equals `capacity` only
-/// at quiescent moments. Intended for diagnostics, not for steady-state
-/// correctness reasoning.
-pub fn stats() -> ChannelStats {
-    let mut free = 0usize;
-    let mut open = 0usize;
-    for slot in CHANNELS.iter() {
-        if slot.state.load(Ordering::Acquire) == ChannelState::Free as u8 {
-            free += 1;
-        } else {
-            open += 1;
-        }
-    }
-    let capacity = CHANNELS.ceiling();
-    ChannelStats {
-        free: free + capacity.saturating_sub(CHANNELS.len()),
-        open,
-        capacity,
     }
 }
 
@@ -1136,11 +1096,6 @@ pub fn set_hup_as(handle: i32, caller: ModuleId) -> i32 {
         tap.events.fetch_or(EV_HUP, Ordering::AcqRel);
     }
     CHAN_OK
-}
-
-/// The kernel's end of `handle`'s stream. See [`set_hup_as`].
-pub fn channel_set_hup(handle: i32) -> i32 {
-    set_hup_as(handle, NO_MODULE)
 }
 
 /// The largest write `handle` takes now, as `caller` (the producer): a

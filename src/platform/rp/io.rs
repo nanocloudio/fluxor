@@ -26,6 +26,7 @@ pub mod gpio {
     }
 
     /// Get runtime GPIO limit.
+    #[inline(always)]
     pub fn runtime_max_gpio() -> u8 {
         RUNTIME_MAX_GPIO.load(Ordering::Acquire)
     }
@@ -120,6 +121,7 @@ pub mod gpio {
     /// Validate handle and return the index plus a mutable reference to the slot.
     ///
     /// Returns `Err(ERROR)` for invalid handle, `Err(EAGAIN)` if not claimed.
+    #[inline(always)]
     unsafe fn claimed_slot_mut(handle: i32) -> Result<(usize, &'static mut GpioSlot), i32> {
         if handle < 0 || handle as usize >= MAX_GPIO {
             return Err(errno::ERROR);
@@ -214,6 +216,7 @@ pub mod gpio {
     ///   - the pin is owned by the currently executing module
     ///
     /// Returns false otherwise (another module owns this pin).
+    #[inline(always)]
     pub fn gpio_check_owner(handle: i32) -> bool {
         if handle < 0 || handle as usize >= MAX_GPIO {
             return false;
@@ -351,6 +354,7 @@ pub mod gpio {
     ///
     /// Returns 0 on success, `ERROR` if invalid, `EAGAIN` if not claimed,
     /// `ENOTSUP` if not in output mode.
+    #[inline(always)]
     pub fn gpio_set_level(handle: i32, high: bool) -> i32 {
         // SAFETY: handle validated by claimed_slot_mut.
         let (idx, slot) = match unsafe { claimed_slot_mut(handle) } {
@@ -373,6 +377,7 @@ pub mod gpio {
     /// - `ERROR` if invalid handle
     /// - `EAGAIN` if not claimed
     /// - `ENOTSUP` if not in input mode
+    #[inline(always)]
     pub fn gpio_get_level(handle: i32) -> i32 {
         // SAFETY: handle validated by claimed_slot_mut.
         let (idx, slot) = match unsafe { claimed_slot_mut(handle) } {

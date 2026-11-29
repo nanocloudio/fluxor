@@ -18,7 +18,7 @@ pub mod workload; // owners, plans, metal 0x1A backend, bitmask, ext bridge
 /// `scheduler::prepare_graph`.
 ///
 /// Step-guard initialisation is intentionally not included — RP wires
-/// it through HAL ops, wasm has nothing to guard, linux and bcm2712
+/// it through HAL ops, wasm has nothing to guard, a process host and bcm2712
 /// call `step_guard::init()` themselves.
 #[inline]
 pub fn boot(ops: &'static sys::hal::HalOps) {

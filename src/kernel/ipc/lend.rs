@@ -144,7 +144,7 @@ static SHARED: Shared = Shared {
 };
 
 static mut LENDS: crate::kernel::mem::table::Table<Lend, MAX_LENDS> =
-    crate::boot_table!(MAX_LENDS, Lend::FREE, POOL_LENDS);
+    crate::boot_table!(MAX_LENDS, Lend::FREE);
 
 /// Quarantined lenders; lets the per-tick pump return at once when there
 /// are none.
@@ -161,7 +161,6 @@ fn with<R>(f: impl FnOnce(&mut [Lend], &mut Ledger) -> R) -> R {
     // SAFETY: the lock above gives this thread exclusive access to both.
     let r = unsafe {
         let t = &mut *core::ptr::addr_of_mut!(LENDS);
-        t.size_unplanned(|| crate::kernel::sys::resource_ledger::ceiling(POOL_LENDS) as usize);
         f(&mut t[..], &mut *SHARED.ledger.get())
     };
     SHARED.lock.store(false, Ordering::Release);

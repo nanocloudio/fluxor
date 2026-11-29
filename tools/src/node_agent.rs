@@ -8,7 +8,7 @@
 //! deterministic plan, encode it to the bounded binary form the kernel consumes,
 //! stage it (plan blob in the content-addressed store), verify, and atomically
 //! commit. `load_committed_plan` reads it back — the same bytes a device fetches
-//! to apply at boot. This is the real delivery path the `FLUXOR_PLAN`
+//! to apply at boot. This is the real delivery path the `--plan`
 //! stand-in emulates.
 
 use sha2::{Digest, Sha256};
@@ -113,7 +113,7 @@ pub fn load_committed_plan<S: Storage>(store: &GenStore<S>) -> Option<Compositio
 
 /// Publish the committed generation's plan blob to `path` (temp + atomic
 /// rename), for a kernel that stages its plan from a file — the Linux runtime's
-/// `FLUXOR_PLAN` delivery. Returns the number of bytes published, or `None`
+/// `--plan` delivery. Returns the number of bytes published, or `None`
 /// when nothing is committed.
 pub fn publish_committed_plan<S: Storage>(
     store: &GenStore<S>,
@@ -145,8 +145,8 @@ pub fn publish_committed_plan<S: Storage>(
 /// Key under which the node's desired workload set persists in the store.
 const DESIRED_KEY: &str = "desired.workloads";
 /// Key recording where the committed plan was last published (the
-/// `FLUXOR_PLAN` file). The node runtime writes its owner facts file
-/// (`abi::platform::linux::owner_facts`) NEXT TO the plan it consumes, so
+/// `--plan` file). The node runtime writes its owner facts file
+/// (`fluxor_contracts::node_facts::owner_facts`) NEXT TO the plan it consumes, so
 /// this is how a later `agent status` invocation — which only receives
 /// `--store` — locates them.
 const PUBLISH_PATH_KEY: &str = "publish.path";
@@ -433,7 +433,7 @@ pub struct BoundEndpoint {
 
 impl BoundEndpoint {
     /// The report's record, with its IP protocol number named.
-    fn of(rec: &fluxor_abi::platform::linux::bound_endpoints::Record) -> BoundEndpoint {
+    fn of(rec: &fluxor_contracts::node_facts::bound_endpoints::Record) -> BoundEndpoint {
         use fluxor_abi::contracts::net::net_proto::grant;
         BoundEndpoint {
             protocol: match rec.protocol {
@@ -497,9 +497,9 @@ pub fn join_endpoints(
 struct OwnerFactsFile {
     /// Writer's process id — liveness gate for the whole file.
     pid: u32,
-    /// Writer's process start time (clock ticks since boot, field 22 of
-    /// `/proc/<pid>/stat`). Together with `pid` this identifies THE writer
-    /// process — a recycled PID has a different start time.
+    /// The writer's start stamp (`node_facts` writer head). Together with
+    /// `pid` this identifies THE writer process — a reused identifier has
+    /// another start stamp.
     pid_start_ticks: u64,
     /// Plan generation the facts were read under. The join is scoped to it:
     /// after a new commit/publish, facts from the previous generation must
@@ -514,17 +514,9 @@ struct OwnerFactsFile {
 /// for a wrong magic, a short head or a malformed answer.
 fn parse_owner_facts(bytes: &[u8]) -> Option<OwnerFactsFile> {
     use fluxor_abi::contracts::workload::owners;
-    use fluxor_abi::platform::linux::owner_facts as file;
-    let head = bytes.get(..file::HEAD_LEN)?;
-    if head[..4] != file::MAGIC {
-        return None;
-    }
-    let pid = u32::from_le_bytes(head[file::PID..file::PID + 4].try_into().ok()?);
-    let pid_start_ticks = u64::from_le_bytes(
-        head[file::PID_START_TICKS..file::PID_START_TICKS + 8]
-            .try_into()
-            .ok()?,
-    );
+    use fluxor_contracts::node_facts::owner_facts as file;
+    let w = fluxor_contracts::node_facts::Writer::read_head(file::MAGIC, bytes)?;
+    let (pid, pid_start_ticks) = (w.writer, w.writer_start);
     let answer = &bytes[file::HEAD_LEN..];
     let (count, len, plan_generation, plan_digest) = owners::read_head(answer)?;
     let records = (0..count)
@@ -876,7 +868,7 @@ pub fn node_status_with_runtime<S: Storage>(store: &GenStore<S>) -> Result<NodeS
 /// failure (the pull-based contract: absent = runtime not up).
 fn read_owner_facts<S: Storage>(store: &GenStore<S>) -> Option<OwnerFactsFile> {
     let path =
-        published_sidecar_dir(store)?.join(fluxor_abi::platform::linux::owner_facts::FILE_NAME);
+        published_sidecar_dir(store)?.join(fluxor_contracts::node_facts::owner_facts::FILE_NAME);
     let file = parse_owner_facts(&std::fs::read(path).ok()?)?;
     if !writer_alive(file.pid, file.pid_start_ticks) {
         return None;
@@ -893,7 +885,7 @@ fn read_owner_facts<S: Storage>(store: &GenStore<S>) -> Option<OwnerFactsFile> {
 fn join_bound_endpoints(
     st: &mut NodeStatus,
     desired: &[WorkloadDesired],
-    bound: &[fluxor_abi::platform::linux::bound_endpoints::Record],
+    bound: &[fluxor_contracts::node_facts::bound_endpoints::Record],
 ) {
     for workload in &mut st.workloads {
         let (Some(slot), Some(generation)) = (workload.slot, workload.owner_generation) else {
@@ -920,14 +912,14 @@ fn parse_bound_endpoints(
 ) -> Option<(
     u32,
     u64,
-    Vec<fluxor_abi::platform::linux::bound_endpoints::Record>,
+    Vec<fluxor_contracts::node_facts::bound_endpoints::Record>,
 )> {
-    use fluxor_abi::platform::linux::bound_endpoints as file;
-    let (pid, ticks, count, len) = file::read_head(bytes)?;
+    use fluxor_contracts::node_facts::bound_endpoints as file;
+    let (w, count, len) = file::read_head(bytes)?;
     let records = (0..count)
         .map(|i| file::Record::read(&bytes[file::HEAD_LEN + i * len..]))
         .collect::<Option<Vec<_>>>()?;
-    Some((pid, ticks, records))
+    Some((w.writer, w.writer_start, records))
 }
 
 /// Load + parse + liveness-gate the network provider's bound-endpoint
@@ -935,37 +927,32 @@ fn parse_bound_endpoints(
 /// provider reporting).
 fn read_bound_endpoints<S: Storage>(
     store: &GenStore<S>,
-) -> Option<Vec<fluxor_abi::platform::linux::bound_endpoints::Record>> {
-    let path =
-        published_sidecar_dir(store)?.join(fluxor_abi::platform::linux::bound_endpoints::FILE_NAME);
+) -> Option<Vec<fluxor_contracts::node_facts::bound_endpoints::Record>> {
+    let path = published_sidecar_dir(store)?
+        .join(fluxor_contracts::node_facts::bound_endpoints::FILE_NAME);
     let (pid, ticks, records) = parse_bound_endpoints(&std::fs::read(path).ok()?)?;
     writer_alive(pid, ticks).then_some(records)
 }
 
-/// Is the status writer's process still alive AND the same process that
-/// wrote the file? procfs check of pid + process start time, so a
-/// recycled PID or a zombie is never mistaken for the writer. On a host
-/// without /proc (non-Linux dev machine) the file is trusted as-is.
-fn writer_alive(pid: u32, pid_start_ticks: u64) -> bool {
-    if !std::path::Path::new("/proc").exists() {
+/// Is the writer of a node fact file still running, and is it the process
+/// that wrote it (`node_facts` writer head)? Asked of the host's binding:
+/// the Linux binding (`abi::platform::linux::writer`) compares the pid's
+/// start ticks; a host without its `/proc` cannot be asked, and the agent
+/// takes the file as written there.
+fn writer_alive(writer: u32, writer_start: u64) -> bool {
+    if !std::path::Path::new(fluxor_abi::platform::linux::writer::STAT_DIR).exists() {
         return true;
     }
-    proc_start_ticks(pid) == Some(pid_start_ticks)
+    proc_start_ticks(writer) == Some(writer_start)
 }
 
-/// Start time of `pid` in clock ticks since boot — field 22 of
-/// `/proc/<pid>/stat`, parsed from after the LAST `)` so a comm containing
-/// spaces or parens cannot shift the fields. `None` when the process is gone
-/// or a zombie (state `Z`: it has exited; anything it wrote is history).
+/// The Linux binding's start stamp of `pid` (`abi::platform::linux::writer`):
+/// `None` when the process is gone or a zombie.
 fn proc_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let tail = &stat[stat.rfind(')')? + 1..];
-    let mut fields = tail.split_whitespace();
-    if fields.next()? == "Z" {
-        return None;
-    }
-    // The field just consumed is field 3 (`state`); `starttime` is field 22.
-    fields.nth(18)?.parse().ok()
+    use fluxor_abi::platform::linux::writer;
+    let stat =
+        std::fs::read_to_string(format!("{}{pid}{}", writer::STAT_DIR, writer::STAT_FILE)).ok()?;
+    writer::start_from_stat(&stat)
 }
 
 /// What a package directory says of the workload once it has passed admission.
@@ -1273,7 +1260,7 @@ mod tests {
         assert_eq!(store.committed().unwrap().id, 1);
         assert_eq!(load_committed_plan(&store).unwrap(), plan);
 
-        // Publish for FLUXOR_PLAN delivery: the file's bytes decode to the
+        // Publish for `--plan` delivery: the file's bytes decode to the
         // exact committed plan.
         let out = dir.join("current.plan");
         let n = publish_committed_plan(&store, &out).unwrap().unwrap();
@@ -1545,12 +1532,13 @@ mod tests {
         records: &[fluxor_abi::contracts::workload::owners::Record],
     ) -> Vec<u8> {
         use fluxor_abi::contracts::workload::owners;
-        use fluxor_abi::platform::linux::owner_facts as file;
+        use fluxor_contracts::node_facts::owner_facts as file;
         let mut b = vec![0u8; file::HEAD_LEN + owners::HEADER_LEN];
-        b[..4].copy_from_slice(&file::MAGIC);
-        b[file::PID..file::PID + 4].copy_from_slice(&pid.to_le_bytes());
-        b[file::PID_START_TICKS..file::PID_START_TICKS + 8]
-            .copy_from_slice(&pid_start_ticks.to_le_bytes());
+        fluxor_contracts::node_facts::Writer {
+            writer: pid,
+            writer_start: pid_start_ticks,
+        }
+        .write_head(file::MAGIC, &mut b);
         owners::write_head(
             &mut b[file::HEAD_LEN..],
             records.len() as u16,
@@ -1590,7 +1578,7 @@ mod tests {
     }
 
     fn facts_path(dir: &std::path::Path) -> std::path::PathBuf {
-        dir.join(fluxor_abi::platform::linux::owner_facts::FILE_NAME)
+        dir.join(fluxor_contracts::node_facts::owner_facts::FILE_NAME)
     }
 
     /// FsStorage-backed store in a fresh temp dir with workload 1 committed and
@@ -1833,11 +1821,18 @@ mod tests {
     fn bound_report(
         pid: u32,
         pid_start_ticks: u64,
-        records: &[fluxor_abi::platform::linux::bound_endpoints::Record],
+        records: &[fluxor_contracts::node_facts::bound_endpoints::Record],
     ) -> Vec<u8> {
-        use fluxor_abi::platform::linux::bound_endpoints as file;
+        use fluxor_contracts::node_facts::bound_endpoints as file;
         let mut b = vec![0u8; file::HEAD_LEN + records.len() * file::RECORD_LEN];
-        file::write_head(&mut b, pid, pid_start_ticks, records.len() as u16);
+        file::write_head(
+            &mut b,
+            fluxor_contracts::node_facts::Writer {
+                writer: pid,
+                writer_start: pid_start_ticks,
+            },
+            records.len() as u16,
+        );
         for (k, r) in records.iter().enumerate() {
             r.write(&mut b[file::HEAD_LEN + k * file::RECORD_LEN..]);
         }
@@ -1849,8 +1844,8 @@ mod tests {
         owner_generation: u32,
         protocol: u8,
         port: u16,
-    ) -> fluxor_abi::platform::linux::bound_endpoints::Record {
-        fluxor_abi::platform::linux::bound_endpoints::Record {
+    ) -> fluxor_contracts::node_facts::bound_endpoints::Record {
+        fluxor_contracts::node_facts::bound_endpoints::Record {
             owner_slot,
             owner_generation,
             protocol,
@@ -1896,7 +1891,7 @@ mod tests {
         ];
         let (store, dir) = store_with_published("endpoints", w);
         let ticks = proc_start_ticks(std::process::id()).unwrap_or(0);
-        let path = dir.join(fluxor_abi::platform::linux::bound_endpoints::FILE_NAME);
+        let path = dir.join(fluxor_contracts::node_facts::bound_endpoints::FILE_NAME);
         std::fs::write(
             &path,
             bound_report(
@@ -2146,7 +2141,7 @@ mod endpoint_join_tests {
 
     #[test]
     fn report_protocol_numbers_read_as_names() {
-        use fluxor_abi::platform::linux::bound_endpoints::Record;
+        use fluxor_contracts::node_facts::bound_endpoints::Record;
         let of = |protocol| {
             BoundEndpoint::of(&Record {
                 owner_slot: 1,

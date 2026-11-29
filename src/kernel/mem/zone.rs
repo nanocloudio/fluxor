@@ -9,8 +9,11 @@
 //! - **RP**: one static pool in `.bss` of the silicon's `[kernel]
 //!   kernel_pool_kb`, what its static-RAM budget holds beside the kernel's
 //!   fixed statics.
-//! - **Linux**: one anonymous mapping of the plan's arenas, made when the
-//!   first plan places them; pages are backed as they are written.
+//! - **A process host**: one mapping of exactly the plan's arenas from the
+//!   host (`platform::process::map_zone`, at a [`CODE_GRAIN`] boundary, so
+//!   the code region starts at its bottom and nothing is lost to aligning
+//!   it), made when the first plan places them; pages are backed as they are
+//!   written. Its tables come from the host's allocator, not the zone.
 //! - **wasm**: one static of the profile's arenas, paged in by `memory.grow`
 //!   as it is touched.
 //!
@@ -70,7 +73,7 @@ pub use super::extents::carve_down;
 /// Alignment of the channel buffer arena: one cache line, the alignment every
 /// channel buffer has (`ring_size::RING_ALIGN`).
 pub const BUFFER_ALIGN: usize = fluxor_contracts::ring_size::RING_ALIGN as usize;
-/// Granule of the code region: the largest page an aarch64 Linux kernel uses,
+/// Granule of the code region: 64 KiB, the largest page an aarch64 host uses,
 /// so protecting one region never changes a neighbour's on any host.
 pub const CODE_GRAIN: usize = 64 * 1024;
 
@@ -182,6 +185,16 @@ pub const fn split(
     })
 }
 
+/// Bytes of a zone that holds exactly `code` bytes of code region, `buffer`
+/// bytes of channel buffer arena and `state` bytes of module state arena,
+/// with no tables: what a process host maps ([`split`] of
+/// `[lo, lo + zone_bytes(..))`, `lo` a multiple of [`CODE_GRAIN`], leaves a
+/// state arena of exactly `state`). Pure, so a host test pins it against
+/// [`split`].
+pub const fn zone_bytes(code: usize, buffer: usize, state: usize) -> usize {
+    code.next_multiple_of(CODE_GRAIN) + buffer.next_multiple_of(BUFFER_ALIGN) + state
+}
+
 static LOCK: SpinLock = SpinLock::new();
 /// Serialises placement: a plan's, or a hosted kernel's first use.
 static PLACING: SpinLock = SpinLock::new();
@@ -276,8 +289,8 @@ impl Guard {
 }
 
 /// Give the kernel its zone, `[lo, hi)`. Called once at boot by an aarch64
-/// platform, before any table is sized (on RP the zone is [`POOL`], on Linux
-/// and wasm the first placement installs it).
+/// platform, before any table is sized (on RP the zone is [`POOL`], on a process
+/// host and wasm the first placement installs it).
 pub fn install(lo: usize, hi: usize) {
     let _g = Guard::acquire();
     ZONE_LO.store(lo, Ordering::Relaxed);
@@ -533,27 +546,15 @@ pub fn begin_plan() -> PlanWindow {
     PlanWindow { irq }
 }
 
-/// Linux: map the zone the plan's arenas need, once.
-#[cfg(feature = "host-linux")]
+/// A process host: map the zone the plan's arenas need from the host, once.
+#[cfg(fluxor_process)]
 fn ensure_zone_for(bytes: usize) -> bool {
     if ZONE_HI.load(Ordering::Relaxed) != 0 {
         return true;
     }
-    // SAFETY: a fresh private anonymous mapping; nothing else refers to it.
-    let p = unsafe {
-        libc::mmap(
-            core::ptr::null_mut(),
-            bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-            -1,
-            0,
-        )
-    };
-    if p == libc::MAP_FAILED {
+    let Some(lo) = crate::platform::process::map_zone(bytes, CODE_GRAIN) else {
         return false;
-    }
-    let lo = p as usize;
+    };
     ZONE_LO.store(lo, Ordering::Relaxed);
     ZONE_HI.store(lo + bytes, Ordering::Relaxed);
     FLOOR.store(lo + bytes, Ordering::Release);
@@ -643,12 +644,10 @@ fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split
     if PLACED.load(Ordering::Acquire) {
         return Ok(placed_split());
     }
-    #[cfg(any(feature = "host-linux", feature = "host-wasm"))]
+    #[cfg(any(fluxor_process, feature = "host-wasm"))]
     {
         let state = ledger::ceiling_bytes(res::POOL_STATE_ARENA) as usize;
-        let total = state.next_multiple_of(CODE_GRAIN)
-            + code.next_multiple_of(CODE_GRAIN)
-            + buffer.next_multiple_of(CODE_GRAIN);
+        let total = zone_bytes(code, buffer, state);
         if !ensure_zone_for(total) {
             return Err(Refusal {
                 over: Over::StateArena,

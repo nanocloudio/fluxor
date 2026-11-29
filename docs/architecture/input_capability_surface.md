@@ -32,12 +32,12 @@ shape regardless of which producer is on the other end:
 | `TextEvents`        | Committed text, compositions, deletions and selection moves from the platform's text machinery | `wasm_browser_accessibility`, `linux_display` (window) |
 | `AccessibilityTree` | The controls an application draws, as a tree of nodes | the application itself                                    |
 | `AccessibilityActions` | What assistive technology or a pointer did to a mirrored control | `wasm_browser_accessibility`                      |
-| `GamepadEvents`     | Gamepad state snapshots                      | `wasm_browser_gamepad`, `wasm_browser_touch_gamepad_overlay`   |
-| `MidiEvents`        | Pre-decoded MIDI 1.0 channel-voice events    | `wasm_browser_midi_in`, `linux_alsa_midi`                      |
+| `GamepadEvents`     | Gamepad state snapshots                      | `wasm_browser_gamepad`, `touch_gamepad_overlay`   |
+| `MidiEvents`        | Pre-decoded MIDI 1.0 channel-voice events    | `usb_midi_host`                                                |
 | `OctetStream` (button wire) | Debounced single-button transitions  | `modules/drivers/button`, `flash_rp` (BOOTSEL), `wasm_browser_button` |
 | `FmpMessage`        | Semantic commands after mapping              | `modules/foundation/gesture`, `wasm_browser_action`                    |
 | `SurfaceTraits`     | Environment-plane snapshots (viewport, modality, audio config) | `wasm_browser_surface_traits`, `linux_surface_traits` |
-| `InputBinaryState`  | Keyboard-state snapshots on a single port    | `wasm_browser_dom_input`                                       |
+| `InputBinaryState`  | Keyboard-state snapshots on a single port    | none in this tree; a keyboard source emits `KeyEvents`        |
 | `InputEvent`        | Generic surface: a driver's own record shape, for a device that fits none of the per-class surfaces | `gt911` touch driver             |
 | `GestureMatch`      | Recognised gesture pattern                   | gesture recognisers                                            |
 
@@ -66,7 +66,7 @@ Fixed 8-byte frame modelled on the W3C UIEvents `KeyboardEvent` spec:
 ```
 
 `key_code` is the logical key after keymap; `scan_code` is the
-physical code (USB HID usage or evdev keycode). Games and emulators
+physical code (USB HID usage, or the host input device's own code). Games and emulators
 key on `scan_code` (layout-independent); terminals and text editors
 key on `key_code`.
 
@@ -106,7 +106,7 @@ same way. `wheel_unit` says what `dx` and `dy` count:
 | `wheel_unit` | `dx`, `dy` | Source |
 |---|---|---|
 | `WHEEL_PIXELS` (0)  | eighths of a surface pixel | a trackpad's smooth scroll |
-| `WHEEL_DETENTS` (1) | 1/120 of a detent, the unit of USB HID high-resolution wheels and evdev's `REL_WHEEL_HI_RES` | a wheel with notches |
+| `WHEEL_DETENTS` (1) | 1/120 of a detent, the unit of USB HID high-resolution wheels | a wheel with notches |
 
 Signs follow the W3C `WheelEvent`: positive `dy` scrolls toward the
 end (content moves up), positive `dx` toward the right. A detent is
@@ -121,7 +121,7 @@ or names an unknown unit.
 | Producer | Wheel mapping |
 |---|---|
 | `wasm_browser_pointer` | the page's `wheel` event: pixel deltas scaled to surface pixels, line deltas as detents, page deltas as the surface's height in pixels; a wheel with Ctrl held is the browser's zoom and is not forwarded |
-| `linux_pointer` | `REL_WHEEL_HI_RES` / `REL_HWHEEL_HI_RES` as they are; `REL_WHEEL` / `REL_HWHEEL` times 120 from a device that sends no high-resolution code (the kernel sends both from one that does); evdev's positive `REL_WHEEL` is away from the user, so `dy` is its negation |
+| `linux_pointer` | the device's high-resolution wheel codes as they are; its whole-detent codes times 120 from a device that sends no high-resolution code (a device that has both sends both, counted once); a device's positive vertical wheel is away from the user, so `dy` is its negation |
 | `linux_display` (window) | the window's line scroll as detents, its smooth scroll as pixels divided by the window's `scale`; a window reports the way content moves, so both axes change sign |
 
 ### `TextEvents` — `crates/fluxor-abi/src/contracts/input/text.rs`
@@ -328,7 +328,7 @@ Three input roles sit above the surface family:
   knowledge. `modules/foundation/gesture` consumes button bytes and
   emits FMP commands (`next`, `prev`, `toggle`, `select`,
   `long_press`, `on`, `off`, remappable per graph);
-  `wasm_browser_touch_gamepad_overlay` consumes `PointerEvents` and
+  `touch_gamepad_overlay` consumes `PointerEvents` and
   emits `GamepadEvents`.
 - **Consumer** — executes semantic commands or consumes mapped state,
   without depending on whether input was physical, virtual, local, or

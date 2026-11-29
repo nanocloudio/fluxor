@@ -675,10 +675,10 @@ On the Linux target there is ordinarily no IP module in the graph. The
 `linux_net` platform module presents the same lanes over the net_proto
 surface and bridges them to host sockets, so the same consumer modules run
 unchanged. The Linux variant of `stacks/net.toml` instantiates it. A host
-provider serves it out of the runtime's process: the build makes the
-instance a `host_lane` running `fluxor-provider-net`, which also serves
+provider serves it out of the runtime's process: the build realises the
+instance as `fluxor-provider-net`, which also serves
 `net_route` and `net_policy` and takes address control on the lane's one
-static pair (`addr_ctl` / `addr_evt`). A static pair carries fixed-role
+static channel (`addr_ctl` / `addr_evt`). A static channel carries fixed-role
 channels alone: socket traffic on one is refused at build. Every lane —
 the node graph's, attached first, and each workload's — is one of the
 provider's dynamic lanes, drained in attach order; records cross whole on
@@ -688,9 +688,12 @@ carry is closed, its events ending in error.
 
 A graph that needs the stack itself — the transport-continuity surfaces
 checkpoint connections `ip` owns, which a host socket is not — runs `ip`
-over the `linux_eth` native module instead: an Ethernet frame driver on a Linux
-interface, either an `AF_PACKET` socket bound to an existing one (with no
-address of its own, in a network namespace the runtime owns) or a TAP.
+over `linux_eth` instead: an Ethernet frame driver on a Linux interface,
+either an `AF_PACKET` socket bound to an existing one (with no address of its
+own, in a network namespace the runtime owns) or a TAP. It is the host
+provider `fluxor-provider-eth`, the one process that
+keeps `CAP_NET_RAW` for it; frames cross the lane as `[len:u16 LE][frame]`
+records.
 
 ### Lanes for a workload staged at runtime
 
@@ -765,8 +768,8 @@ and `ip` apply one rule; `linux_net` gives a lane's owner no address of
 its own, so a confined owner listens nowhere there.
 
 Two providers implement lanes. On Linux, `linux_net` is the provider (the
-lane target `linux_net`, its `host_lane` carrying each lane to the host
-network provider); it serves both surfaces on a lane, each endpoint the
+lane target `linux_net`, which carries each lane to the host network
+provider); it serves both surfaces on a lane, each endpoint the
 lane's own. On bare metal, `ip` is: it
 claims the provider role from the kernel's workload backend
 (`workload::NET_PROVIDE`) and takes each lane change the kernel queues for
@@ -1237,7 +1240,7 @@ the agent's own fence count as the cutoff index, and the custody
 generation, which is the `fence_gen` a coordinator presents on
 `CMD_SC_ACTIVATE`. An actuator that does not confirm is refused
 `refusal::ACTUATOR`, leaving the host's state unknown and the standby
-unactivated. The reference agent is `modules/fixtures/fence_agent/`: its
+unactivated. The reference agent is the `fence_agent` module: its
 actuator is a command run on its own node through the node's command
 runner (`host_process::PROC_SPAWN`),
 by default the rig's power backend (`fluxor rig power off` / `on`), so a

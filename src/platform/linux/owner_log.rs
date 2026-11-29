@@ -41,6 +41,7 @@
 //! Linux logger tee.
 
 extern crate alloc;
+use crate::platform::linux::state_cell::StateCell;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -93,63 +94,62 @@ struct Detached {
     ring: Box<Ring>,
 }
 
-/// Released rings awaiting their last flush, oldest first. Scheduler thread
-/// only, like the slot table.
-static mut DETACHED: Vec<Detached> = Vec::new();
-
-/// Detached rings dropped unflushed because the list was full.
-static mut DETACHED_DROPPED: u64 = 0;
-
-fn detached() -> &'static mut Vec<Detached> {
-    // SAFETY: scheduler-thread single-writer state, reached through a raw
-    // pointer, never a `&mut STATIC` formed twice at once.
-    unsafe { &mut *core::ptr::addr_of_mut!(DETACHED) }
+/// Released rings awaiting their last flush, oldest first, and how many
+/// were dropped unflushed because the list was full.
+struct DetachedList {
+    rings: Vec<Detached>,
+    dropped: u64,
 }
+
+static DETACHED: StateCell<DetachedList> = StateCell::new(
+    "owner_log::DETACHED",
+    DetachedList {
+        rings: Vec::new(),
+        dropped: 0,
+    },
+);
 
 /// Move `ring`, released from `slot`, to the list awaiting its flush. The
 /// list holds at most one ring per owner slot the table holds: a flusher
 /// that keeps up writes each one by its next tick, so a full list is one
 /// whose writes keep failing, and its oldest ring is dropped and counted.
-fn detach(slot: usize, ring: Box<Ring>) {
-    let list = detached();
-    let bound = slots().max(1);
-    while list.len() >= bound {
-        list.remove(0);
-        // SAFETY: scheduler-thread state.
-        unsafe { DETACHED_DROPPED += 1 };
+fn detach_bounded(slots: usize, slot: usize, ring: Box<Ring>) {
+    let mut list = DETACHED.lock();
+    let bound = slots.max(1);
+    while list.rings.len() >= bound {
+        list.rings.remove(0);
+        list.dropped += 1;
     }
-    list.push(Detached { slot, ring });
+    list.rings.push(Detached { slot, ring });
 }
 
 /// The released ring of `(slot, uid, generation)` awaiting its flush, taken
 /// back off the list.
 fn reattach(slot: usize, uid: [u8; 16], generation: u32) -> Option<Box<Ring>> {
-    let list = detached();
+    let mut list = DETACHED.lock();
     let i = list
+        .rings
         .iter()
         .position(|d| d.slot == slot && d.ring.installed == (uid, generation))?;
-    Some(list.remove(i).ring)
+    Some(list.rings.remove(i).ring)
 }
 
+type Rings = Table<Option<Box<Ring>>, MAX_OWNERS>;
+
 /// The ring of every owner slot, `None` while the slot has no owner.
-static mut RINGS: Table<Option<Box<Ring>>, MAX_OWNERS> = crate::boot_table!(
-    MAX_OWNERS,
-    None,
-    crate::abi::contracts::resource::POOL_OWNERS
-);
+static RINGS: StateCell<Rings> =
+    StateCell::new("owner_log::RINGS", crate::boot_table!(MAX_OWNERS, None));
 
 /// A platform flushes released rings to their files ([`set_flusher`]).
 static FLUSHER: AtomicBool = AtomicBool::new(false);
 
-fn rings() -> &'static mut Table<Option<Box<Ring>>, MAX_OWNERS> {
-    // SAFETY: scheduler-thread single-writer state (see the module doc); the
-    // table is reached through a raw pointer, never a `&mut STATIC` formed
-    // twice at once.
-    unsafe { &mut *core::ptr::addr_of_mut!(RINGS) }
-}
-
-fn ring(slot: usize) -> Option<&'static mut Ring> {
-    rings().get_mut(slot).and_then(|r| r.as_deref_mut())
+/// Run `f` on `slot`'s ring, if it has one.
+fn with_ring<R>(slot: usize, f: impl FnOnce(&mut Ring) -> R) -> Option<R> {
+    RINGS
+        .lock()
+        .get_mut(slot)
+        .and_then(|r| r.as_deref_mut())
+        .map(f)
 }
 
 /// Size the slot table to the owner table's `n` slots.
@@ -157,31 +157,31 @@ fn ring(slot: usize) -> Option<&'static mut Ring> {
 /// # Safety
 /// Graph-preparation context: no reference into the table is live.
 pub unsafe fn size(n: usize) -> Result<(), TableError> {
-    let t = &*core::ptr::addr_of!(RINGS);
+    let t = RINGS.lock();
     t.reserve(n)?;
     t.grow(n)
 }
 
 /// Slots the table holds: what a flush walks.
 pub fn slots() -> usize {
-    rings().len()
+    RINGS.lock().len()
 }
 
 /// Rings held: one per live owner, plus detached ones awaiting their flush.
 pub fn rings_held() -> usize {
-    rings().iter().filter(|r| r.is_some()).count() + detached().len()
+    let held = RINGS.lock().iter().filter(|r| r.is_some()).count();
+    held + DETACHED.lock().rings.len()
 }
 
 /// Released rings awaiting their last flush.
 pub fn detached_count() -> usize {
-    detached().len()
+    DETACHED.lock().rings.len()
 }
 
 /// Released rings dropped unflushed because the list awaiting the flush was
 /// full.
 pub fn detached_dropped() -> u64 {
-    // SAFETY: scheduler-thread state.
-    unsafe { DETACHED_DROPPED }
+    DETACHED.lock().dropped
 }
 
 /// A platform will write released rings to their files
@@ -196,7 +196,10 @@ pub fn set_flusher(on: bool) {
 /// counter, preserving seq monotonicity across commits.
 /// A genuinely new owner starts at `seq` 0. Scheduler thread only.
 pub fn install_slot(slot: usize, uid: [u8; 16], generation: u32) {
-    let Some(entry) = rings().get_mut(slot) else {
+    let mut rings = RINGS.lock();
+    let rings = &mut *rings;
+    let len = rings.len();
+    let Some(entry) = rings.get_mut(slot) else {
         return;
     };
     match entry {
@@ -206,7 +209,7 @@ pub fn install_slot(slot: usize, uid: [u8; 16], generation: u32) {
             // predecessor's records wait for their flush, detached, and the
             // new owner starts its own.
             if let Some(old) = entry.take() {
-                detach(slot, old);
+                detach_bounded(len, slot, old);
             }
             *entry = Some(Box::new(Ring::new(uid, generation)));
         }
@@ -232,14 +235,14 @@ pub fn install_slot(slot: usize, uid: [u8; 16], generation: u32) {
 /// empty when this returns, so a new owner seated there cannot touch the
 /// freed owner's records. Scheduler thread only.
 pub fn release_slot(slot: usize) {
-    let Some(entry) = rings().get_mut(slot) else {
+    let mut rings = RINGS.lock();
+    let len = rings.len();
+    let Some(r) = rings.get_mut(slot).and_then(Option::take) else {
         return;
     };
-    let Some(r) = entry.take() else {
-        return;
-    };
+    drop(rings);
     if FLUSHER.load(Ordering::Relaxed) {
-        detach(slot, r);
+        detach_bounded(len, slot, r);
     }
 }
 
@@ -259,7 +262,7 @@ pub struct DetachedRing<'a> {
 /// `true` for has been written and is freed, one it returns `false` for stays
 /// for the next flush. Scheduler thread only.
 pub fn flush_detached(mut write: impl FnMut(&DetachedRing<'_>) -> bool) {
-    detached().retain(|d| {
+    DETACHED.lock().rings.retain(|d| {
         let view = DetachedRing {
             slot: d.slot,
             uid: d.ring.installed.0,
@@ -292,29 +295,31 @@ pub fn push_on_slot(
     module: &[u8],
     message: &[u8],
 ) {
-    let Some(r) = ring_for_push(slot, uid, generation) else {
+    if !ring_ready(slot, uid, generation) {
         return;
-    };
-    let seq = r.state.next_seq();
-    let record = LogRecord {
-        owner_uid: uid,
-        owner_generation: generation,
-        plan_generation,
-        timestamp_unix_ms,
-        seq,
-        module: module.to_vec(),
-        message: message.to_vec(),
-    };
-    let frame = record.encode();
-    r.state.push(&mut r.buf, &frame);
+    }
+    with_ring(slot, |r| {
+        let seq = r.state.next_seq();
+        let record = LogRecord {
+            owner_uid: uid,
+            owner_generation: generation,
+            plan_generation,
+            timestamp_unix_ms,
+            seq,
+            module: module.to_vec(),
+            message: message.to_vec(),
+        };
+        let frame = record.encode();
+        r.state.push(&mut r.buf, &frame);
+    });
 }
 
 /// The ring a record for `slot` lands in. The node owner's slot's starts with its
 /// first record; a workload slot's exists while its owner does, and one
-/// whose owner was installed without the kernel's table seeing it (an owner
-/// a test drives directly) starts here if that owner is live.
-fn ring_for_push(slot: usize, uid: [u8; 16], generation: u32) -> Option<&'static mut Ring> {
-    if ring(slot).is_none() {
+/// whose owner was installed without the kernel's table seeing it starts here
+/// if that owner is live.
+fn ring_ready(slot: usize, uid: [u8; 16], generation: u32) -> bool {
+    if with_ring(slot, |_| ()).is_none() {
         let live = slot == 0
             || crate::kernel::exec::scheduler::owners()
                 .lookup(crate::kernel::workload::owner::OwnerHandle {
@@ -323,19 +328,18 @@ fn ring_for_push(slot: usize, uid: [u8; 16], generation: u32) -> Option<&'static
                 })
                 .is_some();
         if !live {
-            return None;
+            return false;
         }
         install_slot(slot, uid, generation);
     }
-    ring(slot)
+    true
 }
 
 /// Snapshot `slot`'s persisted header and retained records for the platform to
 /// flush to its ring file. Reader-side; allocation is fine here (not the emit
 /// hot path). Scheduler thread only.
 pub fn snapshot_slot(slot: usize) -> Option<(RingHeader, Vec<LogRecord>)> {
-    let r = ring(slot)?;
-    Some((r.state.header(), r.state.frames(&r.buf)))
+    with_ring(slot, |r| (r.state.header(), r.state.frames(&r.buf)))
 }
 
 /// Snapshot `slot`'s persisted header and a **copy of its raw ring buffer
@@ -343,20 +347,19 @@ pub fn snapshot_slot(slot: usize) -> Option<(RingHeader, Vec<LogRecord>)> {
 /// read back by the reader's wrap-aware walk from `head_off`). Scheduler thread
 /// only; allocation is fine here (flush path).
 pub fn snapshot_slot_bytes(slot: usize) -> Option<(RingHeader, Vec<u8>)> {
-    let r = ring(slot)?;
-    Some((r.state.header(), r.buf.to_vec()))
+    with_ring(slot, |r| (r.state.header(), r.buf.to_vec()))
 }
 
 /// The `(uid, generation)` installed on `slot`, for naming the slot's ring file
 /// `<uid>.<slot>.<generation>.ring`. A slot with no ring returns the all-zero
 /// UID (owner 0 / system uses slot 0). Scheduler thread only.
 pub fn installed_identity(slot: usize) -> ([u8; 16], u32) {
-    ring(slot).map_or(([0u8; 16], 0), |r| r.installed)
+    with_ring(slot, |r| r.installed).unwrap_or(([0u8; 16], 0))
 }
 
 /// The `seq` the next record on `slot` will receive — lets a flush decide
 /// whether anything is new since its last write without cloning records.
 /// 0 for a slot with no ring.
 pub fn next_seq(slot: usize) -> u64 {
-    ring(slot).map_or(0, |r| r.state.next_seq())
+    with_ring(slot, |r| r.state.next_seq()).unwrap_or(0)
 }

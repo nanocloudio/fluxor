@@ -23,6 +23,7 @@ use crate::abi::contracts::workload as wl;
 use crate::abi::platform::linux::host_process as hp;
 use crate::kernel::module::user_span::UserSpan;
 use crate::kernel::workload::owner::OwnerHandle;
+use crate::platform::linux::state_cell::StateCell;
 
 // Host-process ops (class `host_process`, `abi::platform::linux::host_process`
 // has the wire formats) arrive at [`host_process_dispatch`] with what the
@@ -75,11 +76,10 @@ fn may_use(slot: &WorkloadSlot) -> bool {
 /// allocated is freed with its storage root, as the graph backend frees one
 /// at DESTROY. Returns the sandbox's answer.
 unsafe fn release_slot(idx: usize) -> i32 {
-    let slots = &mut *core::ptr::addr_of_mut!(LINUX_WORKLOADS);
-    let slot = slots[idx];
+    let slot = LINUX_WORKLOADS.lock()[idx];
     let rc = hp_destroy(slot.backend_idx);
     super::host_lane::owner_facts::ended(slot.owner);
-    slots[idx] = WORKLOAD_EMPTY;
+    LINUX_WORKLOADS.lock()[idx] = WORKLOAD_EMPTY;
     retire_handles(idx);
     if slot.allocated {
         free_allocated_owner(slot.owner);
@@ -96,11 +96,11 @@ unsafe fn free_allocated_owner(owner: OwnerHandle) {
     crate::kernel::exec::scheduler::owners_mut().free(owner);
 }
 
-static mut LINUX_WORKLOADS: crate::kernel::mem::table::Table<WorkloadSlot, MAX_WORKLOADS> = crate::boot_table!(
-    MAX_WORKLOADS,
-    WORKLOAD_EMPTY,
-    crate::abi::contracts::resource::POOL_SANDBOXES
-);
+static LINUX_WORKLOADS: StateCell<crate::kernel::mem::table::Table<WorkloadSlot, MAX_WORKLOADS>> =
+    StateCell::new(
+        "LINUX_WORKLOADS",
+        crate::boot_table!(MAX_WORKLOADS, WORKLOAD_EMPTY),
+    );
 
 /// Size the workload table to the sandbox table's `n` slots, all committed.
 ///
@@ -110,7 +110,7 @@ pub unsafe fn size_workloads(n: usize) -> Result<(), crate::kernel::mem::table::
     if n > MAX_WORKLOADS {
         return Err(crate::kernel::mem::table::TableError::Ceiling);
     }
-    let t = &*core::ptr::addr_of!(LINUX_WORKLOADS);
+    let t = LINUX_WORKLOADS.lock();
     t.reserve(n)?;
     t.grow(n)
 }
@@ -427,8 +427,11 @@ unsafe fn workload_create_as(buf: &[u8], allocated: &mut Option<OwnerHandle>) ->
     }
     let owner = match crate::kernel::exec::scheduler::owners().find_by_uid(identity) {
         Some(h) => {
-            let slots = &*core::ptr::addr_of!(LINUX_WORKLOADS);
-            if slots.iter().any(|s| s.in_use && s.owner == h) {
+            if LINUX_WORKLOADS
+                .lock()
+                .iter()
+                .any(|s| s.in_use && s.owner == h)
+            {
                 return errno::EEXIST;
             }
             h
@@ -515,7 +518,7 @@ unsafe fn workload_create_as(buf: &[u8], allocated: &mut Option<OwnerHandle>) ->
         return backend_idx;
     }
 
-    let slots = &mut *core::ptr::addr_of_mut!(LINUX_WORKLOADS);
+    let mut slots = LINUX_WORKLOADS.lock();
     let widx = match slots.iter().position(|s| !s.in_use) {
         Some(i) => i,
         None => {
@@ -534,6 +537,7 @@ unsafe fn workload_create_as(buf: &[u8], allocated: &mut Option<OwnerHandle>) ->
         allocated: allocated.is_some(),
         holder: crate::kernel::exec::scheduler::caller_owner(),
     };
+    drop(slots);
     // Host providers that take owner facts learn the owner's process.
     if let Some(pid) = super::host_backend::hp_container_pid(backend_idx) {
         super::host_lane::owner_facts::started(owner, pid);
@@ -545,7 +549,7 @@ unsafe fn workload_create_as(buf: &[u8], allocated: &mut Option<OwnerHandle>) ->
 /// for no such workload, `EACCES` for one it may not act on ([`may_use`]).
 unsafe fn workload_backend_idx(raw: i32) -> Result<i32, i32> {
     use crate::kernel::sys::errno;
-    let slots = &*core::ptr::addr_of!(LINUX_WORKLOADS);
+    let slots = LINUX_WORKLOADS.lock();
     match usize::try_from(raw).ok().and_then(|i| slots.get(i)) {
         Some(s) if s.in_use && may_use(s) => Ok(s.backend_idx),
         Some(s) if s.in_use => Err(errno::EACCES),
@@ -564,7 +568,7 @@ fn portable_signo(signo: u32) -> Option<u8> {
 
 /// The host-process workload slot whose owner carries `identity`.
 unsafe fn slot_by_identity(identity: &[u8]) -> Option<usize> {
-    let slots = &*core::ptr::addr_of!(LINUX_WORKLOADS);
+    let slots = LINUX_WORKLOADS.lock();
     let owners = crate::kernel::exec::scheduler::owners();
     (0..slots.len()).find(|&i| {
         slots[i].in_use
@@ -595,9 +599,8 @@ fn retire_handles(idx: usize) {
 ///
 /// Two backends answer, chosen by the CREATE's source kind: a host-process
 /// bundle runs as an isolated host process, and an fmod graph is staged into
-/// the live graph by `kernel::workload::workload_graph`. Single-threaded
-/// platform dispatch: the `static mut` provider state is touched only on the
-/// scheduler thread.
+/// the live graph by `kernel::workload::workload_graph`. Its tables are
+/// reached through their guards (`state_cell`).
 pub fn linux_workload_dispatch(
     handle: i32,
     opcode: u32,
@@ -625,8 +628,8 @@ pub fn linux_workload_dispatch(
 /// [`linux_workload_dispatch`]'s body.
 ///
 /// # Safety
-/// Scheduler thread only: touches `static mut` provider state without
-/// synchronization.
+/// Scheduler thread only: it calls the host-process backend's raw system
+/// calls on the caller's buffers.
 unsafe fn workload_dispatch_on_thread(
     handle: i32,
     opcode: u32,
@@ -673,12 +676,12 @@ unsafe fn workload_dispatch_on_thread(
         let Some(idx) = slot_by_identity(id) else {
             return errno::ENOENT;
         };
-        let slots = &*core::ptr::addr_of!(LINUX_WORKLOADS);
-        if !may_use(&slots[idx]) {
+        let slot = LINUX_WORKLOADS.lock()[idx];
+        if !may_use(&slot) {
             return errno::EACCES;
         }
         if opcode == wl::LOOKUP {
-            let owner = slots[idx].owner;
+            let owner = slot.owner;
             let out = &mut arg[..6];
             out[0..2].copy_from_slice(&owner.slot.to_le_bytes());
             out[2..6].copy_from_slice(&owner.generation.to_le_bytes());
@@ -750,17 +753,19 @@ fn workload_options(out: &mut [u8]) -> i32 {
 /// platform's owner release (`owner_release`) on every `free_owner`, which
 /// frees the owner itself, so the slot is only cleared here.
 pub fn linux_workload_close_owner(owner: OwnerHandle) {
-    // SAFETY: platform-thread single-writer access to the workload table and the
-    // backend slots it owns.
-    unsafe {
-        let slots = &mut *core::ptr::addr_of_mut!(LINUX_WORKLOADS);
-        for (idx, slot) in slots.iter_mut().enumerate() {
-            if slot.in_use && slot.owner == owner {
-                hp_destroy(slot.backend_idx);
-                *slot = WORKLOAD_EMPTY;
-                retire_handles(idx);
-            }
+    let mut ended = Vec::new();
+    for (idx, slot) in LINUX_WORKLOADS.lock().iter_mut().enumerate() {
+        if slot.in_use && slot.owner == owner {
+            ended.push((idx, slot.backend_idx));
+            *slot = WORKLOAD_EMPTY;
         }
+    }
+    for (idx, backend_idx) in ended {
+        // SAFETY: the backend slot this workload held, now no workload's.
+        unsafe {
+            hp_destroy(backend_idx);
+        }
+        retire_handles(idx);
     }
 }
 

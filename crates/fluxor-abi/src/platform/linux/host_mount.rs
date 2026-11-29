@@ -8,7 +8,7 @@
 //
 // The platform holds the policy, not the caller:
 // - every mount point lies under one mount root the operator configures
-//   (`FLUXOR_MOUNT_ROOT`); a caller names a directory relative to it, and a
+//   (`fluxor-linux --mount-root`); a caller names a directory relative to it, and a
 //   path that climbs out (`..`, absolute) is refused;
 // - the source must be a block device;
 // - every mount is `nodev` and `nosuid`;

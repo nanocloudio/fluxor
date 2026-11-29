@@ -66,11 +66,6 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
         self.slots.grow(n)
     }
 
-    /// Size a table no plan has sized to `n()` slots.
-    pub fn size_unplanned(&self, n: impl FnOnce() -> usize) {
-        self.slots.size_unplanned(n);
-    }
-
     /// Slots the table holds.
     pub fn capacity(&self) -> usize {
         self.slots.len().min(handle::INDEX_LIMIT)
@@ -100,6 +95,7 @@ impl<T: Copy, const N: usize> HandleTable<T, N> {
     }
 
     /// The live slot `index` at `generation`.
+    #[inline(always)]
     pub fn get(&self, index: u32, generation: u16) -> Option<&T> {
         self.slots
             .get(index as usize)

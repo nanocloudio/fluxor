@@ -13,12 +13,20 @@
 // and this runtime together, and the CLI forwards what it got. Counting the
 // forward as a second request would turn every ordinary stop into an
 // immediate one.
+//
+// "Again" matters for the same reason: one sender often delivers one request
+// twice at once, to the process and to its process group (`timeout` does,
+// as do supervisors that stop a whole group). The two arrive within
+// microseconds, or a scheduling slice when the sender is preempted between
+// them; a person or a supervisor asking again takes far longer. So a repeat
+// from the same sender within [`SAME_REQUEST_US`] of the first is that
+// request, and only a later one stops at once.
 
 use crate::platform::linux::owner_log_tee::flush_owner_rings;
 
 use crate::kernel::exec::scheduler;
-use crate::platform::linux::cli_io::restore_terminal;
 use crate::platform::linux::owner_facts::OwnerFactsWriter;
+use crate::platform::linux::terminal_modes;
 use std::process;
 use std::time::Duration;
 use std::time::Instant;
@@ -30,9 +38,26 @@ static STOP_REQUESTED: crate::arch::atomic::AtomicBool =
 static STOP_SIGNAL: crate::arch::atomic::AtomicI32 = crate::arch::atomic::AtomicI32::new(0);
 /// Who asked first (`si_pid`; 0 for the kernel, as for a terminal's Ctrl-C).
 static STOP_SENDER: crate::arch::atomic::AtomicI32 = crate::arch::atomic::AtomicI32::new(0);
+/// When the first request arrived, in monotonic microseconds.
+static STOP_AT_US: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
+
+/// How long after the first request a repeat from the same sender is still
+/// that request, delivered by a second route (see the module comment).
+const SAME_REQUEST_US: u64 = 50_000;
+
+/// Monotonic microseconds, read the async-signal-safe way.
+fn monotonic_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime is async-signal-safe and writes only `ts`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64).saturating_mul(1_000_000) + (ts.tv_nsec as u64) / 1_000
+}
 
 /// How long a drain may take before the runtime exits regardless, unless
-/// `FLUXOR_DRAIN_MS` says otherwise.
+/// `--drain-ms` says otherwise.
 const DEFAULT_DRAIN_MS: u64 = 10_000;
 
 extern "C" fn stop_signal_handler(sig: i32, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
@@ -44,9 +69,11 @@ extern "C" fn stop_signal_handler(sig: i32, info: *mut libc::siginfo_t, _ctx: *m
         // handler, and it is non-null here.
         unsafe { (*info).si_pid() }
     };
+    let now = monotonic_us();
     if !STOP_REQUESTED.load(Ordering::Acquire) {
         STOP_SIGNAL.store(sig, Ordering::Release);
         STOP_SENDER.store(sender, Ordering::Release);
+        STOP_AT_US.store(now, Ordering::Release);
         STOP_REQUESTED.store(true, Ordering::Release);
         return;
     }
@@ -54,8 +81,12 @@ extern "C" fn stop_signal_handler(sig: i32, info: *mut libc::siginfo_t, _ctx: *m
         // The same request by another route.
         return;
     }
+    if now.saturating_sub(STOP_AT_US.load(Ordering::Acquire)) < SAME_REQUEST_US {
+        // The same request, delivered twice at once.
+        return;
+    }
     // Asked twice: stop now, with the default disposition.
-    restore_terminal();
+    terminal_modes::restore();
     // SAFETY: signal + raise are async-signal-safe libc calls with constant
     // arguments; nothing here touches Rust-managed state.
     unsafe {
@@ -89,7 +120,7 @@ pub(super) fn stop_requested() -> bool {
 /// End the process by the signal that stopped it.
 fn exit_by_stop_signal() -> ! {
     let sig = STOP_SIGNAL.load(crate::arch::atomic::Ordering::Acquire);
-    restore_terminal();
+    terminal_modes::restore();
     // Dying by the signal skips `atexit`: stop the host providers first, so
     // each takes down what it holds on the host before the runtime goes.
     crate::platform::linux::host_lane::stop_all();
@@ -116,13 +147,27 @@ pub(super) fn finish_stop(
     exit_by_stop_signal();
 }
 
-/// The drain deadline: `FLUXOR_DRAIN_MS`, or [`DEFAULT_DRAIN_MS`].
+/// The drain deadline: `--drain-ms`, or [`DEFAULT_DRAIN_MS`].
 fn drain_deadline() -> Duration {
-    let ms = std::env::var("FLUXOR_DRAIN_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_DRAIN_MS);
-    Duration::from_millis(ms)
+    Duration::from_millis(super::flags::get().drain_ms.unwrap_or(DEFAULT_DRAIN_MS))
+}
+
+/// When the drain under way gives up, in microseconds of the process's
+/// monotonic clock (0 before a drain begins).
+static DRAIN_DEADLINE_US: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
+
+/// By when the host providers' inputs must have reached them as the runtime
+/// stops (`host_lane::stop_all`): the drain's deadline when a drain is
+/// under way, else the drain deadline from now.
+pub(super) fn flush_deadline() -> Instant {
+    let now_us = monotonic_us();
+    let at = DRAIN_DEADLINE_US.load(crate::arch::atomic::Ordering::Acquire);
+    let left = if at == 0 {
+        drain_deadline()
+    } else {
+        Duration::from_micros(at.saturating_sub(now_us))
+    };
+    Instant::now() + left
 }
 
 /// A drain under way: the modules it waits for and when it gives up.
@@ -136,6 +181,10 @@ impl StopDrain {
         let mut waiting = crate::kernel::workload::bitmask::ModuleMask::EMPTY;
         let asked = scheduler::begin_stop_drain(&mut waiting);
         let limit = drain_deadline();
+        DRAIN_DEADLINE_US.store(
+            monotonic_us().saturating_add(limit.as_micros() as u64),
+            crate::arch::atomic::Ordering::Release,
+        );
         crate::info!(
             "[stop] draining: {asked} module(s) asked, {} finishing work in flight, deadline {} ms",
             waiting.count_ones(),

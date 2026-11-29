@@ -23,6 +23,7 @@
     reason = "the Linux log sink writes each record to the process's stderr"
 )]
 
+use crate::platform::linux::state_cell::StateCell;
 use std::io::Write;
 
 use std::sync::OnceLock;
@@ -126,7 +127,7 @@ fn writer_is_live(path: &std::path::Path) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).is_dir()
 }
 
-/// Exec mode (`FLUXOR_EXEC=<applet>`, set by `fluxor exec`): the file this
+/// Exec mode (`--exec <applet>`, given by `fluxor exec`): the file this
 /// run's records go to, so fd 2 stays the program's. `None` outside exec
 /// mode, or when the file could not be made.
 static EXEC_SINK: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
@@ -293,11 +294,9 @@ pub(super) fn install_owner_log_tee() {
     let _ = FILTER.set(filter);
     // Exec mode: `fluxor exec` names the applet; its records are filed
     // under that name and fd 2 is left to the program.
-    let sink = std::env::var("FLUXOR_EXEC")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .and_then(|name| open_exec_sink(&name));
-    if std::env::var_os("FLUXOR_EXEC_LOG_STDERR").is_some_and(|v| !v.is_empty()) {
+    let flags = super::flags::get();
+    let sink = flags.exec.as_deref().and_then(open_exec_sink);
+    if flags.exec_log_stderr {
         EXEC_MIRROR.store(true, crate::arch::atomic::Ordering::Relaxed);
     }
     let _ = EXEC_SINK.set(sink);
@@ -343,16 +342,16 @@ pub(super) fn flush_owner_rings(logs_dir: &std::path::Path) {
     // seq watermark could alias the new owner's early records to the previous
     // owner's flushed ones and skip the new ring file entirely (a low-volume
     // module might never get its file). One entry per owner slot, grown with
-    // the owner table. Main-thread-only, so a plain static is safe.
-    static mut LAST_FLUSHED: Vec<([u8; 16], u32, u64)> = Vec::new();
+    // the owner table.
+    static LAST_FLUSHED: StateCell<Vec<([u8; 16], u32, u64)>> =
+        StateCell::new("LAST_FLUSHED", Vec::new());
     // A ring whose owner was freed is detached from its slot at the release,
     // written once more here, then freed.
     crate::platform::linux::owner_log::set_flusher(true);
 
     let slots = crate::platform::linux::owner_log::slots();
-    // SAFETY: scheduler-thread-only access to the flush high-water table.
-    unsafe {
-        let hw = &mut *core::ptr::addr_of_mut!(LAST_FLUSHED);
+    {
+        let mut hw = LAST_FLUSHED.lock();
         if hw.len() < slots {
             hw.resize(slots, ([0u8; 16], 0u32, 0u64));
         }
@@ -364,11 +363,7 @@ pub(super) fn flush_owner_rings(logs_dir: &std::path::Path) {
             continue; // never written
         }
         let (uid, generation) = crate::platform::linux::owner_log::installed_identity(slot);
-        // SAFETY: scheduler-thread-only access to the flush high-water table.
-        let already_flushed = unsafe {
-            let hw = &*core::ptr::addr_of!(LAST_FLUSHED);
-            hw[slot] == (uid, generation, next)
-        };
+        let already_flushed = LAST_FLUSHED.lock()[slot] == (uid, generation, next);
         if already_flushed {
             continue; // nothing new since last flush
         }
@@ -391,12 +386,7 @@ pub(super) fn flush_owner_rings(logs_dir: &std::path::Path) {
             &header,
             &buffer,
         ) {
-            // SAFETY: scheduler-thread-only access to the flush high-water table,
-            // reached through a raw pointer.
-            unsafe {
-                let hw = &mut *core::ptr::addr_of_mut!(LAST_FLUSHED);
-                hw[slot] = (uid, generation, next);
-            }
+            LAST_FLUSHED.lock()[slot] = (uid, generation, next);
         }
     }
 
@@ -407,11 +397,8 @@ pub(super) fn flush_owner_rings(logs_dir: &std::path::Path) {
         if ring.next_seq == 0 {
             return true; // never written
         }
-        // SAFETY: scheduler-thread-only access to the flush high-water table.
-        let already_flushed = unsafe {
-            let hw = &*core::ptr::addr_of!(LAST_FLUSHED);
-            hw.get(ring.slot) == Some(&(ring.uid, ring.generation, ring.next_seq))
-        };
+        let already_flushed =
+            LAST_FLUSHED.lock().get(ring.slot) == Some(&(ring.uid, ring.generation, ring.next_seq));
         if already_flushed {
             return true;
         }

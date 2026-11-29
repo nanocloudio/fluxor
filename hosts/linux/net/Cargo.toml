@@ -26,7 +26,9 @@ fluxor-abi = { path = "../../../crates/fluxor-abi" }
 # The route and policy stores (`cores::net_tables`), and SHA-256 for the
 # default instance tag.
 fluxor-sdk = { path = "../../../crates/fluxor-sdk" }
-fluxor-host-lane = { path = "../lane" }
+fluxor-host-lane = { path = "../lane", features = ["log"] }
+# Its argument's words.
+fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
 libc = "0.2.186"
 log = "0.4.29"
 

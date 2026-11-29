@@ -19,14 +19,18 @@ bundle.
   surface advances on click and steps back on double-click; a player
   surface toggles play/pause on click and advances on double-click.
 
-- **`host_shims.js`** — comprehensive JS implementation of every
-  `extern "C"` import the wasm kernel declares (`host_now_us`,
-  `host_log`, `host_panic`, `host_csprng_fill`, `host_fetch_*`,
-  `host_audio_play`, `host_canvas_present`, `host_input_pop`,
-  `host_ws_*`, `host_image_decode_*`, `host_instantiate_module` and
-  the child-module syscall bridge). Every kernel-side extern fn has a
-  matching shim entry; a missing one fails CI. It also holds what the
-  page itself runs for the kernel's input and accessibility modules,
+- **`host_shims.js`** — the JS implementation of every `extern "C"`
+  import the wasm kernel declares (`host_now_us`, `host_log`,
+  `host_panic`, `host_csprng_fill`, its providers' `host_fetch_*`,
+  `host_object_*`, `host_ns_*`, `host_stream_time`, and the module
+  bridge `host_instantiate_module` / `invoke` / `dispatch` / `destroy`
+  with the child-module syscall bridge), and the host binding of every
+  surface module (`host_audio_play`, `host_canvas_present`,
+  `host_keyboard_pop`, `host_ws_*`, `host_image_decode_*`, …), which
+  only the module of that name imports, against its own memory and
+  with its own host handles. Every extern fn has a matching shim entry;
+  a missing one fails CI. It also holds what the page itself runs for
+  the input and accessibility modules,
   so both are loadable (and tested) outside a browser page: the input
   queues and their caps, the gamepad poller, the keyboard and wheel
   producers, and the accessibility mirror with its text field
@@ -65,16 +69,29 @@ bundle.
   `example.html` is a hand-written smoke page: open it locally and
   DevTools-rotate portrait↔landscape to see the orientation flip.
 
+## How they ship
+
+These files are part of the wasm runtime set. `make firmware TARGET=wasm`
+copies `runtime.html`, `host_shims.js`, `fluxor-worker.js`,
+`browser_overlay_runtime.js`, `endpoint_runtime.js` and
+`browser_surface.css` beside the kernel, into
+`target/wasm32-unknown-unknown/release/`; `fluxor publish` publishes each
+as a runtime of that triple with `fluxor.wasm`, at its epoch; and
+`fluxor sync` installs the pinned copies at the same path in a consumer.
+A page made from a bundle loads the files from there, never from a
+Fluxor checkout. `example.html` and this README are not shipped.
+
 ## How they get served
 
 `fluxor run` on a scenario with a `host:` block writes every file the
 browser fetches into one document root and runs a Linux host that serves
 it through the stack the scenario's project binds as `@file_server`.
-Under each `serve:` binding's `prefix` the root holds `index.html` (this
+Under each `serve:` binding's `prefix` the root holds `index.html` (the
 shell, with `browser_overlay_runtime.js` inlined), `fluxor.wasm`,
 `host_shims.js`, `fluxor-worker.js`, `scenario.json`, and, with a `list:`
-binding, `fluxor-manifest.json` and the listed directory. The layout and
-the interface a bound file server meets are in
+binding, `fluxor-manifest.json` and the listed directory. The host files
+are read from beside the kernel in the scenario's project, as above. The
+layout and the interface a bound file server meets are in
 [`docs/architecture/wasm_browser_host.md`](../../../../docs/architecture/wasm_browser_host.md#serving).
 
 ## Why this lives under `src/platform/wasm/`

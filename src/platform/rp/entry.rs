@@ -32,6 +32,13 @@ fn rp_boot_hardware() -> Option<(Hardware, config::ResourcePlan)> {
     // since admitting it asks the HAL for the signing root, and before any
     // bus init so module syscalls reach a populated dispatch table.
     crate::kernel::boot(&RP_HAL_OPS);
+    // The node's plan state, owned here for the run.
+    crate::kernel::workload::owner_plan::install({
+        static mut PLANS: crate::kernel::workload::owner_plan::PlanStore =
+            crate::kernel::workload::owner_plan::PlanStore::new();
+        // SAFETY: boot, once, on the boot core: the one reference to it.
+        unsafe { &mut *core::ptr::addr_of_mut!(PLANS) }
+    });
 
     // --- Resolve resource plan (max_gpio from config target) ---
     let hw = Hardware::new();
@@ -351,6 +358,11 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
             s => crate::error!("[boot] the previous boot wedged (stage 0x{s:x})"),
         }
     }
+    #[cfg(feature = "smp")]
+    {
+        crate::platform::rp::trail::report_preserved();
+        crate::platform::rp::trail::reset();
+    }
     crate::platform::rp::clocks::verify();
     crate::platform::rp::protection::init();
 
@@ -386,6 +398,10 @@ pub unsafe extern "C" fn fluxor_rp_main() -> ! {
 
     crate::platform::rp::counters::enable_cycle_counter();
     crate::kernel::sys::counters::install(&crate::platform::rp::counters::SOURCE);
+
+    // The random pool, seeded before any module is constructed: a module may
+    // draw from `module_new`.
+    crate::platform::rp::entropy::seed_at_boot();
 
     // Build, run, rebuild. The loop returns when the reconfigure module
     // asks for a rebuild; the graph is then set up again from the staged
@@ -492,6 +508,42 @@ fn crash_info_once() {
     }
 }
 
+/// Core 0's count of the time since it last fed the watchdog, which reports
+/// a stall once.
+#[cfg(feature = "smp")]
+struct Stall {
+    fed_at: u32,
+    reported: bool,
+}
+
+#[cfg(feature = "smp")]
+impl Stall {
+    fn new() -> Self {
+        Self {
+            fed_at: crate::platform::rp::timer::alarm::now_raw_lo(),
+            reported: false,
+        }
+    }
+
+    fn fed(&mut self) {
+        self.fed_at = crate::platform::rp::timer::alarm::now_raw_lo();
+        self.reported = false;
+    }
+
+    /// Microseconds since the last feed, once per stall: 0 after the stall
+    /// has been reported.
+    fn unfed_for_us(&mut self) -> u32 {
+        if self.reported {
+            return 0;
+        }
+        let unfed = crate::platform::rp::timer::alarm::now_raw_lo().wrapping_sub(self.fed_at);
+        if unfed >= crate::platform::rp::trail::STALL_REPORT_US {
+            self.reported = true;
+        }
+        unfed
+    }
+}
+
 /// Step the graph until either a rebuild is requested (returns `true`) or
 /// the graph halts (returns `false`).
 ///
@@ -508,6 +560,8 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
     crate::info!("[sched] running modules={module_count} tick_us={tick_period_us}");
     crate::platform::rp::watchdog::arm();
     crate::platform::rp::watchdog::breadcrumb(crate::platform::rp::watchdog::stage::DOMAIN_LOOP);
+    #[cfg(feature = "smp")]
+    let mut stall = Stall::new();
 
     loop {
         // A kernel fault or a panic on core 1 is the node's: report it and
@@ -516,9 +570,15 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
         // watchdog run out.
         #[cfg(feature = "smp")]
         {
+            use crate::platform::rp::trail;
+            trail::mark_on(0, trail::Point::Loop, scheduler::pass_count(0));
             watch_core1();
             if crate::platform::rp::core1::alive() {
                 crate::platform::rp::watchdog::feed();
+                trail::beat(0);
+                stall.fed();
+            } else if stall.unfed_for_us() >= trail::STALL_REPORT_US {
+                trail::report_stalled();
             }
         }
         #[cfg(not(feature = "smp"))]
@@ -545,8 +605,14 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
 
         crate::kernel::exec::timer::poll();
 
+        // The pool's reseeding: a ring-oscillator sample on RP2040, taken
+        // here so no module's draw waits out the sampling inside its step.
+        crate::platform::rp::entropy::poll();
+
         // The USB device stack, as a bounded step rather than a task. This
         // is what makes idling below safe.
+        #[cfg(feature = "smp")]
+        crate::platform::rp::trail::mark_on(0, crate::platform::rp::trail::Point::Usb, 0);
         let usb_service_us = crate::platform::rp::usb::console::step();
 
         // The scheduler's peak step time, once every few seconds. It is the
@@ -615,12 +681,20 @@ fn rp_run_domain_loop(module_count: usize) -> bool {
         // that lands between the check and the `WFE` leaves the event
         // register set, so the `WFE` returns at once.
         SCHEDULER_WAKE.take();
+        #[cfg(feature = "smp")]
+        crate::platform::rp::trail::mark_on(
+            0,
+            crate::platform::rp::trail::Point::Wait,
+            sleep_us as u32,
+        );
         wait_for_wake(
             &SCHEDULER_WAKE,
             deadline,
             crate::platform::rp::timer::now_us,
             crate::arch::cortex_m::wfe,
         );
+        #[cfg(feature = "smp")]
+        crate::platform::rp::trail::mark_on(0, crate::platform::rp::trail::Point::Woke, 0);
         crate::platform::rp::timer::disarm_scheduler_alarm();
 
         scheduler::pass::wake_all();

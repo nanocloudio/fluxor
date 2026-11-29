@@ -70,10 +70,12 @@ exactly as long as the agent's plan keeps listing its revocation.
 
 ## On a Linux node
 
-In node-agent mode (`FLUXOR_PLAN` set) `fluxor-linux` drives `drain_tick` at
+In node-agent mode (`fluxor-linux --plan`) `fluxor-linux` drives `drain_tick` at
 the plan-watch cadence (100 ms) and writes the `OWNERS` answer verbatim beside
-the plan (`abi::platform::linux::owner_facts`): the file `owner_records`, a
-16-byte head `["FXOW"][pid:u32][pid_start_ticks:u64]`, then the answer —
+the plan (`fluxor_contracts::node_facts::owner_facts`): the file
+`owner_records`, a 16-byte writer head `["FXOW"][writer:u32][writer_start:u64]`
+(on Linux the pid and its start ticks, `abi::platform::linux::writer`), then
+the answer —
 atomically replaced (temp write, fsync, rename, parent fsync) whenever the
 answer changes, after every graph rebuild before the rebuilt modules step, and
 at a stop. The start ticks (field 22 of `/proc/<pid>/stat`) let a reader tell
@@ -85,13 +87,13 @@ phase, counts no restart and keeps nothing past the kernel's records.
 
 Which endpoints an owner holds is not an owner fact: the node's sockets are
 the network provider's (`fluxor-provider-net`, the graph's `linux_net`). In
-node-agent mode the runtime names the facts directory to the provider as
-`FLUXOR_FACTS_DIR`, and the provider writes `bound_endpoints` there
-(`abi::platform::linux::bound_endpoints`), atomically replaced (temp write,
+node-agent mode the runtime tells the provider the facts directory (its
+`facts_dir` setting), and the provider writes `bound_endpoints` there
+(`fluxor_contracts::node_facts::bound_endpoints`), atomically replaced (temp write,
 rename) whenever the set changes:
 
 ```text
-head (24 B): ["FXBE"][pid:u32][pid_start_ticks:u64][count:u16][record_len:u16][_:u32]
+head (24 B): ["FXBE"][writer:u32][writer_start:u64][count:u16][record_len:u16][_:u32]
 record (record_len B, 12 today): owner_slot:u16 port:u16 owner_generation:u32 protocol:u8 _:3
 ```
 

@@ -44,6 +44,8 @@ const OID_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x13];
 const OID_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x0F];
 /// OID for ExtKeyUsage: 2.5.29.37
 const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x25];
+/// OID for NameConstraints: 2.5.29.30
+const OID_NAME_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x1E];
 
 /// OID for id-kp-serverAuth: 1.3.6.1.5.5.7.3.1
 const OID_KP_SERVER_AUTH: [u8; 8] = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
@@ -1089,6 +1091,11 @@ fn extract_pubkey(cert: &[u8], spki_start: usize, spki_len: usize) -> Option<(u1
 /// marked critical sets `unknown_critical`, which is fatal.
 struct CertExts {
     unknown_critical: bool,
+    /// Offset/length of the `nameConstraints` value within the
+    /// certificate, and whether it was marked critical. Recorded rather
+    /// than judged: a walk that applies name constraints reads them here,
+    /// and one that does not must refuse a CA that made them critical.
+    name_constraints: Option<(usize, usize, bool)>,
     /// `basicConstraints` present, and its `cA` value.
     bc_present: bool,
     bc_is_ca: bool,
@@ -1110,6 +1117,7 @@ impl CertExts {
     fn empty() -> Self {
         Self {
             unknown_critical: false,
+            name_constraints: None,
             bc_present: false,
             bc_is_ca: false,
             bc_path_len: None,
@@ -1137,6 +1145,7 @@ fn parse_extensions(cert: &[u8], ext_off: usize, ext_len: usize) -> CertExts {
         out.malformed = true;
         return out;
     }
+    let mut seen = 0u8;
     while pos < end {
         if cert[pos] != TAG_SEQUENCE {
             out.malformed = true;
@@ -1197,6 +1206,28 @@ fn parse_extensions(cert: &[u8], ext_off: usize, ext_len: usize) -> CertExts {
             return out;
         }
 
+        // An extension the profile reads appears once (RFC 5280 §4.2): a
+        // second copy would let two readers of one certificate act on
+        // different values.
+        let known = if oid == OID_BASIC_CONSTRAINTS {
+            1u8
+        } else if oid == OID_KEY_USAGE {
+            2
+        } else if oid == OID_EXT_KEY_USAGE {
+            4
+        } else if oid == OID_SAN {
+            8
+        } else if oid == OID_NAME_CONSTRAINTS {
+            16
+        } else {
+            0
+        };
+        if seen & known != 0 {
+            out.malformed = true;
+            return out;
+        }
+        seen |= known;
+
         if oid == OID_BASIC_CONSTRAINTS {
             out.bc_present = true;
             if !parse_basic_constraints(cert, v_start, v_len, &mut out) {
@@ -1220,6 +1251,8 @@ fn parse_extensions(cert: &[u8], ext_off: usize, ext_len: usize) -> CertExts {
             }
         } else if oid == OID_SAN {
             out.san = Some((v_start, v_len));
+        } else if oid == OID_NAME_CONSTRAINTS {
+            out.name_constraints = Some((v_start, v_len, critical));
         } else if critical {
             // An extension the profile cannot interpret, which the issuer
             // marked as one the relying party must interpret.
@@ -1414,14 +1447,14 @@ fn uri_byte_admitted(b: u8) -> bool {
 }
 
 /// Whether `uri` is a URI a peer can be named by, and so a well-formed
-/// `verify_uri`: at most [`PEER_PRINCIPAL_MAX`] bytes (the longest principal
+/// `verify_uri`: at most `peer_identity::MAX_PRINCIPAL` bytes (the longest principal
 /// a session reports), every byte admitted by [`uri_byte_admitted`], and the
 /// shape `scheme://authority/path` — a scheme of RFC 3986 scheme characters
 /// starting with a letter, a non-empty authority, and a path starting `/`.
 /// A bare `spiffe://` names no authority and is refused rather than read as
 /// "every URI of the scheme".
 pub fn uri_well_formed(uri: &[u8]) -> bool {
-    if uri.is_empty() || uri.len() > PEER_PRINCIPAL_MAX {
+    if uri.is_empty() || uri.len() > abi::contracts::net::peer_identity::MAX_PRINCIPAL {
         return false;
     }
     if !uri.iter().all(|&b| uri_byte_admitted(b)) {
@@ -1492,26 +1525,6 @@ fn uri_rule(leaf_der: &[u8], san: Option<(usize, usize)>, expected_uri: &[u8]) -
         return CERT_ERR_NAME_MISMATCH;
     }
     CERT_OK
-}
-
-/// The `PROFILE_CA_URI` name rule applied to the leaf of a Certificate
-/// message whose chain was decided by another verifier (the platform's
-/// `trust` provider), which knows nothing of URIs.
-pub fn leaf_uri_reason(cert_msg_body: &[u8], expected_uri: &[u8]) -> u32 {
-    let Some(leaf_der) = parse_certificate_msg(cert_msg_body) else {
-        return CERT_ERR_MSG_MALFORMED;
-    };
-    let Some(leaf) = parse_certificate(leaf_der) else {
-        return CERT_ERR_MALFORMED;
-    };
-    if leaf.ext_len == 0 {
-        return uri_rule(leaf_der, None, expected_uri);
-    }
-    let exts = parse_extensions(leaf_der, leaf.ext_off, leaf.ext_len);
-    if exts.malformed {
-        return CERT_ERR_MALFORMED;
-    }
-    uri_rule(leaf_der, exts.san, expected_uri)
 }
 
 /// Walk a SAN extension value yielding each `uniformResourceIdentifier`.
@@ -2517,7 +2530,7 @@ fn verify_chain_against(
     if leaf_exts.malformed {
         return CERT_ERR_MALFORMED;
     }
-    if leaf_exts.unknown_critical {
+    if leaf_exts.unknown_critical || applies_no_critical_constraints(&leaf_exts) {
         return CERT_ERR_CRITICAL_EXT;
     }
     if leaf_exts.bc_present && leaf_exts.bc_is_ca {
@@ -2688,6 +2701,13 @@ fn check_issuer(
     mode.signature(subject, subject_der, issuer, LINK_IN_MESSAGE)
 }
 
+/// This walk applies no name constraints, so a certificate that marks them
+/// critical asks for an interpretation it cannot give: refused, as any
+/// critical extension outside the profile is.
+fn applies_no_critical_constraints(exts: &CertExts) -> bool {
+    matches!(exts.name_constraints, Some((_, _, true)))
+}
+
 /// A certificate used as an issuer must say it is one, must be permitted to
 /// sign certificates, and must not have constrained the path shorter than
 /// the one being built.
@@ -2696,7 +2716,7 @@ fn check_ca_shape(cert: &X509Cert<'_>, der: &[u8], depth: usize) -> u32 {
     if exts.malformed {
         return CERT_ERR_MALFORMED;
     }
-    if exts.unknown_critical {
+    if exts.unknown_critical || applies_no_critical_constraints(&exts) {
         return CERT_ERR_CRITICAL_EXT;
     }
     if !exts.bc_present || !exts.bc_is_ca {

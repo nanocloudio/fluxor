@@ -331,10 +331,10 @@ pub fn pool_domain(pool: u16) -> Option<u64> {
         res::POOL_EVENTS | res::POOL_TIMERS | res::POOL_HANDLES => {
             crate::abi::kernel_abi::handle::INDEX_LIMIT
         }
-        #[cfg(feature = "host-linux")]
-        res::POOL_SANDBOXES => crate::platform::linux::host_backend::MAX_SANDBOXES,
-        #[cfg(feature = "host-linux")]
-        res::POOL_TTY_SESSIONS => crate::platform::linux::host_backend::MAX_TTY_SESSIONS,
+        #[cfg(fluxor_process)]
+        res::POOL_SANDBOXES => crate::platform::process::MAX_SANDBOXES,
+        #[cfg(fluxor_process)]
+        res::POOL_TTY_SESSIONS => crate::platform::process::MAX_TTY_SESSIONS,
         _ => return None,
     };
     Some(n as u64)

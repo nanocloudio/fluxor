@@ -532,8 +532,11 @@ pub mod store {
             });
             return if rc == 0 { Ok(()) } else { Err(rc) };
         }
+        // The operation is the kernel's time, not the step's.
+        let held = crate::kernel::exec::step_guard::kernel_time();
         let outcome = crate::arch::cortex_m::interrupt_free(|| {
-            let started = crate::platform::rp::timer::alarm::now_raw_lo();
+            #[cfg(feature = "smp")]
+            crate::platform::rp::trail::mark_on(0, crate::platform::rp::trail::Point::XipPark, 0);
             #[cfg(feature = "smp")]
             let parked = match crate::platform::rp::core1::park_for_xip_detach() {
                 Ok(parked) => parked,
@@ -550,6 +553,12 @@ pub mod store {
                 if flushes_cache {
                     crate::platform::rp::providers::dma_lists_disarm_all();
                 }
+                #[cfg(feature = "smp")]
+                crate::platform::rp::trail::mark_on(
+                    0,
+                    crate::platform::rp::trail::Point::XipOp,
+                    u32::from(flushes_cache),
+                );
                 op();
                 Ok(())
             } else {
@@ -559,13 +568,18 @@ pub mod store {
             if parked {
                 crate::platform::rp::core1::release_after_xip_detach();
             }
-            let took = crate::platform::rp::timer::alarm::now_raw_lo().wrapping_sub(started);
-            crate::platform::rp::step_guard::rp_step_guard_defer(took);
+            #[cfg(feature = "smp")]
+            crate::platform::rp::trail::mark_on(
+                0,
+                crate::platform::rp::trail::Point::XipDone,
+                u32::from(parked),
+            );
             if r.is_ok() && flushes_cache {
                 crate::platform::rp::step_guard::xip_cache_flushed();
             }
             r
         });
+        drop(held);
         outcome.map_err(|why| {
             match why {
                 #[cfg(feature = "smp")]
