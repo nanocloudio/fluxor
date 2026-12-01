@@ -282,10 +282,6 @@ pub fn flush_detached(mut write: impl FnMut(&DetachedRing<'_>) -> bool) {
 /// only caller, and allocates freely, so that is acceptable here; framing in
 /// place would keep allocation off the log hot path and would not change
 /// this signature.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "attributed log record fields are passed positionally across the ABI boundary"
-)]
 pub fn push_on_slot(
     slot: usize,
     uid: [u8; 16],

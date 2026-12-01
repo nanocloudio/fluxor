@@ -55,6 +55,8 @@
 // Readers skip sections whose tags they do not know.
 
 /// The first four bytes of every pack.
+use crate::wire::le;
+
 pub const MAGIC: [u8; 4] = *b"GPK1";
 
 /// Format bytes: positions in `vocabulary::GLYPH_FORMATS`.
@@ -91,18 +93,6 @@ pub const TAG_GSUB: u32 = tag(b"GSUB");
 pub const TAG_GPOS: u32 = tag(b"GPOS");
 pub const TAG_KERN: u32 = tag(b"kern");
 pub const TAG_STRIKES: u32 = tag(b"strk");
-
-#[inline]
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[inline]
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
 
 /// The face's vertical metrics and decoration positions, font units.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -206,9 +196,9 @@ impl<'a> Pack<'a> {
         if format >= FORMAT_COUNT {
             return None;
         }
-        let sections = u16_at(bytes, 6)?;
-        let units_per_em = u16_at(bytes, 8)?;
-        let glyphs = u16_at(bytes, 10)?;
+        let sections = le::u16_at(bytes, 6)?;
+        let units_per_em = le::u16_at(bytes, 8)?;
+        let glyphs = le::u16_at(bytes, 10)?;
         if units_per_em == 0 || glyphs == 0 {
             return None;
         }
@@ -225,9 +215,9 @@ impl<'a> Pack<'a> {
         let mut last = None;
         for i in 0..sections as usize {
             let at = HEADER + i * DIR_ENTRY;
-            let t = u32_at(bytes, at)?;
-            let off = u32_at(bytes, at + 4)? as usize;
-            let len = u32_at(bytes, at + 8)? as usize;
+            let t = le::u32_at(bytes, at)?;
+            let off = le::u32_at(bytes, at + 4)? as usize;
+            let len = le::u32_at(bytes, at + 8)? as usize;
             if last.is_some_and(|l| t <= l)
                 || !off.is_multiple_of(4)
                 || bytes.get(off..off.checked_add(len)?).is_none()
@@ -237,7 +227,7 @@ impl<'a> Pack<'a> {
             last = Some(t);
         }
         p.cmap = p.section(TAG_CMAP)?;
-        let ranges = u32_at(p.cmap, 0)? as usize;
+        let ranges = le::u32_at(p.cmap, 0)? as usize;
         if p.cmap.len() < 4 + ranges.checked_mul(12)? {
             return None;
         }
@@ -260,10 +250,10 @@ impl<'a> Pack<'a> {
         while lo < hi {
             let mid = lo.midpoint(hi);
             let at = HEADER + mid * DIR_ENTRY;
-            let mt = u32_at(self.bytes, at)?;
+            let mt = le::u32_at(self.bytes, at)?;
             if mt == t {
-                let off = u32_at(self.bytes, at + 4)? as usize;
-                let len = u32_at(self.bytes, at + 8)? as usize;
+                let off = le::u32_at(self.bytes, at + 4)? as usize;
+                let len = le::u32_at(self.bytes, at + 8)? as usize;
                 return self.bytes.get(off..off + len);
             }
             if mt < t {
@@ -277,19 +267,19 @@ impl<'a> Pack<'a> {
 
     /// The glyph for a code point; 0 (`.notdef`) when the face has none.
     pub fn glyph(&self, cp: u32) -> u16 {
-        let n = u32_at(self.cmap, 0).unwrap_or(0) as usize;
+        let n = le::u32_at(self.cmap, 0).unwrap_or(0) as usize;
         let (mut lo, mut hi) = (0usize, n);
         while lo < hi {
             let mid = lo.midpoint(hi);
             let at = 4 + mid * 12;
-            let first = u32_at(self.cmap, at).unwrap_or(0);
-            let last = u32_at(self.cmap, at + 4).unwrap_or(0);
+            let first = le::u32_at(self.cmap, at).unwrap_or(0);
+            let last = le::u32_at(self.cmap, at + 4).unwrap_or(0);
             if cp < first {
                 hi = mid;
             } else if cp > last {
                 lo = mid + 1;
             } else {
-                let g = u32_at(self.cmap, at + 8).unwrap_or(0) + (cp - first);
+                let g = le::u32_at(self.cmap, at + 8).unwrap_or(0) + (cp - first);
                 return if g < self.glyphs as u32 { g as u16 } else { 0 };
             }
         }
@@ -304,20 +294,20 @@ impl<'a> Pack<'a> {
     /// The `cmap` ranges: `(first, last, glyph of first)`.
     pub fn ranges(&self) -> impl Iterator<Item = (u32, u32, u32)> + 'a {
         let c = self.cmap;
-        let n = u32_at(c, 0).unwrap_or(0) as usize;
+        let n = le::u32_at(c, 0).unwrap_or(0) as usize;
         (0..n).map(move |i| {
             let at = 4 + i * 12;
             (
-                u32_at(c, at).unwrap_or(0),
-                u32_at(c, at + 4).unwrap_or(0),
-                u32_at(c, at + 8).unwrap_or(0),
+                le::u32_at(c, at).unwrap_or(0),
+                le::u32_at(c, at + 4).unwrap_or(0),
+                le::u32_at(c, at + 8).unwrap_or(0),
             )
         })
     }
 
     /// A glyph's advance, font units.
     pub fn advance(&self, glyph: u16) -> u16 {
-        u16_at(self.hmtx, glyph as usize * 2).unwrap_or(0)
+        le::u16_at(self.hmtx, glyph as usize * 2).unwrap_or(0)
     }
 
     pub fn metrics(&self) -> Metrics {
@@ -331,10 +321,10 @@ impl<'a> Pack<'a> {
         let Some(s) = self.section(TAG_NAME) else {
             return (&[], &[], 400, STYLE_NORMAL);
         };
-        let weight = u16_at(s, 0).unwrap_or(400);
+        let weight = le::u16_at(s, 0).unwrap_or(400);
         let style = s.get(2).copied().unwrap_or(0);
-        let fl = u16_at(s, 4).unwrap_or(0) as usize;
-        let sl = u16_at(s, 6).unwrap_or(0) as usize;
+        let fl = le::u16_at(s, 4).unwrap_or(0) as usize;
+        let sl = le::u16_at(s, 6).unwrap_or(0) as usize;
         let family = s.get(8..8 + fl).unwrap_or(&[]);
         let sub = s.get(8 + fl..8 + fl + sl).unwrap_or(&[]);
         (family, sub, weight, style)
@@ -348,7 +338,7 @@ impl<'a> Pack<'a> {
     /// The number of strikes.
     pub fn strikes(&self) -> usize {
         self.section(TAG_STRIKES)
-            .and_then(|s| u32_at(s, 0))
+            .and_then(|s| le::u32_at(s, 0))
             .unwrap_or(0) as usize
     }
 
@@ -358,7 +348,7 @@ impl<'a> Pack<'a> {
         if i >= self.strikes() {
             return None;
         }
-        u16_at(s, 4 + i * 8)
+        le::u16_at(s, 4 + i * 8)
     }
 
     /// The strike for `ppem`, when the pack has one.
@@ -376,15 +366,15 @@ impl<'a> Pack<'a> {
         let n = self.strikes();
         let mut start = None;
         for i in 0..n {
-            if u16_at(s, 4 + i * 8)? == ppem {
-                start = Some(u32_at(s, 4 + i * 8 + 4)? as usize);
+            if le::u16_at(s, 4 + i * 8)? == ppem {
+                start = Some(le::u32_at(s, 4 + i * 8 + 4)? as usize);
                 break;
             }
         }
         let start = start?;
         let mut end = s.len();
         for i in 0..n {
-            let off = u32_at(s, 4 + i * 8 + 4)? as usize;
+            let off = le::u32_at(s, 4 + i * 8 + 4)? as usize;
             if off > start && off < end {
                 end = off;
             }
@@ -417,8 +407,8 @@ pub struct Strike<'a> {
 impl<'a> Strike<'a> {
     /// The strike at the front of `s`; `None` when its tables do not fit.
     pub fn parse(s: &'a [u8]) -> Option<Strike<'a>> {
-        let ppem = u16_at(s, 0)?;
-        let count = u32_at(s, 4)? as usize;
+        let ppem = le::u16_at(s, 0)?;
+        let count = le::u32_at(s, 4)? as usize;
         let ids_end = count.checked_mul(2)?.checked_add(8)?;
         let ids = s.get(8..ids_end)?;
         let e0 = ids_end.checked_add(3)? & !3;
@@ -453,9 +443,9 @@ impl<'a> Strike<'a> {
         for i in 0..self.count {
             let e = i * STRIKE_ENTRY;
             let (Some(w), Some(h), Some(off)) = (
-                u16_at(self.entries, e),
-                u16_at(self.entries, e + 2),
-                u32_at(self.entries, e + 8),
+                le::u16_at(self.entries, e),
+                le::u16_at(self.entries, e + 2),
+                le::u32_at(self.entries, e + 8),
             ) else {
                 return false;
             };
@@ -480,8 +470,8 @@ impl<'a> Strike<'a> {
         }
         let e = index * STRIKE_ENTRY;
         Some((
-            u16_at(self.entries, e + 6)? as i16,
-            u16_at(self.entries, e + 2)?,
+            le::u16_at(self.entries, e + 6)? as i16,
+            le::u16_at(self.entries, e + 2)?,
         ))
     }
 
@@ -495,11 +485,11 @@ impl<'a> Strike<'a> {
             return None;
         }
         let e = index * STRIKE_ENTRY;
-        let w = u16_at(self.entries, e)?;
-        let h = u16_at(self.entries, e + 2)?;
-        let left = u16_at(self.entries, e + 4)? as i16;
-        let top = u16_at(self.entries, e + 6)? as i16;
-        let off = u32_at(self.entries, e + 8)? as usize;
+        let w = le::u16_at(self.entries, e)?;
+        let h = le::u16_at(self.entries, e + 2)?;
+        let left = le::u16_at(self.entries, e + 4)? as i16;
+        let top = le::u16_at(self.entries, e + 6)? as i16;
+        let off = le::u32_at(self.entries, e + 8)? as usize;
         let len = row_bytes(format, w).checked_mul(h as usize)?;
         let data = self.bits.get(off..off.checked_add(len)?)?;
         Some(Bitmap {
@@ -517,7 +507,7 @@ impl<'a> Strike<'a> {
         let (mut lo, mut hi) = (0usize, self.count);
         while lo < hi {
             let mid = lo.midpoint(hi);
-            let g = u16_at(self.ids, mid * 2)?;
+            let g = le::u16_at(self.ids, mid * 2)?;
             if g == glyph {
                 return Some(mid);
             }

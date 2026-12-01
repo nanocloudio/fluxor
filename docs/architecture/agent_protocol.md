@@ -121,8 +121,8 @@ It proves that a live runtime applied exactly the plan this store committed for
 this workload digest, and that the owner the plan names is up under it.
 
 It does not prove what code those modules are. A plan assigns an owner its slot,
-module range, caps and leases; it does not carry the workload digest, and on Linux
-the graph a runtime runs is the `--image` it was started with. The workload
+module range, caps and leases; it does not carry the workload digest, and on a
+process host the graph a runtime runs is the `--image` it was started with. The workload
 digest in the formula comes from the agent's committed desired state, joined to
 the runtime's report by owner uid. That the running graph was built from that
 workload package is what deployment of the runtime's node image must ensure.
@@ -142,7 +142,7 @@ node identity (`--node-id`) and controllers, and one transport.
 fluxor agent serve --store D --publish P --packages B --descriptor F \
     --node-id <64 hex> --controller <64 hex> ... \
     (--socket PATH | --stdio | --runtime R --image I [--runtime-log L]) \
-    [--profile linux] [--remove-grace SECONDS]
+    [--profile <target>] [--remove-grace SECONDS]
 
 fluxor agent call (--socket PATH | --runtime R --image I [--runtime-log L]) \
     --op apply|remove|observe [--owner-uid <32 hex>] [--package-digest <64 hex>] \
@@ -164,16 +164,15 @@ peer. On the local port `[len:u32][record]` is one `len32` record, channel table
 delimited however stdin and stdout split it.
 
 ```text
-agent serve ⇄ fluxor-linux: cli ⇄ remote_channel (listen) ⇄ tls ⇄ net
+agent serve ⇄ host runtime: cli ⇄ remote_channel (listen) ⇄ tls ⇄ net
                                                                     ║ mutual TLS
-agent call  ⇄ fluxor-linux: cli ⇄ remote_channel (dial)   ⇄ tls ⇄ net
+agent call  ⇄ host runtime: cli ⇄ remote_channel (dial)   ⇄ tls ⇄ net
 ```
 
 A graph includes the stack and names its certificate, key, trust anchor and the
 URI the peer must carry, as absolute paths `tls` reads where it runs:
 
 ```yaml
-target: linux
 tick_us: 1000
 scheduler: { accept_cycles: true }
 include:
@@ -220,7 +219,7 @@ A key fingerprint is the SHA-256 of the leaf's raw subjectPublicKey
 (`peer_identity::fingerprint`).
 
 A certificate's lifetime is checked under the stack's default `clock_policy:
-require`, against a clock the platform vouches for: a Linux host whose clock is not
+require`, against a clock the platform vouches for: a process host whose clock is not
 synchronised refuses every handshake rather than judge a lifetime by a clock nobody
 disciplined. `clock_policy: unchecked` drops the check, and removing a controller
 from the agent's `--controller` set is then what ends its authority.

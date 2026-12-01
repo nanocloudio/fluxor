@@ -11,17 +11,12 @@ pub const DEFAULT_STEP_DEADLINE_US: u32 = 2000;
 /// 2 ms.
 pub const DEFAULT_ISR_BUDGET_CYCLES: u32 = 2000;
 
-/// Size the kernel's tables from the boot plan (`size`), then the host's:
-/// sandboxes, host-process workloads and TTY sessions.
-///
-/// A host-process sandbox is a workload with an owner of its own: the owner
-/// table's workload slots are the sandbox pool's derived part, so every
-/// workload owner the table seats has a sandbox slot. The reserve on top
-/// seats finished sandboxes held until destroyed; by default it takes only
-/// what the sandbox-index range leaves, so an owner table near its own
-/// domain leaves the sandboxes little headroom, and a workload that keeps
-/// finished sandboxes past it is refused its next spawn. TTY sessions have
-/// no structural source.
+/// Size the kernel's tables from the boot plan (`size`), then derive the
+/// sandbox pool: a host-process workload is a workload with an owner of its
+/// own, so the owner table's workload slots are the sandbox pool's derived
+/// part, and the kernel admits that many owners for the workload provider's
+/// sandboxes (`workload::admission`); the reserve takes what the sandbox
+/// index range leaves.
 ///
 /// # Safety
 /// Graph preparation: no module runs and nothing holds a reference into
@@ -34,17 +29,9 @@ pub unsafe fn plan_tables(
     size()?;
     let owners = ledger::ceiling(res::POOL_OWNERS);
     ledger::set_derived(res::POOL_SANDBOXES, owners.saturating_sub(1));
-    let sandboxes = ledger::ceiling(res::POOL_SANDBOXES) as usize;
-    let ttys = ledger::ceiling(res::POOL_TTY_SESSIONS) as usize;
-    // SAFETY: the caller's contract, forwarded.
-    unsafe {
-        crate::platform::linux::host_backend::size_sandboxes(sandboxes)
-            .map_err(|e| ledger::refuse_table(res::POOL_SANDBOXES, e))?;
-        crate::platform::linux::workload::size_workloads(sandboxes)
-            .map_err(|e| ledger::refuse_table(res::POOL_SANDBOXES, e))?;
-        crate::platform::linux::host_backend::size_tty_sessions(ttys)
-            .map_err(|e| ledger::refuse_table(res::POOL_TTY_SESSIONS, e))?;
-    }
+    // The sandboxes the kernel admits owners for (`workload::admission`)
+    // are held to the pool's ceiling; the workload provider seats them, so
+    // the runtime sizes no table of its own for them.
     // The arenas take their place in the zone at the plan's ceilings, or a
     // plan past the ones the boot placed is refused naming the pool.
     crate::kernel::mem::zone::finish_plan()?;

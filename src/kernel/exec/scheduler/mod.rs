@@ -70,8 +70,8 @@ const _: () = assert!(
 pub(crate) const BUFFER_GROUPS: usize = rings::buffer_groups(MAX_GRAPH_EDGES);
 
 /// The edge-index range: the config format's bound on a channel id. The
-/// edge tables are sized at boot within it (see [`edge_slots`]); on the
-/// static profiles it is the compiled channel count.
+/// edge tables are sized at boot within it; on the static profiles it is the
+/// compiled channel count.
 pub const MAX_CHANNELS: usize = MAX_GRAPH_EDGES;
 
 /// A scheduler table with one slot per module: boot-sized on a process host, aarch64
@@ -112,20 +112,6 @@ pub fn committed_module_slots() -> usize {
     #[cfg(not(fluxor_planned_tables))]
     {
         MAX_MODULES
-    }
-}
-
-/// Edge slots live now (see [`module_slots`]).
-#[inline]
-pub fn edge_slots() -> usize {
-    #[cfg(fluxor_planned_tables)]
-    {
-        // SAFETY: as `module_slots`.
-        unsafe { (&*core::ptr::addr_of!(SCHED)).edges.len() }
-    }
-    #[cfg(not(fluxor_planned_tables))]
-    {
-        MAX_CHANNELS
     }
 }
 
@@ -413,7 +399,7 @@ impl Edge {
 /// is supported per chain; `docs/architecture/pipeline.md` (FIFO → Mailbox
 /// Boundary Rule) has the rule.
 ///
-/// Returns the number of channels opened, or -1 on error.
+/// Returns the number of channels opened, or a negative answer.
 pub fn open_channels(edges: &mut [Edge]) -> i32 {
     // SAFETY: SCHED is scheduler-thread owned; read-only access via
     // `&raw const`. open_channels runs during graph prep.
@@ -458,9 +444,9 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
             edges[..i]
                 .iter()
                 .rfind(|e| e.buffer_group == edges[i].buffer_group && e.channel >= 0)
-                .map_or(-1, |e| e.channel)
+                .map_or(NO_CHANNEL, |e| e.channel)
         } else {
-            -1
+            NO_CHANNEL
         };
         let group_size = if edges[i].buffer_group > 0 {
             group_max_size(edges, edges[i].buffer_group)
@@ -513,7 +499,7 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
                 buf_size,
                 rings::MAX_RING_BYTES,
             );
-            return -1;
+            return crate::kernel::sys::answer::TOO_BIG;
         };
         // A ring keeps each record's length beside it; a mailbox's record is
         // the whole buffer.
@@ -541,7 +527,7 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
                 granted,
                 buf_size,
             );
-            return -1;
+            return crate::kernel::sys::answer::TOO_BIG;
         }
 
         // An unsized edge opens with no config and takes the kernel's
@@ -554,7 +540,7 @@ pub fn open_channels(edges: &mut [Edge]) -> i32 {
         };
 
         if chan < 0 {
-            return -1;
+            return chan;
         }
         edge.channel = chan;
         bind_edge_ends(edge);
@@ -675,6 +661,10 @@ pub mod pacer;
 pub mod pass;
 pub mod setup;
 pub mod state;
+
+/// A port no channel is wired to: what a port lookup answers for it, and
+/// what an unwired port's slot holds. A handle word, not a status.
+pub(crate) const NO_CHANNEL: i32 = -1;
 pub mod static_storage;
 pub mod wiring;
 pub use exec_order::log_dma_owned_edges;
@@ -708,11 +698,11 @@ pub(crate) use multigraph::{
     slot_resident, ResidentGraph,
 };
 pub use ownership::{
-    authorize_module_access, caller_authority, caller_owner, channel_facts, channel_producer_owner,
-    free_module_state, module_is_finished, module_owner, module_owner_attribution,
-    owner_live_status, owner_modules_quiescent, owners, owners_mut, request_rebuild,
-    set_module_owner, take_rebuild_request, OwnerLiveStatus, OWNER_STATE_ACTIVE,
-    OWNER_STATE_DRAINING, OWNER_STATE_PAUSED,
+    caller_authority, caller_owner, channel_facts, channel_producer_owner, free_module_state,
+    module_is_finished, module_owner, module_owner_attribution, owner_live_status,
+    owner_modules_quiescent, owners, owners_mut, request_rebuild, set_module_owner,
+    take_rebuild_request, OwnerLiveStatus, OWNER_STATE_ACTIVE, OWNER_STATE_DRAINING,
+    OWNER_STATE_PAUSED,
 };
 pub use pacer::{
     graph_pacer_deadline, graph_pacer_reset_all, graph_pacer_set_signals, pacer_bounds,
@@ -724,10 +714,8 @@ pub(crate) use pacer::{
 };
 pub(crate) use pass::MAX_PIPELINE_PASSES;
 pub use pass::{
-    domain_budget_overruns, domain_budget_us_consumed, domain_pacer_work_pending,
-    domain_pre_pass_at, domain_pre_pass_count, domain_pre_pass_overruns, pass_count,
-    report_step_effect, run, step_effect, take_domain_wakes, tick_all, wake_all, PassKind,
-    PassResult,
+    domain_budget_overruns, pass_count, report_step_effect, run, step_effect, take_domain_wakes,
+    tick_all, wake_all, PassKind, PassResult,
 };
 pub use setup::{
     build_graph, instantiate_graph, log_arena_usage, module_irq, prepare_graph, pump_isr_bridges,
@@ -742,13 +730,12 @@ pub use state::{
     caller_module_index, clear_instantiation_state, copy_module_params, current_module_grants,
     current_module_id, current_module_index, domain_adaptive_flags, domain_tick_max_us,
     domain_tick_min_us, domain_tick_us, domain_worst_step_us, edge_peer, get_module_port,
-    graph_sample_rate, graph_snapshot, in_module_step, module_code_region, module_index_on_core,
-    module_params, module_port, module_program, module_program_region, module_slot_generation,
-    module_state_footprint, module_type_hash, sched_mut, set_caller_module, set_current_module,
-    set_graph_sample_rate, set_instantiation_state, set_module_arena, set_module_grants,
-    set_module_params, set_module_type_hash, set_owner_idle_safe, store_dynamic_module,
-    syscall_flow_budget, syscall_input_flow_budget, take_module_arena, tick_us,
-    with_module_context, GraphSnapshot, SchedulerState,
+    graph_sample_rate, in_module_step, module_code_region, module_params, module_port,
+    module_program, module_program_region, module_slot_generation, module_state_footprint,
+    module_type_hash, sched_mut, set_caller_module, set_current_module, set_instantiation_state,
+    set_module_arena, set_module_grants, set_module_params, set_module_type_hash,
+    set_owner_idle_safe, store_dynamic_module, syscall_flow_budget, syscall_input_flow_budget,
+    take_module_arena, tick_us, with_module_context, SchedulerState,
 };
 use static_storage::MAX_PORTS;
 pub use static_storage::{

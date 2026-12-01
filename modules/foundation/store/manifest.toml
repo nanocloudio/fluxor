@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "bcm2712", "linux", "uefi"]
+hardware_targets = ["rp2350", "bcm2712", "process", "uefi"]
 
 # The versioned watchable key store: `storage.object` (CAS, listing, streamed
 # writes, grants) and `storage.namespace` (listing, SUBSCRIBE, CHANGES) over

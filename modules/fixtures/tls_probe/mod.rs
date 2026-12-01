@@ -12,14 +12,6 @@
 //! is still coming up is not a failure.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -374,10 +366,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<ProbeState>() {
-        return -6;
+        return abi::answer::NO_MEMORY;
     }
     let s = &mut *(state as *mut ProbeState);
     s.syscalls = syscalls as *const SyscallTable;
@@ -409,7 +401,7 @@ pub unsafe extern "C" fn module_new(
             1,
             b"[probe] refusing to construct: authority (host[:port]) is required",
         );
-        return -22;
+        return abi::answer::INVALID;
     }
     if s.count == 0 {
         s.count = 1;

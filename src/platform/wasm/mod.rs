@@ -1,6 +1,6 @@
 //! WASM platform entry — kernel exports + host imports.
 //!
-//! This file is the wasm32 analog of `src/platform/linux.rs` (process
+//! This file is the wasm32 analog of a process host's platform (its
 //! `main()`) and the embedded `src/main.rs` (silicon boot path). The
 //! WASM kernel does not have a `main`; instead it exposes a small set
 //! of functions the host shim calls, and imports a small set of
@@ -8,11 +8,6 @@
 //!
 //! See `docs/architecture/wasm_platform.md` for the platform contract
 //! and the per-host docs for what the shim looks like.
-
-#![allow(
-    unused_unsafe,
-    reason = "explicit unsafe block kept for SAFETY documentation; compiler may elide the requirement"
-)]
 
 use crate::kernel::exec::scheduler;
 
@@ -49,16 +44,13 @@ extern "C" {
 
     /// Terminal panic. Hosts should surface the message and stop
     /// driving `kernel_step`.
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
+    #[cfg(target_arch = "wasm32")]
     fn host_panic(ptr: *const u8, len: usize) -> !;
 
     /// Instantiate a WASM module from `bytes_ptr[..bytes_len]`, the module
     /// named `name_ptr[..name_len]` (its image name, UTF-8).
     /// Returns a non-negative module handle on success, negative
-    /// errno on failure.
+    /// answer on failure.
     ///
     /// The host wires the PIC syscall surface by name
     /// (`env.channel_read`, `channel_write`, `channel_poll`,
@@ -80,7 +72,7 @@ extern "C" {
     /// `args_ptr[..args_len]` is a packed sequence of i32 LE values
     /// (one per parameter). The host writes the i32 return value as
     /// 4 bytes LE into `ret_ptr[..ret_cap]` and returns the number
-    /// of bytes written, or negative errno.
+    /// of bytes written, or negative answer.
     fn host_invoke_module(
         handle: i32,
         export_name_ptr: *const u8,
@@ -101,7 +93,7 @@ extern "C" {
     /// `data[..data_len]` (kernel memory) into the module's dispatch scratch,
     /// invokes its `module_provider_dispatch_wasm(handle, opcode, ...)`, and
     /// copies both spans back whole. Answers the dispatch's result, or a
-    /// negative errno when the module has no dispatch or no scratch.
+    /// negative answer when the module has no dispatch or no scratch.
     fn host_dispatch_module(
         module: i32,
         handle: i32,
@@ -206,7 +198,7 @@ unsafe fn load_embedded_modules() -> usize {
 }
 
 /// Host calls this once after instantiation. Returns 0 on success,
-/// negative errno on failure.
+/// negative answer on failure.
 #[no_mangle]
 pub extern "C" fn kernel_init() -> i32 {
     log_str(2, b"[wasm-kernel] init");
@@ -266,7 +258,7 @@ pub extern "C" fn kernel_init() -> i32 {
 /// long the host can wait before the next call. 0 means run again
 /// immediately.
 ///
-/// Uses the one pass engine (`pass::tick_all`), as RP and Linux do, so
+/// Uses the one pass engine (`pass::tick_all`), as RP and the process hosts do, so
 /// execution order, every `StepOutcome` (including `Burst`'s cap and
 /// `Ready` propagation), fault transitions, step-period gating and
 /// diagnostics are identical across platforms.
@@ -315,10 +307,8 @@ pub extern "C" fn kernel_module_count() -> u32 {
 // initializer (the language treats `static` as immutable; the bundle
 // tool's overwrite is invisible at compile time).
 //
-// Sizes can be tuned by the cargo features below as deployment
-// envelopes change. Increasing the placeholder grows the kernel
-// `.wasm` by the same amount because the bytes are emitted into the
-// data section verbatim.
+// A placeholder's size is the kernel `.wasm`'s too: the bytes are emitted
+// into its data section verbatim.
 
 const MODULES_BLOB_MAGIC: [u8; 16] = *b"FLUXOR_MOD_BLOB\0";
 const CONFIG_BLOB_MAGIC: [u8; 16] = *b"FLUXOR_CFG_BLOB\0";
@@ -424,9 +414,8 @@ pub extern "C" fn kernel_config_blob_capacity() -> u32 {
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    // Surface the panic location — "[wasm-kernel] panic" alone has
-    // cost real debugging time. (The payload itself needs fmt
-    // machinery; file:line is enough to find the site.)
+    // The panic's location: file:line finds the site without the fmt
+    // machinery the payload would need.
     let mut buf = [0u8; 160];
     let mut pos = 0usize;
     pos = append_str(&mut buf, pos, b"[wasm-kernel] panic at ");
@@ -536,14 +525,14 @@ fn append_u64(buf: &mut [u8], mut pos: usize, value: u64) -> usize {
 // and copying child-memory bytes there before calling). `len` must
 // not exceed the allocated scratch. The kernel-internal handlers
 // these delegate to validate handles and capability gates and
-// return negative errno on bad input — they never trust the caller.
+// return negative answer on bad input — they never trust the caller.
 
 /// Channel read. The bridge supplies a kernel-memory `buf`; if data
 /// is read, the bridge copies it back into the child's memory after.
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+///
+/// # Safety
+/// `buf` must be valid for writes of `len` bytes in the kernel's linear
+/// memory.
 #[no_mangle]
 pub unsafe extern "C" fn channel_read(handle: i32, buf: *mut u8, len: usize) -> i32 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
@@ -552,20 +541,21 @@ pub unsafe extern "C" fn channel_read(handle: i32, buf: *mut u8, len: usize) -> 
 
 /// Channel write. Bridge has copied the child's payload into a kernel
 /// scratch at `data` before calling.
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+///
+/// # Safety
+/// `data` must be valid for reads of `len` bytes in the kernel's linear
+/// memory.
 #[no_mangle]
 pub unsafe extern "C" fn channel_write(handle: i32, data: *const u8, len: usize) -> i32 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
     (table.channel_write)(handle, data, len)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Channel poll: the `events` of `handle` that are ready.
+///
+/// # Safety
+/// Called by the host bridge only, with the calling module set current by
+/// `set_current_module`.
 #[no_mangle]
 pub unsafe extern "C" fn channel_poll(handle: i32, events: u32) -> i32 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
@@ -574,10 +564,10 @@ pub unsafe extern "C" fn channel_poll(handle: i32, events: u32) -> i32 {
 
 /// Channel peek. Bridge supplies a kernel-memory `buf`; the bridge
 /// copies bytes back into the child's memory if peek succeeded.
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+///
+/// # Safety
+/// `buf` must be valid for writes of `len` bytes in the kernel's linear
+/// memory.
 #[no_mangle]
 pub unsafe extern "C" fn channel_peek(handle: i32, buf: *mut u8, len: usize) -> i32 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
@@ -586,10 +576,10 @@ pub unsafe extern "C" fn channel_peek(handle: i32, buf: *mut u8, len: usize) -> 
 
 /// Channel discard: consume `len` bytes whole or none; no buffer crosses
 /// the bridge.
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+///
+/// # Safety
+/// Called by the host bridge only, with the calling module set current by
+/// `set_current_module`.
 #[no_mangle]
 pub unsafe extern "C" fn channel_discard(handle: i32, len: usize) -> i32 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
@@ -600,40 +590,43 @@ pub unsafe extern "C" fn channel_discard(handle: i32, len: usize) -> i32 {
 /// has its own arena; the kernel's scheduler tracks which module is
 /// the current caller via `set_current_module` (called by the bridge
 /// before each syscall) and routes `heap_alloc` to that arena.
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+///
+/// # Safety
+/// Called by the host bridge only, with the calling module set current by
+/// `set_current_module`: the block comes from that module's arena.
 #[no_mangle]
 pub unsafe extern "C" fn heap_alloc(size: u32) -> *mut u8 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
     (table.heap_alloc)(size)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Heap free: return a block of the current module's arena.
+///
+/// # Safety
+/// `ptr` must be null or a block `heap_alloc` returned to the same module and
+/// not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn heap_free(ptr: *mut u8) {
     let table = crate::kernel::module::syscalls::get_syscall_table();
     (table.heap_free)(ptr)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Heap realloc: resize a block of the current module's arena.
+///
+/// # Safety
+/// `ptr` must be null or a block `heap_alloc` returned to the same module and
+/// not yet freed; on success it is no longer valid.
 #[no_mangle]
 pub unsafe extern "C" fn heap_realloc(ptr: *mut u8, new_size: u32) -> *mut u8 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
     (table.heap_realloc)(ptr, new_size)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Provider open: a handle on `contract`, opened by `open_op` with the `config` bytes.
+///
+/// # Safety
+/// `config` must be valid for reads of `config_len` bytes in the kernel's
+/// linear memory (or null with a zero length).
 #[no_mangle]
 pub unsafe extern "C" fn provider_open(
     contract: u32,
@@ -645,10 +638,12 @@ pub unsafe extern "C" fn provider_open(
     (table.provider_open)(contract, open_op, config, config_len)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Provider call: `op` on `handle`, with an argument and a data buffer.
+///
+/// # Safety
+/// `arg` must be valid for reads and writes of `arg_len` bytes, and `data` of
+/// `data_len` bytes, in the kernel's linear memory (either null with a zero
+/// length).
 #[no_mangle]
 pub unsafe extern "C" fn provider_call(
     handle: i32,
@@ -662,10 +657,11 @@ pub unsafe extern "C" fn provider_call(
     (table.provider_call)(handle, op, arg, arg_len, data, data_len)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Provider query: `key` of `handle` into `out`.
+///
+/// # Safety
+/// `out` must be valid for writes of `out_len` bytes in the kernel's linear
+/// memory (or null with a zero length).
 #[no_mangle]
 pub unsafe extern "C" fn provider_query(
     handle: i32,
@@ -677,10 +673,11 @@ pub unsafe extern "C" fn provider_query(
     (table.provider_query)(handle, key, out, out_len)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Provider close: release `handle`.
+///
+/// # Safety
+/// Called by the host bridge only, with the calling module set current by
+/// `set_current_module`.
 #[no_mangle]
 pub unsafe extern "C" fn provider_close(handle: i32) -> i32 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
@@ -691,20 +688,21 @@ pub unsafe extern "C" fn provider_close(handle: i32) -> i32 {
 /// a buffer in the kernel's linear memory for cross-boundary copies
 /// (child memory → kernel memory on syscall entry; kernel → child on
 /// output return). Returns a pointer in the kernel's memory.
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+///
+/// # Safety
+/// Called by the host shim only; the block is the shim's to release with
+/// `kernel_heap_free`.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_heap_alloc(size: u32) -> *mut u8 {
     let table = crate::kernel::module::syscalls::get_syscall_table();
     (table.heap_alloc)(size)
 }
 
-#[allow(
-    clippy::missing_safety_doc,
-    reason = "low-level platform shim; safety contract documented at call site"
-)]
+/// Release a bridge scratch buffer.
+///
+/// # Safety
+/// `ptr` must be null or a block `kernel_heap_alloc` returned and not yet
+/// freed.
 #[no_mangle]
 pub unsafe extern "C" fn kernel_heap_free(ptr: *mut u8) {
     let table = crate::kernel::module::syscalls::get_syscall_table();

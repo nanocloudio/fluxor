@@ -241,7 +241,7 @@ role vocabulary for media and input shape; an endpoint is described by
 the surfaces it produces and consumes in those terms.
 
 No endpoint capability is negotiated at run time. Endpoint names are not
-part of the manifest capability registry (`contracts/src/vocabulary.rs`),
+part of the manifest capability registry (`crates/fluxor-contracts/src/vocabulary.rs`),
 and the shipped browser runtime advertises none: a page is written for the
 graph it talks to, and it uses the host APIs its profile script calls.
 

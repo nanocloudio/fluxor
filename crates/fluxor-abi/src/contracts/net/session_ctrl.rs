@@ -819,7 +819,7 @@ pub const CHECKPOINT_CHUNK_MAX: usize = 1024;
 /// Payload:
 ///   [session_id: 16 BE]
 ///   [epoch:       4 LE]
-///   [errno:       i8]
+///   [answer:       i8]
 pub use super::super::super::registry::msg::session_ctrl::MSG_SC_ERROR;
 
 // ─── Payload layout helpers ────────────────────────────────────────

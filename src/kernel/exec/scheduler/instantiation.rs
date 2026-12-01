@@ -1,7 +1,9 @@
 //! Scheduler responsibility module (real module boundary; parent statics and
 //! helpers reach us via `super`).
 use super::*;
+use crate::abi::wire::le;
 use fluxor_contracts::isolation::Level;
+use fluxor_contracts::params_tlv;
 
 // ============================================================================
 // Module Instantiation
@@ -320,26 +322,9 @@ pub static mut DBG_STEP_MODULE: ModuleId = NO_MODULE;
 /// The protection level a module's params TLV asks for (tag 0xF5), without
 /// mutating any scheduler state; privileged when the tag is absent.
 pub fn params_level(params: &[u8]) -> Level {
-    if params.len() < 4 {
-        return Level::Privileged;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let tag = params[pos];
-        let len = params[pos + 1] as usize;
-        pos += 2;
-        if tag == 0xFF {
-            break;
-        }
-        if pos + len > params.len() {
-            break;
-        }
-        if tag == 0xF5 && len == 1 {
-            return level_of_wire(params[pos]);
-        }
-        pos += len;
-    }
-    Level::Privileged
+    params_tlv::entries(params)
+        .find(|&(tag, v)| tag == 0xF5 && v.len() == 1)
+        .map_or(Level::Privileged, |(_, v)| level_of_wire(v[0]))
 }
 
 /// The level a tag 0xF5 value stands for. The composer writes only the
@@ -400,26 +385,10 @@ pub const HEAP_ARENA_TAG: u8 = 0xEF;
 /// heap, which is before `parse_protection_config` runs. `None` when the
 /// params name none; a malformed entry (any length but 4) counts as none.
 pub fn params_heap_arena_bytes(params: &[u8]) -> Option<usize> {
-    if params.len() < 4 {
-        return None;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let tag = params[pos];
-        let len = params[pos + 1] as usize;
-        pos += 2;
-        if tag == 0xFF {
-            break;
-        }
-        let value = params.get(pos..pos + len)?;
-        if tag == HEAP_ARENA_TAG {
-            return <[u8; 4]>::try_from(value)
-                .ok()
-                .map(|b| u32::from_le_bytes(b) as usize);
-        }
-        pos += len;
-    }
-    None
+    let (_, value) = params_tlv::entries(params).find(|&(tag, _)| tag == HEAP_ARENA_TAG)?;
+    <[u8; 4]>::try_from(value)
+        .ok()
+        .map(|b| u32::from_le_bytes(b) as usize)
 }
 
 /// Params TLV tag declaring that the module uses its heap arena raw
@@ -431,26 +400,9 @@ pub const HEAP_RAW_ARENA_TAG: u8 = 0xEE;
 
 /// Whether a module's params declare raw arena use ([`HEAP_RAW_ARENA_TAG`]).
 pub fn params_raw_arena(params: &[u8]) -> bool {
-    if params.len() < 4 {
-        return false;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let tag = params[pos];
-        let len = params[pos + 1] as usize;
-        pos += 2;
-        if tag == 0xFF {
-            break;
-        }
-        let Some(value) = params.get(pos..pos + len) else {
-            return false;
-        };
-        if tag == HEAP_RAW_ARENA_TAG {
-            return value.first().is_some_and(|&b| b != 0);
-        }
-        pos += len;
-    }
-    false
+    params_tlv::entries(params)
+        .find(|&(tag, _)| tag == HEAP_RAW_ARENA_TAG)
+        .is_some_and(|(_, v)| v.first().is_some_and(|&b| b != 0))
 }
 
 /// Whether a params TLV tag is a node tag: one only the node's own graph
@@ -482,68 +434,23 @@ pub const fn is_node_param_tag(tag: u8) -> bool {
 /// length counts, including one the parser would skip. `None` when the
 /// params carry no node tag.
 pub fn params_node_tag(params: &[u8]) -> Option<u8> {
-    if params.len() < 4 {
-        return None;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let tag = params[pos];
-        let len = params[pos + 1] as usize;
-        pos += 2;
-        if tag == 0xFF {
-            break;
-        }
-        if pos + len > params.len() {
-            break;
-        }
-        if is_node_param_tag(tag) {
-            return Some(tag);
-        }
-        pos += len;
-    }
-    None
+    params_tlv::entries(params)
+        .map(|(tag, _)| tag)
+        .find(|&tag| is_node_param_tag(tag))
 }
 
 /// The one-byte value a params TLV carries under `tag`, walked as
 /// [`params_node_tag`] walks it.
 pub fn params_u8(params: &[u8], tag: u8) -> Option<u8> {
-    if params.len() < 4 {
-        return None;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let t = params[pos];
-        let len = params[pos + 1] as usize;
-        if t == 0xFF {
-            break;
-        }
-        if t == tag && len == 1 {
-            return params.get(pos + 2).copied();
-        }
-        pos += 2 + len;
-    }
-    None
+    params_tlv::entries(params)
+        .find(|&(t, v)| t == tag && v.len() == 1)
+        .map(|(_, v)| v[0])
 }
 
 /// Whether a params TLV carries an entry under `tag`, walked as
 /// [`params_node_tag`] walks it.
 pub fn params_carry_tag(params: &[u8], tag: u8) -> bool {
-    if params.len() < 4 {
-        return false;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let t = params[pos];
-        let len = params[pos + 1] as usize;
-        if t == 0xFF {
-            break;
-        }
-        if t == tag {
-            return true;
-        }
-        pos += 2 + len;
-    }
-    false
+    params_tlv::entries(params).any(|(t, _)| t == tag)
 }
 
 /// Parse protection configuration from module params TLV.
@@ -566,19 +473,6 @@ pub fn params_carry_tag(params: &[u8], tag: u8) -> bool {
 /// can still set for it is the heap flags (0xF8–0xFA), which act on the
 /// module's own heap only.
 pub fn parse_protection_config(module_idx: usize, params: &[u8]) {
-    if params.len() < 4 {
-        return;
-    }
-
-    // TLV format: [0xFE, ver, len_lo, len_hi, ...entries..., 0xFF, 0x00].
-    // Each entry: tag(1), len(1), value(len). The header layout (magic,
-    // version, u16 len) is stable across versions; only the version
-    // byte's meaning is informational, so any version is accepted here.
-    let mut pos = 0;
-    if params.len() >= 4 && params[0] == 0xFE {
-        pos = 4; // Skip header (magic, version, length)
-    }
-
     // SAFETY: parse_protection_config runs during instantiation —
     // scheduler-thread, no concurrent reader on this module's slot.
     let sched = unsafe {
@@ -587,90 +481,60 @@ pub fn parse_protection_config(module_idx: usize, params: &[u8]) {
     };
     let fi = &mut sched.fault_info[module_idx];
 
-    while pos + 2 <= params.len() {
-        let tag = params[pos];
-        let len = params[pos + 1] as usize;
-        pos += 2;
-
-        if tag == 0xFF {
-            break; // End-of-params marker
-        }
-
-        if pos + len > params.len() {
-            break;
-        }
-
-        match tag {
-            0xF2 if len == 2 => {
+    for (tag, v) in params_tlv::entries(params) {
+        match (tag, v.len()) {
+            (0xF2, 2) => {
                 // max_restarts (u16 LE)
-                fi.max_restarts = u16::from_le_bytes([params[pos], params[pos + 1]]);
+                fi.max_restarts = le::read_u16(v, 0);
             }
-            0xF3 if len == 2 => {
+            (0xF3, 2) => {
                 // restart_backoff_ms (u16 LE)
-                fi.restart_backoff_ms = u16::from_le_bytes([params[pos], params[pos + 1]]);
+                fi.restart_backoff_ms = le::read_u16(v, 0);
             }
-            0xF5 if len == 1 => {
-                // The protection level. A gated one opts the graph into the
-                // platform's protection regime; the module's regions are
+            (0xF5, 1) => {
+                // The protection level; a gated module's regions are
                 // registered at instantiation, before any of its code runs.
-                let level = level_of_wire(params[pos]);
-                sched.protection[module_idx] = level;
-                if level.is_gated() {
-                    crate::kernel::sys::hal::protection_set_enabled(true);
-                }
+                sched.protection[module_idx] = level_of_wire(v[0]);
             }
-            0xF7 if len == 2 => {
+            (0xF7, 2) => {
                 // quarantine_partner (u16 LE module index)
-                fi.quarantine_partner = u16::from_le_bytes([params[pos], params[pos + 1]]);
+                fi.quarantine_partner = le::read_u16(v, 0);
             }
-            0xF8 if len == 1 => {
+            (0xF8, 1) => {
                 // heap.zero_on_free (u8 bool). Heap setter touches
                 // MODULE_HEAPS, not SCHED.fault_info, so no borrow
                 // conflict with `fi`.
-                crate::kernel::mem::heap::set_zero_on_free(module_idx, params[pos] != 0);
+                crate::kernel::mem::heap::set_zero_on_free(module_idx, v[0] != 0);
             }
-            0xF9 if len == 1 => {
+            (0xF9, 1) => {
                 // heap.alloc_failure_policy (u8 bool: false=null, true=fault)
-                crate::kernel::mem::heap::set_fault_on_alloc_failure(module_idx, params[pos] != 0);
+                crate::kernel::mem::heap::set_fault_on_alloc_failure(module_idx, v[0] != 0);
             }
-            0xFA if len == 1 => {
+            (0xFA, 1) => {
                 // heap.canary_enabled (u8 bool)
-                crate::kernel::mem::heap::set_canary_enabled(module_idx, params[pos] != 0);
+                crate::kernel::mem::heap::set_canary_enabled(module_idx, v[0] != 0);
             }
-            0xFB if len == 4 => {
+            (0xFB, 4) => {
                 // isr_budget_cycles (u32 LE). Per-module `timer`/`irq`
                 // cycle budget; `0` falls back to
                 // `DEFAULT_ISR_BUDGET_CYCLES`. Set before the splice
                 // registers the module with its dispatcher at publication
                 // (`register_isr_module`).
-                let val = u32::from_le_bytes([
-                    params[pos],
-                    params[pos + 1],
-                    params[pos + 2],
-                    params[pos + 3],
-                ]);
-                set_module_isr_budget_cycles(module_idx, val);
+                set_module_isr_budget_cycles(module_idx, le::read_u32(v, 0));
             }
-            0xFC if len == 2 => {
+            (0xFC, 2) => {
                 // irq (u16 LE). Per-module hardware IRQ for `irq`
                 // admission. The admission helper later passes this
                 // to `irq::register_module`.
-                let val = u16::from_le_bytes([params[pos], params[pos + 1]]);
-                set_module_irq(module_idx, val);
+                set_module_irq(module_idx, le::read_u16(v, 0));
             }
-            0xFD if len == 12 => {
+            (0xFD, 12) => {
                 // device window (u64 base LE, u32 size LE): registers a gated
                 // driver may reach directly. The platform maps it into the
                 // module's isolation region at registration.
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&params[pos..pos + 8]);
-                let mut z = [0u8; 4];
-                z.copy_from_slice(&params[pos + 8..pos + 12]);
-                sched.device_window[module_idx] = (u64::from_le_bytes(b), u32::from_le_bytes(z));
+                sched.device_window[module_idx] = (le::read_u64(v, 0), le::read_u32(v, 8));
             }
             _ => {}
         }
-
-        pos += len;
     }
 }

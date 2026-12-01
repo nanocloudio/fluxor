@@ -13,8 +13,8 @@
 //! the provider's `PUT_STREAMED_*` sequence chunk by chunk, granting
 //! request-body credit only as the stream takes what it was sent.
 //!
-//! The provider's "not yet" is never an answer: a read that answers `EAGAIN`
-//! and a write that answers `EINPROGRESS` are asked again on a later step
+//! The provider's "not yet" is never an answer: a read that answers `RETRY`
+//! and a write that answers `IN_PROGRESS` are asked again on a later step
 //! with the same request, and a streamed chunk the provider pushes back is
 //! sent again, whole and first, on a later step.
 //!
@@ -61,7 +61,7 @@ use abi::contracts::mesh::capability as cap;
 use abi::contracts::storage::handle::STORAGE_KEY_MAX;
 use abi::contracts::storage::object as obj;
 use abi::fence::{Fence, WIRE_MAX_LEN};
-use abi::kernel_abi::errno;
+use abi::kernel_abi::answer;
 use ex::{ExchangeId, Record, RECORD_MAX};
 
 // ── Ceilings ──────────────────────────────────────────────────────────────
@@ -156,25 +156,25 @@ enum Phase {
     Reply,
     /// An ABORT (`abort_reason`) waits for the outbox.
     Abort,
-    /// The object's `HEAD` record is being read (asked again on `EAGAIN`).
+    /// The object's `HEAD` record is being read (asked again on `RETRY`).
     Meta,
-    /// The object is being opened for ranged reads (asked again on `EAGAIN`).
+    /// The object is being opened for ranged reads (asked again on `RETRY`).
     Open,
     /// A read's response goes out: the HEAD, then the body as credit allows.
     Stream,
-    /// A single-shot `PUT` is being decided (asked again on `EINPROGRESS`).
+    /// A single-shot `PUT` is being decided (asked again on `IN_PROGRESS`).
     PutOne,
     /// `PUT_STREAMED_OPEN` is asked (again, after "not now").
     PutOpen,
     /// The body moves to the stream.
     PutBody,
-    /// The stream is committing (asked again on `EINPROGRESS`).
+    /// The stream is committing (asked again on `IN_PROGRESS`).
     PutCommit,
-    /// A `DELETE` is being decided (asked again on `EINPROGRESS`).
+    /// A `DELETE` is being decided (asked again on `IN_PROGRESS`).
     Delete,
-    /// A `RETAIN` is being decided (asked again on `EINPROGRESS`).
+    /// A `RETAIN` is being decided (asked again on `IN_PROGRESS`).
     Retain,
-    /// A `LIST` page is being read (asked again on `EAGAIN`).
+    /// A `LIST` page is being read (asked again on `RETRY`).
     List,
     /// The listing goes out: the HEAD, then its lines as credit allows.
     ListOut,
@@ -195,7 +195,7 @@ enum Authority {
     /// again, with the same request, on every step until it does. Requests
     /// wait.
     Presenting,
-    /// The store had no room for the grant (`ENOMEM`, `EBUSY`): presented
+    /// The store had no room for the grant (`NO_MEMORY`, `BUSY`): presented
     /// again, at most once a step, when a request needs the store, and the
     /// request is answered `503` if the store is still busy.
     Busy,
@@ -451,8 +451,8 @@ impl<'a> W<'a> {
 
     fn hex(&mut self, b: &[u8]) {
         for &c in b {
-            self.byte(hex_digit(c >> 4));
-            self.byte(hex_digit(c & 0xF));
+            self.byte(hex::digit(c >> 4));
+            self.byte(hex::digit(c & 0xF));
         }
     }
 
@@ -464,23 +464,6 @@ impl<'a> W<'a> {
         } else {
             self.m.refuse();
         }
-    }
-}
-
-fn hex_digit(n: u8) -> u8 {
-    if n < 10 {
-        b'0' + n
-    } else {
-        b'a' + n - 10
-    }
-}
-
-fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -499,7 +482,7 @@ fn encode_from(name: &[u8], skip: usize, out: &mut [u8]) -> (usize, bool) {
     let mut w = 0usize;
     for &c in name {
         let piece = if escaped(c) {
-            [b'%', hex_digit(c >> 4), hex_digit(c & 0xF)]
+            [b'%', hex::digit(c >> 4), hex::digit(c & 0xF)]
         } else {
             [c, 0, 0]
         };
@@ -526,8 +509,8 @@ fn percent_decode(v: &[u8], out: &mut [u8]) -> Option<usize> {
     while i < v.len() {
         let c = *v.get(i)?;
         let b = if c == b'%' {
-            let h = hex_val(*v.get(i + 1)?)?;
-            let l = hex_val(*v.get(i + 2)?)?;
+            let h = hex::nibble(*v.get(i + 1)?)?;
+            let l = hex::nibble(*v.get(i + 2)?)?;
             i += 3;
             (h << 4) | l
         } else {
@@ -670,16 +653,16 @@ fn is_visible(v: &[u8]) -> bool {
 /// own answer, so none is marked RAISED.
 fn status_of(rc: i32, write: bool) -> u16 {
     match rc {
-        errno::ENXIO | errno::ENOENT => status::NOT_FOUND,
-        errno::EEXIST => status::PRECONDITION_FAILED,
-        // On a write's decision, `EAGAIN` is a lost `ETAG` precondition.
-        errno::EAGAIN if write => status::PRECONDITION_FAILED,
-        errno::EACCES => status::FORBIDDEN,
-        errno::ERETAINED => status::LOCKED,
-        errno::EINVAL => status::BAD_REQUEST,
-        errno::E2BIG | errno::ENOSPC => status::PAYLOAD_TOO_LARGE,
-        errno::EBUSY | errno::ENOMEM | errno::EAGAIN => status::SERVICE_UNAVAILABLE,
-        errno::ENOSYS | errno::ENOTSUP => status::NOT_IMPLEMENTED,
+        answer::NOT_FOUND => status::NOT_FOUND,
+        answer::EXISTS => status::PRECONDITION_FAILED,
+        // On a write's decision, `RETRY` is a lost `ETAG` precondition.
+        answer::RETRY if write => status::PRECONDITION_FAILED,
+        answer::DENIED => status::FORBIDDEN,
+        answer::RETAINED => status::LOCKED,
+        answer::INVALID => status::BAD_REQUEST,
+        answer::TOO_BIG | answer::NO_SPACE => status::PAYLOAD_TOO_LARGE,
+        answer::BUSY | answer::NO_MEMORY | answer::RETRY => status::SERVICE_UNAVAILABLE,
+        answer::UNKNOWN_OP | answer::WRONG_MODE => status::NOT_IMPLEMENTED,
         _ => status::INTERNAL_SERVER_ERROR,
     }
 }
@@ -709,10 +692,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -1;
+        return answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return answer::NO_MEMORY;
     }
     // SAFETY: the loader hands a block of at least `State`'s size, zeroed
     // here before it is read as a `State`; every field is valid at all-zero
@@ -735,7 +718,7 @@ pub unsafe extern "C" fn module_new(
         }
         if let Err(why) = bind(s) {
             log(s, why);
-            return -3;
+            return answer::INVALID;
         }
     }
     0
@@ -791,9 +774,9 @@ unsafe fn authorize(s: &mut State) {
 }
 
 /// Present the capability and settle what every request runs under. "Not
-/// yet" (`EAGAIN`, `EINPROGRESS`) is asked again on the next step with the
-/// same request. A refusal — the chain refused (`EACCES`), a store that
-/// keeps no authority (`ENOSYS`), anything else but a busy store — is final
+/// yet" (`RETRY`, `IN_PROGRESS`) is asked again on the next step with the
+/// same request. A refusal — the chain refused (`DENIED`), a store that
+/// keeps no authority (`UNKNOWN_OP`), anything else but a busy store — is final
 /// and logged once.
 unsafe fn present(s: &mut State) {
     s.present[obj::grant::REFUSAL_AT] = 0;
@@ -813,11 +796,11 @@ unsafe fn present(s: &mut State) {
             chain.as_mut_ptr(),
             chain.len(),
         ),
-        None => errno::EINVAL,
+        None => answer::INVALID,
     };
     s.auth = match rc {
-        errno::EAGAIN | errno::EINPROGRESS => Authority::Presenting,
-        errno::ENOMEM | errno::EBUSY => {
+        answer::RETRY | answer::IN_PROGRESS => Authority::Presenting,
+        answer::NO_MEMORY | answer::BUSY => {
             s.busy_step = s.steps;
             Authority::Busy
         }
@@ -825,7 +808,7 @@ unsafe fn present(s: &mut State) {
             s.grant = h;
             Authority::Granted
         }
-        errno::ENOSYS => {
+        answer::UNKNOWN_OP => {
             log(
                 s,
                 b"[object_exchange] the store keeps no authority, so the capability would be \
@@ -867,13 +850,13 @@ unsafe fn log(s: &State, msg: &[u8]) {
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(answer::FAILED);
     }
     // SAFETY: the kernel passes the state it validated in `module_new` and
     // steps this module single-threaded.
     let s = unsafe { &mut *(state as *mut State) };
     if s.syscalls.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(answer::FAILED);
     }
     s.steps = s.steps.wrapping_add(1);
     // SAFETY: every syscall below goes through the table set in `module_new`.
@@ -1151,7 +1134,7 @@ unsafe fn read_range(
             out.add(got),
             want - got,
         );
-        if rc == errno::EAGAIN {
+        if rc == answer::RETRY {
             break;
         }
         if rc <= 0 {
@@ -1645,8 +1628,8 @@ fn precondition(
                 return Err(bad);
             }
             for (k, pair) in hex.chunks(2).enumerate() {
-                let h = pair.first().and_then(|&c| hex_val(c));
-                let l = pair.get(1).and_then(|&c| hex_val(c));
+                let h = pair.first().and_then(|&c| hex::nibble(c));
+                let l = pair.get(1).and_then(|&c| hex::nibble(c));
                 match (h, l, etag.get_mut(k)) {
                     (Some(h), Some(l), Some(o)) => *o = (h << 4) | l,
                     _ => return Err(bad),
@@ -1874,7 +1857,7 @@ unsafe fn body(s: &mut State, i: usize, data: &[u8], last: bool) {
             count(s, metric::BYTES_IN, len as u64);
             return;
         }
-        if rc != errno::EAGAIN {
+        if rc != answer::RETRY {
             return finish(s, i, status_of(rc, true), false, 0);
         }
         e.stash_retry = len as u32;
@@ -1927,7 +1910,7 @@ unsafe fn meta(s: &mut State, i: usize) {
         return finish(s, i, status::INTERNAL_SERVER_ERROR, true, 0);
     }
     let rc = call(s.syscalls, s.grant, obj::HEAD, arg.as_mut_ptr(), arg.len());
-    if rc == errno::EAGAIN {
+    if rc == answer::RETRY {
         return;
     }
     if rc < 0 {
@@ -1976,7 +1959,7 @@ unsafe fn open(s: &mut State, i: usize) {
         return finish(s, i, status::INTERNAL_SERVER_ERROR, true, 0);
     };
     let h = call(s.syscalls, s.grant, obj::GET, arg.as_mut_ptr(), len);
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         return;
     }
     if h < 0 {
@@ -2031,7 +2014,7 @@ unsafe fn put_open(s: &mut State, i: usize) {
         e.arg.as_mut_ptr(),
         usize::from(e.arg_len),
     );
-    if h == errno::EAGAIN {
+    if h == answer::RETRY {
         return;
     }
     if h < 0 {
@@ -2069,7 +2052,7 @@ unsafe fn put_drain(s: &mut State, i: usize) {
             e.buf.as_mut_ptr(),
             n,
         );
-        if rc == errno::EAGAIN {
+        if rc == answer::RETRY {
             e.stash_retry = n as u32;
             e.refused_at = steps;
             return;
@@ -2128,7 +2111,7 @@ unsafe fn delete(s: &mut State, i: usize) {
 }
 
 /// A `RETAIN`, asked again with the same request until decided. It carries no
-/// etag, so `EAGAIN` from the store is a busy store, not a lost condition.
+/// etag, so `RETRY` from the store is a busy store, not a lost condition.
 unsafe fn retain(s: &mut State, i: usize) {
     let e = &mut s.ex[i];
     let (arg, len) = (e.arg.as_mut_ptr(), usize::from(e.arg_len));
@@ -2154,7 +2137,7 @@ unsafe fn list(s: &mut State, i: usize) {
         e.buf.as_mut_ptr(),
         WINDOW,
     );
-    if rc == errno::EAGAIN {
+    if rc == answer::RETRY {
         return;
     }
     if rc < 0 {

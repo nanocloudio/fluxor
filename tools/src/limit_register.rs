@@ -58,12 +58,43 @@
 //! an unenforced sentence; a project whose list is empty promotes the report
 //! to a failure with `[ci] limit_register_coverage = "fail"`, after which it
 //! cannot grow again.
+//!
+//! A host's own ceilings — its platform, its providers, its target file —
+//! are kept in that host's register, `docs/hosts/<host>/limit_register.md`,
+//! beside its other docs. The gate reads the project register and every host
+//! register as one: the profiles, exemptions and rows of all of them form one
+//! set, so a file named in either is covered once, while each row must still
+//! appear in the prose of the document that holds it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Default location, overridable with `[ci] limit_register = "..."`.
 pub const DEFAULT_REGISTER: &str = "docs/architecture/limit_register.md";
+
+/// The directory whose subdirectories each hold one host's docs.
+pub const HOST_DOCS: &str = "docs/hosts";
+
+/// A host register's file name inside its host's directory.
+pub const HOST_REGISTER_FILE: &str = "limit_register.md";
+
+/// Every host register in the project, as project-relative paths, sorted:
+/// `docs/hosts/<host>/limit_register.md` for each host directory that has
+/// one. Discovered rather than listed, so a host's register is checked the
+/// moment it exists and no host is named here.
+pub fn host_registers(project_root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(project_root.join(HOST_DOCS)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.path().join(HOST_REGISTER_FILE).is_file())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|host| format!("{HOST_DOCS}/{host}/{HOST_REGISTER_FILE}"))
+        .collect();
+    out.sort();
+    out
+}
 
 /// One machine-checked row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,7 +730,16 @@ fn profile_label(cfgs: &[String], vocab: &BTreeMap<String, String>) -> Result<St
     Ok(labels.into_iter().collect::<Vec<_>>().join("+"))
 }
 
-/// Run the gate over one project. `Ok(None)` when the project has no
+/// One register document as the gate reads it.
+struct Register {
+    /// Project-relative path, for messages.
+    rel: String,
+    /// Everything outside the machine-checked block, for the divergence check.
+    prose: String,
+}
+
+/// Run the gate over one project: the register at `register_rel` and every
+/// host register ([`host_registers`]). `Ok(None)` when the project has no
 /// register — a project that has not written one yet is not failing this
 /// gate, it is not subject to it.
 pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<Report>> {
@@ -707,49 +747,74 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
     if !reg_path.is_file() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(&reg_path)?;
+    let mut texts = vec![(
+        register_rel.to_string(),
+        std::fs::read_to_string(&reg_path)?,
+    )];
+    for rel in host_registers(project_root) {
+        if rel != register_rel {
+            let text = std::fs::read_to_string(project_root.join(&rel))?;
+            texts.push((rel, text));
+        }
+    }
     let mut report = Report::default();
 
-    let Some(block) = fenced_block(&text, "limit-register") else {
-        report.failures.push(format!(
-            "{register_rel} has no ```limit-register block — the register states a rule about \
-             the source but nothing checks it. Add the fenced block (NAME | source path | RHS)"
-        ));
-        return Ok(Some(report));
-    };
-    let rows = parse_rows(block);
-    report.rows = rows.len();
-    if rows.is_empty() {
-        report.failures.push(format!(
-            "{register_rel} has an empty ```limit-register block — a gate over nothing reports \
-             success over nothing"
-        ));
-        return Ok(Some(report));
+    // Every document's rows, profiles and exemptions form one register; each
+    // row remembers the document it came from.
+    let mut registers: Vec<Register> = Vec::new();
+    let mut rows: Vec<(usize, Row)> = Vec::new();
+    let mut profiles: BTreeMap<String, String> = BTreeMap::new();
+    let mut exempt: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut constraint_blocks: Vec<(usize, String)> = Vec::new();
+    for (rel, text) in &texts {
+        let Some(block) = fenced_block(text, "limit-register") else {
+            report.failures.push(format!(
+                "{rel} has no ```limit-register block — the register states a rule about \
+                 the source but nothing checks it. Add the fenced block (NAME | source path | RHS)"
+            ));
+            continue;
+        };
+        let doc_rows = parse_rows(block);
+        if doc_rows.is_empty() {
+            report.failures.push(format!(
+                "{rel} has an empty ```limit-register block — a gate over nothing reports \
+                 success over nothing"
+            ));
+            continue;
+        }
+        let idx = registers.len();
+        report.rows += doc_rows.len();
+        rows.extend(doc_rows.into_iter().map(|r| (idx, r)));
+        if let Some(p) = fenced_block(text, "limit-register-profiles") {
+            profiles.extend(parse_profiles(p));
+        }
+        if let Some(e) = fenced_block(text, "limit-register-exempt") {
+            exempt.extend(parse_rows(e).into_iter().map(|r| (r.source, r.name)));
+        }
+        if let Some(c) = fenced_block(text, "limit-constraints") {
+            constraint_blocks.push((idx, c.to_string()));
+        }
+        registers.push(Register {
+            rel: rel.clone(),
+            // The prose half of the document: everything outside the
+            // machine-checked block.
+            prose: text.replace(block, ""),
+        });
     }
-    let profiles = fenced_block(&text, "limit-register-profiles")
-        .map(parse_profiles)
-        .unwrap_or_default();
-    let exempt: BTreeSet<(String, String)> = fenced_block(&text, "limit-register-exempt")
-        .map(parse_rows)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|r| (r.source, r.name))
-        .collect();
 
-    // The prose half of the document, for the divergence check: everything
-    // outside the machine-checked block.
-    let prose = text.replace(block, "");
-
-    let mut by_file: BTreeMap<String, Vec<Row>> = BTreeMap::new();
-    for row in rows {
-        by_file.entry(row.source.clone()).or_default().push(row);
+    let mut by_file: BTreeMap<String, Vec<(usize, Row)>> = BTreeMap::new();
+    for (idx, row) in &rows {
+        by_file
+            .entry(row.source.clone())
+            .or_default()
+            .push((*idx, row.clone()));
     }
 
     // Relationships, checked before values: a coupling that has lost its
     // assert is a defect the value rows cannot show, because every value in it
     // is individually correct.
-    if let Some(cblock) = fenced_block(&text, "limit-constraints") {
-        let all_rows = parse_rows(block);
+    for (idx, cblock) in &constraint_blocks {
+        let register_rel = registers[*idx].rel.as_str();
         for c in parse_constraints(cblock) {
             report.constraints += 1;
             if c.enforced_in == "derived" {
@@ -776,10 +841,9 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
                     continue;
                 };
                 let find = |n: &str, f: &str| -> Option<String> {
-                    all_rows
-                        .iter()
-                        .find(|r| r.name == n && r.source == f)
-                        .and_then(|r| r.rhs.clone())
+                    rows.iter()
+                        .find(|(_, r)| r.name == n && r.source == f)
+                        .and_then(|(_, r)| r.rhs.clone())
                 };
                 match (find(&a.0, &a.1), find(&b.0, &b.1)) {
                     (Some(x), Some(y)) if x == y => {}
@@ -822,10 +886,10 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
     for (src, rows) in &by_file {
         let path = project_root.join(src);
         let Ok(body) = std::fs::read_to_string(&path) else {
-            for r in rows {
+            for (idx, r) in rows {
                 report.failures.push(format!(
                     "{}: source '{src}' does not exist (register row for {})",
-                    register_rel, r.name
+                    registers[*idx].rel, r.name
                 ));
             }
             continue;
@@ -837,12 +901,15 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
         // changing. Matching any one declaration would pass all three,
         // leaving every profile the register does not happen to quote free
         // to drift.
-        let mut grouped: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
+        let mut grouped: BTreeMap<&str, Vec<&(usize, Row)>> = BTreeMap::new();
         for r in rows {
-            grouped.entry(r.name.as_str()).or_default().push(r);
+            grouped.entry(r.1.name.as_str()).or_default().push(r);
         }
         for (name, group) in grouped {
             report.checked += 1;
+            let register_rel = registers[group[0].0].rel.as_str();
+            let group_docs: BTreeSet<usize> = group.iter().map(|(i, _)| *i).collect();
+            let group: Vec<&Row> = group.iter().map(|(_, r)| r).collect();
             let found = if src.ends_with(".toml") {
                 declared_toml(&body, name)
             } else {
@@ -928,16 +995,19 @@ pub fn check(project_root: &Path, register_rel: &str) -> std::io::Result<Option<
                     }
                 }
             }
-            if !prose.contains(name) {
-                report.failures.push(format!(
-                    "const {name} is in the machine-checked block of {register_rel} but nowhere \
-                     in its prose — the checked list and the readable table have diverged"
-                ));
+            for idx in group_docs {
+                if !registers[idx].prose.contains(name) {
+                    report.failures.push(format!(
+                        "const {name} is in the machine-checked block of {} but nowhere in its \
+                         prose — the checked list and the readable table have diverged",
+                        registers[idx].rel
+                    ));
+                }
             }
         }
 
         // Coverage over this file.
-        let registered: BTreeSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        let registered: BTreeSet<&str> = rows.iter().map(|(_, r)| r.name.as_str()).collect();
         for c in ceiling_consts(&body) {
             if registered.contains(c.as_str()) || exempt.contains(&(src.clone(), c.clone())) {
                 continue;
@@ -1515,6 +1585,91 @@ mod tests {
         assert_eq!(r.failures.len(), 1);
         assert!(r.failures[0].contains("does not exist"), "{:?}", r.failures);
     }
+
+    const MAIN: &str = "prose mentions MAX_A\n\n```limit-register-profiles\n\
+                        hosted | feature = \"hosted\"\n```\n\n\
+                        ```limit-register\nMAX_A | src/a.rs | 8\n```\n";
+
+    /// A host register is found under its host's docs and checked with the
+    /// project register: its rows count, its drift fails naming it, and the
+    /// profile vocabulary is the project's.
+    #[test]
+    fn a_host_register_is_checked_with_the_project_register() {
+        let host = format!("{HOST_DOCS}/h/{HOST_REGISTER_FILE}");
+        let d = project(
+            MAIN,
+            &[
+                (SRC, "pub const MAX_A: usize = 8;\n"),
+                (
+                    &host,
+                    "prose mentions MAX_B\n\n```limit-register\nMAX_B | src/b.rs | 4 | hosted\n```\n",
+                ),
+                ("src/b.rs", "#[cfg(feature = \"hosted\")]\npub const MAX_B: usize = 4;\n"),
+            ],
+        );
+        assert_eq!(host_registers(d.path()), vec![host.clone()]);
+        let r = run(&d);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert_eq!((r.rows, r.checked), (2, 2));
+
+        std::fs::write(
+            d.path().join("src/b.rs"),
+            "#[cfg(feature = \"hosted\")]\npub const MAX_B: usize = 5;\n",
+        )
+        .unwrap();
+        let r = run(&d);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(r.failures[0].contains("MAX_B"), "{:?}", r.failures);
+    }
+
+    /// A row must be in the prose of the document that holds it: a name the
+    /// project register's prose mentions does not cover a host register row.
+    #[test]
+    fn a_host_row_needs_its_own_prose() {
+        let host = format!("{HOST_DOCS}/h/{HOST_REGISTER_FILE}");
+        let d = project(
+            "prose mentions MAX_A and MAX_B\n\n```limit-register\nMAX_A | src/a.rs | 8\n```\n",
+            &[
+                (SRC, "pub const MAX_A: usize = 8;\n"),
+                (
+                    &host,
+                    "no names\n\n```limit-register\nMAX_B | src/b.rs | 4\n```\n",
+                ),
+                ("src/b.rs", "pub const MAX_B: usize = 4;\n"),
+            ],
+        );
+        let r = run(&d);
+        assert_eq!(r.failures.len(), 1, "{:?}", r.failures);
+        assert!(
+            r.failures[0].contains(&host) && r.failures[0].contains("diverged"),
+            "{:?}",
+            r.failures
+        );
+    }
+
+    /// A host register's exemptions retire coverage in the files it names.
+    #[test]
+    fn a_host_register_exempts_its_own_files() {
+        let host = format!("{HOST_DOCS}/h/{HOST_REGISTER_FILE}");
+        let d = project(
+            "prose mentions MAX_A\n\n```limit-register\nMAX_A | src/a.rs | 8\n```\n",
+            &[
+                (SRC, "pub const MAX_A: usize = 8;\n"),
+                (
+                    &host,
+                    "prose mentions MAX_B\n\n```limit-register\nMAX_B | src/b.rs | 4\n```\n\n\
+                     ```limit-register-exempt\nSCRATCH_SIZE | src/b.rs | scratch\n```\n",
+                ),
+                (
+                    "src/b.rs",
+                    "pub const MAX_B: usize = 4;\npub const SCRATCH_SIZE: usize = 2;\n",
+                ),
+            ],
+        );
+        let r = run(&d);
+        assert!(r.failures.is_empty(), "{:?}", r.failures);
+        assert!(r.uncovered.is_empty(), "{:?}", r.uncovered);
+    }
 }
 
 #[cfg(test)]
@@ -1553,13 +1708,22 @@ mod profile_probe {
     #[ignore = "a reporting probe for editing the register, not a check"]
     fn print_declared_profiles() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let text = std::fs::read_to_string(root.join(DEFAULT_REGISTER)).unwrap();
-        let block = fenced_block(&text, "limit-register").unwrap();
-        let profiles = fenced_block(&text, "limit-register-profiles")
-            .map(parse_profiles)
-            .unwrap_or_default();
+        let texts: Vec<String> = std::iter::once(DEFAULT_REGISTER.to_string())
+            .chain(host_registers(root))
+            .map(|rel| std::fs::read_to_string(root.join(rel)).unwrap())
+            .collect();
+        let mut profiles = BTreeMap::new();
+        let mut all_rows = Vec::new();
+        for text in &texts {
+            if let Some(p) = fenced_block(text, "limit-register-profiles") {
+                profiles.extend(parse_profiles(p));
+            }
+            if let Some(b) = fenced_block(text, "limit-register") {
+                all_rows.extend(parse_rows(b));
+            }
+        }
         let mut seen = BTreeSet::new();
-        for row in parse_rows(block) {
+        for row in all_rows {
             if !seen.insert((row.source.clone(), row.name.clone())) {
                 continue;
             }

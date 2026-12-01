@@ -1,0 +1,40 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+# Readiness-driven: it works a request as its calls are answered; no
+# scheduler-step deadline.
+timer_class = "agnostic"
+
+# An image's cached layers unpacked into a workload root
+# (`contracts/storage/image_unpack.rs`): FMP-framed `iu.assemble` and
+# `iu.remove` requests in, one `iu.verdict` out per request. Each layer's
+# blob is read through `fs` (`<blobs>/<hex digest>`) and hashed before
+# anything is written; the layers, gzip or plain tar, are streamed in order
+# into a `host_tree` build with their owners, groups, modes, links and
+# whiteouts, and the build is published whole. A layer missing or not its
+# digest answers `CACHE_BAD` (fetch it again); content this node will not
+# unpack answers `REFUSED`; a failure of the node answers `FAILED`. See
+# README.md.
+[[ports]]
+name = "requests"
+direction = "input"
+content_type = "FmpMessage"
+required = true
+
+[[ports]]
+name = "verdicts"
+direction = "output"
+content_type = "FmpMessage"
+required = true
+
+# The cached blobs.
+[[resources]]
+requires_contract = "fs"
+access = "read"
+
+# The trees it builds and removes.
+[[resources]]
+requires_contract = "host_tree"
+access = "write"
+
+[observability]
+exempt = "a request/verdict service: every request is answered by one `iu.verdict` naming its outcome, entries, bytes and skips, and logged once"

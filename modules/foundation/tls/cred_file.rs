@@ -3,8 +3,8 @@
 // `cert_file`, `key_file` and `trust` given as a plain path are read by the
 // instance itself, through the `fs` contract (class `fs`: OPEN / READ /
 // CLOSE), so an image carries no credential and no deployment's trust: the
-// platform's file surface supplies them where the instance runs. On the
-// Linux host that surface is the caller's — the host's paths for a node
+// platform's file surface supplies them where the instance runs. On a
+// process host that surface is the caller's — the host's paths for a node
 // graph, and for a workload its owner root and the volumes lent to it (a
 // lent credential volume). The build-time form, `${file:<path>}`, is the builder's
 // to embed (extended tags 10/11/12) and never reaches this file.
@@ -18,7 +18,7 @@
 //
 // Readiness. Until every configured file has been read whole and adopted,
 // the instance is not ready: a server refuses handshakes before presenting
-// anything and a client answers a dial `EAGAIN`, exactly as an uncertified
+// anything and a client answers a dial `RETRY`, exactly as an uncertified
 // `identity_label` does. A file that cannot be opened or read (absent,
 // unreadable, no `fs` provider) is retried every `CRED_RETRY_MS`; one that
 // is malformed, or whose content the instance refuses, is retried as often
@@ -82,7 +82,7 @@ struct CredSet {
     /// What was last reported per slot, so a state is said once.
     said: [u8; CRED_SLOTS],
     said_digest: [[u8; 32]; CRED_SLOTS],
-    said_errno: [i32; CRED_SLOTS],
+    said_answer: [i32; CRED_SLOTS],
 }
 
 impl CredSet {
@@ -93,7 +93,7 @@ impl CredSet {
         let c = &mut *c;
         let mut i = 0;
         while i < CRED_SLOTS {
-            c.files[i].fd = -1;
+            c.files[i].handle = -1;
             c.files[i].dec.key = i == CRED_KEY;
             c.files[i].hash = Sha256::new();
             i += 1;
@@ -251,24 +251,31 @@ impl CredSet {
         let f = &self.files[slot];
         let repeat = self.said[slot] == outcome
             && match outcome {
-                CF_UNREADABLE => self.said_errno[slot] == f.errno,
+                CF_UNREADABLE => self.said_answer[slot] == f.answer,
                 _ => self.said_digest[slot] == f.digest,
             };
         if repeat {
             return;
         }
         self.said[slot] = outcome;
-        self.said_errno[slot] = f.errno;
+        self.said_answer[slot] = f.answer;
         self.said_digest[slot] = f.digest;
-        let errno = f.errno;
+        let answer = f.answer;
         if outcome == CF_UNREADABLE {
-            self.log_slot(sys, tag, slot, b"cannot be read, errno ", errno);
+            self.log_slot(sys, tag, slot, b"cannot be read, answer ", answer);
         } else {
             self.log_slot(sys, tag, slot, b"is malformed (PEM or DER expected)", 0);
         }
     }
 
-    unsafe fn log_slot(&self, sys: &SyscallTable, tag: &[u8], slot: usize, why: &[u8], errno: i32) {
+    unsafe fn log_slot(
+        &self,
+        sys: &SyscallTable,
+        tag: &[u8],
+        slot: usize,
+        why: &[u8],
+        answer: i32,
+    ) {
         let mut line = [0u8; 400];
         let mut w = cf_put(&mut line, 0, tag);
         w = cf_put(
@@ -283,9 +290,9 @@ impl CredSet {
         w = cf_put(&mut line, w, self.files[slot].path());
         w = cf_put(&mut line, w, b" ");
         w = cf_put(&mut line, w, why);
-        if errno < 0 {
+        if answer < 0 {
             w = cf_put(&mut line, w, b"-");
-            w += fmt_u32_raw(line.as_mut_ptr().add(w), errno.unsigned_abs());
+            w += fmt_u32_raw(line.as_mut_ptr().add(w), answer.unsigned_abs());
         }
         if self.ready {
             w = cf_put(&mut line, w, b"; keeping the credentials in use");

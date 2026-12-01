@@ -36,14 +36,6 @@
 //! | 5   | pwr_pin | u8   | 23      | Power control pin     |
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -52,20 +44,8 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod constants;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod gspi;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod wifi_ops;
 
 use constants::*;
@@ -74,6 +54,9 @@ use abi::contracts::hal::gpio as dev_gpio;
 use abi::platform::rp::pio as dev_pio;
 
 // Provider contract ids (mirror kernel::module::provider::contract::*).
+/// The control-request status recorded when the firmware flags an error but carries
+/// no code (a firmware status, not an answer).
+const IOCTL_FAILED_NO_CODE: i16 = -2;
 const HAL_GPIO_CONTRACT: u32 = abi::registry::gpio::ID as u32;
 const HAL_PIO_CONTRACT: u32 = abi::registry::pio::ID as u32;
 
@@ -148,7 +131,7 @@ pub struct Cyw43State {
     pub sdpcm_rx_seq: u8,
     _pad3: [u8; 2],
 
-    // WiFi credentials (from netif ioctl or config)
+    // WiFi credentials (from the netif control channel or config)
     pub ssid: [u8; MAX_SSID_LEN],
     pub ssid_len: u8,
     pub password: [u8; MAX_PASS_LEN],
@@ -271,7 +254,7 @@ pub struct Cyw43State {
     pub bt_in_chan: i32,           // in[2]: HCI commands from host
     pub bt_out_chan: i32,          // out[4]: HCI events/data to host
     pub frame_pending_bt_rx: bool, // F3 read in progress
-    /// The transaction in flight is a WiFi operation's ioctl.
+    /// The transaction in flight is a WiFi operation's CDC command.
     pub op_txn: bool,
     /// The transaction in flight is the LED state machine's.
     pub led_txn: bool,
@@ -286,7 +269,7 @@ pub struct Cyw43State {
     _pad8: [u8; 2],
 
     // Ioctl response tracking
-    pub pending_ioctl_id: u16,     // CDC id of last sent ioctl
+    pub pending_cmd_id: u16,       // CDC id of the last CDC command sent
     pub pending_ioctl_status: i16, // CDC status from response (-1 = no response yet)
 }
 
@@ -347,7 +330,7 @@ unsafe fn log_info(s: &Cyw43State, msg: &[u8]) {
 
 // LED state machine steps — direct backplane GPIO register access.
 // Uses CHIPCOMMON_GPIO_* registers (0x18000064/68/6C) via gSPI backplane
-// function, bypassing firmware ioctls entirely. No WLC_UP, no SDPCM, no
+// function, bypassing firmware CDC commands entirely. No WLC_UP, no SDPCM, no
 // CDC response needed. Each step is one gSPI transaction.
 //
 // Init: WINDOW → CONTROL → OUTEN → OUT → ready (4 steps)
@@ -400,10 +383,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<Cyw43State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         // State memory is already zeroed by kernel's alloc_state()
@@ -456,11 +439,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut Cyw43State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // ════════════════════════════════════════════════════════════════
@@ -476,7 +459,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // LoadFw         | firmware uploaded         | LoadNvram       | 64B backplane chunks
         // LoadNvram      | NVRAM uploaded            | WaitReady       | + NVRAM length token
         // WaitReady      | HT clock available       | InitWifi        | poll HT_AVAILABLE
-        // InitWifi       | ioctl sequence complete  | RegisterNetif   | multi-substep
+        // InitWifi       | CDC command sequence complete  | RegisterNetif   | multi-substep
         // RegisterNetif  | netif + events created   | Running         |
         // Running        | (steady state)           | —               | event/frame loop
         // Error          | (terminal)               | —               | returns -1
@@ -498,11 +481,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             Cyw43Phase::InitWifi => step_init_wifi(s),
             Cyw43Phase::RegisterNetif => step_register_netif(s),
             Cyw43Phase::Running => step_running(s),
-            Cyw43Phase::Error => StepReturn::error(-1),
-            _ => {
-                s.phase = Cyw43Phase::Error;
-                StepReturn::error(-1)
-            }
+            Cyw43Phase::Error => StepReturn::error(abi::answer::FAILED),
         };
         // A halt says where it happened. Every phase turns a failed substep
         // into `Error` and `-1`, and a module that returns `-1` is retired
@@ -540,11 +519,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let mut k = 0;
                 while k < 8 {
                     let nib = ((st >> (28 - 4 * k)) & 0xF) as u8;
-                    line[50 + k] = if nib < 10 {
-                        b'0' + nib
-                    } else {
-                        b'a' + nib - 10
-                    };
+                    line[50 + k] = hex::digit(nib);
                     k += 1;
                 }
                 log_info(s, &line);
@@ -575,7 +550,7 @@ unsafe fn step_init(s: &mut Cyw43State) -> StepReturn {
             if h < 0 {
                 log_error(s, b"[cyw43] pwr pin fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.pwr_handle = h;
             let mut lvl = [0u8];
@@ -599,7 +574,7 @@ unsafe fn step_init(s: &mut Cyw43State) -> StepReturn {
             if h < 0 {
                 log_error(s, b"[cyw43] cs pin fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.cs_handle = h;
             let mut lvl = [1u8];
@@ -623,7 +598,7 @@ unsafe fn step_init(s: &mut Cyw43State) -> StepReturn {
             if h < 0 {
                 log_error(s, b"[cyw43] pio alloc fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.pio_handle = h;
 
@@ -657,7 +632,7 @@ unsafe fn step_init(s: &mut Cyw43State) -> StepReturn {
             if r < 0 {
                 log_error(s, b"[cyw43] pio prog fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             // Configure PIO pins
@@ -678,7 +653,7 @@ unsafe fn step_init(s: &mut Cyw43State) -> StepReturn {
             if r < 0 {
                 log_error(s, b"[cyw43] pio cfg fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             log_info(s, b"[cyw43] pio ok, powering on");
@@ -753,12 +728,12 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             // Read TEST_RO with swap16 (chip still in 16-bit word mode).
             // The PIO provider may still be setting the bus up: retried.
             let r = gspi::bus_read32_swapped_start(s, REG_BUS_TEST_RO);
-            if r == abi::errno::EAGAIN {
+            if r == abi::answer::RETRY {
                 return StepReturn::Continue;
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 2;
             StepReturn::Continue
@@ -770,7 +745,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             let test_val = gspi::rxn_u32_swapped(s);
@@ -789,7 +764,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
 
             log_error(s, b"[cyw43] test reg fail");
             s.phase = Cyw43Phase::Error;
-            StepReturn::error(-1)
+            StepReturn::error(abi::answer::FAILED)
         }
 
         // ---- Step 3-4: Write combined bus config with swap16 ----
@@ -799,7 +774,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             if r < 0 {
                 log_error(s, b"[cyw43] bus cfg fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 4;
             StepReturn::Continue
@@ -811,7 +786,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 5;
             StepReturn::Continue
@@ -823,7 +798,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bus_write8_start(s, REG_BUS_RESP_DELAY_F1, GSPI_RESPONSE_DELAY as u8);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 6;
             StepReturn::Continue
@@ -835,7 +810,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 7;
             StepReturn::Continue
@@ -846,7 +821,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bus_read32_start(s, REG_BUS_TEST_RO);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 8;
             StepReturn::Continue
@@ -858,14 +833,14 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             let test_val = gspi::rxn_u32(s);
             if test_val != TEST_PATTERN {
                 log_error(s, b"[cyw43] 32bit verify fail");
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 9;
             StepReturn::Continue
@@ -877,7 +852,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::wrapper_write8_start(s, REG_BP_CHIP_CLOCK_CSR, BP_CLK_ALP_REQUEST as u8);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 10;
             StepReturn::Continue
@@ -889,7 +864,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.last_time_ms = dev_millis(sys);
             s.substep = 11;
@@ -900,7 +875,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::wrapper_read8_start(s, REG_BP_CHIP_CLOCK_CSR);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 12;
             StepReturn::Continue
@@ -912,7 +887,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             let clk = gspi::rxn_u8(s) as u32;
@@ -923,7 +898,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
                 if now.saturating_sub(s.last_time_ms) > ALP_TIMEOUT_MS {
                     log_error(s, b"[cyw43] alp timeout");
                     s.phase = Cyw43Phase::Error;
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 s.substep = 11; // Poll again
             }
@@ -934,7 +909,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::wrapper_write8_start(s, REG_BP_CHIP_CLOCK_CSR, BP_CLK_FORCE_ALP as u8);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 14;
             StepReturn::Continue
@@ -946,7 +921,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 15;
             StepReturn::Continue
@@ -957,7 +932,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bus_write32_start(s, REG_BUS_INTERRUPT_ENABLE, irq_en);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 16;
             StepReturn::Continue
@@ -969,7 +944,7 @@ unsafe fn step_gspi_init(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             // Always proceed to ChipPrep → firmware loading.
@@ -1013,7 +988,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_set_window(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if r > 0 {
                 s.substep = 1;
@@ -1029,7 +1004,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             gspi::bp_window_done(s);
             s.substep = 2;
@@ -1040,7 +1015,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 3;
             StepReturn::Continue
@@ -1052,7 +1027,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 4;
             StepReturn::Continue
@@ -1062,7 +1037,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 5;
             StepReturn::Continue
@@ -1074,7 +1049,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             let val = gspi::rxn_u8(s);
             if val & AI_RESETCTRL_BIT_RESET != 0 {
@@ -1090,7 +1065,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write8_start(s, WLAN_WRAPPER_BASE + AI_IOCTRL_OFFSET, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 7;
             StepReturn::Continue
@@ -1102,7 +1077,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 8;
             StepReturn::Continue
@@ -1112,7 +1087,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 9;
             StepReturn::Continue
@@ -1124,7 +1099,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             // 1ms delay
             s.last_time_ms = dev_millis(sys);
@@ -1147,7 +1122,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 12;
             StepReturn::Continue
@@ -1159,7 +1134,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 13;
             StepReturn::Continue
@@ -1169,7 +1144,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 14;
             StepReturn::Continue
@@ -1181,7 +1156,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 16;
             StepReturn::Continue // Skip 15, fall through to SOCSRAM
@@ -1199,7 +1174,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_set_window(s, SOCSRAM_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if r > 0 {
                 s.substep = 17;
@@ -1215,7 +1190,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             gspi::bp_window_done(s);
             s.substep = 18;
@@ -1226,7 +1201,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, SOCSRAM_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 19;
             StepReturn::Continue
@@ -1238,7 +1213,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 20;
             StepReturn::Continue
@@ -1248,7 +1223,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, SOCSRAM_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 21;
             StepReturn::Continue
@@ -1260,7 +1235,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             let val = gspi::rxn_u8(s);
             if val & AI_RESETCTRL_BIT_RESET != 0 {
@@ -1276,7 +1251,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write8_start(s, SOCSRAM_WRAPPER_BASE + AI_IOCTRL_OFFSET, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 23;
             StepReturn::Continue
@@ -1288,7 +1263,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 24;
             StepReturn::Continue
@@ -1298,7 +1273,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, SOCSRAM_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 25;
             StepReturn::Continue
@@ -1310,7 +1285,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.last_time_ms = dev_millis(sys);
             s.substep = 26;
@@ -1332,7 +1307,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 28;
             StepReturn::Continue
@@ -1344,7 +1319,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 29;
             StepReturn::Continue
@@ -1354,7 +1329,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, SOCSRAM_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 30;
             StepReturn::Continue
@@ -1366,7 +1341,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 32;
             StepReturn::Continue // Skip 31, fall through to core_reset enable
@@ -1386,7 +1361,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 33;
             StepReturn::Continue
@@ -1398,7 +1373,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 34;
             StepReturn::Continue
@@ -1408,7 +1383,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, SOCSRAM_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 35;
             StepReturn::Continue
@@ -1420,7 +1395,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 36;
             StepReturn::Continue
@@ -1430,7 +1405,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write8_start(s, SOCSRAM_WRAPPER_BASE + AI_RESETCTRL_OFFSET, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 37;
             StepReturn::Continue
@@ -1442,7 +1417,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             // 1ms delay
             s.last_time_ms = dev_millis(sys);
@@ -1465,7 +1440,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 40;
             StepReturn::Continue
@@ -1477,7 +1452,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 41;
             StepReturn::Continue
@@ -1487,7 +1462,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, SOCSRAM_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 42;
             StepReturn::Continue
@@ -1499,7 +1474,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             // 1ms delay
             s.last_time_ms = dev_millis(sys);
@@ -1526,7 +1501,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_set_window(s, SOCSRAM_BASE + SOCSRAM_BANKX_INDEX);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if r > 0 {
                 s.substep = 45;
@@ -1542,7 +1517,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             gspi::bp_window_done(s);
             s.substep = 46;
@@ -1553,7 +1528,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write32_start(s, SOCSRAM_BASE + SOCSRAM_BANKX_INDEX, 3);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 47;
             StepReturn::Continue
@@ -1565,7 +1540,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 48;
             StepReturn::Continue
@@ -1575,7 +1550,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write32_start(s, SOCSRAM_BASE + SOCSRAM_BANKX_PDA, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 49;
             StepReturn::Continue
@@ -1587,7 +1562,7 @@ unsafe fn step_chip_prep(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             log_info(s, b"[cyw43] chip prep done, loading fw");
@@ -1662,7 +1637,7 @@ unsafe fn step_load_fw(s: &mut Cyw43State) -> StepReturn {
     match upload_collect(s) {
         Err(()) => {
             s.phase = Cyw43Phase::Error;
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         Ok(true) => s.fw_offset += s.upload_len as u32,
         Ok(false) => {}
@@ -1689,7 +1664,7 @@ unsafe fn step_load_fw(s: &mut Cyw43State) -> StepReturn {
     let fw_ptr = fw.as_ptr().add(s.fw_offset as usize);
     if upload_start(s, addr, fw_ptr, chunk, chunk as u16).is_err() {
         s.phase = Cyw43Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     StepReturn::Continue
 }
@@ -1707,7 +1682,7 @@ unsafe fn step_load_nvram(s: &mut Cyw43State) -> StepReturn {
     let mut wrote = match upload_collect(s) {
         Err(()) => {
             s.phase = Cyw43Phase::Error;
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         Ok(w) => w,
     };
@@ -1733,7 +1708,7 @@ unsafe fn step_load_nvram(s: &mut Cyw43State) -> StepReturn {
             let ptr = nvram.as_ptr().add(s.fw_offset as usize);
             if upload_start(s, addr, ptr, actual, chunk as u16).is_err() {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             return StepReturn::Continue;
         }
@@ -1752,7 +1727,7 @@ unsafe fn step_load_nvram(s: &mut Cyw43State) -> StepReturn {
     let magic = ((!nvram_len_words << 16) | nvram_len_words).to_le_bytes();
     if upload_start(s, magic_addr, magic.as_ptr(), magic.len(), 0).is_err() {
         s.phase = Cyw43Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     StepReturn::Continue
 }
@@ -1845,7 +1820,7 @@ unsafe fn step_load_clm(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 1;
             StepReturn::Continue
@@ -1857,7 +1832,7 @@ unsafe fn step_load_clm(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             let remaining = clm_len - s.fw_offset;
@@ -1899,7 +1874,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_set_window(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if r > 0 {
                 s.substep = 1;
@@ -1915,7 +1890,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             gspi::bp_window_done(s);
             s.substep = 2;
@@ -1926,7 +1901,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 3;
             StepReturn::Continue
@@ -1938,7 +1913,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 4;
             StepReturn::Continue
@@ -1948,7 +1923,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 5;
             StepReturn::Continue
@@ -1960,7 +1935,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             let val = gspi::rxn_u8(s);
             if val & AI_RESETCTRL_BIT_RESET != 0 {
@@ -1976,7 +1951,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write8_start(s, WLAN_WRAPPER_BASE + AI_IOCTRL_OFFSET, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 7;
             StepReturn::Continue
@@ -1988,7 +1963,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 8;
             StepReturn::Continue
@@ -1998,7 +1973,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 9;
             StepReturn::Continue
@@ -2010,7 +1985,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.last_time_ms = dev_millis(sys);
             s.substep = 10;
@@ -2032,7 +2007,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 12;
             StepReturn::Continue
@@ -2044,7 +2019,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 13;
             StepReturn::Continue
@@ -2054,7 +2029,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 14;
             StepReturn::Continue
@@ -2066,7 +2041,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 16;
             StepReturn::Continue // Fall through to enable
@@ -2086,7 +2061,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 17;
             StepReturn::Continue
@@ -2098,7 +2073,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 18;
             StepReturn::Continue
@@ -2108,7 +2083,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 19;
             StepReturn::Continue
@@ -2120,7 +2095,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 20;
             StepReturn::Continue
@@ -2130,7 +2105,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_write8_start(s, WLAN_WRAPPER_BASE + AI_RESETCTRL_OFFSET, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 21;
             StepReturn::Continue
@@ -2142,7 +2117,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             // 1ms delay
             s.last_time_ms = dev_millis(sys);
@@ -2165,7 +2140,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             );
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 24;
             StepReturn::Continue
@@ -2177,7 +2152,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 25;
             StepReturn::Continue
@@ -2187,7 +2162,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bp_read8_start(s, WLAN_WRAPPER_BASE + AI_IOCTRL_OFFSET);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 26;
             StepReturn::Continue
@@ -2199,7 +2174,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             // 1ms delay
             s.last_time_ms = dev_millis(sys);
@@ -2226,7 +2201,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::wrapper_read8_start(s, REG_BP_CHIP_CLOCK_CSR);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 30;
             StepReturn::Continue
@@ -2238,7 +2213,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             let clk = gspi::rxn_u8(s) as u32;
@@ -2249,7 +2224,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
                 if now.saturating_sub(s.last_time_ms) > HT_TIMEOUT_MS {
                     log_error(s, b"[cyw43] ht timeout");
                     s.phase = Cyw43Phase::Error;
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 s.substep = 29; // Poll again
             }
@@ -2268,7 +2243,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             let r = gspi::bus_read32_start(s, REG_BUS_STATUS);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 33;
             StepReturn::Continue
@@ -2280,7 +2255,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             let status = gspi::rxn_u32(s);
@@ -2301,7 +2276,7 @@ unsafe fn step_wait_ready(s: &mut Cyw43State) -> StepReturn {
                 if now.saturating_sub(s.last_time_ms) > FW_READY_TIMEOUT_MS {
                     log_error(s, b"[cyw43] fw timeout");
                     s.phase = Cyw43Phase::Error;
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 s.substep = 32; // Poll again
             }
@@ -2326,7 +2301,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_BUS_TXGLOM, &0u32.to_le_bytes());
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 1;
             StepReturn::Continue
@@ -2338,7 +2313,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 2;
             StepReturn::Continue
@@ -2353,7 +2328,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_COUNTRY, &country);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 3;
             StepReturn::Continue
@@ -2365,7 +2340,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 4;
             StepReturn::Continue
@@ -2375,7 +2350,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_AMPDU_BA_WSIZE, &8u32.to_le_bytes());
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 5;
             StepReturn::Continue
@@ -2387,7 +2362,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 6;
             StepReturn::Continue
@@ -2397,7 +2372,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_AMPDU_MPDU, &4u32.to_le_bytes());
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 7;
             StepReturn::Continue
@@ -2409,7 +2384,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 8;
             StepReturn::Continue
@@ -2433,7 +2408,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_EVT_MASK, &evtmask);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 9;
             StepReturn::Continue
@@ -2445,7 +2420,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 10;
             StepReturn::Continue
@@ -2455,7 +2430,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_u32(s, WLC_UP, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 11;
             StepReturn::Continue
@@ -2467,7 +2442,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 12;
             StepReturn::Continue
@@ -2479,7 +2454,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_BSSCFG_SUP_WPA, &val);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 13;
             StepReturn::Continue
@@ -2491,7 +2466,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 14;
             StepReturn::Continue
@@ -2506,7 +2481,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_BSSCFG_SUP_WPA2_EAPVER, &val);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 15;
             StepReturn::Continue
@@ -2518,7 +2493,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 16;
             StepReturn::Continue
@@ -2531,7 +2506,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_BSSCFG_SUP_WPA_TMO, &val);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 17;
             StepReturn::Continue
@@ -2543,7 +2518,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 18;
             StepReturn::Continue
@@ -2553,7 +2528,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_u32(s, WLC_SET_PM, 0);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 19;
             StepReturn::Continue
@@ -2565,7 +2540,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 20;
             StepReturn::Continue
@@ -2575,7 +2550,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_u32(s, WLC_SET_GMODE, 1);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 21;
             StepReturn::Continue
@@ -2587,7 +2562,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 22;
             StepReturn::Continue
@@ -2597,7 +2572,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_ARP_OL, &0u32.to_le_bytes());
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 23;
             StepReturn::Continue
@@ -2609,7 +2584,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 24;
             StepReturn::Continue
@@ -2619,7 +2594,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_ARP_VERSION, &0u32.to_le_bytes());
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 25;
             StepReturn::Continue
@@ -2631,7 +2606,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 26;
             StepReturn::Continue
@@ -2641,7 +2616,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_set_var(s, IOVAR_ALLMULTI, &1u32.to_le_bytes());
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 27;
             StepReturn::Continue
@@ -2653,7 +2628,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 28;
             StepReturn::Continue
@@ -2664,7 +2639,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             let r = wifi_ops::ioctl_get_var(s, name, 6);
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.substep = 29;
             StepReturn::Continue
@@ -2676,13 +2651,13 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.mac_retries = 0;
             s.substep = 30;
             StepReturn::Continue
         }
-        // Poll for ioctl response containing MAC
+        // Poll for CDC command response containing MAC
         30 => {
             // One transaction per step: start the status read, and read it
             // back on a later step once it has completed. A start and a
@@ -2694,7 +2669,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
                 let r = gspi::bus_read32_start(s, REG_BUS_STATUS);
                 if r < 0 {
                     s.phase = Cyw43Phase::Error;
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 return StepReturn::Continue;
             }
@@ -2704,7 +2679,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             let status = gspi::rxn_u32(s);
             s.last_status = status;
@@ -2736,7 +2711,7 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
             }
             if r < 0 {
                 s.phase = Cyw43Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             let pkt_len = s.frame_len as usize;
             let payload = gspi::rxn_payload_ptr(s);
@@ -2753,10 +2728,10 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
                 return StepReturn::Continue;
             }
             let cdc = payload.add(data_offset);
-            // Check CDC cmd — skip stale SET_VAR responses from earlier init ioctls
+            // Check CDC cmd — skip stale SET_VAR responses from earlier init CDC commands
             let cmd = u32::from_le_bytes([*cdc, *cdc.add(1), *cdc.add(2), *cdc.add(3)]);
             if cmd != WLC_GET_VAR {
-                // Stale ioctl response (SET_VAR etc.) — discard and retry
+                // Stale CDC command response (SET_VAR etc.) — discard and retry
                 s.mac_retries += 1;
                 s.substep = 30;
                 if s.mac_retries > 30 {
@@ -2785,11 +2760,10 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
                     buf[p] = prefix[p];
                     p += 1;
                 }
-                let hex = b"0123456789abcdef";
                 m = 0;
                 while m < 6 {
-                    buf[p] = hex[(s.mac_addr[m] >> 4) as usize];
-                    buf[p + 1] = hex[(s.mac_addr[m] & 0x0F) as usize];
+                    buf[p] = hex::digit(s.mac_addr[m] >> 4);
+                    buf[p + 1] = hex::digit(s.mac_addr[m] & 0x0F);
                     p += 2;
                     if m < 5 {
                         buf[p] = b':';
@@ -2854,18 +2828,18 @@ unsafe fn step_register_netif(s: &mut Cyw43State) -> StepReturn {
 /// Running: poll for events, carry frames, and service wifi operations.
 ///
 /// Architecture: Each section performs at most one gSPI transaction per step()
-/// call. F2 polling runs unconditionally (needed for ioctl responses even in
+/// call. F2 polling runs unconditionally (needed for CDC command responses even in
 /// LED-only mode). LED operations are a state machine interleaved with WiFi I/O.
 ///
 /// `frame_buf` is a staging buffer for building SDPCM frames. `txn_write()`
 /// copies data into `txn_buf` before the synchronous PIO DMA transfer, so
-/// `frame_buf` is free again the moment the call returns: TX frames and ioctl
+/// `frame_buf` is free again the moment the call returns: TX frames and CDC command
 /// commands never contend for it.
 ///
 /// Ioctl responses are counted via `ioctl_recv_count` in `process_rx_frame`.
-/// Only one ioctl is ever in flight (the `txn_step == Idle` gate enforces it),
+/// Only one CDC command is ever in flight (the `txn_step == Idle` gate enforces it),
 /// so matching responses to requests by sequential count is sufficient;
-/// matching on the CDC id field is what concurrent ioctls would require.
+/// matching on the CDC id field is what concurrent CDC commands would require.
 /// Poll chip status, start F2/F3 reads, handle read completions.
 unsafe fn step_rx(s: &mut Cyw43State) {
     // ── Collect: the receive path's transaction in flight ──
@@ -2900,7 +2874,7 @@ unsafe fn step_rx(s: &mut Cyw43State) {
             // bus for ever: nothing polls it, so it never completes, so
             // nothing else can start. Finish it here and discard the
             // result. One whose starter collects it itself (TX, a WiFi
-            // op's ioctl, the LED) is left to it.
+            // op's CDC command, the LED) is left to it.
             if gspi::txn_poll(s) > 0 {
                 s.orphan_txns = s.orphan_txns.wrapping_add(1);
             }
@@ -2999,9 +2973,9 @@ unsafe fn step_wifi_ops(s: &mut Cyw43State) {
         }
     }
 
-    // An op's ioctl in flight is collected here; the op's next ioctl waits
+    // An op's CDC command in flight is collected here; the op's next CDC command waits
     // for a later step, so `step_rx` gets the idle bus first, as it would
-    // between any two ioctls.
+    // between any two CDC commands.
     if s.op_txn {
         if s.bus_used {
             return;
@@ -3021,7 +2995,7 @@ unsafe fn step_wifi_ops(s: &mut Cyw43State) {
 
     // Drive pending WiFi operation
     // An op runs only on an idle bus. `step_rx` may have a status read in
-    // flight from this very step, and an op's first ioctl would be refused
+    // flight from this very step, and an op's first CDC command would be refused
     // a start — which read as the op failing. `step_tx` keeps the same
     // rule; the op waits a step, the read completes, and it has the bus.
     // A comeback wait is over the moment the link comes up: the firmware's
@@ -3048,7 +3022,7 @@ unsafe fn step_wifi_ops(s: &mut Cyw43State) {
             _ => 1,
         };
         // The bus was idle, so a transaction in flight now is the op's
-        // ioctl, collected above on a later step.
+        // CDC command, collected above on a later step.
         if s.txn_step == gspi::TxnStep::WaitPio {
             s.op_txn = true;
         }
@@ -3421,9 +3395,8 @@ unsafe fn step_running(s: &mut Cyw43State) -> StepReturn {
                 s.burst_report_ms = now;
                 let mut line =
                     *b"[cyw43] burst idle st=00000000 sub=000 op=0 ws=0 sf=00000 rc=-000 lb=00000";
-                const HEX: &[u8; 16] = b"0123456789abcdef";
                 for i in 0..8 {
-                    line[22 + i] = HEX[((s.last_status >> (28 - 4 * i)) & 0xf) as usize];
+                    line[22 + i] = hex::digit(((s.last_status >> (28 - 4 * i)) & 0xf) as u8);
                 }
                 let sub = s.substep as u32;
                 line[35] = b'0' + ((sub / 100) % 10) as u8;
@@ -3717,20 +3690,20 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
                 let cdc = payload.add(data_offset);
                 let flags = (*cdc.add(8) as u16) | ((*cdc.add(9) as u16) << 8);
 
-                // Verify the CDC id matches the request this ioctl is waiting on
+                // Verify the CDC id matches the request this CDC command is waiting on
                 let resp_id = (*cdc.add(10) as u16) | ((*cdc.add(11) as u16) << 8);
-                if resp_id == s.pending_ioctl_id {
+                if resp_id == s.pending_cmd_id {
                     // Matched: store status (0 = success, or error code)
                     if flags & 0x01 != 0 {
                         let st = (*cdc.add(12) as i16) | ((*cdc.add(13) as i16) << 8);
-                        s.pending_ioctl_status = if st == 0 { -2 } else { st };
+                        s.pending_ioctl_status = if st == 0 { IOCTL_FAILED_NO_CODE } else { st };
                     } else {
                         s.pending_ioctl_status = 0; // success
                     }
                 }
 
                 if flags & 0x01 != 0 {
-                    // CDCF_IOC_ERROR — firmware rejected the ioctl
+                    // CDCF_IOC_ERROR — firmware rejected the CDC command
                     s.ioctl_error_seen = true;
                     let status = (*cdc.add(12) as u32)
                         | ((*cdc.add(13) as u32) << 8)
@@ -3740,11 +3713,11 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
                         | ((*cdc.add(1) as u32) << 8)
                         | ((*cdc.add(2) as u32) << 16)
                         | ((*cdc.add(3) as u32) << 24);
-                    // Log: "ioctl err C=cmd S=status"
+                    // Log: "CDC err C=cmd S=status"
                     let sys = &*s.syscalls;
                     let mut buf = [0u8; 50];
                     let p = buf.as_mut_ptr();
-                    let prefix = b"[cyw43] ioctl err cmd=";
+                    let prefix = b"[cyw43] CDC err cmd=";
                     let mut i = 0;
                     while i < prefix.len() {
                         *p.add(i) = *prefix.as_ptr().add(i);

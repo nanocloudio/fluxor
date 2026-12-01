@@ -37,6 +37,53 @@
 // function here.
 
 (function () {
+  // ── Status answers ────────────────────────────────────────────────────
+  // Every status a shim answers the kernel or a module with, by its ABI
+  // registry name (`[[answer]]` in crates/fluxor-abi/registry/registry.toml).
+  // A shim spells `ANSWER.RETRY`, never the number; each row's value is
+  // checked against the registry by tools/tests/host_shims_registry.rs,
+  // which also requires every registry row to be here.
+  const ANSWER = Object.freeze({
+    OK: 0, /* registry: answer::OK */
+    FAILED: -1, /* registry: answer::FAILED */
+    DENIED: -13, /* registry: answer::DENIED */
+    BAD_ADDRESS: -14, /* registry: answer::BAD_ADDRESS */
+    NO_UNIT: -6, /* registry: answer::NO_UNIT */
+    BAD_HANDLE: -9, /* registry: answer::BAD_HANDLE */
+    IO_FAILED: -5, /* registry: answer::IO_FAILED */
+    RETRY: -11, /* registry: answer::RETRY */
+    NO_MEMORY: -12, /* registry: answer::NO_MEMORY */
+    NO_SPACE: -28, /* registry: answer::NO_SPACE */
+    READ_ONLY: -30, /* registry: answer::READ_ONLY */
+    TOO_BIG: -7, /* registry: answer::TOO_BIG */
+    EXISTS: -17, /* registry: answer::EXISTS */
+    IS_DIRECTORY: -21, /* registry: answer::IS_DIRECTORY */
+    NOT_DIRECTORY: -20, /* registry: answer::NOT_DIRECTORY */
+    TOO_MANY_OPEN: -23, /* registry: answer::TOO_MANY_OPEN */
+    CROSS_DEVICE: -18, /* registry: answer::CROSS_DEVICE */
+    NOT_EMPTY: -39, /* registry: answer::NOT_EMPTY */
+    NO_SUBJECT: -3, /* registry: answer::NO_SUBJECT */
+    BUSY: -16, /* registry: answer::BUSY */
+    NO_DEVICE: -19, /* registry: answer::NO_DEVICE */
+    NOT_EXECUTABLE: -8, /* registry: answer::NOT_EXECUTABLE */
+    INVALID: -22, /* registry: answer::INVALID */
+    IN_PROGRESS: -36, /* registry: answer::IN_PROGRESS */
+    UNKNOWN_OP: -38, /* registry: answer::UNKNOWN_OP */
+    NOT_FOUND: -2, /* registry: answer::NOT_FOUND */
+    SHORT_BUFFER: -34, /* registry: answer::SHORT_BUFFER */
+    OVERFLOW: -75, /* registry: answer::OVERFLOW */
+    WRONG_MODE: -95, /* registry: answer::WRONG_MODE */
+    MESSAGE_TOO_LONG: -90, /* registry: answer::MESSAGE_TOO_LONG */
+    ADDRESS_IN_USE: -98, /* registry: answer::ADDRESS_IN_USE */
+    ADDRESS_UNAVAILABLE: -99, /* registry: answer::ADDRESS_UNAVAILABLE */
+    UNREACHABLE: -101, /* registry: answer::UNREACHABLE */
+    NO_BUFFERS: -105, /* registry: answer::NO_BUFFERS */
+    NOT_CONNECTED: -107, /* registry: answer::NOT_CONNECTED */
+    TIMED_OUT: -110, /* registry: answer::TIMED_OUT */
+    REFUSED: -111, /* registry: answer::REFUSED */
+    RETAINED: -200, /* registry: answer::RETAINED */
+  });
+
   // ── AudioWorklet ring processor source ────────────────────────────────
   // Runs on the audio render thread. Owns a circular buffer of stereo PCM and
   // is CLOCK-LOCKED: process() emits exactly 128 frames/quantum at the context
@@ -2099,7 +2146,7 @@ registerProcessor('pcm-ring', PcmRing);
     // Asset bank: a Map<string, Uint8Array> of assets baked into the
     // wasm bundle via the `fluxor.assets` custom section. URLs of the
     // form `asset://<name>` are served from this map without hitting
-    // window.fetch — the bundle is self-contained, no fluxor-linux /
+    // window.fetch — the bundle is self-contained, no process-host runtime /
     // gallery folder / HTTP origin required at runtime. Empty map by
     // default; the shell extracts it from WebAssembly.Module
     // .customSections before instantiating and passes it in here.
@@ -2120,7 +2167,7 @@ registerProcessor('pcm-ring', PcmRing);
     // t0_micros u64 } at `ptr` in kernel memory from the audio clock: `played`
     // is `{ frames, rate }` (sample frames played and their rate; null until
     // running) and `leadUs` the audio buffered ahead of the speaker. A unit is
-    // one sample frame, as the Linux and RP audio sinks count it, so
+    // one sample frame, as the process-host and RP audio sinks count it, so
     // rate_q16 = rate << 16 and a consumer derives its own frame index as
     // consumed * fps / rate. t0_micros is nonzero once started (the
     // StreamTime "started" signal).
@@ -2144,7 +2191,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_now_us: () => BigInt(Math.round(performance.now() * 1000)),
 
       host_csprng_fill: (ptr, len) => {
-        if (!self.crypto || !self.crypto.getRandomValues) return -38;
+        if (!self.crypto || !self.crypto.getRandomValues) return ANSWER.UNKNOWN_OP;
         const dst = kview(ptr, len);
         const CHUNK = 65536;
         for (let off = 0; off < len; off += CHUNK) {
@@ -2180,7 +2227,7 @@ registerProcessor('pcm-ring', PcmRing);
           let url = cstr(urlPtr, urlLen);
           if (fetchUrlOverride) url = fetchUrlOverride(url);
           const handle = nextFetchHandle++;
-          const entry = { reader: null, queue: [], eof: false, contentLength: -3, bytes: 0, consumed: 0, writeKey: null, staged: [] };
+          const entry = { reader: null, queue: [], eof: false, contentLength: ANSWER.RETRY, bytes: 0, consumed: 0, writeKey: null, staged: [] };
           fetches.set(handle, entry);
 
           // The write layer comes first. `objStore` holds everything
@@ -2219,7 +2266,7 @@ registerProcessor('pcm-ring', PcmRing);
             const bytes = assetBank.get(name);
             if (!bytes) {
               entry.eof = true;
-              entry.contentLength = -2;
+              entry.contentLength = ANSWER.IO_FAILED;
               console.warn(`host_fetch: asset:// miss for "${name}"`);
               return handle;
             }
@@ -2233,12 +2280,12 @@ registerProcessor('pcm-ring', PcmRing);
           fetch(url).then(async (resp) => {
             if (!resp.ok) {
               entry.eof = true;
-              entry.contentLength = -2;
+              entry.contentLength = ANSWER.IO_FAILED;
               console.warn(`host_fetch: HTTP ${resp.status} ${resp.statusText} for ${url}`);
               return;
             }
             const cl = resp.headers.get('content-length');
-            entry.contentLength = cl ? parseInt(cl, 10) : -1;
+            entry.contentLength = cl ? parseInt(cl, 10) : ANSWER.UNKNOWN_OP;
             const reader = resp.body.getReader();
             entry.reader = reader;
             // Backpressure: cap the undelivered queue so a large
@@ -2261,19 +2308,22 @@ registerProcessor('pcm-ring', PcmRing);
             }
           }).catch((err) => {
             entry.eof = true;
-            entry.contentLength = -2;
+            entry.contentLength = ANSWER.IO_FAILED;
             console.error(`host_fetch: ${err.message} for ${url}`);
           });
           return handle;
         } catch (err) {
           console.error(`host_fetch_open threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
+      // Bytes taken; RETRY while more is still coming; 0 at the end; BAD_HANDLE
+      // for a handle that is not one of these.
       host_fetch_recv: (handle, bufPtr, bufLen) => {
         const entry = fetches.get(handle);
-        if (!entry) return -2;
-        if (entry.queue.length === 0) return entry.eof ? -1 : 0;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.queue.length === 0) return entry.eof ? 0 : ANSWER.RETRY;
+        if (bufLen === 0) return ANSWER.RETRY; // bytes wait: 0 would read as the end
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
         cview(bufPtr, n).set(chunk.subarray(0, n));
@@ -2282,9 +2332,11 @@ registerProcessor('pcm-ring', PcmRing);
         entry.consumed += n;
         return n;
       },
+      // The body's length once the head is in; RETRY before it, IO_FAILED when the
+      // fetch failed, UNKNOWN_OP when the response names no length.
       host_fetch_size: (handle) => {
         const entry = fetches.get(handle);
-        return entry ? entry.contentLength : -1;
+        return entry ? entry.contentLength : ANSWER.BAD_HANDLE;
       },
       // Append `len` bytes to the handle's staged content. Staging rather
       // than committing per call is what makes a sequence of writes one
@@ -2292,14 +2344,14 @@ registerProcessor('pcm-ring', PcmRing);
       // reader never observes a half-written file. Returns bytes taken.
       host_fetch_write: (handle, bufPtr, len) => {
         const entry = fetches.get(handle);
-        if (!entry) return -2;         // ENOENT — no such handle
-        if (!entry.writeKey) return -1;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (!entry.writeKey) return ANSWER.BAD_HANDLE;
         try {
           entry.staged.push(cview(bufPtr, len).slice());
           return len;
         } catch (err) {
           console.error(`host_fetch_write threw: ${err.message}`);
-          return -1;
+          return ANSWER.IO_FAILED;
         }
       },
       host_fetch_close: (handle) => {
@@ -2333,7 +2385,7 @@ registerProcessor('pcm-ring', PcmRing);
     // object.rs`). Adds bounded `Range:` reads + `HEAD` metadata on top
     // of the same fetch model as `fetchShim`. `host_object_head` and
     // `host_object_range_open` are idempotent per identity so a
-    // provider call that returns EAGAIN and retries re-finds the same
+    // provider call that returns RETRY and retries re-finds the same
     // in-flight request instead of issuing a duplicate fetch.
     //
     // Read layer vs. write layer: `fetch()` + `asset://` are read-only and
@@ -2597,7 +2649,7 @@ registerProcessor('pcm-ring', PcmRing);
 
     // Single namespace-readiness signal. The `storage.namespace` LIST/STAT
     // answers SYNCHRONOUSLY from these two in-memory sources and treats a
-    // negative/empty LIST as end-of-listing (no EAGAIN), so a scanner that
+    // negative/empty LIST as end-of-listing (no RETRY), so a scanner that
     // runs before hydration would read a partial tree as complete and miss
     // shipped content permanently. The canonical runtime awaits this promise
     // before the kernel steps any module (see runtime.html), making the index
@@ -2673,7 +2725,7 @@ registerProcessor('pcm-ring', PcmRing);
         const rest = key.slice(pfx.length);
         if (rest.length === 0) return;
         const slash = rest.indexOf('/');
-        if (slash === -1) {
+        if (slash < 0) {
           if (!children.has(rest)) children.set(rest, 'object');
         } else {
           children.set(rest.slice(0, slash), 'namespace'); // namespace wins
@@ -2681,7 +2733,7 @@ registerProcessor('pcm-ring', PcmRing);
       };
       for (const k of objStore.keys()) consider(k);
       for (const k of manifestIndex.keys()) consider(k);
-      return [...children.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      return [...children.entries()].sort((a, b) => (a[0] > b[0]) - (a[0] < b[0]));
     };
 
     // Encode [size:u64 LE][mtime:u64 LE] into a fresh 16-byte view.
@@ -2746,7 +2798,7 @@ registerProcessor('pcm-ring', PcmRing);
           return handle;
         } catch (err) {
           console.error(`host_object_head threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
 
@@ -2834,14 +2886,17 @@ registerProcessor('pcm-ring', PcmRing);
           return handle;
         } catch (err) {
           console.error(`host_object_range_open threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
 
+      // Bytes taken; RETRY while more is still coming; 0 at the end; BAD_HANDLE
+      // for a handle that is not one of these.
       host_object_recv: (handle, bufPtr, bufLen) => {
         const entry = objects.get(handle);
-        if (!entry) return -2;
-        if (entry.queue.length === 0) return entry.eof ? -1 : 0;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.queue.length === 0) return entry.eof ? 0 : ANSWER.RETRY;
+        if (bufLen === 0) return ANSWER.RETRY; // bytes wait: 0 would read as the end
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
         kview(bufPtr, n).set(chunk.subarray(0, n));
@@ -2869,11 +2924,11 @@ registerProcessor('pcm-ring', PcmRing);
 
       // Write layer (OPFS). Stage the bytes synchronously so a following
       // read sees them, then persist to OPFS in the background. Returns 0
-      // on acceptance, -1 on a hard failure (e.g. memory read fault).
+      // on acceptance, IO_FAILED on a hard failure (e.g. memory read fault).
       host_object_put: (keyPtr, keyLen, bodyPtr, bodyLen) => {
         try {
           const key = kstr(keyPtr, keyLen);
-          if (key.length === 0) return -1;
+          if (key.length === 0) return ANSWER.INVALID;
           // Copy out of wasm linear memory — the buffer is reused after
           // the call returns, and OPFS persistence reads it later.
           const body = kview(bodyPtr, bodyLen).slice();
@@ -2882,21 +2937,21 @@ registerProcessor('pcm-ring', PcmRing);
           return 0;
         } catch (err) {
           console.error(`host_object_put threw: ${err.message}`);
-          return -1;
+          return ANSWER.IO_FAILED;
         }
       },
 
       // Remove a key from the write layer. Returns 0 when the key is gone
       // (including when it was already absent — that is the state the
-      // caller asked for) or -2 ENOENT when the key never existed here,
+      // caller asked for) or NOT_FOUND when the key never existed here,
       // so a caller can tell "I removed something" from "there was
       // nothing of mine to remove". Keys served only by the read layer
       // (shipped content behind fetch) are not deletable and report
-      // ENOENT: this provider did not put them there.
+      // NOT_FOUND: this provider did not put them there.
       host_object_delete: (keyPtr, keyLen) => {
         try {
           const key = kstr(keyPtr, keyLen);
-          if (key.length === 0) return -22; // EINVAL
+          if (key.length === 0) return ANSWER.INVALID;
           const had = objStore.delete(key);
           // Drop cached read handles for the key so a later read does
           // not answer from a handle opened before the delete.
@@ -2905,10 +2960,10 @@ registerProcessor('pcm-ring', PcmRing);
             if (k.slice(0, k.indexOf('\0')) === key) rangeByKey.delete(k);
           }
           opfsForget(key);
-          return had ? 0 : -2; // ENOENT when this layer never held it
+          return had ? 0 : ANSWER.NOT_FOUND; // this layer never held it
         } catch (err) {
           console.error(`host_object_delete threw: ${err.message}`);
-          return -22;
+          return ANSWER.IO_FAILED;
         }
       },
     };
@@ -2917,15 +2972,16 @@ registerProcessor('pcm-ring', PcmRing);
     // straight into the caller's buffer from the union index above.
     const NS_KIND_OBJECT = 0, NS_KIND_NAMESPACE = 1;
     const nsShim = {
-      // STAT: [size:u64][mtime:u64][kind:u8][etag_len:u8][etag]. ENOENT
-      // (-2) when the key names neither an object nor a populated prefix.
+      // STAT: [size:u64][mtime:u64][kind:u8][etag_len:u8][etag]. NOT_FOUND
+      // when the key names neither an object nor a populated prefix; SHORT_BUFFER
+      // when `outCap` cannot hold the record.
       host_ns_stat: (keyPtr, keyLen, outPtr, outCap) => {
         try {
           const res = nsResolve(kstr(keyPtr, keyLen));
-          if (!res) return -2; // ENOENT
+          if (!res) return ANSWER.NOT_FOUND;
           const etag = res.kind === 'object' ? res.etag : new Uint8Array(0);
           const need = 8 + 8 + 1 + 1 + etag.length;
-          if (outCap < need) return -22; // EINVAL — buffer too small
+          if (outCap < need) return ANSWER.SHORT_BUFFER;
           const out = kview(outPtr, outCap);
           const dv = new DataView(out.buffer, out.byteOffset, 16);
           dv.setBigUint64(0, BigInt(res.size || 0), true);
@@ -2936,7 +2992,7 @@ registerProcessor('pcm-ring', PcmRing);
           return need;
         } catch (err) {
           console.error(`host_ns_stat threw: ${err.message}`);
-          return -22;
+          return ANSWER.IO_FAILED;
         }
       },
 
@@ -2970,7 +3026,7 @@ registerProcessor('pcm-ring', PcmRing);
             const name = children[i][0];
             // A longer name is refused, not skipped: a short page the caller
             // believes is complete is a silent loss.
-            if (name.length > KEY_MAX) return -75; // EOVERFLOW
+            if (name.length > KEY_MAX) return ANSWER.OVERFLOW;
             // The entry and the trailer that resumes after it (3 + its name).
             if (w + 2 + name.length + 3 + name.length > outCap) break;
             out[w++] = name.length;
@@ -2980,9 +3036,9 @@ registerProcessor('pcm-ring', PcmRing);
           }
           const more = i < children.length;
           // A page that cannot hold the next entry made no progress.
-          if (more && last === null) return -12; // ENOMEM
+          if (more && last === null) return ANSWER.NO_MEMORY;
           const cur = more ? last : new Uint8Array(0);
-          if (w + 3 + cur.length > outCap) return -12; // ENOMEM
+          if (w + 3 + cur.length > outCap) return ANSWER.NO_MEMORY;
           // The second 0xFF lands where an entry carries its `kind`, which is
           // never 0xFF, so a 255-byte name cannot read as the end of the page.
           out[w++] = 0xFF;
@@ -2992,7 +3048,7 @@ registerProcessor('pcm-ring', PcmRing);
           return w;
         } catch (err) {
           console.error(`host_ns_list threw: ${err.message}`);
-          return -22;
+          return ANSWER.IO_FAILED;
         }
       },
     };
@@ -3234,7 +3290,7 @@ registerProcessor('pcm-ring', PcmRing);
           let url = cstr(urlPtr, urlLen);
           if (urlLen === 0 || url.length === 0) {
             console.warn('host_ws_open: empty URL');
-            return -1;
+            return ANSWER.INVALID;
           }
           // Resolve relative URLs against the page origin so a graph
           // can declare `url: /ws` and have it work regardless of
@@ -3265,7 +3321,7 @@ registerProcessor('pcm-ring', PcmRing);
           return handle;
         } catch (err) {
           console.error(`host_ws_open threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
       host_ws_send: (handle, dataPtr, len) => {
@@ -3282,7 +3338,7 @@ registerProcessor('pcm-ring', PcmRing);
         }
         catch (e) {
           console.error(`host_ws_send threw: ${e}`);
-          return -1;
+          return ANSWER.IO_FAILED;
         }
       },
       host_ws_recv: (handle, bufPtr, bufLen) => {
@@ -3307,15 +3363,17 @@ registerProcessor('pcm-ring', PcmRing);
     // and the asset bank before the network and discards the status, which
     // is right for a file and wrong for a request.
     //
-    // `host_http_status` is three-state on the fetch vocabulary: `-3` while
-    // the head has not arrived, `-2` when the transport failed, the code
-    // otherwise. A path resolves against the module's origin when it has
+    // `host_http_status` is three-state: RETRY while the head has not
+    // arrived, IO_FAILED when the transport failed, the code otherwise; BAD_HANDLE for
+    // a handle that is not an exchange's. `host_http_recv` answers bytes,
+    // RETRY while more is coming, 0 at the end of the body, IO_FAILED when it
+    // failed; `host_http_head` answers SHORT_BUFFER when the block does not fit. A path resolves against the module's origin when it has
     // one and the page's when it does not; the browser's cross-origin
     // policy decides whether the page may make the request at all.
     const httpExchanges = new Map();
     let nextHttpHandle = 1;
-    const HTTP_PENDING = -3;
-    const HTTP_FAILED = -2;
+    const HTTP_PENDING = ANSWER.RETRY;
+    const HTTP_FAILED = ANSWER.IO_FAILED;
     const HTTP_QUEUE_MAX = 32 * 1024 * 1024;
 
     const httpShim = {
@@ -3379,28 +3437,32 @@ registerProcessor('pcm-ring', PcmRing);
           return handle;
         } catch (err) {
           console.error(`host_http_open threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
       host_http_status: (handle) => {
         const entry = httpExchanges.get(handle);
-        return entry ? entry.status : HTTP_FAILED;
+        return entry ? entry.status : ANSWER.BAD_HANDLE;
       },
       host_http_head: (handle, bufPtr, bufLen) => {
         const entry = httpExchanges.get(handle);
-        if (!entry || entry.status < 0) return HTTP_FAILED;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.status < 0) return entry.status;
         const bytes = new TextEncoder().encode(entry.head);
-        if (bytes.length > bufLen) return HTTP_FAILED;
+        if (bytes.length > bufLen) return ANSWER.SHORT_BUFFER;
         cview(bufPtr, bytes.length).set(bytes);
         return bytes.length;
       },
+      // Bytes taken; RETRY while more is to come (and for a read with no
+      // room while bytes wait); 0 at the end of the body; IO_FAILED when it failed.
       host_http_recv: (handle, bufPtr, bufLen) => {
         const entry = httpExchanges.get(handle);
-        if (!entry) return HTTP_FAILED;
+        if (!entry) return ANSWER.BAD_HANDLE;
         if (entry.queue.length === 0) {
-          if (!entry.eof) return 0;
-          return entry.failed ? HTTP_FAILED : -1;
+          if (!entry.eof) return ANSWER.RETRY;
+          return entry.failed ? HTTP_FAILED : 0;
         }
+        if (bufLen === 0) return ANSWER.RETRY;
         const chunk = entry.queue[0];
         const n = Math.min(chunk.length, bufLen);
         cview(bufPtr, n).set(chunk.subarray(0, n));
@@ -3480,7 +3542,7 @@ registerProcessor('pcm-ring', PcmRing);
           return handle;
         } catch (err) {
           console.error(`host_ws_link_open threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
       host_ws_link_event: (handle) => {
@@ -3493,25 +3555,27 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_ws_link_send: (handle, opcode, dataPtr, len) => {
         const entry = wsLinks.get(handle);
-        if (!entry || !entry.opened) return -1;
+        if (!entry || !entry.opened) return ANSWER.NOT_CONNECTED;
         try {
           const bytes = cview(dataPtr, len).slice();
           entry.socket.send(opcode === WS_OP_TEXT ? new TextDecoder().decode(bytes) : bytes);
           return len;
         } catch (err) {
           console.error(`host_ws_link_send threw: ${err.message}`);
-          return -1;
+          return ANSWER.IO_FAILED;
         }
       },
       host_ws_link_next: (handle) => {
         const entry = wsLinks.get(handle);
-        if (!entry || entry.rxQueue.length === 0) return -1;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.rxQueue.length === 0) return ANSWER.RETRY;
         const msg = entry.rxQueue[0];
         return ((msg.opcode << 24) | ((msg.data.length - msg.at) & 0xFFFFFF)) >>> 0;
       },
       host_ws_link_recv: (handle, bufPtr, bufLen) => {
         const entry = wsLinks.get(handle);
-        if (!entry || entry.rxQueue.length === 0) return -1;
+        if (!entry) return ANSWER.BAD_HANDLE;
+        if (entry.rxQueue.length === 0) return ANSWER.RETRY;
         const msg = entry.rxQueue[0];
         const n = Math.min(bufLen, msg.data.length - msg.at);
         if (n > 0) cview(bufPtr, n).set(msg.data.subarray(msg.at, msg.at + n));
@@ -3731,7 +3795,7 @@ registerProcessor('pcm-ring', PcmRing);
     // is not restarted. Re-calling getDisplayMedia would re-open the picker; a
     // page that did that after someone stopped sharing would be re-asking for a
     // screen they just took back.
-    const DISPLAY_ENDED = -2;
+    const DISPLAY_ENDED = ANSWER.NO_DEVICE;
     let dispState = null; // { video, canvas, ctx, ready, ended }
     function startDisplayCapture() {
       const video = document.createElement('video');
@@ -3905,7 +3969,7 @@ registerProcessor('pcm-ring', PcmRing);
           return startImageJob(Promise.resolve(enc), width, height, 'host_image_decode_open');
         } catch (err) {
           console.error(`host_image_decode_open threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
       host_image_decode_object: (keyPtr, keyLen, offset, length, width, height) => {
@@ -3915,22 +3979,23 @@ registerProcessor('pcm-ring', PcmRing);
           return startImageJob(source, width, height, 'host_image_decode_object');
         } catch (err) {
           console.error(`host_image_decode_object threw: ${err.message}`);
-          return -1;
+          return ANSWER.FAILED;
         }
       },
       host_image_decode_size: (handle) => {
         const job = imageDecodes.get(handle);
-        if (!job) return -3;
-        if (job.state === 'pending') return -1;
-        if (job.state === 'error') return -2;
+        if (!job) return ANSWER.BAD_HANDLE;
+        if (job.state === 'pending') return ANSWER.RETRY;
+        if (job.state === 'error') return ANSWER.IO_FAILED;
         return job.buf.length;
       },
-      // > 0 bytes copied, 0 drained, -1 still decoding, -2 failed, -3 no job.
+      // > 0 bytes copied, 0 drained, RETRY still decoding, IO_FAILED failed,
+      // BAD_HANDLE no such job.
       host_image_decode_recv: (handle, bufPtr, bufLen) => {
         const job = imageDecodes.get(handle);
-        if (!job) return -3;
-        if (job.state === 'error') return -2;
-        if (job.state !== 'ready') return -1;
+        if (!job) return ANSWER.BAD_HANDLE;
+        if (job.state === 'error') return ANSWER.IO_FAILED;
+        if (job.state !== 'ready') return ANSWER.RETRY;
         const remaining = job.buf.length - job.pos;
         if (remaining === 0) return 0;
         const n = Math.min(remaining, bufLen);
@@ -3938,7 +4003,7 @@ registerProcessor('pcm-ring', PcmRing);
         job.pos += n;
         return n;
       },
-      host_image_decode_close: (handle) => imageDecodes.delete(handle) ? 0 : -1,
+      host_image_decode_close: (handle) => imageDecodes.delete(handle) ? 0 : ANSWER.BAD_HANDLE,
     };
 
     // ── Sub-module instantiation (host_instantiate_module, ...) ──────
@@ -3961,7 +4026,6 @@ registerProcessor('pcm-ring', PcmRing);
       if (ptr < 0 || len < 0 || ptr + len > mem.byteLength) return null;
       return mem.subarray(ptr, ptr + len);
     }
-    const EFAULT = -14, ENOMEM = -12, EBADF = -9, EIO = -5, ENOSYS = -38, EBUSY = -16;
 
     const moduleShim = {
       host_instantiate_module: (bytesPtr, bytesLen, namePtr, nameLen) => {
@@ -3976,14 +4040,14 @@ registerProcessor('pcm-ring', PcmRing);
           const ex = () => getKernel().exports;
           // Stage `len` bytes of the module's memory at `cp` in kernel
           // scratch: the scratch address, 0 for an empty span, or a
-          // negative errno (the span leaves the module's memory, or no
+          // negative answer (the span leaves the module's memory, or no
           // scratch) — never an address the module did not fill.
           const childToKernel = (cp, len) => {
             if (!len) return 0;
             const src = childSpan(childMem(), cp, len);
-            if (!src) return EFAULT;
+            if (!src) return ANSWER.BAD_ADDRESS;
             const k = ex().kernel_heap_alloc(len);
-            if (!k) return ENOMEM;
+            if (!k) return ANSWER.NO_MEMORY;
             kmem().set(src, k);
             return k;
           };
@@ -4004,9 +4068,9 @@ registerProcessor('pcm-ring', PcmRing);
             // ask for more than kernel scratch can stage: it is asked for at
             // most BRIDGE_READ_MAX at a time.
             const l = Math.min(len, BRIDGE_READ_MAX);
-            if (!childSpan(childMem(), p, l)) return EFAULT;
+            if (!childSpan(childMem(), p, l)) return ANSWER.BAD_ADDRESS;
             const k = ex().kernel_heap_alloc(l);
-            if (!k) return ENOMEM;
+            if (!k) return ANSWER.NO_MEMORY;
             const n = read(h, k, l);
             if (n > 0) kernelToChild(k, p, n);
             ex().kernel_heap_free(k);
@@ -4035,27 +4099,27 @@ registerProcessor('pcm-ring', PcmRing);
               // A channel lend's acquire record carries an address in the
               // KERNEL's memory, which names nothing in this module's own
               // memory, so zero-copy lends are not offered across the
-              // bridge: an acquire answers ENOTSUP with a zeroed record and
+              // bridge: an acquire answers WRONG_MODE with a zeroed record and
               // the module falls back to channel_read/channel_write. With
-              // nothing acquirable, a release is ENOTSUP too.
+              // nothing acquirable, a release is WRONG_MODE too.
               const BUF_ACQUIRE_WRITE = 0x0110 /* registry: channel::ACQUIRE_WRITE */, BUF_ACQUIRE_READ = 0x0112 /* registry: channel::ACQUIRE_READ */;
-              const BUF_ACQUIRE_INPLACE = 0x0114 /* registry: channel::ACQUIRE_INPLACE */, ACQUIRED_SIZE = 16, ENOTSUP = -95;
+              const BUF_ACQUIRE_INPLACE = 0x0114 /* registry: channel::ACQUIRE_INPLACE */, ACQUIRED_SIZE = 16;
               if (op >= BUF_ACQUIRE_WRITE && op <= BUF_ACQUIRE_INPLACE) {
                 const acquire = op === BUF_ACQUIRE_WRITE || op === BUF_ACQUIRE_READ
                   || op === BUF_ACQUIRE_INPLACE;
                 if (acquire && p) {
                   const rec = childSpan(childMem(), p, Math.min(l, ACQUIRED_SIZE));
-                  if (!rec) return EFAULT;
+                  if (!rec) return ANSWER.BAD_ADDRESS;
                   rec.fill(0);
                 }
-                return ENOTSUP;
+                return ANSWER.WRONG_MODE;
               }
               // The call's two spans: `arg` (a flat record) and `data` (bulk),
               // each staged through kernel scratch and copied back whole, so
               // whatever the provider answered in either reaches the module.
               // Both are checked before either is staged.
               if ((l && !childSpan(childMem(), p, l)) || (dl && !childSpan(childMem(), dp, dl))) {
-                return EFAULT;
+                return ANSWER.BAD_ADDRESS;
               }
               const k = childToKernel(p, l);
               if (k < 0) return k;
@@ -4073,9 +4137,9 @@ registerProcessor('pcm-ring', PcmRing);
             },
             provider_query: (h, key, p, l) => {
               if (l === 0 || p === 0) return ex().provider_query(h, key, 0, 0);
-              if (!childSpan(childMem(), p, l)) return EFAULT;
+              if (!childSpan(childMem(), p, l)) return ANSWER.BAD_ADDRESS;
               const k = ex().kernel_heap_alloc(l);
-              if (!k) return ENOMEM;
+              if (!k) return ANSWER.NO_MEMORY;
               const r = ex().provider_query(h, key, k, l);
               if (r >= 0) kernelToChild(k, p, l);
               ex().kernel_heap_free(k);
@@ -4096,7 +4160,7 @@ registerProcessor('pcm-ring', PcmRing);
             if (typeof fn !== 'function') {
               onLog(4, '[error] [host] module ' + name + ' imports ' + imp.module + '.' + imp.name
                 + ', which no host binding of ' + name + ' provides');
-              return -2;
+              return ANSWER.DENIED;
             }
             env[imp.name] = fn;
           }
@@ -4106,16 +4170,16 @@ registerProcessor('pcm-ring', PcmRing);
           return handle;
         } catch (err) {
           onLog(4, '[error] [host] module instantiation failed: ' + (err && err.message || err));
-          return -1;
+          return ANSWER.NOT_EXECUTABLE;
         }
       },
       host_invoke_module: (handle, namePtr, nameLen, argsPtr, argsLen, retPtr, retCap) => {
         const rec = moduleInstances.get(handle);
-        if (!rec) return -2;
-        if (rec.faulted) return -4;
+        if (!rec) return ANSWER.BAD_HANDLE;
+        if (rec.faulted) return ANSWER.IO_FAILED;
         const name = kstr(namePtr, nameLen);
         const fn = rec.inst.exports[name];
-        if (typeof fn !== 'function') return -3;
+        if (typeof fn !== 'function') return ANSWER.UNKNOWN_OP;
         const args = [];
         const argCount = (argsLen / 4) | 0;
         if (argCount > 0) {
@@ -4127,7 +4191,7 @@ registerProcessor('pcm-ring', PcmRing);
         catch (err) {
           rec.faulted = true;
           onLog(4, '[error] [host] module ' + rec.name + ' trapped in ' + name + ': ' + (err && err.message || err));
-          return -4;
+          return ANSWER.IO_FAILED;
         }
         if (typeof result === 'number' && retCap >= 4) {
           new DataView(getKernel().exports.memory.buffer, retPtr, 4).setInt32(0, result | 0, true);
@@ -4138,7 +4202,7 @@ registerProcessor('pcm-ring', PcmRing);
       // An instance ends with every host handle it holds.
       host_destroy_module: (handle) => {
         const rec = moduleInstances.get(handle);
-        if (!rec) return -1;
+        if (!rec) return ANSWER.BAD_HANDLE;
         rec.handles.release();
         moduleInstances.delete(handle);
         return 0;
@@ -4148,22 +4212,22 @@ registerProcessor('pcm-ring', PcmRing);
       // spans (kernel memory) are copied into the provider module's dispatch
       // scratch, its dispatch runs on them, and both are copied back whole. A
       // provider that traps is faulted: this call and every later one answer
-      // EIO, and the kernel keeps stepping. A call that arrives while the
+      // IO_FAILED, and the kernel keeps stepping. A call that arrives while the
       // provider's dispatch is running (it called, through the kernel, back
-      // into itself) is EBUSY: its spans would overwrite the running call's.
+      // into itself) is BUSY: its spans would overwrite the running call's.
       host_dispatch_module: (handle, h, op, argPtr, argLen, dataPtr, dataLen) => {
         const rec = moduleInstances.get(handle);
-        if (!rec) return EBADF;
-        if (rec.faulted) return EIO;
-        if (rec.dispatching) return EBUSY;
+        if (!rec) return ANSWER.BAD_HANDLE;
+        if (rec.faulted) return ANSWER.IO_FAILED;
+        if (rec.dispatching) return ANSWER.BUSY;
         const ex = rec.inst.exports;
         if (typeof ex.module_provider_dispatch_wasm !== 'function'
-          || typeof ex.module_dispatch_scratch_wasm !== 'function') return ENOSYS;
+          || typeof ex.module_dispatch_scratch_wasm !== 'function') return ANSWER.UNKNOWN_OP;
         rec.dispatching = true;
         try {
           const total = argLen + dataLen;
           const scratch = total > 0 ? ex.module_dispatch_scratch_wasm(total) : 0;
-          if (total > 0 && !scratch) return ENOMEM;
+          if (total > 0 && !scratch) return ANSWER.NO_MEMORY;
           const child = () => new Uint8Array(ex.memory.buffer);
           if (argLen) child().set(kview(argPtr, argLen), scratch);
           if (dataLen) child().set(kview(dataPtr, dataLen), scratch + argLen);
@@ -4175,7 +4239,7 @@ registerProcessor('pcm-ring', PcmRing);
         } catch (err) {
           rec.faulted = true;
           onLog(4, '[error] [host] provider ' + rec.name + ' trapped in dispatch: ' + (err && err.message || err));
-          return EIO;
+          return ANSWER.IO_FAILED;
         } finally {
           rec.dispatching = false;
         }
@@ -4188,8 +4252,8 @@ registerProcessor('pcm-ring', PcmRing);
     // "succeed" before the device exists). Instead init kicks off the async work
     // and records progress in `gpuInitStatus` below; the module polls
     // `host_gpu_raster_poll_init`. Status: 0 = ready, 1 = pending, 2 = not
-    // started, <0 = error (-1 no WebGPU, -2 no adapter, -3 init threw).
-    // Declared ahead of the device service, which starts in the not-started
+    // started, <0 = error (UNKNOWN_OP no WebGPU, NO_DEVICE no adapter, IO_FAILED init
+    // threw). Declared ahead of the device service, which starts in the not-started
     // state.
     const GPU_INIT_READY = 0;
     const GPU_INIT_PENDING = 1;
@@ -4240,8 +4304,8 @@ registerProcessor('pcm-ring', PcmRing);
         if (!navigator.gpu) {
           console.error('[gpu] WebGPU unavailable — isSecureContext:',
             typeof window !== 'undefined' ? window.isSecureContext : 'n/a');
-          this.status = -1;
-          return -1;
+          this.status = ANSWER.UNKNOWN_OP;
+          return ANSWER.UNKNOWN_OP;
         }
         this.status = GPU_INIT_PENDING;
         (async () => {
@@ -4263,7 +4327,7 @@ registerProcessor('pcm-ring', PcmRing);
             console.log('[gpu] device ready (shared by every GPU surface on the page)');
           } catch (e) {
             console.error('[gpu] init failed:', e.message);
-            this.status = -3;
+            this.status = ANSWER.IO_FAILED;
           }
         })();
         return GPU_INIT_PENDING;
@@ -4323,7 +4387,7 @@ registerProcessor('pcm-ring', PcmRing);
     // unpaced producer can submit hundreds of frames per display refresh —
     // renders then land on canvas textures the compositor has already expired
     // and present as BLACK. Gate to one submitted frame per animation frame:
-    // begin_frame refuses (-2) until the next rAF opens the window.
+    // begin_frame refuses (RETRY) until the next rAF opens the window.
     let gpuFrameSubmittedThisVsync = false;
     (function gpuVsyncPump() {
       gpuFrameSubmittedThisVsync = false;
@@ -4391,7 +4455,7 @@ registerProcessor('pcm-ring', PcmRing);
         depthView = withDepth ? gpuDepthTexture.createView() : null;
       } else {
         const t = gpuTargets.get(targetId);
-        if (!t) return -1;
+        if (!t) return ANSWER.INVALID;
         colorView = t.msaaView;
         resolveView = t.colorView;
         depthView = (withDepth && t.depthView) ? t.depthView : null;
@@ -4423,8 +4487,8 @@ registerProcessor('pcm-ring', PcmRing);
           console.error('[webgpu] isSecureContext:', window.isSecureContext);
           console.error('[webgpu] protocol:', window.location.protocol);
           console.error('[webgpu] userAgent:', navigator.userAgent);
-          gpuInitStatus = -1;
-          return -1;
+          gpuInitStatus = ANSWER.UNKNOWN_OP;
+          return ANSWER.UNKNOWN_OP;
         }
         gpuInitStatus = GPU_INIT_PENDING;
         (async () => {
@@ -4436,7 +4500,7 @@ registerProcessor('pcm-ring', PcmRing);
             await new Promise((r) => setTimeout(r, 4));
           }
           if (!gpuService.device) {
-            gpuInitStatus = gpuService.status < 0 ? gpuService.status : -2;
+            gpuInitStatus = gpuService.status < 0 ? gpuService.status : ANSWER.NO_DEVICE;
             return;
           }
           gpuDevice = gpuService.device;
@@ -4509,7 +4573,7 @@ registerProcessor('pcm-ring', PcmRing);
           console.log('[webgpu] Initialized', gpuCanvas.width, 'x', gpuCanvas.height);
         } catch (err) {
           console.error('[webgpu] Init failed:', err.message);
-          gpuInitStatus = -3;
+          gpuInitStatus = ANSWER.IO_FAILED;
         }
         })();
         return GPU_INIT_PENDING;
@@ -4524,32 +4588,32 @@ registerProcessor('pcm-ring', PcmRing);
       //              bit3 suppress depth write),
       //   shader_format u32, shader_len u32, shader bytes.
       host_gpu_raster_pipeline: (id, descPtr, descLen) => {
-        if (!gpuInitialized || !gpuDevice) return -1;
+        if (!gpuInitialized || !gpuDevice) return ANSWER.NO_DEVICE;
         try {
           const view = new DataView(cbuf(), descPtr, descLen);
           let off = 0;
           const stride = view.getUint32(off, true); off += 4;
           const attrCount = view.getUint32(off, true); off += 4;
-          if (attrCount > 16) return -2;
+          if (attrCount > 16) return ANSWER.INVALID;
           const attributes = [];
           for (let i = 0; i < attrCount; i++) {
             const fmt = view.getUint32(off, true); off += 4;
             const attrOff = view.getUint32(off, true); off += 4;
             const loc = view.getUint32(off, true); off += 4;
             const format = GPU_ATTR_FORMATS[fmt];
-            if (!format) return -2;
+            if (!format) return ANSWER.INVALID;
             attributes.push({ shaderLocation: loc, offset: attrOff, format });
           }
           const uniformSize = view.getUint32(off, true); off += 4;
           const flags = view.getUint32(off, true); off += 4;
           const shaderFormat = view.getUint32(off, true); off += 4;
           const shaderLen = view.getUint32(off, true); off += 4;
-          if (off + shaderLen > descLen) return -2;
+          if (off + shaderLen > descLen) return ANSWER.INVALID;
           // This driver consumes WGSL (format 0) only. SPIR-V (1) and native
           // blobs (2+) are for the Vulkan / bare-metal drivers.
           if (shaderFormat !== 0) {
             console.error('[webgpu] unsupported shader_format ' + shaderFormat + ' (WebGPU driver takes WGSL=0)');
-            return -4;
+            return ANSWER.WRONG_MODE;
           }
           const wgsl = new TextDecoder().decode(cview(descPtr + off, shaderLen));
 
@@ -4666,51 +4730,21 @@ registerProcessor('pcm-ring', PcmRing);
           return 0;
         } catch (e) {
           console.error('[webgpu] pipeline create failed:', e.message);
-          return -3;
+          return ANSWER.IO_FAILED;
         }
       },
 
       // Poll WebGPU init status: 0 = ready, 1 = pending, 2 = not started,
-      // <0 = error (-1 no WebGPU, -2 no adapter, -3 init threw). The module
+      // <0 = error (UNKNOWN_OP no WebGPU, NO_DEVICE no adapter, IO_FAILED init threw). The module
       // calls `host_gpu_raster_init` once, then polls this until it is not PENDING.
       host_gpu_raster_poll_init: () => gpuInitStatus,
-
-      // Resize canvas and recreate depth texture
-      host_gpu_raster_resize: (width, height) => {
-        if (!gpuInitialized || !gpuCanvas || !gpuDevice) return -1;
-        gpuWidth = width;
-        gpuHeight = height;
-        gpuCanvas.width = width;
-        gpuCanvas.height = height;
-        // Old depth texture may be referenced by an in-flight frame — drop the
-        // reference, don't destroy() (see the uniform-buffer note above).
-        gpuMsaaTexture = gpuDevice.createTexture({
-          size: [width, height],
-          format: gpuFormat,
-          sampleCount: GPU_MSAA,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        gpuDepthTexture = gpuDevice.createTexture({
-          size: [width, height],
-          format: 'depth24plus',
-          sampleCount: GPU_MSAA,
-          usage: GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        // Recreate canvas-tracking offscreen targets at the new size. A rebound
-        // pipeline picks up the new colorView on its next bind_texture; apps
-        // that keep a target bound should re-bind after a resize.
-        for (const [id, t] of gpuTargets) {
-          if (t.matchCanvas) gpuCreateTarget(id, t.reqW, t.reqH, t.withDepth);
-        }
-        return 0;
-      },
 
       // Streamed vertex upload into a buffer slot: BEGIN allocates a staging
       // buffer; CHUNK appends; when the accumulated bytes reach the declared
       // total, the staging buffer atomically becomes the slot's active
       // buffer. Draws keep using the slot's previous geometry until then.
       host_gpu_raster_vertices_begin: (slot, totalLen) => {
-        if (!gpuInitialized || !gpuDevice) return -1;
+        if (!gpuInitialized || !gpuDevice) return ANSWER.NO_DEVICE;
         const s = gpuSlot(slot);
         if (totalLen === 0) {
           // Empty mesh: swap in immediately (no CHUNK will follow)
@@ -4729,11 +4763,11 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_gpu_raster_vertices_chunk: (slot, ptr, byteLen) => {
         const s = gpuSlots.get(slot);
-        if (!s || !s.pendingVB) return -1;
+        if (!s || !s.pendingVB) return ANSWER.INVALID;
         if (s.pendingCursor + byteLen > s.pendingTotal) {
           console.error('[webgpu] vertices_chunk overflow: slot=' + slot + ' cursor=' + s.pendingCursor +
             ' len=' + byteLen + ' total=' + s.pendingTotal);
-          return -2;
+          return ANSWER.INVALID;
         }
         try {
           gpuDevice.queue.writeBuffer(s.pendingVB, s.pendingCursor, cview(ptr, byteLen));
@@ -4742,7 +4776,7 @@ registerProcessor('pcm-ring', PcmRing);
           console.error('[webgpu] vertices_chunk failed: slot=' + slot + ' cursor=' + s.pendingCursor +
             ' len=' + byteLen + ' total=' + s.pendingTotal + ' — ' + e.message);
           s.pendingVB = null;
-          return -3;
+          return ANSWER.IO_FAILED;
         }
         s.pendingCursor += byteLen;
         if (s.pendingCursor >= s.pendingTotal) {
@@ -4758,7 +4792,7 @@ registerProcessor('pcm-ring', PcmRing);
       // Single-shot vertex upload: replaces the slot's buffer. Layout is
       // opaque; vertex count derives at draw time from the pipeline's stride.
       host_gpu_raster_upload_vertices: (slot, ptr, byteLen) => {
-        if (!gpuInitialized || !gpuDevice) return -1;
+        if (!gpuInitialized || !gpuDevice) return ANSWER.NO_DEVICE;
         try {
           const s = gpuSlot(slot);
           const data = cview(ptr, byteLen);
@@ -4772,13 +4806,13 @@ registerProcessor('pcm-ring', PcmRing);
           return 0;
         } catch (e) {
           console.error('[webgpu] upload_vertices failed: slot=' + slot + ' len=' + byteLen + ' — ' + e.message);
-          return -3;
+          return ANSWER.IO_FAILED;
         }
       },
 
       // Upload index data (u32 indices) for a slot
       host_gpu_raster_upload_indices: (slot, ptr, byteLen) => {
-        if (!gpuInitialized || !gpuDevice) return -1;
+        if (!gpuInitialized || !gpuDevice) return ANSWER.NO_DEVICE;
         try {
           const s = gpuSlot(slot);
           const data = cview(ptr, byteLen);
@@ -4792,13 +4826,13 @@ registerProcessor('pcm-ring', PcmRing);
           return s.indexCount;
         } catch (e) {
           console.error('[webgpu] upload_indices failed: slot=' + slot + ' len=' + byteLen + ' — ' + e.message);
-          return -3;
+          return ANSWER.IO_FAILED;
         }
       },
 
       // Streamed index upload — same staging semantics as the vertex pair.
       host_gpu_raster_indices_begin: (slot, totalLen) => {
-        if (!gpuInitialized || !gpuDevice) return -1;
+        if (!gpuInitialized || !gpuDevice) return ANSWER.NO_DEVICE;
         const s = gpuSlot(slot);
         if (totalLen === 0) {
           s.ib = null;
@@ -4816,17 +4850,17 @@ registerProcessor('pcm-ring', PcmRing);
       },
       host_gpu_raster_indices_chunk: (slot, ptr, byteLen) => {
         const s = gpuSlots.get(slot);
-        if (!s || !s.pendingIB) return -1;
+        if (!s || !s.pendingIB) return ANSWER.INVALID;
         if (s.pendingICursor + byteLen > s.pendingITotal) {
           console.error('[webgpu] indices_chunk overflow: slot=' + slot);
-          return -2;
+          return ANSWER.INVALID;
         }
         try {
           gpuDevice.queue.writeBuffer(s.pendingIB, s.pendingICursor, cview(ptr, byteLen));
         } catch (e) {
           console.error('[webgpu] indices_chunk failed: slot=' + slot + ' — ' + e.message);
           s.pendingIB = null;
-          return -3;
+          return ANSWER.IO_FAILED;
         }
         s.pendingICursor += byteLen;
         if (s.pendingICursor >= s.pendingITotal) {
@@ -4841,14 +4875,14 @@ registerProcessor('pcm-ring', PcmRing);
       // is a contract between the app's shader and the app's producer module.
       host_gpu_raster_set_uniforms: (id, ptr, byteLen) => {
         const p = gpuPipelines.get(id);
-        if (!gpuInitialized || !gpuDevice || !p || !p.uniformBuffer) return -1;
+        if (!gpuInitialized || !gpuDevice || !p || !p.uniformBuffer) return ANSWER.INVALID;
         try {
           const data = cview(ptr, Math.min(byteLen, p.uniformBuffer.size));
           gpuDevice.queue.writeBuffer(p.uniformBuffer, 0, data);
           return 0;
         } catch (e) {
           console.error('[webgpu] set_uniforms failed: id=' + id + ' len=' + byteLen + ' — ' + e.message);
-          return -3;
+          return ANSWER.IO_FAILED;
         }
       },
 
@@ -4858,9 +4892,9 @@ registerProcessor('pcm-ring', PcmRing);
       // (that is the app's contract; overlays use the no-depth-write flag).
       host_gpu_raster_begin_frame: (r, g, b) => {
         if (!gpuInitialized || !gpuDevice || !gpuContext) {
-          return -1;
+          return ANSWER.NO_DEVICE;
         }
-        if (gpuFrameSubmittedThisVsync) return -2; // one frame per refresh
+        if (gpuFrameSubmittedThisVsync) return ANSWER.RETRY; // one frame per refresh
         gpuEncoder = gpuDevice.createCommandEncoder();
         // Single-pass form: one swapchain pass, depth iff any pipeline uses it.
         return gpuOpenPass(0, r, g, b, gpuAnyDepth && !!gpuDepthTexture);
@@ -4870,27 +4904,27 @@ registerProcessor('pcm-ring', PcmRing);
       // is rejected). `flags` bit0 = allocate a depth attachment. w/h of 0 track
       // the canvas size. Device state — safe to call outside a frame.
       host_gpu_raster_target: (id, w, h, flags) => {
-        if (!gpuInitialized || !gpuDevice) return -1;
-        if (id === 0) return -2;
+        if (!gpuInitialized || !gpuDevice) return ANSWER.NO_DEVICE;
+        if (id === 0) return ANSWER.INVALID;
         try {
           gpuCreateTarget(id >>> 0, w >>> 0, h >>> 0, (flags & 1) !== 0);
           return 0;
         } catch (e) {
           console.error('[webgpu] target create failed: id=' + id + ' — ' + e.message);
-          return -3;
+          return ANSWER.IO_FAILED;
         }
       },
 
       // Begin a render pass into `targetId` (0 = swapchain) with a clear color.
       // `flags` bit0 = attach depth. The first begin_pass of a frame opens the
-      // command encoder and takes the vsync gate (returns -2 if a frame was
+      // command encoder and takes the vsync gate (returns RETRY if a frame was
       // already submitted this refresh); a later begin_pass auto-ends the
       // previous pass. This is the multi-pass entry point; begin_frame is the
       // single-pass form. Both are ended by end_frame.
       host_gpu_raster_begin_pass: (targetId, r, g, b, flags) => {
-        if (!gpuInitialized || !gpuDevice || !gpuContext) return -1;
+        if (!gpuInitialized || !gpuDevice || !gpuContext) return ANSWER.NO_DEVICE;
         if (!gpuEncoder) {
-          if (gpuFrameSubmittedThisVsync) return -2;
+          if (gpuFrameSubmittedThisVsync) return ANSWER.RETRY;
           gpuEncoder = gpuDevice.createCommandEncoder();
         } else if (gpuPass) {
           gpuPass.end();
@@ -4904,13 +4938,13 @@ registerProcessor('pcm-ring', PcmRing);
       // the pipeline draws once all its declared units are bound. Device state.
       host_gpu_raster_bind_texture: (pipelineId, unit, targetId) => {
         const p = gpuPipelines.get(pipelineId);
-        if (!p) return -1;
-        if (unit >= p.texCount) return -2;
+        if (!p) return ANSWER.INVALID;
+        if (unit >= p.texCount) return ANSWER.INVALID;
         const t = gpuTargets.get(targetId);
-        if (!t) return -3;
+        if (!t) return ANSWER.INVALID;
         p.boundViews[unit] = t.colorView;
         try { gpuRebuildBindGroup(p); } catch (e) {
-          console.error('[webgpu] bind_texture failed: ' + e.message); return -4;
+          console.error('[webgpu] bind_texture failed: ' + e.message); return ANSWER.IO_FAILED;
         }
         return 0;
       },
@@ -4919,7 +4953,7 @@ registerProcessor('pcm-ring', PcmRing);
       // buffer, `count` vertices from @builtin(vertex_index) — 3 for a
       // fullscreen triangle. Skips if the pipeline's textures are not all bound.
       host_gpu_raster_draw_fullscreen: (id, count) => {
-        if (!gpuPass) return -1;
+        if (!gpuPass) return ANSWER.INVALID;
         const p = gpuPipelines.get(id);
         if (!p) return 0;
         if (p.texCount > 0 && !p.bindGroup) return 0; // textures not all bound yet
@@ -4933,7 +4967,7 @@ registerProcessor('pcm-ring', PcmRing);
       // are set per draw so multiple (pipeline, slot) pairs can render within
       // one frame (e.g. world mesh then highlight overlay).
       host_gpu_raster_draw: (id, slot) => {
-        if (!gpuPass) return -1;
+        if (!gpuPass) return ANSWER.INVALID;
         const p = gpuPipelines.get(id);
         const s = gpuSlots.get(slot);
         if (!p || !s || !s.vb || !s.bytes) return 0; // nothing to draw yet
@@ -4955,21 +4989,12 @@ registerProcessor('pcm-ring', PcmRing);
       // presents all its passes in one submit.
       host_gpu_raster_end_frame: () => {
         if (!gpuDevice || !gpuEncoder) {
-          return -1;
+          return ANSWER.NO_DEVICE;
         }
         if (gpuPass) { gpuPass.end(); gpuPass = null; }
         gpuDevice.queue.submit([gpuEncoder.finish()]);
         gpuEncoder = null;
         gpuFrameSubmittedThisVsync = true;
-        return 0;
-      },
-
-      // Get canvas dimensions
-      host_gpu_raster_get_size: (outPtr) => {
-        if (!gpuCanvas) return -1;
-        const view = new DataView(cbuf(), outPtr, 8);
-        view.setUint32(0, gpuCanvas.width, true);
-        view.setUint32(4, gpuCanvas.height, true);
         return 0;
       },
     };
@@ -5039,7 +5064,7 @@ registerProcessor('pcm-ring', PcmRing);
       // this call answers, and nothing else.
       host_gpu_service_facts: (outPtr) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         const l = d.limits;
         const dv = new DataView(cbuf(), outPtr, 40);
         const align = Math.max(
@@ -5066,7 +5091,7 @@ registerProcessor('pcm-ring', PcmRing);
 
       host_gpu_service_create_buffer: (slot, size, usage) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         try {
           let u = GPUBufferUsage.COPY_DST;
           if (usage & 1) u |= GPUBufferUsage.STORAGE;
@@ -5085,7 +5110,7 @@ registerProcessor('pcm-ring', PcmRing);
           if (existing) existing.destroy();
           svcBuffers.set(slot >>> 0, d.createBuffer({ size: Math.max(size >>> 0, 4), usage: u }));
           return 0;
-        } catch (e) { console.error('[gpu.service] buffer', slot, e.message); return -3; }
+        } catch (e) { console.error('[gpu.service] buffer', slot, e.message); return ANSWER.IO_FAILED; }
       },
 
       // A texture is a texture: a buffer can be neither a render attachment
@@ -5096,7 +5121,7 @@ registerProcessor('pcm-ring', PcmRing);
       // and the native one with the same request.
       host_gpu_service_create_texture: (slot, width, height, format, usage) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         const FORMATS = {
           1: 'rgba8unorm', 2: 'rgba8unorm-srgb', 3: 'bgra8unorm',
           4: 'bgra8unorm-srgb', 5: 'depth32float', 6: 'r32uint',
@@ -5105,7 +5130,7 @@ registerProcessor('pcm-ring', PcmRing);
         // A format outside the contract's enumeration is refused with the
         // number rather than substituted: a target silently created in
         // another format draws the wrong colours and reads back wrong bytes.
-        if (!fmt) { console.error('[gpu.service] texture', slot, 'bad format', format); return -3; }
+        if (!fmt) { console.error('[gpu.service] texture', slot, 'bad format', format); return ANSWER.INVALID; }
         try {
           let u = GPUTextureUsage.COPY_DST;
           if (usage & 256) u |= GPUTextureUsage.TEXTURE_BINDING;
@@ -5122,7 +5147,7 @@ registerProcessor('pcm-ring', PcmRing);
             texture, format: fmt, width: width >>> 0, height: height >>> 0,
           });
           return 0;
-        } catch (e) { console.error('[gpu.service] texture', slot, e.message); return -3; }
+        } catch (e) { console.error('[gpu.service] texture', slot, e.message); return ANSWER.IO_FAILED; }
       },
 
       host_gpu_service_destroy: (slot) => {
@@ -5136,7 +5161,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_service_upload: (slot, offset, ptr, len) => {
         const d = gpuService.device;
         const b = svcBuffers.get(slot >>> 0);
-        if (!d || !b) return -1;
+        if (!d || !b) return ANSWER.BAD_HANDLE;
         // Copied out of wasm memory: `writeBuffer` must not hold a view onto
         // a heap the module can grow underneath it.
         d.queue.writeBuffer(b, Number(offset), cview(ptr, len).slice());
@@ -5145,13 +5170,13 @@ registerProcessor('pcm-ring', PcmRing);
 
       host_gpu_service_program: (slot, srcPtr, srcLen, entryPtr, entryLen) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         try {
           const code = cstr(srcPtr, srcLen);
           const entry = cstr(entryPtr, entryLen);
           svcModules.set(slot >>> 0, { module: d.createShaderModule({ code }), entry });
           return 0;
-        } catch (e) { console.error('[gpu.service] program', slot, e.message); return -3; }
+        } catch (e) { console.error('[gpu.service] program', slot, e.message); return ANSWER.INVALID; }
       },
 
       // Compilation is asynchronous — a synchronous create stalls the whole
@@ -5162,7 +5187,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_service_pipeline: (slot, programSlot) => {
         const d = gpuService.device;
         const m = svcModules.get(programSlot >>> 0);
-        if (!d || !m) return -1;
+        if (!d || !m) return ANSWER.BAD_HANDLE;
         const key = slot >>> 0;
         const entry = { pipeline: null, state: SVC_PENDING };
         svcPipelines.set(key, entry);
@@ -5174,7 +5199,7 @@ registerProcessor('pcm-ring', PcmRing);
           entry.state = SVC_DONE;
         }).catch((e) => {
           console.error('[gpu.service] pipeline', key, 'failed:', e.message);
-          entry.state = -3;
+          entry.state = ANSWER.IO_FAILED;
         });
         return 0;
       },
@@ -5186,7 +5211,7 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_service_raster_pipeline: (slot, programSlot, statePtr, stateLen) => {
         const d = gpuService.device;
         const m = svcModules.get(programSlot >>> 0);
-        if (!d || !m) return -1;
+        if (!d || !m) return ANSWER.BAD_HANDLE;
         const key = slot >>> 0;
         try {
           const b = cview(statePtr, stateLen);
@@ -5244,17 +5269,17 @@ registerProcessor('pcm-ring', PcmRing);
             entry.state = SVC_DONE;
           }).catch((e) => {
             console.error('[gpu.service] raster pipeline', key, 'failed:', e.message);
-            entry.state = -3;
+            entry.state = ANSWER.IO_FAILED;
           });
           return 0;
         } catch (e) {
           console.error('[gpu.service] raster pipeline', key, e.message);
-          return -3;
+          return ANSWER.INVALID;
         }
       },
       host_gpu_service_poll_pipeline: (slot) => {
         const e = svcPipelines.get(slot >>> 0);
-        return e ? e.state : -1;
+        return e ? e.state : ANSWER.BAD_HANDLE;
       },
       host_gpu_service_release_pipeline: (slot) => { svcPipelines.delete(slot >>> 0); return 0; },
       host_gpu_service_release_program: (slot) => { svcModules.delete(slot >>> 0); return 0; },
@@ -5264,7 +5289,7 @@ registerProcessor('pcm-ring', PcmRing);
       // tests/harness/tests/gpu_backend_wire.rs.
       host_gpu_service_submit: (ticket, listPtr, listLen) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         const view = cview(listPtr, listLen);
         const dv = new DataView(view.buffer, view.byteOffset, listLen);
         const enc = d.createCommandEncoder();
@@ -5410,7 +5435,7 @@ registerProcessor('pcm-ring', PcmRing);
           // Refused, so no ticket: the provider fails the fence on this answer
           // and never polls it.
           console.error('[gpu.service] submit', ticket, 'failed:', e.message);
-          return -3;
+          return ANSWER.INVALID;
         }
         const entry = { state: SVC_PENDING };
         svcTickets.set(ticket >>> 0, entry);
@@ -5420,29 +5445,29 @@ registerProcessor('pcm-ring', PcmRing);
         // than reporting a CPU reading as one.
         d.queue.onSubmittedWorkDone()
           .then(() => { entry.state = SVC_DONE; })
-          .catch(() => { entry.state = -3; });
+          .catch(() => { entry.state = ANSWER.IO_FAILED; });
         return 0;
       },
       host_gpu_service_poll_submit: (ticket) => {
         const t = svcTickets.get(ticket >>> 0);
-        return t ? t.state : -1;
+        return t ? t.state : ANSWER.BAD_HANDLE;
       },
       host_gpu_service_release_ticket: (ticket) => { svcTickets.delete(ticket >>> 0); return 0; },
 
       // Async readback. The first call for a ticket starts copy+map and
-      // answers -1 — not SVC_PENDING, which is 0 and indistinguishable from
+      // answers RETRY — not SVC_PENDING, which is 0 and indistinguishable from
       // a zero byte count; a later one, once mapped, copies into `outPtr`
       // and answers the byte count. Never blocks, because a blocking map
       // here would stall every other consumer of the shared device.
       host_gpu_service_readback: (ticket, slot, offset, outPtr, len) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         const key = ticket >>> 0;
         len = len >>> 0;
         const existing = svcReads.get(key);
         if (existing) {
-          if (existing.state === SVC_PENDING) return -1;
-          if (existing.state < 0) { svcDropRead(key, existing); return -3; }
+          if (existing.state === SVC_PENDING) return ANSWER.RETRY;
+          if (existing.state < 0) { svcDropRead(key, existing); return ANSWER.IO_FAILED; }
           // The window mapped is the one first asked for. A later call may
           // offer a different room, so never answer more than was mapped.
           len = Math.min(len, existing.len);
@@ -5467,7 +5492,7 @@ registerProcessor('pcm-ring', PcmRing);
           } catch (e) {
             console.error('[gpu.service] readback copy:', e.message);
             svcDropRead(key, existing);
-            return -3;
+            return ANSWER.IO_FAILED;
           }
           existing.staging.unmap();
           svcDropRead(key, existing);
@@ -5475,12 +5500,13 @@ registerProcessor('pcm-ring', PcmRing);
         }
         const b = svcBuffers.get(slot >>> 0);
         const t = svcTextures.get(slot >>> 0);
-        if ((!b && !t) || len === 0) return -3;
+        if (!b && !t) return ANSWER.BAD_HANDLE;
+        if (len === 0) return ANSWER.INVALID;
         if (t) {
           const rowBytes = t.width * 4;
           const total = rowBytes * t.height;
           const logicalOffset = Number(offset);
-          if (logicalOffset + len > total) return -3;
+          if (logicalOffset + len > total) return ANSWER.INVALID;
           const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
           const span = paddedRowBytes * t.height;
           const staging = d.createBuffer({
@@ -5502,9 +5528,9 @@ registerProcessor('pcm-ring', PcmRing);
             .then(() => { entry.state = SVC_DONE; })
             .catch((err) => {
               console.error('[gpu.service] texture readback map:', err.message);
-              entry.state = -3;
+              entry.state = ANSWER.IO_FAILED;
             });
-          return -1;
+          return ANSWER.RETRY;
         }
         // Copy offsets and sizes are 4-aligned in WebGPU; round the window out
         // and trim, so a byte-granular request still works.
@@ -5524,23 +5550,23 @@ registerProcessor('pcm-ring', PcmRing);
           .then(() => { entry.state = SVC_DONE; })
           .catch((err) => {
             console.error('[gpu.service] readback map:', err.message);
-            entry.state = -3;
+            entry.state = ANSWER.IO_FAILED;
           });
-        return -1;
+        return ANSWER.RETRY;
       },
 
       // Physical quiescence: the queue has drained, which is what a drain
       // must wait for. An empty channel proves nothing about a device.
       host_gpu_service_drain: (ticket) => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         const key = ticket >>> 0;
         if (svcTickets.has(key)) return svcTickets.get(key).state;
         const entry = { state: SVC_PENDING };
         svcTickets.set(key, entry);
         d.queue.onSubmittedWorkDone()
           .then(() => { entry.state = SVC_DONE; })
-          .catch(() => { entry.state = -3; });
+          .catch(() => { entry.state = ANSWER.IO_FAILED; });
         return SVC_PENDING;
       },
 
@@ -5550,7 +5576,7 @@ registerProcessor('pcm-ring', PcmRing);
       // releases everything made from it. The next `init` opens a successor.
       host_gpu_service_reset: () => {
         const d = gpuService.device;
-        if (!d) return -1;
+        if (!d) return ANSWER.NO_DEVICE;
         gpuService.retire(d, 'destroyed', 'Device was reset.');
         d.destroy();
         return 0;
@@ -5621,7 +5647,7 @@ registerProcessor('pcm-ring', PcmRing);
     // family (`open`), names one in its first argument (`use`), or names and
     // ends one (`close`, or `closeIf` when its own arguments say so). A
     // handle the caller does not hold is passed on as -1, which every family
-    // answers as "no such handle", so a module never reaches another
+    // answers BAD_HANDLE, no such handle, so a module never reaches another
     // module's handles or the kernel's fs handles. Releasing an owner ends
     // every handle it holds, through its family's release.
     const HANDLE_ROLES = {
@@ -5788,6 +5814,7 @@ registerProcessor('pcm-ring', PcmRing);
 
   window.fluxor = window.fluxor || {};
   window.fluxor.buildHostImports = buildHostImports;
+  window.fluxor.ANSWER = ANSWER;                               // the registry's statuses, for tests and pages
   window.fluxor.parseAssetBank = parseAssetBank;
   window.fluxor.createAudioScheduler = createAudioScheduler; // shared by the Worker bridge
   window.fluxor.installGamepadPoller = installGamepadPoller;

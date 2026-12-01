@@ -8,10 +8,10 @@
 //! and an offset in it; the kernel keeps the allocations. A handle's index
 //! (what this provider answers and is handed) is the allocation's slot, or
 //! [`APERTURE_BASE`] plus the aperture's index.
-//! Errors: a malformed request is `EINVAL`, a register or range outside what
-//! the op may reach is `EFAULT`, a handle naming none of the caller's
-//! allocations is `EBADF`, an exhausted DMA arena is `ENOMEM`, and an op the
-//! machine has no hardware for is `ENOSYS` (the semantics text is
+//! Errors: a malformed request is `INVALID`, a register or range outside what
+//! the op may reach is `BAD_ADDRESS`, a handle naming none of the caller's
+//! allocations is `BAD_HANDLE`, an exhausted DMA arena is `NO_MEMORY`, and an op the
+//! machine has no hardware for is `UNKNOWN_OP` (the semantics text is
 //! `crates/fluxor-abi/src/contracts/hal/metal_device.rs`).
 
 use crate::arch::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -19,7 +19,7 @@ use crate::arch::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use crate::abi::contracts::hal::metal_device as op;
 use crate::kernel::exec::scheduler::{self, ModuleId};
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno::{EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS};
+use crate::kernel::sys::answer::{BAD_ADDRESS, BAD_HANDLE, INVALID, NO_MEMORY, UNKNOWN_OP};
 use crate::kernel::sys::hal;
 
 /// Which DMA memory an allocation draws from.
@@ -125,7 +125,7 @@ static ALLOC: [Alloc; ALLOCS] = [const {
 }; ALLOCS];
 
 /// Carve an allocation for the calling module and record it: its handle, or
-/// `ENOMEM` when the arena or the table is full. The slot is claimed first,
+/// `NO_MEMORY` when the arena or the table is full. The slot is claimed first,
 /// so a full table never strands arena memory.
 fn allocate(
     ops: &MetalDeviceOps,
@@ -140,11 +140,11 @@ fn allocate(
                 .compare_exchange(FREE, FILLING, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         })
-        .ok_or(ENOMEM)?;
+        .ok_or(NO_MEMORY)?;
     let a = &ALLOC[slot];
     let Some(addr) = (ops.dma_alloc)(kind, size as usize, align) else {
         a.state.store(FREE, Ordering::Release);
-        return Err(ENOMEM);
+        return Err(NO_MEMORY);
     };
     a.addr.store(addr, Ordering::Relaxed);
     a.len.store(size, Ordering::Relaxed);
@@ -215,7 +215,7 @@ fn maintain(addr: u64, size: u32, m: Maint) {
 /// The `metal_device` provider.
 pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i32 {
     let Some(ops) = hal::metal_device() else {
-        return ENOSYS;
+        return UNKNOWN_OP;
     };
     let arg_len = arg.len();
     match opcode {
@@ -223,14 +223,14 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
         // aperture's index, which the kernel wraps in a handle.
         op::MMIO_OPEN => {
             if arg_len < op::mmio::OPEN_LEN {
-                return EINVAL;
+                return INVALID;
             }
             let index = arg[0];
             let Some((base, len)) = (ops.aperture)(index) else {
-                return crate::kernel::sys::errno::ENOENT;
+                return crate::kernel::sys::answer::NOT_FOUND;
             };
             let Ok(len) = u32::try_from(len) else {
-                return crate::kernel::sys::errno::ERANGE;
+                return crate::kernel::sys::answer::OVERFLOW;
             };
             put(arg, 0, 8, base);
             put(arg, 8, 4, u64::from(len));
@@ -239,20 +239,20 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
         // `handle` = an aperture, arg `[offset u32][value u32]`.
         op::MMIO_READ32 | op::MMIO_WRITE32 => {
             if arg_len < op::mmio::ARG_LEN {
-                return EINVAL;
+                return INVALID;
             }
             let Some(index) = handle
                 .checked_sub(APERTURE_BASE)
                 .and_then(|i| u8::try_from(i).ok())
             else {
-                return EBADF;
+                return BAD_HANDLE;
             };
             let Some((base, len)) = (ops.aperture)(index) else {
-                return EBADF;
+                return BAD_HANDLE;
             };
             let offset = le(arg, 0, 4);
             if offset & 3 != 0 || offset + 4 > len {
-                return EFAULT;
+                return BAD_ADDRESS;
             }
             let addr = base + offset;
             if opcode == op::MMIO_READ32 {
@@ -270,11 +270,11 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
         // is the allocation's handle.
         op::DMA_ALLOC_CONTIG | op::DMA_ALLOC_STREAMING => {
             if arg_len < 12 {
-                return EINVAL;
+                return INVALID;
             }
             let (size, align) = (le(arg, 0, 4) as u32, le(arg, 4, 4) as usize);
             if size == 0 || !align.is_power_of_two() || (align as u64) < LINE {
-                return EINVAL;
+                return INVALID;
             }
             let kind = if opcode == op::DMA_ALLOC_CONTIG {
                 DmaKind::Coherent
@@ -293,14 +293,14 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
         // `handle` = the allocation, arg `[offset u32][len u32]` within it.
         op::CACHE_FLUSH_RANGE | op::DMA_FLUSH | op::DMA_INVALIDATE => {
             if arg_len < 8 {
-                return EINVAL;
+                return INVALID;
             }
             let Some((base, total)) = allocation(handle) else {
-                return EBADF;
+                return BAD_HANDLE;
             };
             let (offset, len) = (le(arg, 0, 4) as u32, le(arg, 4, 4) as u32);
             if offset.checked_add(len).is_none_or(|end| end > total) {
-                return EFAULT;
+                return BAD_ADDRESS;
             }
             let addr = base + u64::from(offset);
             let m = match opcode {
@@ -308,7 +308,7 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
                 op::DMA_FLUSH => Maint::Clean,
                 _ => {
                     if addr % LINE != 0 || u64::from(len) % LINE != 0 {
-                        return EINVAL;
+                        return INVALID;
                     }
                     Maint::Invalidate
                 }
@@ -318,13 +318,13 @@ pub fn dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -
         }
         op::PCIE_RESCAN => match ops.pci {
             Some(pci) => (pci.rescan)(),
-            None => ENOSYS,
+            None => UNKNOWN_OP,
         },
         op::PCIE_CFG_READ32 | op::PCIE_CFG_WRITE32 => match ops.pci {
             Some(pci) if opcode == op::PCIE_CFG_READ32 => (pci.cfg_read32)(arg),
             Some(pci) => (pci.cfg_write32)(arg),
-            None => ENOSYS,
+            None => UNKNOWN_OP,
         },
-        _ => ENOSYS,
+        _ => UNKNOWN_OP,
     }
 }

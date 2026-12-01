@@ -6,14 +6,14 @@
 // copies the bytes to send when the transfer starts and hands the bytes
 // received back when it is polled, so no caller memory is held between
 // calls. One transfer per handle is in flight at a time; a start while one
-// runs is refused with `EBUSY`.
+// runs is refused with `BUSY`.
 
 pub use super::super::super::registry::i2c::CLAIM;
 pub use super::super::super::registry::i2c::CLOSE;
 /// Open a device on a bus. arg in = [`open`].
 pub use super::super::super::registry::i2c::OPEN;
 /// The transfer in flight on the handle. No `arg`; `data` out receives the
-/// bytes read (up to its length). Returns `EAGAIN` while the transfer runs;
+/// bytes read (up to its length). Returns `RETRY` while the transfer runs;
 /// once it is done, the bytes it moved (read for `READ` and `WRITE_READ`,
 /// written for `WRITE`) or its error, once; 0 when nothing is in flight.
 pub use super::super::super::registry::i2c::POLL;

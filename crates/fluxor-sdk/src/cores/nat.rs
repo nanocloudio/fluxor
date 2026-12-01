@@ -648,6 +648,24 @@ pub struct Nat64Addrs<A> {
     pub inner_dst: A,
 }
 
+/// The IPv6 header fields one level of a v4→v6 translation writes.
+#[derive(Clone, Copy)]
+pub struct NatV6Header<'a> {
+    pub src: &'a [u8; 16],
+    pub dst: &'a [u8; 16],
+    pub hop: u8,
+}
+
+/// The IPv4 header fields one level of a v6→v4 translation writes.
+#[derive(Clone, Copy)]
+pub struct NatV4Header {
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+    pub ttl: u8,
+    /// The Identification to write.
+    pub ident: u16,
+}
+
 /// IPv6 pseudo-header words of a transport checksum, minus length and
 /// next header (which match the IPv4 pseudo header's contribution).
 pub fn v6_addr_words(src: &[u8; 16], dst: &[u8; 16]) -> [u16; 16] {
@@ -705,38 +723,28 @@ pub fn nat64_v4_to_v6(
         return Err(NatWhy::Ttl);
     }
     let l4 = &p[v.ihl..v.total];
-    let n = v4_to_v6_inner(
-        p,
-        l4,
-        out,
-        &addrs.src,
-        &addrs.dst,
-        p[8] - 1,
-        Some(addrs),
-        udp_zero,
-        mtu,
-    )?;
+    let head = NatV6Header {
+        src: &addrs.src,
+        dst: &addrs.dst,
+        hop: p[8] - 1,
+    };
+    let n = v4_to_v6_inner(p, l4, out, head, Some(addrs), udp_zero, mtu)?;
     Ok(n)
 }
 
 /// One level of v4→v6: the outer packet (`inner_addrs` set) or a quoted one
 /// (`None`, its transport possibly truncated and its checksums adjusted
 /// only, never recomputed).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one level of a translation takes the packet, its output and the addresses and policy that level writes"
-)]
 pub fn v4_to_v6_inner(
     hdr: &[u8],
     l4: &[u8],
     out: &mut [u8],
-    src: &[u8; 16],
-    dst: &[u8; 16],
-    hop: u8,
+    head: NatV6Header<'_>,
     outer: Option<&Nat64Addrs<[u8; 16]>>,
     udp_zero: NatUdpZero,
     mtu: &NatMtu,
 ) -> Result<usize, NatWhy> {
+    let NatV6Header { src, dst, hop } = head;
     let proto = hdr[9];
     let next = if proto == NAT_PROTO_ICMP {
         NAT_PROTO_ICMPV6
@@ -850,13 +858,16 @@ pub fn v4_to_v6_inner(
                 // The whole error stays within the IPv6 minimum MTU.
                 let room = (max_out - NAT_V6_HDR - 8).min(NAT_V6_MIN_MTU - NAT_V6_HDR - 8);
                 let mut qbuf = [0u8; NAT_V6_MIN_MTU];
+                let qhead = NatV6Header {
+                    src: &o.inner_src,
+                    dst: &o.inner_dst,
+                    hop: qhop,
+                };
                 let qn = v4_to_v6_inner(
                     q,
                     &q[NAT_V4_HDR..qv],
                     &mut qbuf[..room],
-                    &o.inner_src,
-                    &o.inner_dst,
-                    qhop,
+                    qhead,
                     None,
                     udp_zero,
                     mtu,
@@ -947,14 +958,17 @@ pub fn nat64_v6_to_v4(
     if p[7] <= 1 {
         return Err(NatWhy::Ttl);
     }
+    let head = NatV4Header {
+        src: addrs.src,
+        dst: addrs.dst,
+        ttl: p[7] - 1,
+        ident,
+    };
     v6_to_v4_inner(
         p,
         &p[NAT_V6_HDR..NAT_V6_HDR + plen],
         out,
-        addrs.src,
-        addrs.dst,
-        p[7] - 1,
-        ident,
+        head,
         Some(addrs),
         mtu,
     )
@@ -970,21 +984,20 @@ pub fn v6_next_ok(next: u8) -> Result<u8, NatWhy> {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one level of a translation takes the packet, its output and the addresses and policy that level writes"
-)]
 pub fn v6_to_v4_inner(
     hdr: &[u8],
     l4: &[u8],
     out: &mut [u8],
-    src: [u8; 4],
-    dst: [u8; 4],
-    ttl: u8,
-    ident: u16,
+    head: NatV4Header,
     outer: Option<&Nat64Addrs<[u8; 4]>>,
     mtu: &NatMtu,
 ) -> Result<usize, NatWhy> {
+    let NatV4Header {
+        src,
+        dst,
+        ttl,
+        ident,
+    } = head;
     let proto = v6_next_ok(hdr[6])?;
     let max_out = if outer.is_some() {
         out.len()
@@ -1053,17 +1066,14 @@ pub fn v6_to_v4_inner(
                     // The whole error stays within RFC 1812's 576 bytes.
                     let room = (body_cap - 8).min(NAT_V4_ICMP_ERR_MAX - NAT_V4_HDR - 8);
                     let mut qbuf = [0u8; NAT_V4_ICMP_ERR_MAX];
-                    let qn = v6_to_v4_inner(
-                        q,
-                        &q[NAT_V6_HDR..],
-                        &mut qbuf[..room],
-                        o.inner_src,
-                        o.inner_dst,
-                        q[7],
-                        0,
-                        None,
-                        mtu,
-                    )?;
+                    let qhead = NatV4Header {
+                        src: o.inner_src,
+                        dst: o.inner_dst,
+                        ttl: q[7],
+                        ident: 0,
+                    };
+                    let qn =
+                        v6_to_v4_inner(q, &q[NAT_V6_HDR..], &mut qbuf[..room], qhead, None, mtu)?;
                     body[8..8 + qn].copy_from_slice(&qbuf[..qn]);
                     8 + qn
                 } else {

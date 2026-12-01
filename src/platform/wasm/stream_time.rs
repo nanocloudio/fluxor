@@ -1,7 +1,7 @@
 //! wasm StreamTime provider — exposes the browser audio sink's played-frame
 //! clock so `provider_query(-1, STREAM_TIME)` answers on wasm exactly as the
-//! Linux and RP2350 audio sinks do (on Linux the playback provider serves
-//! `stream_clock` through its host lane).
+//! process-host and RP2350 audio sinks do (on a process host the playback
+//! provider serves `stream_clock` through its host lane).
 //!
 //! The audio clock lives in JavaScript (`createAudioScheduler` / the `pcm-ring`
 //! AudioWorklet in `host_shims.js`); the `host_stream_time` import fills the
@@ -17,7 +17,7 @@
 //! `consumed * fps / (rate >> 16)`. `t0_micros` is 0 until audio starts
 //! running.
 
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 /// PIO-side `STREAM_TIME` opcode that the `kernel::STREAM_TIME` syscall
 /// delegates to (`src/kernel/syscalls.rs`).
@@ -32,7 +32,7 @@ extern "C" {
 }
 
 /// HAL_PIO dispatch: answer `STREAM_TIME` (handle=-1 → the single wasm audio
-/// stream) with the audio sink's clock. Shape mirrors `linux_stream_time_dispatch`.
+/// stream) with the audio sink's clock.
 fn wasm_stream_time_dispatch(
     handle: i32,
     opcode: u32,
@@ -40,14 +40,14 @@ fn wasm_stream_time_dispatch(
     _data: crate::kernel::module::user_span::UserSpan<'_>,
 ) -> i32 {
     if opcode != STREAM_CLOCK_QUERY {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     if handle >= 0 {
         // Only the "first active stream" (handle=-1) form is meaningful on wasm.
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let Some(out) = arg.get_mut(..24) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // The host writes the full 24-byte StreamTime; a 0 return just means the
     // audio clock has not started yet (snapshot is zeros → the guest cold-starts).

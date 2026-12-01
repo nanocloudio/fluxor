@@ -11,14 +11,6 @@
 //! restores the original — handy for a loopback sanity check).
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -77,10 +69,10 @@ pub extern "C" fn module_new(
     // Runs gated like `module_step`: `dev_log` below is a gateway call.
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<IsoTransformState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut IsoTransformState);
         s.syscalls = syscalls as *const SyscallTable;
@@ -102,7 +94,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let s = &mut *(state as *mut IsoTransformState);
         let sys = &*s.syscalls;
         if s.in_chan < 0 || s.out_chan < 0 {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // --- Phase 1: flush any pending transformed output FIRST. ----------
@@ -111,11 +103,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // returns fewer bytes than offered, possibly 0). The unwritten tail
         // lives in `out_buf[out_head..out_len]`; drain it before touching the
         // input so no transformed byte is ever dropped. A write returns the
-        // bytes actually written (>=0) or a negative errno.
+        // bytes actually written (>=0) or a negative answer.
         if s.out_head < s.out_len {
             let pending = s.out_len - s.out_head;
             let w = (sys.channel_write)(s.out_chan, s.out_buf.as_ptr().add(s.out_head), pending);
-            if w == E_AGAIN {
+            if w == answer::RETRY {
                 // Downstream FIFO full — backpressure, not an error. Hold the
                 // pending tail staged and retry next tick (consume no input).
                 return StepReturn::Continue;
@@ -137,11 +129,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // --- Phase 2: read new input only once output is fully drained. -----
 
         // Read at most what the staging buffer holds, so every byte read can
-        // be transformed and staged. 0 (and EAGAIN) = nothing this tick; any
+        // be transformed and staged. 0 (and RETRY) = nothing this tick; any
         // other negative — a refused handle or buffer — is a genuine fault
         // and propagates.
         let n = (sys.channel_read)(s.in_chan, s.out_buf.as_mut_ptr(), BUF_LEN);
-        if n == 0 || n == E_AGAIN {
+        if n == 0 || n == answer::RETRY {
             return StepReturn::Continue; // nothing to read right now → Continue
         }
         if n < 0 {
@@ -158,9 +150,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // Attempt the first write now; whatever the downstream cannot accept
         // stays staged and is retried in Phase 1 on subsequent ticks. The
-        // write returns bytes written (0 under full backpressure) or <0 errno.
+        // write returns bytes written (0 under full backpressure) or <0 answer.
         let w = (sys.channel_write)(s.out_chan, s.out_buf.as_ptr(), s.out_len);
-        if w == E_AGAIN {
+        if w == answer::RETRY {
             // Downstream FIFO full — keep the freshly-staged result
             // (out_head=0, out_len=n) and retry in Phase 1 next tick.
             return StepReturn::Continue;

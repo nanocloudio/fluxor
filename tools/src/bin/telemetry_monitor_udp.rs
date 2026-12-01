@@ -23,12 +23,11 @@
 
 #![allow(
     unsafe_code,
-    reason = "rig backend wraps signal handler installation via libc"
+    reason = "the monitor stops on SIGTERM or SIGINT through a handler `libc::signal` installs, which std does not wrap"
 )]
 #![allow(
-    clippy::print_stdout,
     clippy::print_stderr,
-    reason = "rig backend streams NDJSON to stdout and diagnostics to stderr; both are part of the protocol"
+    reason = "the monitor reports a bad invocation and the socket it bound on stderr; stdout is the record stream the rig parses"
 )]
 
 use std::io::{self, Read, Write};

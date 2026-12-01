@@ -6,13 +6,13 @@
 //! legend.
 //!
 //! The browser runs this same algorithm in JS (`browser_overlay_runtime.js`);
-//! this module is how Linux-display and bare-metal-panel surfaces get an
+//! this module is how host-display and bare-metal-panel surfaces get an
 //! adaptive layout without a host. It can't parse a config's `presentation.shell`,
 //! so the tooling serializes each control's intent into the `intents` blob param
 //! (encoder: `presentation_resolver::encode_intents`); the surface's non-traits
 //! policy (chrome region, button count, plane capacities) comes from params too.
-//! The resolve + encode logic mirrors the host reference exactly (drift-guarded
-//! by tools/tests/presentation_resolver_module_drift.rs).
+//! The resolve + encode logic mirrors the host reference exactly, and is held
+//! equal to it.
 //!
 //! Ports:
 //!   in  `traits`  — input::surface_traits MSG_TRAITS (24-byte records)
@@ -22,14 +22,6 @@
 //! chrome_region (bare-metal default: no host chrome).
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -425,7 +417,6 @@ pub extern "C" fn module_init(_syscalls: *const c_void) {}
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
 #[no_mangle]
 #[link_section = ".text.module_new"]
-#[allow(clippy::too_many_arguments, reason = "fixed module_new ABI signature")]
 pub unsafe extern "C" fn module_new(
     _in_chan: i32,
     _out_chan: i32,
@@ -438,10 +429,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
@@ -482,11 +473,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let sys = &*s.syscalls;
 
@@ -555,7 +546,7 @@ fn resolve_and_stage(s: &mut State) {
 /// to send), false if the channel was full (retry next step).
 ///
 /// `channel_write` on a FIFO is all-or-nothing (channel.rs): it returns `out_len`
-/// (the whole record landed) or a non-positive code (EAGAIN — NOTHING written),
+/// (the whole record landed) or a non-positive code (RETRY — NOTHING written),
 /// never a partial count. So retrying the full record after a non-positive
 /// return cannot duplicate a prefix: there is no prefix in the ring. We treat
 /// ONLY an exact `out_len` as success; anything else keeps the record pending.
@@ -569,7 +560,7 @@ fn try_emit(s: &mut State, sys: &SyscallTable) -> bool {
         s.pending = false;
         true
     } else {
-        false // EAGAIN (nothing written) — keep pending, retry whole record
+        false // RETRY (nothing written) — keep pending, retry whole record
     }
 }
 

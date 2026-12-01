@@ -22,7 +22,7 @@ struct State {
     width: u16,
     height: u16,
     length: u32,
-    /// The job, once asked; -1 before; a negative errno when refused.
+    /// The job, once asked; -1 before; a negative answer when refused.
     job: i32,
     asked: bool,
     done: bool,
@@ -84,13 +84,12 @@ fn log_num(sys: &SyscallTable, label: &[u8], v: i64, tail: Option<u8>) {
         at += 1;
     }
     if let Some(b) = tail {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         for &c in b" first=" {
             line[at] = c;
             at += 1;
         }
-        line[at] = HEX[(b >> 4) as usize];
-        line[at + 1] = HEX[(b & 0xF) as usize];
+        line[at] = hex::digit(b >> 4);
+        line[at + 1] = hex::digit(b & 0xF);
         at += 2;
     }
     // SAFETY: `at` readable bytes of `line`.
@@ -118,7 +117,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+        return abi::answer::INVALID;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -171,7 +170,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     0,
                 )
             },
-            None => abi::registry::errno::EINVAL,
+            None => abi::registry::answer::INVALID,
         };
         log_num(sys, b"[decode_probe] decode=", rc as i64, None);
         s.job = rc;
@@ -192,7 +191,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             buf.len(),
         )
     };
-    if n == abi::registry::errno::EAGAIN {
+    if n == abi::registry::answer::RETRY {
         return StepReturn::Continue;
     }
     log_num(

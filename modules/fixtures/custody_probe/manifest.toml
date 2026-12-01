@@ -1,15 +1,15 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 
 # Does a graph reach a host provider's contract? Calls `key_custody` the way
 # the key vault does — through `provider_call`, repeating each call while it
-# answers EAGAIN — against whatever serves the contract in the graph
+# answers RETRY — against whatever serves the contract in the graph
 # (the host-provider module of a PKCS#11 token):
 # GENERATE an unnamed P-256 key, SIGN a fixed digest, read its PUBLIC half,
 # DESTROY it, and report once:
 #
-#   [custody_probe] ok waits=<EAGAIN answers> pub=<65 bytes, hex> sig=<64 bytes, hex>
-#   [custody_probe] FAIL op=<op> rc=-<errno>
+#   [custody_probe] ok waits=<RETRY answers> pub=<65 bytes, hex> sig=<64 bytes, hex>
+#   [custody_probe] FAIL op=<op> rc=-<answer>
 #
 # The digest is bytes 1, 8, 15, … (`7 i + 1`, i = 0..32); the test verifies
 # the signature under the reported public half.

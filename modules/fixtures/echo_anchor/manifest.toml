@@ -1,12 +1,12 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "bcm2712", "linux"]
+hardware_targets = ["rp2350", "bcm2712", "process"]
 
 # Continuity role (capability_surface.md §Continuity Role): this module
 # owns the client-visible transport attachment. Consumed by the
 # `continuity` config block validator (class edge_anchored).
 capabilities = ["transport.anchor.stream"]
 
-# The stream surface (net_proto) channel from the IP module / linux_net.
+# The stream surface (net_proto) channel from the IP module / host net provider.
 [[ports]]
 name = "net_in"
 direction = "input"
@@ -28,7 +28,7 @@ index = 2
 direction = "input"
 content_type = "OctetStream"
 
-# The stream surface (net_proto) commands to the IP module / linux_net.
+# The stream surface (net_proto) commands to the IP module / host net provider.
 [[ports]]
 name = "net_out"
 direction = "output"

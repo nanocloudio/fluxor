@@ -80,15 +80,6 @@ impl<'a> UserSpan<'a> {
             (self.ptr.as_ptr(), self.len)
         }
     }
-
-    /// Re-borrow for a nested call, leaving this span usable after it.
-    pub fn reborrow(&mut self) -> UserSpan<'_> {
-        UserSpan {
-            ptr: self.ptr,
-            len: self.len,
-            _call: PhantomData,
-        }
-    }
 }
 
 /// The span's bytes, to write.

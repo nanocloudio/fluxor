@@ -36,8 +36,8 @@
 //! `workload.json`, and every consumer re-hashes the files it reads and
 //! refuses a mismatch.
 //!
-//! Only `linux` implementations are emitted; other implementations are
-//! skipped with a notice.
+//! Only implementations for a process host (`[kernel] process`) are
+//! emitted; other implementations are skipped with a notice.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -361,20 +361,21 @@ pub fn emit_package(
     let mut emitted_targets: Vec<(String, PathBuf)> = Vec::new();
     let mut package_bytes: Vec<(String, Vec<u8>)> = Vec::new();
     let mut package_own: Vec<String> = Vec::new();
-    let linux = crate::target::load_target("linux", &project_root)?;
+    let mut abi: Option<String> = None;
 
     // graph.yaml: the graph file as written, its includes expanded — its
     // bytes are the digest the agent verifies at commit. For a graph with
     // params it is the template; a run renders it. Everything below reads
     // the expanded graph, so the module references, the state sum and the
-    // build all see the modules the includes contribute. Only linux
-    // implementations are emitted; the others are named, not silently
-    // dropped.
+    // build all see the modules the includes contribute. Only a process
+    // host's implementations are emitted; the others are named, not
+    // silently dropped.
     let mut graphs = Vec::new();
     for imp in &src.implementations {
-        if imp.target != "linux" {
+        let host = crate::target::load_target(&imp.target, &project_root)?;
+        if !host.is_process() {
             println!(
-                "  skipping [[implementation]] target '{}' (emits linux only)",
+                "  skipping [[implementation]] target '{}' (emits a process host's only)",
                 imp.target
             );
             continue;
@@ -383,18 +384,18 @@ pub fn emit_package(
         let written = std::fs::read_to_string(&graph_path)
             .map_err(|e| Error::Config(format!("read graph {}: {e}", graph_path.display())))?;
         let (template, declared) = package_graph(&graph_path, written, &project_root)?;
-        graphs.push((imp, graph_path, template, declared));
+        graphs.push((imp, host, graph_path, template, declared));
     }
     let identity = fluxor_tools::packaging::PackageSource {
         name: src.workload.name.clone(),
         role: src.workload.role.clone(),
         implementations: Vec::new(),
     };
-    let declared: Vec<_> = graphs.iter().map(|(_, _, _, d)| d.clone()).collect();
+    let declared: Vec<_> = graphs.iter().map(|(_, _, _, _, d)| d.clone()).collect();
     let params = fluxor_tools::packaging::package_params(&identity, &declared)
         .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
 
-    for (imp, graph_path, template, _) in graphs {
+    for (imp, host, graph_path, template, _) in graphs {
         let graph_bytes = template.clone().into_bytes();
         let facts = graph_facts(&template)
             .map_err(|e| Error::Config(format!("{}: {e}", graph_path.display())))?;
@@ -410,7 +411,7 @@ pub fn emit_package(
             &serde_json::to_value(params::parse_graph(&template).map_err(Error::Config)?.doc)
                 .map_err(|e| Error::Config(e.to_string()))?,
             &graph_path,
-            Some(&linux),
+            Some(&host),
             module_root,
         )?;
 
@@ -561,8 +562,8 @@ pub fn emit_package(
 
         implementations.push(Implementation {
             target: Target {
-                family: "linux".into(),
-                architecture: "aarch64".into(),
+                family: host.family.clone(),
+                architecture: host.module_abi().to_string(),
                 fluxor_abi: 1,
             },
             graph: DigestRef {
@@ -579,12 +580,13 @@ pub fn emit_package(
                 health: BTreeMap::new(), // filled below (shared contract names)
             },
         });
+        abi.get_or_insert_with(|| host.module_abi().to_string());
         emitted_targets.push((imp.target.clone(), target_dir));
     }
 
     if implementations.is_empty() {
         return Err(Error::Config(
-            "no implementation emitted (only target 'linux' is supported)".into(),
+            "no implementation emitted (only a process host's targets are supported)".into(),
         ));
     }
     // Health: contract signal names are workload-scoped; bindings default to
@@ -673,7 +675,7 @@ pub fn emit_package(
         root: package_root,
         modules: package_bytes,
         own: package_own,
-        abi: linux.module_abi().to_string(),
+        abi: abi.unwrap_or_default(),
     })
 }
 
@@ -821,14 +823,15 @@ pub fn package_by_name(name: &str) -> Result<PathBuf> {
     )))
 }
 
-/// Read a source manifest's parameter schema — its linux graphs' `params:`
+/// Read a source manifest's parameter schema — its process host graphs' `params:`
 /// — without building anything, so a run's values are refused before the
 /// emit that precedes it.
 fn source_params(path: &Path) -> Result<(String, BTreeMap<String, ParamSpec>)> {
     let src = fluxor_tools::packaging::read_package(path).map_err(Error::Config)?;
     let mut declared = Vec::new();
     for (target, graph) in &src.implementations {
-        if target != "linux" {
+        let project_root = crate::project::root_for_config(path);
+        if !crate::target::load_target(target, &project_root).is_ok_and(|t| t.is_process()) {
             continue;
         }
         let text = std::fs::read_to_string(graph)
@@ -962,15 +965,9 @@ fn write_identity_image(
 /// (`fmod::table`), by type-name hash.
 fn image_schemas(table: &[u8]) -> std::collections::HashMap<u32, crate::schema::ParamSchema> {
     use fluxor_abi::wire::fmod::{header, table as t};
-    let u32_at = |b: &[u8], at: usize| {
-        b.get(at..at + 4)
-            .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-    };
+    use fluxor_abi::wire::le::{u16_at, u32_at};
     let mut out = std::collections::HashMap::new();
-    let Some(count) = table
-        .get(t::MODULE_COUNT..t::MODULE_COUNT + 2)
-        .map(|v| u16::from_le_bytes([v[0], v[1]]) as usize)
-    else {
+    let Some(count) = u16_at(table, t::MODULE_COUNT).map(usize::from) else {
         return out;
     };
     for i in 0..count {
@@ -1142,7 +1139,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Launch a package's linux implementation. `installed` is what an applet
+/// Launch a package's implementation for this machine's process host. `installed` is what an applet
 /// was installed with: the runtime it runs and the project whose signing
 /// key, target definition and Fluxor catalog its image is composed with;
 /// without it, the package's own project and its staged runtime. `applet`
@@ -1168,7 +1165,6 @@ fn launch_package(
     params: &RunParams,
     verbose: bool,
 ) -> Result<()> {
-    use fluxor_tools::workload::select_implementation;
     let Operator { ca, identity } = operator;
 
     // A source manifest builds first; running is then resolving the fresh
@@ -1188,17 +1184,13 @@ fn launch_package(
     let manifest_dir = if dir.join("workload.json").is_file() {
         dir.clone()
     } else {
-        dir.join("linux")
+        dir.join(crate::target::build_host()?.name)
     };
     let manifest_text = std::fs::read_to_string(manifest_dir.join("workload.json"))
         .map_err(|e| Error::Config(format!("{}: workload.json: {e}", dir.display())))?;
     let manifest = load_manifest(&manifest_text)?;
-    let imp = select_implementation(&manifest, "linux", "aarch64", 1).ok_or_else(|| {
-        Error::Config(format!(
-            "workload package '{}' has no linux/aarch64/abi-1 implementation to run",
-            manifest.name
-        ))
-    })?;
+    let imp = fluxor_tools::workload::select_for_build_host(&manifest)
+        .map_err(|e| Error::Config(format!("{e} to run")))?;
     let values = params.resolve(&manifest.name, &manifest.params)?;
 
     // The target subdir: the dir itself when it carries the graph (a flat
@@ -1236,7 +1228,7 @@ fn launch_package(
     // against whatever binary the current directory resolves to would
     // substitute a different ABI, and the mismatch would surface as a
     // module refusing to load rather than as the missing binary.
-    let linux_bin = match runtime {
+    let runtime_bin = match runtime {
         Some(r) if r.exists() => r.to_path_buf(),
         Some(r) => {
             return Err(Error::Config(format!(
@@ -1246,12 +1238,12 @@ fn launch_package(
                 r.display()
             )));
         }
-        None => crate::project::linux_runtime(&project_root),
+        None => crate::project::build_host_runtime(&project_root)?,
     };
-    if !linux_bin.exists() {
+    if !runtime_bin.exists() {
         return Err(Error::Config(format!(
-            "Linux binary not found at {}. Run 'make build' first.",
-            linux_bin.display()
+            "runtime binary not found at {}. Run 'make build' first.",
+            runtime_bin.display()
         )));
     }
 
@@ -1305,7 +1297,7 @@ fn launch_package(
     let graph = scratch.dir.join("graph.yaml");
     let r = crate::module_resolver::ModuleResolver::for_package(
         &project_root,
-        &crate::target::load_target("linux", &project_root)?,
+        &crate::target::load_target(crate::target::build_host()?.name, &project_root)?,
         &module_root,
     )?;
     let mut exec_grant = Vec::new();
@@ -1340,7 +1332,7 @@ fn launch_package(
             graph: &graph,
             output: &image,
             package_modules: &module_root,
-            runtime: &linux_bin,
+            runtime: &runtime_bin,
             applet: is_applet.then_some(manifest.name.as_str()),
             project_root: &project_root,
             log: &scratch.dir.join("compose.log"),
@@ -1384,11 +1376,11 @@ fn launch_package(
             manifest.name,
             manifest.version,
             imp.target.family,
-            linux_bin.display(),
+            runtime_bin.display(),
             image.display()
         );
     }
-    let mut cmd = std::process::Command::new(&linux_bin);
+    let mut cmd = std::process::Command::new(&runtime_bin);
     cmd.arg("--image").arg(&image);
     // The host commands the package declares, and only those: a package
     // that declares none runs none.
@@ -1678,10 +1670,10 @@ pub fn install_applet(
     if let Err(e) = crate::store_sync::ensure_synced(&project_root) {
         eprintln!("warning: could not sync the pinned artifacts before install: {e}");
     }
-    let runtime = crate::project::linux_runtime(&project_root);
-    let runtime = runtime
-        .exists()
-        .then(|| runtime.canonicalize().unwrap_or(runtime));
+    let runtime = crate::project::build_host_runtime(&project_root)
+        .ok()
+        .filter(|r| r.exists())
+        .map(|r| r.canonicalize().unwrap_or(r));
     let mut reg = load_registry()?;
     reg.insert(
         applet.clone(),
@@ -1897,8 +1889,8 @@ version = "1.0.0"
 role = "service"
 
 [[implementation]]
-target = "linux"
-graph = "linux.yaml"
+target = "$HOST"
+graph = "$HOST.yaml"
 
 [[export]]
 name = "dns"
@@ -1911,13 +1903,21 @@ state_bytes = 131072
 buffer_bytes = 32768
 "#;
 
+    /// [`MANIFEST`] naming the fixture process host.
+    fn test_manifest() -> String {
+        crate::test_host::sub(MANIFEST)
+    }
+
     #[test]
     fn source_manifest_parses_thin_fields_only() {
-        let m = parse_source_manifest(MANIFEST).unwrap();
+        let m = parse_source_manifest(&test_manifest()).unwrap();
         assert_eq!(m.workload.name, "dns");
         assert_eq!(m.workload.role, "service");
         assert_eq!(m.implementations.len(), 1);
-        assert_eq!(m.implementations[0].graph, "linux.yaml");
+        assert_eq!(
+            m.implementations[0].graph,
+            crate::test_host::sub("$HOST.yaml")
+        );
         assert_eq!(m.exports[0].port, 15353);
         assert_eq!(m.exports[0].binding, "dns.net_out");
         assert_eq!(m.resources.state_bytes, Some(131072));
@@ -1927,15 +1927,18 @@ buffer_bytes = 32768
     fn role_is_service_or_cli_and_kind_is_not_accepted() {
         // `role`, not `kind` — `kind` means scenario in fluxor — and the
         // only accepted roles are `service` and `cli`.
-        let bad = MANIFEST.replace("role = \"service\"", "role = \"daemon\"");
+        let bad = test_manifest().replace("role = \"service\"", "role = \"daemon\"");
         assert!(parse_source_manifest(&bad).is_err());
-        let cli = MANIFEST.replace("role = \"service\"", "role = \"cli\"");
+        let cli = test_manifest().replace("role = \"service\"", "role = \"cli\"");
         assert_eq!(parse_source_manifest(&cli).unwrap().workload.role, "cli");
     }
 
     #[test]
     fn params_belong_to_the_graph_not_the_manifest() {
-        let svc = format!("{MANIFEST}\n[params.port]\ntype = \"integer\"\ndefault = 15353\n");
+        let svc = format!(
+            "{}\n[params.port]\ntype = \"integer\"\ndefault = 15353\n",
+            test_manifest()
+        );
         let e = parse_source_manifest(&svc).err().unwrap().to_string();
         assert!(e.contains("`[params]` belongs to the graph"), "{e}");
     }
@@ -1943,11 +1946,12 @@ buffer_bytes = 32768
     #[test]
     fn host_commands_are_declared_by_bare_name_once() {
         let m = parse_source_manifest(&format!(
-            "{MANIFEST}\n[host_process]\nallow = [\"find\", \"git\"]\n"
+            "{}\n[host_process]\nallow = [\"find\", \"git\"]\n",
+            test_manifest()
         ))
         .unwrap();
         assert_eq!(m.host_process.allow, ["find", "git"]);
-        assert!(parse_source_manifest(MANIFEST)
+        assert!(parse_source_manifest(&test_manifest())
             .unwrap()
             .host_process
             .allow
@@ -1959,14 +1963,17 @@ buffer_bytes = 32768
             ("[\"\"]", "is not a command name"),
             ("[\"git\", \"git\"]", "named twice"),
         ] {
-            let e =
-                parse_source_manifest(&format!("{MANIFEST}\n[host_process]\nallow = {allow}\n"))
-                    .err()
-                    .unwrap_or_else(|| panic!("allow = {allow} is refused"));
+            let e = parse_source_manifest(&format!(
+                "{}\n[host_process]\nallow = {allow}\n",
+                test_manifest()
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("allow = {allow} is refused"));
             assert!(e.to_string().contains(want), "allow = {allow}: {e}");
         }
         let e = parse_source_manifest(&format!(
-            "{MANIFEST}\n[host_process]\nallow = []\nroot = \"/srv\"\n"
+            "{}\n[host_process]\nallow = []\nroot = \"/srv\"\n",
+            test_manifest()
         ))
         .err()
         .unwrap();
@@ -1989,7 +1996,7 @@ buffer_bytes = 32768
         let source = tmp.path().join("source");
         std::fs::create_dir(&source).unwrap();
         let manifest = source.join("workload.toml");
-        std::fs::write(&manifest, MANIFEST).unwrap();
+        std::fs::write(&manifest, test_manifest()).unwrap();
         assert_eq!(package_at(&manifest), Some(manifest.clone()));
         assert_eq!(package_at(&source), Some(manifest));
 
@@ -2011,9 +2018,9 @@ buffer_bytes = 32768
 
     #[test]
     fn graph_facts_carry_every_module_entry() {
-        let f = graph_facts(
-            "target: linux\nmodules:\n  - name: cli_in\n  - name: tool\n  - name: cli_out\n",
-        )
+        let f = graph_facts(&crate::test_host::sub(
+            "target: $HOST\nmodules:\n  - name: cli_in\n  - name: tool\n  - name: cli_out\n",
+        ))
         .unwrap();
         assert_eq!(f.modules, 3);
         assert_eq!(f.first_module.as_deref(), Some("cli_in"));
@@ -2038,11 +2045,11 @@ buffer_bytes = 32768
             ("name = \"dns\"", "name = \"..\"", "not a workload name"),
             ("name = \"dns\"", "name = \"\"", "not a workload name"),
         ] {
-            let text = MANIFEST.replacen(from, to, 1);
+            let text = test_manifest().replacen(from, to, 1);
             let e = parse_source_manifest(&text).err().unwrap().to_string();
             assert!(e.contains(want), "{to}: {e}");
         }
-        assert!(parse_source_manifest(&MANIFEST.replacen(
+        assert!(parse_source_manifest(&test_manifest().replacen(
             "name = \"dns\"",
             "name = \"dns-2_a.b\"",
             1
@@ -2053,10 +2060,10 @@ buffer_bytes = 32768
     #[test]
     fn graph_facts_count_own_modules_and_wiring_only() {
         let f = graph_facts(
-            "target: linux\nplatform:\n  net: {}\nmodules:\n  - name: dns\n    port: 15353\nwiring:\n  - from: linux_net.net_out\n    to: dns.net_in\n  - from: dns.net_out\n    to: linux_net.net_in\n",
+            &crate::test_host::sub("target: $HOST\nplatform:\n  net: {}\nmodules:\n  - name: dns\n    port: 15353\nwiring:\n  - from: $NET.net_out\n    to: dns.net_in\n  - from: dns.net_out\n    to: $NET.net_in\n"),
         )
         .unwrap();
-        // The platform stack's linux_net is substrate, not footprint.
+        // The platform stack's net module is substrate, not footprint.
         assert_eq!(f.modules, 1);
         assert_eq!(f.entries.len(), 1);
         assert_eq!(f.edges, 2);
@@ -2064,15 +2071,17 @@ buffer_bytes = 32768
 
     #[test]
     fn graph_facts_refuse_a_graph_whose_includes_are_not_expanded() {
-        let e = graph_facts("target: linux\ninclude:\n  - stack: s.yaml\n    as: s\nmodules: []\n")
-            .err()
-            .unwrap()
-            .to_string();
+        let e = graph_facts(&crate::test_host::sub(
+            "target: $HOST\ninclude:\n  - stack: s.yaml\n    as: s\nmodules: []\n",
+        ))
+        .err()
+        .unwrap()
+        .to_string();
         assert!(e.contains("still includes stacks"), "{e}");
-        let e = graph_facts(
-            "target: linux\nmodules: []\nworkloads:\n  - include:\n      - stack: s.yaml\n        \
+        let e = graph_facts(&crate::test_host::sub(
+            "target: $HOST\nmodules: []\nworkloads:\n  - include:\n      - stack: s.yaml\n        \
              as: s\n",
-        )
+        ))
         .err()
         .unwrap()
         .to_string();
@@ -2091,9 +2100,10 @@ buffer_bytes = 32768
         )
         .unwrap();
         let graph = dir.path().join("g.yaml");
-        let text =
-            "target: linux\nmodules: []\nworkloads:\n  - include:\n      - stack: s.yaml\n        \
-                    as: s\n    modules: []\n";
+        let text = &crate::test_host::sub(
+            "target: $HOST\nmodules: []\nworkloads:\n  - include:\n      - stack: s.yaml\n        \
+                    as: s\n    modules: []\n",
+        );
         std::fs::write(&graph, text).unwrap();
         let (carried, _) = package_graph(&graph, text.to_string(), dir.path()).unwrap();
         let doc: serde_yaml::Value = serde_yaml::from_str(&carried).unwrap();
@@ -2109,10 +2119,10 @@ buffer_bytes = 32768
     #[test]
     #[allow(
         clippy::undocumented_unsafe_blocks,
-        reason = "env mutation serialised by project::tests::ENV_LOCK, as in project.rs"
+        reason = "env mutation serialised by project::test_env::ENV_LOCK, as in project.rs"
     )]
     fn a_package_name_resolves_in_the_working_directorys_project() {
-        let _g = crate::project::tests::ENV_LOCK
+        let _g = crate::project::test_env::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = std::env::var_os(crate::project::ENV_PROJECT_ROOT);

@@ -7,6 +7,10 @@ id = "esp32"
 family = "esp32"
 description = "ESP32 (dual Xtensa LX6, validation only)"
 runtime = "esp32"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x80
 module_abi = "xtensa-lx6"
 
 # No [build] section — validation only, no kernel build support yet.
@@ -52,7 +56,7 @@ ram_size = "0x50000"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 platform = []

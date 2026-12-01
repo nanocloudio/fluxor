@@ -28,7 +28,7 @@ pub use super::super::super::registry::pio::STREAM_FREE;
 pub use super::super::super::registry::pio::STREAM_LOAD_PROGRAM;
 /// Queue the next buffer. No `arg`; `data` in = the words (u32 LE), at
 /// least one, at most the slot's buffer, copied into the stream's back
-/// buffer during the call. Returns 0, or `EBUSY` while the last buffer
+/// buffer during the call. Returns 0, or `BUSY` while the last buffer
 /// still waits.
 pub use super::super::super::registry::pio::STREAM_PUSH;
 /// Set consumption rate (units/sec, Q16.16 fixed point). arg = `[rate u32 LE]`.
@@ -41,17 +41,17 @@ pub use super::super::super::registry::pio::CMD_ALLOC;
 pub use super::super::super::registry::pio::CMD_CONFIGURE;
 pub use super::super::super::registry::pio::CMD_FREE;
 /// The slot's data pin level while no transfer is in flight: 1 high,
-/// 0 low, `EBUSY` during a transfer. A bus peripheral that raises its
+/// 0 low, `BUSY` during a transfer. A bus peripheral that raises its
 /// data line when it has something to say is asked this before it is
 /// asked anything over the bus.
 pub use super::super::super::registry::pio::CMD_LEVEL;
 /// The command slot's program. arg in = [`load_program`]; `data` in = the
 /// program.
 pub use super::super::super::registry::pio::CMD_LOAD_PROGRAM;
-/// Completion of the transfer `CMD_TRANSFER` started: `EAGAIN` while it
+/// Completion of the transfer `CMD_TRANSFER` started: `RETRY` while it
 /// runs; once done, the received words are written to `data` (out, up to
 /// its length) and the frame's total byte count returned; 0 when nothing is
-/// in flight; `ETIMEDOUT` for a frame that stopped moving, given up. No
+/// in flight; `TIMED_OUT` for a frame that stopped moving, given up. No
 /// `arg`.
 pub use super::super::super::registry::pio::CMD_POLL;
 /// Start one command frame. `data` in = the frame: `[tx_words u32 LE]`

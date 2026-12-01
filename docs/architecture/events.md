@@ -63,7 +63,7 @@ event_signal_from_isr(handle)
 // In module_new or module_step:
 let evt = (sys.provider_call)(-1, event::CREATE, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0);
 // evt >= 0: event handle
-// evt < 0: error (ENOSPC when the event table is full)
+// evt < 0: error (NO_SPACE when the event table is full)
 ```
 
 The event is owned by the currently executing module. When signaled, the scheduler knows which module to wake.
@@ -75,7 +75,7 @@ The event is owned by the currently executing module. When signaled, the schedul
 let rc = (sys.provider_call)(evt, event::SIGNAL, core::ptr::null_mut(), 0, core::ptr::null_mut(), 0);
 ```
 
-Sets the signaled flag, latches the owning module's wake bit, and wakes the scheduler. The owning module is stepped by the wake pass that follows the current pass, before the domain loop sleeps. Every event op checks that the caller owns the event; an event handle names its slot at a generation, so a handle kept past `DESTROY` names nothing (`EBADF`). Another module, a provider or the platform signals a module through a doorbell instead (below).
+Sets the signaled flag, latches the owning module's wake bit, and wakes the scheduler. The owning module is stepped by the wake pass that follows the current pass, before the domain loop sleeps. Every event op checks that the caller owns the event; an event handle names its slot at a generation, so a handle kept past `DESTROY` names nothing (`BAD_HANDLE`). Another module, a provider or the platform signals a module through a doorbell instead (below).
 
 ### Poll
 
@@ -121,7 +121,7 @@ After binding, the kernel's interrupt handler signals the event whenever
 the line fires, and the module polls the event rather than the device. The
 line must be a shared peripheral interrupt (INTID 32 or above): an event
 binding is serviced on core 0. An SGI or PPI, or an `ack` the machine has
-no such device behind, is `EINVAL`.
+no such device behind, is `INVALID`.
 
 GPIO edge-triggered wakes go through a doorbell: the GPIO contract's
 `WATCH_EDGE` opcode on a claimed pin mints a watch handle that polls
@@ -155,7 +155,7 @@ a ring after the close rings nothing.
 Every loop drives one pass engine (`src/kernel/exec/scheduler/pass.rs`):
 `pass::run(domain, kind)` steps one domain, either a full tick
 (`PassKind::Tick`) or only the woken modules (`PassKind::Wake(&mask)`).
-A loop over every domain of its core (RP core 0, Linux, wasm) runs them in
+A loop over every domain of its core (RP core 0, the process host, wasm) runs them in
 order through
 `pass::tick_all()` and `pass::wake_all()`, then sleeps until the
 deadline the tick pass returned or a wake, whichever comes first:
@@ -308,10 +308,10 @@ a signalling handle's doorbell).
 
 | Code | Name | When |
 |------|------|------|
-| `-28` | `ENOSPC` | No free event slots — an accounted capacity denial (`resource_ledger`, PSTATUS `POOL` records) |
-| `-9` | `EBADF` | The handle names no live event of the caller's |
-| `-22` | `EINVAL` | `BIND_IRQ`: an argument shorter than 5 bytes, an unknown `ack`, an SGI/PPI line, or an `ack` with no such device behind the line |
-| `-12` | `ENOMEM` | `BIND_IRQ`: the interrupt controller's binding table is full |
+| `-28` | `NO_SPACE` | No free event slots — an accounted capacity denial (`resource_ledger`, PSTATUS `POOL` records) |
+| `-9` | `BAD_HANDLE` | The handle names no live event of the caller's |
+| `-22` | `INVALID` | `BIND_IRQ`: an argument shorter than 5 bytes, an unknown `ack`, an SGI/PPI line, or an `ack` with no such device behind the line |
+| `-12` | `NO_MEMORY` | `BIND_IRQ`: the interrupt controller's binding table is full |
 
 ## Driver Pattern: Event-Driven GPIO Module
 
@@ -355,13 +355,13 @@ fn module_step(state: *mut u8) -> StepReturn {
         }
         PH_RUNNING => {
             // An edge since the last poll; the poll takes it.
-            let ready = unsafe { dev_fd_poll(sys, s.watch, POLL_IN) };
+            let ready = unsafe { dev_handle_poll(sys, s.watch, POLL_IN) };
             if ready > 0 && ready & POLL_IN as i32 != 0 {
                 // read the level (gpio::GET_LEVEL), debounce, emit to out_chan
             }
             StepReturn::Continue
         }
-        _ => StepReturn::error(errno::EINVAL),
+        _ => StepReturn::error(answer::INVALID),
     }
 }
 ```
@@ -391,7 +391,7 @@ The kernel does NOT provide:
 | File | Description |
 |------|-------------|
 | `src/kernel/ipc/event.rs` | Event pool, create/signal/poll/destroy; IRQ binding stored per-event |
-| `src/kernel/ipc/handle.rs` | Native handle resolution (`resolve_owned`) and `fd_poll` / `fd_poll_multi` |
+| `src/kernel/ipc/handle.rs` | Native handle resolution (`resolve_owned`) and `handle_poll` / `handle_poll_multi` |
 | `src/kernel/ipc/timer.rs` | Timer slots and `timer_pump()` |
 | `crates/fluxor-abi/registry/registry.toml` | The `event` contract (`0x04`) and its ops, re-exported as `kernel_abi::event::{CREATE,SIGNAL,POLL,DESTROY,BIND_IRQ}` |
 | `crates/fluxor-abi/src/contracts/hal/gpio.rs` | `WATCH_EDGE` opcode for edge-triggered event wakes |

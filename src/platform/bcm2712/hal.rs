@@ -103,7 +103,7 @@ fn bcm_validate_fn_in_code(addr: usize, code_base: usize, code_size: u32) -> boo
     // Belt-and-braces check against `[code_base, code_base + code_size)`.
     // `get_export_addr` already rejects manifests claiming offsets past
     // `code_size`, but the platform-side check runs uniformly and
-    // mirrors `linux_validate_fn_in_code`.
+    // mirrors the process hosts' platform check.
     if code_base == 0 || code_size == 0 {
         return false;
     }
@@ -250,7 +250,7 @@ fn bcm_init_providers() {
     crate::kernel::module::syscalls::register_system_extension(bcm_system_extension_dispatch);
     // Metal fmod-graph `workload` (0x1A) backend: stages a workload as an
     // owned module subgraph via the splice/owner/lease. Gated exactly like
-    // the Linux install, by the `workload.create` grant. The core logic is
+    // a process host's install, by the `workload.create` grant. The core logic is
     // kernel-generic
     // (`kernel::workload::workload_graph`); this is the metal registration
     // that installs it.
@@ -314,7 +314,7 @@ fn bcm_system_extension_dispatch(
 ) -> i32 {
     use crate::abi::contracts::hal::pcie_device;
     use crate::abi::platform::bcm2712::nic_ring;
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     match opcode {
         nic_ring::NIC_BAR_MAP => crate::platform::bcm2712::pcie::syscall_bar_map(arg),
         nic_ring::NIC_BAR_UNMAP => crate::platform::bcm2712::pcie::syscall_bar_unmap(arg),
@@ -328,7 +328,7 @@ fn bcm_system_extension_dispatch(
         // ── PCIE_DEVICE contract ──────────────────────────────────
         pcie_device::BIND => {
             if arg.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             // SAFETY: provider dispatch runs on the scheduler thread, the
             // only one touching the bound-device table.
@@ -347,7 +347,7 @@ fn bcm_system_extension_dispatch(
         pcie_device::BAR_MAP => crate::platform::bcm2712::pcie::syscall_device_bar_map(handle, arg),
         pcie_device::MSI_ALLOC => {
             if arg.len() < pcie_device::msi::ARG_LEN || handle < 0 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             // SAFETY: as BIND — the bound-device table, the MSI mux state and
             // PCIE1_MSI_SPI_REGISTERED are touched only on the scheduler
@@ -361,13 +361,13 @@ fn bcm_system_extension_dispatch(
                 crate::platform::bcm2712::pcie::vector_of(handle),
                 crate::abi::kernel_abi::doorbell::parse_bind(arg),
             ) else {
-                return errno::EBADF;
+                return answer::BAD_HANDLE;
             };
             // SAFETY: as BIND — the MSI mux state is touched only on the
             // scheduler thread, and the handler reads a whole slot.
             unsafe { crate::platform::bcm2712::pcie::pcie1_msi_bind_doorbell(vec, doorbell as i32) }
         }
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -380,14 +380,14 @@ fn bcm_system_extension_dispatch(
 /// # Safety
 /// Scheduler thread only (bound-device table, MSI mux state).
 unsafe fn msi_alloc(handle: i32, arg: &mut [u8]) -> i32 {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     use crate::platform::bcm2712::pcie_aliases::PcieRoot;
     match crate::platform::bcm2712::pcie::bound_device_root(handle) {
-        None => errno::EINVAL,
-        Some(PcieRoot::Pcie2) => errno::ENOSYS,
+        None => answer::INVALID,
+        Some(PcieRoot::Pcie2) => answer::UNKNOWN_OP,
         Some(PcieRoot::Pcie1) => {
             if !crate::platform::bcm2712::pcie::pcie1_msi_init() {
-                return errno::ENODEV;
+                return answer::NO_DEVICE;
             }
             if !PCIE1_MSI_SPI_REGISTERED {
                 let _ = register_pcie1_msi_spi(
@@ -397,7 +397,7 @@ unsafe fn msi_alloc(handle: i32, arg: &mut [u8]) -> i32 {
             }
             use crate::abi::contracts::hal::pcie_device::msi;
             match crate::platform::bcm2712::pcie::pcie1_msi_alloc_vector() {
-                None => errno::ENOMEM,
+                None => answer::NO_MEMORY,
                 Some((vec, addr, data)) => {
                     let out = &mut arg[..msi::ARG_LEN];
                     out.fill(0);
@@ -453,26 +453,18 @@ fn bcm_dma_alloc(
 
 /// Protection impls (HalOps seam). On BCM2712 module protection is the EL0
 /// MMU.
-fn bcm_protection_set_enabled(enabled: bool) {
-    isolation::set_enabled(enabled);
-}
 fn bcm_protection_register_module(
     module_idx: usize,
-    code_base: usize,
-    code_size: usize,
-    state_ptr: *mut u8,
-    state_size: usize,
-    heap_ptr: *mut u8,
-    heap_size: usize,
+    regions: &crate::kernel::sys::hal::ModuleRegions,
 ) -> bool {
     isolation::register_module(
         module_idx,
-        code_base as u64,
-        code_size as u64,
-        state_ptr,
-        state_size,
-        heap_ptr,
-        heap_size,
+        regions.code_base as u64,
+        regions.code_size as u64,
+        regions.state_ptr,
+        regions.state_size,
+        regions.heap_ptr,
+        regions.heap_size,
     )
 }
 
@@ -816,7 +808,6 @@ static GUARD: Guard = Guard {
 /// page and the composer admits every other module against that same
 /// figure, so there is no fence to arm.
 static PROTECTION: Protection = Protection {
-    set_enabled: bcm_protection_set_enabled,
     reset: isolation::reset_isolation,
     register_module: bcm_protection_register_module,
     release_module: isolation::release_module,
@@ -827,8 +818,8 @@ static PROTECTION: Protection = Protection {
 };
 
 // iproc-rng200 registers (BCM2712 / Pi 5). DT: soc@107c000000/rng@7d208000
-// with ranges <0x0 0x10_0000_0000 0x8000_0000>. The block's map, as its
-// Linux driver (`iproc-rng200`) programs it: control, the two soft resets,
+// with ranges <0x0 0x10_0000_0000 0x8000_0000>. The block's map, as the
+// upstream `iproc-rng200` driver programs it: control, the two soft resets,
 // the interrupt status word, and the output FIFO with its count register.
 const RNG200_BASE: usize = crate::platform::chip::RNG200_BASE;
 const RNG200_CTRL: *mut u32 = RNG200_BASE as *mut u32;
@@ -869,7 +860,7 @@ const SEED_BYTES: usize = 64;
 const STIR_BYTES: usize = 16;
 
 /// Fill `buf` from the kernel's random pool ([`HalOps::csprng_fill`]): 0, or
-/// -1 when the RNG200 cannot seed or stir it — a dead source is refused,
+/// `IO_FAILED` when the RNG200 cannot seed or stir it — a dead source is refused,
 /// never papered over.
 ///
 /// [`HalOps::csprng_fill`]: crate::kernel::sys::hal::HalOps::csprng_fill
@@ -877,14 +868,14 @@ fn bcm_csprng_fill(buf: &mut [u8]) -> i32 {
     if !POOL.seeded() {
         let mut seed = [0u8; SEED_BYTES];
         if rng200_read(&mut seed) != 0 {
-            return -1;
+            return crate::kernel::sys::answer::IO_FAILED;
         }
         POOL.seed(&[&seed], true);
         seed.fill(0);
     }
     let mut fresh = [0u8; STIR_BYTES];
     if rng200_read(&mut fresh) != 0 {
-        return -1;
+        return crate::kernel::sys::answer::IO_FAILED;
     }
     let rc = POOL.fill(buf, &fresh);
     fresh.fill(0);
@@ -895,7 +886,7 @@ fn bcm_csprng_fill(buf: &mut [u8]) -> i32 {
 /// only from a running generator's FIFO, and a zero word is never entropy:
 /// the source presents zeros while unseeded or locked out, so zeros are
 /// discarded, a run of them restarts the block, and a run that outlasts the
-/// restart is a dead source. Returns 0, or -1 when the source failed.
+/// restart is a dead source. Returns 0, or `IO_FAILED` when the source failed.
 fn rng200_read(buf: &mut [u8]) -> i32 {
     let len = buf.len();
     // SAFETY: iproc-rng200 MMIO is the documented BCM2712 RNG block;
@@ -925,7 +916,7 @@ fn rng200_read(buf: &mut [u8]) -> i32 {
             }
             if core::ptr::read_volatile(RNG200_FIFO_COUNT) & RNG200_FIFO_COUNT_MASK == 0 {
                 crate::error!("[rng200] FATAL: entropy timeout");
-                return -1;
+                return crate::kernel::sys::answer::IO_FAILED;
             }
             let word = core::ptr::read_volatile(RNG200_FIFO_DATA);
             if word == 0 {
@@ -936,7 +927,7 @@ fn rng200_read(buf: &mut [u8]) -> i32 {
                 }
                 if zero_run >= ZERO_RUN_FATAL {
                     crate::error!("[rng200] FATAL: only zero words");
-                    return -1;
+                    return crate::kernel::sys::answer::IO_FAILED;
                 }
                 continue;
             }

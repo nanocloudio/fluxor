@@ -14,14 +14,6 @@
 //! - `dither`: 0 (off) or 1 (TPDF dither for 8-bit sources)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -389,13 +381,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<AudioFormatState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut AudioFormatState);
@@ -412,13 +404,9 @@ pub unsafe extern "C" fn module_new(
             params_def::parse_tlv(s, params, params_len);
         } else if !params.is_null() && params_len >= 8 {
             // Flat byte layout: input_rate(0-3), output_rate(4-7)
-            #[inline(always)]
-            unsafe fn read_u32_at(ptr: *const u8, offset: usize) -> u32 {
-                let p = ptr.add(offset);
-                u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
-            }
-            s.input_rate = read_u32_at(params, 0);
-            s.output_rate = read_u32_at(params, 4);
+            let flat = core::slice::from_raw_parts(params, params_len);
+            s.input_rate = le::read_u32(flat, 0);
+            s.output_rate = le::read_u32(flat, 4);
         } else {
             params_def::set_defaults(s);
         }
@@ -435,11 +423,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut AudioFormatState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // Cache syscall function pointers to avoid borrow conflicts
@@ -490,12 +478,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // Read input (capped to what we can actually convert)
         let read = (channel_read)(in_chan, s.in_buf.as_mut_ptr(), max_in);
-        if read == E_AGAIN || read == 0 {
+        if read == answer::RETRY || read == 0 {
             return StepReturn::Continue;
         }
         if read < 0 {
             dev_log(syscalls, 1, b"[fmt] read err".as_ptr(), 14);
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let in_count = read as usize;
@@ -513,9 +501,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let out_bytes = out_pairs * 4;
 
         let written = (channel_write)(out_chan, s.out_buf.as_ptr(), out_bytes);
-        if written < 0 && written != E_AGAIN {
+        if written < 0 && written != answer::RETRY {
             dev_log(syscalls, 1, b"[fmt] write err".as_ptr(), 15);
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         track_pending(

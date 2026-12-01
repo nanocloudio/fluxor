@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! [block_wipe] done <sectors> worst_us=<slowest write>
-//! [block_wipe] FAIL rc=<errno>
+//! [block_wipe] FAIL rc=<answer>
 //! ```
 
 #![no_std]
@@ -101,10 +101,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<WipeState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut WipeState);
         core::ptr::write_bytes(
@@ -147,7 +147,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         return StepReturn::Continue;
     }
     let rc = s.blk.describe(sys);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return StepReturn::Continue;
     }
     if rc != 0 {
@@ -173,7 +173,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 .write(sys, u64::from(s.cursor), 1, zero.as_ptr(), false);
             let took = dev_micros(sys).wrapping_sub(t0);
             s.worst_us = s.worst_us.max(took.min(u64::from(u32::MAX)) as u32);
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -189,7 +189,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         return StepReturn::Continue;
     }
     let rc = s.blk.flush(sys);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return StepReturn::Continue;
     }
     finish(s, rc);

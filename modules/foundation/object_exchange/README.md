@@ -9,7 +9,7 @@ storage resource itself, so whether the store is embedded in the graph or
 remote is a placement choice, not something the requester knows.
 
 The `storage.object` contract is fluxor's, and every store that serves it — the
-Linux and bcm2712 key stores, `fs_object`, a replicated store — is reachable
+process-host and bcm2712 key stores, `fs_object`, a replicated store — is reachable
 through this one front. An HTTP server's application route, a pipeline relay or
 any other requester can sit in front of it:
 
@@ -54,25 +54,25 @@ request.
   `DELETE`, `RETAIN`, `LIST` — names the grant the store answered. The grant is held for
   the module's life and dropped (`CLOSE`) when the module is destroyed.
 - **None given.** Every call names no grant (`-1`). A store with no mesh roots
-  serves those calls; a store with roots refuses each `EACCES`, which arrives
+  serves those calls; a store with roots refuses each `DENIED`, which arrives
   as `403`.
-- **Not yet.** While the store has not decided the presentation (`EAGAIN`, or
-  `EINPROGRESS`), it is asked again on every step with the same request, byte
+- **Not yet.** While the store has not decided the presentation (`RETRY`, or
+  `IN_PROGRESS`), it is asked again on every step with the same request, byte
   for byte, and requests wait in their slots: none reaches the store and none
   is answered.
 - **Refused.** A presentation the store refuses — the chain does not verify
-  against its roots or its clock (`EACCES`), the store keeps no authority
-  (`ENOSYS`, so the scope would be enforced by nothing), anything else but a
+  against its roots or its clock (`DENIED`), the store keeps no authority
+  (`UNKNOWN_OP`, so the scope would be enforced by nothing), anything else but a
   busy store — is final. It is logged once, and every request is answered
   `403` without a call to the store: a streamed put is refused before any
   request-body credit is granted, so nothing of a body is taken.
-- **Busy.** A store with no room for the grant (`ENOMEM`, `EBUSY`) is asked
+- **Busy.** A store with no room for the grant (`NO_MEMORY`, `BUSY`) is asked
   again, at most once a step, when a request needs it; a request it still
   has no room for is answered `503`.
 
 What a request may do is the store's decision, on every call: a key outside
 the scope, an operation the grant's permissions do not cover and a grant whose
-window has closed are each refused `EACCES` by the store, and answered `403`.
+window has closed are each refused `DENIED` by the store, and answered `403`.
 The module checks nothing itself and holds no list of what the grant covers.
 
 Who may send requests is the graph's wiring. Every requester wired to
@@ -244,21 +244,21 @@ marked `RAISED`; every other status is the store's answer and is not.
 | `204` | deleted | no |
 | `206` | a range | no |
 | `400` | a request this module cannot route or parse, or a header it refuses (see above) | yes |
-| `400` | the store refused the request as malformed (`EINVAL`) | no |
-| `403` | the store refused access (`EACCES`), or refused the module's capability | no |
-| `404` | the store has no such object (`ENXIO`, `ENOENT`) | no |
-| `412` | a condition did not hold (`EEXIST`; `EAGAIN` on a write) | no |
-| `413` | the store will not take the body (`ENOSPC`, `E2BIG`) | no |
+| `400` | the store refused the request as malformed (`INVALID`) | no |
+| `403` | the store refused access (`DENIED`), or refused the module's capability | no |
+| `404` | the store has no such object (`NOT_FOUND`) | no |
+| `412` | a condition did not hold (`EXISTS`; `RETRY` on a write) | no |
+| `413` | the store will not take the body (`NO_SPACE`, `TOO_BIG`) | no |
 | `416` | an unsatisfiable range | no |
-| `423` | the object's retention or legal hold refuses the `PUT` or `DELETE`, or a `PATCH` would shorten its retention (`ERETAINED`) | no |
+| `423` | the object's retention or legal hold refuses the `PUT` or `DELETE`, or a `PATCH` would shorten its retention (`RETAINED`) | no |
 | `500` | the store failed, or answered something the module cannot carry | yes when the module could not answer, no when the store failed |
-| `501` | the store does not offer the operation, or cannot keep a `key-ref`, a retention or a hold (`ENOSYS`, `ENOTSUP`) | no |
+| `501` | the store does not offer the operation, or cannot keep a `key-ref`, a retention or a hold (`UNKNOWN_OP`, `WRONG_MODE`) | no |
 | `503` | every exchange slot is taken | yes |
-| `503` | the store is busy (`EBUSY`, `ENOMEM`), or had no room for the capability's grant | no |
+| `503` | the store is busy (`BUSY`, `NO_MEMORY`), or had no room for the capability's grant | no |
 
 `DELETE` answers what the store decided: a store whose delete of an absent
-name is `ENXIO` is answered `404`, and one whose delete is idempotent (the
-Linux store) is answered `204`. The module does not read first to tell them
+name is `NOT_FOUND` is answered `404`, and one whose delete is idempotent (the
+process host's store) is answered `204`. The module does not read first to tell them
 apart; that read would be a second request racing the first.
 
 A failure after a response has begun — the object ended before its
@@ -283,10 +283,10 @@ Both directions are paced by credit, as the exchange contract requires.
 ## "Not yet"
 
 The store's "not yet" is never an answer. A presentation the store has not
-decided holds every request, as [Authority](#authority) says. A read that answers `EAGAIN` and a
-write that answers `EINPROGRESS` are asked again on a later step with the same
+decided holds every request, as [Authority](#authority) says. A read that answers `RETRY` and a
+write that answers `IN_PROGRESS` are asked again on a later step with the same
 request, byte for byte, and every buffer the request names stays where it is
-until the answer comes. A streamed chunk the store pushes back (`EAGAIN` from
+until the answer comes. A streamed chunk the store pushes back (`RETRY` from
 `PUT_STREAMED_WRITE`) is kept whole, sent again first on a later step — never
 within the step that refused it — and while it waits no further credit is
 granted, so the body stops at what is already in flight.
@@ -335,7 +335,7 @@ none whole.
 
 ## Targets and sizing
 
-`bcm2712`, `rp2350` and `linux`. Each exchange slot carries one body record's
+The targets its manifest names. Each exchange slot carries one body record's
 worth of buffer for its put window, `HEAD` record or listing page, so the slot
 count follows `abi::config::TARGET_CLASS`: 16 on host-class targets, 2 on an
 MCU, where the module's state is about 38 KiB. `rp2040` is not a target: the

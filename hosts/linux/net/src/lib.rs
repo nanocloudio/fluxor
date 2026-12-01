@@ -28,7 +28,7 @@
 
 #![allow(
     unsafe_code,
-    reason = "netlink, packet and host sockets, epoll, getrandom, flock and the rule tool's \
+    reason = "netlink, packet and host sockets, epoll, flock and the rule tool's \
               pre-exec descriptor sweep are system calls with no safe std equivalent"
 )]
 

@@ -15,24 +15,12 @@
 //! is unchanged.
 
 // `no_std` / `no_main` are stripped under the host-test feature (the
-// "build me as a host rlib" knob the harness sets). The PIC build does
-// not set it, so the firmware blob stays bare-metal.
+// "build me as a host rlib" knob). The PIC build does not set it, so the
+// firmware blob stays bare-metal.
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(not(feature = "host-test"), no_main)]
-#![allow(
-    unsafe_code,
-    reason = "PIC module: ABI shim and crypto primitives over raw buffers"
-)]
 // PIC library code must not panic; surface errors through the ABI.
 #![deny(clippy::unwrap_used)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use abi::contracts::net::net_proto;
 use abi::SyscallTable;
@@ -74,6 +62,7 @@ include!("handshake_pump.rs");
 include!("dtls_record.rs");
 include!("dtls_state.rs");
 // Checkpoint chunking and CRC32, shared with the session-handoff surface.
+use fluxor_abi::wire::crc32;
 pub use fluxor_sdk::cores::session_handoff::*;
 // Transport continuity: CT_TLS codec, shadow lifecycle, emission horizons.
 include!("continuity.rs");
@@ -118,7 +107,7 @@ use abi::contracts::key_vault as kv;
 /// bounds them. The table is resident (4 bytes an entry: 2 KiB at 512 on
 /// aarch64, 256 bytes at 64 on wasm, 4 bytes at 1 embedded) and exact for
 /// every conn id the stream contract allows. A server-mode `CMD_CONNECT_TO`
-/// that finds it full is refused downstream with `MSG_ERROR` `ENOMEM` on the
+/// that finds it full is refused downstream with `MSG_ERROR` `NO_MEMORY` on the
 /// requester's tag and never dialled, so a completion always finds a free
 /// entry.
 const MAX_PASSTHROUGH: usize = MAX_SESSIONS;
@@ -329,7 +318,7 @@ const DGRAM_MAX: usize = 1500;
 /// header/tag), and a CLIENT-mode session pulling bulk data (e.g.
 /// `ota_registry` downloading a node-image blob from a Go registry, which
 /// sends 16 KiB records) must be able to buffer one full record or no
-/// record ever decrypts. aarch64 (bcm2712 firmware + host-linux) sizes
+/// record ever decrypts. aarch64 (bcm2712 firmware and the process hosts) sizes
 /// for the full record; the small-SRAM targets keep the 4 KiB buffer —
 /// their deployments are server-side with small inbound records.
 #[cfg(target_arch = "aarch64")]
@@ -1229,7 +1218,7 @@ struct TlsState {
     /// True while a clear-side `CMD_CONNECT_TO` is forwarded but not yet
     /// completed (`MSG_CONNECTED` or `MSG_ERROR`). TLS serialises outbound
     /// connects through its single tag, so a SECOND concurrent connect is
-    /// rejected with EAGAIN (translated downstream) rather than silently
+    /// rejected with RETRY (translated downstream) rather than silently
     /// overwriting the pending slot. The window is one dial: a TCP handshake,
     /// and the provider's resolution when the target is a name. The
     /// provider's positive cache is what keeps that short.
@@ -1356,12 +1345,12 @@ struct TlsState {
 
     /// KEY_VAULT slot handle for the identity private key, or -1 if the
     /// vault is unavailable. When >= 0, CertificateVerify signs via the
-    /// vault and falls back to the in-module `key` on ENOSYS.
+    /// vault and falls back to the in-module `key` on UNKNOWN_OP.
     key_vault_handle: i32,
     /// The embedded identity key waits for the vault: deposited from the
     /// first step (the vault is a provider of the graph, reachable once the
     /// graph is instantiated), and again each step while the vault answers
-    /// `EAGAIN`. Nothing is served until it is in.
+    /// `RETRY`. Nothing is served until it is in.
     identity_deposit_pending: bool,
 
     /// The identity named by `identity_label` (identity.rs): its key in the
@@ -1962,7 +1951,7 @@ pub unsafe extern "C" fn module_new(
     parse_extended_params(s, params, params_len);
     if let Some(msg) = creds_admit(s) {
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
 
     // Peer authentication is admitted here, before any channel is serviced:
@@ -1972,27 +1961,27 @@ pub unsafe extern "C" fn module_new(
     // of it or does not run.
     if let Some(msg) = identity_admit(s) {
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.anchor_refused {
         let msg = b"[tls] refusing to construct: a trust anchor does not parse, exceeds MAX_CERT_LEN, or the bundle exceeds MAX_ANCHORS";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.key_refused {
         let msg = b"[tls] refusing to construct: the identity key exceeds MAX_KEY_LEN (2400 bytes)";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.alpn_cfg_bad != 0 {
         let msg = b"[tls] refusing to construct: `alpn` must be comma-separated names of 1..=16 bytes, 64 bytes in all";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.peer_name_refused {
         let msg = b"[tls] refusing to construct: `verify_hostname` must be at most 64 bytes and `verify_uri` a scheme://authority/path URI of at most 128 bytes (RFC 3986 unreserved, sub-delims, ':', '@', '/'); a truncated or malformed name authenticates a different peer";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     // The DTLS client's peer. A datagram session is keyed by the address
     // its records arrive from, so this one is a literal; a peer known only
@@ -2003,7 +1992,7 @@ pub unsafe extern "C" fn module_new(
         if s.transport != TRANSPORT_UDP {
             let msg = b"[tls] refusing to construct: `authority` is the DTLS client's peer (transport: 1); a stream instance takes its peer from the CMD_CONNECT_TO it forwards";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return -1;
+            return abi::answer::FAILED;
         }
         match s.dtls_authority.adopt(DTLS_DEFAULT_PORT) {
             Some((ip, port)) => {
@@ -2013,7 +2002,7 @@ pub unsafe extern "C" fn module_new(
             None => {
                 let msg = b"[tls] refusing to construct: `authority` must be a v4 literal `host[:port]` of at most 64 bytes; a DTLS peer known only by name has no address to key its session by";
                 dev_log(sys, 1, msg.as_ptr(), msg.len());
-                return -1;
+                return abi::answer::FAILED;
             }
         }
     }
@@ -2022,12 +2011,12 @@ pub unsafe extern "C" fn module_new(
     {
         let msg = b"[tls] refusing to construct: verify_peer is 0, 1 or 2, and 2 (an optional client certificate) is TLS over TCP only: the DTLS server requests no client certificate";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if !peer_auth_admissible(s) {
         let msg = b"[tls] refusing to construct: no peer-authentication profile (set peer_auth + trust; verify_uri for ca_uri; a ca_dns client is named by each dial's authority, or by verify_hostname, which must be a name)";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.peer_auth == PROFILE_INSECURE_NO_VERIFY {
         let msg = b"[tls] peer auth DISABLED - insecure_no_verify profile: the peer is encrypted to, not authenticated";
@@ -2054,7 +2043,7 @@ pub unsafe extern "C" fn module_new(
             let mut random = [0u8; 32];
             let rc = dev_csprng_fill(sys, random.as_mut_ptr(), 32);
             if rc < 0 {
-                return -1;
+                return abi::answer::FAILED;
             } // CSPRNG failure is fatal
             let (priv_key, pub_key) = ecdh_keygen(&random);
             s.eph_private[i] = priv_key;
@@ -2079,7 +2068,7 @@ pub unsafe extern "C" fn module_new(
 
 /// Deposit the embedded identity key while it waits for the vault. True
 /// once it is in (or this identity is one the module holds itself); false
-/// while the vault answers `EAGAIN`. A refusal leaves no identity to serve:
+/// while the vault answers `RETRY`. A refusal leaves no identity to serve:
 /// the instance stops with an error.
 unsafe fn identity_deposit_step(s: &mut TlsState) -> Result<bool, i32> {
     if !s.identity_deposit_pending {
@@ -2090,7 +2079,7 @@ unsafe fn identity_deposit_step(s: &mut TlsState) -> Result<bool, i32> {
             s.identity_deposit_pending = false;
             Ok(true)
         }
-        Err(abi::errno::EAGAIN) => Ok(false),
+        Err(abi::answer::RETRY) => Ok(false),
         Err(rc) => {
             s.identity_deposit_pending = false;
             identity_key_wipe(s);
@@ -2112,7 +2101,7 @@ fn identity_key_wipe(s: &mut TlsState) {
 /// through the vault's resumable `SIGN`. The vault's refusal when it does
 /// not take the key (a target whose vault does not hold RSA, a malformed
 /// scalar, no vault): such an identity cannot serve, and the module's copy
-/// is wiped. `EAGAIN` (the vault not reachable yet) keeps the copy for the
+/// is wiped. `RETRY` (the vault not reachable yet) keeps the copy for the
 /// identical repeat. A P-384 or Ed25519 identity stays in the module, which
 /// signs it itself.
 unsafe fn identity_key_deposit(s: &mut TlsState) -> Result<(), i32> {
@@ -2151,7 +2140,7 @@ unsafe fn identity_key_deposit(s: &mut TlsState) -> Result<(), i32> {
     };
     let mut arg = kv::store::encode(suite, kv::usage::SIGN);
     let handle = if n == 0 {
-        abi::errno::EINVAL
+        abi::answer::INVALID
     } else {
         (sys.provider_call)(
             -1,
@@ -2163,7 +2152,7 @@ unsafe fn identity_key_deposit(s: &mut TlsState) -> Result<(), i32> {
         )
     };
     zeroize(&mut key);
-    if handle == abi::errno::EAGAIN {
+    if handle == abi::answer::RETRY {
         return Err(handle);
     }
     // The vault holds the authoritative copy, or nothing does: the module's
@@ -2741,7 +2730,7 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     // Client-mode TLS never listens (it only active-opens),
                     // so an inbound accept on the shared net adapter belongs
                     // to another consumer — e.g. an ssh server bound on the
-                    // same linux_net. Never claim it, or we'd start a TLS
+                    // same host net provider. Never claim it, or we'd start a TLS
                     // handshake on that peer's plaintext stream and kill it.
                     false
                 } else {
@@ -2800,7 +2789,7 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     } else {
                         // No entry to relay it under, or a connection whose
                         // bytes only its consumer may hold: the backend is
-                        // reset and the requester told on its tag (ENOMEM,
+                        // reset and the requester told on its tag (NO_MEMORY,
                         // EOPNOTSUPP).
                         let how = [net_proto::CLOSE_ABORT];
                         let _ = tls_write_or_count(
@@ -2811,8 +2800,12 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                             how.as_ptr(),
                             1,
                         );
-                        let errno: i8 = if relayable { -12 } else { -95 };
-                        let err = [errno as u8, tb[0], tb[1]];
+                        let answer = if relayable {
+                            abi::answer::NO_MEMORY
+                        } else {
+                            abi::answer::WRONG_MODE
+                        } as i8;
+                        let err = [answer as u8, tb[0], tb[1]];
                         let _ = tls_write_or_count(
                             s,
                             s.clear_out,
@@ -2933,7 +2926,7 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                                 s.pending_flags = 0;
                                 s.pending_expected_len = 0;
                                 let tb = dtag.to_le_bytes();
-                                let err = [(-12i8) as u8, tb[0], tb[1]]; // ENOMEM + tag
+                                let err = [abi::answer::NO_MEMORY as i8 as u8, tb[0], tb[1]];
                                 let _ = tls_write_or_count(
                                     s,
                                     s.clear_out,
@@ -3147,7 +3140,7 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                 tls_write_raw_frame(sys, s.clear_out, t, out.as_ptr(), out.len() as u16);
             }
             t if t == NET_MSG_ERROR => {
-                // `[conn_id][errno][tag]`, carrying the transport's tag
+                // `[conn_id][answer][tag]`, carrying the transport's tag
                 // (TLS's own, for a dial). TRANSLATE it to the original
                 // downstream tag so the clear-side requester recognises the
                 // failure — otherwise it ignores the error and waits for a
@@ -3167,13 +3160,13 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     tls_discard(sys, s.cipher_in, pl - rd);
                     continue;
                 }
-                let Some((conn_id, errno, in_tag)) = net_proto::error_parts(&payload[..rd]) else {
+                let Some((conn_id, answer, in_tag)) = net_proto::error_parts(&payload[..rd]) else {
                     continue;
                 };
                 let si = if in_tag == net_proto::REQUESTER_TAG_NONE {
                     find_session_by_conn_id(s, conn_id)
                 } else {
-                    -1
+                    NO_SESSION
                 };
                 let out_tag = if si >= 0 {
                     // Established-connection error → its session's tag.
@@ -3210,7 +3203,7 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     None
                 };
                 if let Some(tag) = out_tag {
-                    let out = net_proto::error(conn_id, errno, tag);
+                    let out = net_proto::error(conn_id, answer, tag);
                     tls_write_raw_frame(sys, s.clear_out, t, out.as_ptr(), out.len() as u16);
                 }
             }
@@ -3539,9 +3532,9 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                 if pl > rd {
                     tls_discard(sys, s.clear_in, pl - rd);
                 }
-                let refuse = |s: &mut TlsState, errno: i8, tag: net_proto::RequesterTag| {
+                let refuse = |s: &mut TlsState, answer: i8, tag: net_proto::RequesterTag| {
                     let tb = tag.to_le_bytes();
-                    let err = [errno as u8, tb[0], tb[1]];
+                    let err = [answer as u8, tb[0], tb[1]];
                     let _ = tls_write_or_count(
                         s,
                         s.clear_out,
@@ -3555,11 +3548,11 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     let Some((port, asked)) =
                         net_proto::bind_parts(&s.net_scratch[..rd]).filter(|_| pl == rd)
                     else {
-                        refuse(s, -22, net_proto::REQUESTER_TAG_NONE);
+                        refuse(s, abi::answer::INVALID as i8, net_proto::REQUESTER_TAG_NONE);
                         continue;
                     };
                     if asked & !flag::REQUESTABLE != 0 {
-                        refuse(s, -22, net_proto::REQUESTER_TAG_NONE);
+                        refuse(s, abi::answer::INVALID as i8, net_proto::REQUESTER_TAG_NONE);
                         continue;
                     }
                     // Remember the port and the request from OUR CMD_BIND, to
@@ -3578,10 +3571,10 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     None
                 };
                 let Some(dial) = decoded else {
-                    // Malformed: EINVAL goes to the tag the record's last two
+                    // Malformed: INVALID goes to the tag the record's last two
                     // bytes spell, as `read_connect_to` states.
                     let tag = net_proto::malformed_connect_to_tag(&s.net_scratch[..rd]);
-                    refuse(s, -22, tag);
+                    refuse(s, abi::answer::INVALID as i8, tag);
                     continue;
                 };
                 let new_tag = dial.requester_tag;
@@ -3591,29 +3584,29 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                 // and expects nothing.
                 let (exp, exp_len, exp_ip) = connect_expected(s, &dial.target);
                 if dial.flags & !flag::REQUESTABLE != 0 {
-                    refuse(s, -22, new_tag);
+                    refuse(s, abi::answer::INVALID as i8, new_tag);
                 } else if !connect_admissible(s, exp_len) {
-                    refuse(s, -1, new_tag); // EPERM
+                    refuse(s, abi::answer::DENIED as i8, new_tag);
                 } else if s.mode == MODE_CLIENT && !identity_dialable(s) {
                     // The label identity is not certified yet (nor, under
                     // `trust_issuer`, its anchor adopted): a handshake now
-                    // could only fail. Not dialled; EAGAIN on the request's
+                    // could only fail. Not dialled; RETRY on the request's
                     // tag, and the requester's backoff dials again.
                     identity_refuse_dial(s);
-                    refuse(s, abi::errno::EAGAIN as i8, new_tag);
+                    refuse(s, abi::answer::RETRY as i8, new_tag);
                 } else if s.pending_connect_active {
                     // SERIALIZE: a connect is already in flight and TLS
                     // routes all mediated connects through its single tag,
                     // so a second concurrent connect would clobber the
-                    // pending correlation. Rejected with EAGAIN on the new
+                    // pending correlation. Rejected with RETRY on the new
                     // request's tag and not forwarded; the consumer retries.
-                    refuse(s, -11, new_tag);
+                    refuse(s, abi::answer::RETRY as i8, new_tag);
                 } else if s.mode == 1 && !passthrough_has_room(s) {
                     // A server-mode dial completes as a passthrough, and none
                     // is free: refused here, before a backend connection
-                    // exists, with ENOMEM on the request's tag. The requester
+                    // exists, with NO_MEMORY on the request's tag. The requester
                     // may retry once a passthrough closes.
-                    refuse(s, -12, new_tag);
+                    refuse(s, abi::answer::NO_MEMORY as i8, new_tag);
                 } else {
                     let mut out = [0u8; net_proto::CONNECT_TO_MAX];
                     let n = net_proto::write_connect_to(
@@ -3811,17 +3804,14 @@ unsafe fn emit_handshake_span(s: &mut TlsState, idx: usize, ok: bool) {
     } else {
         abi::contracts::telemetry::STATUS_ERROR
     };
-    dev_telemetry_span(
-        sys,
-        -1,
-        me as u16,
-        0, // name_id 0 = tls.handshake
-        abi::contracts::telemetry::SPAN_INTERNAL,
+    let span = abi::contracts::telemetry::Span {
+        name_id: 0, // tls.handshake
+        kind: abi::contracts::telemetry::SPAN_INTERNAL,
         status,
-        &ctx,
-        start,
-        end,
-    );
+        start_micros: start,
+        end_micros: end,
+    };
+    dev_telemetry_span(sys, -1, me as u16, &span, &ctx);
 }
 
 fn alloc_session_for_conn(s: &mut TlsState, conn_id: u16) -> Option<usize> {
@@ -3854,6 +3844,9 @@ fn alloc_session_for_conn(s: &mut TlsState, conn_id: u16) -> Option<usize> {
     }
 }
 
+/// A session lookup that found none.
+const NO_SESSION: i32 = -1;
+
 fn find_session_by_conn_id(s: &TlsState, conn_id: u16) -> i32 {
     let mut i = 0;
     while i < s.sessions.len() {
@@ -3862,7 +3855,7 @@ fn find_session_by_conn_id(s: &TlsState, conn_id: u16) -> i32 {
         }
         i += 1;
     }
-    -1
+    NO_SESSION
 }
 
 // ── Cleartext-passthrough conn tracking ────────────────
@@ -4133,7 +4126,7 @@ fn connect_expected(
 /// identity may be forwarded. The gate `module_new` cannot apply — it has
 /// no dial yet — sits here: a `ca_dns` client authenticates a name or an
 /// address on every connect, and a dial that names neither (a name too long
-/// to hold) is refused `EPERM`, not forwarded unauthenticated.
+/// to hold) is refused `DENIED`, not forwarded unauthenticated.
 fn connect_admissible(s: &TlsState, expected_len: u8) -> bool {
     if !peer_auth_admissible(s) {
         return false;
@@ -4309,7 +4302,7 @@ unsafe fn platform_cert_reason(
         request.as_mut_ptr(),
         len,
     );
-    if rc == abi::errno::EAGAIN {
+    if rc == abi::answer::RETRY {
         // The provider is still working on this chain (or reading its
         // store): the same request is asked again on a later step.
         return (CERT_PENDING, false);
@@ -4353,7 +4346,7 @@ unsafe fn platform_cert_reason(
         pos = put_text(&mut buf, pos, b" checks=0x");
         let hi = (checks >> 4) & 0xF;
         let lo = checks & 0xF;
-        let hex = |n: u8| if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+        let hex = |n: u8| hex::digit(n);
         if pos + 2 <= buf.len() {
             buf[pos] = hex(hi);
             buf[pos + 1] = hex(lo);
@@ -6097,7 +6090,7 @@ unsafe fn vault_sign_digest(s: &TlsState, digest: &[u8; 32], sig: &mut [u8]) -> 
         sig.as_mut_ptr(),
         sig.len(),
     );
-    if rc == abi::errno::EAGAIN || rc == abi::errno::EBUSY {
+    if rc == abi::answer::RETRY || rc == abi::answer::BUSY {
         VaultSign::Pending
     } else if rc > 0 && rc as usize <= sig.len() {
         VaultSign::Done(rc as usize)
@@ -6391,7 +6384,7 @@ unsafe fn tls_send_closed(s: &mut TlsState, conn_id: u16, kind: u8) -> bool {
 /// `MSG_CONNECTED` or a TAGGED `MSG_ERROR` ends (net_proto `MSG_ERROR`). A
 /// `MSG_CLOSED` under an id it never learned names nothing it holds, so it
 /// would sit until its own connect timeout. It is answered instead as the
-/// connect failure it is: `[conn_id][ECONNREFUSED][requester tag]`, on the
+/// connect failure it is: `[conn_id][REFUSED][requester tag]`, on the
 /// tag its dial carried, the shape every other refused dial here takes.
 /// Every other session — established, or an accept its consumer has not
 /// seen — is told `MSG_CLOSED` `CLOSED_GONE`.
@@ -6399,7 +6392,7 @@ unsafe fn tell_session_ended(s: &mut TlsState, idx: usize) -> bool {
     let cid = s.sessions[idx].conn_id;
     if s.sessions[idx].held_msg_type == NET_MSG_CONNECTED {
         let tb = s.sessions[idx].downstream_tag.to_le_bytes();
-        let err = [abi::errno::ECONNREFUSED as i8 as u8, tb[0], tb[1]];
+        let err = [abi::answer::REFUSED as i8 as u8, tb[0], tb[1]];
         return tls_write_or_count(
             s,
             s.clear_out,
@@ -6532,16 +6525,9 @@ unsafe fn forward_held_completion(s: &mut TlsState, idx: usize) {
         let flags = s.sessions[idx].trace_ctx_flags;
         let sys = &*s.syscalls;
         let mut scratch = [0u8; NET_FRAME_HDR + stream_trace::CTX_LEN];
-        let wrote = dev_net_send_trace_ctx(
-            sys,
-            s.clear_out,
-            conn_id,
-            &trace,
-            &own,
-            flags,
-            scratch.as_mut_ptr(),
-            scratch.len(),
-        );
+        let ctx = stream_trace::ctx(conn_id, &trace, &own, flags);
+        let wrote =
+            dev_net_send_trace_ctx(sys, s.clear_out, &ctx, scratch.as_mut_ptr(), scratch.len());
         if wrote {
             s.sessions[idx].trace_ctx_pending = false;
         }
@@ -7011,21 +6997,21 @@ unsafe fn pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
 
     let alpn: &[u8] = &offer[..offer_len];
     let x25519_pub = sess.driver.x25519_public;
-    let msg_len = build_client_hello_sni(
-        &random,
-        &session_id,
-        &sess.driver.ecdh_public,
-        if X25519_OFFERED {
+    let hello = ClientHelloOffer {
+        random: &random,
+        session_id: &session_id,
+        p256_share: &sess.driver.ecdh_public,
+        x25519_share: if X25519_OFFERED {
             Some(&x25519_pub)
         } else {
             None
         },
-        &[],
+        suites: TLS13_RECORD_SUITES,
+        quic_tp: &[],
         alpn,
         sni,
-        TLS13_RECORD_SUITES,
-        &mut sess.driver.scratch,
-    );
+    };
+    let msg_len = build_client_hello(&hello, &mut sess.driver.scratch);
 
     // Init transcript (will switch if AES-256-GCM selected)
     sess.driver.transcript = Some(Transcript::new(HashAlg::Sha256));
@@ -7567,7 +7553,6 @@ unsafe fn tls_write_frame(
 /// `frame_write_dropped` counter and returns false. Use for sends
 /// where the peer / HTTP consumer can recover by timeout
 /// (close notifications, alerts, CMD_BIND pass-through).
-#[allow(clippy::too_many_arguments, reason = "mirrors tls_write_frame")]
 unsafe fn tls_write_or_count(
     s: &mut TlsState,
     chan: i32,
@@ -8151,7 +8136,7 @@ fluxor_rt::wasm_entry!();
 
 #[cfg(feature = "host-test")]
 pub mod test_helpers {
-    //! Host-side introspection for the harness. Not compiled into PIC firmware.
+    //! Host-side introspection of session state. Not compiled into PIC firmware.
 
     use super::{find_session_by_conn_id, SessionState, TlsState};
 

@@ -507,9 +507,7 @@ pub struct DtlsHandshakeReassembler {
     pub msg_type: u8,
     pub total_len: usize,
     pub buf: [u8; DTLS_HS_REASSEMBLY_BUF],
-    /// Bitmap of received bytes — bit i = 1 if `buf[i]` filled. We use
-    /// a coarser-grained "fragment list" in production; the bitmap is
-    /// here for a self-contained test harness.
+    /// Bitmap of received bytes — bit i = 1 if `buf[i]` filled.
     pub seen: [u8; DTLS_HS_REASSEMBLY_BUF / 8],
     pub active: bool,
 }
@@ -799,121 +797,120 @@ pub unsafe fn dtls_recv_into_driver(
 /// IPv4/IPv6 + UDP headers (28-48 bytes) on the wire.
 pub const DTLS_HS_MAX_FRAGMENT: usize = 1024;
 
-/// Emit ONE DTLS record carrying the next outstanding fragment of the
-/// head-of-queue handshake message in `driver.out_buf`. Each fragment
-/// is at most `DTLS_HS_MAX_FRAGMENT` body bytes; subsequent fragments
-/// share `message_seq` and advance `fragment_offset`. The caller is
-/// expected to invoke this once per outbound datagram (loop in their
-/// drain) so each fragment ships in its own UDP packet.
-///
-/// Returns the number of bytes written, or 0 if no message is queued
-/// or `out` is too small. Once all fragments of a message are emitted,
-/// the message is consumed from `driver.out_buf`, `next_send_msg_seq`
-/// is bumped, and `frag_off_state` is reset to 0.
-///
-/// # Safety
-/// `out` is a caller-supplied buffer sized at least `DTLS_HS_MAX_FRAGMENT
-/// + 34` bytes. The body bounds-checks every write against `out.len()`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "DTLS emit wire-shape: signature mirrors the per-direction state (epoch/seq/keys) that the kernel keeps separate from the unified record buffer"
-)]
-pub unsafe fn dtls_emit_from_driver(
-    suite: CipherSuite,
-    is_initial: bool,
-    write_keys: &mut TrafficKeys,
-    state: &mut DtlsRecord,
-    next_send_msg_seq: &mut u16,
-    frag_off_state: &mut usize,
-    driver: &mut HandshakeDriver,
-    out: &mut [u8],
-) -> usize {
-    if driver.out_len < 4 {
-        return 0;
-    }
-    let msg_type = driver.out_buf[0];
-    let body_len = ((driver.out_buf[1] as usize) << 16)
-        | ((driver.out_buf[2] as usize) << 8)
-        | (driver.out_buf[3] as usize);
-    let total_tls = 4 + body_len;
-    if driver.out_len < total_tls {
-        return 0;
-    }
-
-    let frag_off = *frag_off_state;
-    if frag_off >= body_len {
-        // Stale state — reset and treat as start of new message.
-        *frag_off_state = 0;
-        return 0;
-    }
-    let frag_len = (body_len - frag_off).min(DTLS_HS_MAX_FRAGMENT);
-    let mseq = *next_send_msg_seq;
-
-    let dtls_msg_len = DTLS_HS_HEADER_LEN + frag_len;
-    let mut dtls_msg = [0u8; DTLS_HS_HEADER_LEN + DTLS_HS_MAX_FRAGMENT];
-    dtls_msg[0] = msg_type;
-    dtls_msg[1] = (body_len >> 16) as u8;
-    dtls_msg[2] = (body_len >> 8) as u8;
-    dtls_msg[3] = body_len as u8;
-    dtls_msg[4] = (mseq >> 8) as u8;
-    dtls_msg[5] = mseq as u8;
-    dtls_msg[6] = (frag_off >> 16) as u8;
-    dtls_msg[7] = (frag_off >> 8) as u8;
-    dtls_msg[8] = frag_off as u8;
-    dtls_msg[9] = (frag_len >> 16) as u8;
-    dtls_msg[10] = (frag_len >> 8) as u8;
-    dtls_msg[11] = frag_len as u8;
-    core::ptr::copy_nonoverlapping(
-        driver.out_buf.as_ptr().add(4 + frag_off),
-        dtls_msg.as_mut_ptr().add(DTLS_HS_HEADER_LEN),
-        frag_len,
-    );
-
-    let written = if is_initial {
-        let total = DTLS_UNIFIED_HDR_LEN + dtls_msg_len;
-        if out.len() < total {
+impl DtlsEndpoint {
+    /// Emit ONE DTLS record carrying the next outstanding fragment of the
+    /// head-of-queue handshake message in `driver.out_buf`. Each fragment
+    /// is at most `DTLS_HS_MAX_FRAGMENT` body bytes; subsequent fragments
+    /// share `message_seq` and advance `fragment_offset`. The caller is
+    /// expected to invoke this once per outbound datagram (loop in their
+    /// drain) so each fragment ships in its own UDP packet.
+    ///
+    /// Returns the number of bytes written, or 0 if no message is queued
+    /// or `out` is too small. Once all fragments of a message are emitted,
+    /// the message is consumed from `driver.out_buf`, `next_send_msg_seq`
+    /// is bumped, and `current_frag_off` is reset to 0.
+    ///
+    /// # Safety
+    /// `out` is a caller-supplied buffer sized at least `DTLS_HS_MAX_FRAGMENT
+    /// + 34` bytes. The body bounds-checks every write against `out.len()`.
+    pub unsafe fn emit_from_driver(&mut self, out: &mut [u8]) -> usize {
+        let suite = self.driver.suite;
+        let is_initial = self.send_is_initial();
+        let DtlsEndpoint {
+            driver,
+            write_keys,
+            send_state: state,
+            next_send_msg_seq,
+            current_frag_off: frag_off_state,
+            ..
+        } = self;
+        if driver.out_len < 4 {
             return 0;
         }
-        let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
-        build_dtls_header(state.epoch, state.send_seq, dtls_msg_len, &mut hdr);
-        out[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
-        core::ptr::copy_nonoverlapping(
-            dtls_msg.as_ptr(),
-            out.as_mut_ptr().add(DTLS_UNIFIED_HDR_LEN),
-            dtls_msg_len,
-        );
-        state.send_seq = state.send_seq.wrapping_add(1);
-        total
-    } else {
-        encrypt_dtls_record(
-            suite,
-            write_keys,
-            state,
-            22u8,
-            &dtls_msg[..dtls_msg_len],
-            out,
-        )
-    };
-
-    if written == 0 {
-        return 0;
-    }
-    *frag_off_state = frag_off + frag_len;
-    if *frag_off_state >= body_len {
-        // Last fragment — consume the TLS-headered message and advance.
-        let remain = driver.out_len - total_tls;
-        if remain > 0 {
-            core::ptr::copy(
-                driver.out_buf.as_ptr().add(total_tls),
-                driver.out_buf.as_mut_ptr(),
-                remain,
-            );
+        let msg_type = driver.out_buf[0];
+        let body_len = ((driver.out_buf[1] as usize) << 16)
+            | ((driver.out_buf[2] as usize) << 8)
+            | (driver.out_buf[3] as usize);
+        let total_tls = 4 + body_len;
+        if driver.out_len < total_tls {
+            return 0;
         }
-        driver.out_len = remain;
-        *next_send_msg_seq = next_send_msg_seq.wrapping_add(1);
-        *frag_off_state = 0;
+
+        let frag_off = *frag_off_state;
+        if frag_off >= body_len {
+            // Stale state — reset and treat as start of new message.
+            *frag_off_state = 0;
+            return 0;
+        }
+        let frag_len = (body_len - frag_off).min(DTLS_HS_MAX_FRAGMENT);
+        let mseq = *next_send_msg_seq;
+
+        let dtls_msg_len = DTLS_HS_HEADER_LEN + frag_len;
+        let mut dtls_msg = [0u8; DTLS_HS_HEADER_LEN + DTLS_HS_MAX_FRAGMENT];
+        dtls_msg[0] = msg_type;
+        dtls_msg[1] = (body_len >> 16) as u8;
+        dtls_msg[2] = (body_len >> 8) as u8;
+        dtls_msg[3] = body_len as u8;
+        dtls_msg[4] = (mseq >> 8) as u8;
+        dtls_msg[5] = mseq as u8;
+        dtls_msg[6] = (frag_off >> 16) as u8;
+        dtls_msg[7] = (frag_off >> 8) as u8;
+        dtls_msg[8] = frag_off as u8;
+        dtls_msg[9] = (frag_len >> 16) as u8;
+        dtls_msg[10] = (frag_len >> 8) as u8;
+        dtls_msg[11] = frag_len as u8;
+        core::ptr::copy_nonoverlapping(
+            driver.out_buf.as_ptr().add(4 + frag_off),
+            dtls_msg.as_mut_ptr().add(DTLS_HS_HEADER_LEN),
+            frag_len,
+        );
+
+        let written = if is_initial {
+            let total = DTLS_UNIFIED_HDR_LEN + dtls_msg_len;
+            if out.len() < total {
+                return 0;
+            }
+            let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
+            build_dtls_header(state.epoch, state.send_seq, dtls_msg_len, &mut hdr);
+            out[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
+            core::ptr::copy_nonoverlapping(
+                dtls_msg.as_ptr(),
+                out.as_mut_ptr().add(DTLS_UNIFIED_HDR_LEN),
+                dtls_msg_len,
+            );
+            state.send_seq = state.send_seq.wrapping_add(1);
+            total
+        } else {
+            encrypt_dtls_record(
+                suite,
+                write_keys,
+                state,
+                22u8,
+                &dtls_msg[..dtls_msg_len],
+                out,
+            )
+        };
+
+        if written == 0 {
+            return 0;
+        }
+        *frag_off_state = frag_off + frag_len;
+        if *frag_off_state >= body_len {
+            // Last fragment — consume the TLS-headered message and advance.
+            let remain = driver.out_len - total_tls;
+            if remain > 0 {
+                core::ptr::copy(
+                    driver.out_buf.as_ptr().add(total_tls),
+                    driver.out_buf.as_mut_ptr(),
+                    remain,
+                );
+            }
+            driver.out_len = remain;
+            *next_send_msg_seq = next_send_msg_seq.wrapping_add(1);
+            *frag_off_state = 0;
+        }
+        written
     }
-    written
 }
 
 /// All DTLS-side state owed by a single endpoint (one peer).
@@ -998,14 +995,7 @@ impl DtlsEndpoint {
 //      labels Initial=0, EarlyData=1, Handshake=2, Application=3).
 //
 //   3. After each pump step, drain driver.out_buf:
-//        let n = dtls_emit_from_driver(
-//            ep.driver.suite,
-//            ep.send_is_initial(),
-//            &mut ep.write_keys,
-//            &mut ep.send_state,
-//            &mut ep.next_send_msg_seq,
-//            &mut ep.driver,
-//            &mut datagram_out);
+//        let n = ep.emit_from_driver(&mut datagram_out);
 //        if n > 0 { CMD_DG_SEND_TO peer P with datagram_out[..n] }
 //
 //   4. Arm `ep.retx_timer.arm(now_ms)` after sending each handshake
@@ -1019,7 +1009,7 @@ impl DtlsEndpoint {
 //
 // Fragmentation: real deployments split handshake messages > MTU
 // across multiple DTLS records by emitting multiple
-// `dtls_emit_from_driver` calls with adjusted fragment_offset /
+// `DtlsEndpoint::emit_from_driver` calls with adjusted fragment_offset /
 // fragment_length in the DTLS handshake header. The reassembler
 // already accepts out-of-order fragments via its bitmap.
 //

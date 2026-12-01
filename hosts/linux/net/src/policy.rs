@@ -46,9 +46,9 @@
 //! backend on no segment masquerades. The gateway is read when the table is
 //! rendered, so the segment is written before the tables that hairpin to it;
 //! a segment table that cannot be read consistently then refuses the
-//! REPLACE (`EAGAIN`) rather than rendering a masquerade in its place.
+//! REPLACE (`RETRY`) rather than rendering a masquerade in its place.
+use fluxor_abi::answer;
 use fluxor_abi::contracts::net::policy as wire;
-use fluxor_abi::errno;
 use std::fmt::Write as _;
 
 /// `(proto, vip, vport)` — what a DNAT is keyed by when records merge.
@@ -93,7 +93,7 @@ fn hairpin_source(backend: u32) -> Option<u32> {
     hairpin_gateway(backend).ok().flatten()
 }
 
-/// The segment gateway holding `backend`; `Err(EAGAIN)` when the segment
+/// The segment gateway holding `backend`; `Err(RETRY)` when the segment
 /// table was being replaced across every bounded read.
 fn hairpin_gateway(backend: u32) -> Result<Option<u32>, i32> {
     use fluxor_abi::contracts::net::route as nr;
@@ -379,7 +379,7 @@ pub fn removed_backends(old: &[u8], new: Option<&[u8]>) -> Vec<(u8, u32, u16, u3
 
 fn apply(name: &[u8], old: Option<&[u8]>, rules: Option<&[u8]>) -> Result<(), i32> {
     let Some(n) = valid_name(name) else {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     };
     let inc = crate::instance::incarnation();
     if let Some(dir) = dry_run_dir() {
@@ -387,7 +387,7 @@ fn apply(name: &[u8], old: Option<&[u8]>, rules: Option<&[u8]>) -> Result<(), i3
         let path = format!("{dir}/{n}.nft");
         return std::fs::write(&path, script).map_err(|e| {
             log::warn!("[net_policy] dry run: cannot write {path}: {e}");
-            errno::ERROR
+            answer::FAILED
         });
     }
     // A table under a tag that is not live would be collected by the next
@@ -444,6 +444,7 @@ pub fn discard_address_flows(addr: [u8; 4]) -> usize {
 /// tool dependency). Needs CAP_NET_ADMIN, probed from the effective set;
 /// without it nothing is discarded and the gap is logged once.
 pub mod ctnl {
+    use fluxor_host_lane::privilege::{self, cap};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const NETLINK_NETFILTER: i32 = 12;
@@ -466,7 +467,6 @@ pub mod ctnl {
     const CTA_PROTO_SRC_PORT: u16 = 2;
     const CTA_PROTO_DST_PORT: u16 = 3;
     const NLA_TYPE_MASK: u16 = 0x3fff;
-    const CAP_NET_ADMIN: u32 = 12;
 
     /// Which flows to discard.
     pub enum Match {
@@ -513,18 +513,6 @@ pub mod ctnl {
                 }
             }
         }
-    }
-
-    /// Whether this runtime holds CAP_NET_ADMIN (the effective set).
-    pub fn permitted() -> bool {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|s| {
-                s.lines()
-                    .find_map(|l| l.strip_prefix("CapEff:"))
-                    .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-            })
-            .is_some_and(|c| c & (1 << CAP_NET_ADMIN) != 0)
     }
 
     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -630,7 +618,7 @@ pub mod ctnl {
             if rc >= 0 {
                 return true;
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 return false;
             }
         }
@@ -640,7 +628,7 @@ pub mod ctnl {
         loop {
             // SAFETY: `buf` is a live, writable buffer of its own length.
             let n = unsafe { libc::recv(s.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-            if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 return n;
             }
         }
@@ -662,7 +650,7 @@ pub mod ctnl {
     /// Discard every flow `m` matches; the count discarded. Nothing (and a
     /// warning, once) without CAP_NET_ADMIN.
     pub fn discard(m: &Match) -> usize {
-        if !permitted() {
+        if !privilege::holds(cap::NET_ADMIN) {
             if !WARNED.swap(true, Ordering::Relaxed) {
                 log::warn!(
                     "[net_policy] no CAP_NET_ADMIN: connection state of removed backends is kept"

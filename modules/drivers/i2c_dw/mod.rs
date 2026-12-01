@@ -7,14 +7,6 @@
 //! and run at 100-400 KHz, so polling is efficient and simpler.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -236,7 +228,7 @@ unsafe fn poll_i2c_transfer(s: &mut I2cState, idx: usize) {
     let abrt = i2c_reg_read(sys, bus, IC_TX_ABRT_SRC);
     if abrt != 0 {
         let _ = i2c_reg_read(sys, bus, IC_CLR_TX_ABRT);
-        (*tp).result = -5; // EIO
+        (*tp).result = -5; // IO_FAILED
         (*tp).active = 0;
         (*tp).done = 1;
         return;
@@ -380,10 +372,10 @@ pub unsafe extern "C" fn i2c_dispatch(
 
     if opcode == I2C_OPEN {
         let Some((bus, addr)) = abi::contracts::hal::i2c::open::decode(arg) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         if bus as usize >= MAX_BUSES {
-            return E_INVAL;
+            return answer::INVALID;
         }
         let mut i = 0usize;
         while i < MAX_HANDLES {
@@ -404,11 +396,11 @@ pub unsafe extern "C" fn i2c_dispatch(
             }
             i += 1;
         }
-        return E_BUSY;
+        return answer::BUSY;
     }
 
     let Some(idx) = live_idx(s, handle) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let tp = s.transfers.as_mut_ptr().add(idx);
 
@@ -422,7 +414,7 @@ pub unsafe extern "C" fn i2c_dispatch(
         }
         I2C_WRITE | I2C_READ | I2C_WRITE_READ => {
             if (*tp).pending != 0 || (*tp).active != 0 {
-                return E_BUSY;
+                return answer::BUSY;
             }
             let tx_len = if opcode == I2C_READ { 0 } else { data_len };
             let rx_len = if opcode == I2C_WRITE {
@@ -430,16 +422,16 @@ pub unsafe extern "C" fn i2c_dispatch(
             } else {
                 match abi::contracts::hal::i2c::read::decode(arg) {
                     Some(n) => n as usize,
-                    None => return E_INVAL,
+                    None => return answer::INVALID,
                 }
             };
             if tx_len > XFER_MAX || rx_len > XFER_MAX {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if (opcode != I2C_READ && (tx_len == 0 || data.is_null()))
                 || (opcode != I2C_WRITE && rx_len == 0)
             {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if tx_len > 0 {
                 core::ptr::copy_nonoverlapping(data, (*tp).buf.as_mut_ptr(), tx_len);
@@ -460,7 +452,7 @@ pub unsafe extern "C" fn i2c_dispatch(
         }
         I2C_POLL => {
             if (*tp).pending != 0 || (*tp).active != 0 {
-                return E_AGAIN;
+                return answer::RETRY;
             }
             if (*tp).done == 0 {
                 return 0;
@@ -477,7 +469,7 @@ pub unsafe extern "C" fn i2c_dispatch(
             let bus = (*s.handles.as_ptr().add(idx)).bus_id as usize;
             let bi = s.buses.as_mut_ptr().add(bus);
             if (*bi).bus_owner >= 0 && (*bi).bus_owner != idx as i8 {
-                return E_BUSY;
+                return answer::BUSY;
             }
             (*bi).bus_owner = idx as i8;
             0
@@ -490,7 +482,7 @@ pub unsafe extern "C" fn i2c_dispatch(
             }
             0
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -528,10 +520,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<I2cState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut I2cState);
         s.syscalls = syscalls as *const SyscallTable;

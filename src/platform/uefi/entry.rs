@@ -193,7 +193,7 @@ impl Console {
             let d = ((v >> (shift * 4)) & 0xF) as u8;
             if d != 0 || started || shift == 0 {
                 started = true;
-                self.putc(if d < 10 { b'0' + d } else { b'a' + d - 10 });
+                self.putc(crate::abi::wire::hex::digit(d));
             }
         }
     }

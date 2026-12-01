@@ -13,7 +13,7 @@ Debug PIC Module
 |---|---|---|---|
 | `data` | input | `OctetStream` |  |
 
-Builds for: `rp2350`, `bcm2712`, `linux`, `uefi`. [manifest.toml](manifest.toml) is the declaration.
+Builds for: `rp2350`, `bcm2712`, `process`, `uefi`. [manifest.toml](manifest.toml) is the declaration.
 
 ## Parameters
 

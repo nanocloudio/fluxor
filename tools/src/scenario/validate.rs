@@ -16,8 +16,8 @@
 ///   - `serve:` names a defined wasm component.
 ///   - Two `serve:` bindings have distinct `prefix`es; a `list:` binding's
 ///     `path` names a directory below `/`.
-///   - `runtime_override:` is `linux`; never on a wasm
-///     component.
+///   - `runtime_override:` names a process host (`[kernel] process`); never
+///     on a wasm component.
 ///   - `port:` and `duration:` are never on a wasm component: it is served,
 ///     not spawned.
 ///   - `host_page:` exists on disk (when set).
@@ -99,7 +99,7 @@ pub fn validate(scenario: &Scenario, scenario_path: &Path) -> Result<()> {
 
         if let Some(ovr) = &comp.runtime_override {
             match ovr.as_str() {
-                "linux" => {}
+                p if crate::target::is_process_target(p) => {}
                 "wasm" => {
                     return Err(Error::Config(format!(
                         "scenario {}: component `{}` has `runtime_override: wasm`. \
@@ -112,10 +112,14 @@ pub fn validate(scenario: &Scenario, scenario_path: &Path) -> Result<()> {
                 other => {
                     return Err(Error::Config(format!(
                         "scenario {}: component `{}` has `runtime_override: {}`. \
-                         Must be `linux`.",
+                         Must name a process host ({}).",
                         scenario_path.display(),
                         name,
-                        other
+                        other,
+                        crate::target::process_hosts()
+                            .map(|h| h.name)
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )));
                 }
             }
@@ -275,7 +279,7 @@ pub fn validate(scenario: &Scenario, scenario_path: &Path) -> Result<()> {
 }
 
 /// Sniff a graph YAML's `target:` field cheaply. Returns the raw string
-/// (e.g. `"wasm"`, `"pi5"`, `"linux"`, `"pico2w"`); empty string on any
+/// (e.g. `"wasm"`, `"pi5"`, a process host, `"pico2w"`); empty string on any
 /// parse error. We deliberately do NOT fully parse the graph here —
 /// that's `cmd_build`'s job.
 fn sniff_graph_target(path: &Path) -> Option<String> {

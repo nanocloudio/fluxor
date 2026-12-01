@@ -4,7 +4,7 @@ hardware_targets = ["bcm2712", "rp2350", "wasm"]
 # On-device placement resolver. Maps
 # a stream of `input::surface_traits` records onto a `presentation.layout` — the
 # per-control disposition (chrome / content / bound / hidden) + physical-button
-# legend — so a Linux-display or bare-metal-panel surface adapts its UI without a
+# legend — so a host-display or bare-metal-panel surface adapts its UI without a
 # host. The browser runs the same algorithm in JS; this is its silicon twin.
 #
 # PIC module: the control-intent table + surface policy (chrome region, button

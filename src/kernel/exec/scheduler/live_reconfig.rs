@@ -65,10 +65,11 @@ pub fn active_module_count() -> usize {
 }
 
 /// Invoke `module_drain()` on module N. Returns the module's return code,
-/// or -1 if the module is not drain-capable or the index is invalid.
+/// `INVALID` for an index past the slots, or `UNKNOWN_OP` if the module is not
+/// drain-capable.
 pub fn call_module_drain(module_idx: usize) -> i32 {
     if module_idx >= module_slots() {
-        return -1;
+        return crate::kernel::sys::answer::INVALID;
     }
     // SAFETY: scheduler-thread read.
     let sched = unsafe {
@@ -82,7 +83,7 @@ pub fn call_module_drain(module_idx: usize) -> i32 {
         // is its ABI surface invoked from a safe scheduler context.
         with_module_context(module_idx, || unsafe { m.call_drain() })
     } else {
-        -1
+        crate::kernel::sys::answer::UNKNOWN_OP
     }
 }
 

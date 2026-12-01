@@ -2,15 +2,12 @@
 // Metal module-graph `workload` backend (contract class `workload`).
 // ============================================================================
 //
-// The bare-metal realization of the `workload` contract: a workload is an owned
-// module subgraph, staged onto the live graph via the already-built owner /
-// live-graph primitives.
-// A process host's platform has a host-process backend of its own beside it.
-// It lives in `src/kernel` — not `src/platform/bcm2712` — because the
-// logic is kernel-generic: splice/`free_owner`/`owner_pause`
-// reach the run loop on a process host too, so this dispatch runs end-to-end
-// there (the metal registration in `bcm2712::bcm_init_providers` is a thin
-// wrapper that installs `workload_dispatch` as the 0x1A provider).
+// The `workload` contract realised as an owned module subgraph, staged onto
+// the live graph through the owner and live-graph primitives. It is the
+// kernel's, not a platform's: splice, `free_owner` and `owner_pause` are the
+// same on every target, and a platform installs `workload_dispatch` as its
+// `workload` provider. A process host also has a host-process backend of its
+// own beside it.
 //
 // Per-op mapping:
 //   CREATE  — decode the `source_ref` composed graph → the splice; stage paused
@@ -41,12 +38,13 @@
 // so this holds naturally; there is no secondary-core path into this backend.
 
 use crate::abi::contracts::workload as wl;
+use crate::abi::wire::le;
 use crate::kernel::exec::scheduler::{self, OwnerLiveStatus, OWNER_STATE_PAUSED};
 use crate::kernel::exec::scheduler::{live, splice};
 use crate::kernel::exec::step_guard::fault_type;
 use crate::kernel::module::code_region;
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::workload::owner::{OwnerHandle, OWNER_NODE, OWNER_TABLE_SLOTS};
 
 /// One admitted metal workload: its owner subgraph. Mirrors a process host's
@@ -119,7 +117,7 @@ pub unsafe fn size(owners: usize) -> Result<(), crate::kernel::mem::table::Table
 /// Whether the calling module may act on the workload in slot `widx`: its
 /// owner is the one that created it (began its `CREATE`), or it acts with
 /// the node's authority (the node agent). Every handle op, `LOOKUP` and
-/// `DESTROY` by identity answer anyone else `EACCES`.
+/// `DESTROY` by identity answer anyone else `DENIED`.
 unsafe fn may_act_on(widx: usize) -> bool {
     let holders = &*core::ptr::addr_of!(FMOD_HOLDERS);
     may_act_as(holders.get(widx).copied().unwrap_or(OWNER_NODE))
@@ -214,7 +212,7 @@ fn pending_blob() -> Option<&'static mut [u8]> {
 }
 
 /// Modules a `CREATE` instantiates per call. A subgraph with more answers
-/// `EINPROGRESS` between batches, so no call holds the scheduler for longer
+/// `IN_PROGRESS` between batches, so no call holds the scheduler for longer
 /// than a few module loads.
 pub const CREATE_MODULES_PER_CALL: usize = 4;
 
@@ -256,15 +254,6 @@ fn spec_digest(spec: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
-#[inline]
-fn rd_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-#[inline]
-fn rd_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
 // Composed-graph header fields (`fluxor_contracts::graph`, little-endian).
 const GRAPH_OWNER_UID_OFF: usize = 12;
 const GRAPH_STATE_CAP_OFF: usize = 28;
@@ -276,7 +265,7 @@ const GRAPH_BUFFER_CAP_OFF: usize = 32;
 /// new meter).
 #[inline]
 fn clamp_cap(buf: &mut [u8], off: usize, mem_ceil: Option<u32>) {
-    let existing = rd_u32(buf, off);
+    let existing = le::read_u32(buf, off);
     let clamped = match mem_ceil {
         None => existing,
         Some(m) if existing == 0 => m,
@@ -289,7 +278,7 @@ fn clamp_cap(buf: &mut [u8], off: usize, mem_ceil: Option<u32>) {
 /// admit its pack, refuse a module holding a node privilege, copy the
 /// subgraph into the backend's own memory (carrying the header's identity
 /// and the memory ceiling there, never into the caller's spec), and reserve
-/// its owner with the storage the header admits. 0, or a negative errno with
+/// its owner with the storage the header admits. 0, or a negative answer with
 /// nothing left staged.
 ///
 /// Each step is its own frame, so the splice's admission runs under this
@@ -361,15 +350,15 @@ unsafe fn stage_pack(buf: &[u8], req: &CreateSpec<'_>) -> Result<Option<code_reg
     });
     if !ok {
         code_region::release(staged);
-        // ENOEXEC, not EACCES: the staged bytes are not the module they
+        // NOT_EXECUTABLE, not DENIED: the staged bytes are not the module they
         // claim to be — nothing is being denied, the payload is wrong. A
         // caller told this can fetch the code again, which is the only
         // refusal here that fetching can mend.
-        return Err(errno::ENOEXEC);
+        return Err(answer::NOT_EXECUTABLE);
     }
     if !code_region::seal(staged) {
         code_region::release(staged);
-        return Err(errno::EFAULT);
+        return Err(answer::BAD_ADDRESS);
     }
     Ok(Some(staged))
 }
@@ -388,27 +377,27 @@ unsafe fn own_subgraph(buf: &[u8], req: &CreateSpec<'_>) -> Result<&'static mut 
     // act on the node itself (registers, DMA, PCIe, reconfiguration, other
     // workloads, the host). Checked before any owner is allocated, against
     // the modules the node would instantiate.
-    let grants = splice::module_grants(src_graph).ok_or(errno::EINVAL)?;
+    let grants = splice::module_grants(src_graph).ok_or(answer::INVALID)?;
     if grants[0] & crate::abi::registry::CONTRACT_REACH_KERNEL != 0
         || grants[1] & crate::abi::registry::grant::REACH_KERNEL != 0
     {
-        // EACCES is this refusal's alone: of everything that can refuse a
+        // DENIED is this refusal's alone: of everything that can refuse a
         // create, this is the only one that is a permission. It is also the
         // only one nothing can mend — the pack would have to be built with
-        // different grants — so a caller told EACCES should stop, where
-        // ENOEXEC invites fetching the code again and EBUSY invites
+        // different grants — so a caller told DENIED should stop, where
+        // NOT_EXECUTABLE invites fetching the code again and BUSY invites
         // waiting. They shared this code once, and a caller that could not
         // tell them apart re-fetched a correct image for as long as it was
         // retried.
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
     // Every contract a module's claims require as configured is served to
     // the new owner: by a module of its own subgraph, a workload layer of
     // the node's or a platform provider that serves workloads. Refused here
     // rather than answered at the first call; an optional claim, and a
     // conditional one its params do not exercise, require nothing.
-    let provided = splice::module_provides(src_graph).ok_or(errno::EINVAL)?;
-    let required = splice::module_required_claims(src_graph).ok_or(errno::EINVAL)?;
+    let provided = splice::module_provides(src_graph).ok_or(answer::INVALID)?;
+    let required = splice::module_required_claims(src_graph).ok_or(answer::INVALID)?;
     for c in 0..64u16 {
         if required & (1u64 << c) != 0
             && provided & (1u64 << c) == 0
@@ -418,11 +407,11 @@ unsafe fn own_subgraph(buf: &[u8], req: &CreateSpec<'_>) -> Result<&'static mut 
                 "[workload] create refused: a module claims contract 0x{c:02x}, which no \
                  provider serves to a workload here and the workload does not compose"
             );
-            return Err(errno::ENOSYS);
+            return Err(answer::UNKNOWN_OP);
         }
     }
-    let pending = pending_blob().ok_or(errno::ENOSPC)?;
-    let blob = pending.get_mut(..src_graph.len()).ok_or(errno::E2BIG)?;
+    let pending = pending_blob().ok_or(answer::NO_SPACE)?;
+    let blob = pending.get_mut(..src_graph.len()).ok_or(answer::TOO_BIG)?;
     blob.copy_from_slice(src_graph);
     blob[GRAPH_OWNER_UID_OFF..GRAPH_OWNER_UID_OFF + 16].copy_from_slice(&req.identity);
     let mem_ceil = if req.memory_bytes == 0 {
@@ -452,14 +441,14 @@ unsafe fn install_storage_line(owner: OwnerHandle, req: &CreateSpec<'_>) -> Resu
     if ok {
         Ok(())
     } else {
-        Err(errno::ESRCH)
+        Err(answer::NO_SUBJECT)
     }
 }
 
 /// The staged add as the pending CREATE: its storage line installed before
 /// any of its modules runs, and the creator's own lanes (`Caller` edges)
 /// noted, each landing at the add's first edge plus its position. 0, or the
-/// negative errno with the add abandoned.
+/// negative answer with the add abandoned.
 ///
 /// # Safety
 /// Scheduler thread.
@@ -498,7 +487,7 @@ unsafe fn seat_pending(
     let src_graph = &buf[req.graph_off..req.graph_off + req.graph_len];
     let mut caller_edges = [splice::CallerEdge::default(); wl::MAX_CALLER_LANES * 2];
     let Some(caller_edge_count) = splice::caller_edges(src_graph, &mut caller_edges) else {
-        return abandon(staged_add, errno::EINVAL);
+        return abandon(staged_add, answer::INVALID);
     };
     crate::info!(
         "[workload] graph workload {}.{}: storage_bytes={}",
@@ -507,7 +496,7 @@ unsafe fn seat_pending(
         req.storage_bytes
     );
     let Some(st) = staging() else {
-        return abandon(staged_add, errno::ENOSPC);
+        return abandon(staged_add, answer::NO_SPACE);
     };
     st.pending = Some(PendingCreate {
         identity: req.identity,
@@ -538,7 +527,7 @@ struct CreateSpec<'a> {
 
 /// WORKLOAD_CREATE: stage a fmod-graph workload as a new owner subgraph from
 /// the spec in `buf` and, for a pack source, the module table in `pack`.
-/// Returns the workload slot's index, or a negative errno.
+/// Returns the workload slot's index, or a negative answer.
 ///
 /// Three phases, each its own frame so none is on the stack under another's
 /// deepest call: the spec read, the add begun, the add advanced and
@@ -564,26 +553,25 @@ unsafe fn workload_create(buf: &[u8], pack_bytes: &[u8]) -> i32 {
 /// Scheduler thread.
 #[inline(never)]
 unsafe fn parse_create<'a>(buf: &'a [u8], pack_bytes: &'a [u8]) -> Result<CreateSpec<'a>, i32> {
-    let (h, src, opts) = wl::CreateHeader::parse(buf).ok_or(errno::EINVAL)?;
+    let (h, src, opts) = wl::CreateHeader::parse(buf).ok_or(answer::INVALID)?;
     let storage_line = match h.storage {
         wl::STORAGE_OWN_ROOT => true,
         wl::STORAGE_NONE => false,
-        _ => return Err(errno::EINVAL),
+        _ => return Err(answer::INVALID),
     };
 
-    // ── Header validation (cheap, before any owner is allocated). Honest,
-    //    fail-closed: this backend realizes only what CAPS advertises.
-    // Backend selection is by source kind: only the fmod-graph source resolves
-    // to the metal backend (a host-process source → a process host's host-process backend).
+    // ── Header validation, before any owner is allocated: this backend
+    //    realises only what CAPS advertises, and only module-graph sources
+    //    (a host-process source is a process host's host-process backend's).
     if h.source_kind != wl::SOURCE_FMOD_GRAPH && h.source_kind != wl::SOURCE_FMOD_PACK {
-        return Err(errno::ENOSYS);
+        return Err(answer::UNKNOWN_OP);
     }
     // The posture is a floor: a node realizes the one posture its CAPS
     // names, and a request at or below it is realized there. HARDENED is
     // realized nowhere; a node with no protection backend runs no workload.
     match realized_posture() {
         Some(p) if h.posture <= p => {}
-        _ => return Err(errno::ENOSYS),
+        _ => return Err(answer::UNKNOWN_OP),
     }
 
     // Where the composed graph lies in the source section: all of it for a
@@ -593,13 +581,13 @@ unsafe fn parse_create<'a>(buf: &'a [u8], pack_bytes: &'a [u8]) -> Result<Create
     let (graph_off, graph_len, pack) = if h.source_kind == wl::SOURCE_FMOD_PACK {
         use wl::pack_ref;
         if source_ref_len < pack_ref::SIZE {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         let r = &buf[src_start..src_start + pack_ref::SIZE];
-        let pins = rd_u16(r, pack_ref::PIN_COUNT) as usize;
+        let pins = le::read_u16(r, pack_ref::PIN_COUNT) as usize;
         let head = pack_ref::SIZE + pins * pack_ref::PIN_SIZE;
         if pack_bytes.is_empty() || source_ref_len < head {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         (
             src_start + head,
@@ -610,7 +598,7 @@ unsafe fn parse_create<'a>(buf: &'a [u8], pack_bytes: &'a [u8]) -> Result<Create
         (src_start, source_ref_len, None)
     };
     if graph_len < fluxor_contracts::graph::HEADER_LEN {
-        return Err(errno::EINVAL); // not a composed graph
+        return Err(answer::INVALID); // not a composed graph
     }
     // The options: the endpoints the creator grants the owner and whether it
     // listens on addresses of its own only, required or not (a grant is
@@ -620,24 +608,24 @@ unsafe fn parse_create<'a>(buf: &'a [u8], pack_bytes: &'a [u8]) -> Result<Create
     // They are admitted with the owner (`seat_pending`).
     let mut own_address = false;
     for o in wl::opt::iter(&buf[opts.clone()]) {
-        let o = o.map_err(|()| errno::EINVAL)?;
+        let o = o.map_err(|()| answer::INVALID)?;
         let net = is_endpoint(&o) || is_own_address(&o);
         // Granting the node's endpoints, and saying where they are
         // reached, is the node's to do.
         if net && scheduler::caller_authority() != OWNER_NODE {
-            return Err(errno::EACCES);
+            return Err(answer::DENIED);
         }
         if is_endpoint(&o) {
             if o.val.len() != wl::endpoint::LEN {
-                return Err(errno::EINVAL);
+                return Err(answer::INVALID);
             }
         } else if is_own_address(&o) {
             if !o.val.is_empty() || own_address {
-                return Err(errno::EINVAL);
+                return Err(answer::INVALID);
             }
             own_address = true;
         } else if o.required() {
-            return Err(errno::ENOSYS);
+            return Err(answer::UNKNOWN_OP);
         }
     }
 
@@ -648,7 +636,7 @@ unsafe fn parse_create<'a>(buf: &'a [u8], pack_bytes: &'a [u8]) -> Result<Create
     // null identity names no one — every workload created with it would be
     // the same owner to anything keyed on it — so it is refused.
     if h.identity.iter().all(|&b| b == 0) {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     let spec = spec_digest(buf);
 
@@ -676,7 +664,7 @@ fn is_own_address(o: &wl::opt::Entry<'_>) -> bool {
 }
 
 /// Begin the CREATE's add, or check a continuation names the one being
-/// staged. 0, or the negative errno.
+/// staged. 0, or the negative answer.
 ///
 /// # Safety
 /// Scheduler thread.
@@ -685,7 +673,7 @@ unsafe fn open_create(buf: &[u8], req: &CreateSpec<'_>) -> i32 {
     let CreateSpec { identity, spec, .. } = *req;
     // A node whose plan seats no workload owner stages no CREATE.
     if staging().is_none() {
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     }
     // A CREATE being staged is continued by its own identity with the same
     // spec; anything else waits until it is published or abandoned.
@@ -695,12 +683,12 @@ unsafe fn open_create(buf: &[u8], req: &CreateSpec<'_>) -> i32 {
                 .and_then(|st| st.pending.as_ref())
                 .is_some_and(|p| p.spec == spec);
         if !same {
-            return errno::EBUSY;
+            return answer::BUSY;
         }
     } else {
         // One identity is one workload.
         if scheduler::owners().find_by_uid(identity).is_some() {
-            return errno::EEXIST;
+            return answer::EXISTS;
         }
         let rc = begin_create(buf, req);
         if rc != 0 {
@@ -721,7 +709,7 @@ unsafe fn advance_create() -> i32 {
     // ── One batch of the pending add; the rest of CREATE once its last
     //    module is in.
     let Some(p) = staging().and_then(|st| st.pending.as_mut()) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     if let Some(s) = p.pack {
         code_region::begin_staging(s);
@@ -729,7 +717,7 @@ unsafe fn advance_create() -> i32 {
     let batch = splice::instantiate_batch(&mut p.staged, CREATE_MODULES_PER_CALL);
     code_region::end_staging();
     match batch {
-        Ok(false) => return errno::EINPROGRESS,
+        Ok(false) => return answer::IN_PROGRESS,
         Ok(true) => {}
         Err(e) => {
             // The add rolled itself back; its pack goes with it.
@@ -746,14 +734,14 @@ unsafe fn advance_create() -> i32 {
 
 /// The pending add, every module in, published: the owner activated, paused
 /// for START and its workload slot allocated. The slot's index, or the
-/// negative errno with the owner rolled back.
+/// negative answer with the owner rolled back.
 ///
 /// # Safety
 /// Scheduler thread.
 #[inline(never)]
 unsafe fn publish_create() -> i32 {
     let Some(p) = staging().and_then(|st| st.pending.take()) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let edge_base = p.staged.edge_base();
     let caller_edges = p.caller_edges;
@@ -777,7 +765,7 @@ unsafe fn publish_create() -> i32 {
     //    pause it now so it does not run until START resumes it.
     if live::owner_pause(owner).is_err() {
         let _ = live::free_owner(owner);
-        return errno::EINVAL;
+        return answer::INVALID;
     }
 
     // ── Allocate the workload slot.
@@ -786,7 +774,7 @@ unsafe fn publish_create() -> i32 {
         Some(i) => i,
         None => {
             let _ = live::free_owner(owner); // don't leak the staged owner
-            return errno::ENOMEM;
+            return answer::NO_MEMORY;
         }
     };
     let mut lanes = [NO_LANE; wl::MAX_CALLER_LANES];
@@ -802,7 +790,7 @@ unsafe fn publish_create() -> i32 {
             }
             None => {
                 let _ = live::free_owner(owner);
-                return errno::ENOMEM;
+                return answer::NO_MEMORY;
             }
         };
         if ce.into_caller {
@@ -864,7 +852,7 @@ fn wait_state_map(rec: Option<&OwnerLiveStatus>) -> (u8, i32) {
 ///
 fn workload_wait(owner: Option<OwnerHandle>, out: &mut [u8]) -> i32 {
     if out.len() < 5 {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let rec = owner.and_then(scheduler::owner_live_status);
     let (state, code) = wait_state_map(rec.as_ref());
@@ -911,7 +899,7 @@ fn workload_options(out: &mut [u8]) -> i32 {
         out,
         &[(wl::endpoint::NS, &[wl::endpoint::KEY, wl::own_address::KEY])],
     ) {
-        0 => errno::ERANGE,
+        0 => answer::SHORT_BUFFER,
         n => n as i32,
     }
 }
@@ -1016,7 +1004,7 @@ unsafe fn live_stats_record(opcode: u32, rc: i32, us: u64) {
     let st = &mut *core::ptr::addr_of_mut!(LIVE_STATS);
     let us = us.min(u32::MAX as u64) as u32;
     let due = if opcode == wl::CREATE {
-        if rc == errno::EINPROGRESS {
+        if rc == answer::IN_PROGRESS {
             false
         } else if rc < 0 {
             st.create_fails = st.create_fails.wrapping_add(1);
@@ -1095,9 +1083,9 @@ unsafe fn create_op(arg: &mut [u8], data: &[u8]) -> i32 {
                 .get(..16)
                 .is_some_and(|a| pending.is_some_and(|id| a == id));
             return if names_it {
-                errno::EACCES
+                answer::DENIED
             } else {
-                errno::EBUSY
+                answer::BUSY
             };
         }
     }
@@ -1106,7 +1094,7 @@ unsafe fn create_op(arg: &mut [u8], data: &[u8]) -> i32 {
     let holder = pending_holder.unwrap_or_else(scheduler::caller_owner);
     // `arg` = the spec; `data` = a pack source's module table.
     let rc = workload_create(arg, data);
-    if rc == errno::EINPROGRESS {
+    if rc == answer::IN_PROGRESS {
         *pending_holder = Some(holder);
     } else {
         *pending_holder = None;
@@ -1130,13 +1118,13 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
     if opcode == wl::OWNERS {
         // Every owner's facts: the node's to read, as it alone composes them.
         if !scheduler::caller_authority().is_node() {
-            return errno::EACCES;
+            return answer::DENIED;
         }
         return crate::kernel::workload::owner_plan::owners_answer(data.as_mut());
     }
     if opcode == wl::LOOKUP {
         if arg.len() < 16 {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         let out = arg;
         let mut identity = [0u8; 16];
@@ -1144,16 +1132,16 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
         if pending_identity() == Some(identity) {
             let pending_holder = *core::ptr::addr_of!(PENDING_HOLDER);
             return if pending_holder.is_none_or(may_act_as) {
-                errno::EINPROGRESS
+                answer::IN_PROGRESS
             } else {
-                errno::EACCES
+                answer::DENIED
             };
         }
         let Some(widx) = slot_by_identity(&identity) else {
-            return errno::ENOENT;
+            return answer::NOT_FOUND;
         };
         if !may_act_on(widx) {
-            return errno::EACCES;
+            return answer::DENIED;
         }
         let owner = (&*core::ptr::addr_of!(FMOD_WORKLOADS))[widx].owner;
         out[0..2].copy_from_slice(&owner.slot.to_le_bytes());
@@ -1162,14 +1150,14 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
     }
     if opcode == wl::DESTROY && handle < 0 {
         if arg.len() < 16 {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         let mut identity = [0u8; 16];
         identity.copy_from_slice(&arg[..16]);
         if pending_identity() == Some(identity) {
             let pending_holder = &mut *core::ptr::addr_of_mut!(PENDING_HOLDER);
             if !pending_holder.is_none_or(may_act_as) {
-                return errno::EACCES;
+                return answer::DENIED;
             }
             // Abandon the staged CREATE: its add rolls back and its pack goes.
             abandon_pending();
@@ -1177,16 +1165,16 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
             return 0;
         }
         return match slot_by_identity(&identity) {
-            Some(widx) if !may_act_on(widx) => errno::EACCES,
+            Some(widx) if !may_act_on(widx) => answer::DENIED,
             Some(widx) => destroy_slot(widx),
-            None => errno::ENOENT,
+            None => answer::NOT_FOUND,
         };
     }
 
     let raw = handle;
     let owner_opt = slot_owner(raw);
     if raw >= 0 && !may_act_on(raw as usize) {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     // WAIT tolerates a reaped slot → EXITED: a status loop keeps polling
     // after DESTROY/KILL and must see the terminal state, not an error.
@@ -1194,28 +1182,28 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
         return workload_wait(owner_opt, arg);
     }
     let Some(owner) = owner_opt else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     match opcode {
         // START releases the create-time pause. Idempotent (resume of an
         // already-Active owner is a no-op).
         wl::START => match live::owner_resume(owner) {
             Ok(()) => 0,
-            Err(_) => errno::EINVAL,
+            Err(_) => answer::INVALID,
         },
         wl::PAUSE => match live::owner_pause(owner) {
             Ok(()) => 0,
-            Err(_) => errno::EINVAL,
+            Err(_) => answer::INVALID,
         },
         wl::RESUME => match live::owner_resume(owner) {
             Ok(()) => 0,
-            Err(_) => errno::EINVAL,
+            Err(_) => answer::INVALID,
         },
         wl::SIGNAL => {
             if arg.len() < 4 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
-            let signo = rd_u32(arg, 0);
+            let signo = le::read_u32(arg, 0);
             match signo {
                 // Graceful: move the owner to Draining (its graphs run dry).
                 wl::SIG_TERM => {
@@ -1234,7 +1222,7 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
                     let _ = live::free_owner(owner);
                     0
                 }
-                _ => errno::ENOSYS, // portable subset only
+                _ => answer::UNKNOWN_OP, // portable subset only
             }
         }
         // `arg = [key u8][dir u8]`: the channel of one of the caller's lanes.
@@ -1242,10 +1230,10 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
             // An owner that has gone (drained out, torn down elsewhere) took
             // its channels with it.
             if scheduler::owners_mut().lookup(owner).is_none() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let (Some(&key), Some(&dir)) = (arg.first(), arg.get(1)) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let slot = &(&*core::ptr::addr_of!(FMOD_WORKLOADS))[raw as usize];
             let Some(l) = slot
@@ -1254,21 +1242,21 @@ unsafe fn dispatch_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSp
                 .take(slot.lane_count as usize)
                 .find(|l| l.key == key)
             else {
-                return errno::ENOENT;
+                return answer::NOT_FOUND;
             };
             let ch = match dir {
                 wl::lane::TO_CALLER => l.to_caller,
                 wl::lane::FROM_CALLER => l.from_caller,
-                _ => return errno::EINVAL,
+                _ => return answer::INVALID,
             };
             if ch < 0 {
-                errno::ENOENT
+                answer::NOT_FOUND
             } else {
                 ch
             }
         }
         wl::DESTROY => destroy_slot(raw as usize),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 

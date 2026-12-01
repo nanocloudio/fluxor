@@ -12,7 +12,7 @@
 //! declared in the board TOML's `[platform.pcie]` section and generated into
 //! `ALIASES` by `build.rs`. Pi 5 declares `m2_primary` (PCIe1, external x1 —
 //! NVMe HAT+/M.2) and `rp1` (PCIe2, internal x4 → RP1). Only PCIe1 is brought up by the bare-metal kernel; binding to `rp1`
-//! returns ENODEV.
+//! returns NO_DEVICE.
 //!
 //! An entry names the endpoint directly on bus 1 of its root. A card that
 //! interposes a PCIe switch (endpoint on bus 2+) needs an updated BDF in the

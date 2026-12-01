@@ -1,6 +1,6 @@
 //! Chip abstraction layer — the `uefi` runtime.
 //!
-//! Kernel capacity is stated in `kernel::config` (`profile_uefi`).
+//! Kernel capacity is stated in `kernel::config` (`profile_server`).
 
 /// Default step deadline: the target TOML's, or the board's own (an emulated
 /// machine scales it).

@@ -4,7 +4,7 @@
 //! Provisions the `pi5_image_viewer` rig test's gallery: the assets
 //! ship inside the fmod via `include_bytes!` and are written
 //! chunk-per-step through OPEN_CREATE → WRITE×N → FSYNC → CLOSE —
-//! the same op sequence as the fs_write_smoke fixture — with E_AGAIN
+//! the same op sequence as the fs_write_smoke fixture — with RETRY
 //! retried across steps so fat32 init latency and block-ring
 //! backpressure are honoured cooperatively.
 //!
@@ -12,14 +12,6 @@
 //! (recurring — see the heartbeat below).
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -81,7 +73,7 @@ const PHASE_FAILED: u8 = 5;
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
-    fd: i32,
+    file: i32,
     /// Index of the file currently being staged (see `file()`).
     file_idx: usize,
     off: usize,
@@ -129,15 +121,15 @@ pub extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     unsafe {
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
-        s.fd = -1;
+        s.file = -1;
         s.file_idx = 0;
         s.off = 0;
         s.last_rc = 0;
@@ -152,11 +144,11 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let sys = &*s.syscalls;
 
@@ -221,7 +213,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // Stack path buffer, NUL-free length-delimited like the
                 // smoke fixture. UNLINK first so a stale/partial file
                 // from an aborted run never survives; its errors are
-                // ignored (ENOENT is the normal case).
+                // ignored (NOT_FOUND is the normal case).
                 let mut path = [0u8; 32];
                 if s.file_idx == 0 {
                     // Remove the oversized artifact from the earlier
@@ -229,7 +221,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // first and the codec dies on it.
                     path[..STALE_PATH.len()].copy_from_slice(STALE_PATH);
                     let stale_rc = call(sys, -1, fs::UNLINK, path.as_mut_ptr(), STALE_PATH.len());
-                    if stale_rc == E_AGAIN {
+                    if stale_rc == answer::RETRY {
                         return StepReturn::Continue; // fat32 still mounting — retry whole phase
                     }
                 }
@@ -237,18 +229,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 path = [0u8; 32];
                 path[..dest.len()].copy_from_slice(dest);
                 let _ = call(sys, -1, fs::UNLINK, path.as_mut_ptr(), dest.len());
-                let fd = call(sys, -1, fs::OPEN_CREATE, path.as_mut_ptr(), dest.len());
-                if fd < 0 {
-                    // Retry on ANY error, not just E_AGAIN: at early boot
-                    // the FS provider may not be registered yet (ENOSYS)
+                let file = call(sys, -1, fs::OPEN_CREATE, path.as_mut_ptr(), dest.len());
+                if file < 0 {
+                    // Retry on ANY error, not just RETRY: at early boot
+                    // the FS provider may not be registered yet (UNKNOWN_OP)
                     // or fat32 may still be in an init phase that maps to
-                    // a non-EAGAIN errno. The scenario timeout is the
+                    // a non-RETRY answer. The scenario timeout is the
                     // failure backstop; the heartbeat shows if we're
                     // stuck here.
-                    s.last_rc = fd;
+                    s.last_rc = file;
                     return StepReturn::Continue;
                 }
-                s.fd = fd;
+                s.file = file;
                 s.off = 0;
                 s.last_rc = 0;
                 s.phase = PHASE_WRITE;
@@ -260,14 +252,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let n = if remaining > CHUNK { CHUNK } else { remaining };
                 s.chunk[..n].copy_from_slice(&payload[s.off..s.off + n]);
                 let rc = (sys.provider_call)(
-                    s.fd,
+                    s.file,
                     fs::WRITE,
                     core::ptr::null_mut(),
                     0,
                     s.chunk.as_mut_ptr(),
                     n,
                 );
-                if rc == E_AGAIN || rc == E_INPROGRESS {
+                if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                     return StepReturn::Continue; // block-ring backpressure — retry next tick
                 }
                 if rc < 0 {
@@ -280,8 +272,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 StepReturn::Burst
             }
             PHASE_FSYNC => {
-                let rc = call(sys, s.fd, fs::FSYNC, core::ptr::null_mut(), 0);
-                if rc == E_AGAIN || rc == E_INPROGRESS {
+                let rc = call(sys, s.file, fs::FSYNC, core::ptr::null_mut(), 0);
+                if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                     return StepReturn::Continue;
                 }
                 if rc != 0 {
@@ -291,8 +283,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 StepReturn::Burst
             }
             PHASE_CLOSE => {
-                let rc = call(sys, s.fd, fs::CLOSE, core::ptr::null_mut(), 0);
-                if rc == E_AGAIN || rc == E_INPROGRESS {
+                let rc = call(sys, s.file, fs::CLOSE, core::ptr::null_mut(), 0);
+                if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                     return StepReturn::Continue;
                 }
                 if rc != 0 {

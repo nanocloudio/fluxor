@@ -1126,7 +1126,7 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
     alpn_buf[..alpn_len].copy_from_slice(&s.alpn_cfg[..alpn_len]);
     let alpn = &alpn_buf[..alpn_len];
     // Build transport_parameters first so we can pass it as an
-    // extension to build_client_hello_ext.
+    // extension to build_client_hello.
     let mut tp = [0u8; TP_BUF_LEN];
     let scid_len = s.conns[idx].our_cid_len as usize;
     let mut scid_buf = [0u8; MAX_CID_LEN];
@@ -1177,22 +1177,26 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
         let suite = driver.suite;
         let hl = suite.hash_len();
         // First pass: build CH with binder placeholder zeros.
-        let (msg_len, binders_off_in_body, binder_off_in_body) = build_client_hello_psk(
-            &random,
-            &session_id,
-            &driver.ecdh_public,
-            &tp[..tp_len],
-            &psk_id_buf[..psk_id_len],
-            // obfuscated_age = (real_age + ticket_age_add) mod 2^32;
-            // we send 0 since the loopback peer doesn't enforce.
-            0,
-            hl,
-            zero_rtt_offered,
+        let hello = ClientHelloOffer {
+            random: &random,
+            session_id: &session_id,
+            p256_share: &driver.ecdh_public,
+            x25519_share: None,
+            suites: QUIC_PACKET_SUITES,
+            quic_tp: &tp[..tp_len],
             alpn,
             sni,
-            QUIC_PACKET_SUITES,
-            &mut driver.scratch,
-        );
+        };
+        let psk = PskOffer {
+            identity: &psk_id_buf[..psk_id_len],
+            // obfuscated_age = (real_age + ticket_age_add) mod 2^32;
+            // we send 0 since the loopback peer doesn't enforce.
+            obfuscated_age: 0,
+            binder_len: hl,
+            early_data: zero_rtt_offered,
+        };
+        let (msg_len, binders_off_in_body, binder_off_in_body) =
+            build_client_hello_psk(&hello, &psk, &mut driver.scratch);
         // Compute the partial-CH transcript hash. The binder covers
         // bytes [0..binders_off_in_body] of the CH body PLUS the
         // 4-byte handshake header. body_off in `driver.scratch`
@@ -1238,17 +1242,17 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
     driver.peer_session_id = session_id;
     driver.peer_session_id_len = 32;
-    let msg_len = build_client_hello_sni(
-        &random,
-        &session_id,
-        &driver.ecdh_public,
-        None,
-        &tp[..tp_len],
+    let hello = ClientHelloOffer {
+        random: &random,
+        session_id: &session_id,
+        p256_share: &driver.ecdh_public,
+        x25519_share: None,
+        suites: QUIC_PACKET_SUITES,
+        quic_tp: &tp[..tp_len],
         alpn,
         sni,
-        QUIC_PACKET_SUITES,
-        &mut driver.scratch,
-    );
+    };
+    let msg_len = build_client_hello(&hello, &mut driver.scratch);
     driver.transcript = Some(Transcript::new(HashAlg::Sha256));
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
@@ -2236,10 +2240,6 @@ fn mark_inbound_consumed(conn: &mut QuicConnection) {
 // Retry plumbing (RFC 9000 §17.2.5 + §8.1.2 + RFC 9001 §5.8).
 // ---------------------------------------------------------------------
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 enum InitialAction {
     IssueRetry {
         dcid: [u8; MAX_CID_LEN],
@@ -4508,38 +4508,22 @@ unsafe fn emit_crypto_packet(
     } else {
         &[]
     };
+    let prot = PacketProtection {
+        keys: &keys,
+        hp: &hp,
+        pn,
+        pn_len,
+    };
     let n = match level {
-        EncLevel::Initial => build_initial_packet(
-            &keys,
-            &hp,
-            pn,
-            pn_len,
-            dcid,
-            scid,
-            token,
-            &payload[..payload_len],
-            &mut pkt,
-        ),
-        EncLevel::Handshake => build_handshake_packet(
-            &keys,
-            &hp,
-            pn,
-            pn_len,
-            dcid,
-            scid,
-            &payload[..payload_len],
-            &mut pkt,
-        ),
-        EncLevel::OneRtt => build_one_rtt_packet(
-            &keys,
-            &hp,
-            pn,
-            pn_len,
-            key_phase,
-            dcid,
-            &payload[..payload_len],
-            &mut pkt,
-        ),
+        EncLevel::Initial => {
+            build_initial_packet(&prot, dcid, scid, token, &payload[..payload_len], &mut pkt)
+        }
+        EncLevel::Handshake => {
+            build_handshake_packet(&prot, dcid, scid, &payload[..payload_len], &mut pkt)
+        }
+        EncLevel::OneRtt => {
+            build_one_rtt_packet(&prot, key_phase, dcid, &payload[..payload_len], &mut pkt)
+        }
     };
     if n == 0 {
         // Final packet build failed — leave every per-conn field
@@ -5065,31 +5049,16 @@ pub(crate) unsafe fn emit_connection_close(
     let mut pkt = [0u8; QUIC_DGRAM_MAX];
     let dcid = &peer_cid[..peer_cid_len];
     let scid = &our_cid[..our_cid_len];
+    let prot = PacketProtection {
+        keys: &keys,
+        hp: &hp,
+        pn,
+        pn_len,
+    };
     let pkt_len = match level {
-        EncLevel::Initial => build_initial_packet(
-            &keys,
-            &hp,
-            pn,
-            pn_len,
-            dcid,
-            scid,
-            &[],
-            &payload[..n],
-            &mut pkt,
-        ),
-        EncLevel::Handshake => {
-            build_handshake_packet(&keys, &hp, pn, pn_len, dcid, scid, &payload[..n], &mut pkt)
-        }
-        EncLevel::OneRtt => build_one_rtt_packet(
-            &keys,
-            &hp,
-            pn,
-            pn_len,
-            key_phase,
-            dcid,
-            &payload[..n],
-            &mut pkt,
-        ),
+        EncLevel::Initial => build_initial_packet(&prot, dcid, scid, &[], &payload[..n], &mut pkt),
+        EncLevel::Handshake => build_handshake_packet(&prot, dcid, scid, &payload[..n], &mut pkt),
+        EncLevel::OneRtt => build_one_rtt_packet(&prot, key_phase, dcid, &payload[..n], &mut pkt),
     };
     if pkt_len == 0 {
         return;
@@ -5160,16 +5129,13 @@ unsafe fn send_path_probe(
         frame.len()
     };
     let mut pkt = [0u8; QUIC_DGRAM_MAX];
-    let n = build_one_rtt_packet(
-        &keys,
-        &hp,
+    let prot = PacketProtection {
+        keys: &keys,
+        hp: &hp,
         pn,
-        PN_LEN,
-        key_phase,
-        dcid,
-        &payload[..payload_len],
-        &mut pkt,
-    );
+        pn_len: PN_LEN,
+    };
+    let n = build_one_rtt_packet(&prot, key_phase, dcid, &payload[..payload_len], &mut pkt);
     if n == 0 {
         return None;
     }

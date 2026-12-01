@@ -66,7 +66,7 @@
 //!   `[req_type: u32 LE][value: i32 LE]` (8 bytes)
 //!
 //! `value` is the operation result:
-//! - ERASE / WRITE / ACTIVATE: 0 on success, negative errno on failure.
+//! - ERASE / WRITE / ACTIVATE: 0 on success, negative answer on failure.
 //! - ACTIVE: the slot the next boot selects, 0 or 1, or -1 if neither slot
 //!   is valid.
 //! - CFG: XIP absolute address of the config blob of the slot the kernel
@@ -79,14 +79,6 @@
 //! when issuing multiple commands in flight.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -196,13 +188,6 @@ struct State {
 // ============================================================================
 
 use abi::wire::node_image::{self, Header as HeaderFields};
-
-unsafe fn read_u32_le(p: *const u8) -> u32 {
-    (core::ptr::read(p) as u32)
-        | ((core::ptr::read(p.add(1)) as u32) << 8)
-        | ((core::ptr::read(p.add(2)) as u32) << 16)
-        | ((core::ptr::read(p.add(3)) as u32) << 24)
-}
 
 /// The header at `base_xip`, in a slot of `slot_size` bytes, read as the
 /// kernel's boot selector reads it (`wire::node_image::Header::decode`).
@@ -381,7 +366,7 @@ const BLANK_CHECKS_PER_STEP: u32 = 2;
 unsafe fn do_erase(s: &mut State, _sys: &SyscallTable) -> i32 {
     if s.slot_size == 0 {
         // No slots on this board: nothing to erase, or to write after.
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     }
     s.header_held = 0;
     s.activated = 0xFF;
@@ -441,11 +426,11 @@ unsafe fn do_write(
     payload_len: usize,
 ) -> i32 {
     if payload.is_null() || payload_len < 4 + PAGE_SIZE {
-        return E_INVAL;
+        return answer::INVALID;
     }
-    let in_slot_off = read_u32_le(payload);
+    let in_slot_off = le::read_u32(core::slice::from_raw_parts(payload, payload_len), 0);
     if (in_slot_off as u64) + (PAGE_SIZE as u64) > s.slot_size as u64 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if in_slot_off == 0 {
         // The header page is programmed by ACTIVATE, once it checks out.
@@ -466,8 +451,7 @@ unsafe fn do_write(
 
 /// This build's ABI-surface digest — sha256 of the canonical
 /// `abi::abi_surface` stream. The module and the kernel it ships with are
-/// built from the same tree, so this equals the kernel's own digest (the
-/// lockstep is enforced by `tests/harness/tests/abi_surface_digest.rs`).
+/// built from the same tree, so this equals the kernel's own digest.
 fn own_abi_surface_digest() -> [u8; 32] {
     let mut hasher = Sha256::new();
     abi::abi_surface::write_surface(&mut |bytes| hasher.update(bytes));
@@ -498,17 +482,17 @@ unsafe fn do_activate(s: &mut State, _sys: &SyscallTable) -> i32 {
         return if s.activated <= 1 && s.live_slot == s.activated {
             0
         } else {
-            E_IO
+            answer::IO_FAILED
         };
     }
     let candidate = pending_slot(s);
     let header = s.header.as_ptr();
     let hdr = match decode_header(header, s.slot_size) {
         Some(h) => h,
-        None => return E_IO,
+        None => return answer::IO_FAILED,
     };
     if epoch_to_beat(s, candidate).is_some_and(|epoch| hdr.epoch <= epoch) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
 
     // Refuse to activate a slot the kernel's boot selector would reject:
@@ -516,7 +500,7 @@ unsafe fn do_activate(s: &mut State, _sys: &SyscallTable) -> i32 {
     // is the worst outcome — fail the activation now, with the old slot
     // still live.
     if !slot_pin_admits(header, &s.own_digest) {
-        return E_INVAL;
+        return answer::INVALID;
     }
 
     // The digest is over up to a whole slot, read back through XIP: far
@@ -558,7 +542,7 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
     }
     let Some(hdr) = decode_header(s.header.as_ptr(), s.slot_size) else {
         s.act_phase = ACT_IDLE;
-        emit_response(s, sys, REQ_ACTIVATE, E_IO);
+        emit_response(s, sys, REQ_ACTIVATE, answer::IO_FAILED);
         return false;
     };
     if s.act_phase == ACT_MODULES {
@@ -574,7 +558,7 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
         let out = s.act_hasher.clone().finalize();
         if !ct_eq32(&out, &hdr.digest) {
             s.act_phase = ACT_IDLE;
-            emit_response(s, sys, REQ_ACTIVATE, E_IO);
+            emit_response(s, sys, REQ_ACTIVATE, answer::IO_FAILED);
             return false;
         }
         if s.has_root != 0 {
@@ -587,7 +571,7 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
                 None => {
                     s.act_phase = ACT_IDLE;
                     say_refused(sys);
-                    emit_response(s, sys, REQ_ACTIVATE, E_ACCES);
+                    emit_response(s, sys, REQ_ACTIVATE, abi::answer::DENIED);
                     return false;
                 }
             }
@@ -597,10 +581,11 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
         if !s.act_sig.step() {
             return true;
         }
+        // A slot whose signature does not answer to the root is refused.
         if !ed25519_verify_finalise(&s.act_sig) {
             s.act_phase = ACT_IDLE;
             say_refused(sys);
-            emit_response(s, sys, REQ_ACTIVATE, E_ACCES);
+            emit_response(s, sys, REQ_ACTIVATE, abi::answer::DENIED);
             return false;
         }
     }
@@ -609,9 +594,6 @@ unsafe fn activate_step(s: &mut State, sys: &SyscallTable) -> bool {
     emit_response(s, sys, REQ_ACTIVATE, rc);
     false
 }
-
-/// A slot whose signature does not answer to the root is refused.
-const E_ACCES: i32 = -13;
 
 /// The signature check for the held header, begun: its record names the
 /// root's key and carries a signature over the header's signed bytes.
@@ -652,7 +634,7 @@ unsafe fn activate_finish(s: &mut State, sys: &SyscallTable, hdr: &HeaderFields)
     s.admitted |= 1 << candidate;
     refresh_live(s);
     if s.live_slot != candidate {
-        return E_IO;
+        return answer::IO_FAILED;
     }
     s.activated = candidate;
     let mut line = Line::new();
@@ -830,7 +812,7 @@ unsafe fn pump_requests(s: &mut State, sys: &SyscallTable) -> StepReturn {
         if (s.frame_fill as usize) < FRAME_HDR {
             return StepReturn::Continue;
         }
-        let ty = read_u32_le(s.frame_buf.as_ptr());
+        let ty = le::read_u32(&s.frame_buf, 0);
         let len = u16::from_le_bytes([s.frame_buf[4], s.frame_buf[5]]) as usize;
         let total = FRAME_HDR + len;
         if total > REQ_FRAME_MAX {
@@ -849,7 +831,7 @@ unsafe fn pump_requests(s: &mut State, sys: &SyscallTable) -> StepReturn {
             REQ_ACTIVATE => do_activate(s, sys),
             REQ_ACTIVE => query_active(s),
             REQ_CFG => query_cfg(s),
-            _ => E_INVAL,
+            _ => answer::INVALID,
         };
         let under_way = (ty == REQ_ERASE && rc == ERASE_UNDER_WAY)
             || (ty == REQ_ACTIVATE && rc == ACTIVATE_UNDER_WAY);
@@ -900,10 +882,10 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
@@ -981,11 +963,11 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let sys = &*s.syscalls;
 

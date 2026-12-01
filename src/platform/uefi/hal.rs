@@ -1,7 +1,7 @@
 // The kernel's hooks into the `uefi` runtime: the counter for time, the console
 // for serial, and what this runtime lacks reported as such.
 //
-// Nitro offers a guest no hardware key, so nothing seals (`SealProvenance::None`)
+// A UEFI guest has no hardware key, so nothing seals (`SealProvenance::None`)
 // and the vault keeps its keys in RAM. Entropy is the firmware's seed and the
 // architecture's RNDR where the core has it; with neither, `csprng_fill` fails
 // closed.
@@ -124,10 +124,10 @@ pub fn seed_entropy(firmware: &[u8]) -> (bool, bool) {
 
 /// A draw from the pool. Its sources answer at boot or not at all, so a pool
 /// they did not seed then never will be: that is the source's failure
-/// (`ERROR`), not a wait (`EAGAIN`).
+/// (`FAILED`), not a wait (`RETRY`).
 fn csprng_fill(buf: &mut [u8]) -> i32 {
     if !POOL.seeded() {
-        return crate::kernel::sys::errno::ERROR;
+        return crate::kernel::sys::answer::FAILED;
     }
     POOL.fill(buf, &rndr().unwrap_or(0).to_le_bytes())
 }

@@ -155,7 +155,7 @@ What matters across the system is:
 - how capabilities compose into a coherent system
 
 In that frame, whether a capability runs on bare-metal Fluxor on an
-RP2040, bare-metal on a Pi 5, Linux hosting a bridge, a browser UI, an
+RP2040, bare-metal on a Pi 5, a host OS process hosting a bridge, a browser UI, an
 industrial controller, or a server-class node becomes secondary. The
 semantic architecture sits above the host boundary.
 
@@ -186,15 +186,16 @@ Each part of the argument corresponds to something concrete in this
 tree:
 
 - the graph runtime, scheduler, and channel model run across
-  microcontroller, application-processor bare-metal, Linux-hosted,
-  and browser-hosted targets
+  microcontroller, application-processor bare-metal, process-hosted
+  (a kernel running as a process of a host OS), and browser-hosted
+  targets
 - interrupt-mode (`timer`, `irq`) and cooperative (`tick`, `poll`)
   domains coexist in the same scheduler
 - the capability/manifest/stack-expansion machinery resolves
   hardware to provider chains at build time
 - modules cross targets unchanged: the same foundation modules
   (`ip`, `fat32`, `tls`, `dns`) are wired into MCU, bare-metal Pi 5,
-  and Linux example configs
+  and process-host example configs
 - remote channels and protocol surfaces extend the channel model
   across process and network boundaries
 

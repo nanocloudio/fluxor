@@ -71,7 +71,7 @@ takes only its own frames. Every port carries `[type:1][len:2 LE][payload]`.
 
 ## Example
 
-A graph places this module beside its `ip` (over `linux_eth` on Linux) and
+A graph places this module beside its `ip` (over the host's frame driver on a process host) and
 `tls`, wired as above; the anchor, the custody path and the authority are the
 deployment's. The same graph runs as primary on one host and standby on
 another: a planned move, a crash takeover (with whole 16 KiB records under

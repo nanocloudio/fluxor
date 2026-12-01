@@ -19,7 +19,7 @@
 //! * `matcher`  — pass/fail/expect rule engine
 //! * `backend`  — subprocess protocol (discovery, actuator, transport);
 //!   every concrete mechanism (a smart plug, a USB hub, a TFTP root, a
-//!   tty, a cloud) is an external executable, so this crate carries none
+//!   serial device, a cloud) is an external executable, so this crate carries none
 //!   of that knowledge.
 //! * `run`      — orchestrator that speaks `backend` to execute a plan,
 //!   and tears a rig down whatever happened.

@@ -19,7 +19,7 @@ or graph configuration.
 
 ## 1. Canonical surface family
 
-Source: `contracts/src/lib.rs` (`CONTENT_TYPES`).
+Source: `crates/fluxor-contracts/src/lib.rs` (`CONTENT_TYPES`).
 
 Input pipelines move data on channels typed by `content_type`. One
 content type exists per input class, so a consumer reads the same wire
@@ -27,23 +27,23 @@ shape regardless of which producer is on the other end:
 
 | Surface             | Carries                                      | Typical producers                                              |
 |---------------------|----------------------------------------------|----------------------------------------------------------------|
-| `KeyEvents`         | Keyboard transitions (logical + physical key) | `wasm_browser_keyboard`, `linux_display` (window), hardware scan-code readers |
-| `PointerEvents`     | Unified mouse / touch / stylus events, and the wheel | `wasm_browser_pointer`, `linux_pointer`, `linux_display` (window), touchscreen drivers |
-| `TextEvents`        | Committed text, compositions, deletions and selection moves from the platform's text machinery | `wasm_browser_accessibility`, `linux_display` (window) |
+| `KeyEvents`         | Keyboard transitions (logical + physical key) | `wasm_browser_keyboard`, the host's display window, hardware scan-code readers |
+| `PointerEvents`     | Unified mouse / touch / stylus events, and the wheel | `wasm_browser_pointer`, the host's pointer reader, the host's display window, touchscreen drivers |
+| `TextEvents`        | Committed text, compositions, deletions and selection moves from the platform's text machinery | `wasm_browser_accessibility`, the host's display window |
 | `AccessibilityTree` | The controls an application draws, as a tree of nodes | the application itself                                    |
 | `AccessibilityActions` | What assistive technology or a pointer did to a mirrored control | `wasm_browser_accessibility`                      |
 | `GamepadEvents`     | Gamepad state snapshots                      | `wasm_browser_gamepad`, `touch_gamepad_overlay`   |
 | `MidiEvents`        | Pre-decoded MIDI 1.0 channel-voice events    | `usb_midi_host`                                                |
 | `OctetStream` (button wire) | Debounced single-button transitions  | `modules/drivers/button`, `flash_rp` (BOOTSEL), `wasm_browser_button` |
 | `FmpMessage`        | Semantic commands after mapping              | `modules/foundation/gesture`, `wasm_browser_action`                    |
-| `SurfaceTraits`     | Environment-plane snapshots (viewport, modality, audio config) | `wasm_browser_surface_traits`, `linux_surface_traits` |
+| `SurfaceTraits`     | Environment-plane snapshots (viewport, modality, audio config) | `wasm_browser_surface_traits`, the host's surface-traits authority |
 | `InputBinaryState`  | Keyboard-state snapshots on a single port    | none in this tree; a keyboard source emits `KeyEvents`        |
 | `InputEvent`        | Generic surface: a driver's own record shape, for a device that fits none of the per-class surfaces | `gt911` touch driver             |
 | `GestureMatch`      | Recognised gesture pattern                   | gesture recognisers                                            |
 
 Wiring edges that mismatch surfaces fail the build with a content-type
 mismatch from `tools/src/config/manifest.rs::validate_wiring_types`.
-The surface ID table is `CONTENT_TYPES` in `contracts/src/lib.rs`,
+The surface ID table is `CONTENT_TYPES` in `crates/fluxor-contracts/src/lib.rs`,
 re-exported through `tools/src/manifest.rs`.
 
 A graph wires a per-class surface wherever one applies; `InputEvent`
@@ -121,8 +121,8 @@ or names an unknown unit.
 | Producer | Wheel mapping |
 |---|---|
 | `wasm_browser_pointer` | the page's `wheel` event: pixel deltas scaled to surface pixels, line deltas as detents, page deltas as the surface's height in pixels; a wheel with Ctrl held is the browser's zoom and is not forwarded |
-| `linux_pointer` | the device's high-resolution wheel codes as they are; its whole-detent codes times 120 from a device that sends no high-resolution code (a device that has both sends both, counted once); a device's positive vertical wheel is away from the user, so `dy` is its negation |
-| `linux_display` (window) | the window's line scroll as detents, its smooth scroll as pixels divided by the window's `scale`; a window reports the way content moves, so both axes change sign |
+| the host's pointer reader | the device's high-resolution wheel codes as they are; its whole-detent codes times 120 from a device that sends no high-resolution code (a device that has both sends both, counted once); a device's positive vertical wheel is away from the user, so `dy` is its negation |
+| the host's display window | the window's line scroll as detents, its smooth scroll as pixels divided by the window's `scale`; a window reports the way content moves, so both axes change sign |
 
 ### `TextEvents` — `crates/fluxor-abi/src/contracts/input/text.rs`
 
@@ -160,7 +160,7 @@ consumer.
 | Producer | Source |
 |---|---|
 | `wasm_browser_accessibility`, `text` port | the focused element of the page's mirror: `beforeinput`, composition events and selection changes, translated; `target` names the mirrored node |
-| `linux_display` (window), `text` port | text a key press typed, as a COMMIT; an input method's preedit as COMPOSE and its result as a COMMIT; `target` is `NO_TARGET` |
+| the host's display window, `text` port | text a key press typed, as a COMMIT; an input method's preedit as COMPOSE and its result as a COMMIT; `target` is `NO_TARGET` |
 
 #### Keys and text, never twice
 
@@ -179,7 +179,7 @@ platform:
 
 So a platform with a native text field (the browser's mirror) flags
 what the field did, deletions and pastes included. A platform without
-one (the Linux window) flags only a key press that produced a COMMIT:
+one (a process host's display window) flags only a key press that produced a COMMIT:
 text with no control character while neither Ctrl nor Meta is held.
 Backspace, Enter and shortcuts arrive unflagged there and the
 application does the rest from key records. While an input method is
@@ -221,7 +221,7 @@ either; they arrive on `TextEvents` naming the node.
 | Consumer of the tree | What it does with it |
 |---|---|
 | `wasm_browser_accessibility` | mirrors it into the page as elements laid over the canvas; see [wasm_browser_host.md](wasm_browser_host.md) |
-| `linux_display` (window), `tree` port | allows the window's input method while the focused node is editable and places it at the node's bounds; no mirror |
+| the host's display window, `tree` port | allows the window's input method while the focused node is editable and places it at the node's bounds; no mirror |
 
 ### `GamepadEvents` — `crates/fluxor-abi/src/contracts/input/gamepad.rs`
 
@@ -235,7 +235,7 @@ consumers can distinguish a held button from a stale channel.
 
 Fixed 4-byte frame carrying pre-decoded MIDI 1.0 channel-voice
 messages: `[event_kind, channel, data1, data2]`. Producers include
-browser Web MIDI, Linux ALSA seq, and class-compliant USB-MIDI hosts;
+browser Web MIDI, a host's MIDI sequencer, and class-compliant USB-MIDI hosts;
 symmetric output drivers consume the same shape.
 
 ### Button wire — `crates/fluxor-abi/src/contracts/input/button.rs`
@@ -261,7 +261,7 @@ vocabulary of its own.
 Fixed 24-byte environment-plane record: viewport geometry, derived
 orientation and size class, present input modalities, audio output
 config, and the device pixel ratio. Published by the host platform
-authority (`wasm_browser_surface_traits`, `linux_surface_traits`,
+authority (`wasm_browser_surface_traits`, the host's surface-traits authority,
 `panel_surface_traits` on bare metal); a module that wants to adapt to
 its surface wires an input port to it. Modules that ignore it keep
 static-config behaviour, so the contract is additive.
@@ -277,7 +277,7 @@ change of ratio moves the record's `epoch` like a resize.
 | Authority | `dpr_eighths` |
 |---|---|
 | `wasm_browser_surface_traits` | the page's device pixel ratio, rounded to the nearest eighth, at least 1 |
-| `linux_surface_traits` | 8: `linux_display` takes a raster of the viewport's own extent and magnifies it by its integer `scale` itself |
+| the host's surface-traits authority | 8: the host's display window takes a raster of the viewport's own extent and magnifies it by its integer `scale` itself |
 | `panel_surface_traits` | its `dpr_eighths` param (default 8), which a board declares together with the viewport; 0 for a panel with no display |
 
 Byte 23 is zero; `surface_traits::decode` refuses a record where it is
@@ -287,7 +287,7 @@ not, and a consumer reads the record's fields through it.
 
 ## 3. Capability declarations
 
-Source: `contracts/src/vocabulary.rs` (`CAPABILITY_NAMES`), enforced
+Source: `crates/fluxor-contracts/src/vocabulary.rs` (`CAPABILITY_NAMES`), enforced
 at manifest parse time in `tools/src/manifest.rs` (case-insensitive
 match, canonicalised to lowercase).
 

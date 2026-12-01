@@ -16,7 +16,7 @@
 //! never stop: HSYNC with the pixel clock and VSYNC on the sync block, DE
 //! and the 16 data pins on the data block. The data state machine takes one
 //! word a pixel from its TX FIFO, which a DMA scan list fills
-//! (`platform_dma_fd` `LIST_START`): one entry a band, every entry the same
+//! (`platform_dma_handle` `LIST_START`): one entry a band, every entry the same
 //! number of pixels, sent from a ring slot when the driver armed it and as
 //! the fill colour when it did not. No software sits between the list and
 //! the panel, so a band drawn late shows as fill for one refresh and is
@@ -64,7 +64,7 @@
 use core::ffi::c_void;
 
 use abi::contracts::video_draw as vd;
-use abi::platform::rp::dma_raw::{self, fd as dma_fd};
+use abi::platform::rp::dma_raw::{self, handle as dma_handle};
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
@@ -132,7 +132,7 @@ const ARM_LEAD: i32 = 2;
 /// entry 0 with entry 1 next.
 const UNARMABLE_AT_START: u32 = ARM_LEAD as u32;
 
-/// Cookie of the ring's lend on the DMA fd.
+/// Cookie of the ring's lend on the DMA handle.
 const RING_LEND: u32 = 1;
 
 const NO_PIN: u8 = 255;
@@ -237,9 +237,9 @@ impl Part {
 pub struct State {
     syscalls: *const SyscallTable,
     draw: i32,
-    timer_fd: i32,
+    timer_handle: i32,
     bl_handle: i32,
-    dma_fd: i32,
+    dma_handle: i32,
     phase: Phase,
     start_part: Part,
     spi9: Spi9,
@@ -484,7 +484,7 @@ unsafe fn refuse(sys: &SyscallTable, why: &[u8]) -> i32 {
     Line::new(b"[st7701s] refusing to construct: ")
         .text(why)
         .send(sys, 1);
-    abi::errno::EINVAL
+    abi::answer::INVALID
 }
 
 // ============================================================================
@@ -688,10 +688,10 @@ unsafe fn gpio_set(sys: &SyscallTable, handle: i32, level: u8) {
     );
 }
 
-unsafe fn timer_set(sys: &SyscallTable, timer_fd: i32, delay_ms: u32) {
+unsafe fn timer_set(sys: &SyscallTable, timer_handle: i32, delay_ms: u32) {
     let mut ms = delay_ms.to_le_bytes();
     (sys.provider_call)(
-        timer_fd,
+        timer_handle,
         abi::registry::timer::SET,
         ms.as_mut_ptr(),
         4,
@@ -700,8 +700,8 @@ unsafe fn timer_set(sys: &SyscallTable, timer_fd: i32, delay_ms: u32) {
     );
 }
 
-unsafe fn timer_expired(sys: &SyscallTable, timer_fd: i32) -> bool {
-    dev_fd_poll(sys, timer_fd, POLL_IN) & (POLL_IN as i32) != 0
+unsafe fn timer_expired(sys: &SyscallTable, timer_handle: i32) -> bool {
+    dev_handle_poll(sys, timer_handle, POLL_IN) & (POLL_IN as i32) != 0
 }
 
 // ============================================================================
@@ -753,7 +753,7 @@ unsafe fn pio_pin(sys: &SyscallTable, pin: u8, pio: u8, pull: u8) {
     pio_call(sys, pio, abi::registry::rp_raw::PIO_PIN_SETUP, &mut arg);
 }
 
-/// Load `program` into block `pio`: its origin, or the kernel's errno. A
+/// Load `program` into block `pio`: its origin, or the kernel's answer. A
 /// JMP's target (the low five bits of an instruction whose top three are
 /// zero) is moved by the origin.
 unsafe fn pio_load(sys: &SyscallTable, pio: u8, program: &[u16]) -> i32 {
@@ -836,21 +836,29 @@ unsafe fn pio_outputs(sys: &SyscallTable, pio: u8, sm: u8, base: u8, count: u8, 
     pio_write_reg(sys, pio, sm, REG_PINCTRL, pins.word());
 }
 
+/// A program as loaded into instruction memory: where it starts, its wrap
+/// bounds relative to that, and whether its side-set is optional.
+#[derive(Clone, Copy)]
+struct LoadedProgram {
+    origin: u8,
+    wrap: (u8, u8),
+    side_enable: bool,
+}
+
 /// Configure one state machine: its program's wrap, its pins, its divider.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one state machine's whole configuration, written once for each of the four"
-)]
 unsafe fn pio_machine(
     sys: &SyscallTable,
     pio: u8,
     sm: u8,
-    origin: u8,
-    wrap: (u8, u8),
-    side_enable: bool,
+    program: LoadedProgram,
     pins: Pins,
     clkdiv: u32,
 ) {
+    let LoadedProgram {
+        origin,
+        wrap,
+        side_enable,
+    } = program;
     pio_write_reg(
         sys,
         pio,
@@ -889,10 +897,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     // The tables the rasteriser borrows are reached through `me`: they live
@@ -907,7 +915,7 @@ pub unsafe extern "C" fn module_new(
         params_def::set_defaults(s);
     }
     s.draw = in_chan;
-    s.timer_fd = -1;
+    s.timer_handle = -1;
     s.bl_handle = -1;
     s.spi9 = Spi9 {
         cs: -1,
@@ -917,7 +925,7 @@ pub unsafe extern "C" fn module_new(
         command: 0,
         word: 0,
     };
-    s.dma_fd = -1;
+    s.dma_handle = -1;
 
     // Geometry.
     if s.width == 0 || s.width > MAX_WIDTH || s.height == 0 {
@@ -1014,7 +1022,7 @@ pub unsafe extern "C" fn module_new(
             .number(sys_hz / DATA_CYCLES_PER_PIXEL / 1000)
             .text(b" kHz")
             .send(sys, 1);
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     s.divider_256 = t.divider_256;
     s.achieved_mhz = t.achieved_mhz;
@@ -1064,7 +1072,7 @@ pub unsafe extern "C" fn module_new(
         total = total.saturating_add(aligned(part));
     }
     let Ok(total32) = u32::try_from(total) else {
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     };
     let block = (sys.heap_alloc)(total32);
     if block.is_null() {
@@ -1072,7 +1080,7 @@ pub unsafe extern "C" fn module_new(
             .number(total32)
             .text(b" bytes the params size (heap.arena_bytes below what heap_per_param sizes)")
             .send(sys, 1);
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(block, 0, total);
     let mut at = 0usize;
@@ -1160,14 +1168,14 @@ pub unsafe extern "C" fn module_new(
 
     // The panel: its timer and backlight, then its register interface; the
     // reset pulse, the registers and SLEEP_OUT run in the steps.
-    s.timer_fd = (sys.provider_open)(
+    s.timer_handle = (sys.provider_open)(
         abi::registry::timer::ID as u32,
         abi::registry::timer::CREATE,
         core::ptr::null_mut(),
         0,
     );
-    if s.timer_fd < 0 {
-        return s.timer_fd;
+    if s.timer_handle < 0 {
+        return s.timer_handle;
     }
     if s.bl_pin != NO_PIN {
         s.bl_handle = gpio_output(sys, s.bl_pin);
@@ -1180,7 +1188,7 @@ pub unsafe extern "C" fn module_new(
     if let Err(rc) = spi9_claim(s) {
         return rc;
     }
-    timer_set(sys, s.timer_fd, 20);
+    timer_set(sys, s.timer_handle, 20);
     s.phase = Phase::ResetHigh;
     0
 }
@@ -1297,7 +1305,7 @@ unsafe fn load_into(s: &mut State, pio: u8, which: usize, program: &[u16]) -> Re
     Ok(())
 }
 
-/// One part of the start: whether it was the last. The kernel's errno
+/// One part of the start: whether it was the last. The kernel's answer
 /// when a call fails.
 unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
     let sys = &*s.syscalls;
@@ -1316,9 +1324,11 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
                 sys,
                 sync,
                 0,
-                s.origins[0],
-                (pio_programs::HSYNC_WRAP_TARGET, pio_programs::HSYNC_WRAP),
-                pio_programs::HSYNC_SIDESET_OPT,
+                LoadedProgram {
+                    origin: s.origins[0],
+                    wrap: (pio_programs::HSYNC_WRAP_TARGET, pio_programs::HSYNC_WRAP),
+                    side_enable: pio_programs::HSYNC_SIDESET_OPT,
+                },
                 pins.hsync,
                 s.divider_256 << 8,
             );
@@ -1326,9 +1336,11 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
                 sys,
                 sync,
                 1,
-                s.origins[1],
-                (pio_programs::VSYNC_WRAP_TARGET, pio_programs::VSYNC_WRAP),
-                pio_programs::VSYNC_SIDESET_OPT,
+                LoadedProgram {
+                    origin: s.origins[1],
+                    wrap: (pio_programs::VSYNC_WRAP_TARGET, pio_programs::VSYNC_WRAP),
+                    side_enable: pio_programs::VSYNC_SIDESET_OPT,
+                },
                 pins.vsync,
                 CLKDIV_ONE,
             );
@@ -1350,9 +1362,11 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
                 sys,
                 data,
                 0,
-                s.origins[2],
-                (pio_programs::RGB_DE_WRAP_TARGET, pio_programs::RGB_DE_WRAP),
-                pio_programs::RGB_DE_SIDESET_OPT,
+                LoadedProgram {
+                    origin: s.origins[2],
+                    wrap: (pio_programs::RGB_DE_WRAP_TARGET, pio_programs::RGB_DE_WRAP),
+                    side_enable: pio_programs::RGB_DE_SIDESET_OPT,
+                },
                 pins.de,
                 CLKDIV_ONE,
             );
@@ -1360,9 +1374,11 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
                 sys,
                 data,
                 1,
-                s.origins[3],
-                (pio_programs::RGB_WRAP_TARGET, pio_programs::RGB_WRAP),
-                false,
+                LoadedProgram {
+                    origin: s.origins[3],
+                    wrap: (pio_programs::RGB_WRAP_TARGET, pio_programs::RGB_WRAP),
+                    side_enable: false,
+                },
                 pins.rgb,
                 CLKDIV_ONE,
             );
@@ -1384,7 +1400,7 @@ unsafe fn start_part(s: &mut State, part: Part) -> Result<bool, i32> {
 }
 
 /// Give each machine its first word, start the scan list and release the
-/// sync machines. The kernel's errno when a call fails.
+/// sync machines. The kernel's answer when a call fails.
 unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
     let sys = &*s.syscalls;
     let (sync, data) = (s.pio_sync, s.pio_data);
@@ -1409,18 +1425,18 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
     // list fills holds pixels only; then the list, every entry fill; then
     // the sync machines, whose first frame the list is waiting for.
     pio_enable(sys, data, 0x03, true);
-    let fd = (sys.provider_open)(
-        abi::registry::platform_dma_fd::ID as u32,
-        dma_fd::CREATE,
+    let handle = (sys.provider_open)(
+        abi::registry::platform_dma_handle::ID as u32,
+        dma_handle::CREATE,
         core::ptr::null(),
         0,
     );
-    if fd < 0 {
-        return Err(fd);
+    if handle < 0 {
+        return Err(handle);
     }
-    s.dma_fd = fd;
+    s.dma_handle = handle;
     let ring_bytes = s.slot_bytes as usize * usize::from(s.slots);
-    let lent = dev_lend_open(sys, fd, LEND_IN, RING_LEND, s.ring, ring_bytes);
+    let lent = dev_lend_open(sys, handle, LEND_IN, RING_LEND, s.ring, ring_bytes);
     if lent < 0 {
         return Err(lent);
     }
@@ -1435,8 +1451,8 @@ unsafe fn start_scan(s: &mut State) -> Result<(), i32> {
         s.slot_bytes / 2,
     );
     let rc = (sys.provider_call)(
-        fd,
-        dma_fd::LIST_START,
+        handle,
+        dma_handle::LIST_START,
         arg.as_mut_ptr(),
         arg.len(),
         core::ptr::null_mut(),
@@ -1485,8 +1501,8 @@ unsafe fn read_scan(s: &mut State) {
     let sys = &*s.syscalls;
     let mut status = [0u8; dma_raw::list_status::LEN];
     let rc = (sys.provider_call)(
-        s.dma_fd,
-        dma_fd::LIST_STATUS,
+        s.dma_handle,
+        dma_handle::LIST_STATUS,
         status.as_mut_ptr(),
         status.len(),
         core::ptr::null_mut(),
@@ -1741,8 +1757,8 @@ unsafe fn render(s: &mut State) -> Result<bool, i32> {
     fill_slot(s, slot);
     let mut arg = dma_raw::list_arm::encode(s.next_entry, slot as u32 * s.slot_bytes);
     let rc = (sys.provider_call)(
-        s.dma_fd,
-        dma_fd::LIST_ARM,
+        s.dma_handle,
+        dma_handle::LIST_ARM,
         arg.as_mut_ptr(),
         arg.len(),
         core::ptr::null_mut(),
@@ -1759,7 +1775,7 @@ unsafe fn render(s: &mut State) -> Result<bool, i32> {
         } else {
             slot as u16 + 1
         };
-    } else if rc != abi::errno::EBUSY {
+    } else if rc != abi::answer::BUSY {
         return Err(rc);
     }
     // Refused as busy, the scan took the entry while the slot was being
@@ -1829,7 +1845,7 @@ unsafe fn report(s: &mut State) {
 unsafe fn fail(s: &mut State, what: &[u8], rc: i32) -> StepReturn {
     Line::new(b"[st7701s] ")
         .text(what)
-        .text(b" failed: errno ")
+        .text(b" failed: answer ")
         .number(rc.unsigned_abs())
         .send(&*s.syscalls, 1);
     s.phase = Phase::Failed;
@@ -1846,23 +1862,23 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let sys = &*s.syscalls;
     match s.phase {
         Phase::ResetHigh => {
-            if timer_expired(sys, s.timer_fd) {
+            if timer_expired(sys, s.timer_handle) {
                 gpio_set(sys, s.spi9.rst, 0);
-                timer_set(sys, s.timer_fd, 20);
+                timer_set(sys, s.timer_handle, 20);
                 s.phase = Phase::ResetLow;
             }
             StepReturn::Continue
         }
         Phase::ResetLow => {
-            if timer_expired(sys, s.timer_fd) {
+            if timer_expired(sys, s.timer_handle) {
                 gpio_set(sys, s.spi9.rst, 1);
-                timer_set(sys, s.timer_fd, 200);
+                timer_set(sys, s.timer_handle, 200);
                 s.phase = Phase::ResetRelease;
             }
             StepReturn::Continue
         }
         Phase::ResetRelease => {
-            if timer_expired(sys, s.timer_fd) {
+            if timer_expired(sys, s.timer_handle) {
                 s.phase = Phase::Registers;
             }
             StepReturn::Continue
@@ -1870,22 +1886,22 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         Phase::Registers => {
             if !spi9_program_word(s) {
                 spi9_command_held(s, init_seq::CMD_SLEEP_OUT);
-                timer_set(sys, s.timer_fd, 120);
+                timer_set(sys, s.timer_handle, 120);
                 s.phase = Phase::SleepOut;
             }
             StepReturn::Continue
         }
         Phase::SleepOut => {
-            if timer_expired(sys, s.timer_fd) {
+            if timer_expired(sys, s.timer_handle) {
                 gpio_set(sys, s.spi9.cs, 1);
                 spi9_command_held(s, init_seq::CMD_DISPLAY_ON);
-                timer_set(sys, s.timer_fd, 120);
+                timer_set(sys, s.timer_handle, 120);
                 s.phase = Phase::DisplayOn;
             }
             StepReturn::Continue
         }
         Phase::DisplayOn => {
-            if timer_expired(sys, s.timer_fd) {
+            if timer_expired(sys, s.timer_handle) {
                 gpio_set(sys, s.spi9.cs, 1);
                 s.phase = Phase::Start;
                 s.start_part = Part::HsyncProgram;
@@ -1902,7 +1918,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 }
                 StepReturn::Continue
             }
-            Err(rc) if rc == abi::errno::ENOMEM => fail(
+            Err(rc) if rc == abi::answer::NO_MEMORY => fail(
                 s,
                 b"starting the scan (no DMA channel is free, or the kernel's list table has no room for this many bands)",
                 rc,
@@ -1926,7 +1942,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 StepReturn::Continue
             }
         }
-        Phase::Failed => StepReturn::error(abi::errno::EIO),
+        Phase::Failed => StepReturn::error(abi::answer::IO_FAILED),
     }
 }
 

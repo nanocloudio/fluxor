@@ -1312,7 +1312,10 @@ fn lane_served_contracts(
 /// serves in a graph of `names`: those its manifest names that no other
 /// module of the graph provides. A graph that runs a stack of its own (`ip`
 /// over a device) beside the host's sockets has that stack serve its routes
-/// and policy, and the host provider serves its sockets alone.
+/// and policy, and the host provider serves its sockets alone. A contract
+/// the provider serves by name beside every other provider of it
+/// (`host_provider::keyed_by`: the node's volumes as `fs`) is served
+/// whatever else the graph provides.
 pub(crate) fn host_provider_serves(
     name: &str,
     names: &[String],
@@ -1324,12 +1327,14 @@ pub(crate) fn host_provider_serves(
     hp.serves
         .iter()
         .filter(|c| {
-            !names.iter().any(|n| {
-                n != name
-                    && manifests
-                        .get(n)
-                        .is_some_and(|m| m.provides.iter().any(|p| surface_contract(p) == c.as_str()))
-            })
+            // Served beside the platform's and the graph's own, by name.
+            fluxor_contracts::host_provider::keyed_by(c).is_some()
+                || !names.iter().any(|n| {
+                    n != name
+                        && manifests.get(n).is_some_and(|m| {
+                            m.provides.iter().any(|p| surface_contract(p) == c.as_str())
+                        })
+                })
         })
         .cloned()
         .collect()
@@ -1389,7 +1394,10 @@ pub fn instance_claims(
         && crate::trust_anchors::takes_operator_identity(name_hash, &params))
     .then(|| {
         let mut p = params.clone();
-        for tag in [crate::trust_anchors::TAG_CERT, crate::trust_anchors::TAG_KEY] {
+        for tag in [
+            crate::trust_anchors::TAG_CERT,
+            crate::trust_anchors::TAG_KEY,
+        ] {
             p.extend_from_slice(&[tag, 0, 0, 1, 0]);
         }
         p
@@ -1416,18 +1424,15 @@ pub fn instance_claims(
 /// default, or one stand-in byte where it has none.
 fn env_binds_as_set(params: &[u8]) -> Vec<u8> {
     use crate::schema::env_bind;
-    let Some(end) = crate::schema::tlv_basic_end(params) else {
+    if crate::schema::tlv_basic_end(params).is_none() {
         return params.to_vec();
-    };
+    }
     let mut out = params[..4].to_vec();
-    let mut pos = 4;
-    while pos + 2 <= end && params[pos] != 0xFF {
-        let len = params[pos + 1] as usize;
-        let entry = &params[pos..(pos + 2 + len).min(end)];
-        pos += 2 + len;
-        let rec = &entry[2..];
-        if entry[0] != env_bind::BIND_TAG || rec.len() < env_bind::HEAD {
-            out.extend_from_slice(entry);
+    let mut walk = fluxor_contracts::params_tlv::entries(params);
+    for (tag, rec) in &mut walk {
+        if tag != env_bind::BIND_TAG || rec.len() < env_bind::HEAD {
+            out.extend_from_slice(&[tag, rec.len() as u8]);
+            out.extend_from_slice(rec);
             continue;
         }
         let name_end = env_bind::HEAD + rec[3] as usize;
@@ -1440,14 +1445,14 @@ fn env_binds_as_set(params: &[u8]) -> Vec<u8> {
             out.extend_from_slice(chunk);
         }
     }
-    out.extend_from_slice(&params[pos.min(params.len())..]);
+    out.extend_from_slice(&params[walk.offset()..]);
     out
 }
 
 /// Every contract claim in the graph that nothing answers: not the kernel,
 /// not the target's platform (`[providers]`), not a module in the graph,
 /// and, for a workload's, not the node's workload layer. Such a call answers
-/// ENOSYS at run time. Empty when the target is not known. Only claims the
+/// UNKNOWN_OP at run time. Empty when the target is not known. Only claims the
 /// instance requires as configured count (`claims`, [`instance_claims`]).
 pub fn required_contract_refusals(
     config: &Value,
@@ -1518,7 +1523,7 @@ pub fn required_contract_refusals(
                 message: format!(
                     "`{name}` requires `{contract}`, which nothing on {runtime} answers for \
                      {whose}: not the kernel, not the target's `[providers]` ({}), and no \
-                     module in the graph provides it{}, so its first call would answer ENOSYS. \
+                     module in the graph provides it{}, so its first call would answer UNKNOWN_OP. \
                      Add the module that provides `{contract}`, mark the claim \
                      `optional = true` if the module does without it, or declare it in the \
                      target's `[providers]` if the platform registers it.",
@@ -1681,7 +1686,8 @@ fn exec_identity_param(config: &Value, name: &str, key: &str) -> Option<String> 
     let named = ["cert_file", "key_file", "identity_label"]
         .iter()
         .any(|k| field(k).is_some_and(|v| !v.is_null() && v.as_str() != Some("")));
-    (module_type == "tls" && client && !named).then(|| "(the identity fluxor exec gives)".to_string())
+    (module_type == "tls" && client && !named)
+        .then(|| "(the identity fluxor exec gives)".to_string())
 }
 
 /// The `route_<n>_*` param `key` of instance `name`, as the packer expands
@@ -1799,7 +1805,7 @@ fn endpoint_gates_readiness(spec: &str, manifests: &HashMap<String, Manifest>) -
 /// see through.
 ///
 /// **Not through a net provider.** `NetProto` multiplexes connections —
-/// every frame names its connection, and the provider (`linux_net`, `ip`)
+/// every frame names its connection, and the provider (the host net provider, `ip`)
 /// delivers each to that connection's owner — so a module that arrives on
 /// a `NetProto` edge and leaves on another has crossed from one
 /// connection to another, not followed data. Without this rule every
@@ -1910,11 +1916,11 @@ fn claim_names(selector: &crate::manifest::ClaimSelector, volume: Option<&str>) 
 /// `selector_table` names; `ClaimSelector`),
 /// or, naming none, the contract's default — the top-most unkeyed module
 /// layer, else the platform's own provider ([`platform_contracts`]), else
-/// `ENOSYS`. Refused, naming the module, its claim and the fix:
+/// `UNKNOWN_OP`. Refused, naming the module, its claim and the fix:
 /// - a claim that names no volume in a graph whose module providers of the
 ///   contract are all keyed: nothing in the graph answers it;
 /// - a claim that names a volume no provider in the graph declares
-///   (`ENODEV` at runtime), or `platform` where the target's platform does
+///   (`NO_DEVICE` at runtime), or `platform` where the target's platform does
 ///   not answer the contract for these modules;
 /// - a `selector_table` entry that is not `prefix=volume`, which the module
 ///   skips;
@@ -1982,7 +1988,7 @@ pub fn validate_single_provider(
                     let detail = if by_lane {
                         format!(
                             "one serves `{surface}` through a host provider and both would be its \
-                             default provider; a graph has one. On Linux the host provider serves \
+                             default provider; a graph has one. On a process host the host provider serves \
                              the node's `{surface}`; a stack of the graph's own (`ip` over a device) \
                              goes in another graph."
                         )
@@ -2111,7 +2117,7 @@ pub fn validate_single_provider(
                                     "`{name}`'s `{contract}` claim {how}, so it reaches the graph's \
                                      default `{contract}` provider, `{provider}`, which it feeds \
                                      (`{}`). `{provider}` cannot answer `{name}` until `{name}` has \
-                                     served it (a `fat32` answers EAGAIN until its volume is \
+                                     served it (a `fat32` answers RETRY until its volume is \
                                      mounted), so neither comes up. Name the provider `{name}` \
                                      reaches: `{PLATFORM_SELECTOR}` for the target's own, or a keyed \
                                      volume (`selector` or `selector_param` on the claim).",
@@ -2135,11 +2141,11 @@ pub fn validate_single_provider(
                             ),
                             Some((runtime, _)) => format!(
                                 "on {runtime} the platform answers no `{contract}` call of \
-                                 {whose}, so the kernel returns ENOSYS"
+                                 {whose}, so the kernel returns UNKNOWN_OP"
                             ),
                             None => format!(
                                 "the call reaches the platform's own `{contract}` provider where the \
-                                 target has one, and answers ENOSYS where it has none"
+                                 target has one, and answers UNKNOWN_OP where it has none"
                             ),
                         };
                         return Err(Error::Config(format!(
@@ -2179,7 +2185,7 @@ pub fn validate_single_provider(
                             return Err(Error::Config(format!(
                                 "`{name}`'s `{contract}` claim {how}, which no provider in the graph \
                                  declares (`volume:` on a `{contract}` provider; declared: \
-                                 {known}), so the call would answer ENODEV at runtime. Name a \
+                                 {known}), so the call would answer NO_DEVICE at runtime. Name a \
                                  declared volume, `{PLATFORM_SELECTOR}` for the target's own \
                                  provider, or add the backend."
                             )));
@@ -3291,7 +3297,7 @@ fn vault_custody_is_token(entry: &Value) -> bool {
 }
 
 /// Whether `key_vault` built for runtime `rt` carries the `key_custody`
-/// client. The provider is a Linux host lane, so the vault's 32-bit Arm
+/// client. The provider is a process host's lane, so the vault's 32-bit Arm
 /// builds (the RP module ABIs, `target_arch = "arm"`) leave the client out
 /// and refuse `custody = token` at construction.
 fn vault_has_token_client(rt: &str) -> bool {
@@ -3304,7 +3310,7 @@ fn vault_has_token_client(rt: &str) -> bool {
 ///
 /// - `seal: hardware` derives the record key from the platform's sealing
 ///   key, so a target with none (`TargetFacts::seal_provenance`, uefi and
-///   rp2040 among them) is refused: `SEAL_KEY_DERIVE` would answer `ENOSYS`.
+///   rp2040 among them) is refused: `SEAL_KEY_DERIVE` would answer `UNKNOWN_OP`.
 ///   `none` keeps records readable and `owner` takes its key from the node
 ///   agent; neither needs one.
 /// - `custody: token` needs the vault's `key_custody` client, which its RP
@@ -3352,7 +3358,7 @@ pub fn validate_key_vault(
                     "`{name}` holds its identity keys on a token (`custody: token`), and \
                      runtime `{rt}` has no `key_custody` provider: its vault build carries \
                      no token client and would refuse to construct. Set `custody: software`, \
-                     or place it on a Linux node that serves `key_custody`."
+                     or place it on a process-host node that serves `key_custody`."
                 )));
             }
             let facts = crate::target_facts::TargetFacts::for_runtime(rt);

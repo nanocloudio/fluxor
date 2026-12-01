@@ -10,7 +10,7 @@ pub mod gpio {
 
     use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
 
     /// Maximum GPIO pins on RP2350B (superset for array sizing).
     /// Always 48 — runtime detection gates which pins are usable.
@@ -98,10 +98,10 @@ pub mod gpio {
     const OWNER_KERNEL: ModuleId = NO_MODULE;
     static OWNER: [AtomicU16; MAX_GPIO] = [const { AtomicU16::new(OWNER_KERNEL) }; MAX_GPIO];
 
-    /// Intended owner for each pin (set by init_from_config, consumed at module instantiation).
-    /// 0xFF = kernel-owned (no handoff), 0-7 = module index to grant to.
-    /// This is a staging area: init_from_config stores the intended owner here,
-    /// and grant_pending_pins() transfers ownership when the module is instantiated.
+    /// Intended owner for each pin: `init_from_config` stores it and
+    /// `grant_pending_pins` transfers the pin when that module is
+    /// instantiated. `OWNER_KERNEL` = kernel-owned (no handoff), otherwise
+    /// the module index to grant it to.
     static PENDING_OWNER: [AtomicU16; MAX_GPIO] =
         [const { AtomicU16::new(OWNER_KERNEL) }; MAX_GPIO];
 
@@ -120,15 +120,15 @@ pub mod gpio {
 
     /// Validate handle and return the index plus a mutable reference to the slot.
     ///
-    /// Returns `Err(ERROR)` for invalid handle, `Err(EAGAIN)` if not claimed.
+    /// Returns `Err(FAILED)` for invalid handle, `Err(RETRY)` if not claimed.
     #[inline(always)]
     unsafe fn claimed_slot_mut(handle: i32) -> Result<(usize, &'static mut GpioSlot), i32> {
         if handle < 0 || handle as usize >= MAX_GPIO {
-            return Err(errno::ERROR);
+            return Err(answer::FAILED);
         }
         let idx = handle as usize;
         if !CLAIMED[idx].load(Ordering::Acquire) {
-            return Err(errno::EAGAIN);
+            return Err(answer::RETRY);
         }
         Ok((idx, &mut SLOTS[idx]))
     }
@@ -136,8 +136,8 @@ pub mod gpio {
     /// Claim a GPIO pin by number.
     ///
     /// Returns handle (same as pin number) on success, or:
-    /// - `ERROR` if pin number invalid
-    /// - `EAGAIN` if already claimed
+    /// - `FAILED` if pin number invalid
+    /// - `RETRY` if already claimed
     pub fn gpio_claim(pin_num: u8) -> i32 {
         if pin_num >= runtime_max_gpio() {
             crate::error!(
@@ -145,7 +145,7 @@ pub mod gpio {
                 pin_num,
                 runtime_max_gpio()
             );
-            return errno::ERROR;
+            return answer::FAILED;
         }
 
         // Atomic claim
@@ -154,7 +154,7 @@ pub mod gpio {
             .is_err()
         {
             crate::warn!("[gpio] pin {pin_num} already claimed");
-            return errno::EAGAIN;
+            return answer::RETRY;
         }
 
         pin_num as i32
@@ -162,15 +162,15 @@ pub mod gpio {
 
     /// Release a GPIO pin.
     ///
-    /// Returns 0 on success, `ERROR` if invalid handle or not claimed.
+    /// Returns 0 on success, `FAILED` if invalid handle or not claimed.
     pub fn gpio_release(handle: i32) -> i32 {
         if handle < 0 || handle as usize >= MAX_GPIO {
-            return errno::ERROR;
+            return answer::FAILED;
         }
 
         let idx = handle as usize;
         if !CLAIMED[idx].load(Ordering::Acquire) {
-            return errno::ERROR;
+            return answer::FAILED;
         }
 
         // SAFETY: SLOTS is mutated only by claim/release helpers under the
@@ -275,8 +275,8 @@ pub mod gpio {
     /// For `Input` and `Unconfigured` modes, `initial_level` is ignored.
     ///
     /// Returns 0 on success, or:
-    /// - `ERROR` if invalid handle
-    /// - `EAGAIN` if not claimed
+    /// - `FAILED` if invalid handle
+    /// - `RETRY` if not claimed
     pub fn gpio_set_mode(handle: i32, mode: PinMode, initial_level: bool) -> i32 {
         // SAFETY: `claimed_slot_mut` validates the handle and CLAIMED guard
         // before returning the &mut; serial caller path (kernel scheduler thread).
@@ -329,7 +329,7 @@ pub mod gpio {
     /// rewritten immediately; otherwise the setting takes effect on the next
     /// `gpio_set_mode(..., Input, ...)` call.
     ///
-    /// Returns 0 on success, `ERROR` if invalid handle, `EAGAIN` if not claimed.
+    /// Returns 0 on success, `FAILED` if invalid handle, `RETRY` if not claimed.
     pub fn gpio_set_pull(handle: i32, pull: PinPull) -> i32 {
         // SAFETY: handle validated by claimed_slot_mut.
         let (idx, slot) = match unsafe { claimed_slot_mut(handle) } {
@@ -352,8 +352,8 @@ pub mod gpio {
 
     /// Set output level.
     ///
-    /// Returns 0 on success, `ERROR` if invalid, `EAGAIN` if not claimed,
-    /// `ENOTSUP` if not in output mode.
+    /// Returns 0 on success, `FAILED` if invalid, `RETRY` if not claimed,
+    /// `WRONG_MODE` if not in output mode.
     #[inline(always)]
     pub fn gpio_set_level(handle: i32, high: bool) -> i32 {
         // SAFETY: handle validated by claimed_slot_mut.
@@ -367,16 +367,16 @@ pub mod gpio {
             unsafe { gpio_regs::set_level(idx as u8, high) };
             0
         } else {
-            errno::ENOTSUP // Not in output mode
+            answer::WRONG_MODE // Not in output mode
         }
     }
 
     /// Get input level.
     ///
     /// Returns 1 if high, 0 if low, or:
-    /// - `ERROR` if invalid handle
-    /// - `EAGAIN` if not claimed
-    /// - `ENOTSUP` if not in input mode
+    /// - `FAILED` if invalid handle
+    /// - `RETRY` if not claimed
+    /// - `WRONG_MODE` if not in input mode
     #[inline(always)]
     pub fn gpio_get_level(handle: i32) -> i32 {
         // SAFETY: handle validated by claimed_slot_mut.
@@ -393,7 +393,7 @@ pub mod gpio {
                 0
             }
         } else {
-            errno::ENOTSUP // Not in input mode
+            answer::WRONG_MODE // Not in input mode
         }
     }
 
@@ -444,7 +444,7 @@ pub mod gpio {
         let pin_mode = match mode {
             1 => PinMode::Input,
             2 => PinMode::Output,
-            _ => return errno::ERROR,
+            _ => return answer::FAILED,
         };
         gpio_set_mode(handle, pin_mode, initial_level != 0)
     }
@@ -460,7 +460,7 @@ pub mod gpio {
             0 => PinPull::None,
             1 => PinPull::Up,
             2 => PinPull::Down,
-            _ => return errno::ERROR,
+            _ => return answer::FAILED,
         };
         gpio_set_pull(handle, pin_pull)
     }
@@ -535,14 +535,14 @@ pub mod gpio {
     /// edge: 0=disable, 1=rising, 2=falling, 3=both
     pub fn gpio_set_irq(handle: i32, edge: u8) -> i32 {
         if handle < 0 || handle as usize >= MAX_GPIO {
-            return errno::ERROR;
+            return answer::FAILED;
         }
         let idx = handle as usize;
         if !CLAIMED[idx].load(Ordering::Acquire) {
-            return errno::EAGAIN;
+            return answer::RETRY;
         }
         if edge > 3 {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         // SAFETY: IRQ_EDGE_CONFIG / IRQ_PENDING / LAST_LEVEL indexed by `idx`
         // (< MAX_GPIO). Mutation is serial: kernel scheduler thread only.
@@ -565,11 +565,11 @@ pub mod gpio {
     /// Returns edge flags: bit 0 = rising, bit 1 = falling. 0 = no edge.
     pub fn gpio_poll_irq(handle: i32) -> i32 {
         if handle < 0 || handle as usize >= MAX_GPIO {
-            return errno::ERROR;
+            return answer::FAILED;
         }
         let idx = handle as usize;
         if !CLAIMED[idx].load(Ordering::Acquire) {
-            return errno::EAGAIN;
+            return answer::RETRY;
         }
         // SAFETY: IRQ_PENDING indexed by `idx` (< MAX_GPIO); serial scheduler thread.
         unsafe {
@@ -656,16 +656,16 @@ pub mod gpio {
     pub fn gpio_watch_edge(pin: u8, edge: u8) -> i32 {
         let idx = pin as usize;
         if idx >= MAX_GPIO {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         if edge == 0 || edge > 3 {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         if !CLAIMED[idx].load(Ordering::Acquire) {
-            return errno::ENODEV;
+            return answer::NO_DEVICE;
         }
         if GPIO_DOORBELL[idx].load(Ordering::Acquire) != NO_WATCH {
-            return errno::EBUSY;
+            return answer::BUSY;
         }
         let rc = gpio_set_irq(pin as i32, edge);
         if rc < 0 {
@@ -675,25 +675,25 @@ pub mod gpio {
         0
     }
 
-    /// Hand a pin's watch the doorbell its edges ring: `EBADF` when the pin
+    /// Hand a pin's watch the doorbell its edges ring: `BAD_HANDLE` when the pin
     /// is not watched or already has one.
     pub fn gpio_bind_doorbell(pin: u8, doorbell: i32) -> i32 {
         let Some(slot) = GPIO_DOORBELL.get(pin as usize) else {
-            return errno::EBADF;
+            return answer::BAD_HANDLE;
         };
         match slot.compare_exchange(WATCH_UNBOUND, doorbell, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => 0,
-            Err(_) => errno::EBADF,
+            Err(_) => answer::BAD_HANDLE,
         }
     }
 
     /// Stop watching a pin's edges and drop its doorbell.
     pub fn gpio_unwatch(pin: u8) -> i32 {
         let Some(slot) = GPIO_DOORBELL.get(pin as usize) else {
-            return errno::EBADF;
+            return answer::BAD_HANDLE;
         };
         if slot.swap(NO_WATCH, Ordering::AcqRel) == NO_WATCH {
-            return errno::EBADF;
+            return answer::BAD_HANDLE;
         }
         gpio_set_irq(pin as i32, 0)
     }

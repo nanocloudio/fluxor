@@ -22,7 +22,7 @@
 //! **Choice.** A stream picks a backend once and keeps it for its lifetime
 //! (an established stream to a removed backend continues). A datagram flow
 //! is pinned to one, and re-picks on its next send when its backend has
-//! left the set. A service with no backends refuses: `ECONNREFUSED` for a
+//! left the set. A service with no backends refuses: `REFUSED` for a
 //! stream, `MSG_DG_ERROR` for a datagram.
 
 use super::*;

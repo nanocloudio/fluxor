@@ -13,7 +13,7 @@ pub use super::super::registry::reconfigure::CALL_DRAIN;
 /// handle=-1, arg=[module_idx:u16 LE]. Returns 0.
 pub use super::super::registry::reconfigure::MARK_FINISHED;
 /// Query active module count.
-/// handle=-1, arg=NULL. Returns module count (>=0) or negative errno.
+/// handle=-1, arg=NULL. Returns module count (>=0) or negative answer.
 pub use super::super::registry::reconfigure::MODULE_COUNT;
 /// Query whether module N has returned StepOutcome::Done (finished).
 /// handle=-1, arg=[module_idx:u16 LE]. Returns 1 if finished, 0 otherwise.
@@ -31,7 +31,7 @@ pub use super::super::registry::reconfigure::MODULE_INFO;
 /// `W = min(total - first_word, (arg_len - 4) / 8)` words and returns its
 /// full word count `total` (positive), so a caller reads the mask in windows
 /// of any width and knows where it ends; a `first_word` at or past `total`
-/// writes nothing. Returns -EINVAL if the arg is null or shorter than one
+/// writes nothing. Returns -INVALID if the arg is null or shorter than one
 /// word.
 pub use super::super::registry::reconfigure::MODULE_UPSTREAM;
 /// Set the current reconfigure phase.
@@ -66,10 +66,10 @@ pub use super::super::registry::reconfigure::TRIGGER_REBUILD;
 /// in place for the call; `arg` (6 bytes) is
 /// the answer: on success the kernel writes the `OwnerHandle`
 /// (`slot:u16 LE, generation:u32 LE`) there. Returns 0 on success, a
-/// negative errno otherwise. The on-wire form
+/// negative answer otherwise. The on-wire form
 /// carries PIC modules (by `name_hash` + params), each loaded within the
 /// call: a module whose load cannot complete synchronously refuses the add
-/// `EAGAIN`. In-process callers use `scheduler::apply_add` directly (native module
+/// `RETRY`. In-process callers use `scheduler::apply_add` directly (native module
 /// or already-resident modules).
 pub use super::super::registry::reconfigure::APPLY_ADD;
 /// Composed-graph header flag: the new owner acts with its creator's
@@ -77,9 +77,9 @@ pub use super::super::registry::reconfigure::APPLY_ADD;
 /// calling module acts with the node's authority: the owner then reaches the
 /// node's provider layers and the platform's storage as the node does, while
 /// it is still freed, paused, charged and released as an owner of its own.
-/// A workload caller is refused `EACCES`; any other path that admits a
+/// A workload caller is refused `DENIED`; any other path that admits a
 /// composed graph (a workload `CREATE`, a node graph) refuses the flag
-/// `EINVAL`, as it refuses every undefined flag bit.
+/// `INVALID`, as it refuses every undefined flag bit.
 pub const ADD_FLAG_CREATOR_AUTHORITY: u16 = 0x0001;
 /// Free an owner: stop its modules, close its edges, reclaim its state, and
 /// revoke the handle (the generation guard rejects it thereafter).
@@ -117,7 +117,7 @@ pub use super::super::registry::reconfigure::OWNER_RESUME;
 // It is delivered only to providers that opted in by exporting
 // `observes_owner_release = true` in its manifest; a provider that has not is never called
 // with this opcode. The kernel ignores the return value — a provider that
-// answers `-ENOSYS` is simply one with nothing to release.
+// answers `-UNKNOWN_OP` is simply one with nothing to release.
 
 /// Notify a provider that `owner` is about to be freed. Delivered before any
 /// teardown: the owner's slot/generation still resolve, the provider module's
@@ -148,19 +148,19 @@ pub const OWNER_RELEASED_ARG_LEN: usize = 24;
 // inactive staging buffer, then commits it. Commit validates header,
 // payload SHA-256, ABI-surface pin, and epoch monotonicity, then swaps
 // loader+config to the staged blobs and fires the rebuild bridge.
-// They need the `reconfigure.ota` grant; ENOSYS on targets
+// They need the `reconfigure.ota` grant; UNKNOWN_OP on targets
 // without a RAM staging surface.
 
 /// Control the staged image. handle=-1, arg = `[cmd: u8]`:
-/// 0 COMMIT (validate + activate; 0 / -EINVAL bad header, sha, or
-/// populate failure / -EACCES ABI-pin mismatch / -EBUSY epoch not
-/// newer than live / -ERROR protect failure), 1 ABORT (discard staged
+/// 0 COMMIT (validate + activate; 0 / -INVALID bad header, sha, or
+/// populate failure / -DENIED ABI-pin mismatch / -BUSY epoch not
+/// newer than live / -FAILED protect failure), 1 ABORT (discard staged
 /// bytes), 2 EPOCH (returns the live epoch, saturated to i32).
 pub use super::super::registry::reconfigure::OTA_STAGE_CTRL;
 /// Stream node-image bytes into the staging buffer.
 /// handle=-1, arg = `[offset: u32 LE][payload bytes]`. `offset == 0`
 /// begins a fresh stage; writes advance monotonically — an offset
-/// below the staged length is -EINVAL, a forward gap is zero-filled
-/// (layered-pull alignment padding). Returns 0 / -EINVAL / -ENOSPC
-/// (over capacity) / -ENOSYS (no staging surface).
+/// below the staged length is -INVALID, a forward gap is zero-filled
+/// (layered-pull alignment padding). Returns 0 / -INVALID / -NO_SPACE
+/// (over capacity) / -UNKNOWN_OP (no staging surface).
 pub use super::super::registry::reconfigure::OTA_STAGE_WRITE;

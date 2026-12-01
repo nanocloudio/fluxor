@@ -14,8 +14,8 @@
 //! still holds), a sorted index over them, `history` change entries, `reads`
 //! `GET` slots, `writes` streamed-write slots and `grants` grants. Keys and
 //! values are heap blocks charged against `value_bytes`, a streamed write's
-//! staged bytes too; a write past it is `ENOSPC`, a new key past `objects`
-//! `ENOMEM` (the oldest tombstone is retired first, and the history base
+//! staged bytes too; a write past it is `NO_SPACE`, a new key past `objects`
+//! `NO_MEMORY` (the oldest tombstone is retired first, and the history base
 //! moves past it). Subscriptions are taken from the heap as they are asked
 //! for, in pages: the composer grows the heap by the graph's declared
 //! `store_subs` demand, and a subscription the heap cannot hold is refused
@@ -32,22 +32,22 @@
 //!
 //! `op` 1 is a put, 2 a delete. A partial record at the end — a crash
 //! mid-append — is cut off at open. A write appends its record and fences
-//! it (`FSYNC`) before it applies; until then it answers `EINPROGRESS` and
+//! it (`FSYNC`) before it applies; until then it answers `IN_PROGRESS` and
 //! is asked again byte-identical, and the answer that decides it carries
 //! `LocalDurable` on the filesystem's device. One write is in flight at a
-//! time: another is refused `EBUSY` meanwhile. The store's step carries an
+//! time: another is refused `BUSY` meanwhile. The store's step carries an
 //! undecided write on when its caller stops asking, and keeps the decision
 //! for the ask that collects it. A write the filesystem refuses lands
-//! nothing and answers `ERROR`; the log, which may then end in part of its
+//! nothing and answers `FAILED`; the log, which may then end in part of its
 //! record, is rewritten from its fenced records as an open rewrites it, and
-//! the store answers `EAGAIN` meanwhile.
+//! the store answers `RETRY` meanwhile.
 //!
 //! A filesystem may truncate a file it opens for writing (FAT32 does), so
 //! the log is never reopened for appending. Open replays the log, copies its
 //! valid records to `store.cpy` and publishes that as `store.bak`, then
 //! rewrites `store.log` from it and removes `store.bak`: a crash at any
 //! point leaves either the old log or a whole `store.bak`, which the next
-//! open replays from. The store answers `EAGAIN` and reports not ready until
+//! open replays from. The store answers `RETRY` and reports not ready until
 //! the open is done; the contract-readiness gate holds its consumers
 //! meanwhile.
 //!
@@ -67,7 +67,7 @@
 //! `roots` set (one or two hex Ed25519 keys): every `storage.object` op runs
 //! under a grant `PRESENT` verified against those roots and the trusted
 //! clock, scoped to a key prefix; the namespace surface, which cannot carry
-//! a grant, answers `EACCES`. No `roots`: `PRESENT` is `ENOSYS`.
+//! a grant, answers `DENIED`. No `roots`: `PRESENT` is `UNKNOWN_OP`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -78,9 +78,9 @@ use abi::contracts::storage::handle::STORAGE_KEY_MAX;
 use abi::contracts::storage::{fs, namespace as ns_op, object as obj_op};
 use abi::fence::{trailer, Fence};
 use abi::kernel_abi::{doorbell, query_key};
-use abi::registry::errno::{
-    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINPROGRESS, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, ENOSYS,
-    ENXIO, EOVERFLOW, ERROR,
+use abi::registry::answer::{
+    BAD_HANDLE, BUSY, DENIED, EXISTS, FAILED, INVALID, IN_PROGRESS, IO_FAILED, NOT_FOUND,
+    NO_MEMORY, NO_SPACE, OVERFLOW, RETRY, UNKNOWN_OP,
 };
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -162,7 +162,7 @@ struct State {
 
     // ── the log ──
     open: Open,
-    log_fd: i32,
+    log_file: i32,
     log_len: u64,
     /// The device the filesystem's `LocalDurable` fences name.
     device: u64,
@@ -234,7 +234,7 @@ fn parse_roots(s: &mut State, v: &[u8]) {
         }
         let mut k = [0u8; 32];
         for (i, b) in k.iter_mut().enumerate() {
-            match (hex(item[2 * i]), hex(item[2 * i + 1])) {
+            match (hex::nibble(item[2 * i]), hex::nibble(item[2 * i + 1])) {
                 (Some(h), Some(l)) => *b = h << 4 | l,
                 _ => {
                     s.roots_bad = 1;
@@ -257,15 +257,6 @@ fn trim(b: &[u8]) -> &[u8] {
         .rposition(|c| !c.is_ascii_whitespace())
         .map_or(start, |e| e + 1);
     &b[start..end]
-}
-
-fn hex(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
 }
 
 impl State {
@@ -399,7 +390,7 @@ fn view_fence(s: &State) -> Fence {
 
 fn refuse(s: &State, why: &[u8]) -> i32 {
     log(s, 1, why);
-    -1
+    INVALID
 }
 
 fn construct(s: &mut State) -> i32 {
@@ -453,9 +444,9 @@ fn construct(s: &mut State) -> i32 {
         );
     }
     for w in writes_mut(s).iter_mut() {
-        w.grant = -1;
+        w.grant = NO_GRANT;
     }
-    s.log_fd = -1;
+    s.log_file = -1;
     s.open = Open::new();
     s.inflight = InFlight::EMPTY;
     s.open.phase = if s.durable == DURABLE_ON {
@@ -489,10 +480,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -1;
+        return INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return NO_MEMORY;
     }
     // SAFETY: the loader hands a block of at least `State`'s size, zeroed
     // here before it is read as one; every field is valid at all-zero bytes.
@@ -518,7 +509,7 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(EINVAL);
+        return StepReturn::error(INVALID);
     }
     // SAFETY: the kernel passes the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
@@ -557,7 +548,7 @@ pub unsafe extern "C" fn store_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return EINVAL;
+        return INVALID;
     }
     // SAFETY: the kernel passes the state block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
@@ -589,7 +580,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u8])
         obj_op::CAPS => object_caps(s, a),
         ns_op::CAPS => {
             if s.guarded() {
-                return EACCES;
+                return DENIED;
             }
             abi::kernel_abi::caps_word::answer(a, ns_op::caps::SUBSCRIBE | ns_op::caps::CHANGES)
         }
@@ -597,9 +588,9 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u8])
         ns_op::CLOSE => ns_close(s, handle),
         _ if s.open.phase != OPEN_READY => {
             if s.open.failed != 0 {
-                EIO
+                IO_FAILED
             } else {
-                EAGAIN
+                RETRY
             }
         }
         op if op >> 8 == u32::from(abi::registry::storage_object::ID) => {
@@ -608,7 +599,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u8])
         op if op >> 8 == u32::from(abi::registry::storage_namespace::ID) => {
             namespace_call(s, handle, op, a, d)
         }
-        _ => ENOSYS,
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -640,7 +631,7 @@ fn pool_sample(s: &State, a: &[u8]) -> i32 {
         {
             live_subs(s) as i32
         }
-        _ => EINVAL,
+        _ => INVALID,
     }
 }
 

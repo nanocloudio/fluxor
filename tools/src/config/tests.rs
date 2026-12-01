@@ -46,7 +46,7 @@ fn stub_resolver(types: &[&str]) -> (tempfile::TempDir, crate::module_resolver::
         std::fs::create_dir_all(&m).expect("mkdir");
         std::fs::write(
             m.join("manifest.toml"),
-            "version = \"0.1.0\"\nhardware_targets = [\"bcm2712\", \"linux\"]\n",
+            "version = \"0.1.0\"\nhardware_targets = [\"bcm2712\", \"process\"]\n",
         )
         .expect("write manifest");
     }
@@ -71,8 +71,8 @@ pub(crate) mod test_env {
     /// mutex. The mutex itself lives in `project::tests` (which is
     /// reachable from both lib and bin test targets) so independent
     /// test modules can't accidentally race against each other.
-    pub fn lock() -> crate::project::tests::EnvLockGuard {
-        match crate::project::tests::ENV_LOCK.lock() {
+    pub fn lock() -> crate::project::test_env::EnvLockGuard {
+        match crate::project::test_env::ENV_LOCK.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         }
@@ -83,7 +83,7 @@ pub(crate) mod test_env {
     /// drop — so a panic inside a test does not leak mutated state
     /// to subsequent tests.
     pub struct EnvGuard {
-        _lock: crate::project::tests::EnvLockGuard,
+        _lock: crate::project::test_env::EnvLockGuard,
         saved: Vec<(&'static str, Option<String>)>,
     }
 
@@ -181,9 +181,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -263,10 +265,10 @@ mod scheduler_validation_tests {
 
     #[test]
     fn a_misspelled_module_in_wiring_offers_the_declared_name() {
-        let names = vec!["linux_net".to_string(), "ip".to_string()];
+        let names = vec!["node_link".to_string(), "ip".to_string()];
         let manifests = std::collections::HashMap::new();
-        let typo = resolve_port_spec("linux_nte.net_out", true, &manifests, &names).unwrap_err();
-        assert!(typo.contains("Did you mean 'linux_net'?"), "{typo}");
+        let typo = resolve_port_spec("node_lnik.net_out", true, &manifests, &names).unwrap_err();
+        assert!(typo.contains("Did you mean 'node_link'?"), "{typo}");
     }
 
     // ---- High-1: timer-class admission is fail-closed for mechanism (b) ----
@@ -304,9 +306,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -345,9 +349,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg,
             &modules,
-            3500,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 3500,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -374,9 +380,11 @@ mod scheduler_validation_tests {
             validate_adaptive_tick(
                 &cfg,
                 &modules,
-                100,
-                &names,
-                &ticks,
+                &TickDomains {
+                    tick_us: 100,
+                    names: &names,
+                    ticks: &ticks,
+                },
                 &manifests,
                 None,
                 fluxor_root(),
@@ -408,9 +416,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &m_blocked,
             None,
             fluxor_root(),
@@ -432,9 +442,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &m_ok,
             None,
             fluxor_root(),
@@ -465,9 +477,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -487,9 +501,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg_ok,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -516,9 +532,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -551,14 +569,16 @@ mod scheduler_validation_tests {
             .collect();
         for domain in [adaptive, fixed] {
             let cfg = json!({"execution": {"domains": [domain]}, "workloads": workloads.clone()});
-            // resolved_target None ⇒ event-driven (Linux): the bcm wake-policy
+            // resolved_target None ⇒ event-driven (a process host): the bcm wake-policy
             // gate does not apply.
             validate_adaptive_tick(
                 &cfg,
                 &modules,
-                100,
-                &names,
-                &ticks,
+                &TickDomains {
+                    tick_us: 100,
+                    names: &names,
+                    ticks: &ticks,
+                },
                 &manifests,
                 None,
                 fluxor_root(),
@@ -641,7 +661,7 @@ mod scheduler_validation_tests {
                 {"modules": [{"name": "b", "type": "workload_pic_mod2", "domain": "coop"}]}
             ]
         });
-        let w = build_workloads(&cfg, &r, "linux").expect("composes");
+        let w = build_workloads(&cfg, &r, crate::test_host::host()).expect("composes");
         assert_eq!(
             w[0].endpoints,
             vec![
@@ -669,14 +689,13 @@ mod scheduler_validation_tests {
                 blob: b,
             })
             .collect();
-        let blob = fluxor_contracts::boot_config::encode(
-            &fluxor_contracts::boot_config::BootConfigSpec {
+        let blob =
+            fluxor_contracts::boot_config::encode(&fluxor_contracts::boot_config::BootConfigSpec {
                 tick_us: 1000,
                 workloads: Some(&wr),
                 ..Default::default()
-            },
-        )
-        .expect("encodes");
+            })
+            .expect("encodes");
         let v = crate::config::decode_config(&blob).expect("decodes");
         assert_eq!(
             v["workloads"][0]["endpoints"],
@@ -702,7 +721,7 @@ mod scheduler_validation_tests {
                      "endpoints": b}
                 ]
             });
-            build_workloads(&cfg, &r, "linux")
+            build_workloads(&cfg, &r, crate::test_host::host())
                 .map(|_| ())
                 .map_err(|e| format!("{e:?}"))
         };
@@ -737,7 +756,7 @@ mod scheduler_validation_tests {
 
     /// On a metal node every module a workload brings runs unprivileged: a
     /// provider runs in a workload only as a type the node vouches for
-    /// (`workload_instantiable`); the Linux runtime runs a workload's modules
+    /// (`workload_instantiable`); a process host runs a workload's modules
     /// in its process and admits any; a metal target with no protection
     /// backend admits no workload.
     #[test]
@@ -759,9 +778,9 @@ mod scheduler_validation_tests {
         assert!(e.contains("workload_instantiable"), "{e}");
         // `fs_object` is vouched for.
         build_workloads(&with("fs_object"), &r, "pi5").expect("a vouched provider composes");
-        // The Linux runtime runs both in its process.
+        // A process host runs both in its process.
         assert_eq!(
-            super::workload_gating(Some("linux"), fluxor_root()),
+            super::workload_gating(Some(crate::test_host::host()), fluxor_root()),
             super::WorkloadGating::Host
         );
         assert_eq!(
@@ -787,7 +806,7 @@ mod scheduler_validation_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let vault = Manifest::from_toml_for_target(
             &root.join("modules/foundation/key_vault/manifest.toml"),
-            Some("linux"),
+            Some(crate::test_host::host()),
         )
         .expect("key_vault manifest");
         let names: Vec<String> = ["v", "plain", "u"].iter().map(|s| s.to_string()).collect();
@@ -799,12 +818,25 @@ mod scheduler_validation_tests {
             json!({"name": "u", "type": "key_vault", "seal": 2}),
         ];
         let lanes = super::owner_key_lanes(0, &entries, &names, &manifests, &[]).unwrap();
-        let got: Vec<_> = lanes.iter().map(|e| (e.from, e.to, e.to_port, e.to_ctrl)).collect();
+        let got: Vec<_> = lanes
+            .iter()
+            .map(|e| (e.from, e.to, e.to_port, e.to_ctrl))
+            .collect();
         assert_eq!(
             got,
             vec![
-                (graph::Endpoint::Caller(7), graph::Endpoint::New(0), 1, false),
-                (graph::Endpoint::Caller(6), graph::Endpoint::New(2), 1, false),
+                (
+                    graph::Endpoint::Caller(7),
+                    graph::Endpoint::New(0),
+                    1,
+                    false
+                ),
+                (
+                    graph::Endpoint::Caller(6),
+                    graph::Endpoint::New(2),
+                    1,
+                    false
+                ),
             ],
             "seal_in is input 1, keys from 7 down, none for `seal: none`"
         );
@@ -819,13 +851,23 @@ mod scheduler_validation_tests {
         assert_eq!(lanes[1].from, graph::Endpoint::Caller(5));
 
         // A hand-written lane end is refused, as a name or as a record.
-        let name_to_local: HashMap<String, u8> =
-            names.iter().enumerate().map(|(i, n)| (n.clone(), i as u8)).collect();
+        let name_to_local: HashMap<String, u8> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as u8))
+            .collect();
         for end in [json!("caller.0"), json!({"caller": 7})] {
             let wiring = vec![json!({"from": end, "to": "v.seal_in"})];
-            let e = super::workload_edges(0, &wiring, &name_to_local, &names, &manifests)
-                .expect_err("a hand-authored Caller edge")
-                .to_string();
+            let e = super::workload_edges(
+                0,
+                &wiring,
+                &name_to_local,
+                &names,
+                &manifests,
+                crate::test_host::host_net(),
+            )
+            .expect_err("a hand-authored Caller edge")
+            .to_string();
             assert!(e.contains("the composer's to wire"), "{e}");
         }
 
@@ -839,9 +881,15 @@ mod scheduler_validation_tests {
             },
         );
         let g = json!({"modules": [{"name": "vault", "seal": "owner"}]});
-        let e = validate_key_vault(&g, &["vault".to_string()], &m, Some("linux"), "linux")
-            .expect_err("seal: owner in a node graph")
-            .to_string();
+        let e = validate_key_vault(
+            &g,
+            &["vault".to_string()],
+            &m,
+            Some(crate::test_host::host()),
+            crate::test_host::host(),
+        )
+        .expect_err("seal: owner in a node graph")
+        .to_string();
         assert!(e.contains("only a workload's vault has"), "{e}");
     }
 
@@ -858,7 +906,8 @@ mod scheduler_validation_tests {
                 {"name": "plain", "type": "workload_pic_mod2", "domain": "coop"}
             ]}]
         });
-        let w = build_workloads(&cfg, &r, "linux").expect("admitted budget builds");
+        let w =
+            build_workloads(&cfg, &r, crate::test_host::host()).expect("admitted budget builds");
         let m = &w[0].graph.modules;
         assert_eq!(
             m[0].budget,
@@ -892,7 +941,7 @@ mod scheduler_validation_tests {
                 ],
                 "wiring": [{"from": "disk", "to": "fs"}],
             }]});
-            build_workloads(&cfg, &r, "linux")
+            build_workloads(&cfg, &r, crate::test_host::host())
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         };
@@ -910,7 +959,10 @@ mod scheduler_validation_tests {
         let e = build(json!("platform")).unwrap_err();
         assert!(
             e.contains("names volume `platform`")
-                && e.contains("on linux answers no `fs` call of a workload's modules"),
+                && e.contains(&format!(
+                    "on {} answers no `fs` call of a workload's modules",
+                    crate::test_host::host_runtime()
+                )),
             "{e}"
         );
     }
@@ -926,7 +978,7 @@ mod scheduler_validation_tests {
                     {"name": "mount", "type": "mount", "mounts": mounts},
                 ],
             }]});
-            build_workloads(&cfg, &r, "linux")
+            build_workloads(&cfg, &r, crate::test_host::host())
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         };
@@ -946,7 +998,7 @@ mod scheduler_validation_tests {
     ) -> std::result::Result<Vec<graph::EdgeRecord>, String> {
         let r = fluxor_resolver();
         let cfg = json!({"workloads": [{"modules": modules, "wiring": wiring}]});
-        build_workloads(&cfg, &r, "linux")
+        build_workloads(&cfg, &r, crate::test_host::host())
             .map(|mut w| w.remove(0).graph.edges)
             .map_err(|e| e.to_string())
     }
@@ -962,7 +1014,7 @@ mod scheduler_validation_tests {
     }
 
     /// A workload's wiring is a graph's: `module.port` ends resolve
-    /// against the manifests, and `linux_net` is the node's network — each
+    /// against the manifests, and `node_net` is the node's network (the role the node maps to its net module) — each
     /// module wired to it a lane of its own, keyed in the order the wiring
     /// first names it.
     #[test]
@@ -974,12 +1026,12 @@ mod scheduler_validation_tests {
                 {"name": "back", "type": "tls"},
             ]),
             json!([
-                {"from": "front.cipher_out", "to": "linux_net.net_in", "buffer_bytes": 4096},
-                {"from": "linux_net.net_out", "to": "front.cipher_in"},
+                {"from": "front.cipher_out", "to": "node_net.net_in", "buffer_bytes": 4096},
+                {"from": "node_net.net_out", "to": "front.cipher_in"},
                 {"from": "front.clear_out", "to": "link.transport_in"},
                 {"from": "link.transport_out", "to": "front.clear_in"},
-                {"from": "linux_net", "to": "back.cipher_in"},
-                {"from": "back.cipher_out", "to": "linux_net"},
+                {"from": "node_net", "to": "back.cipher_in"},
+                {"from": "back.cipher_out", "to": "node_net"},
             ]),
         )
         .unwrap();
@@ -990,7 +1042,7 @@ mod scheduler_validation_tests {
         let l = graph::Endpoint::New;
         let n = |key| graph::Endpoint::Lane {
             key,
-            target: fluxor_abi::wire::fnv1a32(b"linux_net"),
+            target: fluxor_abi::wire::fnv1a32(crate::test_host::host_net().as_bytes()),
         };
         assert_eq!(
             shape,
@@ -1041,8 +1093,8 @@ mod scheduler_validation_tests {
             };
         let lane = |extra: Value| {
             let mut w = vec![
-                json!({"from": "front.cipher_out", "to": "linux_net.net_in"}),
-                json!({"from": "linux_net.net_out", "to": "front.cipher_in"}),
+                json!({"from": "front.cipher_out", "to": "node_net.net_in"}),
+                json!({"from": "node_net.net_out", "to": "front.cipher_in"}),
             ];
             w.push(extra);
             Value::Array(w)
@@ -1058,13 +1110,13 @@ mod scheduler_validation_tests {
         );
         let e = refused(&tls, json!([{"from": "net:0", "to": "front"}]));
         assert!(
-            e.contains("`net:0`: the node's network is the platform's `linux_net`"),
+            e.contains("`net:0`: the node's network is `node_net`"),
             "{e}"
         );
         // An unknown port, with what the manifest has.
         let e = refused(
             &tls,
-            json!([{"from": "front.clear_ot", "to": "linux_net.net_in"}]),
+            json!([{"from": "front.clear_ot", "to": "node_net.net_in"}]),
         );
         assert!(
             e.contains("wiring 0: from `front.clear_ot`")
@@ -1074,13 +1126,13 @@ mod scheduler_validation_tests {
         // A port used the wrong way round.
         let e = refused(
             &tls,
-            json!([{"from": "front.cipher_in", "to": "linux_net.net_in"}]),
+            json!([{"from": "front.cipher_in", "to": "node_net.net_in"}]),
         );
         assert!(e.contains("used in 'from:'"), "{e}");
         // An unknown module.
         let e = refused(
             &tls,
-            json!([{"from": "frnt.cipher_out", "to": "linux_net.net_in"}]),
+            json!([{"from": "frnt.cipher_out", "to": "node_net.net_in"}]),
         );
         assert!(
             e.contains("unknown module `frnt`. Did you mean 'front'?"),
@@ -1089,13 +1141,13 @@ mod scheduler_validation_tests {
         // The network is reached through the lane alone.
         let e = refused(
             &tls,
-            json!([{"from": "front.cipher_out", "to": "linux_net.net_out"}]),
+            json!([{"from": "front.cipher_out", "to": "node_net.net_out"}]),
         );
         assert!(e.contains("through its lane alone"), "{e}");
         // A lane is one edge each way.
         let e = refused(
             &tls,
-            json!([{"from": "front.cipher_out", "to": "linux_net.net_in"}]),
+            json!([{"from": "front.cipher_out", "to": "node_net.net_in"}]),
         );
         assert!(
             e.contains(
@@ -1105,7 +1157,7 @@ mod scheduler_validation_tests {
         );
         let e = refused(
             &tls,
-            lane(json!({"from": "front.clear_out", "to": "linux_net.net_in"})),
+            lane(json!({"from": "front.clear_out", "to": "node_net.net_in"})),
         );
         assert!(
             e.contains("2 time(s) toward it and 1 time(s) from it"),
@@ -1113,18 +1165,37 @@ mod scheduler_validation_tests {
         );
         let e = refused(
             &tls,
-            lane(json!({"from": "linux_net.net_out", "to": "linux_net.net_in"})),
+            lane(json!({"from": "node_net.net_out", "to": "node_net.net_in"})),
         );
         assert!(e.contains("not to itself"), "{e}");
         // The network is not a module of the workload.
+        let net = crate::test_host::host_net();
         let e = refused(
-            &json!([{"name": "linux_net"}, {"name": "front", "type": "tls"}]),
+            &json!([{"name": net}, {"name": "front", "type": "tls"}]),
             lane(json!({"from": "front.clear_out", "to": "front.clear_in"})),
         );
         assert!(
-            e.contains("`linux_net` is the node's network, not a module of the workload"),
+            e.contains(&format!(
+                "`{net}` is the node's network, not a module of the workload"
+            )),
             "{e}"
         );
+        // A workload names the role, never a node's net module: neither the
+        // host's nor Fluxor's own `ip`, which the error sends to `node_net`.
+        for module in [net, crate::target::NODE_NET_DEFAULT] {
+            let e = refused(
+                &tls,
+                json!([
+                    {"from": "front.cipher_out", "to": format!("{module}.net_in")},
+                    {"from": format!("{module}.net_out"), "to": "front.cipher_in"},
+                ]),
+            );
+            assert!(
+                e.contains(&format!("`{module}` is a node's net module"))
+                    && e.contains("wire the role `node_net`"),
+                "{e}"
+            );
+        }
         workload_wiring(
             tls.clone(),
             lane(json!({"from": "front.clear_out", "to": "front.clear_in"})),
@@ -1161,7 +1232,7 @@ mod scheduler_validation_tests {
             let modules: Vec<Value> = parts.iter().flat_map(|p| p.0.clone()).collect();
             let wiring: Vec<Value> = parts.iter().flat_map(|p| p.1.clone()).collect();
             let cfg = json!({"workloads": [{"modules": modules, "wiring": wiring}]});
-            build_workloads(&cfg, &r, "linux").map_err(|e| e.to_string())
+            build_workloads(&cfg, &r, crate::test_host::host()).map_err(|e| e.to_string())
         };
         let fits = build(&[dag("a", 17, &[])]).expect("the workload resolves");
         let g = &fits[0].graph;
@@ -1207,7 +1278,7 @@ mod scheduler_validation_tests {
                 "execution": {"domains": [domain]},
                 "workloads": [{"modules": [module]}]
             });
-            build_workloads(&cfg, &r, "linux")
+            build_workloads(&cfg, &r, crate::test_host::host())
                 .map(|_| ())
                 .map_err(|e| format!("{e:?}"))
         };
@@ -1280,7 +1351,7 @@ mod scheduler_validation_tests {
                 "execution": {"domains": [{"name": "coop"}]},
                 "workloads": [{"modules": [m]}]
             });
-            build_workloads(&cfg, &r, "linux")
+            build_workloads(&cfg, &r, crate::test_host::host())
                 .map(|_| ())
                 .map_err(|e| format!("{e:?}"))
         };
@@ -1355,13 +1426,15 @@ mod scheduler_validation_tests {
             "reader",
             &module,
             0,
-            None,
-            &json!({}),
-            &test_resolver(std::path::Path::new("/nonexistent"), &[]),
-            &manifests,
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config: &json!({}),
+                resolver: &test_resolver(std::path::Path::new("/nonexistent"), &[]),
+                manifests: &manifests,
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .expect("emit module entry");
         let params = &entry.params;
@@ -1427,9 +1500,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -1447,9 +1522,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg_ok,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -1479,9 +1556,11 @@ mod scheduler_validation_tests {
         let err = validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -1499,9 +1578,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg_ok,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             None,
             fluxor_root(),
@@ -1514,7 +1595,7 @@ mod scheduler_validation_tests {
         // Pass counts are per domain and periodic dues are wall clock, so an
         // adaptive domain 0 with no `tick_max_us` in a multi-domain config
         // couples nothing: the shape the composer once refused on a bcm2712
-        // or Linux target is accepted there, as on rp2350.
+        // or process host target is accepted there, as on rp2350.
         let modules = vec![json!({"name": "m", "type": "m"})];
         let names = vec!["d0".to_string(), "d1".to_string()];
         let ticks = vec![100u16, 100u16];
@@ -1530,9 +1611,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             Some("bcm2712"),
             fluxor_root(),
@@ -1541,14 +1624,16 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
-            Some("linux"),
+            Some(crate::test_host::host()),
             fluxor_root(),
         )
-        .expect("unbounded domain-0 adaptive in a multi-domain linux config is accepted");
+        .expect("unbounded domain-0 adaptive in a multi-domain process host config is accepted");
 
         // Bounded tick_max_us on domain 0 → passes.
         let cfg_bounded = json!({"execution": {
@@ -1560,9 +1645,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg_bounded,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             Some("bcm2712"),
             fluxor_root(),
@@ -1576,9 +1663,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg_rp,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             Some("rp2350"),
             fluxor_root(),
@@ -1591,7 +1680,7 @@ mod scheduler_validation_tests {
         // An adaptive domain sharing a core with a timing-strict domain (here
         // raft liveness) is rejected: the adaptive domain's pacing would warp
         // the strict domain's cadence. Which domains share a core is the
-        // target's: one core for every domain on rp, Linux and wasm, a core
+        // target's: one core for every domain on rp, a process host and wasm, a core
         // per domain on bcm2712 and uefi.
         let names = vec!["main".to_string(), "rt".to_string()];
         let ticks = vec![100u16, 100u16];
@@ -1606,9 +1695,11 @@ mod scheduler_validation_tests {
             let err = validate_adaptive_tick(
                 &cfg,
                 &modules,
-                100,
-                &names,
-                &ticks,
+                &TickDomains {
+                    tick_us: 100,
+                    names: &names,
+                    ticks: &ticks,
+                },
                 &manifests,
                 target,
                 fluxor_root(),
@@ -1624,9 +1715,11 @@ mod scheduler_validation_tests {
         validate_adaptive_tick(
             &cfg,
             &modules,
-            100,
-            &names,
-            &ticks,
+            &TickDomains {
+                tick_us: 100,
+                names: &names,
+                ticks: &ticks,
+            },
             &manifests,
             Some("bcm2712"),
             fluxor_root(),
@@ -1955,7 +2048,7 @@ mod scheduler_validation_tests {
             &test_resolver(std::path::Path::new("/nonexistent"), &[]),
             0,
             0,
-            None,
+            Some(crate::test_host::host()),
         )
         .expect("generates");
         let v = decode_config(&blob).expect("decodes");
@@ -2448,13 +2541,15 @@ mod scheduler_validation_tests {
             "ext_drainer",
             &module,
             0,
-            None,
-            &config,
-            &r,
-            &manifests,
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config: &config,
+                resolver: &r,
+                manifests: &manifests,
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .expect("emit module entry");
         assert!(
@@ -2475,7 +2570,7 @@ mod scheduler_validation_tests {
         std::fs::create_dir_all(&mod_dir).expect("mkdir");
         std::fs::write(
             mod_dir.join("manifest.toml"),
-            "version = \"0.1.0\"\nhardware_targets = [\"bcm2712\", \"linux\"]\n\
+            "version = \"0.1.0\"\nhardware_targets = [\"bcm2712\", \"process\"]\n\
              [[ports]]\nname = \"stream_out\"\ndirection = \"output\"\n\
              content_type = \"OctetStream\"\n\
              buffer_size = { default = 2048, aarch64 = 8192 }\n",
@@ -2483,7 +2578,7 @@ mod scheduler_validation_tests {
         .expect("write manifest");
 
         // The registry resolves each target to its module ABI: bcm2712 and
-        // the linux host both load the aarch64 value.
+        // the process host both load the aarch64 value.
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let resolver = |abi: crate::module_resolver::Abi| {
             crate::module_resolver::ModuleResolver::new(crate::module_resolver::ResolverSpec {
@@ -2505,7 +2600,7 @@ mod scheduler_validation_tests {
                 .buffer_size
         };
         assert_eq!(size(resolver(crate::module_resolver::Abi::Unplaced)), 2048);
-        for target in ["bcm2712", "linux"] {
+        for target in ["bcm2712", crate::test_host::host()] {
             let abi = crate::target::load_target(target, &repo)
                 .unwrap()
                 .module_abi()
@@ -2694,10 +2789,10 @@ mod continuity_tests {
     use super::*;
     use crate::manifest::{ClaimSelector, ResourceClaim};
 
-    /// The node's own modules on a Linux host, whose platform answers `fs`.
-    fn linux() -> ProviderReach<'static> {
+    /// The node's own modules on a process host, whose platform answers `fs`.
+    fn host_reach() -> ProviderReach<'static> {
         ProviderReach {
-            runtime: Some("linux"),
+            runtime: Some(crate::test_host::host()),
             caller: ProviderCaller::Node,
             project: fluxor_root(),
         }
@@ -2929,7 +3024,11 @@ mod continuity_tests {
                         let numeric = entry.get(n).is_some_and(Value::is_number);
                         p(
                             i as u8 + 1,
-                            if numeric { ParamType::U32 } else { ParamType::Str },
+                            if numeric {
+                                ParamType::U32
+                            } else {
+                                ParamType::Str
+                            },
                             n,
                         )
                     })
@@ -2942,7 +3041,10 @@ mod continuity_tests {
     /// Each instance's claims as the composer decides them: its params
     /// packed against [`test_schema`], a credential given `${file:..}`
     /// embedded under its extended tag as the builder embeds it.
-    fn test_claims(graph: &Value, m: &HashMap<String, Manifest>) -> HashMap<String, Vec<InstanceClaim>> {
+    fn test_claims(
+        graph: &Value,
+        m: &HashMap<String, Manifest>,
+    ) -> HashMap<String, Vec<InstanceClaim>> {
         let mut out = HashMap::new();
         for entry in graph["modules"].as_array().into_iter().flatten() {
             let name = entry["name"].as_str().unwrap();
@@ -2966,12 +3068,18 @@ mod continuity_tests {
                 }
             }
             let mut params = vec![0u8; 4096];
-            let n = crate::schema::build_params_from_schema(&basic, &schema, &mut params, 0, None, ty)
-                .expect("pack");
+            let n =
+                crate::schema::build_params_from_schema(&basic, &schema, &mut params, 0, None, ty)
+                    .expect("pack");
             params.truncate(n);
             params.extend_from_slice(&ext);
-            let claims = instance_claims(man, &schema, crate::hash::fnv1a_hash(ty.as_bytes()), &params)
-                .expect("claims");
+            let claims = instance_claims(
+                man,
+                &schema,
+                crate::hash::fnv1a_hash(ty.as_bytes()),
+                &params,
+            )
+            .expect("claims");
             out.insert(name.to_string(), claims);
         }
         out
@@ -3011,7 +3119,7 @@ mod continuity_tests {
         let mut m = HashMap::new();
         m.insert("tls".to_string(), caller);
         let exercised = json!({"modules": [{"name": "tls", "key_file": "/k.der"}]});
-        for target in ["linux", "bcm2712", "rp2350", "rp2040"] {
+        for target in [crate::test_host::host(), "bcm2712", "rp2350", "rp2040"] {
             let found = refusals(target, &exercised, &m);
             assert!(
                 found.len() == 1 && found[0].contains("`tls` requires `key_vault`"),
@@ -3019,7 +3127,7 @@ mod continuity_tests {
             );
         }
         let idle = json!({"modules": [{"name": "tls"}]});
-        assert!(refusals("linux", &idle, &m).is_empty());
+        assert!(refusals(crate::test_host::host(), &idle, &m).is_empty());
         m.insert(
             "key_vault".to_string(),
             Manifest {
@@ -3031,7 +3139,7 @@ mod continuity_tests {
             {"name": "tls", "key_file": "/k.der"},
             {"name": "key_vault"},
         ]});
-        assert!(refusals("linux", &composed, &m).is_empty());
+        assert!(refusals(crate::test_host::host(), &composed, &m).is_empty());
     }
 
     /// The real `tls` manifest and `key_vault`'s `provides`, keyed as a graph
@@ -3070,10 +3178,12 @@ mod continuity_tests {
             "cert_file": "${file:server.der}",
             "key_file": "${file:server.key.der}",
         }]});
-        for target in ["linux", "bcm2712", "rp2350"] {
+        for target in [crate::test_host::host(), "bcm2712", "rp2350"] {
             let found = refusals(target, &embedded, &tls_and_vault(target, false));
             assert!(
-                found.iter().any(|f| f.contains("`tls` requires `key_vault`")),
+                found
+                    .iter()
+                    .any(|f| f.contains("`tls` requires `key_vault`")),
                 "{target}: {found:?}"
             );
             assert!(
@@ -3109,7 +3219,7 @@ mod continuity_tests {
     /// applet are not held to it.
     #[test]
     fn an_applets_client_tls_needs_the_vault_exec_gives_its_identity_to() {
-        let m = tls_and_vault("linux", false);
+        let m = tls_and_vault(crate::test_host::host(), false);
         let client = json!({"modules": [{"name": "tls"}]});
         let explicit_client = json!({"modules": [{"name": "tls", "mode": 0}]});
         let server = json!({"modules": [{"name": "tls", "mode": 1}]});
@@ -3117,10 +3227,13 @@ mod continuity_tests {
         let mut typed_m = HashMap::new();
         typed_m.insert("dial".to_string(), m["tls"].clone());
 
-        assert!(refusals("linux", &client, &m).is_empty(), "not an applet");
+        assert!(
+            refusals(crate::test_host::host(), &client, &m).is_empty(),
+            "not an applet"
+        );
         crate::packaging::with_applet("tool", || {
             for g in [&client, &explicit_client] {
-                let found = refusals("linux", g, &m);
+                let found = refusals(crate::test_host::host(), g, &m);
                 assert!(
                     found.len() == 1
                         && found[0].contains("`tls` requires `key_vault`")
@@ -3129,15 +3242,18 @@ mod continuity_tests {
                     "{found:?}"
                 );
             }
-            let found = refusals("linux", &typed, &typed_m);
+            let found = refusals(crate::test_host::host(), &typed, &typed_m);
             assert!(
                 found.len() == 1 && found[0].contains("`dial` requires `key_vault`"),
                 "a `tls` named otherwise: {found:?}"
             );
-            assert!(refusals("linux", &server, &m).is_empty(), "a server");
+            assert!(
+                refusals(crate::test_host::host(), &server, &m).is_empty(),
+                "a server"
+            );
             // An identity the graph names is its own: the usual refusal.
             let labelled = json!({"modules": [{"name": "tls", "identity_label": "me"}]});
-            let found = refusals("linux", &labelled, &m);
+            let found = refusals(crate::test_host::host(), &labelled, &m);
             assert!(
                 found.len() == 1
                     && found[0].contains("`tls` requires `key_vault`")
@@ -3145,7 +3261,12 @@ mod continuity_tests {
                 "{found:?}"
             );
             let composed = json!({"modules": [{"name": "tls"}, {"name": "key_vault"}]});
-            assert!(refusals("linux", &composed, &tls_and_vault("linux", true)).is_empty());
+            assert!(refusals(
+                crate::test_host::host(),
+                &composed,
+                &tls_and_vault(crate::test_host::host(), true)
+            )
+            .is_empty());
         });
     }
 
@@ -3157,7 +3278,7 @@ mod continuity_tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let dns = Manifest::from_toml_for_target(
             &root.join("modules/foundation/dns/manifest.toml"),
-            Some("linux"),
+            Some(crate::test_host::host()),
         )
         .expect("dns manifest");
         let mut m = HashMap::new();
@@ -3167,20 +3288,22 @@ mod continuity_tests {
             "update_zone": "example.org",
             "update_allow": ["k1=host.example.org,A"],
         }]});
-        let found = refusals("linux", &listed, &m);
+        let found = refusals(crate::test_host::host(), &listed, &m);
         assert!(
-            found.iter().any(|f| f.contains("`dns` requires `key_vault`")),
+            found
+                .iter()
+                .any(|f| f.contains("`dns` requires `key_vault`")),
             "{found:?}"
         );
         let in_params = json!({"modules": [{
             "name": "dns",
             "params": {"update_allow": ["k1=host.example.org,A"]},
         }]});
-        assert!(refusals("linux", &in_params, &m)
+        assert!(refusals(crate::test_host::host(), &in_params, &m)
             .iter()
             .any(|f| f.contains("`dns` requires `key_vault`")));
         let empty = json!({"modules": [{"name": "dns", "update_allow": []}]});
-        assert!(!refusals("linux", &empty, &m)
+        assert!(!refusals(crate::test_host::host(), &empty, &m)
             .iter()
             .any(|f| f.contains("key_vault")));
         let numeric = Manifest {
@@ -3194,7 +3317,7 @@ mod continuity_tests {
         let mut n = HashMap::new();
         n.insert("m".to_string(), numeric);
         let set = json!({"modules": [{"name": "m", "slots": 4}]});
-        assert!(refusals("linux", &set, &n)
+        assert!(refusals(crate::test_host::host(), &set, &n)
             .iter()
             .any(|f| f.contains("`m` requires `key_vault`")));
     }
@@ -3217,16 +3340,13 @@ mod continuity_tests {
             ..Manifest::default()
         };
         let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let graph = |n: &[&str]| {
-            json!({"modules": n.iter().map(|m| json!({"name": m})).collect::<Vec<_>>()})
-        };
+        let graph = |n: &[&str]| json!({"modules": n.iter().map(|m| json!({"name": m})).collect::<Vec<_>>()});
         let mut m = HashMap::new();
         m.insert("minter".to_string(), calls(vault));
         m.insert("plain".to_string(), Manifest::default());
         m.insert("key_vault".to_string(), provides("key_vault"));
-        let order = |n: &[&str], m: &HashMap<String, Manifest>| {
-            construction_order(&graph(n), &names(n), m)
-        };
+        let order =
+            |n: &[&str], m: &HashMap<String, Manifest>| construction_order(&graph(n), &names(n), m);
         // The vault, listed last, is pulled forward to just before the
         // minter; the rest keep their places.
         assert_eq!(
@@ -3262,10 +3382,7 @@ mod continuity_tests {
         scoped.workload_scope = true;
         m.insert("owner_fs".to_string(), scoped);
         m.insert("reader".to_string(), calls(fs));
-        assert_eq!(
-            order(&["reader", "owner_fs"], &m).unwrap(),
-            vec![0, 1]
-        );
+        assert_eq!(order(&["reader", "owner_fs"], &m).unwrap(), vec![0, 1]);
         // Each calls what the other provides: no order serves both.
         let mut a = provides("key_vault");
         a.resources = vec![claim(fs, false, &[])];
@@ -3315,8 +3432,8 @@ mod continuity_tests {
             r[0].contains("`user` requires `fs`") && r[0].contains("uefi"),
             "{r:?}"
         );
-        // linux's platform answers `fs`.
-        assert!(refusals("linux", &graph, &alone).is_empty());
+        // The process host's platform answers `fs`.
+        assert!(refusals(crate::test_host::host(), &graph, &alone).is_empty());
         // A module in the graph that provides `file.data` answers `fs`.
         let with_fat: HashMap<String, Manifest> = [
             ("user".to_string(), fs_user),
@@ -3556,16 +3673,23 @@ mod continuity_tests {
         };
         // Together in the primary domain, or together elsewhere on a node that
         // takes no workloads: fine.
-        check(&graph(None, Some("main"), json!({})), "linux").unwrap();
+        check(
+            &graph(None, Some("main"), json!({})),
+            crate::test_host::host(),
+        )
+        .unwrap();
         check(
             &graph(Some("io"), Some("io"), json!({"owners": 0})),
-            "linux",
+            crate::test_host::host(),
         )
         .unwrap();
         // Split: refused, naming both modules and domains.
-        let e = check(&graph(None, Some("io"), json!({})), "linux")
-            .unwrap_err()
-            .to_string();
+        let e = check(
+            &graph(None, Some("io"), json!({})),
+            crate::test_host::host(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             e.contains("'watch' (domain 'io')")
                 && e.contains("'store'")
@@ -3573,9 +3697,12 @@ mod continuity_tests {
             "{e}"
         );
         // Outside the primary domain where workloads may be live-added.
-        let e = check(&graph(Some("io"), Some("io"), json!({})), "linux")
-            .unwrap_err()
-            .to_string();
+        let e = check(
+            &graph(Some("io"), Some("io"), json!({})),
+            crate::test_host::host(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             e.contains("primary domain") && e.contains("live-added"),
             "{e}"
@@ -3619,7 +3746,10 @@ mod continuity_tests {
         };
         check(&cfg("main")).unwrap();
         let e = check(&cfg("nic")).unwrap_err().to_string();
-        assert!(e.contains("'pkt_filter'") && e.contains("net_policy"), "{e}");
+        assert!(
+            e.contains("'pkt_filter'") && e.contains("net_policy"),
+            "{e}"
+        );
     }
 
     /// Every other policy, and a graph with no policy at all, is
@@ -3686,8 +3816,9 @@ mod continuity_tests {
         // A creator: it is the one writer.
         validate_net_identity_writers(&effect_wired, &names(&["net", "effect"]), &m)
             .expect("the creator writes addr_ctl");
-        let e = validate_net_identity_writers(&fence_wired, &names(&["net", "fence", "effect"]), &m)
-            .unwrap_err();
+        let e =
+            validate_net_identity_writers(&fence_wired, &names(&["net", "fence", "effect"]), &m)
+                .unwrap_err();
         assert!(e.to_string().contains("one writer"), "{e}");
         let both = json!({"wiring": [
             {"from": "effect.addr_ctl_out", "to": "net.addr_ctl"},
@@ -3699,8 +3830,8 @@ mod continuity_tests {
         );
 
         // The creator's edge is required: the kernel installs nothing.
-        let e = validate_net_identity_writers(&nothing, &names(&["net", "effect"]), &m)
-            .unwrap_err();
+        let e =
+            validate_net_identity_writers(&nothing, &names(&["net", "effect"]), &m).unwrap_err();
         assert!(e.to_string().contains("effect.addr_ctl_out"), "{e}");
 
         // A creator whose workloads take no address writes nothing there.
@@ -3725,7 +3856,15 @@ mod continuity_tests {
         };
         use fluxor_abi::wire::param_schema::{encode_into, encoded_len, ty, Entry};
         let entries = [
-            Entry { tag: 1, ptype: ty::U8, default: 0, min: 0, max: 255, name: "mode", enums: &[] },
+            Entry {
+                tag: 1,
+                ptype: ty::U8,
+                default: 0,
+                min: 0,
+                max: 255,
+                name: "mode",
+                enums: &[],
+            },
             Entry {
                 tag: 3,
                 ptype: ty::U8,
@@ -3735,9 +3874,33 @@ mod continuity_tests {
                 name: "custody",
                 enums: &[("software", 0), ("token", 1)],
             },
-            Entry { tag: 6, ptype: ty::STR, default: 0, min: 0, max: 255, name: "cert_file", enums: &[] },
-            Entry { tag: 9, ptype: ty::STR, default: 0, min: 0, max: 255, name: "persist", enums: &[] },
-            Entry { tag: 11, ptype: ty::STR, default: 0, min: 0, max: 255, name: "routes_prefix", enums: &[] },
+            Entry {
+                tag: 6,
+                ptype: ty::STR,
+                default: 0,
+                min: 0,
+                max: 255,
+                name: "cert_file",
+                enums: &[],
+            },
+            Entry {
+                tag: 9,
+                ptype: ty::STR,
+                default: 0,
+                min: 0,
+                max: 255,
+                name: "persist",
+                enums: &[],
+            },
+            Entry {
+                tag: 11,
+                ptype: ty::STR,
+                default: 0,
+                min: 0,
+                max: 255,
+                name: "routes_prefix",
+                enums: &[],
+            },
         ];
         let mut schema_bytes = vec![0u8; encoded_len(&entries)];
         encode_into(&entries, &mut schema_bytes);
@@ -3824,9 +3987,15 @@ access = "read"
         // The corpus exercises each claim both ways but the timer's, which
         // is required, and trust's, which never is.
         let req = |p: &[u8]| instance_claims(&m, &schema, 0, p).unwrap();
-        assert!(req(&corpus[0]).iter().map(|c| c.required).eq([false, false, false, false, false, true]));
+        assert!(req(&corpus[0])
+            .iter()
+            .map(|c| c.required)
+            .eq([false, false, false, false, false, true]));
         assert!(req(&corpus[4])[3].required && !req(&corpus[5])[3].required);
-        assert!(!req(&corpus[7])[3].required, "`persist` is neither fs nor kv");
+        assert!(
+            !req(&corpus[7])[3].required,
+            "`persist` is neither fs nor kv"
+        );
         assert!(!req(&corpus[3])[1].required && req(&corpus[3])[2].required);
     }
 
@@ -3884,7 +4053,8 @@ access = "read"
         let e = check(plain.clone(), "rp2040", "pico").unwrap_err();
         assert!(e.to_string().contains("`seal: none`"), "{e}");
         check(plain.clone(), "bcm2712", "pi5").expect("bcm2712 seals");
-        check(plain, "linux", "linux").expect("linux seals");
+        check(plain, crate::test_host::host(), crate::test_host::host())
+            .expect("the process host seals");
         for seal in [json!("none"), json!(1)] {
             let g = json!({"modules": [{"name": "vault", "type": "key_vault", "seal": seal}]});
             check(g, "uefi", "qemu-uefi-arm64").expect("needs no platform key");
@@ -3895,7 +4065,7 @@ access = "read"
         let g = json!({"modules": [{"name": "vault", "type": "key_vault", "seal": "owner"}]});
         assert!(check(g, "uefi", "qemu-uefi-arm64").is_err());
         let bad = json!({"modules": [{"name": "vault", "seal": "otp"}]});
-        assert!(check(bad, "linux", "linux").is_err());
+        assert!(check(bad, crate::test_host::host(), crate::test_host::host()).is_err());
 
         // A token holds identity keys only where the vault build carries
         // the `key_custody` client: never on RP.
@@ -3905,7 +4075,12 @@ access = "read"
                 let e = check(g.clone(), rt, target).unwrap_err();
                 assert!(e.to_string().contains("no token client"), "{rt}: {e}");
             }
-            check(g.clone(), "linux", "linux").expect("linux carries the client");
+            check(
+                g.clone(),
+                crate::test_host::host(),
+                crate::test_host::host(),
+            )
+            .expect("the process host carries the client");
             check(g, "bcm2712", "pi5").expect("the aarch64 build carries the client");
         }
         let soft = json!({"modules": [{
@@ -3921,13 +4096,23 @@ access = "read"
                 "wiring": [{"from": "disk.blocks", "to": "vault.blocks"}],
             })
         };
-        check(wired(json!(8192)), "linux", "linux").expect("8 KiB slots");
+        check(
+            wired(json!(8192)),
+            crate::test_host::host(),
+            crate::test_host::host(),
+        )
+        .expect("8 KiB slots");
         for image in [json!(0), json!(100), json!(1000)] {
-            let e = check(wired(image), "linux", "linux").unwrap_err();
+            let e = check(
+                wired(image),
+                crate::test_host::host(),
+                crate::test_host::host(),
+            )
+            .unwrap_err();
             assert!(e.to_string().contains("not a slot size"), "{e}");
         }
         let unwired = json!({"modules": [{"name": "vault", "image": 4096}]});
-        let e = check(unwired, "linux", "linux").unwrap_err();
+        let e = check(unwired, crate::test_host::host(), crate::test_host::host()).unwrap_err();
         assert!(e.to_string().contains("nothing is wired"), "{e}");
 
         // Each key is a routed handle: an RP node reserves 16.
@@ -3939,7 +4124,8 @@ access = "read"
             "capacity": {"handles": 32},
         });
         check(raised, "rp2350", "pico2w").expect("raised pool");
-        check(many, "linux", "linux").expect("128 on linux");
+        check(many, crate::test_host::host(), crate::test_host::host())
+            .expect("128 on the process host");
     }
 
     /// A workload-scoped layer (`owner_fs`) is no provider of a node module,
@@ -3979,12 +4165,12 @@ access = "read"
             "wiring": [{"from": "wl.fs_ctl", "to": "owner_fs.ctl"}],
         });
         let n = names(&["wl", "owner_fs"]);
-        validate_single_provider(&cfg, &n, &m, linux()).expect("no cycle through owner_fs");
+        validate_single_provider(&cfg, &n, &m, host_reach()).expect("no cycle through owner_fs");
         // Construction order: owner_fs orders nothing for a node module.
         assert_eq!(construction_order(&cfg, &n, &m).unwrap(), vec![0, 1]);
-        // Linux answers the node's `fs` itself; bcm2712 does not, and
+        // The process host answers the node's `fs` itself; bcm2712 does not, and
         // owner_fs is not visible to the node.
-        assert!(refusals("linux", &cfg, &m).is_empty());
+        assert!(refusals(crate::test_host::host(), &cfg, &m).is_empty());
         let found = refusals("bcm2712", &cfg, &m);
         assert!(
             found.iter().any(|f| f.contains("`wl` requires `fs`")
@@ -3998,7 +4184,7 @@ access = "read"
         // A graph with no `provides` anywhere is unaffected.
         let mut m = HashMap::new();
         m.insert("a".to_string(), man(&[]));
-        validate_single_provider(&json!({}), &names(&["a"]), &m, linux()).unwrap();
+        validate_single_provider(&json!({}), &names(&["a"]), &m, host_reach()).unwrap();
 
         // Two modules providing DIFFERENT surfaces coexist: a block
         // driver under a filesystem is the normal storage stack.
@@ -4008,7 +4194,7 @@ access = "read"
             "fat32".to_string(),
             prov(&["file.data", "storage.namespace"]),
         );
-        validate_single_provider(&json!({}), &names(&["nvme", "fat32"]), &m, linux()).unwrap();
+        validate_single_provider(&json!({}), &names(&["nvme", "fat32"]), &m, host_reach()).unwrap();
     }
 
     /// A host-provider module serving a contract is its default provider, as
@@ -4034,19 +4220,22 @@ access = "read"
         m.insert("hsm".to_string(), custody("fluxor-provider-hsm"));
         m.insert("token".to_string(), custody("fluxor-provider-token"));
         let cfg = json!({"modules": [{"name": "hsm"}, {"name": "token"}]});
-        let e =
-            validate_single_provider(&cfg, &names(&["hsm", "token"]), &m, linux()).unwrap_err();
+        let e = validate_single_provider(&cfg, &names(&["hsm", "token"]), &m, host_reach())
+            .unwrap_err();
         let s = format!("{e:?}");
-        assert!(s.contains("`hsm`") && s.contains("`token`"), "names both: {s}");
+        assert!(
+            s.contains("`hsm`") && s.contains("`token`"),
+            "names both: {s}"
+        );
         assert!(s.contains("host provider"), "says why: {s}");
-        validate_single_provider(&cfg, &names(&["hsm"]), &m, linux()).expect("hsm alone");
-        validate_single_provider(&cfg, &names(&["token"]), &m, linux()).expect("token alone");
+        validate_single_provider(&cfg, &names(&["hsm"]), &m, host_reach()).expect("hsm alone");
+        validate_single_provider(&cfg, &names(&["token"]), &m, host_reach()).expect("token alone");
         let other = json!({"modules": [{"name": "ip"}, {"name": "hsm"}]});
-        validate_single_provider(&other, &names(&["ip", "hsm"]), &m, linux())
+        validate_single_provider(&other, &names(&["ip", "hsm"]), &m, host_reach())
             .expect("a host provider serving another contract");
     }
 
-    /// A module a host provider realises (`linux_net`) is the default
+    /// A module a host provider realises (the host's net provider) is the default
     /// provider of the contracts its manifest names only where no other
     /// module of the graph provides them: beside `ip` it serves its sockets
     /// alone, and the graph composes; two of it both serve them, and are
@@ -4066,19 +4255,39 @@ access = "read"
         };
         let mut m = HashMap::new();
         m.insert("ip".to_string(), prov(&["net_route", "net_policy"]));
-        m.insert("linux_net".to_string(), net.clone());
+        m.insert(crate::test_host::host_net().to_string(), net.clone());
         m.insert("second_net".to_string(), net);
-        assert!(host_provider_serves("linux_net", &names(&["ip", "linux_net"]), &m).is_empty());
+        assert!(host_provider_serves(
+            crate::test_host::host_net(),
+            &names(&["ip", crate::test_host::host_net()]),
+            &m
+        )
+        .is_empty());
         assert_eq!(
-            host_provider_serves("linux_net", &names(&["linux_net"]), &m),
+            host_provider_serves(
+                crate::test_host::host_net(),
+                &names(&[crate::test_host::host_net()]),
+                &m
+            ),
             vec!["net_route".to_string(), "net_policy".to_string()]
         );
-        let cfg = json!({"modules": [{"name": "ip"}, {"name": "linux_net"}]});
-        validate_single_provider(&cfg, &names(&["ip", "linux_net"]), &m, linux())
-            .expect("ip serves the routes, linux_net its sockets");
-        let two = json!({"modules": [{"name": "linux_net"}, {"name": "second_net"}]});
-        let e = validate_single_provider(&two, &names(&["linux_net", "second_net"]), &m, linux())
-            .unwrap_err();
+        let cfg = json!({"modules": [{"name": "ip"}, {"name": crate::test_host::host_net()}]});
+        validate_single_provider(
+            &cfg,
+            &names(&["ip", crate::test_host::host_net()]),
+            &m,
+            host_reach(),
+        )
+        .expect("ip serves the routes, the host's net provider its sockets");
+        let two =
+            json!({"modules": [{"name": crate::test_host::host_net()}, {"name": "second_net"}]});
+        let e = validate_single_provider(
+            &two,
+            &names(&[crate::test_host::host_net(), "second_net"]),
+            &m,
+            host_reach(),
+        )
+        .unwrap_err();
         assert!(format!("{e:?}").contains("host provider"), "{e:?}");
     }
 
@@ -4096,8 +4305,13 @@ access = "read"
             "fat32_b".to_string(),
             prov(&["file.data", "storage.namespace"]),
         );
-        let e = validate_single_provider(&json!({}), &names(&["fat32_a", "fat32_b"]), &m, linux())
-            .unwrap_err();
+        let e = validate_single_provider(
+            &json!({}),
+            &names(&["fat32_a", "fat32_b"]),
+            &m,
+            host_reach(),
+        )
+        .unwrap_err();
         let s = format!("{e:?}");
         assert!(
             s.contains("fat32_a") && s.contains("fat32_b"),
@@ -4117,7 +4331,7 @@ access = "read"
         let mut m = HashMap::new();
         m.insert("sd".to_string(), prov(&["storage.block"]));
         m.insert("nvme".to_string(), prov(&["storage.block"]));
-        validate_single_provider(&json!({}), &names(&["sd", "nvme"]), &m, linux()).unwrap();
+        validate_single_provider(&json!({}), &names(&["sd", "nvme"]), &m, host_reach()).unwrap();
     }
 
     #[test]
@@ -4126,7 +4340,7 @@ access = "read"
         // duplicate against itself.
         let mut m = HashMap::new();
         m.insert("fat32".to_string(), prov(&["file.data", "file.data"]));
-        validate_single_provider(&json!({}), &names(&["fat32"]), &m, linux()).unwrap();
+        validate_single_provider(&json!({}), &names(&["fat32"]), &m, host_reach()).unwrap();
     }
 
     #[test]
@@ -4155,7 +4369,7 @@ access = "read"
             &cfg,
             &names(&["mount", "fat32_boot", "fat32_data"]),
             &m,
-            linux(),
+            host_reach(),
         )
         .unwrap();
     }
@@ -4170,7 +4384,7 @@ access = "read"
             {"name": "a", "type": "fat32", "params": {"volume": "nvme0"}},
             {"name": "b", "type": "fat32", "params": {"volume": "nvme0"}},
         ]});
-        let e = validate_single_provider(&cfg, &names(&["a", "b"]), &m, linux()).unwrap_err();
+        let e = validate_single_provider(&cfg, &names(&["a", "b"]), &m, host_reach()).unwrap_err();
         let s = format!("{e:?}");
         assert!(s.contains("nvme0") && s.contains("collide"), "got: {s}");
     }
@@ -4197,7 +4411,7 @@ access = "read"
     fn single_provider_rejects_keyed_backends_with_no_router() {
         // Distinct selectors, but nothing provides the surface unkeyed, and
         // a consumer that names no volume takes the class-byte path: the
-        // kernel answers it from the target's own provider or with ENOSYS,
+        // kernel answers it from the target's own provider or with UNKNOWN_OP,
         // never from these volumes.
         let mut m = HashMap::new();
         m.insert("boot".to_string(), prov(&["file.data"]));
@@ -4208,7 +4422,7 @@ access = "read"
             {"name": "data", "type": "fat32", "params": {"volume": "nvme0"}},
             {"name": "app", "type": "fs_tap"},
         ]});
-        let e = validate_single_provider(&cfg, &names(&["boot", "data", "app"]), &m, linux())
+        let e = validate_single_provider(&cfg, &names(&["boot", "data", "app"]), &m, host_reach())
             .unwrap_err();
         let s = format!("{e:?}");
         assert!(
@@ -4231,7 +4445,8 @@ access = "read"
             {"name": "only", "type": "fat32", "params": {"volume": "nvme0"}},
             {"name": "app", "type": "fs_tap"},
         ]});
-        let e = validate_single_provider(&cfg, &names(&["only", "app"]), &m, linux()).unwrap_err();
+        let e =
+            validate_single_provider(&cfg, &names(&["only", "app"]), &m, host_reach()).unwrap_err();
         assert!(
             format!("{e:?}").contains("every provider of `fs` in the graph is instance-keyed"),
             "got: {e:?}"
@@ -4248,7 +4463,7 @@ access = "read"
             {"name": "boot", "type": "fat32", "params": {"volume": "sd0"}},
             {"name": "data", "type": "fat32", "params": {"volume": "nvme0"}},
         ]});
-        validate_single_provider(&cfg, &names(&["boot", "data"]), &m, linux())
+        validate_single_provider(&cfg, &names(&["boot", "data"]), &m, host_reach())
             .expect("no consumer");
     }
 
@@ -4263,7 +4478,8 @@ access = "read"
             {"name": "data", "type": "fat32", "params": {"volume": "nvme0"}},
             {"name": "relop", "type": "relop"},
         ]});
-        validate_single_provider(&cfg, &names(&["data", "relop"]), &m, linux()).expect("runtime");
+        validate_single_provider(&cfg, &names(&["data", "relop"]), &m, host_reach())
+            .expect("runtime");
     }
 
     #[test]
@@ -4278,13 +4494,15 @@ access = "read"
             {"name": "data", "type": "fat32", "params": {"volume": "nvme0"}},
             {"name": "app", "type": "fs_tap"},
         ]});
-        validate_single_provider(&cfg, &names(&["data", "app"]), &m, linux()).expect("declared");
+        validate_single_provider(&cfg, &names(&["data", "app"]), &m, host_reach())
+            .expect("declared");
 
         m.insert(
             "app".to_string(),
             fs_consumer(ClaimSelector::Fixed("sd0".into())),
         );
-        let e = validate_single_provider(&cfg, &names(&["data", "app"]), &m, linux()).unwrap_err();
+        let e =
+            validate_single_provider(&cfg, &names(&["data", "app"]), &m, host_reach()).unwrap_err();
         let s = format!("{e:?}");
         assert!(
             s.contains("`app`'s `fs` claim names volume `sd0` (`selector`), which no provider")
@@ -4313,7 +4531,7 @@ access = "read"
             &keyed_only(json!({"name": "img", "type": "file_block", "params": {"volume": ""}})),
             &names(&["data", "img"]),
             &m,
-            linux(),
+            host_reach(),
         )
         .unwrap_err();
         assert!(format!("{e:?}").contains("`img`'s `fs` claim leaves its `volume` param"));
@@ -4321,7 +4539,7 @@ access = "read"
             &keyed_only(json!({"name": "img", "type": "file_block"})),
             &names(&["data", "img"]),
             &m,
-            linux(),
+            host_reach(),
         )
         .unwrap_err();
         assert!(format!("{e:?}").contains("`img`'s `fs` claim leaves its `volume` param"));
@@ -4331,14 +4549,14 @@ access = "read"
             ),
             &names(&["data", "img"]),
             &m,
-            linux(),
+            host_reach(),
         )
         .expect("a set volume");
         validate_single_provider(
             &keyed_only(json!({"name": "img", "type": "file_block", "volume": "platform"})),
             &names(&["data", "img"]),
             &m,
-            linux(),
+            host_reach(),
         )
         .expect("platform is the target's own provider");
     }
@@ -4352,7 +4570,7 @@ access = "read"
         router.resources = fs_consumer(ClaimSelector::Param("volume".into())).resources;
         m.insert("router".to_string(), router);
         let cfg = json!({"modules": [{"name": "router", "type": "mount"}]});
-        let e = validate_single_provider(&cfg, &names(&["router"]), &m, linux()).unwrap_err();
+        let e = validate_single_provider(&cfg, &names(&["router"]), &m, host_reach()).unwrap_err();
         assert!(
             e.to_string()
                 .contains("names the volume it reaches with `selector_param = \"volume\"`"),
@@ -4370,10 +4588,16 @@ access = "read"
                 {"name": "data", "type": "fat32", "params": {"volume": "nvme0"}},
             ]})
         };
-        validate_single_provider(&graph("nvme0"), &names(&["cache", "data"]), &m, linux())
-            .expect("a declared backend");
-        let e = validate_single_provider(&graph("sd0"), &names(&["cache", "data"]), &m, linux())
-            .unwrap_err();
+        validate_single_provider(
+            &graph("nvme0"),
+            &names(&["cache", "data"]),
+            &m,
+            host_reach(),
+        )
+        .expect("a declared backend");
+        let e =
+            validate_single_provider(&graph("sd0"), &names(&["cache", "data"]), &m, host_reach())
+                .unwrap_err();
         assert!(
             e.to_string()
                 .contains("names volume `sd0` through its `backend` param"),
@@ -4397,8 +4621,9 @@ access = "read"
         };
         let check =
             |mounts: &str, reach| validate_single_provider(&graph(mounts), &names, &m, reach);
-        check("/data=nvme0;/host=platform;", linux()).expect("both provided on Linux");
-        let e = check("/data=nvme0;/logs=nvme1", linux())
+        check("/data=nvme0;/host=platform;", host_reach())
+            .expect("both provided on the process host");
+        let e = check("/data=nvme0;/logs=nvme1", host_reach())
             .unwrap_err()
             .to_string();
         assert!(
@@ -4413,7 +4638,9 @@ access = "read"
         };
         let e = check("/host=platform", pi5).unwrap_err().to_string();
         assert!(e.contains("mounts `/host` on volume `platform`"), "{e}");
-        let e = check("/data=nvme0;/boot", linux()).unwrap_err().to_string();
+        let e = check("/data=nvme0;/boot", host_reach())
+            .unwrap_err()
+            .to_string();
         assert!(
             e.contains("`mount`'s `mounts` entry `/boot` is not `prefix=volume`"),
             "{e}"
@@ -4435,7 +4662,7 @@ access = "read"
             {"name": "data", "type": "fat32", "params": {"volume": "nvme0"}},
             {"name": "img", "type": "file_block", "volume": "nvme0", "params": {"volume": "sd0"}},
         ]});
-        validate_single_provider(&cfg, &names, &m, linux()).expect("the bare key wins");
+        validate_single_provider(&cfg, &names, &m, host_reach()).expect("the bare key wins");
         let cfg = json!({
             "data": {"disk": {"content": "nvme0"}},
             "modules": [
@@ -4443,7 +4670,8 @@ access = "read"
                 {"name": "img", "type": "file_block", "volume": "disk"},
             ]
         });
-        validate_single_provider(&cfg, &names, &m, linux()).expect("both resolve through data:");
+        validate_single_provider(&cfg, &names, &m, host_reach())
+            .expect("both resolve through data:");
     }
 
     #[test]
@@ -4462,7 +4690,7 @@ access = "read"
             project: fluxor_root(),
         };
         let check = |r| validate_single_provider(&cfg, &names(&["img"]), &m, r);
-        check(linux()).expect("Linux answers fs from the host");
+        check(host_reach()).expect("the process host answers fs from the host");
         let e = check(reach("bcm2712", ProviderCaller::Workload)).unwrap_err();
         assert!(
             e.to_string()
@@ -4509,13 +4737,14 @@ access = "read"
             })
         };
         let names = names(&["disk", "seal", "fs"]);
-        let e = validate_single_provider(&graph(Value::Null), &names, &m, linux()).unwrap_err();
+        let e =
+            validate_single_provider(&graph(Value::Null), &names, &m, host_reach()).unwrap_err();
         assert!(
             e.to_string()
                 .contains("which it feeds (`disk` → `seal` → `fs`)"),
             "{e}"
         );
-        validate_single_provider(&graph(json!("platform")), &names, &m, linux())
+        validate_single_provider(&graph(json!("platform")), &names, &m, host_reach())
             .expect("the image on the host's filesystem");
     }
 
@@ -4584,14 +4813,14 @@ access = "read"
             &graph("store.commands"),
             &mods,
             &manifests(store(false), None),
-            linux(),
+            host_reach(),
         )
         .expect("the store answers whatever its command input has carried");
         let e = validate_single_provider(
             &graph("store.commands"),
             &mods,
             &manifests(store(true), None),
-            linux(),
+            host_reach(),
         )
         .unwrap_err()
         .to_string();
@@ -4606,7 +4835,7 @@ access = "read"
                 &graph(into),
                 &mods,
                 &manifests(store(false), None),
-                linux(),
+                host_reach(),
             )
             .unwrap_err()
             .to_string();
@@ -4634,7 +4863,7 @@ access = "read"
             &through,
             &names3,
             &manifests(store(false), Some(mid.clone())),
-            linux(),
+            host_reach(),
         )
         .unwrap_err()
         .to_string();
@@ -4649,7 +4878,7 @@ access = "read"
             &through,
             &names3,
             &manifests(store(false), Some(mid)),
-            linux(),
+            host_reach(),
         )
         .expect("no provider on the path waits on what it hears");
     }
@@ -4678,15 +4907,20 @@ access = "read"
             })
         };
         let names = names(&["disk", "fs"]);
-        validate_single_provider(&graph(json!({})), &names, &m, linux())
+        validate_single_provider(&graph(json!({})), &names, &m, host_reach())
             .expect("no table param set: the claim is never exercised");
-        validate_single_provider(&graph(json!({"routes_prefix": ""})), &names, &m, linux())
-            .expect("an empty value sets nothing");
+        validate_single_provider(
+            &graph(json!({"routes_prefix": ""})),
+            &names,
+            &m,
+            host_reach(),
+        )
+        .expect("an empty value sets nothing");
         for set in [
             json!({"routes_prefix": "/dataplane/edge/"}),
             json!({"params": {"sessions_prefix": "/s/"}}),
         ] {
-            let e = validate_single_provider(&graph(set.clone()), &names, &m, linux())
+            let e = validate_single_provider(&graph(set.clone()), &names, &m, host_reach())
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("which it feeds (`disk` → `fs`)"), "{set}: {e}");
@@ -4694,9 +4928,10 @@ access = "read"
         // A param resolved through `data:` counts by its content.
         let mut g = graph(json!({"routes_prefix": "routes"}));
         g["data"] = json!({"routes": {"content": ""}});
-        validate_single_provider(&g, &names, &m, linux()).expect("data entry with empty content");
+        validate_single_provider(&g, &names, &m, host_reach())
+            .expect("data entry with empty content");
         g["data"] = json!({"routes": {"content": "/r/"}});
-        assert!(validate_single_provider(&g, &names, &m, linux()).is_err());
+        assert!(validate_single_provider(&g, &names, &m, host_reach()).is_err());
     }
 
     /// The domain rule follows the same claims: a caller in another domain
@@ -4731,7 +4966,7 @@ access = "read"
         };
         let check = |c: &Value| {
             let modules = c["modules"].as_array().unwrap().clone();
-            validate_provider_domains(c, &modules, &m, "linux")
+            validate_provider_domains(c, &modules, &m, crate::test_host::host())
         };
         check(&config(Value::Null)).expect("http never calls the store");
         let e = check(&config(json!("/dataplane/edge/")))
@@ -4814,7 +5049,7 @@ access = "read"
             ]
         });
         let names = names(&["front", "link", "fs"]);
-        validate_single_provider(&graph, &names, &m, linux())
+        validate_single_provider(&graph, &names, &m, host_reach())
             .expect("two connections through one net provider are not a data path");
 
         // The same front wired to the provider directly does feed it.
@@ -4823,7 +5058,7 @@ access = "read"
             .as_array_mut()
             .unwrap()
             .push(json!({"from": "front.net_out", "to": "fs.blocks"}));
-        let e = validate_single_provider(&direct, &names, &m, linux()).unwrap_err();
+        let e = validate_single_provider(&direct, &names, &m, host_reach()).unwrap_err();
         assert!(
             e.to_string().contains("which it feeds (`front` → `fs`)"),
             "{e}"
@@ -4842,7 +5077,8 @@ access = "read"
             {"name": "mount", "type": "mount"},
             {"name": "vol", "type": "fat32", "params": {"volume": "platform"}},
         ]});
-        let e = validate_single_provider(&cfg, &names(&["mount", "vol"]), &m, linux()).unwrap_err();
+        let e = validate_single_provider(&cfg, &names(&["mount", "vol"]), &m, host_reach())
+            .unwrap_err();
         let s = format!("{e:?}");
         assert!(s.contains("`vol`") && s.contains("reserved"), "got: {s}");
 
@@ -4855,7 +5091,7 @@ access = "read"
             {"name": "file_block", "params": {"volume": "platform"}},
             {"name": "fat32"},
         ]});
-        validate_single_provider(&cfg, &names(&["file_block", "fat32"]), &m, linux()).unwrap();
+        validate_single_provider(&cfg, &names(&["file_block", "fat32"]), &m, host_reach()).unwrap();
     }
 
     #[test]
@@ -4952,7 +5188,7 @@ access = "read"
     fn continuity_native_primitive_admits_a_quic_anchor() {
         let (n, m) = native_graph(QUIC_CAPS);
         let cfg = native_cfg(quic_server(), json!({}));
-        for target in [Some("bcm2712"), Some("linux"), None] {
+        for target in [Some("bcm2712"), Some(crate::test_host::host()), None] {
             validate_continuity_on(&cfg, &n, &m, target).unwrap();
         }
         // `mode` defaults to server when the graph leaves it out.
@@ -5103,7 +5339,13 @@ access = "read"
             .capabilities
             .push("session.reservation".to_string());
         validate_continuity_on(&prs_cfg(prs_entry()), &n, &m, Some("bcm2712")).unwrap();
-        let e = validate_continuity_on(&prs_cfg(prs_entry()), &n, &m, Some("linux")).unwrap_err();
+        let e = validate_continuity_on(
+            &prs_cfg(prs_entry()),
+            &n,
+            &m,
+            Some(crate::test_host::host()),
+        )
+        .unwrap_err();
         assert!(format!("{e:?}").contains("bare-metal"), "got: {e:?}");
     }
 
@@ -5269,7 +5511,7 @@ access = "read"
         let cfg = prs_cfg(entry);
         validate_continuity_on(&cfg, &n, &m, Some("bcm2712")).unwrap();
         // … and not on a hosted platform, where TCP is the host kernel's.
-        let e = validate_continuity_on(&cfg, &n, &m, Some("linux")).unwrap_err();
+        let e = validate_continuity_on(&cfg, &n, &m, Some(crate::test_host::host())).unwrap_err();
         assert!(format!("{e:?}").contains("bare-metal"), "got: {e:?}");
         // Without a target the ownership cannot be proven.
         let e = validate_continuity_on(&cfg, &n, &m, None).unwrap_err();
@@ -5501,11 +5743,11 @@ mod rate_class_resolution_tests {
 
     #[test]
     fn producer_rate_class_default_used_when_consumer_declares_none() {
-        // An `http_ingress.net_out → linux_net.net_in` edge: the consumer
+        // An `http_ingress.net_out → <host net provider>.net_in` edge: the consumer
         // (a host-provider module) declares no default, so the producer's own
         // `rate_class_default` is what applies.
         let from = with_default(port("NetProto"), fluxor_contracts::RateClass::Transaction);
-        let to = port("NetProto"); // no rate_class_default — e.g. linux_net.net_in
+        let to = port("NetProto"); // no rate_class_default — e.g. the host net provider's net_in
         let class = resolve_edge_rate_class(None, Some(&from), Some(&to)).unwrap();
         assert_eq!(class, fluxor_contracts::RateClass::Transaction);
     }
@@ -5534,7 +5776,7 @@ mod rate_class_resolution_tests {
     /// `http_ingress.net_out` declares `rate_class_max = transaction`;
     /// without a `rate_class_default` the edge resolves to `audio`
     /// (NetProto's content-type default) via the consumer
-    /// (`linux_net.net_in`), which exceeds the cap and fails
+    /// (the host net provider's `net_in`), which exceeds the cap and fails
     /// `fluxor build --check`. Declaring `rate_class_default = transaction`
     /// on the producer satisfies the cap without touching every
     /// consuming config's wiring.
@@ -5545,7 +5787,7 @@ mod rate_class_resolution_tests {
             fluxor_contracts::RateClass::Transaction,
         );
         from.rate_class_max = Some(fluxor_contracts::RateClass::Transaction);
-        let to = port("NetProto"); // linux_net.net_in / ip.net_in — no default of its own
+        let to = port("NetProto"); // the net provider's net_in / ip.net_in — no default of its own
         let class = resolve_edge_rate_class(None, Some(&from), Some(&to)).unwrap();
         assert_eq!(class, fluxor_contracts::RateClass::Transaction);
         assert!(!class.exceeds(from.rate_class_max.unwrap()));
@@ -5636,12 +5878,12 @@ mod capacity_envelope_tests {
     fn capacity_map_emits_envelope_records() {
         let cfg = json!({"capacity": {"events": 4, "tls_unknown_not_here": null}});
         // Unknown pool must error, not silently skip.
-        let err = build_capacity_envelope(&cfg, Some("linux"))
+        let err = build_capacity_envelope(&cfg, crate::test_host::host())
             .expect_err("unknown pool name is a config error");
         assert!(format!("{err:?}").contains("unknown pool"));
 
         let cfg = json!({"capacity": {"events": 4, "timers": 2}});
-        let sec = build_capacity_envelope(&cfg, Some("linux")).expect("valid envelope");
+        let sec = build_capacity_envelope(&cfg, crate::test_host::host()).expect("valid envelope");
         // Map order is serde_json's (insertion-preserving) — events (0x0005)
         // then timers (0x0006).
         assert_eq!(
@@ -5661,25 +5903,27 @@ mod capacity_envelope_tests {
     /// (`boot_plan_tests`), not the envelope's.
     #[test]
     fn an_entry_is_a_reserve_or_an_arena_size() {
-        for target in ["wasm", "rp2350", "linux", "pi5"] {
+        for target in ["wasm", "rp2350", crate::test_host::host(), "pi5"] {
             let cfg = json!({"capacity": {"events": 33}});
-            build_capacity_envelope(&cfg, Some(target)).expect("every kernel has an event table");
+            build_capacity_envelope(&cfg, target).expect("every kernel has an event table");
         }
         let cfg = json!({"capacity": {"module_slots": 3000}});
-        build_capacity_envelope(&cfg, Some("linux")).expect("a reserve, not a ceiling");
+        build_capacity_envelope(&cfg, crate::test_host::host()).expect("a reserve, not a ceiling");
 
         let cfg = json!({"capacity": {"events": 0}});
-        build_capacity_envelope(&cfg, Some("linux")).expect("a zero reserve is a choice");
+        build_capacity_envelope(&cfg, crate::test_host::host())
+            .expect("a zero reserve is a choice");
         let cfg = json!({"capacity": {"buffer_arena": 0}});
-        let err = build_capacity_envelope(&cfg, Some("linux")).expect_err("an empty arena");
+        let err =
+            build_capacity_envelope(&cfg, crate::test_host::host()).expect_err("an empty arena");
         assert!(format!("{err:?}").contains("positive"));
         for pool in ["state_arena", "code_region"] {
             let cfg = json!({"capacity": {pool: 0}});
-            let err = build_capacity_envelope(&cfg, Some("pi5")).expect_err("an empty arena");
+            let err = build_capacity_envelope(&cfg, "pi5").expect_err("an empty arena");
             assert!(format!("{err:?}").contains("positive"), "{pool}: {err:?}");
         }
         let cfg = json!({"capacity": {"elastic_region": 0}});
-        let sec = build_capacity_envelope(&cfg, Some("pi5")).expect("no elastic grants");
+        let sec = build_capacity_envelope(&cfg, "pi5").expect("no elastic grants");
         assert_eq!(
             sec,
             [boot_config::PoolEntry {
@@ -5690,20 +5934,15 @@ mod capacity_envelope_tests {
     }
 
     /// A pool the target's kernel has no table for — host-process sandboxes
-    /// off Linux — is refused by name: the entry would bound nothing. A
+    /// off a process host — is refused by name: the entry would bound nothing. A
     /// module-served pool (`store_subs`) is no kernel table, and its entry is
     /// the reserve its providers' heap takes on every target.
     #[test]
     fn an_entry_for_a_pool_the_kernel_lacks_is_refused() {
-        assert!(build_capacity_envelope(&json!({"capacity": {"store_subs": 4}}), Some("rp2350"))
-            .is_ok());
-        for (target, pool) in [
-            ("wasm", "sandboxes"),
-            ("pi5", "sandboxes"),
-            ("pi5", "tty_sessions"),
-        ] {
+        assert!(build_capacity_envelope(&json!({"capacity": {"store_subs": 4}}), "rp2350").is_ok());
+        for (target, pool) in [("wasm", "sandboxes"), ("pi5", "sandboxes")] {
             let cfg = json!({"capacity": {pool: 4}});
-            let err = build_capacity_envelope(&cfg, Some(target))
+            let err = build_capacity_envelope(&cfg, target)
                 .expect_err("no such table")
                 .to_string();
             assert!(
@@ -5711,9 +5950,12 @@ mod capacity_envelope_tests {
                 "{target}: {err}"
             );
         }
-        for (target, pool) in [("linux", "sandboxes"), ("pi5", "store_subs")] {
+        for (target, pool) in [
+            (crate::test_host::host(), "sandboxes"),
+            ("pi5", "store_subs"),
+        ] {
             let cfg = json!({"capacity": {pool: 4}});
-            build_capacity_envelope(&cfg, Some(target)).expect("the kernel has this table");
+            build_capacity_envelope(&cfg, target).expect("the kernel has this table");
         }
         // The store's read, write and grant tables are its own params, and a
         // workload's store is a module like any other: no pool names them.
@@ -5726,7 +5968,7 @@ mod capacity_envelope_tests {
             "owner_store_writes",
         ] {
             let cfg = json!({"capacity": {pool: 4}});
-            let err = build_capacity_envelope(&cfg, Some("linux"))
+            let err = build_capacity_envelope(&cfg, crate::test_host::host())
                 .expect_err("no such pool")
                 .to_string();
             assert!(err.contains(&format!("unknown pool '{pool}'")), "{err}");
@@ -5738,9 +5980,9 @@ mod capacity_envelope_tests {
     /// would bound nothing and is refused by name on every target.
     #[test]
     fn config_arena_cannot_be_sized() {
-        for target in ["linux", "pi5", "wasm", "rp2350"] {
+        for target in [crate::test_host::host(), "pi5", "wasm", "rp2350"] {
             let cfg = json!({"capacity": {"config_arena": 4096}});
-            let err = build_capacity_envelope(&cfg, Some(target))
+            let err = build_capacity_envelope(&cfg, target)
                 .expect_err("config_arena holds no allocation to bound");
             assert!(
                 format!("{err:?}").contains("config_arena"),
@@ -5752,7 +5994,7 @@ mod capacity_envelope_tests {
     /// No `capacity:` block ⇒ no envelope records ⇒ no `ENVL` section.
     #[test]
     fn absent_capacity_block_emits_nothing() {
-        let sec = build_capacity_envelope(&json!({}), Some("linux")).expect("ok");
+        let sec = build_capacity_envelope(&json!({}), crate::test_host::host()).expect("ok");
         assert!(sec.is_empty());
     }
 
@@ -5761,7 +6003,7 @@ mod capacity_envelope_tests {
     #[test]
     fn rp_arena_ask_passes_through_for_the_kernel_to_check() {
         let cfg = json!({"capacity": {"state_arena": 65536}});
-        let sec = build_capacity_envelope(&cfg, Some("rp2350")).expect("encodes");
+        let sec = build_capacity_envelope(&cfg, "rp2350").expect("encodes");
         assert_eq!(
             sec,
             [boot_config::PoolEntry {
@@ -5779,7 +6021,7 @@ mod capacity_envelope_tests {
     #[test]
     fn arena_entries_are_exact_bytes_and_reach_past_4_gib() {
         let cfg = json!({"capacity": {"state_arena": 6u64 << 30, "buffer_arena": 1025}});
-        let sec = build_capacity_envelope(&cfg, Some("pi5")).expect("encodes");
+        let sec = build_capacity_envelope(&cfg, "pi5").expect("encodes");
         let entries: Vec<(u16, u32)> = sec.iter().map(|e| (e.pool, e.n)).collect();
         let kib = crate::capacity::ENTRY_KIB;
         assert!(entries.contains(&(0x0001, (6 << 20) | kib)), "{entries:?}");
@@ -5788,14 +6030,14 @@ mod capacity_envelope_tests {
             "1025 B stays exact: {entries:?}"
         );
         let cfg = json!({"capacity": {"events": 40}});
-        let sec = build_capacity_envelope(&cfg, Some("pi5")).expect("encodes");
+        let sec = build_capacity_envelope(&cfg, "pi5").expect("encodes");
         assert_eq!(sec[0].n, 40);
     }
 }
 
 /// Graph-sized capacity: module params have no ceiling, the composer reads
-/// the kernel's pool sizes as profile data and runs its boot plan, the Linux
-/// and bcm2712 edge tables are sized at boot, and the graph's declared demand
+/// the kernel's pool sizes as profile data and runs its boot plan, the process
+/// host's and bcm2712's edge tables are sized at boot, and the graph's declared demand
 /// rides the `DMND` section.
 #[cfg(test)]
 mod dynamic_capacity_tests {
@@ -5860,10 +6102,16 @@ mod dynamic_capacity_tests {
             128,
             "RP's channel table is sized from the graph within its compiled 128 edges"
         );
-        assert_eq!(kernel_pool_static_size("linux", "events"), None);
-        assert_eq!(kernel_pool_default_reserve("linux", "events"), Some(32));
         assert_eq!(
-            kernel_pool_default_reserve("linux", "store_subs"),
+            kernel_pool_static_size(crate::test_host::host(), "events"),
+            None
+        );
+        assert_eq!(
+            kernel_pool_default_reserve(crate::test_host::host(), "events"),
+            Some(32)
+        );
+        assert_eq!(
+            kernel_pool_default_reserve(crate::test_host::host(), "store_subs"),
             None,
             "a module-served pool has no kernel row"
         );
@@ -5872,22 +6120,22 @@ mod dynamic_capacity_tests {
             kernel_pool_default_reserve("pi5", "module_slots"),
             Some(256)
         );
-        assert_eq!(kernel_max_modules("linux"), 4096);
+        assert_eq!(kernel_max_modules(crate::test_host::host()), 4096);
         assert_eq!(kernel_max_modules("pi5"), 1024);
         // One owner-slot range on every kernel.
-        for t in ["linux", "pi5", "rp2040", "rp2350", "wasm"] {
+        for t in [crate::test_host::host(), "pi5", "rp2040", "rp2350", "wasm"] {
             assert_eq!(kernel_max_owners(t), 4096, "{t}");
         }
-        assert!(kernel_has_pool("linux", "tty_sessions"));
+        assert!(kernel_has_pool(crate::test_host::host(), "sandboxes"));
         assert!(!kernel_has_pool("pi5", "store_reads"));
         assert!(kernel_has_pool("rp2350", "state_arena"));
         // Store subscriptions are module-served: no kernel has a table for them.
-        for t in ["linux", "pi5", "rp2350"] {
+        for t in [crate::test_host::host(), "pi5", "rp2350"] {
             assert!(!kernel_has_pool(t, "store_subs"), "{t}");
         }
         // uefi: bare-metal aarch64 like bcm2712, with no store-subscription reserve.
         for t in ["uefi", "qemu-uefi-arm64", "ec2-arm64"] {
-            assert_eq!(crate::capacity::kernel_profile(t), "profile_uefi");
+            assert_eq!(crate::capacity::kernel_profile(t), "profile_server");
             assert!(crate::capacity::edge_tables_sized_at_boot(t));
             assert_eq!(kernel_max_modules(t), 1024);
             assert_eq!(kernel_max_owners(t), 4096);
@@ -5905,7 +6153,7 @@ mod dynamic_capacity_tests {
     #[test]
     fn edge_tables_sized_at_boot_take_the_kernels_bound() {
         use crate::capacity::{kernel_max_edges, BOOT_SIZED_MAX_EDGES};
-        for t in ["linux", "pi5", "uefi"] {
+        for t in [crate::test_host::host(), "pi5", "uefi"] {
             assert_eq!(kernel_max_edges(t), BOOT_SIZED_MAX_EDGES, "{t}");
         }
         assert_eq!(
@@ -6185,13 +6433,15 @@ mod dynamic_capacity_tests {
             "kv",
             &module,
             0,
-            None,
-            &json!({}),
-            &test_resolver(std::path::Path::new("/nonexistent"), &[]),
-            &manifests,
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::counting(),
+            &GraphContext {
+                data_section: None,
+                config: &json!({}),
+                resolver: &test_resolver(std::path::Path::new("/nonexistent"), &[]),
+                manifests: &manifests,
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::counting(),
+            },
         )
         .expect("entry");
         let cap_of = |tlv: &[u8]| {
@@ -6266,14 +6516,18 @@ mod dynamic_capacity_tests {
                 heap_per_demand: None,
             },
         ];
-        let plan = heap_plan("linux", &json!({"capacity": {"store_subs": 5}}), &demand);
+        let plan = heap_plan(
+            crate::test_host::host(),
+            &json!({"capacity": {"store_subs": 5}}),
+            &demand,
+        );
         assert_eq!(plan.ceilings.get("store_subs"), Some(&20));
         assert_eq!(
-            crate::capacity::kernel_pool_default_reserve("linux", "store_subs"),
+            crate::capacity::kernel_pool_default_reserve(crate::test_host::host(), "store_subs"),
             None,
             "no kernel row for a module-served pool"
         );
-        let plan = heap_plan("linux", &json!({}), &demand);
+        let plan = heap_plan(crate::test_host::host(), &json!({}), &demand);
         assert_eq!(plan.ceilings.get("store_subs"), Some(&15));
         let line = heap_per_demand_report(&plan, &demand, &[]).expect("a figure to print");
         assert!(
@@ -6301,7 +6555,10 @@ mod dynamic_capacity_tests {
             declared_demand(&demand).unwrap(),
             vec![("store_subs", 0x0100, 4), ("events", 0x0005, 1)]
         );
-        assert_eq!(crate::capacity::module_pool_contract("store_subs"), Some("storage.namespace"));
+        assert_eq!(
+            crate::capacity::module_pool_contract("store_subs"),
+            Some("storage.namespace")
+        );
     }
 
     /// A module's id is its index among the records, which has a full-width
@@ -6314,13 +6571,15 @@ mod dynamic_capacity_tests {
             "m",
             &module,
             3000,
-            None,
-            &config,
-            &test_resolver(std::path::Path::new("/nonexistent"), &[]),
-            &HashMap::new(),
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config: &config,
+                resolver: &test_resolver(std::path::Path::new("/nonexistent"), &[]),
+                manifests: &HashMap::new(),
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .expect("entry");
         assert_eq!((entry.id, entry.domain), (3000, 1));
@@ -6364,13 +6623,15 @@ mod dynamic_capacity_tests {
             "m",
             &module,
             0,
-            None,
-            &json!({}),
-            &test_resolver(std::path::Path::new("/nonexistent"), &[]),
-            &HashMap::new(),
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config: &json!({}),
+                resolver: &test_resolver(std::path::Path::new("/nonexistent"), &[]),
+                manifests: &HashMap::new(),
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .expect("entry");
         assert_eq!(
@@ -6414,13 +6675,15 @@ mod dynamic_capacity_tests {
             "kv",
             &module,
             0,
-            None,
-            &json!({}),
-            &test_resolver(std::path::Path::new("/nonexistent"), &[]),
-            &HashMap::new(),
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config: &json!({}),
+                resolver: &test_resolver(std::path::Path::new("/nonexistent"), &[]),
+                manifests: &HashMap::new(),
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .expect("entry");
         assert!(
@@ -6436,13 +6699,15 @@ mod dynamic_capacity_tests {
             "kv",
             &module,
             0,
-            None,
-            &json!({}),
-            &test_resolver(std::path::Path::new("/nonexistent"), &[]),
-            &manifests,
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config: &json!({}),
+                resolver: &test_resolver(std::path::Path::new("/nonexistent"), &[]),
+                manifests: &manifests,
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .expect("entry");
         assert!(
@@ -6915,18 +7180,18 @@ mod asset_param_tests {
             bad("[[params]]\nname = \"fonts\"\nasset = true\ntag = 7\ntype = \"str\"\n")
                 .contains("state nothing else")
         );
-        let served = "hardware_targets = [\"linux\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n[[params]]\nname = \"path\"\ntag = 10\ntype = \"str\"\nasset = true\n\n\
+        let served = "hardware_targets = [\"process\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n[[params]]\nname = \"path\"\ntag = 10\ntype = \"str\"\nasset = true\n\n\
                       [[params]]\nname = \"rate\"\ntag = 11\ntype = \"u32\"\ndefault = 1\n";
         let m = pic(served);
         assert_eq!(m.asset_params, ["path"]);
         assert_eq!(m.params.len(), 2);
         assert!(bad(
-            "hardware_targets = [\"linux\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n\
+            "hardware_targets = [\"process\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n\
              [[params]]\nname = \"rate\"\ntag = 11\ntype = \"u32\"\nasset = true\n"
         )
         .contains("marks a `str` param"));
         assert!(
-            bad("hardware_targets = [\"linux\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n\
+            bad("hardware_targets = [\"process\"]\n[host_provider]\nruntime = \"fluxor-provider-example\"\n\
                  [[params]]\nname = \"rate\"\ntag = 11\n")
                 .contains("missing `type`")
         );
@@ -8138,7 +8403,7 @@ mod config_decode_tests {
             "the first record's length"
         );
         d[at..at + 2].copy_from_slice(&u16::MAX.to_le_bytes());
-        let crc = fluxor_contracts::boot_config::crc32(&d[12..]);
+        let crc = fluxor_contracts::checksum::crc32(&d[12..]);
         d[8..12].copy_from_slice(&crc.to_le_bytes());
         assert!(decode_config(&d)
             .unwrap_err()
@@ -8383,18 +8648,31 @@ mod boot_plan_tests {
 
     /// A graph without `capacity:` takes each pool's derived size plus the
     /// profile's default reserve, clamped to what the pool's index range
-    /// leaves: a Linux graph of 3900 modules boots on 196 of the 256 default
+    /// leaves: a process host's graph of 3900 modules boots on 196 of the 256 default
     /// module slots. An explicit entry is never clamped, so one past the
     /// domain is refused, by how much and with the figure that fits.
     #[test]
     fn a_default_reserve_takes_what_the_domain_leaves() {
-        let plan = plan_pool("linux", "module_slots", &shape(3800, 0), NONE, NONE);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "module_slots",
+            &shape(3800, 0),
+            NONE,
+            NONE,
+        );
         assert_eq!((plan.derived, plan.reserve), (3800, 256));
-        let plan = plan_pool("linux", "module_slots", &shape(3900, 0), NONE, NONE);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "module_slots",
+            &shape(3900, 0),
+            NONE,
+            NONE,
+        );
         assert_eq!((plan.derived, plan.reserve), (3900, 196));
-        check_boot_plan("linux", &shape(3900, 0), NONE, NONE).expect("the default is clamped");
+        check_boot_plan(crate::test_host::host(), &shape(3900, 0), NONE, NONE)
+            .expect("the default is clamped");
         let ask = figures(&[("module_slots", 256)]);
-        let e = check_boot_plan("linux", &shape(3900, 0), &ask, NONE).unwrap_err();
+        let e = check_boot_plan(crate::test_host::host(), &shape(3900, 0), &ask, NONE).unwrap_err();
         assert!(
             e.contains("pool 'module_slots' to 4156 (derived 3900 + reserve 256 from `capacity:`)")
                 && e.contains("module-index range (MAX_MODULES) of 4096")
@@ -8403,9 +8681,10 @@ mod boot_plan_tests {
             "{e}"
         );
         let fit = figures(&[("module_slots", 196)]);
-        check_boot_plan("linux", &shape(3900, 0), &fit, NONE).expect("a reserve that fits");
+        check_boot_plan(crate::test_host::host(), &shape(3900, 0), &fit, NONE)
+            .expect("a reserve that fits");
         // A graph past the domain on its own is refused whatever the reserve.
-        let e = check_boot_plan("linux", &shape(4200, 0), NONE, NONE).unwrap_err();
+        let e = check_boot_plan(crate::test_host::host(), &shape(4200, 0), NONE, NONE).unwrap_err();
         assert!(
             e.contains("derived 4200 + default reserve 0") && e.contains("shrink the graph"),
             "{e}"
@@ -8430,7 +8709,8 @@ mod boot_plan_tests {
             "{e}"
         );
         check_boot_plan("pi5", &s, &figures(&[("owners", 4094)]), NONE).expect("4094 fits");
-        check_boot_plan("linux", &s, NONE, NONE).expect("linux owners");
+        check_boot_plan(crate::test_host::host(), &s, NONE, NONE)
+            .expect("the process host's owners");
     }
 
     /// Events, timers and routes name their slot in the handle's index
@@ -8439,10 +8719,12 @@ mod boot_plan_tests {
     fn events_are_held_to_the_handle_index_range() {
         let limit = fluxor_abi::registry::handle::INDEX_LIMIT as u64;
         let ask = figures(&[("events", limit)]);
-        check_boot_plan("linux", &shape(1, 0), &ask, NONE).expect("every slot the field names");
+        check_boot_plan(crate::test_host::host(), &shape(1, 0), &ask, NONE)
+            .expect("every slot the field names");
         for pool in ["timers", "handles"] {
             let ask = figures(&[(pool, limit + 1)]);
-            let e = check_boot_plan("linux", &shape(1, 0), &ask, NONE).unwrap_err();
+            let e =
+                check_boot_plan(crate::test_host::host(), &shape(1, 0), &ask, NONE).unwrap_err();
             assert!(
                 e.contains(&format!("pool '{pool}'")) && e.contains("handle index range"),
                 "{e}"
@@ -8475,20 +8757,33 @@ mod boot_plan_tests {
         );
     }
 
-    /// A Linux sandbox is a workload with an owner: the pool's derived part
+    /// A process host's sandbox is a workload with an owner: the pool's derived part
     /// is the owner table's workload slots. Near the sandbox domain the
     /// default reserve shrinks to what is left; an explicit one does not.
     #[test]
     fn sandboxes_derive_from_the_owner_table() {
         let owners = figures(&[("owners", 4000)]);
-        let plan = plan_pool("linux", "sandboxes", &shape(1, 0), NONE, &owners);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "sandboxes",
+            &shape(1, 0),
+            NONE,
+            &owners,
+        );
         assert_eq!((plan.derived, plan.reserve), (4000, 64));
         let wide = figures(&[("owners", 4095)]);
-        let plan = plan_pool("linux", "sandboxes", &shape(1, 0), NONE, &wide);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "sandboxes",
+            &shape(1, 0),
+            NONE,
+            &wide,
+        );
         assert_eq!((plan.derived, plan.reserve), (4095, 1));
-        check_boot_plan("linux", &shape(1, 0), &wide, NONE).expect("the default is clamped");
+        check_boot_plan(crate::test_host::host(), &shape(1, 0), &wide, NONE)
+            .expect("the default is clamped");
         let ask = figures(&[("owners", 4095), ("sandboxes", 64)]);
-        let e = check_boot_plan("linux", &shape(1, 0), &ask, NONE).unwrap_err();
+        let e = check_boot_plan(crate::test_host::host(), &shape(1, 0), &ask, NONE).unwrap_err();
         assert!(
             e.contains("pool 'sandboxes' to 4159 (derived 4095 + reserve 64 from `capacity:`)")
                 && e.contains("sandbox-index range (MAX_SANDBOXES) of 4096"),
@@ -8501,10 +8796,22 @@ mod boot_plan_tests {
     #[test]
     fn declared_demand_is_derived() {
         let declared = figures(&[("store_subs", 400)]);
-        let plan = plan_pool("linux", "store_subs", &shape(1, 0), &declared, NONE);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "store_subs",
+            &shape(1, 0),
+            &declared,
+            NONE,
+        );
         assert_eq!((plan.derived, plan.reserve), (400, 0));
         let declared = figures(&[("events", 400)]);
-        let plan = plan_pool("linux", "events", &shape(1, 0), &declared, NONE);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "events",
+            &shape(1, 0),
+            &declared,
+            NONE,
+        );
         assert_eq!((plan.derived, plan.reserve), (400, 32));
     }
 
@@ -8526,10 +8833,13 @@ mod boot_plan_tests {
             ..Default::default()
         };
         assert_eq!(
-            plan_pool("linux", "module_slots", &s, NONE, NONE).derived,
+            plan_pool(crate::test_host::host(), "module_slots", &s, NONE, NONE).derived,
             4
         );
-        assert_eq!(plan_pool("linux", "channels", &s, NONE, NONE).derived, 3);
+        assert_eq!(
+            plan_pool(crate::test_host::host(), "channels", &s, NONE, NONE).derived,
+            3
+        );
     }
 
     /// The resident-workload section is read as the kernel reads it: its
@@ -8561,7 +8871,10 @@ mod boot_plan_tests {
         assert_eq!(resident_demand(&[]), (0, 0, 0));
         let mut s = shape(4, 0);
         (s.workloads, s.workload_modules, s.workload_edges) = resident_demand(&records);
-        assert_eq!(plan_pool("linux", "owners", &s, NONE, NONE).derived, 3);
+        assert_eq!(
+            plan_pool(crate::test_host::host(), "owners", &s, NONE, NONE).derived,
+            3
+        );
         // RP plans its owner table from the same demand. wasm's is a static
         // table holding the node owner's slot alone, so the kernel refuses the
         // resident workloads at boot, and so does the composer.
@@ -8573,7 +8886,7 @@ mod boot_plan_tests {
             "{e}"
         );
         assert_eq!(
-            plan_pool("linux", "module_slots", &s, NONE, NONE).derived,
+            plan_pool(crate::test_host::host(), "module_slots", &s, NONE, NONE).derived,
             9
         );
     }
@@ -8582,10 +8895,16 @@ mod boot_plan_tests {
     /// it is sized at boot, and is the static list on wasm.
     #[test]
     fn the_free_list_follows_the_module_slots() {
-        let plan = plan_pool("linux", "state_free_list", &shape(10, 0), NONE, NONE);
+        let plan = plan_pool(
+            crate::test_host::host(),
+            "state_free_list",
+            &shape(10, 0),
+            NONE,
+            NONE,
+        );
         // (10 + 256 module slots) × (state + arena + 8 heap segments), the
         // elastic grants (16 MiB in 64 KiB quanta), the isolated slots (none
-        // on Linux), + 1.
+        // on a process host), + 1.
         assert_eq!(plan.derived, 266 * 10 + 256 + 1);
         let wasm = plan_pool("wasm", "state_free_list", &shape(10, 0), NONE, NONE);
         assert_eq!((wasm.derived, wasm.ceiling()), (0, 32));
@@ -8654,7 +8973,7 @@ mod check_mode_file_tests {
         }
     }
 
-    /// A Linux image never embeds a credential: the build-time form is
+    /// A process host's image never embeds a credential: the build-time form is
     /// refused before any file is read, so a host build (and its check)
     /// reads nothing. Elsewhere it embeds, and a bare path — read at
     /// runtime — is refused where nothing serves `fs`.
@@ -8662,7 +8981,8 @@ mod check_mode_file_tests {
     fn credential_forms_follow_the_runtime() {
         for key in ["cert_file", "key_file", "trust"] {
             let m = json!({"name": "srv", "type": "tls", key: "${file:/nonexistent/x.pem}"});
-            let err = refuse_credential_forms(&m, Some("linux"), true, "srv").unwrap_err();
+            let err = refuse_credential_forms(&m, Some(crate::test_host::host()), true, "srv")
+                .unwrap_err();
             let msg = format!("{err:?}");
             assert!(msg.contains("takes its credentials at runtime"), "{msg}");
             assert!(
@@ -8673,7 +8993,8 @@ mod check_mode_file_tests {
             refuse_credential_forms(&m, None, false, "srv").expect("no target: unjudged");
 
             let bare = json!({"name": "srv", "type": "tls", key: "/nonexistent/x.pem"});
-            refuse_credential_forms(&bare, Some("linux"), true, "srv").expect("read at runtime");
+            refuse_credential_forms(&bare, Some(crate::test_host::host()), true, "srv")
+                .expect("read at runtime");
             let err = refuse_credential_forms(&bare, Some("rp2350"), false, "srv").unwrap_err();
             let msg = format!("{err:?}");
             assert!(msg.contains("nothing serves `fs`"), "{msg}");
@@ -8683,7 +9004,11 @@ mod check_mode_file_tests {
         }
         let system = json!({"name": "srv", "type": "tls", "trust": "system"});
         refuse_credential_forms(&system, Some("rp2350"), false, "srv").expect("no file");
-        assert!(fs_reachable("linux", ProviderCaller::Node, fluxor_root()));
+        assert!(fs_reachable(
+            crate::test_host::host(),
+            ProviderCaller::Node,
+            fluxor_root()
+        ));
         assert!(fs_reachable(
             "bcm2712",
             ProviderCaller::Workload,
@@ -9087,14 +9412,22 @@ mod boot_composition_tests {
             crate::module_resolver::Abi::Module("aarch64".into()),
             Some(dir),
         )?;
-        generate_config_ext(config, &ConfigBuilder::new(), &[], &r, 0, 0, Some("linux"))
+        generate_config_ext(
+            config,
+            &ConfigBuilder::new(),
+            &[],
+            &r,
+            0,
+            0,
+            Some(crate::test_host::host()),
+        )
     }
 
     /// The composer refuses `${applet:data_dir}` in a graph not built as an
     /// applet's, naming the value and why, before anything else is read.
     #[test]
     fn a_graph_built_outside_an_applet_is_refused_its_data_dir() {
-        let g = json!({"target": "linux", "modules": [
+        let g = json!({"target": crate::test_host::host(), "modules": [
             {"name": "store", "dir": "${applet:data_dir}/store"},
         ]});
         let e = generate(&g).unwrap_err().to_string();
@@ -9110,7 +9443,9 @@ mod boot_composition_tests {
     }
 
     /// The host network module the lane tests compose.
-    const NET: &str = "linux_net";
+    fn net() -> &'static str {
+        crate::test_host::host_net()
+    }
 
     /// The implementation record of the composed module at `i`, which a host
     /// provider realises: the module is flagged so under its own type's name
@@ -9123,10 +9458,17 @@ mod boot_composition_tests {
     ) -> fluxor_contracts::host_provider::Record<'a> {
         let m = g.modules().nth(i).expect("the module");
         assert!(m.host_provider, "flagged host-provider");
-        assert_eq!(m.name_hash, fnv1a_hash(ty.as_bytes()), "under its own name hash");
+        assert_eq!(
+            m.name_hash,
+            fnv1a_hash(ty.as_bytes()),
+            "under its own name hash"
+        );
         let mut declared = Vec::new();
         fluxor_contracts::params_tlv::walk_declared(m.params, |tag, _| declared.push(tag));
-        assert!(declared.is_empty(), "no declared param reaches the kernel: {declared:?}");
+        assert!(
+            declared.is_empty(),
+            "no declared param reaches the kernel: {declared:?}"
+        );
         let bytes = fluxor_contracts::host_provider::find_in_params(m.params)
             .expect("its params carry the record");
         fluxor_contracts::host_provider::decode(bytes).expect("the record decodes")
@@ -9135,24 +9477,23 @@ mod boot_composition_tests {
     /// The lane end of a composed edge, `(key, target)`, if it has one.
     fn lane_of(e: &graph::EdgeRecord) -> Option<(u8, u32)> {
         match (e.from, e.to) {
-            (graph::Endpoint::Lane { key, target }, _) | (_, graph::Endpoint::Lane { key, target }) => {
-                Some((key, target))
-            }
+            (graph::Endpoint::Lane { key, target }, _)
+            | (_, graph::Endpoint::Lane { key, target }) => Some((key, target)),
             _ => None,
         }
     }
 
-    /// A graph of `n` `conn_sink`s, each wired into `linux_net.net_in` and
-    /// back from `linux_net.net_out`, as a node graph's socket consumers
+    /// A graph of `n` `conn_sink`s, each wired into the host net provider's
+    /// `net_in` and back from its `net_out`, as a node graph's socket consumers
     /// are.
     fn paired_sinks(n: usize) -> Value {
-        let mut modules = vec![json!({"name": "linux_net"})];
+        let mut modules = vec![json!({"name": crate::test_host::host_net()})];
         let mut wiring = Vec::new();
         for i in 0..n {
             let name = format!("s{i}");
             modules.push(json!({"name": name, "type": "conn_sink", "port": 9000 + i}));
-            wiring.push(json!({"from": format!("{name}.net_out"), "to": "linux_net.net_in"}));
-            wiring.push(json!({"from": "linux_net.net_out", "to": format!("{name}.net_in")}));
+            wiring.push(json!({"from": format!("{name}.net_out"), "to": format!("{}.net_in", crate::test_host::host_net())}));
+            wiring.push(json!({"from": format!("{}.net_out", crate::test_host::host_net()), "to": format!("{name}.net_in")}));
         }
         json!({
             "modules": modules,
@@ -9161,26 +9502,26 @@ mod boot_composition_tests {
         })
     }
 
-    /// `linux_net` is realised by its host provider: its one channel address
+    /// The host's net provider is realised by its host provider: its one channel address
     /// control (the module's own `addr_ctl` and `addr_evt` ports), and every
     /// socket consumer a lane of its own — keyed in wiring order, its events
-    /// back to its producer, no tee and no merge — reached by the `linux_net`
-    /// lane target, which serves them beside its workload lanes. The provider
+    /// back to its producer, no tee and no merge — reached by the net
+    /// provider's lane target, which serves them beside its workload lanes. The provider
     /// is told the instance's sizes and the contracts it serves, and nothing
     /// of lanes or channels.
     #[test]
-    fn linux_net_is_a_host_provider_and_each_producer_a_lane_of_its_own() {
+    fn the_net_provider_is_a_host_provider_and_each_producer_a_lane_of_its_own() {
         let config = json!({
             "modules": [
-                {"name": "linux_net", "max_conns": 200},
+                {"name": crate::test_host::host_net(), "max_conns": 200},
                 {"name": "a", "type": "conn_sink", "port": 9001},
                 {"name": "b", "type": "conn_sink", "port": 9002},
             ],
             "wiring": [
-                {"from": "a.net_out", "to": "linux_net.net_in"},
-                {"from": "b.net_out", "to": "linux_net.net_in"},
-                {"from": "linux_net.net_out", "to": "b.net_in"},
-                {"from": "linux_net.net_out", "to": "a.net_in"},
+                {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+                {"from": "b.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "b.net_in"},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
             ],
             "scheduler": {"accept_cycles": true},
         });
@@ -9188,7 +9529,7 @@ mod boot_composition_tests {
         let cfg = boot_config::decode(&blob).expect("decodes");
         let g = cfg.graph().composed();
         assert_eq!(g.modules().count(), 3, "no tee and no merge");
-        let target = fluxor_abi::wire::fnv1a32(NET.as_bytes());
+        let target = fluxor_abi::wire::fnv1a32(net().as_bytes());
         let lane = |key| graph::Endpoint::Lane { key, target };
         let ends: Vec<(graph::Endpoint, graph::Endpoint)> =
             g.edges().map(|e| (e.from, e.to)).collect();
@@ -9202,7 +9543,7 @@ mod boot_composition_tests {
             ],
             "lane k for the k-th producer; each consumer reads its own lane"
         );
-        let t = provider_record(&g, 0, NET);
+        let t = provider_record(&g, 0, net());
         assert_eq!(t.runtime, "fluxor-provider-net");
         let channels: Vec<_> = t.channels().collect();
         assert_eq!(
@@ -9216,8 +9557,10 @@ mod boot_composition_tests {
         );
         assert_eq!(
             t.args,
-            "module_type=linux_net max_conns=200 write_buf_kib=128 listen_backlog=128 \
-             serves=net_route,net_policy",
+            crate::test_host::sub(
+                "module_type=$NET max_conns=200 write_buf_kib=128 listen_backlog=128 \
+                 serves=net_route,net_policy"
+            ),
             "the module it realises first, then its params and the contracts it serves"
         );
         assert_eq!(
@@ -9247,14 +9590,18 @@ mod boot_composition_tests {
                 let into: Vec<_> = g.edges().filter(|e| e.from == producer).collect();
                 let out: Vec<_> = g.edges().filter(|e| e.to == producer).collect();
                 assert_eq!((into.len(), out.len()), (1, 1), "{n}: one edge each way");
-                assert_eq!(lane_of(&into[0]).map(|l| l.0), Some(k as u8), "{n}: lane {k}");
+                assert_eq!(
+                    lane_of(&into[0]).map(|l| l.0),
+                    Some(k as u8),
+                    "{n}: lane {k}"
+                );
                 assert_eq!(
                     lane_of(&out[0]).map(|l| l.0),
                     Some(k as u8),
                     "{n}: lane {k}'s events to its producer"
                 );
             }
-            assert_eq!(provider_record(&g, 0, NET).lanes, (32 + n) as u8);
+            assert_eq!(provider_record(&g, 0, net()).lanes, (32 + n) as u8);
         }
     }
 
@@ -9266,37 +9613,45 @@ mod boot_composition_tests {
     fn merged_producers_share_one_lane_with_a_merge_and_a_tee() {
         let config = json!({
             "modules": [
-                {"name": "linux_net"},
+                {"name": crate::test_host::host_net()},
                 {"name": "a", "type": "conn_sink", "port": 9001},
                 {"name": "b", "type": "conn_sink", "port": 9002},
                 {"name": "c", "type": "conn_sink", "port": 9003},
             ],
             "wiring": [
-                {"from": "a.net_out", "to": "linux_net.net_in", "edge_class": "merge"},
-                {"from": "b.net_out", "to": "linux_net.net_in", "edge_class": "merge"},
-                {"from": "linux_net.net_out", "to": "c.net_in"},
-                {"from": "linux_net.net_out", "to": "a.net_in"},
-                {"from": "linux_net.net_out", "to": "b.net_in"},
+                {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net()), "edge_class": "merge"},
+                {"from": "b.net_out", "to": format!("{}.net_in", crate::test_host::host_net()), "edge_class": "merge"},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "c.net_in"},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "b.net_in"},
             ],
             "scheduler": {"accept_cycles": true},
         });
         let blob = generate(&config).expect("generates");
         let cfg = boot_config::decode(&blob).expect("decodes");
         let g = cfg.graph().composed();
-        let target = fluxor_abi::wire::fnv1a32(NET.as_bytes());
+        let target = fluxor_abi::wire::fnv1a32(net().as_bytes());
         let lane = graph::Endpoint::Lane { key: 0, target };
         let mut fans: Vec<u32> = g.modules().skip(4).map(|m| m.name_hash).collect();
         fans.sort_unstable();
         let mut want = vec![graph::TEE_NAME_HASH, graph::MERGE_NAME_HASH];
         want.sort_unstable();
         assert_eq!(fans, want, "a merge into the lane and a tee out of it");
-        assert_eq!(g.edges().filter(|e| e.to == lane).count(), 1, "one commands edge");
-        assert_eq!(g.edges().filter(|e| e.from == lane).count(), 1, "one events edge");
+        assert_eq!(
+            g.edges().filter(|e| e.to == lane).count(),
+            1,
+            "one commands edge"
+        );
+        assert_eq!(
+            g.edges().filter(|e| e.from == lane).count(),
+            1,
+            "one events edge"
+        );
         assert!(
             g.edges().all(|e| lane_of(&e).is_none_or(|(k, _)| k == 0)),
             "one lane"
         );
-        assert_eq!(provider_record(&g, 0, NET).lanes, 33);
+        assert_eq!(provider_record(&g, 0, net()).lanes, 33);
     }
 
     /// A consumer of `net_out` that produces into no lane of its own reads
@@ -9306,30 +9661,38 @@ mod boot_composition_tests {
     fn a_consumer_of_no_lane_reads_the_shared_lane() {
         let config = json!({
             "modules": [
-                {"name": "linux_net"},
+                {"name": crate::test_host::host_net()},
                 {"name": "a", "type": "conn_sink", "port": 9001},
                 {"name": "b", "type": "conn_sink", "port": 9002},
             ],
             "wiring": [
-                {"from": "a.net_out", "to": "linux_net.net_in", "edge_class": "merge"},
-                {"from": "linux_net.net_out", "to": "a.net_in"},
-                {"from": "linux_net.net_out", "to": "b.net_in"},
-                {"from": "linux_net.addr_evt", "to": "b.net_in"},
+                {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net()), "edge_class": "merge"},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "b.net_in"},
+                {"from": format!("{}.addr_evt", crate::test_host::host_net()), "to": "b.net_in"},
             ],
             "scheduler": {"accept_cycles": true},
         });
         let blob = generate(&config).expect("generates");
         let cfg = boot_config::decode(&blob).expect("decodes");
         let g = cfg.graph().composed();
-        let target = fluxor_abi::wire::fnv1a32(NET.as_bytes());
+        let target = fluxor_abi::wire::fnv1a32(net().as_bytes());
         let lane = graph::Endpoint::Lane { key: 0, target };
-        assert_eq!(g.edges().filter(|e| e.from == lane).count(), 1, "the lane's events, teed");
+        assert_eq!(
+            g.edges().filter(|e| e.from == lane).count(),
+            1,
+            "the lane's events, teed"
+        );
         let static_out: Vec<u8> = g
             .edges()
             .filter(|e| e.from.new_index() == Some(0))
             .map(|e| e.from_port)
             .collect();
-        assert_eq!(static_out, vec![1], "the address events leave `addr_evt` (output 1)");
+        assert_eq!(
+            static_out,
+            vec![1],
+            "the address events leave `addr_evt` (output 1)"
+        );
         assert!(
             g.edges().all(|e| e.to.new_index() != Some(0)),
             "nothing reaches a carried input"
@@ -9342,19 +9705,24 @@ mod boot_composition_tests {
     fn a_producer_whose_lane_nobody_reads_is_refused() {
         let config = json!({
             "modules": [
-                {"name": "linux_net"},
+                {"name": crate::test_host::host_net()},
                 {"name": "a", "type": "conn_sink", "port": 9001},
                 {"name": "b", "type": "conn_sink", "port": 9002},
             ],
             "wiring": [
-                {"from": "a.net_out", "to": "linux_net.net_in"},
-                {"from": "linux_net.net_out", "to": "a.net_in"},
-                {"from": "b.net_out", "to": "linux_net.net_in"},
+                {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+                {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
+                {"from": "b.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
             ],
             "scheduler": {"accept_cycles": true},
         });
         let e = generate(&config).unwrap_err().to_string();
-        assert!(e.contains("`b` produces into `linux_net.net_in` and nothing reads"), "{e}");
+        assert!(
+            e.contains(&crate::test_host::sub(
+                "`b` produces into `$NET.net_in` and nothing reads"
+            )),
+            "{e}"
+        );
     }
 
     /// Wiring that leaves a lane's events no one place to go is refused at
@@ -9366,7 +9734,7 @@ mod boot_composition_tests {
         let with = |wiring: Value| {
             json!({
                 "modules": [
-                    {"name": "linux_net"},
+                    {"name": crate::test_host::host_net()},
                     {"name": "a", "type": "conn_sink", "port": 9001},
                     {"name": "b", "type": "conn_sink", "port": 9002},
                     {"name": "c", "type": "conn_sink", "port": 9003},
@@ -9376,29 +9744,44 @@ mod boot_composition_tests {
             })
         };
         let twice = with(json!([
-            {"from": "a.net_out", "to": "linux_net.net_in"},
-            {"from": "a.net_out", "to": "linux_net.net_in"},
-            {"from": "linux_net.net_out", "to": "a.net_in"},
+            {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+            {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+            {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
         ]));
         let e = generate(&twice).unwrap_err().to_string();
-        assert!(e.contains("`a` already produces into a lane of `linux_net`"), "{e}");
+        assert!(
+            e.contains(&crate::test_host::sub(
+                "`a` already produces into a lane of `$NET`"
+            )),
+            "{e}"
+        );
         let both = with(json!([
-            {"from": "a.net_out", "to": "linux_net.net_in", "edge_class": "merge"},
-            {"from": "a.net_out", "to": "linux_net.net_in"},
-            {"from": "linux_net.net_out", "to": "a.net_in"},
+            {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net()), "edge_class": "merge"},
+            {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+            {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
         ]));
         let e = generate(&both).unwrap_err().to_string();
-        assert!(e.contains("`a` already produces into a lane of `linux_net`"), "{e}");
+        assert!(
+            e.contains(&crate::test_host::sub(
+                "`a` already produces into a lane of `$NET`"
+            )),
+            "{e}"
+        );
         let unread = with(json!([
-            {"from": "a.net_out", "to": "linux_net.net_in"},
-            {"from": "linux_net.net_out", "to": "a.net_in"},
-            {"from": "linux_net.net_out", "to": "c.net_in"},
+            {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+            {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
+            {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "c.net_in"},
         ]));
         let e = generate(&unread).unwrap_err().to_string();
-        assert!(e.contains("`c` reads `linux_net`'s events but produces into no lane"), "{e}");
+        assert!(
+            e.contains(&crate::test_host::sub(
+                "`c` reads `$NET`'s events but produces into no lane"
+            )),
+            "{e}"
+        );
         let stray = with(json!([
-            {"from": "a.net_out", "to": "linux_net.net_in"},
-            {"from": "linux_net.net_out", "to": "a.net_in"},
+            {"from": "a.net_out", "to": format!("{}.net_in", crate::test_host::host_net())},
+            {"from": format!("{}.net_out", crate::test_host::host_net()), "to": "a.net_in"},
             {"from": "b.net_out", "to": "c.net_in", "edge_class": "merge"},
         ]));
         let e = generate(&stray).unwrap_err().to_string();
@@ -9428,10 +9811,10 @@ mod boot_composition_tests {
     /// pins again. A graph stating a pin is refused, by a check as by a run.
     #[test]
     fn a_check_composes_host_providers_without_a_provider_pin() {
-        let config = json!({"modules": [{"name": NET}], "wiring": []});
+        let config = json!({"modules": [{"name": net()}], "wiring": []});
         let pin = |blob: Vec<u8>| {
             let cfg = boot_config::decode(&blob).expect("decodes");
-            provider_record(&cfg.graph().composed(), 0, NET).pin
+            provider_record(&cfg.graph().composed(), 0, net()).pin
         };
         let run = pin(generate(&config).expect("an image to run composes"));
         assert!(run.is_some(), "the run pins the provider");
@@ -9443,9 +9826,25 @@ mod boot_composition_tests {
         let mut stated = config.clone();
         stated["modules"][0]["runtime_digest"] = json!("00");
         let e = generate(&stated).unwrap_err().to_string();
-        assert!(e.contains("runtime_digest"), "a run refuses a stated pin: {e}");
-        let e = compose_as_check(|| generate(&stated)).unwrap_err().to_string();
-        assert!(e.contains("runtime_digest"), "a check refuses as a run does: {e}");
+        assert!(
+            e.contains("runtime_digest"),
+            "a run refuses a stated pin: {e}"
+        );
+        let e = compose_as_check(|| generate(&stated))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("runtime_digest"),
+            "a check refuses as a run does: {e}"
+        );
+    }
+
+    /// A provider binary's bytes: `body` and the ABI surface digest every
+    /// provider keeps (`fluxor_host_lane::ABI_SURFACE_ATTESTATION`).
+    fn attested(body: &[u8]) -> Vec<u8> {
+        let mut b = body.to_vec();
+        b.extend_from_slice(&crate::hash::abi_surface_digest());
+        b
     }
 
     /// A launch's image pins the provider beside the runtime that launch
@@ -9453,27 +9852,41 @@ mod boot_composition_tests {
     /// different pin on the next launch's image.
     #[test]
     fn a_launch_pins_the_provider_beside_the_runtime_it_runs() {
-        let config = json!({"modules": [{"name": NET}], "wiring": []});
+        let config = json!({"modules": [{"name": net()}], "wiring": []});
         let pin = |blob: Vec<u8>| {
             let cfg = boot_config::decode(&blob).expect("decodes");
-            provider_record(&cfg.graph().composed(), 0, NET).pin
+            provider_record(&cfg.graph().composed(), 0, net()).pin
         };
         let dir = tempfile::tempdir().unwrap();
-        let runtime = dir.path().join("fluxor-linux");
+        let runtime = dir.path().join(crate::test_host::runtime_bin());
         let provider = dir.path().join("fluxor-provider-net");
         std::fs::write(&runtime, b"runtime").unwrap();
         for bytes in [&b"provider one"[..], &b"provider two"[..]] {
-            std::fs::write(&provider, bytes).unwrap();
+            let bytes = attested(bytes);
+            std::fs::write(&provider, &bytes).unwrap();
             let image = compose_on_runtime(&runtime, || generate(&config)).expect("composes");
             assert_eq!(
                 pin(image),
-                Some(crate::crypto::sha256(bytes)),
+                Some(crate::crypto::sha256(&bytes)),
                 "the pin is the provider beside the runtime the launch runs"
             );
         }
-        let gone = compose_on_runtime(&dir.path().join("elsewhere/fluxor-linux"), || {
-            generate(&config)
-        })
+        // A provider binary that does not carry this ABI surface — one
+        // built against another — is refused where the image would pin it.
+        std::fs::write(&provider, b"built against another surface").unwrap();
+        let stale = compose_on_runtime(&runtime, || generate(&config))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            stale.contains("not built against this ABI surface"),
+            "{stale}"
+        );
+        let gone = compose_on_runtime(
+            &dir.path()
+                .join("elsewhere")
+                .join(crate::test_host::runtime_bin()),
+            || generate(&config),
+        )
         .unwrap_err()
         .to_string();
         assert!(gone.contains("elsewhere/fluxor-provider-net"), "{gone}");
@@ -9493,13 +9906,18 @@ mod boot_composition_tests {
             "[project]\nname = \"consumer\"\nversion = \"0.0.1\"\n",
         )
         .unwrap();
-        let triple = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
-        let runtime = root.join(format!("target/{triple}/release/fluxor-linux"));
+        let triple = crate::test_host::rust_target();
+        let runtime = root
+            .join("target")
+            .join(triple)
+            .join("release")
+            .join(crate::test_host::runtime_bin());
         std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
         std::fs::write(&runtime, b"runtime").unwrap();
         let provider = runtime.with_file_name("fluxor-provider-window");
-        std::fs::write(&provider, b"the pinned provider").unwrap();
-        let hex = crate::hash::hex(&crate::crypto::sha256(b"the pinned provider"));
+        let pinned = attested(b"the pinned provider");
+        std::fs::write(&provider, &pinned).unwrap();
+        let hex = crate::hash::hex(&crate::crypto::sha256(&pinned));
         let content = crate::oci_store::sha256_hex_prefixed(format!("sha256:{hex}").as_bytes());
         let lock = |content: &str| {
             format!(
@@ -9511,7 +9929,7 @@ mod boot_composition_tests {
             )
         };
         let pin = || {
-            for_target(Some("linux"), &self::root(), || {
+            for_target(Some(crate::test_host::host()), &self::root(), || {
                 compose_on_runtime(&runtime, || provider_pin("fluxor-provider-window", root))
             })
         };
@@ -9522,17 +9940,23 @@ mod boot_composition_tests {
 
         // In the lock: the pin is the binary's SHA-256.
         std::fs::write(root.join("fluxor.lock"), lock(&content)).unwrap();
-        assert_eq!(pin().unwrap().map(|p| crate::hash::hex(&p)), Some(hex.clone()));
+        assert_eq!(
+            pin().unwrap().map(|p| crate::hash::hex(&p)),
+            Some(hex.clone())
+        );
 
         // Another binary beside the runtime than the lock's: refused.
-        std::fs::write(&provider, b"a rebuilt provider").unwrap();
+        std::fs::write(&provider, attested(b"a rebuilt provider")).unwrap();
         let e = pin().unwrap_err().to_string();
         assert!(e.contains("is not the `fluxor-provider-window`"), "{e}");
 
         // The lock's binary absent: refused, saying where it was looked for.
         std::fs::remove_file(&provider).unwrap();
         let e = pin().unwrap_err().to_string();
-        assert!(e.contains("fluxor sync") && e.contains("fluxor-provider-window"), "{e}");
+        assert!(
+            e.contains("fluxor sync") && e.contains("fluxor-provider-window"),
+            "{e}"
+        );
 
         // A graph that names no target pins nothing it could tell: refused.
         let e = compose_on_runtime(&runtime, || provider_pin("fluxor-provider-window", root))
@@ -9550,11 +9974,7 @@ mod boot_composition_tests {
 
     /// Realise one instance of a host-provider module of `manifest` with
     /// params `tlv` on a target `(name, host_providers)`, composed as a check.
-    fn realize_one(
-        manifest: &str,
-        tlv: Vec<u8>,
-        target: (&str, bool),
-    ) -> Result<ModuleEntry> {
+    fn realize_one(manifest: &str, tlv: Vec<u8>, target: (&str, bool)) -> Result<ModuleEntry> {
         let root = root();
         let r = crate::module_resolver::ModuleResolver::for_project(
             &root,
@@ -9575,7 +9995,18 @@ mod boot_composition_tests {
         let types = vec!["probe_provider".to_string()];
         let manifests = HashMap::from([("p".to_string(), manifest)]);
         compose_as_check(|| {
-            realize_host_providers(&mut entries, &names, &types, &manifests, &[], &[], target, &r)
+            realize_host_providers(
+                &mut entries,
+                &names,
+                &types,
+                &manifests,
+                &Wiring {
+                    edges: &[],
+                    is_lane: &[],
+                },
+                target,
+                &r,
+            )
         })?;
         Ok(entries.remove(0))
     }
@@ -9600,7 +10031,10 @@ mod boot_composition_tests {
             .expect("a basic section");
         let mut p = 4;
         while p < end {
-            basic.push((e.params[p], e.params[p + 2..p + 2 + usize::from(e.params[p + 1])].to_vec()));
+            basic.push((
+                e.params[p],
+                e.params[p + 2..p + 2 + usize::from(e.params[p + 1])].to_vec(),
+            ));
             p += 2 + usize::from(e.params[p + 1]);
         }
         assert_eq!(basic, vec![(0xF5, vec![2])], "the reserved tag alone");
@@ -9627,7 +10061,11 @@ mod boot_composition_tests {
         );
         // The hosted target states the fact (every composition above runs
         // there); the others run none.
-        let loaded = |t: &str| crate::target::load_target(t, &root()).expect(t).host_providers;
+        let loaded = |t: &str| {
+            crate::target::load_target(t, &root())
+                .expect(t)
+                .host_providers
+        };
         for t in ["wasm", "bcm2712", "rp2350"] {
             assert!(!loaded(t), "{t} runs none");
         }
@@ -9685,11 +10123,19 @@ mod boot_composition_tests {
              runtimes = [\"fluxor-provider-window\"]\n",
         )
         .unwrap();
-        let runtime = root.join("target/aarch64-unknown-linux-gnu/release/fluxor-linux");
+        let runtime = root
+            .join("target")
+            .join(crate::test_host::rust_target())
+            .join("release")
+            .join(crate::test_host::runtime_bin());
         std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
         std::fs::write(&runtime, b"runtime").unwrap();
-        std::fs::write(runtime.with_file_name("fluxor-provider-window"), b"its own build").unwrap();
-        let e = for_target(Some("linux"), &self::root(), || {
+        std::fs::write(
+            runtime.with_file_name("fluxor-provider-window"),
+            b"its own build",
+        )
+        .unwrap();
+        let e = for_target(Some(crate::test_host::host()), &self::root(), || {
             compose_on_runtime(&runtime, || provider_pin("fluxor-provider-window", root))
         })
         .unwrap_err()
@@ -9697,7 +10143,7 @@ mod boot_composition_tests {
         assert!(e.contains("is not in") && e.contains("fluxor.lock"), "{e}");
     }
 
-    /// A display the stack places on Linux is realised by its host provider:
+    /// A display the stack places on a process host is realised by its host provider:
     /// the module keeps its own name hash and its edges their own port
     /// indices, its record carries the channel table its manifest names (each
     /// channel with the port it carries), and the provider's argument is
@@ -9706,13 +10152,13 @@ mod boot_composition_tests {
     fn a_display_is_realised_by_its_host_provider() {
         use fluxor_contracts::host_provider::{Channel, NO_PORT};
         let config = json!({
-            "target": "linux",
+            "target": crate::test_host::host(),
             "modules": [
                 {"name": "source", "type": "draw_list_source", "width": 320, "height": 200},
                 {"name": "raster", "type": "draw_raster", "width": 320, "height": 200,
                  "format": "rgb565", "band_bytes": 15360},
-                {"name": "traits", "type": "linux_surface_traits"},
-                {"name": "display", "type": "linux_display", "mode": "null",
+                {"name": "traits", "type": crate::test_host::sub("$HOST_surface_traits")},
+                {"name": "display", "type": crate::test_host::sub("$HOST_display"), "mode": "null",
                  "width": 320, "height": 200},
                 {"name": "probe", "type": "surface_traits_probe"},
             ],
@@ -9875,12 +10321,12 @@ mod pinned_variant_tests {
     use super::*;
     use fluxor_abi::wire::fmod::header::{Header, NAME_LEN};
 
-    const VARIANTS: &str = "version = \"0.1.0\"\nhardware_targets = [\"linux\"]\n\n\
+    const VARIANTS: &str = "version = \"0.1.0\"\nhardware_targets = [\"process\"]\n\n\
         [[ports]]\nname = \"request_in\"\ndirection = \"input\"\ncontent_type = \"OctetStream\"\n\n\
         [[ports]]\nname = \"full_only\"\ndirection = \"input\"\ncontent_type = \"OctetStream\"\n\n\
         [[variant]]\nname = \"full\"\ndefault = true\nfeatures = []\n\n\
         [[variant]]\nname = \"exchange\"\nfeatures = []\nomit_ports = [\"full_only\"]\n";
-    const FEEDER: &str = "version = \"0.1.0\"\nhardware_targets = [\"linux\"]\n\n\
+    const FEEDER: &str = "version = \"0.1.0\"\nhardware_targets = [\"process\"]\n\n\
         [[ports]]\nname = \"data_out\"\ndirection = \"output\"\ncontent_type = \"OctetStream\"\n";
 
     /// A packed module with no code and `schema` as its params schema.
@@ -9960,8 +10406,16 @@ mod pinned_variant_tests {
     /// The graph builds, its wire to the variant's port resolves, and the
     /// instance's params pack against the pinned schema.
     fn builds_whole(config: &Value, r: &ModuleResolver, instance: &str) {
-        generate_config_ext(config, &ConfigBuilder::new(), &[], r, 0, 0, None)
-            .expect("the graph builds against the pinned variant");
+        generate_config_ext(
+            config,
+            &ConfigBuilder::new(),
+            &[],
+            r,
+            0,
+            0,
+            Some(crate::test_host::host()),
+        )
+        .expect("the graph builds against the pinned variant");
         let entry = config["modules"]
             .as_array()
             .unwrap()
@@ -9972,13 +10426,15 @@ mod pinned_variant_tests {
             instance,
             entry,
             0,
-            None,
-            config,
-            r,
-            &HashMap::new(),
-            crate::capacity::kernel_max_modules("linux"),
-            &crate::target::IsolationFacts::default(),
-            &HeapPlan::default(),
+            &GraphContext {
+                data_section: None,
+                config,
+                resolver: r,
+                manifests: &HashMap::new(),
+                max_modules: crate::capacity::kernel_max_modules(crate::test_host::host()),
+                isolation: &crate::target::IsolationFacts::default(),
+                plan: &HeapPlan::default(),
+            },
         )
         .unwrap();
         assert!(

@@ -37,14 +37,6 @@
 //! | +DSTRD | 32    | CQ0HDBL                                       |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
@@ -480,7 +472,7 @@ struct NvmeState {
     _pad5: [u8; 5],
     /// The allocated MSI vector's handle: it polls ready once per
     /// interrupt. Allocated on the first `irq_mode=1` pass.
-    msix_vec_fd: i32,
+    msix_vec_handle: i32,
     _pad6: [u8; 4],
 
     /// Hot-path counters emitted as `[nvme] tlm dt=… rx=… tx=… idle=… bp=…`
@@ -494,7 +486,7 @@ struct NvmeState {
     /// Who holds the I/O queue: 0 nobody, 1 this module's step, 2 a
     /// `storage.block` call from a consumer. The two run on whichever cores
     /// call them, and both drive one SQ/CQ pair; a call arriving while the
-    /// step holds it answers `E_AGAIN`, and a step arriving while a call
+    /// step holds it answers `RETRY`, and a step arriving while a call
     /// holds it yields. Accessed as an `AtomicU8`.
     io_owner: u8,
 }
@@ -645,12 +637,10 @@ unsafe fn write_sqe(sq_base: u64, slot: u32, cdw: [u32; 16]) {
 /// SQ tail doorbell. `cid` is the Command Identifier; the device echoes
 /// it in the CQE so callers can cross-reference. `prp1_pci` is the PCI
 /// bus address (i.e. `arm_addr | s.dma_offset`) of the buffer.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "arguments mirror the NVMe admin SQE fields one-to-one; bundling them into a struct would rename the spec's own vocabulary"
-)]
-unsafe fn submit_admin_cmd(
-    s: &mut NvmeState,
+/// The fields of an admin submission-queue entry a PRP1-only command
+/// sets; every other dword is zero.
+#[derive(Clone, Copy)]
+struct AdminCmd {
     opcode: u8,
     cid: u16,
     nsid: u32,
@@ -658,7 +648,18 @@ unsafe fn submit_admin_cmd(
     cdw10: u32,
     cdw11: u32,
     cdw12: u32,
-) {
+}
+
+unsafe fn submit_admin_cmd(s: &mut NvmeState, cmd: AdminCmd) {
+    let AdminCmd {
+        opcode,
+        cid,
+        nsid,
+        prp1_pci,
+        cdw10,
+        cdw11,
+        cdw12,
+    } = cmd;
     let cdw = [
         ((cid as u32) << 16) | (opcode as u32), // CDW0
         nsid,                                   // CDW1
@@ -720,7 +721,7 @@ unsafe fn poll_admin_cqe(s: &mut NvmeState) -> CqeResult {
 unsafe fn write_hex32(p: *mut u8, pos: &mut usize, v: u32) {
     for i in 0..8 {
         let n = ((v >> (28 - i * 4)) & 0xF) as u8;
-        *p.add(*pos) = if n < 10 { b'0' + n } else { b'a' + n - 10 };
+        *p.add(*pos) = hex::digit(n);
         *pos += 1;
     }
 }
@@ -828,7 +829,7 @@ unsafe fn emit_lba0_info(s: &NvmeState) {
     pos += prefix.len();
     for i in 0..4 {
         let n = ((sig >> (12 - i * 4)) & 0xF) as u8;
-        *p.add(pos) = if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+        *p.add(pos) = hex::digit(n);
         pos += 1;
     }
 
@@ -839,8 +840,8 @@ unsafe fn emit_lba0_info(s: &NvmeState) {
         let b = *buf.add(i);
         let hi = b >> 4;
         let lo = b & 0x0F;
-        *p.add(pos) = if hi < 10 { b'0' + hi } else { b'a' + (hi - 10) };
-        *p.add(pos + 1) = if lo < 10 { b'0' + lo } else { b'a' + (lo - 10) };
+        *p.add(pos) = hex::digit(hi);
+        *p.add(pos + 1) = hex::digit(lo);
         pos += 2;
     }
 
@@ -865,11 +866,7 @@ unsafe fn emit_identify_info(s: &NvmeState) {
     let mut pos = prefix.len();
     for i in 0..4 {
         let nibble = ((vid >> (12 - i * 4)) & 0xF) as u8;
-        *p.add(pos) = if nibble < 10 {
-            b'0' + nibble
-        } else {
-            b'a' + (nibble - 10)
-        };
+        *p.add(pos) = hex::digit(nibble);
         pos += 1;
     }
     let mn_tag = b" MN='";
@@ -967,7 +964,7 @@ unsafe fn zero_page(phys: u64) {
 /// The driver hands a selector string (board alias like `m2_primary`,
 /// or `@class=nvme`) to the kernel, which returns a handle carrying
 /// the device context. If the PCIe link hasn't trained yet the bind
-/// returns a negative errno; we stay in this state and nudge the
+/// returns a negative answer; we stay in this state and nudge the
 /// kernel to re-enumerate on a wall-clock cadence until the card
 /// appears.
 unsafe fn step_bind(s: &mut NvmeState) -> StepReturn {
@@ -1027,8 +1024,8 @@ unsafe fn step_reset(s: &mut NvmeState) -> StepReturn {
             s.mpsmin = ((s.cap >> 48) & 0xF) as u8;
             let _vs = reg_r32(s, REG_VS);
             let cc = reg_r32(s, REG_CC);
-            // Clear EN + SHN. Baseline notes Linux may leave SHN=01
-            // after unbind; this converges fresh-power-on and
+            // Clear EN + SHN. Baseline notes another OS's driver may leave
+            // SHN=01 after unbind; this converges fresh-power-on and
             // fresh-unbind to the same post-state.
             reg_w32(s, REG_CC, cc & !(CC_EN | CC_SHN_MASK));
             s.wait_start_ms = now_ms(s);
@@ -1235,13 +1232,15 @@ unsafe fn step_identify_namespace(s: &mut NvmeState) -> StepReturn {
             }
             submit_admin_cmd(
                 s,
-                OPC_IDENTIFY,
-                CID_IDENTIFY_NS,
-                s.namespace,
-                s.identify_ns_buf | s.dma_offset,
-                0x00,
-                0,
-                0,
+                AdminCmd {
+                    opcode: OPC_IDENTIFY,
+                    cid: CID_IDENTIFY_NS,
+                    nsid: s.namespace,
+                    prp1_pci: s.identify_ns_buf | s.dma_offset,
+                    cdw10: 0x00,
+                    cdw11: 0,
+                    cdw12: 0,
+                },
             );
             s.substate = 1;
             StepReturn::Continue
@@ -1325,13 +1324,15 @@ unsafe fn step_create_io_cq(s: &mut NvmeState) -> StepReturn {
             let cid = CID_CREATE_IO_CQ + (s.bringup_qidx as u16) * 0x10;
             submit_admin_cmd(
                 s,
-                OPC_CREATE_CQ,
-                cid,
-                0,
-                cq_phys | s.dma_offset,
-                cdw10,
-                cdw11,
-                0,
+                AdminCmd {
+                    opcode: OPC_CREATE_CQ,
+                    cid,
+                    nsid: 0,
+                    prp1_pci: cq_phys | s.dma_offset,
+                    cdw10,
+                    cdw11,
+                    cdw12: 0,
+                },
             );
             s.substate = 1;
             StepReturn::Continue
@@ -1380,13 +1381,15 @@ unsafe fn step_create_io_sq(s: &mut NvmeState) -> StepReturn {
             let cid = CID_CREATE_IO_SQ + (s.bringup_qidx as u16) * 0x10;
             submit_admin_cmd(
                 s,
-                OPC_CREATE_SQ,
-                cid,
-                0,
-                sq_phys | s.dma_offset,
-                cdw10,
-                cdw11,
-                0,
+                AdminCmd {
+                    opcode: OPC_CREATE_SQ,
+                    cid,
+                    nsid: 0,
+                    prp1_pci: sq_phys | s.dma_offset,
+                    cdw10,
+                    cdw11,
+                    cdw12: 0,
+                },
             );
             s.substate = 1;
             StepReturn::Continue
@@ -1520,13 +1523,9 @@ pub fn clamp_nlb(nlb: u16) -> u16 {
 }
 
 /// Driver-facing limits, CID-encoding helpers, and the DMA slot
-/// addressing function — exposed *only* under `feature = "host-test"`
-/// for the harness at `tests/harness/tests/nvme_driver.rs`. The
-/// bare-metal cdylib build never enables this feature, so no
-/// host-test surface lands in the shipped module. (The harness
-/// itself is intentionally untracked — `tests/` is gitignored —
-/// so this gate keeps the staged source free of pub items whose
-/// only consumer would not be in the commit.)
+/// addressing function, public only in a host build (`feature =
+/// "host-test"`). The bare-metal build never enables the feature, so
+/// none of this surface lands in the shipped module.
 #[cfg(feature = "host-test")]
 pub mod limits {
     pub use super::{
@@ -1544,8 +1543,8 @@ pub mod limits {
     };
 }
 
-/// A READY driver instance over caller-supplied queue memory, for the
-/// harness's controller model: the state is built the way bring-up leaves it
+/// A READY driver instance over caller-supplied queue memory, for a host
+/// controller model: the state is built the way bring-up leaves it
 /// (one I/O queue pair live, namespace 1) and the request paths are entered
 /// through the same functions the kernel calls.
 #[cfg(feature = "host-test")]
@@ -1566,23 +1565,34 @@ pub mod sim {
         core::mem::size_of::<NvmeState>()
     }
 
+    /// The controller the driver finds at bring-up: where its registers
+    /// and its one I/O queue pair live, and the namespace it serves.
+    #[derive(Clone, Copy)]
+    pub struct Controller {
+        pub bar0: u64,
+        pub io_sq: u64,
+        pub io_cq: u64,
+        /// Namespace size in blocks.
+        pub ns_blocks: u64,
+        /// log2 of the block size.
+        pub lbads: u8,
+        /// The controller has a volatile write cache to flush.
+        pub needs_flush: bool,
+    }
+
     /// # Safety
-    /// `state` must be writable for `state_size()` bytes; `bar0`, `io_sq`
-    /// and `io_cq` must address memory the controller model owns.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "host-test entry that mirrors the controller state the driver reads at bring-up, one argument per field"
-    )]
-    pub unsafe fn init(
-        state: *mut u8,
-        syscalls: *const c_void,
-        bar0: u64,
-        io_sq: u64,
-        io_cq: u64,
-        ns_blocks: u64,
-        lbads: u8,
-        needs_flush: bool,
-    ) {
+    /// `state` must be writable for `state_size()` bytes; `ctrl.bar0`,
+    /// `ctrl.io_sq` and `ctrl.io_cq` must address memory the controller
+    /// model owns.
+    pub unsafe fn init(state: *mut u8, syscalls: *const c_void, ctrl: &Controller) {
+        let Controller {
+            bar0,
+            io_sq,
+            io_cq,
+            ns_blocks,
+            lbads,
+            needs_flush,
+        } = *ctrl;
         core::ptr::write_bytes(state, 0, core::mem::size_of::<NvmeState>());
         let s = &mut *(state as *mut NvmeState);
         s.syscalls = syscalls as *const SyscallTable;
@@ -1599,7 +1609,7 @@ pub mod sim {
         s.ns_lbads = lbads;
         s.needs_flush = needs_flush;
         s.inflight_cap = MAX_INFLIGHT as u8;
-        s.msix_vec_fd = -1;
+        s.msix_vec_handle = -1;
         // The controller model decodes PRPs against the Pi 5's window, the
         // parameter's default.
         s.dma_offset = DMA_WINDOW;
@@ -1630,8 +1640,8 @@ pub mod sim {
         true
     }
 
-    /// One poll of the stream read's completion: 0 done, 1 pending, -1
-    /// timeout, -2 failed.
+    /// One poll of the stream read's completion: 0 done, 1 pending,
+    /// `TIMED_OUT` timed out, `IO_FAILED` failed.
     ///
     /// # Safety
     /// `state` was initialised by [`init`].
@@ -1640,8 +1650,8 @@ pub mod sim {
         match poll_io_cqe(s, CID_READ_LBA0) {
             CqeResult::Ok => 0,
             CqeResult::Pending => 1,
-            CqeResult::Timeout => -1,
-            CqeResult::Failed => -2,
+            CqeResult::Timeout => abi::answer::TIMED_OUT,
+            CqeResult::Failed => abi::answer::IO_FAILED,
         }
     }
 
@@ -2018,17 +2028,17 @@ unsafe fn poll_io_cqe(s: &mut NvmeState, expected_cid: u16) -> CqeResult {
 
 /// Harvest every ready write-pipeline CQE. Thin wrapper around
 /// [`poll_io_cqe(s, CID_NONE)`] that converts its result into the
-/// integer status the pump expects (0 on drain, -1 on fault).
+/// integer status the pump expects (0 on drain, a negative answer on fault).
 unsafe fn harvest_write_cqes(s: &mut NvmeState) -> i32 {
     match poll_io_cqe(s, CID_NONE) {
         CqeResult::Ok | CqeResult::Pending => 0,
         CqeResult::Failed => {
             fault(s, 32, b"[nvme] req write failed\0");
-            -1
+            abi::answer::IO_FAILED
         }
         CqeResult::Timeout => {
             fault(s, 31, b"[nvme] req write CQE timeout\0");
-            -1
+            abi::answer::TIMED_OUT
         }
     }
 }
@@ -2286,7 +2296,7 @@ unsafe fn walk_pcie_caps(s: &mut NvmeState) {
         // Two-hex format for the id.
         for i in 0..2 {
             let n = (id >> (4 - i * 4)) & 0xF;
-            *p.add(pos) = if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+            *p.add(pos) = hex::digit(n);
             pos += 1;
         }
         let at = b" @0x";
@@ -2294,11 +2304,7 @@ unsafe fn walk_pcie_caps(s: &mut NvmeState) {
         pos += at.len();
         for i in 0..4 {
             let n = (ptr >> (12 - i * 4)) & 0xF;
-            *p.add(pos) = if n < 10 {
-                b'0' + n as u8
-            } else {
-                b'a' + (n as u8 - 10)
-            };
+            *p.add(pos) = hex::digit(n as u8);
             pos += 1;
         }
 
@@ -2351,7 +2357,7 @@ unsafe fn walk_pcie_caps(s: &mut NvmeState) {
             pos += 1;
             for i in 0..8 {
                 let n = ((tbl_off >> (28 - i * 4)) & 0xF) as u8;
-                *p.add(pos) = if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+                *p.add(pos) = hex::digit(n);
                 pos += 1;
             }
 
@@ -2368,7 +2374,7 @@ unsafe fn walk_pcie_caps(s: &mut NvmeState) {
             pos += 1;
             for i in 0..8 {
                 let n = ((pba_off >> (28 - i * 4)) & 0xF) as u8;
-                *p.add(pos) = if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+                *p.add(pos) = hex::digit(n);
                 pos += 1;
             }
         }
@@ -2422,7 +2428,7 @@ unsafe fn enable_msix(s: &mut NvmeState) -> bool {
             return false;
         }
     };
-    s.msix_vec_fd = vfd;
+    s.msix_vec_handle = vfd;
     s.msix_vector = vec;
 
     // MSI-X Table Offset + BIR live in the dword at cap+4: low 3 bits
@@ -2506,8 +2512,8 @@ unsafe fn step_ready(s: &mut NvmeState) -> StepReturn {
     // Take any MSI-X ring the brcmstb mux raised. The CQ is still polled
     // below; the ring is a "CQE may be ready" hint for future event-driven
     // paths.
-    if s.msix_enabled != 0 && s.msix_vec_fd >= 0 {
-        let _ = dev_fd_poll(&*s.syscalls, s.msix_vec_fd, POLL_IN);
+    if s.msix_enabled != 0 && s.msix_vec_handle >= 0 {
+        let _ = dev_handle_poll(&*s.syscalls, s.msix_vec_handle, POLL_IN);
     }
     // Service incoming write requests on every tick. poll_io_cqe is
     // CID-aware (reads ask for CID_READ_LBA0, writes use the
@@ -2599,7 +2605,7 @@ unsafe fn step_ready(s: &mut NvmeState) -> StepReturn {
             let src = (s.read_buf as *const u8).add(s.write_offset as usize);
             let n = (sys.channel_write)(s.blk_out, src, remaining as usize);
             if n < 0 {
-                if n == E_AGAIN {
+                if n == answer::RETRY {
                     return StepReturn::Continue;
                 }
                 return fault(s, 26, b"[nvme] blocks channel write err\0");
@@ -2691,7 +2697,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() || arg.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut NvmeState);
     let arg = core::slice::from_raw_parts_mut(arg, arg_len);
@@ -2701,7 +2707,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
         return blocks_op(s, handle, op, arg, data, data_len);
     }
     if !io_claim(s, IO_PROVIDER) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let rc = blocks_op(
         &mut *(state as *mut NvmeState),
@@ -2728,17 +2734,17 @@ unsafe fn blocks_op(
     match op {
         SB::DESCRIBE => {
             let Some(c) = v1_caps_of(s) else {
-                return E_AGAIN;
+                return answer::RETRY;
             };
             if c.encode(arg) {
                 0
             } else {
-                E_INVAL
+                answer::INVALID
             }
         }
         SB::SUBMIT => {
             let Some(r) = Req::decode(arg) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             v1_submit(s, handle, &r)
         }
@@ -2746,10 +2752,10 @@ unsafe fn blocks_op(
         SB::EXEC => v1_exec(s, arg, data, data_len),
         SB::READ_STREAM => {
             let Some(r) = Req::decode_stream(arg) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             if (1u32 << s.ns_lbads) != BLOCK_SIZE {
-                return E_INVAL;
+                return answer::INVALID;
             }
             s.pending_batch_lba = r.lba;
             s.pending_batch_nlb = clamp_nlb(r.nblocks.min(u32::from(MAX_NLB)) as u16);
@@ -2757,7 +2763,7 @@ unsafe fn blocks_op(
             s.stream_restart = 1;
             0
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -2782,8 +2788,8 @@ use abi::fence::Fence;
 /// a durability fence — and the depth reported here is shared by all of
 /// them. At eight a fence's flush and one data run could leave a directory
 /// walk a single read at a time. Each slot owns one 4 KiB DMA page, and queue
-/// 0's worst case stays under `IO_Q_ENTRIES` (see the harness's
-/// `v1_queue_zero_cannot_overflow`).
+/// 0's worst case stays under `IO_Q_ENTRIES`: at most `V1_SLOTS` data
+/// commands and `V1_FLUSH_SLOTS` Flushes are outstanding on it at once.
 pub const V1_SLOTS: usize = 16;
 /// CIDs of v1 requests: `CID_V1_BASE + slot`.
 pub const CID_V1_BASE: u16 = 0x0500;
@@ -2810,7 +2816,7 @@ const V1_DONE: u8 = 2;
 /// An `EXEC` gave up waiting; the slot frees itself when its CQE lands.
 const V1_ABANDONED: u8 = 3;
 /// An `F_PREFLUSH` request parked behind its Flush (preflush slot `pf`). It
-/// is put on the queue when that Flush retires, or completes `EIO` when the
+/// is put on the queue when that Flush retires, or completes `IO_FAILED` when the
 /// Flush fails. Nothing waits for it: whichever CQE loop retires the Flush
 /// issues it.
 const V1_PARKED: u8 = 4;
@@ -2966,7 +2972,7 @@ unsafe fn retire_v1_cqe(s: &mut NvmeState, cid: u16, sc: u16) {
     match slot.state {
         V1_ABANDONED => slot.state = V1_FREE,
         V1_INFLIGHT => {
-            slot.status = if sc == 0 { 0 } else { E_IO };
+            slot.status = if sc == 0 { 0 } else { answer::IO_FAILED };
             slot.state = V1_DONE;
         }
         _ => s.stale_cqes = s.stale_cqes.wrapping_add(1),
@@ -3060,7 +3066,7 @@ fn v1_flush_slot(s: &NvmeState) -> Option<usize> {
 
 /// The requests parked behind preflush slot `pf`, now that its Flush has
 /// retired: each goes on the queue when the Flush succeeded, or completes
-/// `EIO` when it failed — a write whose preflush failed must not run, or the
+/// `IO_FAILED` when it failed — a write whose preflush failed must not run, or the
 /// barrier it asked for would silently be absent.
 unsafe fn v1_release_parked(s: &mut NvmeState, pf: usize, ok: bool) {
     let mut i = 0usize;
@@ -3069,7 +3075,7 @@ unsafe fn v1_release_parked(s: &mut NvmeState, pf: usize, ok: bool) {
             if ok {
                 v1_issue(s, i);
             } else {
-                s.v1[i].status = E_IO;
+                s.v1[i].status = answer::IO_FAILED;
                 s.v1[i].state = V1_DONE;
             }
         }
@@ -3111,14 +3117,14 @@ unsafe fn v1_submit(s: &mut NvmeState, handle: i32, r: &Req) -> i32 {
 }
 
 /// Queue `r` into a free slot, a write's bytes taken from `wbuf`. Returns
-/// the slot, or a negative errno: `EAGAIN` when every slot is busy,
-/// `EINVAL` for a request this source cannot serve.
+/// the slot, or a negative answer: `RETRY` when every slot is busy,
+/// `INVALID` for a request this source cannot serve.
 unsafe fn v1_start(s: &mut NvmeState, r: &Req, wbuf: *const u8) -> Result<usize, i32> {
     let Some(caps) = v1_caps_of(s) else {
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     };
     if !caps.admits(r) {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let mut idx = V1_SLOTS;
     for i in 0..V1_SLOTS {
@@ -3129,7 +3135,7 @@ unsafe fn v1_start(s: &mut NvmeState, r: &Req, wbuf: *const u8) -> Result<usize,
     }
     if idx == V1_SLOTS {
         v1_harvest(s);
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     }
     // Pages are allocated in `step_ready`, in this module's own context: a
     // request runs in its consumer's dispatch, whose permissions may not
@@ -3137,7 +3143,7 @@ unsafe fn v1_start(s: &mut NvmeState, r: &Req, wbuf: *const u8) -> Result<usize,
     // refused request leaves no Flush behind it.
     let dma = s.v1[idx].dma;
     if dma == 0 && r.op != blk::op::FLUSH {
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     }
     // `F_PREFLUSH` takes a preflush slot of its own: every Flush runs under
     // a CID no outstanding command carries. A request whose Flush cannot be
@@ -3151,7 +3157,7 @@ unsafe fn v1_start(s: &mut NvmeState, r: &Req, wbuf: *const u8) -> Result<usize,
             slot = v1_flush_slot(s);
         }
         let Some(i) = slot else {
-            return Err(E_AGAIN);
+            return Err(answer::RETRY);
         };
         pf = i;
     }
@@ -3278,7 +3284,7 @@ unsafe fn v1_finish(s: &mut NvmeState, idx: usize, rbuf: *mut u8) -> Cpl {
 /// under one borrow, given back before the completion is written.
 unsafe fn v1_reap(s: &mut NvmeState, handle: i32, arg: &mut [u8]) -> i32 {
     if arg.len() < blk::cpl::LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     v1_harvest(s);
     for i in 0..V1_SLOTS {
@@ -3321,10 +3327,10 @@ unsafe fn v1_reap(s: &mut NvmeState, handle: i32, arg: &mut [u8]) -> i32 {
 /// completion after it. Returns the completion's status.
 unsafe fn v1_exec(s: &mut NvmeState, arg: &mut [u8], data: *mut u8, data_len: usize) -> i32 {
     if arg.len() < blk::exec::ARG_LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let Some(r) = Req::decode(arg) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let want = if r.has_buffer() {
         r.buf_len as usize
@@ -3332,7 +3338,7 @@ unsafe fn v1_exec(s: &mut NvmeState, arg: &mut [u8], data: *mut u8, data_len: us
         0
     };
     if data_len != want || (want != 0 && data.is_null()) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let idx = match v1_start(s, &r, data) {
         Ok(i) => i,
@@ -3356,7 +3362,7 @@ unsafe fn v1_exec(s: &mut NvmeState, arg: &mut [u8], data: *mut u8, data_len: us
                 // with the slot until the CQE lands.
                 s.v1[idx].state = V1_ABANDONED;
             }
-            return E_AGAIN;
+            return answer::RETRY;
         }
     }
     let c = v1_finish(s, idx, data);
@@ -3395,10 +3401,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<NvmeState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut NvmeState);
@@ -3453,7 +3459,7 @@ pub unsafe extern "C" fn module_new(
             s.io_q_count = 1;
         }
         // `-1` = no vector yet; `enable_msix` allocates on first need.
-        s.msix_vec_fd = -1;
+        s.msix_vec_handle = -1;
 
         let now = dev_millis(&*s.syscalls);
         s.last_rescan_ms = now;

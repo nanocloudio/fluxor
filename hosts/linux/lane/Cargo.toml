@@ -22,12 +22,12 @@ name = "fluxor-lane-loopback"
 path = "src/bin/loopback.rs"
 
 [dependencies]
-# The ABI surface digest a HELLO carries, errno values, and the contracts a
+# The ABI surface digest a HELLO carries, answer values, and the contracts a
 # lane serves (`key_custody`'s record sizes and content types).
 fluxor-abi = { path = "../../../crates/fluxor-abi" }
 # The channel-table vocabulary both ends state, and a provider's argument
 # words.
-fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
 # SHA-256 of a call's arg, the key a resumed call is matched on.
 fluxor-sdk = { path = "../../../crates/fluxor-sdk" }
 libc = "0.2.186"
@@ -37,6 +37,9 @@ log = { version = "0.4.29", optional = true }
 
 [features]
 log = ["dep:log"]
+# An in-process spawner whose records a test rig states itself
+# (`spawner::local`); never enabled by a runtime.
+local-spawner = []
 
 [lints]
 workspace = true

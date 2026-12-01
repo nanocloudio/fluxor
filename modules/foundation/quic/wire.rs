@@ -13,10 +13,6 @@
 /// (RFC 9000 §17.1 + Appendix A.2). Always returns 4 — the longest
 /// form — since loss recovery here is conservative and the extra
 /// bytes don't matter at our throughput.
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 pub fn pick_pn_len(_next: u64, _largest_acked: u64) -> usize {
     4
 }
@@ -279,6 +275,17 @@ pub unsafe fn build_version_negotiation(dcid: &[u8], scid: &[u8], out: &mut [u8]
     p
 }
 
+/// How one outgoing packet is protected (RFC 9001 §5): its level's AEAD
+/// keys and header-protection key, and its packet number with the length
+/// it is encoded in.
+#[derive(Clone, Copy)]
+pub struct PacketProtection<'a> {
+    pub keys: &'a QuicKeys,
+    pub hp: &'a Aes128Hp,
+    pub pn: u64,
+    pub pn_len: usize,
+}
+
 /// Build + protect an Initial packet. `crypto_frame_payload` is a
 /// pre-built sequence of frames (CRYPTO + PADDING etc.). Returns
 /// total bytes written into `out`, or 0 on overflow.
@@ -286,75 +293,32 @@ pub unsafe fn build_version_negotiation(dcid: &[u8], scid: &[u8], out: &mut [u8]
 /// # Safety
 /// No obligation beyond the signature: the shared long-header builder
 /// writes only inside the `total_len <= out.len()` bound it checks first.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "arguments are the RFC 9000 packet-header fields in wire order; a params struct would rename the spec's own vocabulary"
-)]
 pub unsafe fn build_initial_packet(
-    keys: &QuicKeys,
-    hp: &Aes128Hp,
-    pn: u64,
-    pn_len: usize,
+    prot: &PacketProtection<'_>,
     dcid: &[u8],
     scid: &[u8],
     token: &[u8],
     payload: &[u8],
     out: &mut [u8],
 ) -> usize {
-    build_long_packet(
-        keys,
-        hp,
-        pn,
-        pn_len,
-        PKT_INITIAL,
-        dcid,
-        scid,
-        Some(token),
-        payload,
-        out,
-    )
+    build_long_packet(prot, PKT_INITIAL, dcid, scid, Some(token), payload, out)
 }
 
 /// # Safety
 /// No obligation beyond the signature: the shared long-header builder
 /// writes only inside the `total_len <= out.len()` bound it checks first.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "arguments are the RFC 9000 packet-header fields in wire order; a params struct would rename the spec's own vocabulary"
-)]
 pub unsafe fn build_handshake_packet(
-    keys: &QuicKeys,
-    hp: &Aes128Hp,
-    pn: u64,
-    pn_len: usize,
+    prot: &PacketProtection<'_>,
     dcid: &[u8],
     scid: &[u8],
     payload: &[u8],
     out: &mut [u8],
 ) -> usize {
-    build_long_packet(
-        keys,
-        hp,
-        pn,
-        pn_len,
-        PKT_HANDSHAKE,
-        dcid,
-        scid,
-        None,
-        payload,
-        out,
-    )
+    build_long_packet(prot, PKT_HANDSHAKE, dcid, scid, None, payload, out)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "arguments are the RFC 9000 packet-header fields in wire order; a params struct would rename the spec's own vocabulary"
-)]
 unsafe fn build_long_packet(
-    keys: &QuicKeys,
-    hp: &Aes128Hp,
-    pn: u64,
-    pn_len: usize,
+    prot: &PacketProtection<'_>,
     pkt_type: u8,
     dcid: &[u8],
     scid: &[u8],
@@ -362,6 +326,12 @@ unsafe fn build_long_packet(
     payload: &[u8],
     out: &mut [u8],
 ) -> usize {
+    let PacketProtection {
+        keys,
+        hp,
+        pn,
+        pn_len,
+    } = *prot;
     let aead_len = pn_len + payload.len() + 16;
     let token_len = token.map(|t| t.len()).unwrap_or(0);
 
@@ -617,20 +587,19 @@ pub unsafe fn parse_long_packet(
 /// # Safety
 /// No obligation beyond the signature: the raw copies are bounded by the
 /// overflow check against `out` made first.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "arguments are the RFC 9000 packet-header fields in wire order; a params struct would rename the spec's own vocabulary"
-)]
 pub unsafe fn build_one_rtt_packet(
-    keys: &QuicKeys,
-    hp: &Aes128Hp,
-    pn: u64,
-    pn_len: usize,
+    prot: &PacketProtection<'_>,
     key_phase: u8,
     dcid: &[u8],
     payload: &[u8],
     out: &mut [u8],
 ) -> usize {
+    let PacketProtection {
+        keys,
+        hp,
+        pn,
+        pn_len,
+    } = *prot;
     let total = 1 + dcid.len() + pn_len + payload.len() + 16;
     if out.len() < total {
         return 0;

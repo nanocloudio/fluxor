@@ -233,7 +233,7 @@ impl In {
 
 impl Handler for In {
     fn call(&mut self, _call: &Call<'_>, _out: &mut [u8]) -> (i32, usize) {
-        (fluxor_abi::errno::ENOSYS, 0)
+        (fluxor_abi::answer::UNKNOWN_OP, 0)
     }
 
     fn wake(&self) -> Wake {
@@ -448,7 +448,7 @@ impl Out {
 
 impl Handler for Out {
     fn call(&mut self, _call: &Call<'_>, _out: &mut [u8]) -> (i32, usize) {
-        (fluxor_abi::errno::ENOSYS, 0)
+        (fluxor_abi::answer::UNKNOWN_OP, 0)
     }
 
     fn takes(&self, i: usize) -> bool {
@@ -545,7 +545,7 @@ fn main() {
         requires: 0,
         wants: wants::ENDS,
     };
-    let mut lane = match Provider::connect(&id, fluxor_host_lane::ABI_SURFACE_DIGEST) {
+    let mut lane = match Provider::connect(&id) {
         Ok(l) => l,
         Err(e) => {
             fluxor_host_lane::error!("{e}");

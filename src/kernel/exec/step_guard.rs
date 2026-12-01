@@ -695,7 +695,6 @@ struct FaultRing {
     records: UnsafeCell<[FaultRecord; FAULT_RING_CAP]>,
     head: AtomicU16,
     tail: AtomicU16,
-    dropped: AtomicU16,
 }
 
 // SAFETY: The actual push always happens in thread mode from the scheduler
@@ -716,7 +715,6 @@ static FAULT_RING: FaultRing = FaultRing {
     ),
     head: AtomicU16::new(0),
     tail: AtomicU16::new(0),
-    dropped: AtomicU16::new(0),
 };
 
 /// Event handle to signal on fault (set by FAULT_MONITOR_SUBSCRIBE syscall).
@@ -754,7 +752,6 @@ pub fn push_fault(rec: FaultRecord) {
         FAULT_RING
             .tail
             .store(tail.wrapping_add(1), Ordering::Release);
-        FAULT_RING.dropped.fetch_add(1, Ordering::Relaxed);
     }
     // SAFETY: `head % FAULT_RING_CAP` is in-bounds for the records array.
     // The write happens-before the `head.store(Release)` below, which is
@@ -792,9 +789,4 @@ pub fn pop_fault(out: &mut FaultRecord) -> i32 {
         .tail
         .store(tail.wrapping_add(1), Ordering::Release);
     1
-}
-
-/// Return the dropped-record count (records overwritten because ring was full).
-pub fn dropped_count() -> u16 {
-    FAULT_RING.dropped.load(Ordering::Relaxed)
 }

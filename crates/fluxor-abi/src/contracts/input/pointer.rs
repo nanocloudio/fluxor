@@ -36,6 +36,8 @@
 // into further records, never clamped.
 
 /// Total event size in bytes. Fixed-width for stride reads.
+use crate::wire::le;
+
 pub const EVENT_SIZE: usize = 16;
 
 /// Byte offsets of the record's fields.
@@ -124,10 +126,6 @@ pub struct Event {
     pub dy: i16,
 }
 
-const fn i16_at(b: &[u8; EVENT_SIZE], at: usize) -> i16 {
-    i16::from_le_bytes([b[at], b[at + 1]])
-}
-
 /// Whether `event`'s wheel fields are ones this contract admits: a known
 /// unit on a wheel record, and none of them set on any other kind.
 const fn wheel_fields_valid(event: &Event) -> bool {
@@ -152,10 +150,10 @@ pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Event> {
         modifiers: b[OFF_MODIFIERS],
         wheel_unit: b[OFF_WHEEL_UNIT],
         pressure: u16::from_le_bytes([b[OFF_PRESSURE], b[OFF_PRESSURE + 1]]),
-        x: i16_at(b, OFF_X),
-        y: i16_at(b, OFF_Y),
-        dx: i16_at(b, OFF_DX),
-        dy: i16_at(b, OFF_DY),
+        x: le::read_i16(b, OFF_X),
+        y: le::read_i16(b, OFF_Y),
+        dx: le::read_i16(b, OFF_DX),
+        dy: le::read_i16(b, OFF_DY),
     };
     if wheel_fields_valid(&event) {
         Some(event)

@@ -201,10 +201,6 @@ macro_rules! catalog_source {
 
 /// The name of the source artifact Fluxor publishes its `stacks/` and
 /// `targets/` as.
-#[allow(
-    dead_code,
-    reason = "read by the library's store modules; the binary compiles this file without them"
-)]
 pub const CATALOG_SOURCE: &str = catalog_source!();
 
 /// The environment variable `name`, as project and install discovery read it.
@@ -217,7 +213,7 @@ pub fn current_dir() -> std::io::Result<PathBuf> {
     discovery_env::current_dir()
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 mod discovery_env {
     pub(super) fn var(name: &str) -> Option<std::ffi::OsString> {
         std::env::var_os(name)
@@ -228,10 +224,10 @@ mod discovery_env {
     }
 }
 
-/// Under test, the thread holding `tests::ENV_LOCK` sees the environment and
-/// working directory as it sets them; every other thread sees them as they
-/// were when the lock was taken.
-#[cfg(test)]
+/// Under test, the thread holding `test_env::ENV_LOCK` sees the environment
+/// and working directory as it sets them; every other thread sees them as
+/// they were when the lock was taken.
+#[cfg(any(test, feature = "test-support"))]
 mod discovery_env {
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
@@ -303,10 +299,6 @@ fn has_install_markers(path: &Path) -> bool {
 /// `Path::new("stacks/audio.toml")`. Absolute paths are returned
 /// as-is when they exist (defensive — callers should pass relative
 /// paths, but absolutes pass through cleanly when they happen).
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)] // exercised by inline tests; reserved for future callers (e.g. inspect).
 pub fn find_resource(relative: &Path) -> Option<PathBuf> {
     if relative.is_absolute() {
         return relative.is_file().then(|| relative.to_path_buf());
@@ -367,14 +359,65 @@ pub fn root() -> PathBuf {
     discover().path
 }
 
-/// The host runtime a project runs Linux graphs with: the `fluxor-linux`
-/// `make build` builds, and `fluxor sync` installs, for this host's triple.
-pub fn linux_runtime(project_root: &Path) -> PathBuf {
-    project_root.join(format!(
-        "target/{}-unknown-linux-gnu/release/fluxor-linux",
-        std::env::consts::ARCH
-    ))
+/// The runtime a project runs a process host's graphs with: the target's
+/// `[build] runtime_bin` that `make build` builds, and `fluxor sync`
+/// installs, at `target/<rust_target>/release/<runtime_bin>`.
+pub fn process_runtime(
+    project_root: &Path,
+    target: &crate::target::TargetDescriptor,
+) -> crate::error::Result<PathBuf> {
+    target.runtime_path(project_root)
 }
+
+/// The runtime of the build host (`crate::target::build_host`): what a run
+/// on this machine spawns where no graph names its target (a package
+/// launch, an asset build).
+pub fn build_host_runtime(project_root: &Path) -> crate::error::Result<PathBuf> {
+    let host = crate::target::build_host()?;
+    let (Some(triple), Some(bin)) = (
+        host.str("build", "rust_target"),
+        host.str("build", "runtime_bin"),
+    ) else {
+        return Err(crate::error::Error::Config(format!(
+            "process host '{}' declares no `[build] rust_target` and `runtime_bin`",
+            host.name
+        )));
+    };
+    Ok(project_root
+        .join("target")
+        .join(triple)
+        .join("release")
+        .join(bin))
+}
+
+/// `[build] target` of the project's `fluxor.toml`: the target a graph with
+/// no `target:` of its own builds for. `None` when the project declares none.
+pub fn default_target(project_root: &Path) -> Result<Option<String>, String> {
+    Ok(read_fluxor_toml(project_root)?
+        .and_then(|t| t.build)
+        .and_then(|b| b.target))
+}
+
+/// The target a graph builds for: its own `target:`, else the project's
+/// `[build] target`. With neither the build is refused, naming both places.
+pub fn graph_target(declared: Option<&str>, project_root: &Path) -> crate::error::Result<String> {
+    if let Some(t) = declared {
+        return Ok(t.to_string());
+    }
+    match default_target(project_root).map_err(crate::error::Error::Config)? {
+        Some(t) => Ok(t),
+        None => Err(crate::error::Error::Config(format!(
+            "{NO_TARGET}: give the graph a `target:`, or set the project default `[build] \
+             target` in {}",
+            project_root.join("fluxor.toml").display()
+        ))),
+    }
+}
+
+/// The start of the refusal for a graph that names no target where the
+/// project sets no default.
+pub const NO_TARGET: &str = "no target: the graph names no `target:` and the project's \
+                             fluxor.toml sets no `[build] target`";
 
 /// Resolve the project root for a command driven by a config file at
 /// `config_path` (e.g. `fluxor run <config>`). Resolution order:
@@ -425,10 +468,6 @@ pub struct ProjectIdentity {
     /// upstream into the consumer's `target/` tree don't get
     /// misclassified as owned and re-published under the consumer's
     /// namespace. Empty when omitted.
-    #[allow(
-        dead_code,
-        reason = "read by the lib-context store flow; this file dual-compiles into the bin, whose paths only read `name`"
-    )]
     pub runtimes: Vec<String>,
 }
 
@@ -453,10 +492,6 @@ pub fn project_identity(project_root: &Path) -> Result<Option<ProjectIdentity>, 
 /// a bare version string (`fluxor = "1.0"`) or a table
 /// (`fluxor = { version = "1.0", path = "../fluxor" }`).
 #[derive(Debug, Clone)]
-#[allow(
-    dead_code,
-    reason = "`optional` field is consumed by callers that handle feature-gating; the surface stays exposed"
-)]
 pub struct DepSpec {
     /// Upstream project name.
     pub name: String,
@@ -513,6 +548,16 @@ struct FluxorTomlParse {
     dependencies: Option<std::collections::BTreeMap<String, DepValue>>,
     #[serde(default)]
     uses: Option<UsesSection>,
+    #[serde(default)]
+    build: Option<BuildSection>,
+}
+
+/// `[build]`: what a build takes from the project where a graph says nothing.
+#[derive(serde::Deserialize)]
+struct BuildSection {
+    /// The target a graph with no `target:` builds for.
+    #[serde(default)]
+    target: Option<String>,
 }
 
 /// `[uses]`: what this project runs by name that no graph it builds names.
@@ -529,10 +574,6 @@ struct UsesSection {
 /// (`fluxor run <name>`, `fluxor install <name>`) from scripts, which no
 /// graph names. Each is a reference `fluxor update` pins from the
 /// dependency that publishes it. Empty when absent.
-#[allow(
-    dead_code,
-    reason = "read by the lib-context store flow; this file dual-compiles into the bin"
-)]
 pub fn used_packages(project_root: &Path) -> Result<Vec<String>, String> {
     Ok(read_fluxor_toml(project_root)?
         .and_then(|f| f.uses)
@@ -546,10 +587,6 @@ pub fn used_packages(project_root: &Path) -> Result<Vec<String>, String> {
 /// `fluxor update` pins (other than the project's own packaged stacks);
 /// a malformed name or value is refused here, naming the line. Empty when
 /// absent.
-#[allow(
-    dead_code,
-    reason = "read by the lib-context store flow; this file dual-compiles into the bin"
-)]
 pub fn bound_stacks(
     project_root: &Path,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
@@ -767,29 +804,23 @@ fn marker_at(path: &Path) -> Option<DiscoverySource> {
     None
 }
 
-#[cfg(test)]
-#[allow(
-    clippy::undocumented_unsafe_blocks,
-    reason = "test scaffolding wraps std::env::{set_var, remove_var} which became `unsafe fn` in Rust 2024; safety is identical at every call site — the tests serialise on the module-level `lock()` mutex, so racing env-mutation across threads is structurally precluded"
-)]
-pub(crate) mod tests {
-    use super::*;
-    use std::fs;
-
+/// The tests' hold on the process environment and working directory.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_env {
     /// The one lock every test that changes the process environment or
     /// working directory holds while it does. Env-var mutations and
     /// `set_current_dir` are process-global; while a test holds the lock,
-    /// every other test thread reads them, through [`env_var`] and
-    /// [`current_dir`], as they were when the lock was taken.
-    pub(crate) struct EnvLock(std::sync::Mutex<()>);
+    /// every other test thread reads them, through [`super::env_var`] and
+    /// [`super::current_dir`], as they were when the lock was taken.
+    pub struct EnvLock(std::sync::Mutex<()>);
 
     /// Held while a test may change the environment or working directory.
-    pub(crate) struct EnvLockGuard {
+    pub struct EnvLockGuard {
         _held: std::sync::MutexGuard<'static, ()>,
     }
 
     impl EnvLock {
-        pub(crate) fn lock(&'static self) -> std::sync::LockResult<EnvLockGuard> {
+        pub fn lock(&'static self) -> std::sync::LockResult<EnvLockGuard> {
             let (held, poisoned) = match self.0.lock() {
                 Ok(g) => (g, false),
                 Err(p) => (p.into_inner(), true),
@@ -810,7 +841,18 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) static ENV_LOCK: EnvLock = EnvLock(std::sync::Mutex::new(()));
+    pub static ENV_LOCK: EnvLock = EnvLock(std::sync::Mutex::new(()));
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "test scaffolding wraps std::env::{set_var, remove_var} which became `unsafe fn` in Rust 2024; safety is identical at every call site — the tests serialise on the module-level `lock()` mutex, so racing env-mutation across threads is structurally precluded"
+)]
+mod tests {
+    use super::test_env::{EnvLockGuard, ENV_LOCK};
+    use super::*;
+    use std::fs;
 
     fn lock() -> EnvLockGuard {
         match ENV_LOCK.lock() {
@@ -893,8 +935,8 @@ pub(crate) mod tests {
         let config_dir = root.join("examples/hello");
         fs::create_dir_all(&config_dir).unwrap();
         fs::write(root.join(".fluxor"), b"").unwrap();
-        let config = config_dir.join("linux.yaml");
-        fs::write(&config, b"target: linux\n").unwrap();
+        let config = config_dir.join(crate::test_host::sub("$HOST.yaml"));
+        fs::write(&config, crate::test_host::sub("target: $HOST\n")).unwrap();
 
         // Resolved from the config's own location, independent of the process
         // cwd (the test runs from elsewhere) — this is what makes `fluxor run
@@ -929,8 +971,8 @@ pub(crate) mod tests {
         fs::write(nested.join("fluxor.toml"), b"[project]\nname = \"inner\"\n").unwrap();
         let graph = sibling.join("tests/graphs/a.yaml");
         let inner_graph = nested.join("b.yaml");
-        fs::write(&graph, b"target: linux\n").unwrap();
-        fs::write(&inner_graph, b"target: linux\n").unwrap();
+        fs::write(&graph, crate::test_host::sub("target: $HOST\n")).unwrap();
+        fs::write(&inner_graph, crate::test_host::sub("target: $HOST\n")).unwrap();
 
         assert_eq!(marker_at(&sibling), Some(DiscoverySource::FluxorToml));
         // The test process stands in Fluxor's own tree, another project.
@@ -939,6 +981,45 @@ pub(crate) mod tests {
             root_for_config(&inner_graph),
             nested.canonicalize().unwrap()
         );
+    }
+
+    /// A graph's target is its own `target:`, else the project's `[build]
+    /// target`; with neither the build is refused, naming both places and no
+    /// host.
+    #[test]
+    fn a_graph_target_is_declared_never_defaulted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // No fluxor.toml at all, then one without `[build]`: refused.
+        for toml in [None, Some("[project]\nname = \"p\"\n")] {
+            if let Some(t) = toml {
+                fs::write(root.join("fluxor.toml"), t).unwrap();
+            }
+            let e = graph_target(None, root).unwrap_err().to_string();
+            assert!(
+                e.contains(NO_TARGET)
+                    && e.contains("`target:`")
+                    && e.contains("`[build] target`")
+                    && e.contains("fluxor.toml"),
+                "{e}"
+            );
+            for h in crate::target::hosts() {
+                assert!(!e.contains(h.name), "the refusal names no host: {e}");
+            }
+            assert_eq!(graph_target(Some("pi5"), root).unwrap(), "pi5");
+        }
+        // The project default, which a graph's own `target:` overrides.
+        fs::write(
+            root.join("fluxor.toml"),
+            "[project]\nname = \"p\"\n\n[build]\ntarget = \"pico2w\"\n",
+        )
+        .unwrap();
+        assert_eq!(default_target(root).unwrap().as_deref(), Some("pico2w"));
+        assert_eq!(graph_target(None, root).unwrap(), "pico2w");
+        assert_eq!(graph_target(Some("pi5"), root).unwrap(), "pi5");
+        // Fluxor's own project declares its default, so its graphs build.
+        let fluxor = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert!(default_target(&fluxor).unwrap().is_some());
     }
 
     #[test]

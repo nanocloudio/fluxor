@@ -4,7 +4,7 @@
 // Layer: contracts (public, stable).
 //
 // A consumer states WHAT traffic is allowed and where a virtual address leads;
-// the node's net provider decides HOW: the host's packet filter on Linux, the
+// the node's net provider decides HOW: the host's packet filter on a process host, the
 // `ip` module's own filter (or an in-graph enforcer it serves) on bare metal,
 // nothing (and says so) where there is nothing to enforce with.
 // The consumer never names a platform and never renders a platform's syntax,
@@ -27,7 +27,7 @@
 // no filter in the packet path) accepts REPLACE and leaves [`caps::ENFORCED`]
 // clear. A consumer that must not run unenforced — a workload has a policy —
 // reads the bit and reports the gap; it never assumes. A rule kind the
-// provider cannot realize at all fails REPLACE with `ENOSYS` rather than being
+// provider cannot realize at all fails REPLACE with `UNKNOWN_OP` rather than being
 // dropped: a table that silently lost its DNAT is a service that silently
 // stopped working.
 //
@@ -41,10 +41,10 @@
 //
 // - within a table, records for the same `(proto, vip, vport)` are one
 //   service (their backends merge); a record overlapping another without
-//   naming the same service fails REPLACE with `EINVAL`;
+//   naming the same service fails REPLACE with `INVALID`;
 // - across tables, a service is defined by one table: a REPLACE whose
 //   records overlap a service another stored table defines fails with
-//   `EEXIST`, and the stored tables are as they were.
+//   `EXISTS`, and the stored tables are as they were.
 //
 // So no provider ever chooses between two translations of one packet, and a
 // policy means the same wherever it is enforced.
@@ -64,7 +64,7 @@
 //
 // An in-graph enforcer declares, per table, the most rule bytes it holds
 // ([`ATTACH`] with [`ATTACH_CAPACITY`]). A REPLACE of a table larger than its
-// bound enforcer holds fails with `E2BIG` before anything is stored, so the
+// bound enforcer holds fails with `TOO_BIG` before anything is stored, so the
 // table a controller wrote is never one the enforcer cannot apply. A table
 // an enforcer still cannot hold (stored before it bound) is enforced closed:
 // it drops every packet the table could judge until it holds the table, and
@@ -72,7 +72,7 @@
 //
 // ## Authority
 //
-// The tables are the node's: REPLACE, CLEAR and ATTACH answer `EACCES` to a
+// The tables are the node's: REPLACE, CLEAR and ATTACH answer `DENIED` to a
 // module not acting with the node's authority, whatever it holds. REPLACE
 // and CLEAR also need `net_policy.replace`; CAPS and READ need neither.
 //
@@ -84,7 +84,7 @@ pub const CLASS: u16 = super::super::super::registry::net_policy::ID;
 
 /// Capability bitmap. handle=-1 (or a bound handle); `arg` out is exactly 4
 /// bytes, the `u32` LE [`caps`] word; no `data`. Returns 0. Every provider
-/// implements it; `ENOSYS` from `CAPS` means there is no provider.
+/// implements it; `UNKNOWN_OP` from `CAPS` means there is no provider.
 pub use super::super::super::registry::net_policy::CAPS;
 
 /// Replace a table atomically. handle=-1; `arg` in: the table's name record
@@ -93,17 +93,17 @@ pub use super::super::super::registry::net_policy::CAPS;
 ///
 /// The rules are a sequence of rule records (see [`rule`]). An empty sequence
 /// is a table with no rules — not a deletion; [`CLEAR`] deletes. Returns 0, or
-/// `EINVAL` (malformed, or two of its services overlap), `ENOSPC` (too many
-/// tables/rules), `ENOSYS` (a rule kind this provider cannot realize),
-/// `EEXIST` (one of its services overlaps a service another table defines),
-/// `E2BIG` (larger than the table's bound enforcer holds), `EACCES` (not the
-/// node's authority), `EAGAIN` (another REPLACE or CLEAR is being applied),
+/// `INVALID` (malformed, or two of its services overlap), `NO_SPACE` (too many
+/// tables/rules), `UNKNOWN_OP` (a rule kind this provider cannot realize),
+/// `EXISTS` (one of its services overlaps a service another table defines),
+/// `TOO_BIG` (larger than the table's bound enforcer holds), `DENIED` (not the
+/// node's authority), `RETRY` (another REPLACE or CLEAR is being applied),
 /// or the platform's error applying it — in which case the stored table is
 /// as it was.
 pub use super::super::super::registry::net_policy::REPLACE;
 
 /// Delete a table. handle=-1, `arg` = the name record. Idempotent;
-/// returns 0, or `EACCES` (not the node's authority), `EAGAIN` (another
+/// returns 0, or `DENIED` (not the node's authority), `RETRY` (another
 /// change is being applied) or the platform's error removing it. Deleting a
 /// table that exists consumes a generation (the
 /// store-wide one [`READ`] reports for a zero-length name), so one poll of
@@ -117,8 +117,8 @@ pub use super::super::super::registry::net_policy::CLEAR;
 /// The state is [`state::BYTES`] bytes (see [`state`]): the table's
 /// generation, the generation its enforcer last applied, and the per-table
 /// flags — [`state::ENFORCED`] among them. Returns the rule bytes written,
-/// `ENOENT` for no such table, `ERANGE` when `data` is too small (the state
-/// is still written), or `EAGAIN` when a concurrent writer kept the store
+/// `NOT_FOUND` for no such table, `SHORT_BUFFER` when `data` is too small (the state
+/// is still written), or `RETRY` when a concurrent writer kept the store
 /// moving for every bounded retry (the caller keeps its previous copy).
 ///
 /// A zero-length name (`name_len = 0`, no name bytes) reads the STORE: the
@@ -139,14 +139,14 @@ pub use super::super::super::registry::net_policy::READ;
 /// full, or 0 for none yet. An entry whose length byte carries
 /// [`ATTACH_CAPACITY`] also declares `capacity`, the most rule bytes of the
 /// table the enforcer holds: from then on a REPLACE of that table past it
-/// fails `E2BIG`. A `capacity` of 0, or an entry without one, declares no
+/// fails `TOO_BIG`. A `capacity` of 0, or an entry without one, declares no
 /// bound; a later entry without one keeps the bound its binding declared.
 /// The first ATTACH naming a table binds it to the calling module, by its slot and that slot's generation; re-issuing ATTACH
 /// with a new `applied_gen` reports progress. A table has at most one
-/// enforcer: naming a table bound to another live enforcer is `EBUSY`, and
+/// enforcer: naming a table bound to another live enforcer is `BUSY`, and
 /// the call changes nothing (all entries or none). A binding ends when its
-/// module's slot is released or re-occupied. Returns 0, `EINVAL` (malformed),
-/// `ENOSPC` (more bound tables than the store holds), `EBUSY`, or `EACCES` to
+/// module's slot is released or re-occupied. Returns 0, `INVALID` (malformed),
+/// `NO_SPACE` (more bound tables than the store holds), `BUSY`, or `DENIED` to
 /// a caller not acting with the node's authority (attaching is a claim about
 /// the node's packet policy; it needs no `net_policy.replace`).
 ///
@@ -155,7 +155,7 @@ pub use super::super::super::registry::net_policy::READ;
 /// one: an enforcer that could not hold a table (oversized), kept a stale
 /// copy, or faulted leaves the flag clear, so a consumer never believes a
 /// policy is in force on a node with no filter in the path. A platform whose
-/// provider realizes tables itself (Linux) is that table's enforcer the
+/// provider realizes tables itself (a process host) is that table's enforcer the
 /// moment a REPLACE it applied lands.
 pub use super::super::super::registry::net_policy::ATTACH;
 
@@ -269,13 +269,13 @@ pub mod caps {
     pub const SOURCE_TRANSLATE: u32 = 1 << 5;
     /// DNAT records with `scope = local` (traffic originated on this node)
     /// are realized. A provider with this bit and without [`DNAT`] refuses a
-    /// `scope = any` record with `ENOSYS`.
+    /// `scope = any` record with `UNKNOWN_OP`.
     pub const DNAT_LOCAL: u32 = 1 << 6;
 }
 
 /// Rule records. Each is `[kind:u8][body_len:u8][body]`; a reader skips a kind
 /// it does not know by `body_len` only when the kind is ADVISORY (bit 7 set) —
-/// an unknown mandatory kind fails the REPLACE (`ENOSYS`).
+/// an unknown mandatory kind fails the REPLACE (`UNKNOWN_OP`).
 pub mod rule {
     /// Let matching traffic through. Body:
     /// ```text
@@ -645,7 +645,7 @@ pub fn dnat_backend(body: &[u8], i: usize) -> Option<(u32, u16)> {
 // ── The evaluator ───────────────────────────────────────────────────────
 //
 // What a table does to one packet, for an in-graph enforcer (`ip`,
-// `pkt_filter`) — the same decision the Linux provider's rendering makes in
+// `pkt_filter`) — the same decision a process host's provider renders into
 // the host's packet filter, rule for rule, so a policy means the same on
 // every node (checked by a differential test against the rendered rules):
 //
@@ -657,7 +657,7 @@ pub fn dnat_backend(body: &[u8], i: usize) -> Option<(u32, u16)> {
 //
 // A packet passes the node only if every table passes it. The judgement is
 // for a flow's first packet: an established flow keeps the verdict its
-// first packet had (connection tracking on Linux, the flow's own record on
+// first packet had (the host's connection tracking on a process host, the flow's own record on
 // bare metal), so the evaluator never sees one.
 
 /// A packet as policy judges it: addresses host order, `dport` the
@@ -693,7 +693,7 @@ pub fn in_net(addr: u32, net: u32, prefix: u8) -> bool {
 }
 
 /// The layer-4 part of a rule — `(proto, lo, hi)`, ports the destination's,
-/// `0/0` none — matches the packet, as the Linux rendering spells it: TCP or
+/// `0/0` none — matches the packet, as a process host's rendering spells it: TCP or
 /// UDP match that protocol, in the port range when there is one; any
 /// protocol with ports matches TCP or UDP to those ports, and with none,
 /// every packet; any other protocol matches itself (a decoded rule gives it
@@ -821,49 +821,48 @@ pub fn filters(rules: &[u8]) -> bool {
     false
 }
 
-/// Check a whole table against what a provider can realize. `Err(errno)`:
-/// `EINVAL` for a malformed record (or DNAT records for one
+/// Check a whole table against what a provider can realize. `Err(answer)`:
+/// `INVALID` for a malformed record (or DNAT records for one
 /// `(proto, vip, vport)` disagreeing on `translate_source` or scope, a
 /// service on any port mixing kept and set backend ports, or two
 /// overlapping services),
-/// `ENOSYS` for a mandatory kind, a direction, a scope or a source
+/// `UNKNOWN_OP` for a mandatory kind, a direction, a scope or a source
 /// translation the provider's `caps` does not cover. An advisory kind the
 /// provider does not know is skipped.
 pub fn validate(rules: &[u8], caps: u32) -> Result<(), i32> {
-    const EINVAL: i32 = -22;
-    const ENOSYS: i32 = -38;
+    use crate::registry::answer::{INVALID, UNKNOWN_OP};
     let mut at = 0;
     while at < rules.len() {
         let Some((kind, body, next)) = next_rule(rules, at) else {
-            return Err(EINVAL);
+            return Err(INVALID);
         };
         match kind {
             rule::ALLOW | rule::DROP => {
                 let Some(f) = filter(body) else {
-                    return Err(EINVAL);
+                    return Err(INVALID);
                 };
                 if caps & caps::FILTER == 0 {
-                    return Err(ENOSYS);
+                    return Err(UNKNOWN_OP);
                 }
                 if f.dir == rule::DIR_EGRESS && caps & caps::EGRESS == 0 {
-                    return Err(ENOSYS);
+                    return Err(UNKNOWN_OP);
                 }
             }
             rule::ISOLATE => {
                 let Some((dir, _, _)) = isolate(body) else {
-                    return Err(EINVAL);
+                    return Err(INVALID);
                 };
                 if caps & caps::FILTER == 0 || (dir == rule::DIR_EGRESS && caps & caps::EGRESS == 0)
                 {
-                    return Err(ENOSYS);
+                    return Err(UNKNOWN_OP);
                 }
             }
             rule::DNAT => {
                 let Some(d) = dnat(body) else {
-                    return Err(EINVAL);
+                    return Err(INVALID);
                 };
                 if dnat_conflicts(rules, at, &d, body) {
-                    return Err(EINVAL);
+                    return Err(INVALID);
                 }
                 // `scope = any` needs DNAT; `scope = local` is met by either.
                 let scoped = if d.local() {
@@ -872,21 +871,21 @@ pub fn validate(rules: &[u8], caps: u32) -> Result<(), i32> {
                     caps & caps::DNAT != 0
                 };
                 if !scoped {
-                    return Err(ENOSYS);
+                    return Err(UNKNOWN_OP);
                 }
                 if d.translate_source() != rule::XLATE_NEVER && caps & caps::SOURCE_TRANSLATE == 0 {
-                    return Err(ENOSYS);
+                    return Err(UNKNOWN_OP);
                 }
             }
             k if k & rule::ADVISORY != 0 => {}
-            _ => return Err(ENOSYS),
+            _ => return Err(UNKNOWN_OP),
         }
         at = next;
     }
     Ok(())
 }
 
-/// The flow model every enforcer of these tables shares — the Linux
+/// The flow model every enforcer of these tables shares — a process host
 /// provider's connection tracking, and the in-graph enforcers' own records
 /// (`ip`'s connections and datagram flows, `pkt_filter`'s flow table) — so a
 /// verdict lasts as long on every node.
@@ -923,8 +922,8 @@ pub fn validate(rules: &[u8], caps: u32) -> Result<(), i32> {
 ///   query nor an error.
 /// - **Expiry.** A flow lives its state's timeout past its last packet.
 ///
-/// The timeouts are the defaults of Linux's connection tracking, so a flow
-/// expires here when it would on a Linux host.
+/// The timeouts are the defaults of the process host's connection tracking,
+/// so a flow expires here when it would on that host.
 pub mod flow {
     /// TCP flag bits.
     pub const TCP_FIN: u8 = 0x01;

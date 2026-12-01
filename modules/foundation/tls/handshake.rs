@@ -268,82 +268,46 @@ fn write_cipher_suites(out: &mut [u8], mut pos: usize, suites: &[u16]) -> usize 
     pos
 }
 
-/// Build ClientHello message body (without record header).
-/// Returns length written to `out`.
-pub fn build_client_hello(
-    random: &[u8; 32],
-    session_id: &[u8; 32],
-    pub_key: &[u8; P256_SHARE_LEN], // uncompressed P-256 public key
-    x25519_pub: Option<&[u8; X25519_SHARE_LEN]>,
-    out: &mut [u8],
-) -> usize {
-    // Empty ALPN → builder keeps the default h2,http/1.1 offer.
-    build_client_hello_ext(
-        random,
-        session_id,
-        pub_key,
-        x25519_pub,
-        &[],
-        &[],
-        TLS13_RECORD_SUITES,
-        out,
-    )
+/// What a ClientHello offers: its random and legacy session id, the key
+/// shares, the cipher suites, and the extensions the caller chooses.
+#[derive(Clone, Copy)]
+pub struct ClientHelloOffer<'a> {
+    pub random: &'a [u8; 32],
+    pub session_id: &'a [u8; 32],
+    /// Uncompressed P-256 public key.
+    pub p256_share: &'a [u8; P256_SHARE_LEN],
+    /// Offered beside P-256 when present.
+    pub x25519_share: Option<&'a [u8; X25519_SHARE_LEN]>,
+    pub suites: &'a [u16],
+    /// The QUIC `transport_parameters` extension *value* (the raw
+    /// varint TLV list per RFC 9000 §18), wrapped here in the
+    /// [type(2)][length(2)][data] envelope; empty leaves it out.
+    pub quic_tp: &'a [u8],
+    /// The ALPN protocols; empty keeps the default h2,http/1.1 offer.
+    pub alpn: &'a [u8],
+    /// The `server_name` (RFC 6066 §3); empty leaves it out.
+    pub sni: &'a [u8],
 }
 
-/// Variant taking a QUIC `transport_parameters` extension payload.
-/// `quic_tp` is the inner extension *value* (the raw transport-
-/// parameters varint TLV list per RFC 9000 §18); the function wraps
-/// it in the [type(2)][length(2)][data] extension envelope. An
-/// empty `quic_tp` is equivalent to `build_client_hello`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one ClientHello extension per argument; grouping them into a struct would move the same fields behind a name that adds nothing"
-)]
-pub fn build_client_hello_ext(
-    random: &[u8; 32],
-    session_id: &[u8; 32],
-    pub_key: &[u8; P256_SHARE_LEN],
-    x25519_pub: Option<&[u8; X25519_SHARE_LEN]>,
-    quic_tp: &[u8],
-    alpn: &[u8],
-    suites: &[u16],
-    out: &mut [u8],
-) -> usize {
-    build_client_hello_sni(
+/// Build a ClientHello message body (without record header) offering
+/// `hello`. Returns the length written to `out`.
+///
+/// `hello.sni` carries the DNS identity the caller also requires of the
+/// peer's certificate. Emitting a name selects which certificate a peer
+/// serving several names returns, so a client that sends one it does not
+/// then require would hold a handshake with a service it never asked to
+/// reach.
+pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize {
+    let ClientHelloOffer {
         random,
         session_id,
-        pub_key,
-        x25519_pub,
+        p256_share: pub_key,
+        x25519_share: x25519_pub,
+        suites,
         quic_tp,
         alpn,
-        &[],
-        suites,
-        out,
-    )
-}
-
-/// As [`build_client_hello_ext`], plus a `server_name` extension
-/// (RFC 6066 §3) when `sni` is non-empty.
-///
-/// `sni` carries the DNS identity the caller also requires of the peer's
-/// certificate. Emitting a name selects which certificate a peer serving
-/// several names returns, so a client that sends one it does not then
-/// require would hold a handshake with a service it never asked to reach.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one ClientHello extension per argument; grouping them into a struct would move the same fields behind a name that adds nothing"
-)]
-pub fn build_client_hello_sni(
-    random: &[u8; 32],
-    session_id: &[u8; 32],
-    pub_key: &[u8; P256_SHARE_LEN],
-    x25519_pub: Option<&[u8; X25519_SHARE_LEN]>,
-    quic_tp: &[u8],
-    alpn: &[u8],
-    sni: &[u8],
-    suites: &[u16],
-    out: &mut [u8],
-) -> usize {
+        sni,
+    } = *hello;
     let mut pos = 0;
 
     // Handshake header: type(1) + length(3) — we'll fill length later
@@ -666,7 +630,7 @@ pub fn build_encrypted_extensions(out: &mut [u8], alpn: &[u8]) -> usize {
 }
 
 /// Variant taking a QUIC `transport_parameters` extension payload —
-/// see `build_client_hello_ext` for the framing convention. Used by
+/// see `build_client_hello` for the framing convention. Used by
 /// the QUIC server to advertise its transport parameters in EE.
 pub fn build_encrypted_extensions_ext(out: &mut [u8], alpn: &[u8], quic_tp: &[u8]) -> usize {
     // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
@@ -2002,34 +1966,49 @@ pub fn parse_new_session_ticket(body: &[u8]) -> Option<ParsedNewSessionTicket<'_
 // PSK-bearing ClientHello (RFC 8446 §4.2.11) + binder helpers.
 // ============================================================================
 
-/// Build a ClientHello carrying a single PSK identity + binder
-/// placeholder. The caller is responsible for computing the binder
-/// over the partial-CH bytes (everything up to the binders array)
-/// and overwriting the placeholder via `psk_overwrite_binder`.
+/// The pre-shared key a resuming ClientHello offers (RFC 8446 §4.2.11):
+/// one identity, its obfuscated ticket age, the binder's length, and
+/// whether early data is offered with it.
+#[derive(Clone, Copy)]
+pub struct PskOffer<'a> {
+    pub identity: &'a [u8],
+    pub obfuscated_age: u32,
+    pub binder_len: usize,
+    pub early_data: bool,
+}
+
+/// Build a ClientHello offering `hello` and carrying the single PSK
+/// identity + binder placeholder of `psk`. The caller is responsible for
+/// computing the binder over the partial-CH bytes (everything up to the
+/// binders array) and overwriting the placeholder via
+/// `psk_overwrite_binder`. Only the P-256 share is offered on this path.
 ///
 /// Returns (msg_len, binders_off_in_body, binder_placeholder_off_in_body).
 /// `binders_off_in_body` is the 4-byte-header-stripped offset where
 /// the binders length field begins; the partial transcript hash for
 /// the binder MUST cover `body[..binders_off_in_body]` only (RFC 8446
 /// §4.2.11.2). Single-binder layout: binders_len (u16) + binder_len (u8) + binder (hash_len bytes).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "client-hello wire-shape: signature mirrors the on-wire ClientHello fields specific to the PSK + early-data path"
-)]
 pub fn build_client_hello_psk(
-    random: &[u8; 32],
-    session_id: &[u8; 32],
-    pub_key: &[u8; 65],
-    quic_tp: &[u8],
-    psk_identity: &[u8],
-    obfuscated_age: u32,
-    binder_len: usize,
-    include_early_data: bool,
-    alpn: &[u8],
-    sni: &[u8],
-    suites: &[u16],
+    hello: &ClientHelloOffer<'_>,
+    psk: &PskOffer<'_>,
     out: &mut [u8],
 ) -> (usize, usize, usize) {
+    let ClientHelloOffer {
+        random,
+        session_id,
+        p256_share: pub_key,
+        suites,
+        quic_tp,
+        alpn,
+        sni,
+        ..
+    } = *hello;
+    let PskOffer {
+        identity: psk_identity,
+        obfuscated_age,
+        binder_len,
+        early_data: include_early_data,
+    } = *psk;
     let mut pos = 0;
     out[pos] = HT_CLIENT_HELLO;
     pos += 1;

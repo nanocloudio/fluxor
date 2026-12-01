@@ -33,8 +33,8 @@
 //! **The 16 SYN/s/IP default is sized for HOSTILE traffic.** A load probe or
 //! benchmark is indistinguishable from a SYN flood by that measure, so a
 //! measurement graph must widen it (or set `rate_table_size = 0`) explicitly.
-//! Dropped SYNs are not visibly errors: the peer retransmits on Linux's
-//! 1s/3s/7s backoff ladder, and that ladder then appears as the p90/p99 of
+//! Dropped SYNs are not visibly errors: the peer retransmits on the
+//! common 1s/3s/7s backoff ladder, and that ladder then appears as the p90/p99 of
 //! whatever is being measured. See `standards/rig.md` §6 and §7a.
 //!
 //! Diagnosing a suspected trip: `[guard] drop_syn` in the heartbeat is the
@@ -46,14 +46,6 @@
 //! buffers here are not free.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -497,19 +489,16 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 fluxor_rt::wasm_entry!();
 
 // ============================================================================
-// Host-test API — the owner-partitioning SYN-fuse internals (`admit_syn` /
-// `classify_syn`) as a minimal, `host-test`-gated public surface so the fuse
-// can be exercised from `tests/harness/tests/conn_guard.rs`. Inline tests are
-// banned in `modules/` (no_std → they compile away silently,
-// fluxor.toml::[ci.hygiene]), so the suite lives in the harness; this keeps
-// `GuardState`/`RateEntry` fields private while giving the harness a stable
-// white-box entry point. Never compiled into the PIC firmware.
+// Host-build API — the owner-partitioning SYN-fuse internals (`admit_syn` /
+// `classify_syn`) as a minimal, `host-test`-gated public surface, so a host
+// build drives the fuse directly while `GuardState`/`RateEntry` fields stay
+// private. Never compiled into the PIC firmware.
 // ============================================================================
 #[cfg(feature = "host-test")]
 impl GuardState {
     /// A zeroed fuse with a full table and the given per-remote-IP limit /
     /// window — the state a bind-time `GuardState` reaches after config parse.
-    pub fn new_for_test(limit: u8, window_ms: u16) -> Self {
+    pub fn with_limits(limit: u8, window_ms: u16) -> Self {
         // SAFETY: GuardState is repr(C) POD; zeroing is a valid initial value.
         let mut s: GuardState = unsafe { core::mem::zeroed() };
         s.rate_table_size = MAX_TABLE as u8;

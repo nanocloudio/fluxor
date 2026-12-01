@@ -105,16 +105,6 @@ impl GraphWalk {
         self.polls = 0;
     }
 
-    /// Record that the current entry held no module and was skipped.
-    ///
-    /// Distinct from [`advance_instantiated`](Self::advance_instantiated):
-    /// an empty slot moves the cursor but must not claim a module index, or
-    /// every module after it is wired to the wrong ports.
-    pub fn advance_skipped(&mut self) {
-        self.next_entry += 1;
-        self.polls = 0;
-    }
-
     /// The result to report when the walk finishes.
     pub const fn finish(&self) -> Step {
         Step::Finished(self.instantiated as i32)

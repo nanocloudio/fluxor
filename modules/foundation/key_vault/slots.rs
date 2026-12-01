@@ -121,8 +121,26 @@ fn caller(s: &State) -> Option<Caller> {
     })
 }
 
-/// The caller's realm: its owner's uid, the node's for a node-owned module.
+/// The node owner's record as `CALLER_AUTHORITY` answers it: slot 0,
+/// generation 0.
+const NODE_AUTHORITY: [u8; 8] = [0; 8];
+
+/// The caller's realm: the node's for a module acting with the node's
+/// authority (the node's own modules and every owner admitted to act with
+/// it, however many are live at once), its owner's uid otherwise.
 fn caller_realm(s: &State) -> Option<[u8; 16]> {
+    let mut authority = [0u8; 8];
+    if query(
+        s,
+        abi::kernel_abi::query_key::CALLER_AUTHORITY,
+        &mut authority,
+    ) != 8
+    {
+        return None;
+    }
+    if authority == NODE_AUTHORITY {
+        return Some(NODE_REALM);
+    }
     let mut r = [0u8; 16];
     (query(s, abi::kernel_abi::query_key::CALLER_OWNER_UID, &mut r) == 16).then_some(r)
 }
@@ -191,7 +209,7 @@ fn zeroise_slot(s: &mut State, i: usize) {
 
 /// Zeroise every key whose owning occupancy has ended: no one can use,
 /// destroy or reopen it, and a labelled one would keep every later instance
-/// of its type out with `EBUSY`.
+/// of its type out with `BUSY`.
 fn reap_orphans(s: &mut State) {
     for i in 0..usize::from(s.n_slots) {
         let sl = slots(s)[i];
@@ -231,29 +249,29 @@ fn mint(s: &mut State, i: usize, c: Caller, scope: Scope) -> i32 {
     i as i32
 }
 
-/// The slot `handle` names, if the caller may use it: `EINVAL` for
-/// something that is not a vault index, `ENOENT` for a key that no longer
-/// exists, `EACCES` for another module's key.
+/// The slot `handle` names, if the caller may use it: `INVALID` for
+/// something that is not a vault index, `NOT_FOUND` for a key that no longer
+/// exists, `DENIED` for another module's key.
 fn resolve(s: &mut State, handle: i32) -> Result<usize, i32> {
     if handle < 0 {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let i = handle as usize;
     if i >= usize::from(s.n_slots) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let sl = slots(s)[i];
     if !sl.in_use() {
-        return Err(ENOENT);
+        return Err(NOT_FOUND);
     }
     // A key whose owner is gone no longer exists, for anyone.
     if !occupancy_live(s, &sl.occupancy) {
         zeroise_slot(s, i);
-        return Err(ENOENT);
+        return Err(NOT_FOUND);
     }
     match caller(s) {
         Some(c) if c.occupancy == sl.occupancy => Ok(i),
-        _ => Err(EACCES),
+        _ => Err(DENIED),
     }
 }
 

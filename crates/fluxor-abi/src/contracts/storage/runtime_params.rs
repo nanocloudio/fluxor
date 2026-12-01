@@ -19,9 +19,9 @@
 pub use super::super::super::registry::runtime_params::CLEAR_ALL;
 /// Delete a runtime parameter override (reverts to compiled default).
 /// handle=-1, arg=[tag:u8], arg_len=1.
-/// Scoped to current module instance. Returns 0 or negative errno.
+/// Scoped to current module instance. Returns 0 or negative answer.
 pub use super::super::super::registry::runtime_params::DELETE;
 /// Store a runtime parameter override (persists across reboots).
 /// handle=-1, arg=[tag:u8, value_bytes...], arg_len=1+value_len.
-/// Scoped to current module instance. Returns 0 or negative errno.
+/// Scoped to current module instance. Returns 0 or negative answer.
 pub use super::super::super::registry::runtime_params::STORE;

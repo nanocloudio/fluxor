@@ -20,7 +20,7 @@
 //! the store moved under never tears what is in force. It ATTACHes naming
 //! the table — the binding that makes it the table's one enforcer — and
 //! declares [`POLICY_BUF`] as the most of it this module holds, so the store
-//! refuses a larger REPLACE (`E2BIG`); it re-issues ATTACH with the
+//! refuses a larger REPLACE (`TOO_BIG`); it re-issues ATTACH with the
 //! generation it applied in full, so the table's READ state reports
 //! ENFORCED only while what is in force here is what the store holds.
 //!
@@ -32,8 +32,8 @@
 //! **Stateful.** Verdicts are flows', by the contract's flow model
 //! (`net::policy::flow`, `flows.rs`): a packet that matches a recorded flow
 //! (either direction) passes on it; any other is new and is judged by the
-//! shared evaluator (`net::policy::evaluate`, the same rules as the Linux
-//! rendering) — an ACK without SYN that matches no flow is judged like any
+//! shared evaluator (`net::policy::evaluate`, the same rules as a process
+//! host's rendering) — an ACK without SYN that matches no flow is judged like any
 //! first packet, so a default-deny table drops it, and a TCP segment whose
 //! flags TCP never sends matches no flow at all. A passed first packet
 //! records its flow (a TCP segment only when it may open one); a table full
@@ -70,14 +70,6 @@
 //! first match wins, else `default_action`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -111,7 +103,7 @@ pub const POLL_MS: u32 = 100;
 /// ATTACH, so a larger REPLACE is refused.
 pub const POLICY_BUF: usize = 4096;
 /// Fragmented datagrams remembered at once, and how long a first fragment
-/// admits the rest: as long as a Linux host holds fragments for reassembly
+/// admits the rest: as long as a typical host holds fragments for reassembly
 /// (`ipfrag_time`).
 pub const FRAG_SLOTS: usize = 8;
 pub const FRAG_MS: u32 = 30_000;
@@ -122,10 +114,6 @@ pub const FRAG_MS: u32 = 30_000;
 const HEAP_DEFAULT_BYTES: u32 = 4 * 1024 * 1024;
 #[cfg(not(target_arch = "aarch64"))]
 const HEAP_DEFAULT_BYTES: u32 = 4 * 1024;
-
-const ERANGE: i32 = -34;
-const EINVAL: i32 = -22;
-const ENOENT: i32 = -2;
 
 const ACTION_DROP: u8 = 0;
 const ACTION_ACCEPT: u8 = 1;
@@ -267,16 +255,6 @@ fn put_le(arg: &mut [u8], at: usize, v: u64, n: usize) {
     }
 }
 
-fn get_u64(b: &[u8], at: usize) -> u64 {
-    let mut v = [0u8; 8];
-    let mut i = 0;
-    while i < 8 {
-        v[i] = b.get(at + i).copied().unwrap_or(0);
-        i += 1;
-    }
-    u64::from_le_bytes(v)
-}
-
 // ============================================================================
 // net.policy: reading and attaching
 // ============================================================================
@@ -297,12 +275,12 @@ unsafe fn np_read(
         .get(..name_len.min(np::MAX_TABLE_NAME))
         .unwrap_or(&[]);
     if np::name::encode(name, &mut arg).is_none() {
-        return EINVAL;
+        return abi::answer::INVALID;
     }
     let n = np::name::arg_len(name.len());
     let rc = ((*s.syscalls).provider_call)(-1, np::READ, arg.as_mut_ptr(), n, out, cap);
-    // The state is answered with the rules, and with ERANGE.
-    if rc >= 0 || rc == ERANGE {
+    // The state is answered with the rules, and with SHORT_BUFFER.
+    if rc >= 0 || rc == abi::answer::SHORT_BUFFER {
         let mut k = 0;
         while k < np::state::BYTES {
             if let (Some(d), Some(c)) = (state.get_mut(k), arg.get(k)) {
@@ -345,7 +323,7 @@ unsafe fn np_attach(s: &FilterState, applied: u64) -> i32 {
 unsafe fn refresh_policy(s: &mut FilterState) {
     let mut state = [0u8; np::state::BYTES];
     if np_read(s, 0, core::ptr::null_mut(), 0, &mut state) == 0 {
-        let g = get_u64(&state, np::state::GENERATION);
+        let g = le::read_u64(&state, np::state::GENERATION);
         if g == s.store_gen && s.attached != 0 {
             return;
         }
@@ -357,7 +335,7 @@ unsafe fn refresh_policy(s: &mut FilterState) {
         None => return,
     };
     let n = np_read(s, s.table_len as usize, out, POLICY_BUF, &mut state);
-    let gen = get_u64(&state, np::state::GENERATION);
+    let gen = le::read_u64(&state, np::state::GENERATION);
     let applied = if n >= 0 {
         if gen != s.generation || s.closed {
             // The whole table landed in the spare buffer: swap it in.
@@ -369,13 +347,13 @@ unsafe fn refresh_policy(s: &mut FilterState) {
         } else {
             s.reported
         }
-    } else if n == ENOENT {
+    } else if n == abi::answer::NOT_FOUND {
         // No such table: nothing to enforce, so nothing is filtered.
         s.len = 0;
         s.closed = false;
         s.generation = 0;
         0
-    } else if n == ERANGE {
+    } else if n == abi::answer::SHORT_BUFFER {
         // Too big to hold: enforced closed, never by the copy held before
         // (a policy the store no longer has). Nothing is applied.
         s.len = 0;
@@ -383,7 +361,7 @@ unsafe fn refresh_policy(s: &mut FilterState) {
         s.generation = gen;
         0
     } else {
-        // A busy store (EAGAIN) or no provider: keep what is held — it is
+        // A busy store (RETRY) or no provider: keep what is held — it is
         // not this generation, so it is not reported applied — and read the
         // table again at the next poll whatever the store-wide generation
         // says.
@@ -391,7 +369,7 @@ unsafe fn refresh_policy(s: &mut FilterState) {
         s.reported
     };
     if s.attached == 0 || applied != s.reported {
-        // EBUSY (another enforcer holds the table) leaves this module
+        // BUSY (another enforcer holds the table) leaves this module
         // unbound: its filtering still runs, but vouches for nothing.
         if np_attach(s, applied) == 0 {
             s.attached = 1;
@@ -867,7 +845,7 @@ pub unsafe extern "C" fn module_new(
             let msg = b"[pkt_filter] refusing to construct: no entropy for the flow-table seed";
             // SAFETY: a static message.
             unsafe { dev_log(sys, 1, msg.as_ptr(), msg.len()) };
-            return -1;
+            return abi::answer::FAILED;
         }
         s.seed = u32::from_le_bytes(seed);
         // SAFETY: the heap is this module's, sized by its manifest arena
@@ -876,7 +854,7 @@ pub unsafe extern "C" fn module_new(
             let msg = b"[pkt_filter] refusing to construct: the heap cannot hold the flow table (max_flows)";
             // SAFETY: a static message.
             unsafe { dev_log(sys, 1, msg.as_ptr(), msg.len()) };
-            return -1;
+            return abi::answer::FAILED;
         }
     }
     0
@@ -913,9 +891,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 fluxor_rt::wasm_entry!();
 
 // ============================================================================
-// Host-test API: the counters, read from the instance block, so
-// `tests/harness/tests/pkt_filter.rs` drives the real entry points and checks
-// what the module decided. Never compiled into the PIC firmware.
+// Host-build API: the counters, read from the instance block, so a host
+// build drives the real entry points and checks what the module decided.
+// Never compiled into the PIC firmware.
 // ============================================================================
 
 /// The module's counters.

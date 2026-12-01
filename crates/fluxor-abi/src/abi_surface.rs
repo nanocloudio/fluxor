@@ -28,8 +28,10 @@
 //
 // Two inputs. (1) `SEMANTIC_EPOCH` from the registry. (2) The source pin
 // (`abi_surface/srcpin.rs`): a token hash of every `.rs` file under
-// `crates/fluxor-abi/src/` and `contracts/src/`, the generated `registry.rs`
-// among them, so every ABI number moves it. Comments, doc comments and
+// `crates/fluxor-abi/src/` and `crates/fluxor-contracts/src/` (except the host lane's
+// protocol, `crates/fluxor-contracts/src/host_lane/`, which no module sees and which has a
+// digest of its own), the generated `registry.rs` among them, so every ABI
+// number moves it. Comments, doc comments and
 // formatting are not tokens and leave it unchanged; every identifier,
 // literal and real attribute is, so renames and most refactors of ANY SDK or
 // contracts file DO change the digest, as does renaming a file. That
@@ -45,17 +47,9 @@ mod srcpin;
 /// The embeddable full-digest const (generated; see
 /// `abi_surface/srcpin.rs`), surfaced here so modules and the kernel reach
 /// it as `abi::abi_surface::ABI_SURFACE_DIGEST`.
-#[allow(
-    dead_code,
-    reason = "embedded by kernel/modules; tools use it only in tests"
-)]
 pub const ABI_SURFACE_DIGEST: [u8; 32] = self::srcpin::ABI_SURFACE_DIGEST;
 
 /// The checked-in source pin, for the tools' drift guard.
-#[allow(
-    dead_code,
-    reason = "read by the tools' drift test; the kernel and modules fold it through write_surface"
-)]
 pub const CONTRACTS_PLATFORM_SRC_HASH: [u8; 32] = self::srcpin::CONTRACTS_PLATFORM_SRC_HASH;
 
 /// Stream the canonical bytes of this tree's surface through `sink`.

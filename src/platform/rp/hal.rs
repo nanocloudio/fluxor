@@ -26,11 +26,11 @@ fn rp_irq_bind(
     // backstop — a line past the table has no vector, and `NVIC::unmask` past
     // the ceiling would index the ISER/ICER registers out of bounds.
     if irq as usize >= crate::platform::chip::IRQ_COUNT {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     // The DMA's two lines are the kernel's: the scan lists' interrupt.
     if crate::platform::rp::dma::IRQ_LINES.contains(&(irq as u16)) {
-        return crate::kernel::sys::errno::EBUSY;
+        return crate::kernel::sys::answer::BUSY;
     }
     #[cfg(feature = "smp")]
     {
@@ -41,7 +41,7 @@ fn rp_irq_bind(
                 & (1 << (irq % 32))
                 != 0
             {
-                return crate::kernel::sys::errno::EBUSY;
+                return crate::kernel::sys::answer::BUSY;
             }
             return if core1::bind_line(irq) {
                 if here == 1 {
@@ -49,15 +49,15 @@ fn rp_irq_bind(
                 }
                 0
             } else {
-                crate::kernel::sys::errno::EINVAL
+                crate::kernel::sys::answer::INVALID
             };
         }
         if target_core != 0 || here != 0 {
             // Core 0's NVIC is core 0's to write.
-            return crate::kernel::sys::errno::ENOTSUP;
+            return crate::kernel::sys::answer::WRONG_MODE;
         }
         if core1::owns_line(irq) {
-            return crate::kernel::sys::errno::EBUSY;
+            return crate::kernel::sys::answer::BUSY;
         }
         CORE0_LINES[(irq / 32) as usize]
             .fetch_or(1 << (irq % 32), crate::arch::atomic::Ordering::AcqRel);
@@ -68,7 +68,7 @@ fn rp_irq_bind(
     // and an unowned fire is masked by `DefaultHandler`. A number outside the
     // NVIC window is refused rather than wrapped onto another line.
     if !crate::arch::cortex_m::nvic_unmask(irq as u16) {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     0
 }
@@ -105,7 +105,7 @@ fn rp_irq_unbind(irq: u32) -> i32 {
             return if crate::platform::rp::core1::unbind_line(irq) {
                 0
             } else {
-                crate::kernel::sys::errno::EINVAL
+                crate::kernel::sys::answer::INVALID
             };
         }
         if irq < 64 {
@@ -115,7 +115,7 @@ fn rp_irq_unbind(irq: u32) -> i32 {
     }
     match u16::try_from(irq) {
         Ok(irq) if crate::arch::cortex_m::nvic_mask(irq) => 0,
-        _ => crate::kernel::sys::errno::EINVAL,
+        _ => crate::kernel::sys::answer::INVALID,
     }
 }
 
@@ -126,29 +126,17 @@ fn rp_irq_unbind(irq: u32) -> i32 {
 pub static SCHEDULER_WAKE: WakeLatch = WakeLatch::new();
 
 fn rp_disable_interrupts() -> u32 {
-    let primask: u32;
-    // SAFETY: MRS PRIMASK + CPSID i are interrupt-control instructions
-    // on Cortex-M; no operands beyond the register variable.
-    unsafe {
-        core::arch::asm!(
-            "mrs {}, PRIMASK",
-            "cpsid i",
-            out(reg) primask,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    primask
+    let was = u32::from(crate::arch::cortex_m::interrupts_masked());
+    // SAFETY: `rp_restore_interrupts` puts back exactly the mask read here.
+    unsafe { crate::arch::cortex_m::disable_interrupts() };
+    was
 }
 
 fn rp_restore_interrupts(saved: u32) {
-    // SAFETY: MSR PRIMASK restores the prior interrupt-disable mask;
-    // counterpart to rp_disable_interrupts above.
-    unsafe {
-        core::arch::asm!(
-            "msr PRIMASK, {}",
-            in(reg) saved,
-            options(nomem, nostack, preserves_flags),
-        );
+    if saved == 0 {
+        // SAFETY: interrupts were enabled when the matching disable read
+        // the mask, so enabling them is the caller's prior state.
+        unsafe { crate::arch::cortex_m::enable_interrupts() };
     }
 }
 
@@ -287,8 +275,8 @@ fn rp_seal_provenance() -> crate::kernel::sys::seal_provenance::SealProvenance {
 /// RP2350's TRNG seeds on the first draw and RP2040's ring oscillator seeds
 /// in the background from boot.
 ///
-/// Returns 0, `EAGAIN` while the pool is not yet seeded, or another negative
-/// errno when the source failed: the [`Mem::csprng_fill`] contract. **Fails
+/// Returns 0, `RETRY` while the pool is not yet seeded, or another negative
+/// answer when the source failed: the [`Mem::csprng_fill`] contract. **Fails
 /// closed**: on any error the buffer is zeroed, so a caller that ignores the
 /// return value finds no plausible-looking key material.
 ///
@@ -305,11 +293,8 @@ fn rp_csprng_fill(out: &mut [u8]) -> i32 {
 /// Module protection: unprivileged gated modules behind the MPU gateway,
 /// and the stack fence under an ungated module.
 static PROTECTION: crate::kernel::sys::hal::Protection = crate::kernel::sys::hal::Protection {
-    set_enabled: |_| {},
     reset: || {},
-    register_module: |module_idx, _, _, _, _, _, _| {
-        crate::platform::rp::protection::register(module_idx)
-    },
+    register_module: |module_idx, _| crate::platform::rp::protection::register(module_idx),
     release_module: crate::platform::rp::protection::release,
     gateway_table: crate::platform::rp::protection::gateway_table,
     protected_call: crate::platform::rp::protection::protected_call,

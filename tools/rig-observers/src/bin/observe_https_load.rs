@@ -51,7 +51,7 @@
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
-    reason = "rig backend streams NDJSON on stdout and diagnostics on stderr — both are part of the backend protocol"
+    reason = "each phase's result is an NDJSON line on stdout for the rig's matcher, and a refused invocation or failed phase is reported on stderr"
 )]
 
 use std::io::{self, Read};
@@ -1020,15 +1020,7 @@ struct StageTimings {
     body_us: u128,
     total_us: u128,
     body_bytes: usize,
-    #[allow(
-        dead_code,
-        reason = "kept for the diag emit line which surfaces it to the matcher"
-    )]
     content_length: usize,
-    #[allow(
-        dead_code,
-        reason = "kept for the diag emit line which surfaces it to the matcher"
-    )]
     status: u16,
 }
 

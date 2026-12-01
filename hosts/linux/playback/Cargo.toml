@@ -18,12 +18,12 @@ name = "fluxor-provider-playback"
 path = "src/main.rs"
 
 [dependencies]
-# The contracts it consumes and serves, errno values and the ABI surface
+# The contracts it consumes and serves, answer values and the ABI surface
 # digest its HELLO states.
 fluxor-abi = { path = "../../../crates/fluxor-abi" }
 fluxor-host-lane = { path = "../lane" }
 # Its argument's words.
-fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
 # The playback device: the one third-party tree this provider exists to
 # hold (ALSA on Linux).
 cpal = "0.15.3"

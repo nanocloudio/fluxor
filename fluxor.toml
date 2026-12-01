@@ -14,7 +14,13 @@ version  = "0.0.1"
 # built for the host; `<triple>/<name>` for another triple. The browser
 # kernel is pinned like any runtime, so `fluxor sync` gives every
 # consumer the kernel that matches the SDK its modules build against.
-runtimes = ["fluxor-linux", "fluxor-provider-eth", "fluxor-provider-evdev", "fluxor-provider-gpu", "fluxor-provider-hsm", "fluxor-provider-net", "fluxor-provider-playback", "fluxor-provider-terminal", "fluxor-provider-window", "wasm32-unknown-unknown/fluxor.wasm"]
+runtimes = ["fluxor-linux", "fluxor-provider-eth", "fluxor-provider-evdev", "fluxor-provider-gpu", "fluxor-provider-hsm", "fluxor-provider-net", "fluxor-provider-playback", "fluxor-provider-terminal", "fluxor-provider-volume", "fluxor-provider-window", "fluxor-provider-workload", "wasm32-unknown-unknown/fluxor.wasm"]
+
+[build]
+# The target a graph with no `target:` of its own builds for (and the node
+# agent's `--profile` default). A graph's `target:` wins; with neither, the
+# build is refused.
+target = "linux"
 
 [required]
 # Wire-ABI pin checked by `fluxor ci`'s version-skew phase: it equals
@@ -92,6 +98,11 @@ limit_register_coverage = "fail"
 # `rescue_tunnel.sh` carries a flow from the ingress host to its anchor's
 # host, refusing forged and replayed datagrams; `remote_channel_mux.sh`
 # resumes a channel on the mux carrier over QUIC across three cuts.
+# `tests/host/large_params.sh` builds a module with 600 KiB of params into one
+# module record and boots it on `fluxor-linux`, which must hand the module
+# every byte (a record's length is 32 bits, so params have no ceiling of their
+# own); `large_params_override.sh` does the same with a stored runtime
+# override merged in.
 # `tests/host/cli_out_drain.sh` drives the stdin-to-stdout graph with bursts
 # larger than `cli_out`'s bridge, serially, under contention and through
 # O_NONBLOCK pipes: every byte reaches stdout before the process exits.
@@ -129,7 +140,7 @@ limit_register_coverage = "fail"
 # Cortex-M object code for each RP target and runs every vector under
 # `qemu-system-arm`. Each of these fails, not skips, without its engine
 # (`node`, QEMU): a script that exits 0 without running reads as a pass.
-scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/raster_vectors_cortex_m.sh"]
+scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tests/host/large_params.sh", "tests/host/large_params_override.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/raster_vectors_cortex_m.sh"]
 
 [ci.cargo]
 # Where the cargo phase runs. fluxor's workspace root is the bare-metal
@@ -174,79 +185,224 @@ reason = """A crate every module links: the tree is also published and staged in
 no fluxor workspace to inherit from, so it states the workspace's lint tables \
 itself; tools/tests/module_crates_lint_as_the_workspace.rs holds them equal."""
 
-# Crate-root `#![allow(...)]` is banned. Each row below declares a prefix
-# where it is permitted and the reason it is. A file outside these prefixes
-# fails the gate.
-[[ci.hygiene.allow_crate_root]]
-prefix = "modules/"
-reason = """PIC module roots relax unreachable_patterns: the `_ => Error` arms \
-in exhaustive state-machine matches are deliberate defensive branches guarding \
-against a new variant slipping past the error path, and the lint fires exactly \
-because the match is exhaustive."""
+# A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is
+# banned. Each row below names the exact files and lints where one is
+# permitted, and why: a `(file, lint)` pair no row names fails, and so does a
+# named pair no file carries any more.
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "crates/fluxor-sdk/"
-reason = """The SDK's crypto and cores read and write caller buffers by pointer \
-and parse records in place: unsafe_code is what the crate is, not an exception \
-within it."""
+files = ["src/lib.rs"]
+lints = ["unsafe_code"]
+reason = """The kernel is a no_std kernel whose every platform layer is MMIO, raw \
+pointers, FFI and bare-metal boot paths: per-call-site attributes on several \
+thousand blocks would say less than one statement of what this crate is."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "crates/fluxor-rt/"
-reason = """The module runtime is the module side of the syscall table — raw \
-pointers in, raw pointers out — so unsafe_code is what it is; and every one of \
-its unsafe fns has the one contract its crate docs state once, so \
-missing_safety_doc is relaxed in favour of that statement."""
+files = ["src/platform/linux/entry.rs"]
+lints = ["clippy::print_stdout", "clippy::print_stderr"]
+reason = """The runtime process's entry: its command line's answers and its \
+refusals to start are the process's own stdout and stderr, written before \
+any log exists."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "hosts/"
-reason = """The host lane and the host providers are the Linux runtime's process \
-boundary: shared-memory rings, descriptor passing and a forked child are \
-system calls with no safe std equivalent, so the lane crate relaxes \
-unsafe_code at its root; a provider is a process whose stderr is the \
-runtime's, so it relaxes print_stderr at its root."""
+files = ["src/platform/linux/service.rs", "src/platform/linux/spawner.rs"]
+lints = ["clippy::print_stderr"]
+reason = """The runtime's service and spawner processes refuse to run on their \
+own stderr, before their log is up: there is nowhere else to say it."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "src/"
-reason = """The kernel relaxes unsafe_code and print_* at the crate root: it is a \
-no_std kernel whose every platform layer is unsafe by construction, and \
-per-call-site attributes on several thousand blocks would say less than one \
-statement of what this crate is. A call-site rule assumes a crate where unsafe \
-is the exception."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "tools/"
-reason = """The CLI is a user-facing binary, so it relaxes clippy::print_stdout \
-and print_stderr at the crate root: a call-site #[expect] is preferred, but the \
-CLI prints from hundreds of sites and the crate-level statement is the honest \
-one."""
-
-[[ci.hygiene.allow_crate_root]]
-prefix = "crates/fluxor-abi/"
+files = ["crates/fluxor-abi/src/lib.rs"]
+lints = ["unsafe_code"]
 reason = """The ABI surface is raw register addresses, pointer-based syscall types \
-and chip-specific BAR maps: unsafe_code is what the crate IS, not an exception \
+and records read in place: unsafe_code is what the crate is, not an exception \
 within it."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "crates/fluxor-launcher/"
-reason = """A single-purpose binary whose whole job is one fexecve — exec of an \
-open descriptor has no safe wrapper — and which prints its own diagnostics. Two \
-crate-level facts about a crate of one function."""
+files = ["crates/fluxor-sdk/src/lib.rs"]
+lints = ["unsafe_code"]
+reason = """The SDK's crypto and cores read and write caller buffers by pointer \
+and parse records in place: unsafe_code is what the crate is."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "crates/fluxor-uefi-loader/"
+files = ["crates/fluxor-rt/src/lib.rs"]
+lints = ["unsafe_code", "clippy::missing_safety_doc"]
+reason = """The module runtime is the module side of the syscall table — raw \
+pointers in, raw pointers out — and every one of its unsafe fns has the one \
+contract its crate docs state once, in place of a copy on each."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["crates/fluxor-uefi-loader/src/main.rs"]
+lints = ["unsafe_code"]
 reason = """A firmware application: everything it does is a call through a table of \
-foreign function pointers the firmware hands it, then a jump with the MMU off. \
-unsafe_code is what the crate is, not an exception within it."""
+foreign function pointers the firmware hands it, then a jump with the MMU off."""
 
 [[ci.hygiene.allow_crate_root]]
-prefix = "tests/"
-reason = """Test drivers: unwrap/expect are how a failed expectation becomes a test \
-failure, and the harness mounts the module cores so it inherits modules/'s \
-dead_code cause."""
+files = ["crates/fluxor-launcher/src/main.rs"]
+lints = ["unsafe_code"]
+reason = """The launcher's job is to exec an open descriptor (`fexecve`), which has \
+no safe wrapper."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["crates/fluxor-launcher/src/main.rs"]
+lints = ["clippy::print_stderr"]
+reason = """A binary that runs before the CLI exists: its one diagnostic, why no \
+CLI could be launched, goes to its own stderr."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "hosts/linux/eth/src/main.rs",
+    "hosts/linux/evdev/src/main.rs",
+    "hosts/linux/lane/src/lib.rs",
+    "hosts/linux/net/src/lib.rs",
+    "hosts/linux/terminal/src/lib.rs",
+    "hosts/linux/terminal/src/main.rs",
+    "hosts/linux/volume/src/lib.rs",
+    "hosts/linux/window/src/main.rs",
+    "hosts/linux/workload/src/lib.rs",
+]
+lints = ["unsafe_code"]
+reason = """The host lane and the host providers are processes at the Linux \
+boundary: shared-memory rings, descriptor passing, namespaces, mounts and raw \
+device descriptors are system calls with no safe std equivalent (each crate \
+root says which)."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["hosts/linux/workload/tests/plan.rs", "hosts/linux/workload/tests/sandbox.rs"]
+lints = ["unsafe_code"]
+reason = """The workload provider's proofs make a FIFO, read the ids and end the \
+sandboxes they start, all system calls."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["hosts/linux/gpu/tests/native.rs"]
+lints = ["clippy::print_stderr"]
+reason = """A suite that skips on a machine with no adapter says so on stderr."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tools/src/main.rs", "tools/src/lib.rs"]
+lints = ["unsafe_code", "clippy::print_stdout", "clippy::print_stderr"]
+reason = """The CLI is a user-facing binary: it prints from hundreds of sites, so \
+the crate-level statement is the honest one; and it calls libc where std \
+stops (each crate root says where)."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tools/src/bin/fluxor_collect.rs",
+    "tools/rig-observers/src/bin/observe_https_load.rs",
+    "tools/rig-observers/src/bin/observe_tls_load.rs",
+]
+lints = ["clippy::print_stdout", "clippy::print_stderr"]
+reason = """Binaries whose output is their interface: an operator's collector, and \
+rig backends whose NDJSON on stdout the rig reads."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tools/src/bin/observe_udp_capture.rs", "tools/src/bin/telemetry_monitor_udp.rs"]
+lints = ["unsafe_code", "clippy::print_stderr"]
+reason = """Rig backends that stop on a signal, installed with `libc::signal`, and \
+report a refused invocation on stderr."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tools/examples/agent_publish.rs", "tools/examples/emit_plan.rs"]
+lints = ["clippy::print_stderr"]
+reason = """Example CLI helpers that report their status on stderr."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tools/tests/connector_addressing.rs",
+    "tools/tests/scenario_cli.rs",
+    "tools/tests/trust_anchors_build.rs",
+    "tools/tests/wasm_host_shim_coverage.rs",
+    "tools/tests/wasm_kernel_export_coverage.rs",
+]
+lints = ["clippy::print_stdout", "clippy::print_stderr"]
+reason = """Integration tests that surface a subprocess's output to the test runner \
+for diagnosis on failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tools/tests/continuity_placement.rs",
+    "tools/tests/exec_composes_per_launch.rs",
+    "tools/tests/identity_key_admission.rs",
+    "tools/tests/run_isolation.rs",
+]
+lints = ["clippy::print_stderr"]
+reason = """Suites that skip where the machine lacks what they need, and say why on \
+the test runner's stderr."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tools/tests/wasm_kernel_export_coverage.rs"]
+lints = ["unsafe_code"]
+reason = """The suite wraps libc and signal-driven scaffolding around the CLI under \
+test."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tools/tests/dnssec_validation.rs"]
+lints = ["unsafe_code", "clippy::print_stdout", "clippy::unwrap_used", "clippy::indexing_slicing"]
+reason = """The validator and its crypto are SDK sources written for a PIC module, \
+unsafe by nature; the suite reads fixtures it controls and reports what \
+failed."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tools/tests/conn_guard_resume.rs"]
+lints = ["unsafe_code", "clippy::missing_safety_doc", "clippy::not_unsafe_ptr_arg_deref"]
+reason = """The suite calls a module's raw-pointer `extern "C"` entry points exactly as \
+the kernel loader does; the ABI is their contract."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/src/driver_harness.rs",
+    "tests/harness/src/frames.rs",
+    "tests/harness/src/gpu_contract.rs",
+    "tests/harness/src/ip_harness.rs",
+    "tests/harness/src/subprocess.rs",
+    "tests/harness/tests/cid_route_core.rs",
+    "tests/harness/tests/common/draw_vectors.rs",
+    "tests/harness/tests/common/fan_oracle.rs",
+    "tests/harness/tests/common/fan_rig.rs",
+    "tests/harness/tests/common/fs_object_fake.rs",
+    "tests/harness/tests/common/graph.rs",
+    "tests/harness/tests/common/object_exchange_rig.rs",
+    "tests/harness/tests/font_bake.rs",
+    "tests/harness/tests/rescue_tunnel_core.rs",
+    "tests/harness/tests/tls_label_identity.rs",
+]
+lints = ["dead_code"]
+reason = """Shared test scaffolding and whole-mounted cores: each suite that mounts \
+one uses the part it tests."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/harness/tests/tls_label_identity.rs"]
+lints = ["unused_imports"]
+reason = """The node scaffolding is shared with tls_continuity.rs; this suite uses \
+part of it."""
+
+[[ci.hygiene.allow_crate_root]]
+files = [
+    "tests/harness/tests/cli_fd_stream.rs",
+    "tests/harness/tests/key_seal_provenance.rs",
+    "tests/harness/tests/terminal_provider.rs",
+]
+lints = ["clippy::unwrap_used"]
+reason = """Test drivers: unwrap is how a failed expectation becomes a test failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/harness/tests/key_seal_provenance.rs", "tests/harness/tests/vc_mailbox.rs"]
+lints = ["clippy::expect_used"]
+reason = """Test drivers: expect is how a failed expectation becomes a test failure."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/harness/tests/cli_fd_stream.rs"]
+lints = ["unsafe_code"]
+reason = """Raw pipe descriptors are the subject under test."""
+
+[[ci.hygiene.allow_crate_root]]
+files = ["tests/fixtures/fs_write_smoke/mod.rs"]
+lints = ["dead_code", "unused_imports", "unreachable_patterns"]
+reason = """A diagnostic fixture module that exercises only the FS subset of the \
+surface it imports."""
 
 [ci.hygiene]
 # `permissive` allows bottom-of-file `#[cfg(test)] mod tests` blocks
-# under `max_inline_lines` in `tools/` and `contracts/`. `modules/`
+# under `max_inline_lines` in `tools/` and `crates/`. `modules/`
 # is under a hard ban — every PIC module is `no_std` and inline
 # tests would compile away silently.
 mode                = "permissive"

@@ -7,7 +7,7 @@
 //
 // A provider of `net.route` / `net.policy` is this store plus a realization:
 // the bare-metal `ip` realizes the tables itself in its next step (it reads
-// them here and records each entry's state with `set_state`); the Linux host
+// them here and records each entry's state with `set_state`); a process host's
 // provider renders them to the host as a replace arrives (a [`RouteRealizer`]
 // or a policy apply hook, run before the store keeps the table). The
 // argument decoding, the bounds, the validation, the one-writer binding, the
@@ -34,16 +34,11 @@
 
 use fluxor_abi::contracts::net::policy as pol;
 use fluxor_abi::contracts::net::route as rt;
+use fluxor_abi::wire::le;
 
-const EINVAL: i32 = -22;
-const EBUSY: i32 = -16;
-const ENOSPC: i32 = -28;
-const ENOENT: i32 = -2;
-const ERANGE: i32 = -34;
-const EEXIST: i32 = -17;
-const E2BIG: i32 = -7;
-const EACCES: i32 = -13;
-const ENOSYS: i32 = -38;
+use fluxor_abi::kernel_abi::answer::{
+    BUSY, DENIED, EXISTS, INVALID, NOT_FOUND, NO_SPACE, SHORT_BUFFER, TOO_BIG, UNKNOWN_OP,
+};
 
 /// A module occupancy: the module slot and that slot's generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,25 +74,13 @@ pub struct Caller {
     pub writer: Writer,
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes([
-        *b.get(at)?,
-        *b.get(at + 1)?,
-        *b.get(at + 2)?,
-        *b.get(at + 3)?,
-    ]))
-}
-
-fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    let mut v = [0u8; 8];
-    for (i, d) in v.iter_mut().enumerate() {
-        *d = *b.get(at + i)?;
-    }
-    Some(u64::from_le_bytes(v))
+/// One contract call on a table store: who made it, the opcode, and its
+/// `arg` and `data` buffers.
+pub struct TableCall<'a> {
+    pub caller: Caller,
+    pub opcode: u32,
+    pub arg: &'a mut [u8],
+    pub data: &'a mut [u8],
 }
 
 /// Copy `src` into `dst` from `at`; false when it does not fit.
@@ -121,7 +104,7 @@ pub fn answer_caps(arg: &mut [u8], caps: u32) -> i32 {
     if put(arg, 0, &caps.to_le_bytes()) {
         0
     } else {
-        EINVAL
+        INVALID
     }
 }
 
@@ -152,7 +135,7 @@ pub struct RouteMeta {
 pub trait RouteRealizer {
     /// What the realization does now (`route::caps`).
     fn caps(&mut self) -> u32;
-    /// Realize the whole segment table; `Err(errno)` refuses the replace and
+    /// Realize the whole segment table; `Err(answer)` refuses the replace and
     /// the stored table is left as it was.
     fn segments(&mut self, new: &[rt::Segment]) -> Result<(), i32>;
     /// Realize the whole peer-route table.
@@ -247,8 +230,8 @@ impl RouteTables<'_> {
     }
 
     /// What an address naming `segment_id` (≥ 1) must satisfy before it is
-    /// installed on it: the segment exists (`ENOENT`), and the address is the
-    /// segment's family, inside its prefix and not its gateway (`EINVAL`).
+    /// installed on it: the segment exists (`NOT_FOUND`), and the address is the
+    /// segment's family, inside its prefix and not its gateway (`INVALID`).
     pub fn validate_attach(
         &self,
         family: u8,
@@ -256,10 +239,10 @@ impl RouteTables<'_> {
         segment_id: u16,
     ) -> Result<rt::Segment, i32> {
         let Some(s) = self.segment(segment_id) else {
-            return Err(ENOENT);
+            return Err(NOT_FOUND);
         };
         if !s.prefix.contains(family, addr) || s.gateway == *addr {
-            return Err(EINVAL);
+            return Err(INVALID);
         }
         Ok(s)
     }
@@ -321,7 +304,7 @@ impl RouteTables<'_> {
         }
     }
 
-    /// Capacity and writer: `ENOSPC` past the table, `EBUSY` while another
+    /// Capacity and writer: `NO_SPACE` past the table, `BUSY` while another
     /// live module is its writer.
     fn admit(
         &self,
@@ -332,10 +315,10 @@ impl RouteTables<'_> {
         live: &impl Fn(Writer) -> bool,
     ) -> Result<(), i32> {
         if n > cap {
-            return Err(ENOSPC);
+            return Err(NO_SPACE);
         }
         if !self.may_write(t, w, live) {
-            return Err(EBUSY);
+            return Err(BUSY);
         }
         Ok(())
     }
@@ -350,7 +333,7 @@ impl RouteTables<'_> {
         mut realizer: Option<&mut impl RouteRealizer>,
     ) -> i32 {
         let Some(&n) = a.first() else {
-            return EINVAL;
+            return INVALID;
         };
         let n = n as usize;
         if let Err(e) = self.admit(
@@ -365,23 +348,23 @@ impl RouteTables<'_> {
         let mut at = 1;
         for i in 0..n {
             let Some((s, next)) = rt::segment_at(a, at) else {
-                return EINVAL;
+                return INVALID;
             };
             // Ids and gateways name one segment each.
             let dup = self.spare_segs.iter().take(i).any(|o| {
                 o.id == s.id || (o.prefix.family == s.prefix.family && o.gateway == s.gateway)
             });
             if dup {
-                return EINVAL;
+                return INVALID;
             }
             match self.spare_segs.get_mut(i) {
                 Some(d) => *d = s,
-                None => return ENOSPC,
+                None => return NO_SPACE,
             }
             at = next;
         }
         if at != a.len() {
-            return EINVAL;
+            return INVALID;
         }
         // A segment a workload is attached to may not go or change.
         let had = self.n(T_SEG);
@@ -395,7 +378,7 @@ impl RouteTables<'_> {
                 None => attached(o.id),
             };
             if !kept && in_use {
-                return EBUSY;
+                return BUSY;
             }
         }
         if let Some(r) = realizer {
@@ -418,15 +401,15 @@ impl RouteTables<'_> {
         live: &impl Fn(Writer) -> bool,
         realizer: Option<&mut impl RouteRealizer>,
     ) -> i32 {
-        let Some(n) = u16_at(a, 0).map(usize::from) else {
-            return EINVAL;
+        let Some(n) = le::u16_at(a, 0).map(usize::from) else {
+            return INVALID;
         };
         let cap = self.routes.len().min(self.spare_routes.len());
         if let Err(e) = self.admit(T_ROUTE, n, cap, w, live) {
             return e;
         }
         if a.len() != 2 + n * rt::peer::SIZE {
-            return EINVAL;
+            return INVALID;
         }
         for i in 0..n {
             match rt::route_at(a, 2 + i * rt::peer::SIZE) {
@@ -434,9 +417,9 @@ impl RouteTables<'_> {
                 // the node has no better route to — its uplink's included.
                 Some(r) if r.prefix.len > 0 => match self.spare_routes.get_mut(i) {
                     Some(d) => *d = r,
-                    None => return ENOSPC,
+                    None => return NO_SPACE,
                 },
-                _ => return EINVAL,
+                _ => return INVALID,
             }
         }
         if let Some(r) = realizer {
@@ -459,19 +442,19 @@ impl RouteTables<'_> {
         live: &impl Fn(Writer) -> bool,
         realizer: Option<&mut impl RouteRealizer>,
     ) -> i32 {
-        let Some(n) = u16_at(a, 0).map(usize::from) else {
-            return EINVAL;
+        let Some(n) = le::u16_at(a, 0).map(usize::from) else {
+            return INVALID;
         };
         let cap = self.held.len().min(self.spare_held.len());
         if let Err(e) = self.admit(T_HELD, n, cap, w, live) {
             return e;
         }
         if a.len() != 2 + n * rt::held::SIZE {
-            return EINVAL;
+            return INVALID;
         }
         for i in 0..n {
             let Some(h) = rt::held_at(a, 2 + i * rt::held::SIZE) else {
-                return EINVAL;
+                return INVALID;
             };
             let dup = self
                 .spare_held
@@ -479,11 +462,11 @@ impl RouteTables<'_> {
                 .take(i)
                 .any(|o| o.family == h.family && o.addr == h.addr);
             if dup {
-                return EINVAL;
+                return INVALID;
             }
             match self.spare_held.get_mut(i) {
                 Some(d) => *d = h,
-                None => return ENOSPC,
+                None => return NO_SPACE,
             }
         }
         if let Some(r) = realizer {
@@ -550,10 +533,10 @@ impl RouteTables<'_> {
     }
 
     /// READ: `[state_generation:u64]` then every entry, in table order.
-    /// `ERANGE` when they do not fit (the generation is still written).
+    /// `SHORT_BUFFER` when they do not fit (the generation is still written).
     pub fn read(&mut self, out: &mut [u8], realizer: Option<&mut impl RouteRealizer>) -> i32 {
         if out.len() < 8 {
-            return EINVAL;
+            return INVALID;
         }
         if let Some(r) = realizer {
             self.refresh(r);
@@ -562,7 +545,7 @@ impl RouteTables<'_> {
         let total = self.n(T_SEG) + self.n(T_ROUTE) + self.n(T_HELD);
         let need = 8 + total * rt::entry::SIZE;
         if need > out.len() {
-            return ERANGE;
+            return SHORT_BUFFER;
         }
         let mut at = 8;
         for t in [T_SEG, T_ROUTE, T_HELD] {
@@ -581,27 +564,26 @@ impl RouteTables<'_> {
 
     /// The contract's dispatch. `caps` is what the provider realizes now
     /// (a realizer's own answer wins); `attached` says whether a workload is
-    /// attached to a segment where no realizer does. Tables travel in `data`;
-    /// CAPS answers in `arg`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one call carries the caller, the op and the provider's hooks"
-    )]
+    /// attached to a segment where no realizer does. Tables travel in the
+    /// call's `data`; CAPS answers in its `arg`.
     pub fn dispatch(
         &mut self,
-        caller: Caller,
+        call: TableCall<'_>,
         caps: u32,
-        opcode: u32,
-        arg: &mut [u8],
-        data: &mut [u8],
         live: &impl Fn(Writer) -> bool,
         attached: &impl Fn(u16) -> bool,
         mut realizer: Option<&mut impl RouteRealizer>,
     ) -> i32 {
+        let TableCall {
+            caller,
+            opcode,
+            arg,
+            data,
+        } = call;
         // The node's routing is the node's: only a module acting with its
         // authority reaches it, whatever else it holds.
         if !caller.node {
-            return EACCES;
+            return DENIED;
         }
         let w = caller.writer;
         match opcode {
@@ -619,7 +601,7 @@ impl RouteTables<'_> {
             // The tables keep nothing across a start; a realization that
             // keeps host state ends its resync before the call reaches here.
             rt::RESYNC_END => 0,
-            _ => ENOSYS,
+            _ => UNKNOWN_OP,
         }
     }
 }
@@ -691,7 +673,7 @@ impl PolicyBinding {
 
 /// What a platform does with a table it accepted, called as
 /// `hook(name, old, new)`: `old` is what the store held (None: no such
-/// table), `new` what it will hold (None: a CLEAR). `Err(errno)` refuses the
+/// table), `new` what it will hold (None: a CLEAR). `Err(answer)` refuses the
 /// change and the stored table is left as it was. [`NoHook`] names the type
 /// of a provider that passes none.
 pub type NoHook = fn(&[u8], Option<&[u8]>, Option<&[u8]>) -> Result<(), i32>;
@@ -760,10 +742,10 @@ fn attach_entry(a: &[u8], at: usize) -> Option<(&[u8], u64, Option<u32>, usize)>
         return None;
     }
     let name = a.get(at + 1..at + 1 + n)?;
-    let applied = u64_at(a, at + 1 + n)?;
+    let applied = le::u64_at(a, at + 1 + n)?;
     let mut next = at + 1 + n + pol::ATTACH_TAIL;
     let cap = if with_cap {
-        let c = u32_at(a, next)?;
+        let c = le::u32_at(a, next)?;
         next += pol::ATTACH_CAPACITY_TAIL;
         Some(c)
     } else {
@@ -862,12 +844,12 @@ impl PolicyStore<'_> {
     /// ATTACH: bind (or report on) every named table, all or none.
     pub fn attach(&mut self, a: &[u8], w: Writer, live: &impl Fn(Writer) -> bool) -> i32 {
         if a.is_empty() {
-            return EINVAL;
+            return INVALID;
         }
         let mut at = 0;
         while at < a.len() {
             let Some((_, _, _, next)) = attach_entry(a, at) else {
-                return EINVAL;
+                return INVALID;
             };
             at = next;
         }
@@ -877,7 +859,7 @@ impl PolicyStore<'_> {
         let mut at = 0;
         while let Some((name, _, _, next)) = attach_entry(a, at) {
             match self.bindings.iter().find(|b| b.is(name)) {
-                Some(b) if b.current(live) && b.enforcer != w => return EBUSY,
+                Some(b) if b.current(live) && b.enforcer != w => return BUSY,
                 Some(b) if b.current(live) => {}
                 _ => needed += 1,
             }
@@ -889,7 +871,7 @@ impl PolicyStore<'_> {
             .filter(|b| !b.live || !b.current(live))
             .count();
         if needed > free {
-            return ENOSPC;
+            return NO_SPACE;
         }
         // Pass 2: bind and record.
         let mut at = 0;
@@ -941,7 +923,7 @@ impl PolicyStore<'_> {
         hook: Option<&mut impl FnMut(&[u8], Option<&[u8]>, Option<&[u8]>) -> Result<(), i32>>,
     ) -> Result<u64, i32> {
         if rules.len() > self.table_bytes() {
-            return Err(ENOSPC);
+            return Err(NO_SPACE);
         }
         pol::validate(rules, caps)?;
         // A service is one table's: one that overlaps a service another
@@ -949,7 +931,7 @@ impl PolicyStore<'_> {
         // translations.
         for (i, t) in self.tables.iter().enumerate() {
             if t.live && !t.is(name) && pol::shares_service(rules, self.rules_of(i)) {
-                return Err(EEXIST);
+                return Err(EXISTS);
             }
         }
         // A table its bound enforcer cannot hold is refused before it is
@@ -962,13 +944,13 @@ impl PolicyStore<'_> {
             .filter(|c| *c != 0);
         if let Some(cap) = bound {
             if rules.len() > cap as usize {
-                return Err(E2BIG);
+                return Err(TOO_BIG);
             }
         }
         let existing = self.tables.iter().position(|t| t.is(name));
         let idx = match existing {
             Some(i) => i,
-            None => self.tables.iter().position(|t| !t.live).ok_or(ENOSPC)?,
+            None => self.tables.iter().position(|t| !t.live).ok_or(NO_SPACE)?,
         };
         // Apply before storing: a platform that refuses the table leaves the
         // old one in force and in the store.
@@ -1030,64 +1012,63 @@ impl PolicyStore<'_> {
             Some(0) => Name::of(&[]),
             _ => match name_at(arg) {
                 Some(n) => Name::of(n),
-                None => return EINVAL,
+                None => return INVALID,
             },
         };
         if arg.len() < pol::state::BYTES {
-            return EINVAL;
+            return INVALID;
         }
         if name.len == 0 {
             put(arg, 0, &state_bytes(self.store_generation(), 0, 0));
             return 0;
         }
         let Some(i) = self.tables.iter().position(|t| t.is(name.bytes())) else {
-            return ENOENT;
+            return NOT_FOUND;
         };
         let Some(t) = self.tables.get(i) else {
-            return ENOENT;
+            return NOT_FOUND;
         };
         let (applied, flags) = self.table_state(t, live);
         put(arg, 0, &state_bytes(t.generation, applied, flags));
         let rules = self.rules_of(i);
         if !put(out, 0, rules) {
-            return ERANGE;
+            return SHORT_BUFFER;
         }
         rules.len() as i32
     }
 
     /// The contract's dispatch, for a provider that realizes `caps` and
     /// runs `hook` (if any) on every change; `enforces`: the provider's own
-    /// realization applies what it stores. `arg` = the name record (and the
-    /// answer); `data` = the rules.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one call carries the caller, the op and the provider's hooks"
-    )]
+    /// realization applies what it stores. The call's `arg` = the name
+    /// record (and the answer); its `data` = the rules.
     pub fn dispatch(
         &mut self,
-        caller: Caller,
+        call: TableCall<'_>,
         caps: u32,
         enforces: bool,
-        opcode: u32,
-        arg: &mut [u8],
-        data: &mut [u8],
         live: &impl Fn(Writer) -> bool,
         hook: Option<&mut impl FnMut(&[u8], Option<&[u8]>, Option<&[u8]>) -> Result<(), i32>>,
     ) -> i32 {
+        let TableCall {
+            caller,
+            opcode,
+            arg,
+            data,
+        } = call;
         match opcode {
             pol::CAPS => answer_caps(arg, caps),
             pol::READ => self.read(arg, data, live),
             // The tables are the node's: replacing, clearing and vouching
             // for them need its authority.
-            _ if !caller.node => EACCES,
+            _ if !caller.node => DENIED,
             pol::ATTACH => self.attach(arg, caller.writer, live),
             pol::REPLACE => {
                 let Some(n) = name_at(arg) else {
-                    return EINVAL;
+                    return INVALID;
                 };
                 let name = Name::of(n);
                 if arg.len() < 8 {
-                    return EINVAL;
+                    return INVALID;
                 }
                 match self.replace(name.bytes(), data, caps, enforces, live, hook) {
                     Ok(g) => {
@@ -1099,12 +1080,12 @@ impl PolicyStore<'_> {
             }
             pol::CLEAR => {
                 let Some(n) = name_at(arg) else {
-                    return EINVAL;
+                    return INVALID;
                 };
                 let name = Name::of(n);
                 self.clear(name.bytes(), hook)
             }
-            _ => ENOSYS,
+            _ => UNKNOWN_OP,
         }
     }
 }

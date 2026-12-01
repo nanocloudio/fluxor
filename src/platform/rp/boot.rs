@@ -333,13 +333,6 @@ core::arch::global_asm!(
 
 #[cfg(feature = "rp")]
 unsafe extern "C" {
-    /// The fault entry, in assembly above. The protection trap reaches it by
-    /// name for the kernel's own faults.
-    #[allow(
-        dead_code,
-        reason = "reached from the protection trap's assembly by name"
-    )]
-    fn FaultTrampoline() -> !;
     /// Where a fault goes once decoded. Defined by the runtime, which owns
     /// the console the report has to reach; this file cannot log.
     fn fluxor_fault_park(pc: u32, lr: u32, cfsr: u32, hfsr: u32, bfar: u32) -> !;
@@ -351,7 +344,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// Called only from [`FaultTrampoline`], with `frame` equal to the `msp`
+/// Called only from `FaultTrampoline` (the assembly above), with `frame` equal to the `msp`
 /// the core left pointing at the exception frame it stacked. Any other
 /// caller passes a pointer that is not a frame, and the eight words read
 /// through it are whatever happened to be there.
@@ -362,10 +355,6 @@ unsafe extern "C" {
 #[cfg(feature = "rp")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fluxor_fault_report(frame: *const u32) -> ! {
-    const SCB_CFSR: usize = 0xE000_ED28;
-    const SCB_HFSR: usize = 0xE000_ED2C;
-    const SCB_BFAR: usize = 0xE000_ED38;
-
     // SAFETY: the frame pointer is what the core pushed for this exception
     // (see the function's contract); words 5 and 6 are lr and pc.
     let (lr, pc) = unsafe {
@@ -375,18 +364,11 @@ pub unsafe extern "C" fn fluxor_fault_report(frame: *const u32) -> ! {
         )
     };
 
-    let (cfsr, hfsr, bfar) = if vector::slot_is_implemented(vector::index::BUS_FAULT) {
-        // SAFETY: architecturally fixed SCB addresses, present on this core.
-        unsafe {
-            (
-                core::ptr::read_volatile(SCB_CFSR as *const u32),
-                core::ptr::read_volatile(SCB_HFSR as *const u32),
-                core::ptr::read_volatile(SCB_BFAR as *const u32),
-            )
-        }
-    } else {
-        (0, 0, 0)
-    };
+    let (cfsr, hfsr, bfar) = (
+        crate::arch::cortex_m::fault::status(),
+        crate::arch::cortex_m::fault::escalation(),
+        crate::arch::cortex_m::fault::address(),
+    );
 
     // A fault on the second core is the node's, and core 0 owns the console
     // and the reset: core 1 hands it over from a whole stack.
@@ -499,7 +481,7 @@ const fn exception_slot(slot: usize) -> Vector {
 /// Any external interrupt without a handler of its own.
 ///
 /// Routes to the `irq` trampoline by IRQ number, which is what
-/// `irq_bind` promises an `irq` module. `irq_trampoline` returns -1
+/// `irq_bind` promises an `irq` module. `irq_trampoline` returns `NOT_FOUND`
 /// when no module owns the line; left pending, such an interrupt would
 /// re-fire for ever, so the line is masked. A module that owns the IRQ
 /// clears its own peripheral source inside `module_isr_entry`.

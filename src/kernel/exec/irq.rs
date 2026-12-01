@@ -93,7 +93,7 @@ pub struct IrqRegistration<'a> {
 /// fault stopped its dispatch. The caller binds the IRQ afterwards. The
 /// module's fault policy is read here, as for `timer::register_module`.
 ///
-/// Returns the slot index on success, or -1 if full.
+/// Returns the slot index on success, or `NO_SPACE` when every slot is held.
 ///
 /// Called on the scheduler thread; a slot is written only while inactive,
 /// as for `timer::register_module`.
@@ -107,7 +107,7 @@ pub fn register_module(reg: IrqRegistration<'_>) -> i32 {
         let held_by = |s: &IrqSlot| (!s.latch.is_active()).then_some(s.module_index);
         let Some(idx) = claim_slot(slots, count, held_by, reg.module_index) else {
             crate::error!("[irq] full ({MAX_IRQ_MODULES} slots)");
-            return -1;
+            return crate::kernel::sys::answer::NO_SPACE;
         };
         let slot = &mut slots[idx];
         if slot.module_index != reg.module_index {
@@ -150,14 +150,15 @@ pub(super) unsafe fn clear_slots() {
 /// `irq_number` and calls its `isr_entry`.
 ///
 /// Sets `scheduler::current_module_index` to the matching slot's module
-/// index for the duration of the dispatch so the runtime EACCES gate
+/// index for the duration of the dispatch so the runtime DENIED gate
 /// (`scheduler::deny_interrupt_mode_syscall`) fires correctly if the entry
 /// inadvertently calls a forbidden syscall. The original current-module
 /// pointer is restored after the step.
 ///
 /// The entry's answer and budget check go to the slot's latch.
 ///
-/// Returns 0 if handled, -1 if no module dispatches this IRQ.
+/// Returns 0 if handled, `NOT_FOUND` if no module dispatches this IRQ, `BUSY`
+/// while dispatch is closed.
 ///
 /// # Safety
 /// Called from interrupt context.
@@ -166,7 +167,7 @@ pub(super) unsafe fn clear_slots() {
 #[inline(never)]
 pub unsafe fn irq_trampoline(irq_number: u16) -> i32 {
     if !enter() {
-        return -1;
+        return crate::kernel::sys::answer::BUSY;
     }
     let count = COUNT as usize;
     let slots = &raw mut SLOTS;
@@ -201,7 +202,7 @@ pub unsafe fn irq_trampoline(irq_number: u16) -> i32 {
     }
     crate::kernel::exec::scheduler::set_current_module(saved_module);
     leave();
-    -1 // No module found for this IRQ
+    crate::kernel::sys::answer::NOT_FOUND // No module found for this IRQ
 }
 
 /// The metrics of slot `idx`, while it dispatches.
@@ -212,12 +213,6 @@ pub(super) fn slot_metrics(idx: usize) -> Option<InterruptMetrics> {
         let slots = &*slots_ptr;
         (idx < COUNT as usize && slots[idx].latch.is_active()).then(|| slots[idx].metrics)
     }
-}
-
-/// The number of claimed `irq` slots.
-pub(super) fn count() -> u8 {
-    // SAFETY: a u8 static; aligned read.
-    unsafe { COUNT }
 }
 
 /// The bridges of `module_index`'s dispatching slot.

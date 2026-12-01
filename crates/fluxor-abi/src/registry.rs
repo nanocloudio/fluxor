@@ -10,7 +10,7 @@ pub const SEMANTIC_EPOCH: u32 = 1;
 /// Contract ids are below this: the width of the first grant word.
 pub const MAX_CONTRACTS: usize = 64;
 /// Contract ids the registry assigns.
-pub const CONTRACTS_ASSIGNED: usize = 45;
+pub const CONTRACTS_ASSIGNED: usize = 46;
 
 /// Accounted pools: kernel pools `1..=KERNEL_COUNT`, module-served pools
 /// `MODULE_BASE..MODULE_BASE + MODULE_COUNT`, each dense.
@@ -25,7 +25,7 @@ pub mod pool {
     pub const CHANNELS: u16 = 0x0004;
     /// Event slot table (slots).
     pub const EVENTS: u16 = 0x0005;
-    /// Timer-fd slot table (slots).
+    /// Timer-handle slot table (slots).
     pub const TIMERS: u16 = 0x0006;
     /// Workload owner table (slots).
     pub const OWNERS: u16 = 0x0007;
@@ -35,29 +35,27 @@ pub mod pool {
     pub const ELASTIC_REGION: u16 = 0x0009;
     /// Host-process sandboxes held at once, finished ones included (slots).
     pub const SANDBOXES: u16 = 0x000a;
-    /// Interactive terminal sessions open at once (slots).
-    pub const TTY_SESSIONS: u16 = 0x000b;
     /// Provider handles the kernel tracks for teardown at once (slots).
-    pub const HANDLES: u16 = 0x000c;
+    pub const HANDLES: u16 = 0x000b;
     /// State-arena free-list entries: the holes freed modules leave below the bump mark (slots).
-    pub const STATE_FREE_LIST: u16 = 0x000d;
+    pub const STATE_FREE_LIST: u16 = 0x000c;
     /// Lends open at once (slots): spans a module registered for the provider of one of its sessions to use past a call.
-    pub const LENDS: u16 = 0x000e;
+    pub const LENDS: u16 = 0x000d;
     /// Isolation slots (slots): modules a node runs under their own translation regime at once; a gated workload module takes one for its life.
-    pub const ISOLATED_SLOTS: u16 = 0x000f;
+    pub const ISOLATED_SLOTS: u16 = 0x000e;
     /// Code region (bytes): workload packs and update images, in 64 KiB granules.
-    pub const CODE_REGION: u16 = 0x0010;
+    pub const CODE_REGION: u16 = 0x000f;
     /// Buffer-arena free extents (slots): the holes closed channels leave below the bump mark.
-    pub const BUFFER_FREE_LIST: u16 = 0x0011;
+    pub const BUFFER_FREE_LIST: u16 = 0x0010;
     /// Elastic grants live at once (slots): rows of the state arena's grant table.
-    pub const ELASTIC_GRANTS: u16 = 0x0012;
+    pub const ELASTIC_GRANTS: u16 = 0x0011;
     /// Store subscriptions (slots): one per watched prefix per module, held in the heap of the graph's `storage.namespace` providers, which the composer sizes from what the graph's store consumers declare.
     ///
     /// Served by `storage.namespace` providers.
     pub const STORE_SUBS: u16 = 0x0100;
 
     /// Kernel pools: ids `1..=KERNEL_COUNT`.
-    pub const KERNEL_COUNT: usize = 18;
+    pub const KERNEL_COUNT: usize = 17;
     /// First module-served pool id.
     pub const MODULE_BASE: u16 = 0x0100;
     /// Module-served pools: ids `MODULE_BASE..MODULE_BASE + MODULE_COUNT`.
@@ -93,7 +91,6 @@ pub mod pool {
             MODULE_SLOTS => Some("module_slots"),
             ELASTIC_REGION => Some("elastic_region"),
             SANDBOXES => Some("sandboxes"),
-            TTY_SESSIONS => Some("tty_sessions"),
             HANDLES => Some("handles"),
             STATE_FREE_LIST => Some("state_free_list"),
             LENDS => Some("lends"),
@@ -119,7 +116,6 @@ pub mod pool {
             "module_slots" => Some(MODULE_SLOTS),
             "elastic_region" => Some(ELASTIC_REGION),
             "sandboxes" => Some(SANDBOXES),
-            "tty_sessions" => Some(TTY_SESSIONS),
             "handles" => Some(HANDLES),
             "state_free_list" => Some(STATE_FREE_LIST),
             "lends" => Some(LENDS),
@@ -133,7 +129,7 @@ pub mod pool {
     }
 
     /// Every pool id, kernel pools first, ascending.
-    pub const ALL: [u16; 19] = [
+    pub const ALL: [u16; 18] = [
         STATE_ARENA,
         BUFFER_ARENA,
         CONFIG_ARENA,
@@ -144,7 +140,6 @@ pub mod pool {
         MODULE_SLOTS,
         ELASTIC_REGION,
         SANDBOXES,
-        TTY_SESSIONS,
         HANDLES,
         STATE_FREE_LIST,
         LENDS,
@@ -195,9 +190,11 @@ pub mod grant {
     pub const RESOURCE_OWNER_CHARGE: u8 = 18;
     /// Bind a hardware interrupt line to an event this module owns (`BIND_IRQ`). A line is the node's device, so a workload's module never holds it.
     pub const EVENT_BIND_IRQ: u8 = 19;
+    /// Read the platform's slow raw noise source sample by sample (`ENTROPY_RAW`), for an operator's re-validation of the source under the random pool. The samples are never credited to the pool nor absorbed into it.
+    pub const KERNEL_ENTROPY_RAW: u8 = 20;
 
     /// The op-level grants a gated module may not hold.
-    pub const REACH_KERNEL: u64 = 0xdfebf;
+    pub const REACH_KERNEL: u64 = 0x1dfebf;
 
     /// The bit an op-level grant's name stands for.
     pub fn of_name(name: &str) -> Option<u8> {
@@ -220,6 +217,7 @@ pub mod grant {
             "lend.borrow" => Some(LEND_BORROW),
             "resource.owner_charge" => Some(RESOURCE_OWNER_CHARGE),
             "event.bind_irq" => Some(EVENT_BIND_IRQ),
+            "kernel.entropy_raw" => Some(KERNEL_ENTROPY_RAW),
             _ => None,
         }
     }
@@ -245,6 +243,7 @@ pub mod grant {
             LEND_BORROW => Some("lend.borrow"),
             RESOURCE_OWNER_CHARGE => Some("resource.owner_charge"),
             EVENT_BIND_IRQ => Some("event.bind_irq"),
+            KERNEL_ENTROPY_RAW => Some("kernel.entropy_raw"),
             _ => None,
         }
     }
@@ -292,38 +291,45 @@ pub mod entry_point {
 }
 
 /// Negative return values.
-pub mod errno {
+pub mod answer {
     pub const OK: i32 = 0;
-    pub const ERROR: i32 = -1;
-    pub const EACCES: i32 = -13;
-    pub const EFAULT: i32 = -14;
-    pub const ENXIO: i32 = -6;
-    pub const EBADF: i32 = -9;
-    pub const EIO: i32 = -5;
-    pub const EAGAIN: i32 = -11;
-    pub const ENOMEM: i32 = -12;
-    pub const ENOSPC: i32 = -28;
-    pub const EROFS: i32 = -30;
-    pub const E2BIG: i32 = -7;
-    pub const EEXIST: i32 = -17;
-    pub const EISDIR: i32 = -21;
-    pub const EXDEV: i32 = -18;
-    pub const ENOTEMPTY: i32 = -39;
-    pub const ESRCH: i32 = -3;
-    pub const EBUSY: i32 = -16;
-    pub const ENODEV: i32 = -19;
-    pub const ENOEXEC: i32 = -8;
-    pub const EINVAL: i32 = -22;
-    pub const EINPROGRESS: i32 = -36;
-    pub const ENOSYS: i32 = -38;
-    pub const ENOENT: i32 = -2;
-    pub const ERANGE: i32 = -34;
-    pub const EOVERFLOW: i32 = -75;
-    pub const ENOTSUP: i32 = -95;
-    pub const ENOTCONN: i32 = -107;
-    pub const ETIMEDOUT: i32 = -110;
-    pub const ECONNREFUSED: i32 = -111;
-    pub const ERETAINED: i32 = -200;
+    pub const FAILED: i32 = -1;
+    pub const DENIED: i32 = -13;
+    pub const BAD_ADDRESS: i32 = -14;
+    pub const NO_UNIT: i32 = -6;
+    pub const BAD_HANDLE: i32 = -9;
+    pub const IO_FAILED: i32 = -5;
+    pub const RETRY: i32 = -11;
+    pub const NO_MEMORY: i32 = -12;
+    pub const NO_SPACE: i32 = -28;
+    pub const READ_ONLY: i32 = -30;
+    pub const TOO_BIG: i32 = -7;
+    pub const EXISTS: i32 = -17;
+    pub const IS_DIRECTORY: i32 = -21;
+    pub const NOT_DIRECTORY: i32 = -20;
+    pub const TOO_MANY_OPEN: i32 = -23;
+    pub const CROSS_DEVICE: i32 = -18;
+    pub const NOT_EMPTY: i32 = -39;
+    pub const NO_SUBJECT: i32 = -3;
+    pub const BUSY: i32 = -16;
+    pub const NO_DEVICE: i32 = -19;
+    pub const NOT_EXECUTABLE: i32 = -8;
+    pub const INVALID: i32 = -22;
+    pub const IN_PROGRESS: i32 = -36;
+    pub const UNKNOWN_OP: i32 = -38;
+    pub const NOT_FOUND: i32 = -2;
+    pub const SHORT_BUFFER: i32 = -34;
+    pub const OVERFLOW: i32 = -75;
+    pub const WRONG_MODE: i32 = -95;
+    pub const MESSAGE_TOO_LONG: i32 = -90;
+    pub const ADDRESS_IN_USE: i32 = -98;
+    pub const ADDRESS_UNAVAILABLE: i32 = -99;
+    pub const UNREACHABLE: i32 = -101;
+    pub const NO_BUFFERS: i32 = -105;
+    pub const NOT_CONNECTED: i32 = -107;
+    pub const TIMED_OUT: i32 = -110;
+    pub const REFUSED: i32 = -111;
+    pub const RETAINED: i32 = -200;
 }
 
 /// Readiness bits `HANDLE_POLL` answers.
@@ -677,12 +683,6 @@ pub mod workload {
 
 pub mod host_process {
     pub const ID: u16 = 0x0018;
-    pub const READ: u32 = 0x1800;
-    pub const EXEC: u32 = 0x1801;
-    pub const TTY_OPEN: u32 = 0x1802;
-    pub const TTY_STEP: u32 = 0x1803;
-    pub const TTY_RESIZE: u32 = 0x1804;
-    pub const TTY_CLOSE: u32 = 0x1805;
     pub const PROC_SPAWN: u32 = 0x1806;
     pub const PROC_READ: u32 = 0x1807;
     pub const PROC_STATUS: u32 = 0x1808;
@@ -699,6 +699,12 @@ pub mod host_mount {
     pub const REMOVE_TREE: u32 = 0x1904;
     pub const GROUP_TREE: u32 = 0x1905;
     pub const MKDIR_MODE: u32 = 0x1906;
+    pub const NBD_ATTACH: u32 = 0x1907;
+    pub const NBD_DETACH: u32 = 0x1908;
+    pub const FLUSH: u32 = 0x1909;
+    pub const MKFS: u32 = 0x190a;
+    pub const FSCK: u32 = 0x190b;
+    pub const SIGNATURE: u32 = 0x190c;
     pub const CAPS: u32 = 0x19ff;
 }
 
@@ -735,7 +741,7 @@ pub mod platform_dma {
     pub const ABORT: u32 = 0x1e84;
 }
 
-pub mod platform_dma_fd {
+pub mod platform_dma_handle {
     pub const ID: u16 = 0x001f;
     pub const CREATE: u32 = 0x1f85;
     pub const START: u32 = 0x1f86;
@@ -798,6 +804,7 @@ pub mod flash {
 pub mod diag {
     pub const ID: u16 = 0x0025;
     pub const LOG_RING_DRAIN: u32 = 0x2564;
+    pub const ENTROPY_RAW: u32 = 0x2565;
 }
 
 pub mod rp_raw {
@@ -894,6 +901,20 @@ pub mod image_decode {
     pub const CLOSE: u32 = 0x2c02;
 }
 
+pub mod host_tree {
+    pub const ID: u16 = 0x002d;
+    pub const BEGIN: u32 = 0x2d00;
+    pub const ENTRY: u32 = 0x2d01;
+    pub const WRITE: u32 = 0x2d02;
+    pub const WHITEOUT: u32 = 0x2d03;
+    pub const OPAQUE: u32 = 0x2d04;
+    pub const LAYER: u32 = 0x2d05;
+    pub const COMMIT: u32 = 0x2d06;
+    pub const CLOSE: u32 = 0x2d07;
+    pub const REMOVE: u32 = 0x2d08;
+    pub const CAPS: u32 = 0x2dff;
+}
+
 pub mod counters {
     pub const ID: u16 = 0x001a;
     pub const DESCRIBE: u32 = 0x1a00;
@@ -932,17 +953,19 @@ pub fn contract_of_name(name: &str) -> Option<u16> {
         "net_policy" => Some(0x0015),
         "net_route" => Some(0x0016),
         "workload" => Some(0x0017),
+        "host_process" => Some(0x0018),
         "host_mount" => Some(0x0019),
         "usb_host" => Some(0x001b),
         "pcie_device" => Some(0x001c),
         "platform_nic_ring" => Some(0x001d),
         "platform_dma" => Some(0x001e),
-        "platform_dma_fd" => Some(0x001f),
+        "platform_dma_handle" => Some(0x001f),
         "metal_device" => Some(0x0024),
         "storage.custody" => Some(0x0028),
         "storage.block" => Some(0x002a),
         "net_tx_drain" => Some(0x002b),
         "image_decode" => Some(0x002c),
+        "host_tree" => Some(0x002d),
         "key_custody" => Some(0x0026),
         _ => None,
     }
@@ -982,7 +1005,7 @@ pub fn contract_id(name: &str) -> Option<u16> {
         "pcie_device" => Some(0x001c),
         "platform_nic_ring" => Some(0x001d),
         "platform_dma" => Some(0x001e),
-        "platform_dma_fd" => Some(0x001f),
+        "platform_dma_handle" => Some(0x001f),
         "reconfigure" => Some(0x0020),
         "monitor" => Some(0x0021),
         "bridge" => Some(0x0022),
@@ -995,6 +1018,7 @@ pub fn contract_id(name: &str) -> Option<u16> {
         "storage.block" => Some(0x002a),
         "net_tx_drain" => Some(0x002b),
         "image_decode" => Some(0x002c),
+        "host_tree" => Some(0x002d),
         "counters" => Some(0x001a),
         "key_custody" => Some(0x0026),
         _ => None,
@@ -1035,7 +1059,7 @@ pub fn contract_name(id: u16) -> Option<&'static str> {
         0x001c => Some("pcie_device"),
         0x001d => Some("platform_nic_ring"),
         0x001e => Some("platform_dma"),
-        0x001f => Some("platform_dma_fd"),
+        0x001f => Some("platform_dma_handle"),
         0x0020 => Some("reconfigure"),
         0x0021 => Some("monitor"),
         0x0022 => Some("bridge"),
@@ -1049,6 +1073,7 @@ pub fn contract_name(id: u16) -> Option<&'static str> {
         0x002a => Some("storage.block"),
         0x002b => Some("net_tx_drain"),
         0x002c => Some("image_decode"),
+        0x002d => Some("host_tree"),
         _ => None,
     }
 }
@@ -1075,11 +1100,15 @@ pub fn module_providable(id: u16) -> bool {
             | 0x0014
             | 0x0015
             | 0x0016
+            | 0x0017
+            | 0x0018
+            | 0x0019
             | 0x0026
             | 0x0028
             | 0x002a
             | 0x002b
             | 0x002c
+            | 0x002d
     )
 }
 
@@ -1090,7 +1119,7 @@ pub fn workload_servable(id: u16) -> bool {
 }
 
 /// How many contracts a manifest may name.
-pub const MANIFEST_CONTRACTS: usize = 31;
+pub const MANIFEST_CONTRACTS: usize = 33;
 
 /// The `i`th contract a manifest may name, in registry order.
 pub fn manifest_contract(i: usize) -> Option<&'static str> {
@@ -1114,18 +1143,20 @@ pub fn manifest_contract(i: usize) -> Option<&'static str> {
         16 => Some("net_policy"),
         17 => Some("net_route"),
         18 => Some("workload"),
-        19 => Some("host_mount"),
-        20 => Some("usb_host"),
-        21 => Some("pcie_device"),
-        22 => Some("platform_nic_ring"),
-        23 => Some("platform_dma"),
-        24 => Some("platform_dma_fd"),
-        25 => Some("metal_device"),
-        26 => Some("storage.custody"),
-        27 => Some("storage.block"),
-        28 => Some("net_tx_drain"),
-        29 => Some("image_decode"),
-        30 => Some("key_custody"),
+        19 => Some("host_process"),
+        20 => Some("host_mount"),
+        21 => Some("usb_host"),
+        22 => Some("pcie_device"),
+        23 => Some("platform_nic_ring"),
+        24 => Some("platform_dma"),
+        25 => Some("platform_dma_handle"),
+        26 => Some("metal_device"),
+        27 => Some("storage.custody"),
+        28 => Some("storage.block"),
+        29 => Some("net_tx_drain"),
+        30 => Some("image_decode"),
+        31 => Some("host_tree"),
+        32 => Some("key_custody"),
         _ => None,
     }
 }
@@ -1165,14 +1196,7 @@ pub fn contract_is_edge(id: u16) -> bool {
     matches!(id, 0x0003 | 0x002a | 0x002b)
 }
 
-/// Whether an op of contract `class` takes a handle of contract `of`
-/// in its handle slot (`accepts`): the kernel resolves it as a handle
-/// of `of`, for its owner, and hands the provider what it calls it.
-pub fn handle_accepted(class: u16, of: u16) -> bool {
-    matches!((class, of), (0x0018, 0x0017))
-}
-
-/// The handle word: bit 31 clear (a negative value is an errno), then
+/// The handle word: bit 31 clear (a negative value is an answer), then
 /// the contract, the generation and the index. The kernel mints every
 /// handle a module holds; a provider sees only its own index.
 pub mod handle {
@@ -1196,7 +1220,7 @@ pub mod handle {
     }
 
     /// `(contract, generation, index)` of a handle; `None` for a negative
-    /// value, which is an errno.
+    /// value, which is an answer.
     pub const fn decode(h: i32) -> Option<(u16, u16, u32)> {
         if h < 0 {
             return None;
@@ -1482,8 +1506,8 @@ pub const OP_CLASS: OpClassTable = [
     (221, 5),
     (226, 6),
     (232, 12),
-    (244, 11),
-    (255, 8),
+    (244, 5),
+    (249, 14),
     (263, 2),
     (265, 0),
     (265, 7),
@@ -1495,18 +1519,19 @@ pub const OP_CLASS: OpClassTable = [
     (314, 5),
     (319, 3),
     (322, 11),
-    (333, 1),
-    (334, 6),
-    (340, 37),
-    (377, 5),
-    (382, 4),
-    (386, 5),
-    (391, 1),
-    (392, 3),
+    (333, 2),
+    (335, 6),
+    (341, 37),
+    (378, 5),
+    (383, 4),
+    (387, 5),
+    (392, 1),
+    (393, 3),
+    (396, 10),
 ];
 
 /// Ops the registry lists.
-pub const OP_COUNT: usize = 395;
+pub const OP_COUNT: usize = 406;
 
 /// Every op's low byte, by class (see [`OP_CLASS`]).
 pub const OP_LOW: OpLowTable = [
@@ -1525,16 +1550,17 @@ pub const OP_LOW: OpLowTable = [
     0xff, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0xff, 0x3e,
     0x4d, 0x4e, 0x4f, 0x24, 0x25, 0x26, 0x27, 0x3f, 0x34, 0x35, 0x36, 0x00, 0x00, 0x00, 0x01, 0x02,
     0x03, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0b, 0x0c,
-    0x0d, 0x12, 0x14, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xff, 0x00,
-    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xff, 0x00, 0x01, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+    0x0d, 0x12, 0x14, 0xff, 0x06, 0x07, 0x08, 0x09, 0xff, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+    0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0xff, 0x00, 0x01, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
     0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
     0x8b, 0x8c, 0x20, 0x21, 0x22, 0x23, 0x47, 0x48, 0x49, 0x4a, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d,
     0x6e, 0x6f, 0x32, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0xe8, 0x44, 0xe0, 0xe1, 0xe2, 0xe3, 0x10,
-    0x38, 0x39, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xea, 0xeb, 0xec, 0xf5, 0xf6, 0xf7, 0x64, 0x00, 0x01,
-    0x02, 0x03, 0x04, 0x05, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
-    0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xb0, 0xb1, 0xb2,
-    0xb3, 0xb4, 0xc0, 0xc1, 0xc2, 0xc3, 0xd0, 0xd1, 0xd2, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x01,
-    0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x02,
+    0x38, 0x39, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xea, 0xeb, 0xec, 0xf5, 0xf6, 0xf7, 0x64, 0x65, 0x00,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x50, 0x51, 0x60, 0x61, 0x62, 0x63, 0x70, 0x71, 0x72, 0x73, 0x74,
+    0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xb0, 0xb1,
+    0xb2, 0xb3, 0xb4, 0xc0, 0xc1, 0xc2, 0xc3, 0xd0, 0xd1, 0xd2, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00,
+    0x01, 0x02, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x01, 0x02, 0x00, 0x01, 0x02, 0x03,
+    0x04, 0x05, 0x06, 0x07, 0x08, 0xff,
 ];
 
 /// The shape of [`OP_CLASS`], for a copy of it.
@@ -1564,20 +1590,21 @@ pub const OP_WORD: [u16; OP_COUNT] = [
     0x054e, 0x054f, 0x064f, 0x054f, 0x034f, 0x054f, 0x234f, 0x064f, 0x034f, 0x034f, 0x234f, 0x054f,
     0x064f, 0x054f, 0x054f, 0x0000, 0x0050, 0x0150, 0x0150, 0x0000, 0x0083, 0x0092, 0x0092, 0x0000,
     0x0000, 0x0000, 0x0000, 0x0553, 0x0054, 0x0084, 0x0084, 0x0055, 0x0055, 0x0555, 0x0085, 0x0085,
-    0x0085, 0x0085, 0x0085, 0x0556, 0x0487, 0x0387, 0x0387, 0x0387, 0x0587, 0x0087, 0x0387, 0x0387,
-    0x0387, 0x0487, 0x0087, 0x0587, 0x0889, 0x0889, 0x0989, 0x0389, 0x0389, 0x2389, 0x0489, 0x0389,
-    0x0389, 0x2389, 0x0589, 0x008a, 0x008a, 0x0059, 0x008a, 0x008a, 0x008a, 0x008a, 0x0559, 0x005a,
+    0x0085, 0x0085, 0x0085, 0x0556, 0x8487, 0x0387, 0x0387, 0x0387, 0x0587, 0x0087, 0x0387, 0x0387,
+    0x0387, 0x0487, 0x0087, 0x0587, 0x0489, 0x0389, 0x0389, 0x2389, 0x0589, 0x008a, 0x008a, 0x0059,
+    0x008a, 0x008a, 0x008a, 0x008a, 0x008a, 0x008a, 0x008a, 0x008a, 0x008a, 0x008a, 0x0559, 0x005a,
     0x005a, 0x045c, 0x235c, 0x035c, 0x035c, 0x035c, 0x475c, 0x035c, 0x005d, 0x005d, 0x045d, 0x235d,
     0x035d, 0x045e, 0x235e, 0x035e, 0x035e, 0x035e, 0x045f, 0x035f, 0x035f, 0x235f, 0x035f, 0x035f,
     0x035f, 0x035f, 0x008c, 0x008c, 0x008b, 0x0060, 0x008b, 0x008b, 0x008b, 0x008b, 0x0060, 0x0060,
     0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0060, 0x0f61, 0x0561, 0x0061, 0x0161, 0x0161, 0x0061,
     0x0161, 0x0000, 0x0400, 0x0362, 0x0362, 0x0362, 0x0362, 0x0063, 0x0063, 0x0063, 0x038d, 0x038d,
-    0x048f, 0x038f, 0x048d, 0x038f, 0x038f, 0x048f, 0x008e, 0x008e, 0x008e, 0x0065, 0x0466, 0x0366,
-    0x0366, 0x0366, 0x0466, 0x2366, 0x0467, 0x2367, 0x0067, 0x0067, 0x0367, 0x0367, 0x0367, 0x0367,
-    0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0067,
+    0x048f, 0x038f, 0x048d, 0x038f, 0x038f, 0x048f, 0x008e, 0x008e, 0x008e, 0x0065, 0x0094, 0x0466,
+    0x0366, 0x0366, 0x0366, 0x0466, 0x2366, 0x0467, 0x2367, 0x0067, 0x0067, 0x0367, 0x0367, 0x0367,
     0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367,
-    0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0568, 0x0568, 0x0568, 0x0568, 0x0568, 0x1700, 0x0091,
-    0x0091, 0x2300, 0x036a, 0x036a, 0x036a, 0x036a, 0x036a, 0x036b, 0x166c, 0x036c, 0x236c,
+    0x0067, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367,
+    0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0367, 0x0568, 0x0568, 0x0568, 0x0568, 0x0568, 0x1700,
+    0x0091, 0x0091, 0x2300, 0x036a, 0x036a, 0x036a, 0x036a, 0x036a, 0x036b, 0x166c, 0x036c, 0x236c,
+    0x146d, 0x036d, 0x036d, 0x036d, 0x036d, 0x036d, 0x036d, 0x236d, 0x006d, 0x056d,
 ];
 
 /// What each contract's ops need unless an op says otherwise, as an
@@ -1586,7 +1613,7 @@ pub const CONTRACT_GRANT: [u16; CONTRACTS_ASSIGNED] = [
     0x0000, 0x0000, 0x0000, 0x0043, 0x0000, 0x0045, 0x0046, 0x0047, 0x0048, 0x0049, 0x004a, 0x004b,
     0x004c, 0x004d, 0x004e, 0x004f, 0x0050, 0x0000, 0x0000, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
     0x0089, 0x0059, 0x005a, 0x005b, 0x005c, 0x005d, 0x005e, 0x005f, 0x0060, 0x0061, 0x0062, 0x0063,
-    0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0000, 0x006a, 0x006b, 0x006c,
+    0x0064, 0x0065, 0x0066, 0x0067, 0x0068, 0x0000, 0x006a, 0x006b, 0x006c, 0x006d,
 ];
 
 /// The fields of an [`OP_WORD`] entry.
@@ -1607,6 +1634,9 @@ pub mod op_word {
     pub const CLOSES: u16 = 1 << 13;
     /// The handle the op's gate rule mints signals its minter.
     pub const SIGNALS: u16 = 1 << 14;
+    /// The op admits an owner for its work before a provider other than
+    /// the kernel's own runs it.
+    pub const ADMITS_OWNER: u16 = 1 << 15;
 
     // Ids are dense, so this bounds every id below the grant field's 64.
     const _: () = assert!(super::CONTRACTS_ASSIGNED <= 64);
@@ -1633,8 +1663,6 @@ pub mod op_word {
             5 => Some(HandleUse::Scoped),
             6 => Some(HandleUse::ScopedMints),
             7 => Some(HandleUse::MintedMints),
-            8 => Some(HandleUse::Accepted),
-            9 => Some(HandleUse::AcceptedMints),
             _ => None,
         }
     }
@@ -1697,6 +1725,13 @@ pub fn op_admits(op: u32) -> bool {
     op_word_of(op).is_some_and(|w| w & op_word::ADMITS != 0)
 }
 
+/// Whether an opcode admits an owner for the work it creates: the
+/// identity its `arg` begins with, resolved, checked and named to
+/// the provider that runs it.
+pub fn op_admits_owner(op: u32) -> bool {
+    op_word_of(op).is_some_and(|w| w & op_word::ADMITS_OWNER != 0)
+}
+
 /// The shape of every call a module may make, and what the gateway serves
 /// a gated module.
 pub mod gate {
@@ -1714,8 +1749,6 @@ pub mod gate {
         Scoped,
         ScopedMints,
         MintedMints,
-        Accepted,
-        AcceptedMints,
     }
 
     /// Which way a buffer moves.
@@ -4058,66 +4091,6 @@ pub mod gate {
                 addr_answer: false,
                 signals: false,
             }),
-            0x1800 => Some(OpRule {
-                handle: HandleUse::Accepted,
-                arg: Dir::None,
-                arg_max: 0,
-                data: Dir::Out,
-                data_max: Bound::Any,
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x1801 => Some(OpRule {
-                handle: HandleUse::Accepted,
-                arg: Dir::InOut,
-                arg_max: 4,
-                data: Dir::InOut,
-                data_max: Bound::Any,
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x1802 => Some(OpRule {
-                handle: HandleUse::AcceptedMints,
-                arg: Dir::In,
-                arg_max: 4,
-                data: Dir::In,
-                data_max: Bound::Any,
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x1803 => Some(OpRule {
-                handle: HandleUse::Minted,
-                arg: Dir::InOut,
-                arg_max: 9,
-                data: Dir::InOut,
-                data_max: Bound::Any,
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x1804 => Some(OpRule {
-                handle: HandleUse::Minted,
-                arg: Dir::In,
-                arg_max: 4,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: false,
-                addr_answer: false,
-                signals: false,
-            }),
-            0x1805 => Some(OpRule {
-                handle: HandleUse::Minted,
-                arg: Dir::None,
-                arg_max: 0,
-                data: Dir::None,
-                data_max: Bound::Bytes(0),
-                closes: true,
-                addr_answer: false,
-                signals: false,
-            }),
             0x1806 => Some(OpRule {
                 handle: HandleUse::Mints,
                 arg: Dir::None,
@@ -4229,6 +4202,66 @@ pub mod gate {
                 signals: false,
             }),
             0x1906 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x1907 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x1908 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x1909 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x190a => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x190b => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x190c => Some(OpRule {
                 handle: HandleUse::Global,
                 arg: Dir::None,
                 arg_max: 0,
@@ -4948,6 +4981,16 @@ pub mod gate {
                 addr_answer: false,
                 signals: false,
             }),
+            0x2565 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::InOut,
+                arg_max: 8,
+                data: Dir::Out,
+                data_max: Bound::Bytes(64),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
             0x2600 => Some(OpRule {
                 handle: HandleUse::Mints,
                 arg: Dir::InOut,
@@ -5555,6 +5598,106 @@ pub mod gate {
                 data: Dir::None,
                 data_max: Bound::Bytes(0),
                 closes: true,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d00 => Some(OpRule {
+                handle: HandleUse::Mints,
+                arg: Dir::In,
+                arg_max: 255,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d01 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Bytes(8223),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d02 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Any,
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d03 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Bytes(4096),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d04 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::In,
+                data_max: Bound::Bytes(4096),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d05 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d06 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d07 => Some(OpRule {
+                handle: HandleUse::Minted,
+                arg: Dir::None,
+                arg_max: 0,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: true,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2d08 => Some(OpRule {
+                handle: HandleUse::Global,
+                arg: Dir::In,
+                arg_max: 255,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
+                addr_answer: false,
+                signals: false,
+            }),
+            0x2dff => Some(OpRule {
+                handle: HandleUse::Scoped,
+                arg: Dir::Out,
+                arg_max: 4,
+                data: Dir::None,
+                data_max: Bound::Bytes(0),
+                closes: false,
                 addr_answer: false,
                 signals: false,
             }),

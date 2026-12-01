@@ -93,9 +93,23 @@ pub fn compute(repo: &Path) -> Result<PinPlan> {
     sp = replace_u8_array(&sp, "ABI_SURFACE_DIGEST", &digest)?;
     let hs = replace_hex(&std::fs::read_to_string(&hash_file)?, "hex, ", &digest_hex)?;
 
+    // The lane protocol's own pin, beside the ABI's.
+    let lane_file = repo.join(crate::hash::LANE_PROTOCOL_PIN);
+    let lane = crate::hash::compute_lane_protocol_digest(repo)?;
+    let lp = replace_u8_array(
+        &std::fs::read_to_string(&lane_file)?,
+        "PROTOCOL_DIGEST",
+        &lane,
+    )?;
+
     Ok(PinPlan {
         digest_hex,
-        edits: vec![(gen_path, generated), (srcpin_file, sp), (hash_file, hs)],
+        edits: vec![
+            (gen_path, generated),
+            (srcpin_file, sp),
+            (hash_file, hs),
+            (lane_file, lp),
+        ],
     })
 }
 

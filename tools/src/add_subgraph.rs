@@ -61,26 +61,9 @@ pub const fn is_node_param_tag(tag: u8) -> bool {
 /// (`scheduler::params_node_tag`): after the `0xFE` header when present, up
 /// to the `0xFF` end marker; extended entries after the marker are not read.
 pub fn params_node_tag(params: &[u8]) -> Option<u8> {
-    if params.len() < 4 {
-        return None;
-    }
-    let mut pos = if params[0] == 0xFE { 4 } else { 0 };
-    while pos + 2 <= params.len() {
-        let tag = params[pos];
-        let len = params[pos + 1] as usize;
-        pos += 2;
-        if tag == 0xFF {
-            break;
-        }
-        if pos + len > params.len() {
-            break;
-        }
-        if is_node_param_tag(tag) {
-            return Some(tag);
-        }
-        pos += len;
-    }
-    None
+    fluxor_contracts::params_tlv::entries(params)
+        .map(|(tag, _)| tag)
+        .find(|&tag| is_node_param_tag(tag))
 }
 
 /// Burst multiplier — mirrors `kernel::step_guard::BURST_MULTIPLIER`.
@@ -481,10 +464,21 @@ pub struct Workload {
     pub endpoints: Vec<[u8; 3]>,
 }
 
+/// Why a live add is refused for carrying a host provider: the kernel
+/// refuses the same (`splice::check_host_provider`).
+pub const HOST_PROVIDER_REFUSAL: &str =
+    "a live add carries no host provider; host providers enter with the node image";
+
 /// Encode one workload as the composed graph the kernel admits: owned by the
-/// workload, under its caps, with its own authority.
+/// workload, under its caps, with its own authority. Every graph encoded
+/// here is a live add (a resident workload, a workload image, a `CREATE`),
+/// so one carrying a host-provider module is refused, as the kernel refuses
+/// it: the spawner's records are the node image's, fixed for its session.
 pub fn encode_workload(workload: &Workload) -> Result<Vec<u8>, String> {
     let g = &workload.graph;
+    if g.modules.iter().any(|m| m.host_provider) {
+        return Err(HOST_PROVIDER_REFUSAL.to_string());
+    }
     if g.modules.len() > MAX_ADD_MODULES {
         return Err(format!(
             "workload has {} modules ({} of them fans), exceeds MAX_ADD_MODULES ({MAX_ADD_MODULES})",
@@ -541,6 +535,28 @@ mod tests {
 
     fn fan_tlv(_: &Fan, scratch: u32) -> Result<Vec<u8>, String> {
         Ok(fan_params(FRAMES_PER_STEP_DEFAULT, scratch).to_vec())
+    }
+
+    #[test]
+    fn a_live_add_carrying_a_host_provider_is_refused() {
+        let w = |host_provider| Workload {
+            graph: Composition {
+                modules: vec![ComposedModule {
+                    name_hash: 7,
+                    host_provider,
+                    ..ComposedModule::default()
+                }],
+                edges: Vec::new(),
+                order: vec![0],
+                fans: Vec::new(),
+            },
+            ..Workload::default()
+        };
+        assert!(encode_workload(&w(false)).is_ok());
+        assert_eq!(
+            encode_workload(&w(true)).unwrap_err(),
+            HOST_PROVIDER_REFUSAL
+        );
     }
 
     fn describe(e: PlanError) -> String {

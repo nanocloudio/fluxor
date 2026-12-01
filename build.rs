@@ -16,10 +16,6 @@ use fluxor_contracts::core_map;
 
 /// The RP timer ownership rules, shared with the kernel's host tests.
 #[path = "src/platform/rp/timer_ledger.rs"]
-#[allow(
-    dead_code,
-    reason = "the kernel's file, mounted whole; only an RP build's ledger reaches every item"
-)]
 mod timer_ledger;
 
 // ============================================================================
@@ -1199,9 +1195,15 @@ fn generate_chip_rs(
 /// cargo feature flags. Anything that doesn't match maps to a clear error so
 /// silent fall-through (e.g. wasm builds picking up RP linker artifacts) can't
 /// occur.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Platform {
-    HostLinux,
+    /// A process host: the `targets/host/*.toml` with `[kernel] process =
+    /// true` whose first `[build] cargo_features` entry is the active
+    /// feature. The host is found from the catalog, never named here.
+    Process {
+        feature: String,
+        toml: String,
+    },
     HostWasm,
     HostUefi,
     Bcm2712,
@@ -1209,45 +1211,93 @@ enum Platform {
     Rp2350,
 }
 
+/// Every process host the catalog declares: `(its platform feature, its
+/// target TOML)`, in path order.
+fn process_hosts() -> Vec<(String, String)> {
+    let mut paths: Vec<PathBuf> = fs::read_dir("targets/host")
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    paths.sort();
+    println!("cargo:rerun-if-changed=targets/host");
+    let mut out = Vec::new();
+    for p in paths {
+        if p.extension().is_none_or(|x| x != "toml") {
+            continue;
+        }
+        let path = p.to_string_lossy().replace('\\', "/");
+        let Ok(text) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(doc) = toml::from_str::<toml::Table>(&text) else {
+            continue;
+        };
+        let process = doc
+            .get("kernel")
+            .and_then(|k| k.get("process"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let feature = doc
+            .get("build")
+            .and_then(|b| b.get("cargo_features"))
+            .and_then(toml::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(toml::Value::as_str);
+        if let (true, Some(f)) = (process, feature) {
+            out.push((f.to_string(), path));
+        }
+    }
+    out
+}
+
+/// The cargo env var that reports `feature` active.
+fn feature_env(feature: &str) -> String {
+    format!(
+        "CARGO_FEATURE_{}",
+        feature.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
 fn detect_platform() -> Platform {
-    let rp2040 = env::var("CARGO_FEATURE_CHIP_RP2040").is_ok();
-    let rp2350b = env::var("CARGO_FEATURE_CHIP_RP2350B").is_ok();
-    let bcm = env::var("CARGO_FEATURE_CHIP_BCM2712").is_ok();
-    let host_linux = env::var("CARGO_FEATURE_HOST_LINUX").is_ok();
-    let host_wasm = env::var("CARGO_FEATURE_HOST_WASM").is_ok();
-    let host_uefi = env::var("CARGO_FEATURE_HOST_UEFI").is_ok();
-
-    let active: Vec<&str> = [
-        ("chip-rp2040", rp2040),
-        ("chip-rp2350b", rp2350b),
-        ("chip-bcm2712", bcm),
-        ("host-linux", host_linux),
-        ("host-wasm", host_wasm),
-        ("host-uefi", host_uefi),
-    ]
-    .iter()
-    .filter_map(|(n, on)| if *on { Some(*n) } else { None })
-    .collect();
-
+    let hosts = process_hosts();
+    let mut candidates: Vec<(String, Platform)> = vec![
+        ("chip-rp2040".into(), Platform::Rp2040),
+        ("chip-rp2350b".into(), Platform::Rp2350),
+        ("chip-bcm2712".into(), Platform::Bcm2712),
+        ("host-wasm".into(), Platform::HostWasm),
+        ("host-uefi".into(), Platform::HostUefi),
+    ];
+    for (feature, toml) in &hosts {
+        candidates.push((
+            feature.clone(),
+            Platform::Process {
+                feature: feature.clone(),
+                toml: toml.clone(),
+            },
+        ));
+    }
+    for (f, _) in &candidates {
+        println!("cargo:rerun-if-env-changed={}", feature_env(f));
+    }
+    let names: Vec<&str> = candidates.iter().map(|(f, _)| f.as_str()).collect();
+    let active: Vec<&(String, Platform)> = candidates
+        .iter()
+        .filter(|(f, _)| env::var_os(feature_env(f)).is_some())
+        .collect();
     match active.as_slice() {
-        ["chip-rp2040"] => Platform::Rp2040,
-        ["chip-rp2350b"] => Platform::Rp2350,
-        ["chip-bcm2712"] => Platform::Bcm2712,
-        ["host-linux"] => Platform::HostLinux,
-        ["host-wasm"] => Platform::HostWasm,
-        ["host-uefi"] => Platform::HostUefi,
+        [(_, p)] => p.clone(),
         // Zero active features means the workspace default kicked in.
         // The default in Cargo.toml is `chip-rp2350b`, but emitting a
         // deterministic error here is friendlier than a Cortex-M linker
         // arg surprising a host build.
         [] => panic!(
-            "build.rs: no platform feature selected. Pass exactly one of \
-             chip-rp2040 / chip-rp2350b / chip-bcm2712 / host-linux / host-wasm / host-uefi \
-             with --no-default-features --features <name>. See `make targets`."
+            "build.rs: no platform feature selected. Pass exactly one of {} \
+             with --no-default-features --features <name>. See `make targets`.",
+            names.join(" / ")
         ),
         _ => panic!(
-            "build.rs: multiple conflicting platform features active: {active:?}. \
+            "build.rs: multiple conflicting platform features active: {:?}. \
              Pass exactly one.",
+            active.iter().map(|(f, _)| f).collect::<Vec<_>>()
         ),
     }
 }
@@ -1272,24 +1322,24 @@ fn main() {
         println!("cargo:rerun-if-changed=linker/link-rp.x");
     }
 
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CHIP_RP2040");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CHIP_RP2350B");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_CHIP_BCM2712");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_HOST_LINUX");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_HOST_WASM");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_HOST_UEFI");
     // Downstream Rust code can match on this cfg to assert platform identity
     // (e.g. a `#[cfg(fluxor_platform = "wasm")]` block that statically rejects
     // a stray RP-only `include!` ever reaching the wasm crate graph).
-    let platform_str = match platform {
-        Platform::HostLinux => "host-linux",
+    let platform_str = match &platform {
+        Platform::Process { feature, .. } => feature.as_str(),
         Platform::HostWasm => "host-wasm",
         Platform::HostUefi => "host-uefi",
         Platform::Bcm2712 => "bcm2712",
         Platform::Rp2040 => "rp2040",
         Platform::Rp2350 => "rp2350",
     };
-    println!("cargo:rustc-check-cfg=cfg(fluxor_platform, values(\"host-linux\", \"host-wasm\", \"host-uefi\", \"bcm2712\", \"rp2040\", \"rp2350\"))");
+    let mut values: Vec<String> = process_hosts().into_iter().map(|(f, _)| f).collect();
+    values.extend(["host-wasm", "host-uefi", "bcm2712", "rp2040", "rp2350"].map(String::from));
+    let values: Vec<String> = values.iter().map(|v| format!("\"{v}\"")).collect();
+    println!(
+        "cargo:rustc-check-cfg=cfg(fluxor_platform, values({}))",
+        values.join(", ")
+    );
     println!("cargo:rustc-cfg=fluxor_platform=\"{platform_str}\"");
 
     // The module ABI, under the name the module build uses.
@@ -1298,7 +1348,7 @@ fn main() {
     // module, and its `profile_embedded` block picks connection ceilings and
     // `TARGET_CLASS` by `fluxor_abi`: the RP parts differ by 3.75x and
     // `target_arch` cannot tell thumbv6m from thumbv8m. The kernel's own
-    // `kernel::config::profile_rp` reads it too, for the per-die code-size
+    // `kernel::config::profile_mcu` reads it too, for the per-die code-size
     // ceiling, so the kernel build must set the same value the module build
     // does; leaving the name undeclared would also make every use of it an
     // unexpected-cfg error under `-D warnings`.
@@ -1311,7 +1361,7 @@ fn main() {
     println!(
         "cargo:rustc-check-cfg=cfg(fluxor_abi, values(\"thumbv6m\", \"thumbv8m\", \"aarch64\", \"x86_64\", \"wasm32\", \"xtensa-lx6\"))"
     );
-    let module_abi = match platform {
+    let module_abi = match &platform {
         Platform::Bcm2712 | Platform::HostUefi => Some("aarch64"),
         Platform::Rp2040 => Some("thumbv6m"),
         Platform::Rp2350 => Some("thumbv8m"),
@@ -1336,8 +1386,8 @@ fn main() {
         println!("cargo:rustc-cfg=armv6m");
     }
 
-    let target_toml = match platform {
-        Platform::HostLinux => "targets/host/linux.toml",
+    let target_toml = match &platform {
+        Platform::Process { toml, .. } => toml.as_str(),
         Platform::HostWasm => "targets/host/wasm.toml",
         Platform::HostUefi => "targets/host/uefi.toml",
         Platform::Bcm2712 => "targets/silicon/bcm2712.toml",
@@ -1359,8 +1409,8 @@ fn main() {
     match platform {
         // Hosted targets: no linker script, no chip_generated.rs; their
         // arena sizes are `capacity_generated.rs`, above.
-        Platform::HostLinux => {
-            emit_smp(out, "targets/host/linux.toml");
+        Platform::Process { toml, .. } => {
+            emit_smp(out, &toml);
         }
         Platform::HostWasm => {
             emit_smp(out, "targets/host/wasm.toml");
@@ -1437,21 +1487,43 @@ fn emit_capacity(out: &Path, toml_path: &str, extra: &[(&str, &str)]) {
 ///   target's `[target] family`; a kernel built for no operating system is
 ///   no process.
 /// - `[kernel] tables = "static"` → no `cfg(fluxor_planned_tables)`: the
-///   kernel's tables are the profile's compiled arrays. Absent, every table
-///   is sized at boot from the graph's plan (`kernel::mem::table`).
+///   kernel's tables are the profile's compiled arrays, and its zone one
+///   static of the profile's arenas (`kernel::mem::zone`). Absent, every
+///   table is sized at boot from the graph's plan (`kernel::mem::table`).
 /// - `[kernel] update_images = true` → `cfg(fluxor_update_images)`: the
 ///   kernel takes update images into its code region and rebuilds onto a
 ///   committed one (`kernel::module::code_region`).
-/// - `[target] runtime` → `RUNTIME_BIT`, the `abi::wire::runtime_bit` this
-///   kernel admits modules as; on a process host `[kernel] sandbox_range` and
-///   `terminal_session_range` → `MAX_SANDBOXES`, `MAX_TTY_SESSIONS`.
+/// - `[kernel] raw_noise = true` → `cfg(fluxor_raw_noise)`: the platform has
+///   a slow raw noise source under the random pool and serves it raw
+///   (`diag::ENTROPY_RAW`); without it the op answers `UNKNOWN_OP`.
+/// - `[kernel] profile` → `cfg(fluxor_profile = "…")`: the kernel capacity
+///   profile (`kernel::config::profile_<name>`), named by shape, one of
+///   [`KERNEL_PROFILES`]. `profile = "process"` goes with `process = true`.
+/// - `[target] runtime_bit` → `RUNTIME_BIT`, the manifest runtime bit this
+///   kernel admits modules as; on a process host `[kernel] sandbox_range` →
+///   `MAX_SANDBOXES`.
 ///
 /// All in `kernel_facts_generated.rs`.
+/// The kernel capacity profiles, by shape: a process of a host OS; bare metal
+/// on a board whose firmware and device tree give the memory map; bare metal
+/// booted by UEFI firmware; planned at compile time; one static pool split per
+/// graph.
+const KERNEL_PROFILES: &[&str] = &["process", "soc", "server", "static", "mcu"];
+
 fn emit_kernel_facts(out: &Path, toml_path: &str) {
     println!("cargo:rerun-if-changed={toml_path}");
     println!("cargo:rustc-check-cfg=cfg(fluxor_process)");
     println!("cargo:rustc-check-cfg=cfg(fluxor_planned_tables)");
     println!("cargo:rustc-check-cfg=cfg(fluxor_update_images)");
+    println!("cargo:rustc-check-cfg=cfg(fluxor_raw_noise)");
+    println!(
+        "cargo:rustc-check-cfg=cfg(fluxor_profile, values({}))",
+        KERNEL_PROFILES
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let text = fs::read_to_string(toml_path).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
     let doc: toml::Table = toml::from_str(&text).unwrap_or_else(|e| panic!("{toml_path}: {e}"));
     let kernel = doc
@@ -1495,6 +1567,26 @@ fn emit_kernel_facts(out: &Path, toml_path: &str) {
     if process {
         println!("cargo:rustc-cfg=fluxor_process");
     }
+    let profile = kernel
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "{toml_path}: [kernel] profile is required, one of {}",
+                KERNEL_PROFILES.join(", ")
+            )
+        });
+    assert!(
+        KERNEL_PROFILES.contains(&profile),
+        "{toml_path}: [kernel] profile {profile:?} is not one of {}",
+        KERNEL_PROFILES.join(", ")
+    );
+    assert!(
+        process == (profile == "process"),
+        "{toml_path}: [kernel] profile \"process\" is the profile of, and only of, a kernel with \
+         [kernel] process = true"
+    );
+    println!("cargo:rustc-cfg=fluxor_profile=\"{profile}\"");
     match kernel.get("tables").map(|v| v.as_str()) {
         None => println!("cargo:rustc-cfg=fluxor_planned_tables"),
         Some(Some("static")) => {}
@@ -1502,6 +1594,9 @@ fn emit_kernel_facts(out: &Path, toml_path: &str) {
     }
     if flag("update_images") {
         println!("cargo:rustc-cfg=fluxor_update_images");
+    }
+    if flag("raw_noise") {
+        println!("cargo:rustc-cfg=fluxor_raw_noise");
     }
     let runtime = doc
         .get("target")
@@ -1512,28 +1607,35 @@ fn emit_kernel_facts(out: &Path, toml_path: &str) {
         !runtime.is_empty() && runtime.bytes().all(|b| b.is_ascii_alphanumeric()),
         "{toml_path}: [target] runtime {runtime:?} is no runtime name"
     );
+    let bit = doc
+        .get("target")
+        .and_then(|t| t.get("runtime_bit"))
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| panic!("{toml_path}: [target] runtime_bit is required"));
+    assert!(
+        (1..=0xFFFF).contains(&bit) && (bit & (bit - 1)) == 0,
+        "{toml_path}: [target] runtime_bit {bit:#x} is no single bit of the u16 mask"
+    );
     let mut g = format!("// Generated by build.rs from {toml_path} — do not edit\n\n");
     g.push_str(&format!(
-        "/// The runtime this kernel admits modules as.\npub const RUNTIME_BIT: u16 = crate::abi::wire::runtime_bit::{};\n",
-        runtime.to_ascii_uppercase()
+        "/// The runtime this kernel admits modules as (`{runtime}`, the TOML's\n\
+         /// `[target] runtime_bit`).\npub const RUNTIME_BIT: u16 = {bit:#x};\n"
     ));
     if process {
-        // The host-process backend's index ranges, which the composer reads
-        // from the same keys.
-        for (key, konst) in [
-            ("sandbox_range", "MAX_SANDBOXES"),
-            ("terminal_session_range", "MAX_TTY_SESSIONS"),
-        ] {
-            let n = kernel
-                .get(key)
-                .and_then(toml::Value::as_integer)
-                .and_then(|n| u64::try_from(n).ok())
-                .filter(|&n| n > 0)
-                .unwrap_or_else(|| {
-                    panic!("{toml_path}: [kernel] {key} (a positive integer) is required of a process host")
-                });
-            emit_const(&mut g, konst, "usize", &n.to_string());
-        }
+        // The sandbox-index range, which the composer reads from the same
+        // key.
+        let n = kernel
+            .get("sandbox_range")
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{toml_path}: [kernel] sandbox_range (a positive integer) is required of a \
+                     process host"
+                )
+            });
+        emit_const(&mut g, "MAX_SANDBOXES", "usize", &n.to_string());
     }
     fs::write(out.join("kernel_facts_generated.rs"), g).unwrap();
 }
@@ -1687,7 +1789,7 @@ fn emit_smp(out: &Path, toml_path: &str) -> SmpToml {
     );
     fs::write(out.join("smp_generated.rs"), g).unwrap();
     println!("cargo:rerun-if-changed={toml_path}");
-    println!("cargo:rerun-if-changed=contracts/src/core_map.rs");
+    println!("cargo:rerun-if-changed=crates/fluxor-contracts/src/core_map.rs");
     smp
 }
 
@@ -1832,7 +1934,6 @@ const BCM2712_SOC_KEYS: &[(&str, &str)] = &[
     ("avs_temp_status", "AVS_TEMP_STATUS"),
     ("vc_mbox", "VC_MBOX_BASE"),
     ("rng200", "RNG200_BASE"),
-    ("dma40", "DMA40_BASE"),
 ];
 
 fn emit_bcm2712(out: &Path) {

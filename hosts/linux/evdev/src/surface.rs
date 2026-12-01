@@ -225,7 +225,7 @@ impl Authority {
             audio_channels: (self.audio >> 24) as u8,
             audio_rate_hz: self.audio & 0x00FF_FFFF,
             epoch: self.epoch.wrapping_add(1),
-            authority: st::AUTHORITY_LINUX,
+            authority: st::AUTHORITY_HOST,
             // A Linux host presents on one display: a window or a framebuffer.
             display_count: 1,
             // The display takes a raster of the viewport's own extent and

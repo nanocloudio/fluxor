@@ -440,7 +440,7 @@ fn writable_key(key: &[u8]) -> bool {
     !key.is_empty() && key.len() <= STORAGE_KEY_MAX && utf8_valid(key)
 }
 
-/// The `LIST` cursor as a key under `prefix`, or `EINVAL`: it is the last
+/// The `LIST` cursor as a key under `prefix`, or `INVALID`: it is the last
 /// key a page returned, so anything else was not issued here.
 fn list_cursor<'a>(cursor: &'a [u8], prefix: &[u8]) -> Result<Option<&'a [u8]>, i32> {
     if cursor.is_empty() {
@@ -448,7 +448,7 @@ fn list_cursor<'a>(cursor: &'a [u8], prefix: &[u8]) -> Result<Option<&'a [u8]>, 
     } else if utf8_valid(cursor) && cursor.starts_with(prefix) {
         Ok(Some(cursor))
     } else {
-        Err(EINVAL)
+        Err(INVALID)
     }
 }
 
@@ -463,7 +463,7 @@ fn walk_start(s: &State, prefix: &[u8], after: Option<&[u8]>) -> usize {
 
 /// Write a LOST page — the reader relists — into `out`.
 fn lost(out: &mut [u8]) -> i32 {
-    ns_op::changes::write_lost(out).map_or(ENOMEM, |n| n as i32)
+    ns_op::changes::write_lost(out).map_or(NO_MEMORY, |n| n as i32)
 }
 
 /// One `CHANGES` page under `prefix`, resumed from `token`: empty is a
@@ -477,17 +477,17 @@ fn changes(s: &mut State, prefix: &[u8], token: &[u8], out: &mut [u8]) -> i32 {
         return changes_since(s, prefix, since, out);
     }
     if token.len() <= RELIST_TOKEN_HEAD || token[0] != TOKEN_RELIST {
-        return EINVAL;
+        return INVALID;
     }
     let mut r = [0u8; 8];
     r.copy_from_slice(&token[1..RELIST_TOKEN_HEAD]);
     let pinned = u64::from_le_bytes(r);
     let after = match list_cursor(&token[RELIST_TOKEN_HEAD..], prefix) {
         Ok(Some(after)) => after,
-        _ => return EINVAL,
+        _ => return INVALID,
     };
     if pinned > s.revision {
-        return EINVAL;
+        return INVALID;
     }
     // The relist ends by handing the reader `pinned`; a history that no
     // longer reaches it would answer that resume LOST, so it is LOST now.
@@ -511,7 +511,7 @@ fn changes_since(s: &mut State, prefix: &[u8], since: u64, out: &mut [u8]) -> i3
         return lost(out);
     }
     let Some(mut page) = ch::PageWriter::new(out, ch::REVISION_TOKEN_LEN) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     s.call_mark = s.call_mark.wrapping_add(1).max(1);
     let mark = s.call_mark;
@@ -531,7 +531,7 @@ fn changes_since(s: &mut State, prefix: &[u8], since: u64, out: &mut [u8]) -> i3
             // A key no change record can carry refuses the read rather than
             // vanish from it (only a hand-seeded log holds one).
             if key.len() > STORAGE_KEY_MAX {
-                return EOVERFLOW;
+                return OVERFLOW;
             }
             if e.rev > c.rev {
                 let ent = &mut entries_mut(s)[c.slot as usize];
@@ -561,13 +561,13 @@ fn changes_since(s: &mut State, prefix: &[u8], since: u64, out: &mut [u8]) -> i3
         i += 1;
     }
     if more && cut == since {
-        return ENOMEM;
+        return NO_MEMORY;
     }
     if !more {
         cut = s.revision;
     }
     page.finish(more, cut, &ch::revision_token(cut))
-        .map_or(ENOMEM, |n| n as i32)
+        .map_or(NO_MEMORY, |n| n as i32)
 }
 
 /// A relist page: the live keys under `prefix` after `after`, in key order,
@@ -578,7 +578,7 @@ fn changes_since(s: &mut State, prefix: &[u8], since: u64, out: &mut [u8]) -> i3
 fn relist(s: &State, prefix: &[u8], pinned: u64, after: Option<&[u8]>, out: &mut [u8]) -> i32 {
     use ns_op::changes as ch;
     let Some(mut page) = ch::PageWriter::new(out, RELIST_TOKEN_HEAD + STORAGE_KEY_MAX) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let mut last: Option<u32> = None;
     let mut more = false;
@@ -600,7 +600,7 @@ fn relist(s: &State, prefix: &[u8], pinned: u64, after: Option<&[u8]>, out: &mut
             break;
         }
         if key.len() > STORAGE_KEY_MAX {
-            return EOVERFLOW;
+            return OVERFLOW;
         }
         scanned += 1;
         if e.rev <= pinned
@@ -618,7 +618,7 @@ fn relist(s: &State, prefix: &[u8], pinned: u64, after: Option<&[u8]>, out: &mut
     }
     let n = match (more, last) {
         (false, _) => page.finish(false, pinned, &ch::revision_token(pinned)),
-        (true, None) => return ENOMEM,
+        (true, None) => return NO_MEMORY,
         (true, Some(slot)) => {
             let key = key_of(s, slot);
             let mut token = [0u8; RELIST_TOKEN_HEAD + STORAGE_KEY_MAX];
@@ -628,5 +628,5 @@ fn relist(s: &State, prefix: &[u8], pinned: u64, after: Option<&[u8]>, out: &mut
             page.finish(true, 0, &token[..RELIST_TOKEN_HEAD + key.len()])
         }
     };
-    n.map_or(ENOMEM, |n| n as i32)
+    n.map_or(NO_MEMORY, |n| n as i32)
 }

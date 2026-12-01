@@ -5,15 +5,15 @@
 // A raw register bridge acts only on a peripheral instance its caller has
 // claimed. A driver claims each instance once, at bring-up, and passes the
 // handle as the `handle` of every raw op on that instance; the kernel refuses
-// a second claimant and any handle not the caller's (`EBADF`). Pins the raw
+// a second claimant and any handle not the caller's (`BAD_HANDLE`). Pins the raw
 // ops configure are owned the same way, through the GPIO table.
 
 /// Claim one instance of a family for the caller.
 /// handle=-1, arg=[family:u8, instance:u8]. Returns the claim's handle,
-/// `EBUSY` when another module holds the instance, `EINVAL` for an instance
+/// `BUSY` when another module holds the instance, `INVALID` for an instance
 /// the die does not have.
 pub use super::super::super::registry::rp_raw::CLAIM;
-/// Release a claim. handle = the claim. Returns 0 or `EBADF`.
+/// Release a claim. handle = the claim. Returns 0 or `BAD_HANDLE`.
 pub use super::super::super::registry::rp_raw::RELEASE;
 
 /// The families a claim names, with the instance each counts.

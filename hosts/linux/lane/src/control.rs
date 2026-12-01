@@ -6,26 +6,19 @@
 //! lane closing, whichever side it reaches. The messages, their encodings
 //! and the handle counts are the contract's, re-exported here.
 //!
-//! An `OWNER`'s handle, on Linux, is a `NETLINK_ROUTE` socket opened inside
-//! the owner's network namespace, and its process identifier is the host pid
-//! of the namespace's init.
+//! A provider-to-provider link (`fluxor_contracts::host_lane::link`) is the
+//! same kind of socket ([`crate::link`]).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
+pub use fluxor_contracts::host_lane::link::OwnerFact;
 pub use fluxor_contracts::host_lane::{
-    dir, gate, handles, lane, parse_slot_gen, refuse, slot_gen, wants, Accept, Gate, Hello,
-    LaneEntry, LaneMsg, OwnerFact, ACCEPT, END, EXIT, GATE, HELLO, HELLO_MAGIC, LANE, LANE_RING,
-    OWNER, OWNER_GONE, OWNER_RELEASED, PACKET_MAX, REFUSE, RELEASED, RING, SETTLE, STOP, UNABLE,
+    dir, gate, handles, lane, owner_event, parse_slot_gen, refuse, slot_gen, wants, Accept, Gate,
+    Hello, LaneEntry, LaneMsg, OwnerEvent, ACCEPT, END, EXIT, GATE, HELLO, HELLO_MAGIC, LANE,
+    LANE_RING, OWNER_EVENT, OWNER_RELEASED, PACKET_MAX, READY, REFUSE, RELEASED, RING, SETTLE,
+    STOP, UNABLE,
 };
-
-/// `READY` — provider, once, after `ACCEPT`, no body: the records stating
-/// how things stand as it starts (a surface's traits, a sink's format) are
-/// committed to its rings. The runtime waits for it as long as it waits for
-/// `HELLO`, and moves those records onto their ports before the graph's
-/// first step. This binding's own message until the `host_lane` contract
-/// takes it at the next epoch; its kind follows the contract's last.
-pub const READY: u8 = 17;
 
 /// Most descriptors one message carries.
 pub const FDS_MAX: usize = handles::MAX;
@@ -95,6 +88,16 @@ impl Control {
         // SAFETY: the caller's contract: `fd` is open and ours alone.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Control { fd })
+    }
+
+    /// A channel end this process made and owns.
+    pub fn from_fd(fd: OwnedFd) -> Control {
+        Control { fd }
+    }
+
+    /// The channel end itself, to hand over.
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
     }
 
     pub fn raw(&self) -> RawFd {
@@ -181,9 +184,9 @@ impl Control {
         let n = unsafe { libc::recvmsg(self.raw(), &mut msg, flags | libc::MSG_CMSG_CLOEXEC) };
         if n < 0 {
             let e = std::io::Error::last_os_error();
-            return match e.raw_os_error() {
-                Some(libc::EAGAIN) => Ok(Recv::Empty),
-                Some(libc::ECONNRESET) => Ok(Recv::Closed),
+            return match e.kind() {
+                std::io::ErrorKind::WouldBlock => Ok(Recv::Empty),
+                std::io::ErrorKind::ConnectionReset => Ok(Recv::Closed),
                 _ => Err(e),
             };
         }
@@ -253,24 +256,33 @@ pub fn wait_readable(fd: RawFd, timeout: Duration) -> bool {
 /// Wait up to `timeout` for `fd` or, when given, `also` to be readable or
 /// hung up. `true` when either is.
 pub fn wait_either(fd: RawFd, also: Option<RawFd>, timeout: Duration) -> bool {
-    let mut p = [
-        libc::pollfd {
+    wait_any(&[Some(fd), also], timeout)
+}
+
+/// Wait up to `timeout` for any of `fds` given to be readable or hung up.
+/// `true` when one is.
+pub fn wait_any(fds: &[Option<RawFd>], timeout: Duration) -> bool {
+    let mut p: Vec<libc::pollfd> = fds
+        .iter()
+        .flatten()
+        .map(|&fd| libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
-        },
-        libc::pollfd {
-            fd: also.unwrap_or(-1),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
+        })
+        .collect();
     let ts = libc::timespec {
         tv_sec: timeout.as_secs() as libc::time_t,
         tv_nsec: libc::c_long::from(timeout.subsec_nanos() as i32),
     };
-    let n = if also.is_some() { 2 } else { 1 };
-    // SAFETY: `n` live pollfds and a timespec, all live for the call.
-    let rc = unsafe { libc::ppoll(p.as_mut_ptr(), n, &ts, core::ptr::null()) };
+    // SAFETY: `p.len()` live pollfds and a timespec, all live for the call.
+    let rc = unsafe {
+        libc::ppoll(
+            p.as_mut_ptr(),
+            p.len() as libc::nfds_t,
+            &ts,
+            core::ptr::null(),
+        )
+    };
     rc > 0
 }

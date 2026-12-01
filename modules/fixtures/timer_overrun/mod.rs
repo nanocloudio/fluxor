@@ -10,6 +10,7 @@
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
+use fluxor_abi::kernel_abi::answer;
 
 use fluxor_rt::*;
 
@@ -44,7 +45,7 @@ pub unsafe extern "C" fn module_new(
     _syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return answer::INVALID;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     0

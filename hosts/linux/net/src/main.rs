@@ -56,7 +56,7 @@ fn reclaim() -> i32 {
             1
         }
         Err(e) => {
-            fluxor_host_lane::error!("reclaim: host registry unavailable (errno {e})");
+            fluxor_host_lane::error!("reclaim: host registry unavailable (answer {e})");
             1
         }
     }
@@ -132,21 +132,36 @@ fn main() {
         let _ = provider::unable(&why);
         std::process::exit(1);
     }
-    let mut p = match Provider::connect(
-        &serve::lane_identity(&args.contracts, args.ports()),
-        fluxor_host_lane::ABI_SURFACE_DIGEST,
-    ) {
+    let mut p = match Provider::connect(&serve::lane_identity(&args.contracts, args.ports())) {
         Ok(p) => p,
         Err(e) => {
             log::error!("{e}");
             std::process::exit(2);
         }
     };
+    // Owner facts come over the link the spawner made with the workload
+    // provider, when the image declares the pair; never from the runtime.
+    if let Some(link) = fluxor_host_lane::link::Link::given() {
+        p.receive_link(link);
+    }
     instance::set_incarnation(&p.incarnation());
     serve::start();
     let r = p.serve(&mut h);
-    // The lane ended: the node's network goes with it.
-    instance::shutdown();
+    if p.stop_asked() {
+        // The runtime's ordered stop: the node's network goes with it.
+        instance::shutdown();
+    } else {
+        // The runtime is gone without a stop (killed or crashed): what this
+        // instance set up on the host stays, under a tag no live process
+        // holds, for the next start's collection to reclaim — as if this
+        // provider had been killed with the runtime, which it is a moment
+        // later by the spawner's end.
+        log::warn!(
+            "[net] the runtime is gone without a stop: the host's state is left to the next \
+             collection"
+        );
+        instance::abandon(if r.is_ok() { 0 } else { 1 });
+    }
     if let Err(e) = r {
         log::error!("{e}");
         std::process::exit(1);

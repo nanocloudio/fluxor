@@ -24,14 +24,6 @@
 //! device is up and its MAC is announced.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
@@ -569,10 +561,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < STATE_SIZE {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut VirtioNetState);
@@ -611,7 +603,7 @@ pub unsafe extern "C" fn module_new(
         if !init_device(s) {
             let sys = &*s.syscalls;
             dev_log(sys, 1, b"[virtio_net] no device".as_ptr(), 22);
-            return -3;
+            return abi::answer::NO_SUBJECT;
         }
 
         let sys = &*s.syscalls;

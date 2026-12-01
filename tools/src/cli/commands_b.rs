@@ -148,7 +148,7 @@ fn cmd_validate(
         Ok(blob) => {
             // The hosted builds compile the config with no module
             // capabilities (`cmd_generate`), the packed images with them.
-            let packed_image = !matches!(target_desc.family.as_str(), "linux" | "wasm");
+            let packed_image = !(target_desc.is_process() || target_desc.family == "wasm");
             if let Err(e) = check_arenas_unbuilt(&config, &blob, &r, &target_desc, packed_image) {
                 result.add_error(format!("{e}"));
             }
@@ -1403,6 +1403,9 @@ struct BuildResult {
     output_path: PathBuf,
     family: String,
     board_id: Option<String>,
+    /// The runtime binary the image runs on, for a process host's build
+    /// (`[kernel] process`, `[build] runtime_bin`); `None` elsewhere.
+    runtime: Option<PathBuf>,
 }
 
 /// Derive the output subdirectory from a YAML path relative to `examples/`.
@@ -1496,10 +1499,21 @@ fn build_one_from(
         module_root,
     )?;
     // Assets the graph builds through a bound stack are built first, for
-    // every target: a linux graph reads the file, a wasm bundle bakes it.
+    // every target: a process host's graph reads the file, a wasm bundle
+    // bakes it.
     crate::graph_assets::build_all(&config, yaml_path, verbose)?;
     stack_expand::expand_platform_stacks(&mut config, &target_desc, &r)?;
     let family = target_desc.family.clone();
+    // A process host's image runs on the runtime binary its target names.
+    let process = target_desc.is_process();
+    let runtime = if process {
+        Some(crate::project::process_runtime(
+            &project_root,
+            &target_desc,
+        )?)
+    } else {
+        None
+    };
     // The target `fluxor modules build --target` takes to fill this shelf:
     // the silicon or host id (a board builds its silicon's modules).
     let module_build_target = target_desc.id.clone();
@@ -1526,6 +1540,11 @@ fn build_one_from(
         o.to_path_buf()
     } else {
         match family.as_str() {
+            _ if process => {
+                let mut p = PathBuf::from(format!("target/{}/{name}", target_desc.id));
+                p.push("node.img");
+                p
+            }
             "rp2" => {
                 let mut p = PathBuf::from(format!("target/{build_id}/uf2"));
                 if !subdir.is_empty() {
@@ -1540,11 +1559,6 @@ fn build_one_from(
                     p.push(&subdir);
                 }
                 p.push(format!("{name}.img"));
-                p
-            }
-            "linux" => {
-                let mut p = PathBuf::from(format!("target/linux/{name}"));
-                p.push("node.img");
                 p
             }
             "wasm" => {
@@ -1649,7 +1663,7 @@ fn build_one_from(
                 println!("    {} {} bytes sha256 {}", f.esp_path, f.bytes, f.sha256);
             }
         }
-        "linux" => {
+        _ if process => {
             // The host loads its module ABI's shelf. The default root is
             // anchored to the resolved project root (not the
             // caller's cwd) so `fluxor run <path>` finds the same modules from
@@ -1761,6 +1775,7 @@ fn build_one_from(
         output_path,
         family,
         board_id,
+        runtime,
     })
 }
 

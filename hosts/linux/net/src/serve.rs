@@ -11,9 +11,9 @@
 
 use std::os::fd::OwnedFd;
 
+use fluxor_abi::answer;
 use fluxor_abi::contracts::net::policy as pol;
 use fluxor_abi::contracts::net::route as rt;
-use fluxor_abi::errno;
 use fluxor_host_lane::control::{gate, lane, wants, Gate, OwnerFact};
 use fluxor_host_lane::provider::{
     Call, Handler, Identity as LaneIdentity, Outbox, Poll, Reply, Wake,
@@ -105,7 +105,7 @@ pub fn lane_identity<'a>(contracts: &'a [u16], ports: &'a str) -> LaneIdentity<'
         contracts,
         ports,
         requires: 0,
-        wants: wants::OWNERS | wants::LANES,
+        wants: wants::LANES,
     }
 }
 
@@ -173,7 +173,7 @@ impl Net {
         if call.contract == fluxor_abi::registry::net_route::ID {
             if call.opcode == rt::RESYNC_END {
                 if !caller.node {
-                    return errno::EACCES;
+                    return answer::DENIED;
                 }
                 self.end_resync();
                 return 0;
@@ -211,7 +211,7 @@ impl Handler for Net {
                 (_, rt::READ) | (_, pol::READ) => rc as usize,
                 _ => 0,
             }
-        } else if rc == errno::ERANGE {
+        } else if rc == answer::SHORT_BUFFER {
             // What a short READ leaves: the route store's generation, or
             // the length a policy table's rules need.
             match need {

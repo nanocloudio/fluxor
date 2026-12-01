@@ -66,13 +66,6 @@ pub mod header {
         pub const SAMPLES_POOL: u8 = 0x80;
     }
 
-    fn u16_at(h: &[u8], at: usize) -> u16 {
-        u16::from_le_bytes([h[at], h[at + 1]])
-    }
-    fn u32_at(h: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]])
-    }
-
     /// A header's fields, read from its bytes.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Header {
@@ -100,16 +93,16 @@ pub mod header {
             let mut name = [0u8; NAME_LEN];
             name.copy_from_slice(&h[NAME..NAME + NAME_LEN]);
             Some(Self {
-                magic: u32_at(h, MAGIC),
+                magic: crate::wire::le::read_u32(h, MAGIC),
                 version: h[VERSION],
                 abi_version: h[ABI_VERSION],
                 module_type: h[MODULE_TYPE],
                 flags: h[FLAGS],
-                code_size: u32_at(h, CODE_SIZE),
-                data_size: u32_at(h, DATA_SIZE),
-                export_count: u16_at(h, EXPORT_COUNT),
-                schema_size: u16_at(h, SCHEMA_SIZE),
-                manifest_size: u16_at(h, MANIFEST_SIZE),
+                code_size: crate::wire::le::read_u32(h, CODE_SIZE),
+                data_size: crate::wire::le::read_u32(h, DATA_SIZE),
+                export_count: crate::wire::le::read_u16(h, EXPORT_COUNT),
+                schema_size: crate::wire::le::read_u16(h, SCHEMA_SIZE),
+                manifest_size: crate::wire::le::read_u16(h, MANIFEST_SIZE),
                 step_period: h[STEP_PERIOD],
                 step_phase: h[STEP_PHASE],
                 name,

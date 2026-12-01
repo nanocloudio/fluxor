@@ -17,8 +17,8 @@
 //!   `buffer_pool`'s record machine). Enabled only for an edge the scheduler
 //!   aliases through `buffer_group` (`scheduler::open_channels`).
 //!   `channel_read` / `channel_write` work on a mailbox too, copying: a read
-//!   needs room for the whole record (else `EINVAL`, the record left in
-//!   place), and a write larger than the buffer is refused (`EINVAL`).
+//!   needs room for the whole record (else `INVALID`, the record left in
+//!   place), and a write larger than the buffer is refused (`INVALID`).
 //!
 //! Every successful write — ring or mailbox, copied or lent, with its reader
 //! gone or not — ends in [`committed`]: WROTE set, the tap's copy, the
@@ -52,7 +52,7 @@ use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::boot::config::MAX_GRAPH_EDGES;
 use crate::kernel::ipc::buffer_pool::{self, BUFFER_SIZE};
 use crate::kernel::ipc::ringbuf::RingBufState;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::{debug, trace};
 
 /// Maximum channels matches max graph edges to support fan-in/out expansion
@@ -77,10 +77,9 @@ pub use crate::abi::poll::IN as POLL_IN;
 pub use crate::abi::poll::OUT as POLL_OUT;
 pub use crate::abi::poll::WROTE as POLL_WROTE;
 
-pub const CHAN_OK: i32 = errno::OK;
-pub const CHAN_EAGAIN: i32 = errno::EAGAIN;
-pub const CHAN_EBUSY: i32 = errno::EBUSY;
-pub const CHAN_EINVAL: i32 = errno::EINVAL;
+pub const CHAN_OK: i32 = answer::OK;
+pub const CHAN_EAGAIN: i32 = answer::RETRY;
+pub const CHAN_EINVAL: i32 = answer::INVALID;
 
 // ============================================================================
 // Channel Storage
@@ -95,6 +94,9 @@ enum ChannelState {
 
 /// `events` bits: the stream's end, as the producer stated it.
 const EV_HUP: u8 = POLL_HUP as u8;
+
+/// `wake_module` when no consumer is bound to be woken by a write.
+const NO_WAKE: i16 = -1;
 /// `events` bits: the producer failed.
 const EV_ERR: u8 = POLL_ERR as u8;
 
@@ -195,7 +197,7 @@ impl ChannelSlot {
             mailbox: AtomicBool::new(false),
             discard_owed: AtomicU32::new(0),
             buffer_slot: AtomicI16::new(-1),
-            wake_module: AtomicI16::new(-1),
+            wake_module: AtomicI16::new(NO_WAKE),
             fifo: UnsafeCell::new(FifoState::new()),
             mirror: AtomicI32::new(-1),
             generation: AtomicU16::new(0),
@@ -267,7 +269,7 @@ impl ChannelSlot {
         self.ever_written.store(false, Ordering::Release);
         self.reader_gone.store(false, Ordering::Release);
         self.mailbox.store(false, Ordering::Release);
-        self.wake_module.store(-1, Ordering::Release);
+        self.wake_module.store(NO_WAKE, Ordering::Release);
         self.mirror.store(-1, Ordering::Release);
         self.producer.store(NO_MODULE, Ordering::Release);
         self.consumer.store(NO_MODULE, Ordering::Release);
@@ -386,12 +388,12 @@ fn resolve(handle: i32) -> Option<(usize, &'static ChannelSlot)> {
 }
 
 /// The open channel `handle` names, when `caller` acts from `end` of it:
-/// `EBADF` otherwise.
+/// `BAD_HANDLE` otherwise.
 #[inline]
 fn resolve_as(handle: i32, caller: ModuleId, end: End) -> Result<&'static ChannelSlot, i32> {
     match resolve(handle) {
         Some((_, slot)) if slot.admits(caller, end) => Ok(slot),
-        _ => Err(errno::EBADF),
+        _ => Err(answer::BAD_HANDLE),
     }
 }
 
@@ -473,7 +475,7 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
     // validator already rejects this shape; the runtime check is defense in
     // depth for hand-rolled binaries.
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("channel_open") {
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     let Some(buf_capacity) = ring_capacity(config) else {
         return CHAN_EINVAL;
@@ -483,7 +485,7 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
         in_use_count() as u32 + 1,
     ) {
         crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_CHANNELS);
-        return crate::kernel::sys::errno::ENOSPC;
+        return crate::kernel::sys::answer::NO_SPACE;
     }
     let mut from = 0;
     loop {
@@ -497,7 +499,7 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
                 SlotClaim::Taken => {}
                 // The arena is short, not the slot table: say so once rather
                 // than retrying the same allocation against every free slot.
-                SlotClaim::NoBuffer => return errno::ENOMEM,
+                SlotClaim::NoBuffer => return answer::NO_MEMORY,
             }
         }
         // Every live slot is taken: commit the next segment of the table,
@@ -516,7 +518,7 @@ pub fn channel_open_for_module(config: &[u8], opener: ModuleId) -> i32 {
         CHANNELS.len()
     );
     crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_CHANNELS);
-    crate::kernel::sys::errno::ENOSPC
+    crate::kernel::sys::answer::NO_SPACE
 }
 
 /// Bind the ends of one graph edge carried by `handle`: `producer` writes
@@ -619,9 +621,9 @@ fn committed(slot: &ChannelSlot, bytes: &[u8], visible: impl FnOnce()) {
 }
 
 /// The only exit from WRITING: `caller`'s lend of the mailbox record ends
-/// with `len` bytes published. `EBUSY` unless `caller` holds the record for
+/// with `len` bytes published. `BUSY` unless `caller` holds the record for
 /// writing; `len == 0` cancels it (WRITING → IDLE) and returns 0; a length
-/// past the buffer's capacity is `EINVAL`, the lend kept. With the reader
+/// past the buffer's capacity is `INVALID`, the lend kept. With the reader
 /// gone the record is committed and dropped (→ IDLE).
 fn publish(slot: &ChannelSlot, len: u32, caller: ModuleId) -> i32 {
     let buf_slot = slot.buf();
@@ -682,7 +684,9 @@ pub unsafe fn read_as(handle: i32, caller: ModuleId, buf: *mut u8, len: usize) -
     }
     let out = core::slice::from_raw_parts_mut(buf, len);
     let read = slot.with_lock(|fifo, storage| {
-        let Some(storage) = storage else { return -1i32 };
+        let Some(storage) = storage else {
+            return answer::INVALID;
+        };
         fifo.read(storage, out) as i32
     });
     match read {
@@ -730,7 +734,9 @@ pub unsafe fn peek_as(handle: i32, caller: ModuleId, buf: *mut u8, len: usize) -
     }
     let out = core::slice::from_raw_parts_mut(buf, len);
     let n = slot.with_lock(|fifo, storage| {
-        let Some(storage) = storage else { return -1i32 };
+        let Some(storage) = storage else {
+            return answer::INVALID;
+        };
         fifo.peek(storage, out) as i32
     });
     if n < 0 {
@@ -758,7 +764,7 @@ pub unsafe fn channel_peek(handle: i32, buf: *mut u8, len: usize) -> i32 {
 ///
 /// On a mailbox the unit is the record, and no part of one is ever left:
 /// `len` at least the READY record's releases it whole and returns its
-/// length; `0 < len < record` is `EINVAL`, the record left in place;
+/// length; `0 < len < record` is `INVALID`, the record left in place;
 /// `CHAN_EAGAIN` when none is READY. `len == 0` returns 0 either way.
 pub fn discard_as(handle: i32, caller: ModuleId, len: usize) -> i32 {
     let slot = match resolve_as(handle, caller, End::Consumer) {
@@ -851,7 +857,7 @@ pub unsafe fn write_as(handle: i32, caller: ModuleId, data: *const u8, len: usiz
     }
     let took = slot.with_lock(|fifo, storage| match storage {
         Some(storage) => land(slot, fifo, storage, input) as i32,
-        None => -1,
+        None => answer::INVALID,
     });
     match took {
         // The tap observes the producer: it is handed the whole write,
@@ -946,7 +952,7 @@ pub fn channel_set_wake_module(handle: i32, module_idx: i32) {
     let clamped = if module_idx < 0
         || module_idx as usize >= crate::kernel::exec::scheduler::module_slots()
     {
-        -1
+        NO_WAKE
     } else {
         module_idx as i16
     };
@@ -1054,7 +1060,7 @@ pub fn channel_record_len(handle: i32) -> i32 {
 }
 
 /// Start the stream over, as `caller` (either end): drop the ring's bytes or
-/// the mailbox's READY record (`EBUSY` while the record is lent, and nothing
+/// the mailbox's READY record (`BUSY` while the record is lent, and nothing
 /// changes), the owed discard and WROTE, and the stated HUP — which the
 /// producer's retirement still answers. ERR stays.
 pub fn flush_as(handle: i32, caller: ModuleId) -> i32 {
@@ -1198,7 +1204,7 @@ pub fn channel_set_reader_gone(handle: i32) {
 // Syscall Entry Points — a module's calls, as the module stepping
 // ============================================================================
 
-/// The module whose call this is, or `EACCES` for an interrupt-mode module: its
+/// The module whose call this is, or `DENIED` for an interrupt-mode module: its
 /// I/O rides bridge rings, never a channel.
 #[inline]
 fn caller(op: &'static str) -> Result<ModuleId, i32> {
@@ -1270,10 +1276,10 @@ pub extern "C" fn syscall_channel_poll(handle: i32, events: u32) -> i32 {
 /// pointer does not fit an `i32` result on a 64-bit target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Acquired {
-    /// `0` when the record was lent; otherwise a negative errno: `EAGAIN`
+    /// `0` when the record was lent; otherwise a negative answer: `RETRY`
     /// for a mailbox whose record is not available now (write: not IDLE;
     /// read and in-place: none READY, or in-place: already processed),
-    /// `ENOTSUP` for a channel that is not a mailbox, `EBADF` for a channel
+    /// `WRONG_MODE` for a channel that is not a mailbox, `BAD_HANDLE` for a channel
     /// that does not exist or whose end the caller is not.
     pub status: i32,
     /// The buffer, or null unless `status` is `0`.
@@ -1305,7 +1311,7 @@ fn mailbox_of(
 ) -> Result<(&'static ChannelSlot, i32), Acquired> {
     let slot = resolve_as(chan, caller, end).map_err(|e| Acquired::refused(e, 0))?;
     if !slot.mailbox.load(Ordering::Acquire) {
-        return Err(Acquired::refused(errno::ENOTSUP, 0));
+        return Err(Acquired::refused(answer::WRONG_MODE, 0));
     }
     Ok((slot, slot.buf()))
 }
@@ -1326,7 +1332,7 @@ pub fn buffer_acquire_write(chan: i32, caller: ModuleId) -> Acquired {
         },
         // Busy, not absent: the capacity tells the producer it must not fall
         // back to a ring write, which would corrupt the pending record.
-        None => Acquired::refused(errno::EAGAIN, buffer_pool::get_capacity(buf_slot)),
+        None => Acquired::refused(answer::RETRY, buffer_pool::get_capacity(buf_slot)),
     }
 }
 
@@ -1353,7 +1359,7 @@ pub fn buffer_acquire_read(chan: i32, caller: ModuleId) -> Acquired {
             ptr: ptr as *mut u8,
             len,
         },
-        None => Acquired::refused(errno::EAGAIN, 0),
+        None => Acquired::refused(answer::RETRY, 0),
     }
 }
 
@@ -1381,6 +1387,6 @@ pub fn buffer_acquire_inplace(chan: i32, caller: ModuleId) -> Acquired {
             ptr,
             len,
         },
-        None => Acquired::refused(errno::EAGAIN, 0),
+        None => Acquired::refused(answer::RETRY, 0),
     }
 }

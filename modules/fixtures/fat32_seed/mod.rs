@@ -21,21 +21,13 @@
 //!
 //! ```text
 //! [fat32_seed] wrote /BOOT.TXT bytes=8192
-//! [fat32_seed] FAIL <phase> rc=-<errno>
+//! [fat32_seed] FAIL <phase> rc=-<answer>
 //! ```
 //!
 //! A single line is emitted before DHCP binds and lost with the log ring that
 //! wraps before any network transport exists.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -72,14 +64,14 @@ fluxor_rt::name_table!(
 /// every other module on the lane.
 const BEAT_STEPS: u32 = 5000;
 
-/// A provider answering `EAGAIN` this many steps running is not busy any
+/// A provider answering `RETRY` this many steps running is not busy any
 /// more, and saying so beats a scenario timeout with nothing to read.
 const MAX_WAITS: u32 = 200_000;
 
 #[repr(C)]
 struct SeedState {
     syscalls: *const SyscallTable,
-    fd: i32,
+    file: i32,
     phase: u8,
     finished: u8,
     failed: u8,
@@ -88,7 +80,7 @@ struct SeedState {
     progress: u32,
     /// Total bytes to write: `size` when set, else the inline length.
     total: u32,
-    /// Consecutive steps spent waiting on `EAGAIN`.
+    /// Consecutive steps spent waiting on `RETRY`.
     waits: u32,
     since_beat: u32,
     verdict_rc: i32,
@@ -218,10 +210,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<SeedState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut SeedState);
         core::ptr::write_bytes(
@@ -230,7 +222,7 @@ pub unsafe extern "C" fn module_new(
             core::mem::size_of::<SeedState>(),
         );
         s.syscalls = syscalls as *const SyscallTable;
-        s.fd = -1;
+        s.file = -1;
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
         if is_tlv {
@@ -292,13 +284,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == -11 || rc == -36 {
+            if rc == abi::answer::RETRY || rc == abi::answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
                 return fail(s, rc);
             }
-            s.fd = rc;
+            s.file = rc;
             s.phase = PH_WRITE;
             s.waits = 0;
             StepReturn::Continue
@@ -331,14 +323,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 i += 1;
             }
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_WRITE,
                 core::ptr::null_mut(),
                 0,
                 chunk.as_mut_ptr(),
                 n,
             );
-            if rc == -11 || rc == -36 {
+            if rc == abi::answer::RETRY || rc == abi::answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -351,14 +343,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_FSYNC => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_FSYNC,
                 core::ptr::null_mut(),
                 0,
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == -11 || rc == -36 {
+            if rc == abi::answer::RETRY || rc == abi::answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -371,7 +363,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_CLOSE => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -381,7 +373,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             if rc < 0 {
                 return fail(s, rc);
             }
-            s.fd = -1;
+            s.file = -1;
             s.phase = PH_PUBLISH;
             s.waits = 0;
             StepReturn::Continue
@@ -398,7 +390,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == -11 || rc == -36 {
+            if rc == abi::answer::RETRY || rc == abi::answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {

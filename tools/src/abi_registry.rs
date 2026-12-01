@@ -2,7 +2,7 @@
 //! validated and emitted as `crates/fluxor-abi/src/registry.rs`.
 //!
 //! The TOML is the one place an ABI number is written: contract ids,
-//! opcode classes and opcodes, grants, errno values, poll bits and
+//! opcode classes and opcodes, grants, answer values, poll bits and
 //! the handle word's bit split. The generated file holds only scalar constants and `match`-based
 //! lookups, so it mounts into the kernel, the tools, the SDK runtime and
 //! every PIC module without putting an absolute address in anyone's
@@ -27,7 +27,7 @@ pub struct Registry {
     #[serde(default)]
     pub grant: Vec<Grant>,
     #[serde(default)]
-    pub errno: Vec<Errno>,
+    pub answer: Vec<Answer>,
     #[serde(default)]
     pub poll: Vec<Poll>,
     #[serde(default)]
@@ -131,7 +131,7 @@ pub const MAX_GRANTS: u8 = 64;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Errno {
+pub struct Answer {
     pub name: String,
     pub value: i32,
 }
@@ -168,12 +168,6 @@ pub struct Contract {
     pub grant: Option<String>,
     /// `"kernel"`: a gated module may not hold the contract's own bit.
     pub reach: Option<String>,
-    /// Contracts whose handles this contract's ops take in the handle slot
-    /// (an op whose gate handle is `"accepted"` or `"accepted_mints"`): the
-    /// kernel resolves such a handle as its own contract's, for its owner,
-    /// and hands the provider serving both what it calls the handle.
-    #[serde(default)]
-    pub accepts: Vec<String>,
     /// `"class"`: routed to the kernel by its opcode class ahead of any
     /// handle. `"edge"`: served by the module at the other end of a graph
     /// edge, reached only through a handle bound to that edge
@@ -198,6 +192,12 @@ pub struct Op {
     /// Creates work or a held resource: subject to the owner admission gate.
     #[serde(default)]
     pub admission: bool,
+    /// Admits an owner for the work it creates, before any provider but the
+    /// kernel's own runs it: the identity its `arg` begins with (16 bytes)
+    /// resolved to an owner, its lease and the ledger checked, and the owner
+    /// named to the provider, which reports it realised or failed.
+    #[serde(default)]
+    pub admits_owner: bool,
     /// Served to gated modules through the gateway, under this rule.
     pub gate: Option<Gate>,
     /// The op answers an address the kernel granted the caller (an arena,
@@ -261,8 +261,6 @@ const HANDLES: &[(&str, &str)] = &[
     ("scoped", "Scoped"),
     ("scoped_mints", "ScopedMints"),
     ("minted_mints", "MintedMints"),
-    ("accepted", "Accepted"),
-    ("accepted_mints", "AcceptedMints"),
 ];
 const ARGS: &[(&str, &str)] = &[
     ("none", "None"),
@@ -337,9 +335,9 @@ pub fn validate(r: &Registry) -> Result<()> {
     }
     let mut granted = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    for e in &r.errno {
+    for e in &r.answer {
         if !seen.insert(e.name.as_str()) {
-            bad.push(format!("errno `{}` declared twice", e.name));
+            bad.push(format!("answer `{}` declared twice", e.name));
         }
     }
     validate_pools(r, &mut bad);
@@ -429,30 +427,6 @@ pub fn validate(r: &Registry) -> Result<()> {
                 c.name
             )),
         }
-        for a in &c.accepts {
-            match r.contract.iter().find(|o| o.name == *a) {
-                None => bad.push(format!(
-                    "contract `{}`: accepts unknown contract `{a}`",
-                    c.name
-                )),
-                Some(o) if o.name == c.name || o.route.is_some() => bad.push(format!(
-                    "contract `{}`: accepts `{a}`, which is itself or not routed by its handle",
-                    c.name
-                )),
-                Some(_) => {}
-            }
-        }
-        let takes_accepted = c.op.iter().any(|o| {
-            o.gate
-                .as_ref()
-                .is_some_and(|g| g.handle.starts_with("accepted"))
-        });
-        if takes_accepted == c.accepts.is_empty() {
-            bad.push(format!(
-                "contract `{}`: an op takes an accepted handle exactly when the contract accepts one",
-                c.name
-            ));
-        }
         let mut op_names = BTreeSet::new();
         for op in &c.op {
             if !op_names.insert(op.name.as_str()) {
@@ -525,6 +499,18 @@ pub fn validate(r: &Registry) -> Result<()> {
                 }
             } else if op.closes {
                 bad.push(format!("{}::{}: closes without a gate", c.name, op.name));
+            }
+            if op.admits_owner
+                && !op
+                    .gate
+                    .as_ref()
+                    .is_some_and(|g| g.handle == "mints" && g.arg == "in" && g.max >= 16)
+            {
+                bad.push(format!(
+                    "{}::{}: an op that admits an owner mints, and its arg (in) begins with the \
+                     16-byte identity",
+                    c.name, op.name
+                ));
             }
             if op.addr_answer && op.gate.is_none() {
                 bad.push(format!(
@@ -921,9 +907,9 @@ pub fn emit(r: &Registry) -> String {
     }
     let _ = writeln!(w, "    ];\n}}\n");
 
-    // Errno and poll.
-    let _ = writeln!(w, "/// Negative return values.\npub mod errno {{");
-    for e in &r.errno {
+    // Answer and poll.
+    let _ = writeln!(w, "/// Negative return values.\npub mod answer {{");
+    for e in &r.answer {
         let _ = writeln!(w, "    pub const {}: i32 = {};", e.name, e.value);
     }
     let _ = writeln!(
@@ -1083,31 +1069,6 @@ pub fn emit(r: &Registry) -> String {
         }
     );
 
-    let accepted: Vec<String> = r
-        .contract
-        .iter()
-        .flat_map(|c| {
-            c.accepts.iter().filter_map(move |a| {
-                r.contract
-                    .iter()
-                    .find(|o| o.name == *a)
-                    .map(|o| format!("({:#06x}, {:#06x})", c.id, o.id))
-            })
-        })
-        .collect();
-    let _ = writeln!(
-        w,
-        "/// Whether an op of contract `class` takes a handle of contract `of`\n\
-         /// in its handle slot (`accepts`): the kernel resolves it as a handle\n\
-         /// of `of`, for its owner, and hands the provider what it calls it.\n\
-         pub fn handle_accepted(class: u16, of: u16) -> bool {{\n    matches!((class, of), {})\n}}\n",
-        if accepted.is_empty() {
-            "_ if false".to_string()
-        } else {
-            accepted.join(" | ")
-        }
-    );
-
     // The handle word.
     let (cb, gb, ib) = (
         r.registry.handle_contract_bits,
@@ -1116,7 +1077,7 @@ pub fn emit(r: &Registry) -> String {
     );
     let _ = writeln!(
         w,
-        "/// The handle word: bit 31 clear (a negative value is an errno), then\n\
+        "/// The handle word: bit 31 clear (a negative value is an answer), then\n\
          /// the contract, the generation and the index. The kernel mints every\n\
          /// handle a module holds; a provider sees only its own index.\n\
          pub mod handle {{\n\
@@ -1137,7 +1098,7 @@ pub fn emit(r: &Registry) -> String {
          \x20           | (((generation & GEN_MASK) as u32) << GEN_SHIFT)\n\
          \x20           | (index & INDEX_MASK)) as i32\n    }}\n\n\
          \x20   /// `(contract, generation, index)` of a handle; `None` for a negative\n\
-         \x20   /// value, which is an errno.\n\
+         \x20   /// value, which is an answer.\n\
          \x20   pub const fn decode(h: i32) -> Option<(u16, u16, u32)> {{\n\
          \x20       if h < 0 {{\n            return None;\n        }}\n\
          \x20       let h = h as u32;\n\
@@ -1267,6 +1228,9 @@ pub fn emit(r: &Registry) -> String {
             if op.gate.is_some() && op.signals {
                 word |= 1 << 14;
             }
+            if op.admits_owner {
+                word |= 1 << 15;
+            }
             words.push(format!("{word:#06x}"));
         }
     }
@@ -1319,7 +1283,9 @@ pub fn emit(r: &Registry) -> String {
          \x20   pub const NO_RULE: u16 = 0xF;\n\
          \x20   /// The op waits on the owner admission gate.\n    pub const ADMITS: u16 = 1 << 12;\n\
          \x20   /// The op's gate rule releases the handle it names.\n    pub const CLOSES: u16 = 1 << 13;\n\
-         \x20   /// The handle the op's gate rule mints signals its minter.\n    pub const SIGNALS: u16 = 1 << 14;\n\n\
+         \x20   /// The handle the op's gate rule mints signals its minter.\n    pub const SIGNALS: u16 = 1 << 14;\n\
+         \x20   /// The op admits an owner for its work before a provider other than\n\
+         \x20   /// the kernel's own runs it.\n    pub const ADMITS_OWNER: u16 = 1 << 15;\n\n\
          \x20   // Ids are dense, so this bounds every id below the grant field's 64.\n\
          \x20   const _: () = assert!(super::CONTRACTS_ASSIGNED <= 64);\n\n\
          \x20   /// The grant a word names.\n\
@@ -1373,7 +1339,12 @@ pub fn emit(r: &Registry) -> String {
          /// Whether an opcode creates work or a held resource, and so waits on\n\
          /// the owner admission gate.\n\
          pub fn op_admits(op: u32) -> bool {{\n\
-         \x20   op_word_of(op).is_some_and(|w| w & op_word::ADMITS != 0)\n}}\n"
+         \x20   op_word_of(op).is_some_and(|w| w & op_word::ADMITS != 0)\n}}\n\n\
+         /// Whether an opcode admits an owner for the work it creates: the\n\
+         /// identity its `arg` begins with, resolved, checked and named to\n\
+         /// the provider that runs it.\n\
+         pub fn op_admits_owner(op: u32) -> bool {{\n\
+         \x20   op_word_of(op).is_some_and(|w| w & op_word::ADMITS_OWNER != 0)\n}}\n"
     );
 
     // Gateway rules.
@@ -1563,6 +1534,7 @@ mod tests {
             let w = word.unwrap_or_else(|| panic!("{code:#06x} is listed"));
             assert_eq!(gen::op_grant(code), Some(grant_of(c.op_grant(op), c.id)));
             assert_eq!(gen::op_admits(code), op.admission, "{code:#06x}");
+            assert_eq!(gen::op_admits_owner(code), op.admits_owner, "{code:#06x}");
             let rule = gate::op_rule(code);
             assert_eq!(op_word::handle(w), rule.map(|r| r.handle), "{code:#06x}");
             assert_eq!(w & op_word::CLOSES != 0, rule.is_some_and(|r| r.closes));
@@ -1572,60 +1544,39 @@ mod tests {
         assert_eq!(gen::OP_COUNT, listed.len());
     }
 
-    /// A contract takes another's handle in its handle slot only through a
-    /// declared `accepts`, of a contract routed by its handles, and declares
-    /// one only with an op that takes it; the relation reaches the kernel.
+    /// An op takes a handle of its own contract alone: the registry has no
+    /// `accepts` key and no `accepted` handle use for one contract to take
+    /// another's handle in its handle slot.
     #[test]
-    fn an_accepted_handle_is_declared_on_both_sides() {
-        let text = registry();
-        let r = parse(&text).unwrap();
-        let hp = r
-            .contract
-            .iter()
-            .find(|c| c.name == "host_process")
-            .unwrap();
-        let wl = r.contract.iter().find(|c| c.name == "workload").unwrap();
-        let out = emit(&r);
-        assert!(
-            out.contains(&format!(
-                "matches!((class, of), ({:#06x}, {:#06x}))",
-                hp.id, wl.id
-            )),
-            "host_process accepts workload handles"
+    fn no_op_takes_another_contracts_handle() {
+        let base = registry();
+        let accepts = base.replacen(
+            "id = 0x18\nmanifest = true\nmodule_provided = true\n",
+            "id = 0x18\nmanifest = true\nmodule_provided = true\naccepts = [\"workload\"]\n",
+            1,
         );
-        for (from, to, why) in [
+        assert_ne!(accepts, base);
+        assert!(
+            parse(&accepts).is_err(),
+            "`accepts` is no key of a contract"
+        );
+        for (from, to) in [
             (
-                "accepts = [\"workload\"]\n",
-                "",
-                "an accepted op with no accepts",
+                "gate = { handle = \"minted\"",
+                "gate = { handle = \"accepted\"",
             ),
             (
-                "accepts = [\"workload\"]\n",
-                "accepts = [\"nope\"]\n",
-                "an unknown contract",
-            ),
-            (
-                "accepts = [\"workload\"]\n",
-                "accepts = [\"host_process\"]\n",
-                "itself",
-            ),
-            (
-                "accepts = [\"workload\"]\n",
-                "accepts = [\"counters\"]\n",
-                "a class-routed contract",
+                "gate = { handle = \"mints\"",
+                "gate = { handle = \"accepted_mints\"",
             ),
         ] {
-            let bad = text.replacen(from, to, 1);
-            assert_ne!(bad, text);
-            assert!(validate(&parse(&bad).unwrap()).is_err(), "{why} is refused");
+            let bad = base.replacen(from, to, 1);
+            assert_ne!(bad, base);
+            assert!(
+                parse(&bad).map_or(true, |r| validate(&r).is_err()),
+                "`{to}` is no handle use"
+            );
         }
-        let unused = text
-            .replace("handle = \"accepted_mints\"", "handle = \"mints\"")
-            .replace("handle = \"accepted\"", "handle = \"global\"");
-        assert!(
-            validate(&parse(&unused).unwrap()).is_err(),
-            "an accepts no op takes is refused"
-        );
     }
 
     /// A surface that declares ranges holds every value inside them, fills

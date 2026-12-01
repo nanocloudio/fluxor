@@ -66,10 +66,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // down. Every key is required: a row without a reason is not an
     // allowance.
     ("ci.hygiene.ratchet", &["rule", "path", "count", "reason"]),
-    // Declared prefixes where a crate-root `#![allow(...)]` is permitted.
-    // Both keys are required: an exemption without a reason is a
+    // The exact files and lints where a crate-root `#![allow(...)]` is
+    // permitted. Every key is required: an exemption without a reason is a
     // conformance failure, not an escape hatch.
-    ("ci.hygiene.allow_crate_root", &["prefix", "reason"]),
+    ("ci.hygiene.allow_crate_root", &["files", "lints", "reason"]),
     // Tracked examples the examples phase does not build-check, each with
     // the reason it cannot: both keys are required.
     ("ci.examples", &["exemption"]),
@@ -207,7 +207,7 @@ fn check_project(doc: &Value, out: &mut Vec<String>) {
 /// `fluxor modules build` discovers them.
 fn layered_manifest_count(project_root: &Path) -> usize {
     let mut n = 0;
-    for layer in crate::manifest::MODULE_LAYERS {
+    for layer in crate::manifest::module_layers(project_root) {
         let root = project_root.join(layer);
         if !root.is_dir() {
             continue;

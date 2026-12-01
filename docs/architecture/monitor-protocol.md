@@ -11,9 +11,9 @@ Source: `tools/src/monitor.rs` (host parser), `src/kernel/exec/step_guard.rs`
 ## Transport
 
 Any serial device that delivers the kernel's `log::info!` stream. The host
-opens the device as a file and reads line-by-line — baud and termios
-configuration is the caller's responsibility (for example:
-`stty -F /dev/ttyACM0 115200 raw -echo`).
+opens the device as a file and reads line-by-line — the serial device's
+baud and line settings are the caller's responsibility (115200 baud, raw,
+no echo).
 
 ## Line formats
 

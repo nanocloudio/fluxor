@@ -19,14 +19,6 @@
 //!   3: bursts_per_tick(u32, default 4)     — Burst re-steps emitted per busy tick
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -115,8 +107,6 @@ mod params_def {
     }
 }
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 /// Emit `[lg lN s########]` (lane id + low-32 step count, hex) every ~3 s so a
 /// rig can confirm each lane advances under load, which is what makes
 /// fairness between lanes observable rather than asserted.
@@ -134,7 +124,7 @@ unsafe fn maybe_log_progress(s: &mut LoadGenState) {
     let sc = s.step_count as u32;
     let mut i = 0;
     while i < 8 {
-        msg[8 + i] = HEX[((sc >> (28 - i * 4)) & 0xf) as usize];
+        msg[8 + i] = hex::digit(((sc >> (28 - i * 4)) & 0xf) as u8);
         i += 1;
     }
     unsafe { dev_log(s.sys(), 3, msg.as_ptr(), 17) };
@@ -187,10 +177,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<LoadGenState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut LoadGenState);
         s.init(syscalls as *const SyscallTable);
@@ -214,11 +204,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut LoadGenState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // One-shot readiness so downstream gating (if any) releases.

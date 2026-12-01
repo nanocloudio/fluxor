@@ -16,7 +16,7 @@
 //      the per-instance params blob via `MODULE_INSTANCE_PARAMS`,
 //      allocates state, and calls the module's own `module_init` and
 //      `module_new` with `&WASM_SYSCALLS` as the syscall table.
-//      Returns 0 on success or a negative errno; the kernel skips
+//      Returns 0 on success or a negative answer; the kernel skips
 //      the module on failure.
 //
 //      The four args arrive as i32 LE in the kernel-side args blob.
@@ -50,7 +50,7 @@
 //   `module_provider_dispatch_wasm(handle, op, arg, arg_len, data, data_len) -> i32`
 //      The dispatch on the module's state, with spans in its own memory.
 //      A call that arrives while one is running (a provider whose dispatch
-//      calls, through the kernel, back into itself) is refused with EBUSY:
+//      calls, through the kernel, back into itself) is refused with BUSY:
 //      its spans would overwrite the running call's.
 
 #[macro_export]
@@ -108,11 +108,11 @@ macro_rules! wasm_entry {
             ) -> i32 {
                 let state = unsafe { STATE_PTR };
                 if state.is_null() {
-                    return $crate::abi::registry::errno::EINVAL;
+                    return $crate::abi::registry::answer::INVALID;
                 }
                 unsafe {
                     if DISPATCHING {
-                        return $crate::abi::registry::errno::EBUSY;
+                        return $crate::abi::registry::answer::BUSY;
                     }
                     DISPATCHING = true;
                     let rc = super::$dispatch(state, handle, op, arg, arg_len, data, data_len);
@@ -192,7 +192,7 @@ macro_rules! wasm_entry {
                     let n = params_size as usize;
                     let buf = unsafe { (sys.heap_alloc)(params_size as u32) };
                     if buf.is_null() {
-                        return -1;
+                        return $crate::abi::answer::NO_MEMORY;
                     }
                     let got = unsafe {
                         (sys.provider_call)(
@@ -205,7 +205,7 @@ macro_rules! wasm_entry {
                         )
                     };
                     if got < 0 || (got as usize) != n {
-                        return -1;
+                        return $crate::abi::answer::IO_FAILED;
                     }
                     (buf as *const u8, n)
                 } else {
@@ -214,7 +214,7 @@ macro_rules! wasm_entry {
 
                 let state = unsafe { (sys.heap_alloc)(state_size as u32) };
                 if state.is_null() {
-                    return -1;
+                    return $crate::abi::answer::NO_MEMORY;
                 }
 
                 let sys_void = sys as *const SyscallTable as *const core::ffi::c_void;
@@ -259,7 +259,7 @@ macro_rules! wasm_entry {
             pub extern "C" fn module_step_wasm() -> i32 {
                 let state = unsafe { STATE_PTR };
                 if state.is_null() {
-                    return -1;
+                    return $crate::abi::answer::INVALID;
                 }
                 let f: extern "C" fn(*mut core::ffi::c_void) -> $crate::StepReturn =
                     unsafe { core::mem::transmute(module_step as *const ()) };

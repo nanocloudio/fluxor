@@ -4,7 +4,7 @@ This directory holds the **wasm runtime's user-facing surface** —
 the HTML page that loads a `.wasm` bundle in a browser tab and the
 JS shim that satisfies every `extern "C"` import the kernel
 declares. They are part of the wasm *platform* in the same sense
-that `fluxor-linux` (the linux runtime binary) is part of the linux
+that a process host's runtime binary is part of that host's
 platform — generic, scenario-agnostic, and shared by every wasm
 bundle.
 
@@ -84,7 +84,7 @@ Fluxor checkout. `example.html` and this README are not shipped.
 ## How they get served
 
 `fluxor run` on a scenario with a `host:` block writes every file the
-browser fetches into one document root and runs a Linux host that serves
+browser fetches into one document root and runs a process-host graph that serves
 it through the stack the scenario's project binds as `@file_server`.
 Under each `serve:` binding's `prefix` the root holds `index.html` (the
 shell, with `browser_overlay_runtime.js` inlined), `fluxor.wasm`,
@@ -101,7 +101,7 @@ application, so they live with the platform. A per-bundle page with
 its own shim copy would drift from the kernel ABI. Every platform has
 the same shape: one runtime, and graphs that are pure YAML manifests.
 
-- **Linux**: `src/bin/fluxor-linux.rs` is the runtime.
+- **Process hosts**: the host's runtime binary (`[build] runtime_bin`).
 - **RP / BCM**: the kernel firmware blob built by `make firmware`.
 - **WASM**: `src/platform/wasm/host/*`.
 

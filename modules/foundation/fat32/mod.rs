@@ -20,14 +20,6 @@
 //!   pattern: Optional glob pattern (e.g., "*.raw")
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -119,12 +111,12 @@ enum FreeScan {
     Yield,
 }
 
-/// Sectors held by an FD's write-back scratch. A full run is one submit, so
+/// Sectors held by a file's write-back scratch. A full run is one submit, so
 /// the ceiling is the block contract's per-request maximum
 /// ([`MAX_WRITE_NLB`] — one 4 KiB DMA page of LBAs).
 ///
 /// Split by target: the coalescing win is a multi-sector-device concern, and
-/// the scratch is per-FD (`MAX_OPEN_FILES` of them) inside a state arena every
+/// the scratch is per-file (`MAX_OPEN_FILES` of them) inside a state arena every
 /// module shares — 256 KiB of it on rp2350, where 8 sectors would cost 28 KiB
 /// more than 1. Embedded keeps a single sector, which degenerates to a plain
 /// write-back cache: `scratch_accepts` can never extend a run, so `span` stays
@@ -195,21 +187,16 @@ enum Fat32InitPhase {
 }
 
 // Reads flow through the synchronous FS_CONTRACT dispatch
-// (`fat32_fs_dispatch`) and the per-FD scratch in `OpenFile` — there
+// (`fat32_fs_dispatch`) and the per-file scratch in `OpenFile` — there
 // is no per-step read state machine; the dispatch call walks the FAT
 // chain in-line through `storage.block` `EXEC` reads.
 
 // ============================================================================
 /// FAT32 "clean shutdown" bit in cluster 1's FAT entry. When set the
-/// filesystem was properly unmounted; when cleared Linux reports
+/// filesystem was properly unmounted; when cleared a desktop `fsck` reports
 /// "Dirty bit is set. Fs was not properly unmounted". See the FAT32
 /// white paper and dosfstools `FAT32_CLN_SHUT_BIT_MASK`.
 const CLN_SHUT_BIT: u32 = 0x0800_0000;
-
-/// `ENODEV` — the device behind this provider is not the one the graph
-/// asked for. Distinct from `ENOSYS`: the operation exists, the volume does
-/// not, and no fallback is appropriate.
-const E_NODEV: i32 = -19;
 
 use fluxor_rt::*;
 
@@ -318,7 +305,7 @@ mod params_def {
         // Handles one owner may hold at once. 0 = no per-owner ceiling, only
         // the provider-wide table. A shared table with no per-owner bound
         // means one workload leaking handles exhausts it for everybody, and
-        // the `ENFILE` lands on whichever module asked next rather than on
+        // the `TOO_MANY_OPEN` lands on whichever module asked next rather than on
         // the one at fault.
         13, max_open_per_owner, u32, 0
             => |s, d, len| { s.max_open_per_owner = p_u32(d, len, 0, 0); };
@@ -370,14 +357,14 @@ struct FileEntry {
 
 impl FileEntry {}
 
-/// Maximum concurrent FDs the FS_CONTRACT dispatch can hand out.
+/// Maximum concurrent files the FS_CONTRACT dispatch can hand out.
 ///
 /// Split by target, because the pressure is not the same on both. A
 /// multi-owner node runs several independent consumers against one volume
 /// at once — a consensus WAL, its snapshot writer, an object body store, a
 /// firmware staging area — and each holds handles for as long as its own
 /// work takes. Eight slots shared between them means one busy consumer
-/// starves the rest, and the caller that loses gets `ENFILE` with nothing
+/// starves the rest, and the caller that loses gets `TOO_MANY_OPEN` with nothing
 /// to say which of its neighbours took the slots. On a microcontroller the
 /// consumer set is fixed and small, and each slot costs a scratch buffer
 /// out of a 256 KiB arena, so the tight bound is the right one there.
@@ -385,7 +372,7 @@ impl FileEntry {}
 /// The table is provider-wide and shared between owners, which is why the
 /// `max_open_per_owner` parameter exists: without a per-owner ceiling one
 /// workload leaking handles takes the whole table down with it, and the
-/// operator sees `ENFILE` on a module that did nothing wrong. The identity
+/// operator sees `TOO_MANY_OPEN` on a module that did nothing wrong. The identity
 /// comes from `query_key::CALLER_OWNER`, not from the dispatch arguments.
 /// A replicated-state consumer is the demanding shape — it holds a
 /// write-ahead log segment open per group plus a couple of metadata files,
@@ -397,7 +384,7 @@ const MAX_OPEN_FILES: usize = 256;
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_OPEN_FILES: usize = 8;
 
-/// Per-FD state for the FS_CONTRACT dispatch path. Scratch holds the
+/// Per-file state for the FS_CONTRACT dispatch path. Scratch holds the
 /// last 512 B sector served, so successive small `FS_READ` calls
 /// don't re-fetch the same sector. The FAT walk fields (cluster +
 /// sector_in_cluster) advance together with `offset`.
@@ -443,7 +430,7 @@ struct OpenFile {
 
     // ── FS_CONTRACT write path (FS_OPEN_CREATE / FS_WRITE / FS_FSYNC) ──
     /// 1 = opened for append-writing via FS_OPEN_CREATE. Write ops
-    /// reject FDs without this set. For a writable FD, `size` is the
+    /// reject files without this set. For a writable file, `size` is the
     /// append cursor, `current_cluster` is the cluster holding byte
     /// `size`, and `start_cluster` is the chain head (0 = empty file).
     writable: u8,
@@ -526,9 +513,9 @@ struct OpenFile {
     /// collapsing it to its tail (`scratch_retain_tail`) waits for the write
     /// to complete.
     scratch_compact: u8,
-    /// 1 while a background operation (`PREALLOCATE`) owns this FD's chain.
+    /// 1 while a background operation (`PREALLOCATE`) owns this file's chain.
     op_busy: u8,
-    /// 1 while this FD is being read sequentially: the step keeps its
+    /// 1 while this file is being read sequentially: the step keeps its
     /// read-ahead going.
     ra_on: u8,
     /// Offset the last `READ` ended at, plus one (0 = none): a read starting
@@ -541,24 +528,24 @@ struct OpenFile {
     rd_cluster: u32,
     /// Sequence of the last write submitted from `scratch_block`.
     scratch_seq: u64,
-    /// A device failure on this FD's own data, reported by its next call.
+    /// A device failure on this file's own data, reported by its next call.
     io_err: i32,
     /// Bumped by every `WRITE`, so an `FSYNC` decision is only handed back
     /// to a re-ask that covers the same bytes.
     write_gen: u32,
-    /// The plain `FSYNC` taken on this FD: the epoch whose durability
+    /// The plain `FSYNC` taken on this file: the epoch whose durability
     /// decides it (0 = none taken), the `write_gen` it covers, and the size
     /// and first cluster it publishes.
     fsync_epoch: u32,
     fsync_wgen: u32,
     fsync_size: u32,
     fsync_start: u32,
-    /// Largest file size this FD has submitted into its directory entry on
+    /// Largest file size this file has submitted into its directory entry on
     /// the device. The async metadata stage only rewrites the entry when a
     /// ticket's snapshot exceeds it, so out-of-order polls can never move
     /// the on-media size frontier backwards.
     dir_media_size: u32,
-    /// Largest file size proven on non-volatile media in this FD's
+    /// Largest file size proven on non-volatile media in this file's
     /// directory entry. A ticket whose snapshot is already covered by it
     /// needs no metadata stage at all — the preallocated fixed-capacity
     /// case, where the entry never changes.
@@ -567,7 +554,7 @@ struct OpenFile {
     /// `dir_durable_size`. Both fields must match a ticket's snapshot
     /// before its metadata stage can be skipped.
     dir_durable_start: u32,
-    /// Write-back / read scratch for this FD. Holds `scratch_span`
+    /// Write-back / read scratch for this file. Holds `scratch_span`
     /// contiguous sectors starting at `scratch_lba`.
     ///
     /// Last, so the fields above it — everything a transaction may have to
@@ -722,7 +709,7 @@ struct Fat32State {
 
     // Block I/O state. `block_buf` stages the metadata sector currently
     // being read or modified; `fat_buf` caches the FAT sector the chain
-    // walk is reading. The FS dispatch maintains its own per-FD data
+    // walk is reading. The FS dispatch maintains its own per-file data
     // scratch in `OpenFile`.
     pending_block: u64,
     block_offset: u16,
@@ -811,7 +798,7 @@ struct Fat32State {
     max_open_per_owner: u32,
     /// Set by `fs_find_free_cluster` when it returned 0 because its sector
     /// budget ran out rather than because the volume is full. The two are
-    /// `EAGAIN` and `ENOSPC` respectively, and a consumer that conflates
+    /// `RETRY` and `NO_SPACE` respectively, and a consumer that conflates
     /// them either spins on a full volume or gives up on a busy one.
     alloc_yield: u8,
     /// Mount-time override for `next_free_hint` (param `init_free_hint`);
@@ -844,9 +831,9 @@ struct Fat32State {
     /// Device rc recorded by the synchronous FS_CONTRACT helpers when a
     /// block read/write fails inside an Option/sentinel-returning
     /// function (`fs_dir_lookup`, `fs_scan_dir`, `fs_alloc_extent`, …)
-    /// whose signature cannot carry an errno. Cleared at each
-    /// FS_CONTRACT entry point; consulted by `fs_io_errno` so a device
-    /// failure is not collapsed into a hard ENOENT/EIO/ENOSPC — which
+    /// whose signature cannot carry an answer. Cleared at each
+    /// FS_CONTRACT entry point; consulted by `fs_io_answer` so a device
+    /// failure is not collapsed into a hard NOT_FOUND/IO_FAILED/NO_SPACE — which
     /// durability-grade callers rightly treat as fatal (quarantine), or
     /// worse, as "file missing" (truncate-create over a live file).
     io_rc: i32,
@@ -923,7 +910,7 @@ struct Fat32State {
     /// Outstanding asynchronous durability fences (`FSYNC_SUBMIT` /
     /// `FSYNC_POLL`). One table for the whole provider: a ticket names a
     /// slot in it, so the poll path recovers the file-size frontier the
-    /// submit snapshotted instead of reading the FD's mutable state.
+    /// submit snapshotted instead of reading the file's mutable state.
     fences: [FenceSlot; MAX_FENCES],
 
     /// The sector cache every metadata read and write goes through (see
@@ -986,7 +973,7 @@ struct Fat32State {
     /// chain is freed only once that epoch has reached the device.
     unlink_epoch: [u32; UNLINK_FREE_SLOTS],
     /// Operations taken and not yet decided, or decided and not yet
-    /// collected (`EINPROGRESS`).
+    /// collected (`IN_PROGRESS`).
     ops: [OpSlot; FS_OP_SLOTS],
     /// Each op slot's argument bytes, compared in full on a re-ask.
     op_args: [[u8; OP_ARG_MAX]; FS_OP_SLOTS],
@@ -1022,7 +1009,7 @@ const UNLINK_FREE_SLOTS: usize = 8;
 
 /// Asynchronous durability fences outstanding across all open files. Bounds
 /// the pipelining depth `FSYNC_SUBMIT` will admit; a submit that finds the
-/// table full returns `E_AGAIN` (backpressure) rather than silently reusing
+/// table full returns `RETRY` (backpressure) rather than silently reusing
 /// a live ticket.
 ///
 /// Sized against [`MAX_OPEN_FILES`] rather than fixed: a fence table smaller
@@ -1041,7 +1028,7 @@ const FENCE_STAGE_META: u8 = 2;
 ///
 /// The size and first cluster are snapshotted at submit because an
 /// asynchronous caller may issue further writes — growing the file — before
-/// it polls this ticket. Publishing the FD's *current* directory state on
+/// it polls this ticket. Publishing the file's *current* directory state on
 /// completion would attribute a newer size frontier to an older fence, and
 /// that newer frontier's data is not covered by the device fence this ticket
 /// represents.
@@ -1222,25 +1209,6 @@ impl Fat32State {
 // Helper Functions
 // ============================================================================
 
-/// Read little-endian u16 from buffer (uses pointer arithmetic, no bounds check)
-/// Caller must ensure offset+1 < buf.len()
-#[inline(always)]
-unsafe fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
-    let p = buf.as_ptr().add(offset);
-    (*p as u16) | ((*p.add(1) as u16) << 8)
-}
-
-/// Read little-endian u32 from buffer (uses pointer arithmetic, no bounds check)
-/// Caller must ensure offset+3 < buf.len()
-#[inline(always)]
-unsafe fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
-    let p = buf.as_ptr().add(offset);
-    (*p as u32)
-        | ((*p.add(1) as u32) << 8)
-        | ((*p.add(2) as u32) << 16)
-        | ((*p.add(3) as u32) << 24)
-}
-
 /// Write little-endian u32 into a buffer at `offset`.
 #[inline(always)]
 fn write_u32_le(buf: &mut [u8], offset: usize, value: u32) {
@@ -1369,7 +1337,7 @@ unsafe fn writable_block_source(s: &Fat32State) -> bool {
 /// A writable `storage.block` source (see [`writable_block_source`]) is read
 /// through a submitted request, collected by a later step; anything else is
 /// sought on the stream. Returns 0 when the read is under way (or done), 1
-/// to retry next step, or a negative errno.
+/// to retry next step, or a negative answer.
 unsafe fn start_read(s: &mut Fat32State, lba: u64) -> i32 {
     if s.sync_src != 0 {
         if s.mount_rd == 1 {
@@ -1379,7 +1347,7 @@ unsafe fn start_read(s: &mut Fat32State, lba: u64) -> i32 {
         s.block_buf_lba = LBA_NONE;
         let buf = s.block_buf.as_mut_ptr();
         let rc = s.blk.submit_read(&*s.syscalls, lba, 1, buf, TAG_MOUNT);
-        if rc == E_AGAIN {
+        if rc == answer::RETRY {
             return 1;
         }
         if rc != 0 {
@@ -1396,7 +1364,7 @@ unsafe fn start_read(s: &mut Fat32State, lba: u64) -> i32 {
     }
     flush_input(s);
     let rc = seek_block(s, lba);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return 1;
     }
     if rc < 0 {
@@ -1426,25 +1394,25 @@ unsafe fn parse_boot_sector(s: &mut Fat32State) -> bool {
     }
 
     // Check for FAT32 (root_entry_count == 0 and fat_size_16 == 0)
-    let root_entry_count = read_u16_le(buf, 17);
-    let fat_size_16 = read_u16_le(buf, 22);
+    let root_entry_count = le::read_u16(buf, 17);
+    let fat_size_16 = le::read_u16(buf, 22);
     if root_entry_count != 0 || fat_size_16 != 0 {
         return false; // Not FAT32
     }
 
-    s.bytes_per_sector = read_u16_le(buf, 11);
+    s.bytes_per_sector = le::read_u16(buf, 11);
     s.sectors_per_cluster = *buf.as_ptr().add(13);
-    s.reserved_sectors = read_u16_le(buf, 14);
+    s.reserved_sectors = le::read_u16(buf, 14);
     s.num_fats = *buf.as_ptr().add(16);
-    s.fat_size_32 = read_u32_le(buf, 36);
-    s.root_cluster = read_u32_le(buf, 44);
-    s.fsinfo_sector = read_u16_le(buf, 48);
+    s.fat_size_32 = le::read_u32(buf, 36);
+    s.root_cluster = le::read_u32(buf, 44);
+    s.fsinfo_sector = le::read_u16(buf, 48);
     // Volume serial number (BS_VolID, offset 67). `mkfs` derives it from the
     // clock, so it is effectively unique per format and is the only
     // per-volume identity FAT32 carries. Used to bind the rename intent
     // record and the destructive mount parameters to the volume they were
     // meant for.
-    s.volume_id = read_u32_le(buf, 67);
+    s.volume_id = le::read_u32(buf, 67);
 
     // Derived sector numbers are relative to the start of the volume;
     // `partition_lba` is added once, at the point a device request is built.
@@ -1482,8 +1450,8 @@ unsafe fn parse_boot_sector(s: &mut Fat32State) -> bool {
     // 16-bit total-sectors field is 0, so the 32-bit field at offset 32 holds
     // the count. The FAT can hold more entries than there are data clusters
     // (trailing slack), so the allocator must bound on this, not FAT capacity.
-    let tot_sec_16 = read_u16_le(buf, 19) as u32;
-    let tot_sec_32 = read_u32_le(buf, 32);
+    let tot_sec_16 = le::read_u16(buf, 19) as u32;
+    let tot_sec_32 = le::read_u32(buf, 32);
     let tot_sec = if tot_sec_16 != 0 {
         tot_sec_16
     } else {
@@ -1492,7 +1460,10 @@ unsafe fn parse_boot_sector(s: &mut Fat32State) -> bool {
     let meta_sectors =
         (s.reserved_sectors as u32).wrapping_add((s.num_fats as u32).wrapping_mul(s.fat_size_32));
     let data_sectors = tot_sec.saturating_sub(meta_sectors);
-    s.count_of_clusters = data_sectors / (s.sectors_per_cluster as u32);
+    // Non-zero, checked above.
+    s.count_of_clusters = data_sectors
+        .checked_div(u32::from(s.sectors_per_cluster))
+        .unwrap_or(0);
 
     true
 }
@@ -1512,7 +1483,7 @@ unsafe fn parse_mbr(buf: &[u8]) -> u32 {
         let ptype = *buf.as_ptr().add(entry + 4);
         // 0x0B = FAT32 (CHS), 0x0C = FAT32 (LBA)
         if ptype == 0x0B || ptype == 0x0C {
-            let lba = read_u32_le(buf, entry + 8);
+            let lba = le::read_u32(buf, entry + 8);
             if lba > 0 {
                 return lba;
             }
@@ -1551,7 +1522,11 @@ unsafe fn try_read_block(s: &mut Fat32State) -> i32 {
             s.sync_rc = s.mount_rc;
         }
         s.mount_rc = 0;
-        return if s.sync_rc == 0 { 1 } else { -1 };
+        return if s.sync_rc == 0 {
+            1
+        } else {
+            abi::answer::FAILED
+        };
     }
     let poll = (s.sys().channel_poll)(s.in_chan, POLL_IN);
     if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
@@ -1561,11 +1536,11 @@ unsafe fn try_read_block(s: &mut Fat32State) -> i32 {
     let remaining = BLOCK_SIZE - fill;
     let buf = s.block_buf.as_mut_ptr().add(fill);
     let read = (s.sys().channel_read)(s.in_chan, buf, remaining);
-    if read == E_AGAIN {
+    if read == answer::RETRY {
         return 0;
     }
     if read < 0 {
-        return -1;
+        return abi::answer::FAILED;
     }
     s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(read as u32);
     s.read_fill += read as u16;
@@ -1745,10 +1720,10 @@ unsafe fn parse_dir_entry(s: &mut Fat32State, entry_offset: usize) -> bool {
     }
 
     // Extract cluster and size
-    let cluster_hi = read_u16_le(buf, entry_offset + 20) as u32;
-    let cluster_lo = read_u16_le(buf, entry_offset + 26) as u32;
+    let cluster_hi = le::read_u16(buf, entry_offset + 20) as u32;
+    let cluster_lo = le::read_u16(buf, entry_offset + 26) as u32;
     let cluster = (cluster_hi << 16) | cluster_lo;
-    let size = read_u32_le(buf, entry_offset + 28);
+    let size = le::read_u32(buf, entry_offset + 28);
 
     // Skip empty files
     if size == 0 || cluster < 2 {
@@ -1784,10 +1759,10 @@ unsafe fn parse_dir_entry(s: &mut Fat32State, entry_offset: usize) -> bool {
 // FS_CONTRACT dispatch — fat32 as the bare-metal FS provider.
 // ============================================================================
 //
-// Bare-metal counterpart to `linux_fs_dispatch`. Sector reads issue
+// Bare-metal counterpart to a process host's filesystem provider. Sector reads issue
 // `storage.block` `EXEC` reads against whatever block source is
 // wired to `s.in_chan` (nvme, sd, …). Up to MAX_OPEN_FILES concurrent
-// opens; per-FD state lives in `OpenFile`. Random-access read latency
+// opens; per-file state lives in `OpenFile`. Random-access read latency
 // is bounded by the producer's per-command device latency since the
 // block read is fully synchronous inside the dispatch call.
 
@@ -1813,7 +1788,7 @@ const FS_READDIR: u32 = abi::registry::fs::READDIR;
 /// `crates/fluxor-abi/src/contracts/storage/fs.rs` and reserved at the
 /// SDK level, but FAT32 doesn't implement file creation — no FAT
 /// table writeback, no cluster allocator, no directory-entry
-/// emit. We explicitly return ENOSYS rather than fall through to
+/// emit. We explicitly return UNKNOWN_OP rather than fall through to
 /// the catch-all so the gap is obvious to readers of this file.
 const FS_OPEN_CREATE: u32 = abi::registry::fs::OPEN_CREATE;
 /// `UNLINK` — remove a file by path. The synchronous part is
@@ -1850,7 +1825,7 @@ const FS_FSYNC_NAME: u32 = abi::registry::fs::FSYNC_NAME;
 /// `CAPS` (`fs::CAPS`) — capability-discovery opcode. Returns a u32
 /// LE bitmap of supported FS opcodes. Callers query this before
 /// invoking write-surface ops (currently just `OPEN_CREATE`) so
-/// they can branch on capability rather than catch `ENOSYS`.
+/// they can branch on capability rather than catch `UNKNOWN_OP`.
 const FS_CAPS: u32 = abi::registry::fs::CAPS;
 
 /// `MKDIR` — create one directory by path. The parent must
@@ -1882,8 +1857,8 @@ const FS_CAP_FSYNC_NAME: u32 = abi::contracts::storage::fs::caps::FSYNC_NAME;
 
 /// `Fence::LocalDurable` device id reported by fat32 handles once their
 /// data has been fsync'd. Opaque per `contracts::fence::DeviceId` (u64);
-/// the ASCII tag just makes it legible in traces. Mirrors the linux FS
-/// provider's `LINUX_FS_DEVICE_ID` convention.
+/// the ASCII tag just makes it legible in traces. Mirrors the process-host
+/// filesystem provider's device-id convention.
 const FAT32_FS_DEVICE_ID: u64 = 0x6661_7433_325f_6673; // "fat32_fs"
 
 /// Ask the block source for its logical block size, or 0 when it has no
@@ -1891,13 +1866,13 @@ const FAT32_FS_DEVICE_ID: u64 = 0x6661_7433_325f_6673; // "fat32_fs"
 ///
 /// Returns 512 for a source that does not implement the query: that is the
 /// answer for every block source predating it, and stating it in one place
-/// beats each caller assuming it. Returns 0 for `EAGAIN` — a namespace that
+/// beats each caller assuming it. Returns 0 for `RETRY` — a namespace that
 /// has not attached has no geometry, and a guess latched at mount is exactly
 /// the failure the `CAPS` probe rule exists to stop.
 unsafe fn fs_device_block_size(s: &Fat32State) -> u32 {
     match s.blk.describe(&*s.syscalls) {
         0 => s.blk.block_size(),
-        E_NOSYS => BLOCK_SIZE as u32,
+        answer::UNKNOWN_OP => BLOCK_SIZE as u32,
         _ => 0,
     }
 }
@@ -1908,8 +1883,8 @@ fn fs_abs_lba(s: &Fat32State, lba: u32) -> u64 {
     s.partition_lba + u64::from(lba)
 }
 
-/// Host-test only: fetch a sector through `EXEC`, for the harness's mount
-/// shortcut. Nothing the provider runs reads this way — `EXEC` may wait on
+/// Host build only: fetch a sector through `EXEC`, for a forced mount
+/// ([`test_force_ready`]). Nothing the provider runs reads this way — `EXEC` may wait on
 /// the device, and no fs operation does.
 #[cfg(feature = "host-test")]
 unsafe fn fs_sync_read_sector(s: &Fat32State, lba: u32, out: *mut u8) -> i32 {
@@ -1928,7 +1903,7 @@ unsafe fn fs_sync_read_sector(s: &Fat32State, lba: u32, out: *mut u8) -> i32 {
 // FAT, directory, FSINFO, the rename intent record — lives in a slot of
 // `cache`. A read of a sector the cache does not hold submits its read
 // (`storage.block` `SUBMIT`) and answers "not yet": the operation that needed
-// it answers `EAGAIN` and finds it on a later ask. A write only changes the
+// it answers `RETRY` and finds it on a later ask. A write only changes the
 // slot and marks it dirty; nothing reaches the device inside the call.
 //
 // **Epochs.** A dirty slot carries the epoch it was written in. The engine
@@ -1948,14 +1923,14 @@ unsafe fn fs_sync_read_sector(s: &Fat32State, lba: u32, out: *mut u8) -> i32 {
 // any sector it needed was not cached — or the cache, the epoch window or a
 // zero-run slot was momentarily full — the transaction aborts: tentative
 // slots are dropped, the saved state is put back, and the operation answers
-// `EAGAIN` with nothing consumed and no state moved, exactly as the contract
+// `RETRY` with nothing consumed and no state moved, exactly as the contract
 // requires. The read it missed is under way, so a later ask finds more of
 // what it needs. Once everything it touches is cached, the whole operation
 // runs inside one call against memory, and commits.
 //
 // What an operation promises to have made durable — FSYNC, RENAME, TRUNCATE,
 // PREALLOCATE, FSYNC_NAME — is decided by its last durable boundary reaching
-// the device. Until then it answers `EINPROGRESS`, and the caller asks again
+// the device. Until then it answers `IN_PROGRESS`, and the caller asks again
 // with the same request (see `fs_op_slotted`).
 //
 // Sizing. `CACHE_SLOTS` must hold one call's working set: a directory walk's
@@ -2008,7 +1983,7 @@ struct CacheSlot {
     stamp: u32,
     /// `call_gen` of the last use.
     gen: u32,
-    /// The failed read's errno.
+    /// The failed read's answer.
     err: i32,
     state: u8,
     flags: u8,
@@ -2070,7 +2045,7 @@ impl ZeroRun {
 }
 
 /// Epochs written but not yet behind the engine at once. Past it a new
-/// boundary waits (`EAGAIN`) for the device to catch up. Below 64, so the
+/// boundary waits (`RETRY`) for the device to catch up. Below 64, so the
 /// durable-boundary bits never alias.
 const EPOCH_WINDOW: usize = 56;
 
@@ -2125,7 +2100,7 @@ struct TxSave {
 
 /// Tag families of this provider's reads, above the slot index.
 const TAG_CACHE: u64 = 1 << 48;
-const TAG_FD: u64 = 2 << 48;
+const TAG_FILE: u64 = 2 << 48;
 const TAG_MOUNT: u64 = 3 << 48;
 const TAG_INDEX: u64 = 0xFFFF;
 /// A cache read's sector count, above its first slot.
@@ -2138,7 +2113,7 @@ const CACHE_RUN_SECTORS: u32 = 8;
 #[inline]
 fn fs_miss(s: &mut Fat32State) {
     s.miss = 1;
-    fs_note_io(s, E_AGAIN);
+    fs_note_io(s, answer::RETRY);
 }
 
 #[inline]
@@ -2222,7 +2197,7 @@ fn fs_zero_covers(s: &Fat32State, lba: u32) -> bool {
     false
 }
 
-/// Settle every read the source has finished: cache slots, an FD's scratch,
+/// Settle every read the source has finished: cache slots, a file's scratch,
 /// and the mount's own sector.
 unsafe fn fs_route_reads(s: &mut Fat32State) {
     while let Some((tag, st)) = s.blk.take_read() {
@@ -2246,7 +2221,7 @@ unsafe fn fs_route_reads(s: &mut Fat32State) {
                     j += 1;
                 }
             }
-            TAG_FD if idx < MAX_OPEN_FILES => {
+            TAG_FILE if idx < MAX_OPEN_FILES => {
                 let of = &mut s.open_files[idx];
                 if of.scratch_io != SIO_READ {
                     continue;
@@ -2272,7 +2247,7 @@ unsafe fn fs_route_reads(s: &mut Fat32State) {
 
 /// The cache slot holding `lba`, reading it when it is not there.
 ///
-/// `Err(EAGAIN)` with the miss recorded when the sector is not cached yet:
+/// `Err(RETRY)` with the miss recorded when the sector is not cached yet:
 /// its read has been submitted (or could not be, for want of a slot or of
 /// queue room) and a later ask finds it.
 unsafe fn fs_cache_get(s: &mut Fat32State, lba: u32) -> Result<usize, i32> {
@@ -2281,12 +2256,12 @@ unsafe fn fs_cache_get(s: &mut Fat32State, lba: u32) -> Result<usize, i32> {
             CS_READING => {
                 fs_touch(s, i);
                 fs_miss(s);
-                return Err(E_AGAIN);
+                return Err(answer::RETRY);
             }
             CS_FAILED => {
                 let e = s.cache[i].err;
                 s.cache[i] = CacheSlot::EMPTY;
-                return Err(if e == 0 { -5 } else { e });
+                return Err(if e == 0 { abi::answer::IO_FAILED } else { e });
             }
             _ => {
                 fs_touch(s, i);
@@ -2296,7 +2271,7 @@ unsafe fn fs_cache_get(s: &mut Fat32State, lba: u32) -> Result<usize, i32> {
     }
     let Some(n) = fs_cache_alloc(s) else {
         fs_miss(s);
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     };
     let ver = fs_next_ver(s);
     if fs_zero_covers(s, lba) {
@@ -2339,7 +2314,7 @@ unsafe fn fs_cache_get(s: &mut Fat32State, lba: u32) -> Result<usize, i32> {
             s.cache[n + k] = CacheSlot::EMPTY;
             k += 1;
         }
-        if rc == E_AGAIN {
+        if rc == answer::RETRY {
             fs_miss(s);
         }
         return Err(rc);
@@ -2351,11 +2326,11 @@ unsafe fn fs_cache_get(s: &mut Fat32State, lba: u32) -> Result<usize, i32> {
         CS_FAILED => {
             let e = s.cache[n].err;
             s.cache[n] = CacheSlot::EMPTY;
-            Err(if e == 0 { -5 } else { e })
+            Err(if e == 0 { abi::answer::IO_FAILED } else { e })
         }
         _ => {
             fs_miss(s);
-            Err(E_AGAIN)
+            Err(answer::RETRY)
         }
     }
 }
@@ -2410,7 +2385,7 @@ const READ_AHEAD_SECTORS: u32 = 64;
 #[cfg(not(target_arch = "aarch64"))]
 const READ_AHEAD_SECTORS: u32 = 8;
 
-/// Keep FD `slot`'s next sectors on their way: from its cursor forward, up
+/// Keep file `slot`'s next sectors on their way: from its cursor forward, up
 /// to `READ_AHEAD_SECTORS` or the end of the file, run by run, following the
 /// chain where its FAT sector is cached (asking for it where not). Never
 /// takes more than half the source's queue, so writes and metadata are not
@@ -2636,7 +2611,7 @@ unsafe fn fs_cache_dirty(s: &mut Fat32State, lba: u32, preserve: bool) -> Result
     }
     let Some(n) = fs_cache_alloc(s) else {
         fs_miss(s);
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     };
     if let Some(i) = vis {
         let st = s.cache[i].state;
@@ -2694,13 +2669,13 @@ unsafe fn fs_barrier(s: &mut Fat32State, durable: bool) -> u32 {
     e
 }
 
-/// A durable boundary, as an errno: what `FLUSH` was in the synchronous
+/// A durable boundary, as an answer: what `FLUSH` was in the synchronous
 /// design. The operation that needs the boundary's durability waits on the
 /// epoch it returned through `op_wait_epoch`.
 unsafe fn fs_durable_point(s: &mut Fat32State) -> i32 {
     let e = fs_barrier(s, true);
     if e == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.op_wait_epoch = e;
     0
@@ -2725,7 +2700,7 @@ unsafe fn fs_zero_sectors(s: &mut Fat32State, lba: u32, n: u32) -> i32 {
     if z >= ZERO_RUN_SLOTS {
         s.wb_kick = 1;
         fs_miss(s);
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let mut k = 0u32;
     while k < n {
@@ -2843,7 +2818,7 @@ fn fs_wb_idle(s: &Fat32State) -> bool {
     true
 }
 
-/// Collect the writes that have landed: cache slots, zero runs, and FD
+/// Collect the writes that have landed: cache slots, zero runs, and file
 /// scratch buffers a source was borrowing.
 unsafe fn fs_wb_settle(s: &mut Fat32State) {
     let mut i = 0usize;
@@ -2923,7 +2898,7 @@ unsafe fn fs_zero_submit(s: &mut Fat32State, z: usize) -> bool {
         let abs = fs_abs_lba(s, lba);
         let src = s.zero_buf.as_ptr();
         let rc = s.blk.submit_write(&*s.syscalls, abs, chunk, src);
-        if rc == E_AGAIN {
+        if rc == answer::RETRY {
             return false;
         }
         if rc != 0 {
@@ -2937,7 +2912,7 @@ unsafe fn fs_zero_submit(s: &mut Fat32State, z: usize) -> bool {
         if s.blk.write_state(q) == 1 {
             s.zero_runs[z].seq[k] = q;
         } else if s.blk.write_state(q) < 0 && s.wb_err == 0 {
-            s.wb_err = -5;
+            s.wb_err = abi::answer::IO_FAILED;
         }
         s.zero_runs[z].next += chunk;
     }
@@ -2997,7 +2972,7 @@ unsafe fn fs_wb_advance(s: &mut Fat32State) {
                         } else {
                             busy = true;
                         }
-                    } else if rc == E_AGAIN {
+                    } else if rc == answer::RETRY {
                         busy = true;
                         break;
                     } else {
@@ -3191,31 +3166,31 @@ unsafe fn tx_commit(s: &mut Fat32State) -> bool {
     true
 }
 
-/// Run `f` as one transaction. A miss, an `EAGAIN` or any failure aborts it
+/// Run `f` as one transaction. A miss, an `RETRY` or any failure aborts it
 /// — leaving nothing changed — and is answered as such (a miss as
-/// `EAGAIN`); success commits it.
+/// `RETRY`); success commits it.
 unsafe fn fs_tx<F: FnOnce(&mut Fat32State) -> i32>(s: &mut Fat32State, f: F) -> i32 {
     tx_begin(s);
     let rc = f(s);
     if s.tx_overflow != 0 {
         tx_abort(s);
-        return -7; // E2BIG: this transaction could never commit
+        return abi::answer::TOO_BIG; // TOO_BIG: this transaction could never commit
     }
-    if s.miss != 0 || rc == E_AGAIN {
+    if s.miss != 0 || rc == answer::RETRY {
         tx_abort(s);
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if rc < 0 {
         tx_abort(s);
         return rc;
     }
     if !tx_commit(s) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     rc
 }
 
-// ── File data through an FD's scratch ──────────────────────────────────────
+// ── File data through a file's scratch ──────────────────────────────────────
 
 /// Collapse a run whose write-back borrowed the buffer, now that it is back.
 unsafe fn fs_scratch_settle(s: &mut Fat32State, slot: usize) {
@@ -3226,8 +3201,8 @@ unsafe fn fs_scratch_settle(s: &mut Fat32State, slot: usize) {
     }
 }
 
-/// Submit the FD's dirty run. 0 once it is submitted (or there was nothing
-/// to submit), `EAGAIN` when it cannot be yet — the source's queue is full,
+/// Submit the file's dirty run. 0 once it is submitted (or there was nothing
+/// to submit), `RETRY` when it cannot be yet — the source's queue is full,
 /// the buffer is still lent, or a metadata write to the same sectors is
 /// still in flight — or the source's refusal.
 unsafe fn fs_data_submit(s: &mut Fat32State, slot: usize) -> i32 {
@@ -3236,15 +3211,15 @@ unsafe fn fs_data_submit(s: &mut Fat32State, slot: usize) -> i32 {
         return 0;
     }
     if s.open_files[slot].scratch_io != SIO_IDLE {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let lba = s.open_files[slot].scratch_lba;
     let nlb = u32::from(s.open_files[slot].scratch_span);
     if nlb == 0 || nlb as usize > SCRATCH_SECTORS {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if !fs_data_claim(s, lba, nlb) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let abs = fs_abs_lba(s, lba);
     let p = s.open_files[slot].scratch_block.as_ptr();
@@ -3268,7 +3243,7 @@ unsafe fn fs_data_submit(s: &mut Fat32State, slot: usize) -> i32 {
     0
 }
 
-// ── Operations that answer `EINPROGRESS` ────────────────────────────────────
+// ── Operations that answer `IN_PROGRESS` ────────────────────────────────────
 
 /// Taken operations held at once. A new one finds a free slot, or takes one
 /// whose decision was never collected.
@@ -3279,7 +3254,7 @@ const FS_OP_SLOTS: usize = 4;
 /// length-prefixed paths, 254 bytes each — longer than any path this
 /// provider resolves usefully (each component is at most 64 characters, and
 /// a FAT path of 260 is the format's own practical limit). A longer one is
-/// refused `E2BIG`.
+/// refused `TOO_BIG`.
 const OP_ARG_MAX: usize = 512;
 
 const OPS_FREE: u8 = 0;
@@ -3305,8 +3280,8 @@ struct OpSlot {
     capacity: u32,
     target: u32,
     owner_slot: u16,
-    /// `PREALLOCATE`: the FD.
-    fd: u16,
+    /// `PREALLOCATE`: the file.
+    file: u16,
     state: u8,
     _pad: [u8; 7],
 }
@@ -3323,7 +3298,7 @@ impl OpSlot {
         capacity: 0,
         target: 0,
         owner_slot: 0,
-        fd: 0,
+        file: 0,
         state: OPS_FREE,
         _pad: [0; 7],
     };
@@ -3477,7 +3452,7 @@ unsafe fn fs_op_progress(s: &mut Fat32State, i: usize) {
     }
     if s.ops[i].state == OPS_WAIT {
         if s.wb_err != 0 {
-            s.ops[i].result = -5; // EIO
+            s.ops[i].result = abi::answer::IO_FAILED;
             s.ops[i].state = OPS_DONE;
             fs_op_finished(s, i);
         } else if fs_durable(s, s.ops[i].wait_epoch) {
@@ -3490,22 +3465,22 @@ unsafe fn fs_op_progress(s: &mut Fat32State, i: usize) {
 /// Bookkeeping when slot `i` is decided.
 fn fs_op_finished(s: &mut Fat32State, i: usize) {
     if s.ops[i].opcode == FS_PREALLOCATE {
-        let fd = usize::from(s.ops[i].fd);
-        if fd < MAX_OPEN_FILES {
-            let of = &mut s.open_files[fd];
+        let file = usize::from(s.ops[i].file);
+        if file < MAX_OPEN_FILES {
+            let of = &mut s.open_files[file];
             of.op_busy = 0;
             if s.ops[i].result == 0 {
                 of.durable = 1;
                 let covered = of.dir_media_size;
                 let head = of.start_cluster;
-                fs_note_dir_durable(s, fd, covered, head);
+                fs_note_dir_durable(s, file, covered, head);
             }
         }
     }
 }
 
 /// The answer to an ask of slot `i`: its decision (and the slot is freed),
-/// or `EINPROGRESS`.
+/// or `IN_PROGRESS`.
 unsafe fn fs_op_collect(s: &mut Fat32State, i: usize) -> i32 {
     fs_op_progress(s, i);
     if s.ops[i].state == OPS_DONE {
@@ -3513,7 +3488,7 @@ unsafe fn fs_op_collect(s: &mut Fat32State, i: usize) -> i32 {
         s.ops[i] = OpSlot::EMPTY;
         return rc;
     }
-    E_INPROGRESS
+    answer::IN_PROGRESS
 }
 
 /// Every operation in progress, one move each. Called from the step, so an
@@ -3534,7 +3509,7 @@ unsafe fn fs_ops_step(s: &mut Fat32State) -> bool {
 }
 
 /// The FAT entry of `cluster`: the next cluster (28-bit), or `FAT32_EOC` at
-/// the chain's end. `Err(EAGAIN)` when the FAT sector is not cached yet (its
+/// the chain's end. `Err(RETRY)` when the FAT sector is not cached yet (its
 /// read is under way), or the device's error.
 unsafe fn fs_fat_next(s: &mut Fat32State, cluster: u32) -> Result<u32, i32> {
     let fat_lba = fat_sector_for_cluster(s, cluster);
@@ -3547,7 +3522,7 @@ unsafe fn fs_fat_next(s: &mut Fat32State, cluster: u32) -> Result<u32, i32> {
     if off + 4 > BLOCK_SIZE {
         return Ok(FAT32_EOC);
     }
-    let raw = read_u32_le(&s.fat_buf, off) & FAT32_MASK;
+    let raw = le::read_u32(&s.fat_buf, off) & FAT32_MASK;
     if raw == 0 || raw >= FAT32_EOC {
         Ok(FAT32_EOC)
     } else {
@@ -3588,44 +3563,44 @@ fn fs_note_io(s: &mut Fat32State, rc: i32) {
     }
 }
 
-/// Errno for a device rc that reached the caller directly: `E_AGAIN`
-/// stays `E_AGAIN` (transient — nvme busy or still initialising, the
-/// caller retries next step), anything else is EIO. Collapsing a
-/// transient into EIO makes durability-grade callers quarantine on a
+/// Answer for a device rc that reached the caller directly: `RETRY`
+/// stays `RETRY` (transient — nvme busy or still initialising, the
+/// caller retries next step), anything else is IO_FAILED. Collapsing a
+/// transient into IO_FAILED makes durability-grade callers quarantine on a
 /// hiccup.
 #[inline]
-fn fs_rc_errno(rc: i32) -> i32 {
-    if rc == E_AGAIN {
-        E_AGAIN
+fn fs_rc_answer(rc: i32) -> i32 {
+    if rc == answer::RETRY {
+        answer::RETRY
     } else {
-        -5
-    } // EIO
+        abi::answer::IO_FAILED
+    }
 }
 
-/// Errno for a failed resolve/scan/alloc at an FS_CONTRACT entry
-/// point: a recorded device rc wins (see [`fs_rc_errno`]), otherwise
-/// the semantic `default` (ENOENT, ENOSPC, …).
+/// Answer for a failed resolve/scan/alloc at an FS_CONTRACT entry
+/// point: a recorded device rc wins (see [`fs_rc_answer`]), otherwise
+/// the semantic `default` (NOT_FOUND, NO_SPACE, …).
 #[inline]
-fn fs_io_errno(s: &Fat32State, default: i32) -> i32 {
+fn fs_io_answer(s: &Fat32State, default: i32) -> i32 {
     if s.io_rc == 0 {
         default
     } else {
-        fs_rc_errno(s.io_rc)
+        fs_rc_answer(s.io_rc)
     }
 }
 
-/// Errno for an allocation that could not be satisfied.
+/// Answer for an allocation that could not be satisfied.
 ///
-/// `ENOSPC` is a verdict about the volume and a consumer is right to act on
+/// `NO_SPACE` is a verdict about the volume and a consumer is right to act on
 /// it — quarantine the write, fail the workload. The bounded free-cluster
 /// scan can also come back empty-handed simply because it reached its sector
-/// budget, and that is `EAGAIN`: the same request will succeed shortly. The
+/// budget, and that is `RETRY`: the same request will succeed shortly. The
 /// two must not be collapsed, in either direction.
-fn fs_alloc_errno(s: &Fat32State) -> i32 {
+fn fs_alloc_answer(s: &Fat32State) -> i32 {
     if s.alloc_yield != 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
-    fs_io_errno(s, -28) // ENOSPC
+    fs_io_answer(s, abi::answer::NO_SPACE)
 }
 
 /// Convert a path component to a FAT 8.3 short name (11 bytes,
@@ -3645,7 +3620,7 @@ fn fs_alloc_errno(s: &Fat32State) -> i32 {
 /// would be the other answer, and needs long-name entries to record what
 /// the name really was — see the module docs on what this provider does and
 /// does not do with those. Until then a caller learns immediately, through
-/// `EINVAL`, that the name it chose is not one this backend can carry.
+/// `INVALID`, that the name it chose is not one this backend can carry.
 fn fs_path_to_short_name(name: &[u8], out: &mut [u8; 11]) -> bool {
     *out = [b' '; 11];
     if name.is_empty() || name.len() > 12 {
@@ -3749,7 +3724,7 @@ struct ResolvedFile {
 /// Whether a closed handle is still writing back the file whose entry is at
 /// `(lba, off)`. Until it finishes, the entry on the volume does not yet say
 /// what that handle wrote, so an open or a create of the file waits
-/// (`EAGAIN`) rather than seeing — or truncating under — a stale entry.
+/// (`RETRY`) rather than seeing — or truncating under — a stale entry.
 fn fs_detached_writer_at(s: &Fat32State, lba: u32, off: u16) -> bool {
     let mut k = 0usize;
     while k < MAX_OPEN_FILES {
@@ -3864,8 +3839,8 @@ fn fs_path_component(comp: &[u8], out: &mut PathName) -> bool {
 /// would make a directory holding many similar long names quadratic in
 /// device reads, inside a dispatch that is already budgeted; the hash makes
 /// the fifth attempt as likely to be unique as the thousandth would be, and
-/// bounds the work. Returns 0, `E_AGAIN` when a probe ran out of budget, or
-/// a negative errno.
+/// bounds the work. Returns 0, `RETRY` when a probe ran out of budget, or
+/// a negative answer.
 unsafe fn fs_assign_short_alias(s: &mut Fat32State, parent: u32, name: &mut PathName) -> i32 {
     let long = &name.long[..name.long_len as usize];
 
@@ -3951,8 +3926,8 @@ unsafe fn fs_assign_short_alias(s: &mut Fat32State, parent: u32, name: &mut Path
 
         match fs_dir_walk(s, parent, &cand, 1) {
             DirScan::Found(_) => {}
-            DirScan::Pending => return E_AGAIN,
-            DirScan::Io => return fs_io_errno(s, -5),
+            DirScan::Pending => return answer::RETRY,
+            DirScan::Io => return fs_io_answer(s, abi::answer::IO_FAILED),
             // Free or Full both mean the alias is not taken.
             _ => {
                 name.short = cand;
@@ -3964,7 +3939,7 @@ unsafe fn fs_assign_short_alias(s: &mut Fat32State, parent: u32, name: &mut Path
             // Five hashed attempts all collided, which means five different
             // long names hash the same AND share a stem. Refusing beats
             // minting a duplicate short name.
-            return -17; // EEXIST
+            return abi::answer::EXISTS;
         }
     }
 }
@@ -4003,10 +3978,10 @@ unsafe fn fs_name_walk(s: &mut Fat32State, parent: u32, name: &PathName, need: u
 /// `(start_cluster, size, attr)`, or `None`.
 ///
 /// `None` covers three cases the Option cannot distinguish, so the two that
-/// are not "absent" are recorded in `io_rc` for [`fs_io_errno`] to turn back
-/// into the right errno: a device failure keeps its rc, and a walk that ran
-/// out of step budget records `EAGAIN` so the caller retries rather than
-/// concluding the name does not exist. Reporting ENOENT for a directory the
+/// are not "absent" are recorded in `io_rc` for [`fs_io_answer`] to turn back
+/// into the right answer: a device failure keeps its rc, and a walk that ran
+/// out of step budget records `RETRY` so the caller retries rather than
+/// concluding the name does not exist. Reporting NOT_FOUND for a directory the
 /// provider simply has not finished reading is the failure mode that makes a
 /// consumer truncate-create over live data.
 unsafe fn fs_dir_lookup(
@@ -4017,7 +3992,7 @@ unsafe fn fs_dir_lookup(
     match fs_name_walk(s, dir_first_cluster, want, 1) {
         DirScan::Found(loc) => Some(loc),
         DirScan::Pending => {
-            fs_note_io(s, E_AGAIN);
+            fs_note_io(s, answer::RETRY);
             None
         }
         _ => None,
@@ -4026,7 +4001,7 @@ unsafe fn fs_dir_lookup(
 
 /// Resolve an absolute FAT32 path (e.g. `/web/INDEX.HTM`) to its
 /// `(start_cluster, size)`. Walks each path component synchronously
-/// through `fs_dir_lookup`. Returns None on ENOENT or malformed
+/// through `fs_dir_lookup`. Returns None on NOT_FOUND or malformed
 /// path. Path components must already be in 8.3-compatible form
 /// (case-folded internally by `fs_path_to_short_name`).
 unsafe fn fs_resolve_path(s: &mut Fat32State, path: &[u8]) -> Option<ResolvedFile> {
@@ -4096,7 +4071,7 @@ unsafe fn fs_resolve_path(s: &mut Fat32State, path: &[u8]) -> Option<ResolvedFil
 
 /// Claim a free `open_files` slot, or report why there is none.
 ///
-/// The diagnostic is the point. `ENFILE` on a provider-wide table tells the
+/// The diagnostic is the point. `TOO_MANY_OPEN` on a provider-wide table tells the
 /// caller only that somebody else is using it, and the caller cannot see who
 /// — so an operator gets "storage stopped working" with nothing to act on.
 /// Listing the names currently holding slots turns that into a question with
@@ -4193,29 +4168,29 @@ fn write_dec_u32(buf: &mut [u8], n: &mut usize, v: u32) {
 /// (`fs_resolve_path` walks the dir chain synchronously through
 /// `storage.block` `EXEC` reads), then allocate an `OpenFile` slot
 /// populated with the file's `start_cluster` + `size`. Returns the
-/// slot index as the FD, or a negative errno.
+/// slot index as the file, or a negative answer.
 unsafe fn fs_op_open(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     let resolved = match fs_resolve_path(s, path) {
         Some(r) => r,
         // A resolve that failed on a device read is not "no such file" —
-        // reporting ENOENT here makes callers truncate-create over a live
-        // file. Surface the real errno.
-        None => return fs_io_errno(s, -2), // ENOENT only when truly absent
+        // reporting NOT_FOUND here makes callers truncate-create over a live
+        // file. Surface the real answer.
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND), // only when truly absent
     };
     if fs_detached_writer_at(s, resolved.dir_lba, resolved.dir_off) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     // Allocate slot.
     let Some(slot) = fs_claim_slot(s) else {
-        return -23; // ENFILE
+        return abi::answer::TOO_MANY_OPEN;
     };
     let of = &mut s.open_files[slot];
     of.in_use = 1;
@@ -4241,9 +4216,9 @@ unsafe fn fs_op_open(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 
     slot as i32
 }
 
-/// FS_READ: copy what the FD's scratch already mirrors, and start fetching
+/// FS_READ: copy what the file's scratch already mirrors, and start fetching
 /// the next run of sectors when it runs out. Never waits: answers the bytes
-/// copied (possibly short), 0 at EOF, or `EAGAIN` when nothing could be
+/// copied (possibly short), 0 at EOF, or `RETRY` when nothing could be
 /// copied yet because the data is still on its way.
 ///
 /// The cursor is `(current_cluster, sector_in_cluster)` alongside `offset`.
@@ -4253,27 +4228,27 @@ unsafe fn fs_op_open(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 
 /// as the last act of this one.
 unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: usize) -> i32 {
     if data.is_null() || data_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let slot = handle as usize;
     if slot >= MAX_OPEN_FILES || s.open_files[slot].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot].is_dir != 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let err = s.open_files[slot].io_err;
     if err != 0 {
         s.open_files[slot].io_err = 0;
-        return fs_rc_errno(err);
+        return fs_rc_answer(err);
     }
     let bps = s.bytes_per_sector as u32;
     let spc = s.sectors_per_cluster as u32;
     if bps == 0 || spc == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     fs_scratch_settle(s, slot);
     // Sequential: at the start of the file, or where the last read ended.
@@ -4303,7 +4278,7 @@ unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: u
                     of.offset = of.size;
                     break;
                 }
-                Err(E_AGAIN) => {
+                Err(answer::RETRY) => {
                     waiting = true;
                     break;
                 }
@@ -4311,7 +4286,7 @@ unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: u
                     if written > 0 {
                         break;
                     }
-                    return fs_rc_errno(rc);
+                    return fs_rc_answer(rc);
                 }
             }
         }
@@ -4341,8 +4316,8 @@ unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: u
             continue;
         }
         // Not mirrored: read it through the sector cache, which outlives
-        // the handle — a caller that closes and reopens on `EAGAIN` finds
-        // the sector its first ask fetched. One of this FD's own writes
+        // the handle — a caller that closes and reopens on `RETRY` finds
+        // the sector its first ask fetched. One of this file's own writes
         // still in flight could land after a read of the same sectors, so
         // the read waits for it.
         let own = s.open_files[slot].scratch_seq;
@@ -4372,7 +4347,7 @@ unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: u
                     of.sector_in_cluster = of.sector_in_cluster.wrapping_add(1);
                 }
             }
-            Err(E_AGAIN) => {
+            Err(answer::RETRY) => {
                 s.rd_runs = s.rd_runs.wrapping_add(1);
                 waiting = true;
                 break;
@@ -4381,7 +4356,7 @@ unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: u
                 if written > 0 {
                     break;
                 }
-                return fs_rc_errno(rc);
+                return fs_rc_answer(rc);
             }
         }
     }
@@ -4398,7 +4373,7 @@ unsafe fn fs_op_read(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: u
         return written as i32;
     }
     if waiting {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     0
 }
@@ -4417,19 +4392,19 @@ unsafe fn fs_step_read_ahead(s: &mut Fat32State) {
 
 /// FS_SEEK: walk the cluster chain to the target cluster — from the
 /// cursor's own cluster when a read-only cursor moves forward, from the
-/// chain head otherwise. Answers 0, or `EAGAIN` with the cursor where it was
+/// chain head otherwise. Answers 0, or `RETRY` with the cursor where it was
 /// while a FAT sector of the walk is still on its way. A target past the end
 /// of the file leaves the cursor at the end.
 unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len != abi::contracts::storage::fs::seek::ARG_LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let slot_idx = handle as usize;
     if slot_idx >= MAX_OPEN_FILES {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot_idx].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     // FAT32 cannot address past 4 GiB, so an offset that does not fit is
     // refused rather than wrapped — a silently truncated seek reads the
@@ -4437,10 +4412,10 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
     let raw =
         match abi::contracts::storage::fs::seek::parse(core::slice::from_raw_parts(arg, arg_len)) {
             Some(v) => v,
-            None => return E_INVAL,
+            None => return answer::INVALID,
         };
     if raw > u64::from(u32::MAX) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let target = raw as u32;
     // A seek to the CURRENT offset is a positional no-op — the common WAL
@@ -4452,7 +4427,7 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
     let bps = s.bytes_per_sector as u32;
     let spc = s.sectors_per_cluster as u32;
     if bps == 0 || spc == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let cluster_bytes = bps * spc;
     // Fixed-capacity WAL batches write a four-byte terminator and immediately
@@ -4493,15 +4468,15 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
         return 0;
     }
     // A real reposition. A dirty run goes to the device first, so nothing
-    // the walk below decides depends on bytes only this FD has seen; if it
+    // the walk below decides depends on bytes only this file has seen; if it
     // cannot go yet, the cursor stays where it is.
     if s.open_files[slot_idx].scratch_dirty != 0 {
         let rc = fs_data_submit(s, slot_idx);
-        if rc == E_AGAIN {
-            return E_AGAIN;
+        if rc == answer::RETRY {
+            return answer::RETRY;
         }
         if rc != 0 {
-            return fs_rc_errno(rc);
+            return fs_rc_answer(rc);
         }
     }
     let target_cluster_idx = target / cluster_bytes;
@@ -4540,8 +4515,8 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
         s.ra_hint = 0;
         let next = match r {
             Ok(n) => n,
-            Err(E_AGAIN) => return E_AGAIN,
-            Err(rc) => return fs_rc_errno(rc),
+            Err(answer::RETRY) => return answer::RETRY,
+            Err(rc) => return fs_rc_answer(rc),
         };
         if next >= FAT32_EOC {
             // Seeking past EOF — clamp the offset to the file size.
@@ -4579,7 +4554,7 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
 /// reclaims a slot a dead consumer left open: `max_open_per_owner` caps how
 /// many a workload can hold but has no way to notice it is gone. Without this,
 /// a workload that faults with files open costs those slots until the module is
-/// reinstantiated, and the operator sees `ENFILE` on a module that did nothing
+/// reinstantiated, and the operator sees `TOO_MANY_OPEN` on a module that did nothing
 /// wrong.
 ///
 /// The generation is compared along with the slot for the reason the stamp
@@ -4592,7 +4567,7 @@ unsafe fn fs_op_seek(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: u
 /// handle. Nothing here waits. Returns the number of slots released.
 unsafe fn fs_op_owner_released(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len < OWNER_RELEASED_ARG_LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let rec = core::slice::from_raw_parts(arg, OWNER_RELEASED_ARG_LEN);
     let slot = u16::from_le_bytes([rec[0], rec[1]]);
@@ -4637,15 +4612,15 @@ fn fs_close_needs_step(s: &Fat32State, of: &OpenFile) -> bool {
 /// completes before the entry that publishes its size is written. Close does
 /// not report how that goes: durability is what `FSYNC`, the async fence and
 /// `FSYNC_NAME` are for, and a caller that needs it fences before closing.
-/// Answers 0, or `EBADF` for a handle that is not open.
+/// Answers 0, or `BAD_HANDLE` for a handle that is not open.
 unsafe fn fs_op_close(s: &mut Fat32State, handle: i32) -> i32 {
     let slot_idx = handle as usize;
     if slot_idx >= MAX_OPEN_FILES || s.open_files[slot_idx].in_use != OF_OPEN {
-        return -9; // EBADF
+        return abi::answer::BAD_HANDLE;
     }
     // Release any fence still naming this slot. `fs_op_fsync_poll` rejects
     // a ticket whose generation no longer matches, so a caller holding one
-    // across close gets `EINVAL` rather than a fence over another file.
+    // across close gets `INVALID` rather than a fence over another file.
     let mut f = 0usize;
     while f < MAX_FENCES {
         if s.fences[f].stage != 0 && s.fences[f].file as usize == slot_idx {
@@ -4687,7 +4662,7 @@ unsafe fn fs_step_detached(s: &mut Fat32State) -> bool {
         }
         if of.writable != 0 && of.scratch_dirty != 0 {
             let rc = fs_data_submit(s, k);
-            if rc == E_AGAIN || s.open_files[k].scratch_io != SIO_IDLE {
+            if rc == answer::RETRY || s.open_files[k].scratch_io != SIO_IDLE {
                 busy = true;
                 k += 1;
                 continue;
@@ -4712,7 +4687,7 @@ unsafe fn fs_step_detached(s: &mut Fat32State) -> bool {
                 }
                 fs_writeback_dir_entry(s, k)
             });
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 busy = true;
                 k += 1;
                 continue;
@@ -4737,14 +4712,14 @@ unsafe fn fs_step_detached(s: &mut Fat32State) -> bool {
 /// alternative says "1980" and means the same thing while looking like data.
 unsafe fn fs_op_stat(s: &Fat32State, handle: i32, arg: *mut u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len != abi::contracts::storage::fs::stat::LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let slot_idx = handle as usize;
     if slot_idx >= MAX_OPEN_FILES {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot_idx].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let st = abi::contracts::storage::fs::Stat {
         size: u64::from(s.open_files[slot_idx].size),
@@ -4758,7 +4733,7 @@ unsafe fn fs_op_stat(s: &Fat32State, handle: i32, arg: *mut u8, arg_len: usize) 
 /// Same component walk as `fs_resolve_path`, but the terminal name
 /// must be a *directory* (or the path may be the bare root `/`).
 /// Returns the directory's first cluster on success, or `None` for
-/// ENOENT / ENOTDIR. Used exclusively by `fs_op_opendir`.
+/// NOT_FOUND / NOT_DIRECTORY. Used exclusively by `fs_op_opendir`.
 unsafe fn fs_resolve_dir_path(s: &mut Fat32State, path: &[u8]) -> Option<u32> {
     if s.init_phase != Fat32InitPhase::Done {
         return None;
@@ -4816,19 +4791,19 @@ unsafe fn fs_resolve_dir_path(s: &mut Fat32State, path: &[u8]) -> Option<u32> {
 /// first cluster.
 unsafe fn fs_op_opendir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     let dir_cluster = match fs_resolve_dir_path(s, path) {
         Some(c) => c,
-        None => return fs_io_errno(s, -2), // ENOENT only when truly absent
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND), // only when truly absent
     };
     let Some(slot) = fs_claim_slot(s) else {
-        return -23; // ENFILE
+        return abi::answer::TOO_MANY_OPEN;
     };
     let of = &mut s.open_files[slot];
     of.in_use = 1;
@@ -4856,20 +4831,20 @@ unsafe fn fs_op_opendir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i
 /// so subsequent calls keep returning 0 without re-walking the chain.
 unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len: usize) -> i32 {
     if data.is_null() || data_len < 2 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let slot_idx = handle as usize;
     if slot_idx >= MAX_OPEN_FILES {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot_idx].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot_idx].is_dir == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot_idx].dir_eof != 0 {
         return 0;
@@ -4878,7 +4853,7 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
 
     let spc = s.sectors_per_cluster as u32;
     if spc == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let entries_per_sector = BLOCK_SIZE / DIR_ENTRY_SIZE;
 
@@ -4908,7 +4883,7 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
                     if count > 0 {
                         break;
                     }
-                    return fs_rc_errno(rc);
+                    return fs_rc_answer(rc);
                 }
             };
             if next >= FAT32_EOC {
@@ -4936,7 +4911,7 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
                 if count > 0 {
                     break;
                 }
-                return fs_rc_errno(rrc);
+                return fs_rc_answer(rrc);
             }
         }
         let mut e = s.open_files[slot_idx].offset as usize;
@@ -4996,8 +4971,8 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
                 // this entry. Next READDIR call will resume from `e`.
                 if count == 0 {
                     // Even one entry didn't fit — caller's buffer is
-                    // too small. Signal E2BIG without advancing.
-                    return -7; // E2BIG
+                    // too small. Signal TOO_BIG without advancing.
+                    return abi::answer::TOO_BIG;
                 }
                 s.open_files[slot_idx].offset = e as u32;
                 let cnt_le = count.to_le_bytes();
@@ -5056,10 +5031,10 @@ unsafe fn fs_op_readdir(s: &mut Fat32State, handle: i32, data: *mut u8, data_len
 // append-only workload:
 // OPEN_CREATE → WRITE×N → FSYNC → CLOSE. All bookkeeping is sector-at-a-
 // time read-modify-write; `block_buf` is the FAT/dir scratch and each
-// FD's `scratch_block` is the data RMW buffer (nothing else runs during
+// file's `scratch_block` is the data RMW buffer (nothing else runs during
 // a synchronous dispatch on this cooperative single-core design).
 
-/// Stage the sector at `lba` into `block_buf` from the cache. `EAGAIN` (and
+/// Stage the sector at `lba` into `block_buf` from the cache. `RETRY` (and
 /// the miss recorded) when it is not cached yet: its read is under way.
 unsafe fn fs_read_blockbuf(s: &mut Fat32State, lba: u32) -> i32 {
     match fs_cache_get(s, lba) {
@@ -5102,7 +5077,7 @@ unsafe fn fs_write_staged(s: &mut Fat32State, lba: u32) -> i32 {
         return frc;
     }
     if s.epoch_has_fat != 0 && fs_barrier(s, false) == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let i = match fs_cache_dirty(s, lba, false) {
         Ok(i) => i,
@@ -5163,7 +5138,7 @@ unsafe fn fs_fat_stage(s: &mut Fat32State, fat1_lba: u32) -> i32 {
     // interruption leaks a cluster rather than linking a chain into one the
     // FAT still calls free.
     if was_dirty && fs_barrier(s, false) == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     match fs_cache_get(s, fat1_lba) {
         Ok(i) => {
@@ -5223,7 +5198,7 @@ unsafe fn patch_fat_entry(s: &mut Fat32State, cluster: u32, value: u32) {
     if off + 4 > BLOCK_SIZE {
         return;
     }
-    let existing = read_u32_le(&s.fat_buf, off);
+    let existing = le::read_u32(&s.fat_buf, off);
     let merged = (existing & !FAT32_MASK) | (value & FAT32_MASK);
     write_u32_le(&mut s.fat_buf, off, merged);
     s.fat_dirty = 1;
@@ -5274,7 +5249,7 @@ unsafe fn fs_scan_free_clusters(
         s.ra_hint = READAHEAD_SECTORS.min(fat_end.saturating_sub(fat_sec + 1));
         let rrc = fs_fat_stage(s, fat_sec);
         s.ra_hint = 0;
-        if rrc == E_AGAIN {
+        if rrc == answer::RETRY {
             // Not cached yet: its read is under way. Resume here.
             s.free_scan_cursor = c;
             return FreeScan::Yield;
@@ -5293,7 +5268,7 @@ unsafe fn fs_scan_free_clusters(
         while cc < end && cc < hi {
             if cc >= 2 {
                 let off = ((cc - first_in_sec) * 4) as usize;
-                if off + 4 <= BLOCK_SIZE && (read_u32_le(&s.fat_buf, off) & FAT32_MASK) == 0 {
+                if off + 4 <= BLOCK_SIZE && (le::read_u32(&s.fat_buf, off) & FAT32_MASK) == 0 {
                     s.free_scan_cursor = cc + 1;
                     return FreeScan::Found(cc);
                 }
@@ -5310,7 +5285,7 @@ unsafe fn fs_scan_free_clusters(
 /// hard floor: scan `[hint, max)` first (the common fast path — the hint
 /// points at fresh free space), then WRAP and scan `[2, hint)`. Without
 /// the wrap a stale FSINFO hint or an `init_free_hint` set past the
-/// actually-free region would return ENOSPC while free clusters sit below
+/// actually-free region would return NO_SPACE while free clusters sit below
 /// it. Does not mutate the FAT — the caller links what it is given.
 ///
 /// Returns 0 for two different situations, which the caller must tell
@@ -5320,7 +5295,7 @@ unsafe fn fs_scan_free_clusters(
 /// 2 TiB volume's FAT is 512 MiB of reads, and running that inside one
 /// `provider_call` stalls every other module sharing the lane. The scan
 /// therefore resumes from `free_scan_cursor` on the next call, so a caller
-/// that honours `EAGAIN` still converges.
+/// that honours `RETRY` still converges.
 unsafe fn fs_find_free_cluster(s: &mut Fat32State) -> u32 {
     s.alloc_yield = 0;
     // Real data-cluster ceiling, not raw FAT capacity — never return a slack
@@ -5416,7 +5391,7 @@ unsafe fn fs_alloc_one(s: &mut Fat32State, prev: u32) -> u32 {
     if rc != 0 {
         // The caller distinguishes "no space" from "the device refused", and
         // collapsing the second into the first makes a consumer quarantine
-        // on a transient hiccup. Record the rc so `fs_io_errno` reports it.
+        // on a transient hiccup. Record the rc so `fs_io_answer` reports it.
         fs_note_io(s, rc);
         return 0;
     }
@@ -5472,7 +5447,7 @@ unsafe fn fs_alloc_extent(s: &mut Fat32State, prev: u32) -> (u32, u8) {
             break;
         }
         let off = fat_offset_for_cluster(s, candidate);
-        if off + 4 > BLOCK_SIZE || (read_u32_le(&s.fat_buf, off) & FAT32_MASK) != 0 {
+        if off + 4 > BLOCK_SIZE || (le::read_u32(&s.fat_buf, off) & FAT32_MASK) != 0 {
             break;
         }
         count += 1;
@@ -5514,36 +5489,36 @@ unsafe fn fs_alloc_extent(s: &mut Fat32State, prev: u32) -> (u32, u8) {
 /// for lazy reclamation. See the `FS_UNLINK` opcode doc for the split
 /// between the O(1) synchronous part and the per-step chain free.
 ///
-/// Refuses (`EBUSY`) while any open FD references the entry — writable
-/// FDs are matched by their directory-entry location, read FDs by start
+/// Refuses (`BUSY`) while any open file references the entry — writable
+/// files are matched by their directory-entry location, read files by start
 /// cluster — because the read path walks the FAT chain the drain would
 /// be zeroing underneath it.
 unsafe fn fs_op_unlink(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     let (parent, want) = match fs_split_parent(s, path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT only when truly absent
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND), // only when truly absent
     };
     let loc = match fs_name_walk(s, parent, &want, 1) {
         DirScan::Found(l) => l,
-        DirScan::Pending => return E_AGAIN,
+        DirScan::Pending => return answer::RETRY,
         // Free slot / full dir both mean "no such file" — but a failed
-        // device read during the scan must keep its own errno.
-        _ => return fs_io_errno(s, -2), // ENOENT
+        // device read during the scan must keep its own answer.
+        _ => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     if loc.is_dir {
-        return -21;
-    } // EISDIR — directory removal is not in the UNLINK surface
+        return abi::answer::IS_DIRECTORY;
+    } // IS_DIRECTORY — directory removal is not in the UNLINK surface
     let mut k = 0usize;
     while k < MAX_OPEN_FILES {
         let of = &s.open_files[k];
@@ -5554,10 +5529,10 @@ unsafe fn fs_op_unlink(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
             // A closed handle still writing back is not a user of the file:
             // it is finishing, and the caller only has to ask again.
             return if of.in_use == OF_DETACHED {
-                E_AGAIN
+                answer::RETRY
             } else {
-                -16
-            }; // EBUSY
+                abi::answer::BUSY
+            };
         }
         k += 1;
     }
@@ -5565,7 +5540,7 @@ unsafe fn fs_op_unlink(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     // is `0xE5` the chain is unreachable, so discovering here that there is
     // nowhere to queue it would mean leaking it.
     if loc.start_cluster >= 2 && !fs_free_queue_has_room(s) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     // Namespace removal first: durably mark the entry deleted, together
     // with the long-name companions that name it. After these sectors land,
@@ -5578,7 +5553,7 @@ unsafe fn fs_op_unlink(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     // a checksum mismatch and a repair tool may act on.
     let rc = fs_dirent_retire(s, &loc);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     if loc.start_cluster >= 2 {
         fs_queue_free_chain(s, loc.start_cluster);
@@ -5602,7 +5577,7 @@ unsafe fn fs_dir_is_empty(s: &mut Fat32State, cluster: u32) -> Option<bool> {
             return None;
         }
         if fs_read_blockbuf(s, lba) != 0 {
-            fs_note_io(s, -5);
+            fs_note_io(s, abi::answer::IO_FAILED);
             return Some(false);
         }
         budget -= 1;
@@ -5623,7 +5598,7 @@ unsafe fn fs_dir_is_empty(s: &mut Fat32State, cluster: u32) -> Option<bool> {
                 }
                 // A long-name companion belongs to an entry further on. It
                 // is not itself content, and treating it as content would
-                // make every Linux-created directory permanently non-empty.
+                // make every directory another system created permanently non-empty.
             }
             off += DIR_ENTRY_SIZE;
         }
@@ -5640,42 +5615,42 @@ unsafe fn fs_dir_is_empty(s: &mut Fat32State, cluster: u32) -> Option<bool> {
 /// a caller that guessed wrong would delete a tree it meant to keep.
 unsafe fn fs_op_rmdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     let (parent, want) = match fs_split_parent(s, path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     let loc = match fs_name_walk(s, parent, &want, 1) {
         DirScan::Found(l) => l,
-        DirScan::Pending => return E_AGAIN,
-        _ => return fs_io_errno(s, -2), // ENOENT
+        DirScan::Pending => return answer::RETRY,
+        _ => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     if !loc.is_dir {
-        return -20; // ENOTDIR
+        return abi::answer::NOT_DIRECTORY;
     }
     if loc.start_cluster == s.root_cluster {
         // The root has no parent entry to retire, and a volume without a
         // root is not a volume.
-        return -16; // EBUSY
+        return abi::answer::BUSY;
     }
     let mut k = 0usize;
     while k < MAX_OPEN_FILES {
         let of = &s.open_files[k];
         if of.in_use != OF_FREE && loc.start_cluster >= 2 && of.start_cluster == loc.start_cluster {
-            // EBUSY — an enumeration is walking it (or, closed, is finishing).
+            // BUSY — an enumeration is walking it (or, closed, is finishing).
             return if of.in_use == OF_DETACHED {
-                E_AGAIN
+                answer::RETRY
             } else {
-                -16
+                abi::answer::BUSY
             };
         }
         k += 1;
@@ -5688,14 +5663,14 @@ unsafe fn fs_op_rmdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32
                 // read that failed mid-scan; collapsing them would tell an
                 // operator to go and delete files that are not there.
                 if s.io_rc != 0 {
-                    return fs_io_errno(s, -5);
+                    return fs_io_answer(s, abi::answer::IO_FAILED);
                 }
-                return -39; // ENOTEMPTY
+                return abi::answer::NOT_EMPTY;
             }
-            None => return E_AGAIN,
+            None => return answer::RETRY,
         }
         if !fs_free_queue_has_room(s) {
-            return E_AGAIN;
+            return answer::RETRY;
         }
     }
     // Same order as UNLINK: retire the name first, so a crash leaks the
@@ -5703,7 +5678,7 @@ unsafe fn fs_op_rmdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32
     // that has been handed back.
     let rc = fs_dirent_retire(s, &loc);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     if loc.start_cluster >= 2 {
         fs_queue_free_chain(s, loc.start_cluster);
@@ -5893,7 +5868,7 @@ unsafe fn fs_background_step(s: &mut Fat32State) -> bool {
         if fs_has_writable_handle(s) {
             // Still in use: record where the allocator got to, but do not
             // stand behind a count that the next write invalidates.
-            if fs_tx(s, |s| fs_write_fsinfo(s, false)) != E_AGAIN {
+            if fs_tx(s, |s| fs_write_fsinfo(s, false)) != answer::RETRY {
                 s.fs_settle_pending = 0;
             }
         } else if s.fs_settle_pending != SETTLE_MARK {
@@ -5901,7 +5876,7 @@ unsafe fn fs_background_step(s: &mut Fat32State) -> bool {
             // later tick: a reader that trusts the mark must find a count
             // that matches. A mutation in between retracts the count and
             // re-arms the settle (`fs_begin_mutation`).
-            if fs_tx(s, |s| fs_write_fsinfo(s, true)) != E_AGAIN {
+            if fs_tx(s, |s| fs_write_fsinfo(s, true)) != answer::RETRY {
                 s.fs_settle_pending = SETTLE_MARK;
             }
             fs_pump(s);
@@ -5911,11 +5886,11 @@ unsafe fn fs_background_step(s: &mut Fat32State) -> bool {
             // durable: a durable boundary ahead of it, and its own after.
             let rc = fs_tx(s, |s| {
                 if fs_barrier(s, true) == 0 {
-                    return E_AGAIN;
+                    return answer::RETRY;
                 }
                 fs_mark_volume_clean(s, true)
             });
-            if rc != E_AGAIN {
+            if rc != answer::RETRY {
                 s.fs_settle_pending = 0;
             }
         }
@@ -5930,7 +5905,7 @@ unsafe fn fs_background_step(s: &mut Fat32State) -> bool {
 /// Checked BEFORE a name is removed, not after. An operation that retires a
 /// name it cannot also queue the chain for has stranded those clusters
 /// permanently — nothing on the volume distinguishes them from live data
-/// afterwards. Declining with `EAGAIN` while the ring drains costs the
+/// afterwards. Declining with `RETRY` while the ring drains costs the
 /// caller a retry and costs the volume nothing.
 fn fs_free_queue_has_room(s: &Fat32State) -> bool {
     let mut q = 0usize;
@@ -6061,7 +6036,7 @@ unsafe fn fs_read_fsinfo(s: &mut Fat32State) -> bool {
     }
     let lba = u32::from(s.fsinfo_sector);
     let rc = fs_read_blockbuf(s, lba);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return false;
     }
     if rc != 0 {
@@ -6069,15 +6044,16 @@ unsafe fn fs_read_fsinfo(s: &mut Fat32State) -> bool {
     }
     // Both signatures must be present, or this is not an FSINFO sector and
     // the numbers at those offsets are someone else's data.
-    if read_u32_le(&s.block_buf, 0) != 0x4161_5252 || read_u32_le(&s.block_buf, 484) != 0x6141_7272
+    if le::read_u32(&s.block_buf, 0) != 0x4161_5252
+        || le::read_u32(&s.block_buf, 484) != 0x6141_7272
     {
         return true;
     }
-    let hint = read_u32_le(&s.block_buf, FSINFO_NEXT_FREE);
+    let hint = le::read_u32(&s.block_buf, FSINFO_NEXT_FREE);
     if (2..s.count_of_clusters).contains(&hint) {
         s.next_free_hint = hint;
     }
-    let count = read_u32_le(&s.block_buf, FSINFO_FREE_COUNT);
+    let count = le::read_u32(&s.block_buf, FSINFO_FREE_COUNT);
     if count != FSINFO_UNKNOWN && count <= s.count_of_clusters {
         s.free_count = count;
         s.free_count_known = 1;
@@ -6107,9 +6083,13 @@ unsafe fn fs_mark_volume_clean(s: &mut Fat32State, clean: bool) -> i32 {
     let lba = s.fat_start_sector;
     let rc = fs_fat_stage(s, lba);
     if rc != 0 {
-        return if rc == E_AGAIN { E_AGAIN } else { -5 }; // EIO
+        return if rc == answer::RETRY {
+            answer::RETRY
+        } else {
+            abi::answer::IO_FAILED
+        };
     }
-    let entry1 = read_u32_le(&s.fat_buf, 4);
+    let entry1 = le::read_u32(&s.fat_buf, 4);
     let next = if clean {
         entry1 | CLN_SHUT_BIT
     } else {
@@ -6149,13 +6129,13 @@ unsafe fn fs_read_clean_bit(s: &mut Fat32State) -> bool {
     }
     let lba = s.fat_start_sector;
     let rc = fs_fat_stage(s, lba);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return false;
     }
     if rc != 0 {
         return true;
     }
-    let entry1 = read_u32_le(&s.fat_buf, 4);
+    let entry1 = le::read_u32(&s.fat_buf, 4);
     let clean = (entry1 & CLN_SHUT_BIT) != 0;
     s.volume_clean = u8::from(clean);
     if !clean {
@@ -6255,7 +6235,7 @@ unsafe fn fs_free_chain_batch(s: &mut Fat32State, slot: usize) -> i32 {
         if off + 4 > BLOCK_SIZE {
             break;
         }
-        let next = read_u32_le(&s.fat_buf, off) & FAT32_MASK;
+        let next = le::read_u32(&s.fat_buf, off) & FAT32_MASK;
         write_u32_le(&mut s.fat_buf, off, 0);
         s.fat_dirty = 1;
         if c < freed_low {
@@ -6458,7 +6438,7 @@ enum DirScan {
 /// exotic — a WAL that segments per snapshot fills one — so an unbounded
 /// walk is a latent stall of every other module sharing the lane. When the
 /// budget runs out the walk returns `Pending` and the opcode returns
-/// `EAGAIN`, which the fs contract already defines as "ask again".
+/// `RETRY`, which the fs contract already defines as "ask again".
 ///
 /// Split by target with `CACHE_SLOTS`: a walk may pin a quarter of the
 /// cache at most, leaving the rest to the commit that follows it.
@@ -6819,7 +6799,7 @@ unsafe fn fs_dir_walk_long(
             // Cluster exhausted — follow the chain.
             let next = match fs_fat_next(s, s.dir_cursor.cluster) {
                 Ok(n) => n,
-                Err(E_AGAIN) => {
+                Err(answer::RETRY) => {
                     // The FAT sector is on its way; this walk resumes here.
                     fs_dir_park(s);
                     return DirScan::Pending;
@@ -6848,7 +6828,7 @@ unsafe fn fs_dir_walk_long(
         s.ra_hint = READAHEAD_SECTORS.min(spc - s.dir_cursor.sector - 1);
         let rrc = fs_read_blockbuf(s, lba);
         s.ra_hint = 0;
-        if rrc == E_AGAIN {
+        if rrc == answer::RETRY {
             // Not cached yet: park the walk on this sector and resume here
             // when asked again.
             fs_dir_park(s);
@@ -6914,15 +6894,15 @@ unsafe fn fs_dir_walk_long(
                 name_eq(&s.block_buf[e..e + 11], want)
             };
             if (attr & ATTR_VOLUME_ID) == 0 && hit {
-                let chi = u32::from(read_u16_le(&s.block_buf, e + 20));
-                let clo = u32::from(read_u16_le(&s.block_buf, e + 26));
+                let chi = u32::from(le::read_u16(&s.block_buf, e + 20));
+                let clo = u32::from(le::read_u16(&s.block_buf, e + 26));
                 let loc = DirentLoc {
                     lba,
                     off: e as u16,
                     exists: true,
                     is_dir: (attr & ATTR_DIRECTORY) != 0,
                     start_cluster: (chi << 16) | clo,
-                    size: read_u32_le(&s.block_buf, e + 28),
+                    size: le::read_u32(&s.block_buf, e + 28),
                     attr,
                     mtime: fs_mtime_unix(&s.block_buf[e..e + DIR_ENTRY_SIZE]),
                     parent: dir_cluster,
@@ -6999,7 +6979,7 @@ unsafe fn fs_lfn_acc_take(s: &mut Fat32State, off: usize) {
     let mut i = 0usize;
     while i < LFN_CHARS_PER_ENTRY {
         let o = off + LFN_CHAR_OFFSETS[i];
-        let unit = read_u16_le(&s.block_buf, o);
+        let unit = le::read_u16(&s.block_buf, o);
         // 0x0000 terminates, 0xFFFF pads past the terminator.
         if unit == 0x0000 || unit == 0xFFFF {
             break;
@@ -7203,7 +7183,7 @@ unsafe fn fs_patch_dirent(
     fs_write_staged(s, lba)
 }
 
-/// Persist a writable FD's directory entry (first cluster + size) and
+/// Persist a writable file's directory entry (first cluster + size) and
 /// clear its dirty flag. The write lands in the sector cache; a caller
 /// needing durability follows with a durable boundary and, once that is on
 /// the device, `fs_note_dir_durable`.
@@ -7272,24 +7252,24 @@ unsafe fn fs_split_parent(s: &mut Fat32State, path: &[u8]) -> Option<(u32, PathN
     }
 }
 
-/// FS_OPEN_CREATE: create (or truncate) `path` and return a writable FD
+/// FS_OPEN_CREATE: create (or truncate) `path` and return a writable file
 /// positioned for append at offset 0. The parent directory must already
 /// exist (no mkdir). Append-only — an existing file is truncated to 0.
 unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     let (parent, want) = match fs_split_parent(s, path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT only when truly absent
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND), // only when truly absent
     };
     // Resume the free-cluster scan past clusters consumed by earlier mounts
     // (and the orphaned chains of prior truncates) instead of rescanning the
@@ -7325,7 +7305,7 @@ unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     }
     // Find a free OpenFile slot up front.
     let Some(slot) = fs_claim_slot(s) else {
-        return -23; // ENFILE
+        return abi::answer::TOO_MANY_OPEN;
     };
 
     let mut want = want;
@@ -7334,26 +7314,26 @@ unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     let mut loc = match fs_name_walk(s, parent, &want, want.lfn_entries() + 1) {
         DirScan::Found(l) => l,
         DirScan::Free(l) => l,
-        DirScan::Pending => return E_AGAIN,
+        DirScan::Pending => return answer::RETRY,
         // The directory has no free slot and no end marker. Grow its chain
         // rather than refusing: a root that fills up is otherwise a hard
         // wall, and FAT32 permits a directory to span as many clusters as
         // any other file.
         DirScan::Full => match fs_dir_grow(s, parent) {
             Some(l) => l,
-            None => return fs_alloc_errno(s),
+            None => return fs_alloc_answer(s),
         },
-        DirScan::Io => return fs_io_errno(s, -5), // EIO
+        DirScan::Io => return fs_io_answer(s, abi::answer::IO_FAILED),
     };
 
     // Never repurpose a directory entry as a regular file: truncating it would
     // orphan the directory's contents and leave a writable handle on an entry
     // still flagged ATTR_DIRECTORY.
     if loc.exists && loc.is_dir {
-        return -21;
-    } // EISDIR
+        return abi::answer::IS_DIRECTORY;
+    } // IS_DIRECTORY
     if loc.exists && fs_detached_writer_at(s, loc.lba, loc.off) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
 
     if loc.exists {
@@ -7364,14 +7344,14 @@ unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         // inside one `provider_call`, which is why the release is deferred
         // rather than skipped. Skipping it strands the clusters: a node that
         // recycles the same names — a WAL segment, a snapshot, an object
-        // body — would reach ENOSPC on a volume that is mostly free, with
+        // body — would reach NO_SPACE on a volume that is mostly free, with
         // nothing on the volume to say where the space went.
         if loc.start_cluster >= 2 && !fs_free_queue_has_room(s) {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         let prc = fs_patch_dirent(s, loc.lba, loc.off, 0, 0);
         if prc != 0 {
-            return fs_rc_errno(prc);
+            return fs_rc_answer(prc);
         }
         if loc.start_cluster >= 2 {
             fs_queue_free_chain(s, loc.start_cluster);
@@ -7381,7 +7361,7 @@ unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         if want.long_len > 0 {
             match fs_dirent_short_name(s, &loc) {
                 Some(n) => want.short = n,
-                None => return fs_io_errno(s, -5),
+                None => return fs_io_answer(s, abi::answer::IO_FAILED),
             }
         }
     } else {
@@ -7404,13 +7384,13 @@ unsafe fn fs_op_create(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         // as a long-name checksum mismatch and declines to repair.
         let lrc = fs_lfn_retire(s, &loc);
         if lrc != 0 {
-            return fs_rc_errno(lrc);
+            return fs_rc_answer(lrc);
         }
         // A fresh entry: ATTR_ARCHIVE, no chain, no bytes.
         let run_start = loc;
         let wrc = fs_dirent_mint(s, &run_start, &want, ATTR_ARCHIVE, 0, 0, &mut loc);
         if wrc != 0 {
-            return fs_rc_errno(wrc);
+            return fs_rc_answer(wrc);
         }
     }
 
@@ -7652,7 +7632,7 @@ unsafe fn fs_dirent_mint(
                 short_loc.lba = lba;
                 short_loc.off = off;
             }
-            None => return -5, // EIO — the run the walk reserved is gone
+            None => return abi::answer::IO_FAILED, // IO_FAILED — the run the walk reserved is gone
         }
         short_loc.lfn_lba = loc.lba;
         short_loc.lfn_off = loc.off;
@@ -7776,7 +7756,7 @@ unsafe fn fs_lfn_write(s: &mut Fat32State, loc: &DirentLoc, name: &PathName, cou
                     lba = next;
                     off = 0;
                 }
-                None => return -5, // EIO
+                None => return abi::answer::IO_FAILED,
             }
         }
     }
@@ -7797,16 +7777,16 @@ unsafe fn fs_lfn_write(s: &mut Fat32State, loc: &DirentLoc, name: &PathName, cou
 /// and readers that compare against 0 to detect the root loop forever.
 unsafe fn fs_op_mkdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done || s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     let (parent, want) = match fs_split_parent(s, path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     let mut want = want;
     if want.long_len > 0 {
@@ -7819,20 +7799,20 @@ unsafe fn fs_op_mkdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32
         DirScan::Found(l) => {
             // The contract makes an existing directory success, so a caller
             // creating each level of a path top-down can re-issue safely.
-            return if l.is_dir { 0 } else { -17 }; // EEXIST — a file holds it
+            return if l.is_dir { 0 } else { abi::answer::EXISTS }; // a file holds it
         }
         DirScan::Free(l) => l,
-        DirScan::Pending => return E_AGAIN,
+        DirScan::Pending => return answer::RETRY,
         DirScan::Full => match fs_dir_grow(s, parent) {
             Some(l) => l,
-            None => return fs_alloc_errno(s),
+            None => return fs_alloc_answer(s),
         },
-        DirScan::Io => return fs_io_errno(s, -5), // EIO
+        DirScan::Io => return fs_io_answer(s, abi::answer::IO_FAILED),
     };
 
     let cc = fs_alloc_one(s, 0);
     if cc < 2 {
-        return fs_alloc_errno(s);
+        return fs_alloc_answer(s);
     }
     // Zero every sector of the new cluster: zero is the end-of-directory
     // marker, so an interrupted mkdir leaves an empty directory rather than
@@ -7842,7 +7822,7 @@ unsafe fn fs_op_mkdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32
     if spc > 1 {
         let rc = fs_zero_sectors(s, first + 1, spc - 1);
         if rc != 0 {
-            return fs_rc_errno(rc);
+            return fs_rc_answer(rc);
         }
     }
     // The first sector carries `.` and `..`, then end-of-directory.
@@ -7856,24 +7836,24 @@ unsafe fn fs_op_mkdir(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32
     );
     let rc = fs_write_sector_from(s, first, 1, head.as_ptr());
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     // The contents are durable before the name that reaches them is
     // published: a durable boundary, which the engine honours however many
     // steps the device takes. The name itself is published by `FSYNC_NAME`.
     let rc = fs_durable_point(s);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
 
     let lrc = fs_lfn_retire(s, &loc);
     if lrc != 0 {
-        return fs_rc_errno(lrc);
+        return fs_rc_answer(lrc);
     }
     let mut short_loc = loc;
     let rc = fs_dirent_mint(s, &loc, &want, ATTR_DIRECTORY, cc, 0, &mut short_loc);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     0
 }
@@ -7903,33 +7883,33 @@ fn fs_dot_entry(out: &mut [u8], name: &[u8; 11], cluster: u32) {
 /// bytes its chain no longer reaches.
 unsafe fn fs_op_truncate(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len < 9 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done || s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let a = core::slice::from_raw_parts(arg, arg_len);
     let wide = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
     if wide > u64::from(u32::MAX) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let len = wide as u32;
     let path = &a[8..];
     s.io_rc = 0;
     let (parent, want) = match fs_split_parent(s, path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     let loc = match fs_name_walk(s, parent, &want, 1) {
         DirScan::Found(l) => l,
-        DirScan::Pending => return E_AGAIN,
-        _ => return fs_io_errno(s, -2), // ENOENT
+        DirScan::Pending => return answer::RETRY,
+        _ => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     if loc.is_dir {
-        return -21; // EISDIR
+        return abi::answer::IS_DIRECTORY;
     }
     // The busy check comes before the length check: a file with a live
-    // writer has no settled size to compare against, so answering EINVAL
+    // writer has no settled size to compare against, so answering INVALID
     // ("that length is bigger than the file") would be reporting on a number
     // that is still moving.
     let mut k = 0usize;
@@ -7941,28 +7921,28 @@ unsafe fn fs_op_truncate(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> 
                 || (loc.start_cluster >= 2 && of.start_cluster == loc.start_cluster))
         {
             return if of.in_use == OF_DETACHED {
-                E_AGAIN
+                answer::RETRY
             } else {
-                -16
-            }; // EBUSY
+                abi::answer::BUSY
+            };
         }
         k += 1;
     }
     if len > loc.size {
-        return E_INVAL; // grow is not this opcode's job
+        return answer::INVALID; // grow is not this opcode's job
     }
     if !fs_free_queue_has_room(s) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
 
     let cpb = u32::from(s.bytes_per_sector) * u32::from(s.sectors_per_cluster);
     if cpb == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let keep = len.div_ceil(cpb);
     // Find the cluster that becomes the new tail, and the first one to drop.
     // The walk is resumable: a chain longer than the cache holds takes
-    // several asks, each answered `EAGAIN` with nothing changed but how far
+    // several asks, each answered `RETRY` with nothing changed but how far
     // the walk has got (`trunc_walk`, a cache over the chain).
     let (new_head, drop_head, tail) = if keep == 0 {
         (0, loc.start_cluster, 0)
@@ -8000,7 +7980,7 @@ unsafe fn fs_op_truncate(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> 
                     n,
                     cur,
                 };
-                return E_AGAIN;
+                return answer::RETRY;
             }
         }
         let drop = match fs_fat_next(s, cur) {
@@ -8036,7 +8016,7 @@ unsafe fn fs_op_truncate(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> 
         // cluster the reclaimer has already handed back.
         let rc = fs_write_fat_entry(s, tail, FAT32_TAIL);
         if rc != 0 {
-            return fs_rc_errno(rc);
+            return fs_rc_answer(rc);
         }
         let rc = fs_durable_point(s);
         if rc != 0 {
@@ -8057,7 +8037,7 @@ unsafe fn fs_op_truncate(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> 
 unsafe fn fs_truncate_publish(s: &mut Fat32State, loc: &DirentLoc, len: u32, head: u32) -> i32 {
     let rc = fs_patch_dirent(s, loc.lba, loc.off, head, len);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     fs_durable_point(s)
 }
@@ -8067,13 +8047,13 @@ unsafe fn fs_truncate_publish(s: &mut Fat32State, loc: &DirentLoc, len: u32, hea
 ///
 /// The chain can be far larger than one call — or the cache — can allocate:
 /// a 64 MiB log segment is 16 384 clusters over 128 FAT sectors. So the
-/// first ask checks the request and takes it (`EINPROGRESS`); the chain is
+/// first ask checks the request and takes it (`IN_PROGRESS`); the chain is
 /// then extended one FAT-sector extent per transaction, by the step and by
 /// every re-ask (`fs_prealloc_advance`), and the size is published behind a
 /// durable boundary. The decision is 0 once that reaches the device, or the
-/// errno that stopped it (`ENOSPC` — with what was allocated given back).
+/// answer that stopped it (`NO_SPACE` — with what was allocated given back).
 ///
-/// Returns `Ok((capacity, clusters))` to take, or the decided errno.
+/// Returns `Ok((capacity, clusters))` to take, or the decided answer.
 unsafe fn fs_prealloc_check(
     s: &mut Fat32State,
     handle: i32,
@@ -8081,28 +8061,28 @@ unsafe fn fs_prealloc_check(
     arg_len: usize,
 ) -> Result<(u32, u32), i32> {
     if arg.is_null() || arg_len < 4 {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let slot = handle as usize;
     if slot >= MAX_OPEN_FILES || s.open_files[slot].in_use != OF_OPEN {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     if s.open_files[slot].writable == 0 {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     if s.open_files[slot].op_busy != 0 {
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     }
     if s.open_files[slot].offset != 0 || s.open_files[slot].size != 0 {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let capacity = u32::from_le_bytes([*arg, *arg.add(1), *arg.add(2), *arg.add(3)]);
     if capacity == 0 {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let cpb = (s.bytes_per_sector as u32).saturating_mul(s.sectors_per_cluster as u32);
     if cpb == 0 {
-        return Err(E_AGAIN);
+        return Err(answer::RETRY);
     }
     Ok((capacity, capacity.saturating_add(cpb - 1) / cpb))
 }
@@ -8112,16 +8092,16 @@ const PREALLOC_EXTENTS_PER_MOVE: u32 = 8;
 
 /// One move of the `PREALLOCATE` in op slot `i`.
 unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
-    let fd = usize::from(s.ops[i].fd);
-    if fd >= MAX_OPEN_FILES || s.open_files[fd].in_use == OF_FREE {
-        s.ops[i].result = E_INVAL;
+    let file = usize::from(s.ops[i].file);
+    if file >= MAX_OPEN_FILES || s.open_files[file].in_use == OF_FREE {
+        s.ops[i].result = answer::INVALID;
         s.ops[i].state = OPS_DONE;
         return;
     }
     let target = s.ops[i].target;
     let capacity = s.ops[i].capacity;
     let mut moves = 0u32;
-    while s.open_files[fd].allocated_clusters < target {
+    while s.open_files[file].allocated_clusters < target {
         if moves >= PREALLOC_EXTENTS_PER_MOVE || (moves > 0 && fs_out_of_time(s)) {
             return;
         }
@@ -8132,13 +8112,13 @@ unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
             if b != 0 {
                 return b;
             }
-            tx_save_file(s, fd);
-            let prev = s.open_files[fd].allocation_tail;
+            tx_save_file(s, file);
+            let prev = s.open_files[file].allocation_tail;
             let (first, count) = fs_alloc_extent(s, prev);
             if first < 2 || count == 0 {
-                return fs_alloc_errno(s);
+                return fs_alloc_answer(s);
             }
-            let of = &mut s.open_files[fd];
+            let of = &mut s.open_files[file];
             if of.start_cluster < 2 {
                 // First extent: this is where the file's chain begins. The
                 // create left the entry chainless, so `PREALLOCATE` is what
@@ -8152,19 +8132,19 @@ unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
             of.allocation_tail = first + u32::from(count) - 1;
             0
         });
-        if rc == E_AGAIN {
+        if rc == answer::RETRY {
             return;
         }
         if rc < 0 {
             // Decided: the volume cannot back the capacity. What was linked
             // so far is referenced by nothing on the volume (the entry still
             // says empty), so it goes back rather than leaking.
-            let head = s.open_files[fd].start_cluster;
+            let head = s.open_files[file].start_cluster;
             if head >= 2 {
                 let _ = fs_tx(s, |s| {
-                    tx_save_file(s, fd);
+                    tx_save_file(s, file);
                     fs_queue_free_chain(s, head);
-                    let of = &mut s.open_files[fd];
+                    let of = &mut s.open_files[file];
                     of.start_cluster = 0;
                     of.current_cluster = 0;
                     of.allocated_clusters = 0;
@@ -8186,32 +8166,32 @@ unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
         if b != 0 {
             return b;
         }
-        tx_save_file(s, fd);
+        tx_save_file(s, file);
         // Warm the first data sector while PREALLOCATE is still on the
         // caller's setup path. Some consumer NVMe controllers pay a one-time
         // 100+ ms latency on the first write into a fresh data region even
         // after metadata I/O; a caller that asked for fixed capacity up front
         // is exactly the caller that does not want to pay it inside its
         // first durability fence.
-        let head = s.open_files[fd].start_cluster;
+        let head = s.open_files[file].start_cluster;
         let zrc = fs_zero_sectors(s, cluster_to_sector(s, head), 1);
         if zrc != 0 {
             return zrc;
         }
-        let of = &mut s.open_files[fd];
+        let of = &mut s.open_files[file];
         of.size = capacity;
         of.offset = 0;
         of.current_cluster = of.start_cluster;
         of.sector_in_cluster = 0;
         of.fixed_capacity = 1;
         of.dirty = 1;
-        let rc = fs_writeback_dir_entry(s, fd);
+        let rc = fs_writeback_dir_entry(s, file);
         if rc != 0 {
             return rc;
         }
         fs_durable_point(s)
     });
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return;
     }
     if rc < 0 {
@@ -8225,12 +8205,12 @@ unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
     s.ops[i].state = OPS_WAIT;
 }
 
-/// FS_WRITE / FS_WRITE_ASYNC: write the `data_len` bytes of `data` at the writable FD's
+/// FS_WRITE / FS_WRITE_ASYNC: write the `data_len` bytes of `data` at the writable file's
 /// current offset, allocating and linking clusters when a normal append
-/// grows the file. Answers the bytes taken, which may be short; `EAGAIN`
+/// grows the file. Answers the bytes taken, which may be short; `RETRY`
 /// only when none were.
 ///
-/// Bytes accumulate in the FD's scratch and are submitted to the block
+/// Bytes accumulate in the file's scratch and are submitted to the block
 /// source when a write leaves the run, at a fence, or after close — never
 /// waited for here. A cluster boundary allocates through a transaction over
 /// the cached FAT, so a FAT sector still on its way ends the call short with
@@ -8240,62 +8220,62 @@ unsafe fn fs_prealloc_advance(s: &mut Fat32State, i: usize) {
 /// `FSYNC` / the async fence / after close.
 unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len: usize) -> i32 {
     if data.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if data_len == 0 {
         return 0;
     }
     let slot = handle as usize;
     if slot >= MAX_OPEN_FILES || s.open_files[slot].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot].writable == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot].op_busy != 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let err = s.open_files[slot].io_err;
     if err != 0 {
         s.open_files[slot].io_err = 0;
-        return fs_rc_errno(err);
+        return fs_rc_answer(err);
     }
     s.io_rc = 0;
     let bps = s.bytes_per_sector as u32;
     let spc = s.sectors_per_cluster as u32;
     if bps == 0 || spc == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let cpb = bps * spc; // bytes per cluster
 
     let total = data_len;
     let mut done = 0usize;
-    // What stopped the loop short: 0 for nothing, else the errno a call
+    // What stopped the loop short: 0 for nothing, else the answer a call
     // that moved no bytes answers.
     let mut stop = 0i32;
     while done < total {
         fs_scratch_settle(s, slot);
         let pos = s.open_files[slot].offset;
         // Fixed-capacity overrun aborts FIRST — before the submit and the
-        // cluster-cursor work below — so an ENOSPC return leaves the FD
+        // cluster-cursor work below — so a NO_SPACE return leaves the file
         // exactly as this iteration found it.
         if s.open_files[slot].fixed_capacity != 0 {
             let n = core::cmp::min(bps as usize - (pos % bps) as usize, total - done);
             if pos.saturating_add(n as u32) > s.open_files[slot].size {
-                stop = -28; // ENOSPC within fixed capacity
+                stop = abi::answer::NO_SPACE; // within fixed capacity
                 break;
             }
         }
         // The scratch is the source's while a request holds it.
         if s.open_files[slot].scratch_io != SIO_IDLE {
-            stop = E_AGAIN;
+            stop = answer::RETRY;
             break;
         }
         // Submit the cached run BEFORE any cluster-cursor advancement below,
         // and only when this iteration's write leaves it (a cluster boundary
         // always starts a new sector; mid-cluster the target sector is
         // computable without advancing). Ordering matters: the submit can
-        // answer EAGAIN (the queue is full), and the next call re-enters this
+        // answer RETRY (the queue is full), and the next call re-enters this
         // iteration from the top — if the cursor had already advanced (or a
         // cluster had been linked), it would advance the chain a second time.
         if s.open_files[slot].scratch_dirty != 0 {
@@ -8309,16 +8289,20 @@ unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len
             if leaving {
                 let wr = fs_data_submit(s, slot);
                 if wr != 0 {
-                    // EAGAIN is backpressure, not a failure: the bytes
+                    // RETRY is backpressure, not a failure: the bytes
                     // taken so far are answered and the caller writes the
                     // rest later.
-                    stop = if wr == E_AGAIN { E_AGAIN } else { -5 };
+                    stop = if wr == answer::RETRY {
+                        answer::RETRY
+                    } else {
+                        abi::answer::IO_FAILED
+                    };
                     break;
                 }
                 fs_scratch_settle(s, slot);
                 if s.open_files[slot].scratch_io != SIO_IDLE {
                     // The source borrows the buffer until the run lands.
-                    stop = E_AGAIN;
+                    stop = answer::RETRY;
                     break;
                 }
             }
@@ -8350,12 +8334,16 @@ unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len
             if s.open_files[slot].scratch_dirty != 0 {
                 let wr = fs_data_submit(s, slot);
                 if wr != 0 {
-                    stop = if wr == E_AGAIN { E_AGAIN } else { -5 };
+                    stop = if wr == answer::RETRY {
+                        answer::RETRY
+                    } else {
+                        abi::answer::IO_FAILED
+                    };
                     break;
                 }
                 fs_scratch_settle(s, slot);
                 if s.open_files[slot].scratch_io != SIO_IDLE {
-                    stop = E_AGAIN;
+                    stop = answer::RETRY;
                     break;
                 }
             }
@@ -8363,7 +8351,7 @@ unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len
             // yet ends the call short with its read under way.
             let own = s.open_files[slot].scratch_seq;
             if own != 0 && s.blk.write_state(own) == 1 {
-                stop = E_AGAIN;
+                stop = answer::RETRY;
                 break;
             }
             match fs_cache_get(s, sector) {
@@ -8377,12 +8365,12 @@ unsafe fn fs_op_write(s: &mut Fat32State, handle: i32, data: *const u8, data_len
                     of.scratch_compact = 0;
                     continue;
                 }
-                Err(E_AGAIN) => {
-                    stop = E_AGAIN;
+                Err(answer::RETRY) => {
+                    stop = answer::RETRY;
                     break;
                 }
                 Err(rc) => {
-                    stop = fs_rc_errno(rc);
+                    stop = fs_rc_answer(rc);
                     break;
                 }
             }
@@ -8450,7 +8438,7 @@ unsafe fn fs_write_boundary(s: &mut Fat32State, slot: usize, pos: u32) -> i32 {
             }
         };
         if !(2..FAT32_EOC).contains(&next) {
-            return fs_io_errno(s, -28);
+            return fs_io_answer(s, abi::answer::NO_SPACE);
         }
         s.open_files[slot].current_cluster = next;
     } else {
@@ -8461,7 +8449,7 @@ unsafe fn fs_write_boundary(s: &mut Fat32State, slot: usize, pos: u32) -> i32 {
         if start == 0 {
             let nc = fs_alloc_one(s, 0);
             if nc < 2 {
-                return fs_alloc_errno(s);
+                return fs_alloc_answer(s);
             }
             s.open_files[slot].start_cluster = nc;
             s.open_files[slot].current_cluster = nc;
@@ -8471,7 +8459,7 @@ unsafe fn fs_write_boundary(s: &mut Fat32State, slot: usize, pos: u32) -> i32 {
             let cur = s.open_files[slot].current_cluster;
             let nc = fs_alloc_one(s, cur);
             if nc < 2 {
-                return fs_alloc_errno(s);
+                return fs_alloc_answer(s);
             }
             s.open_files[slot].current_cluster = nc;
         }
@@ -8504,7 +8492,7 @@ fn scratch_accepts(of: &OpenFile, cluster: u32, sector: u32) -> bool {
         && (span as usize) < SCRATCH_SECTORS
 }
 
-/// Position `sector` within the FD's scratch, returning its sector index and
+/// Position `sector` within the file's scratch, returning its sector index and
 /// whether `scratch_block` already mirrors it (in which case the caller skips
 /// the read-modify-write fetch). Covers three cases: the sector is inside the
 /// mirrored run; it extends the run by one; or it starts a fresh run — which
@@ -8544,23 +8532,23 @@ unsafe fn scratch_retain_tail(of: &mut OpenFile) {
     of.scratch_span = 1;
 }
 
-/// FS_FSYNC: make this FD's bytes and the size metadata that covers them
-/// durable. A no-op on a read-only FD.
+/// FS_FSYNC: make this file's bytes and the size metadata that covers them
+/// durable. A no-op on a read-only file.
 ///
 /// Taken on the first ask, decided on a later one. The ask submits the
 /// unwritten tail and commits, in one transaction, a durable boundary (the
 /// data and every FAT link it needs), the directory entry carrying the size
 /// and first cluster, and a durable boundary behind it — data reaches media
 /// before the metadata that describes it, so a crash can never expose a size
-/// pointing past durable bytes. It answers `EINPROGRESS`; a re-ask answers 0
-/// once the last boundary is on the device (or `EIO` if a write failed).
+/// pointing past durable bytes. It answers `IN_PROGRESS`; a re-ask answers 0
+/// once the last boundary is on the device (or `IO_FAILED` if a write failed).
 ///
 /// The decision belongs to the bytes it covered: a re-ask after more writes
 /// is a new `FSYNC`, taken afresh.
 unsafe fn fs_op_fsync(s: &mut Fat32State, handle: i32) -> i32 {
     let slot = handle as usize;
     if slot >= MAX_OPEN_FILES || s.open_files[slot].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot].writable == 0 {
         return 0;
@@ -8569,14 +8557,14 @@ unsafe fn fs_op_fsync(s: &mut Fat32State, handle: i32) -> i32 {
     if err != 0 {
         s.open_files[slot].io_err = 0;
         s.open_files[slot].fsync_epoch = 0;
-        return fs_rc_errno(err);
+        return fs_rc_answer(err);
     }
     {
         let of = &s.open_files[slot];
         if of.fsync_epoch != 0 && of.fsync_wgen == of.write_gen && of.scratch_dirty == 0 {
             if s.wb_err != 0 {
                 s.open_files[slot].fsync_epoch = 0;
-                return -5; // EIO
+                return abi::answer::IO_FAILED;
             }
             if fs_durable(s, of.fsync_epoch) {
                 let (size, start) = (of.fsync_size, of.fsync_start);
@@ -8588,21 +8576,21 @@ unsafe fn fs_op_fsync(s: &mut Fat32State, handle: i32) -> i32 {
                 fs_note_dir_durable(s, slot, size, start);
                 return 0;
             }
-            return E_INPROGRESS;
+            return answer::IN_PROGRESS;
         }
         if of.durable != 0 && of.scratch_dirty == 0 && of.dirty == 0 {
             return 0;
         }
     }
     if s.wb_err != 0 {
-        return -5; // EIO
+        return abi::answer::IO_FAILED;
     }
     let sr = fs_data_submit(s, slot);
-    if sr == E_AGAIN {
-        return E_AGAIN;
+    if sr == answer::RETRY {
+        return answer::RETRY;
     }
     if sr != 0 {
-        return -5; // EIO
+        return abi::answer::IO_FAILED;
     }
     let rc = fs_tx(s, |s| {
         let b = fs_begin_mutation(s);
@@ -8610,7 +8598,7 @@ unsafe fn fs_op_fsync(s: &mut Fat32State, handle: i32) -> i32 {
             return b;
         }
         if fs_barrier(s, true) == 0 {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         if s.open_files[slot].dirty != 0 {
             tx_save_file(s, slot);
@@ -8630,7 +8618,7 @@ unsafe fn fs_op_fsync(s: &mut Fat32State, handle: i32) -> i32 {
     of.fsync_wgen = of.write_gen;
     of.fsync_size = of.size;
     of.fsync_start = of.start_cluster;
-    E_INPROGRESS
+    answer::IN_PROGRESS
 }
 
 /// FS_FSYNC_NAME: make the directory entry naming `path` durable.
@@ -8648,15 +8636,15 @@ unsafe fn fs_op_fsync(s: &mut Fat32State, handle: i32) -> i32 {
 /// required to exist. What must resolve is the parent directory.
 unsafe fn fs_op_fsync_name(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.init_phase != Fat32InitPhase::Done || s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     s.io_rc = 0;
     let path = core::slice::from_raw_parts(arg, arg_len);
     if fs_split_parent(s, path).is_none() {
-        return fs_io_errno(s, -2); // ENOENT
+        return fs_io_answer(s, abi::answer::NOT_FOUND);
     }
     fs_durable_point(s)
 }
@@ -8710,14 +8698,7 @@ fn fs_rename_intent_lba(s: &Fat32State) -> Option<u32> {
 /// FNV-1a over the record's fixed header. Rejects a torn or foreign sector
 /// before any of its LBAs are used to address a directory write.
 fn fs_intent_check(rec: &[u8; BLOCK_SIZE]) -> u32 {
-    let mut h: u32 = 0x811C_9DC5;
-    let mut i = 0usize;
-    while i < RI_CHECK {
-        h ^= rec[i] as u32;
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    h
+    abi::wire::fnv1a32(&rec[..RI_CHECK])
 }
 
 /// True when the 32 bytes at `off` in `block_buf` equal `rec[at..at + 32]`.
@@ -8798,7 +8779,7 @@ unsafe fn fs_rename_disarm(s: &mut Fat32State, intent_lba: u32) -> i32 {
 /// interruption and the replay is left untouched.
 unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i32 {
     if s.init_phase != Fat32InitPhase::Done || s.root_cluster < 2 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     // Fail closed BEFORE anything else, including argument validation. The
     // capability bit is derived from this volume's reserved region, and a
@@ -8807,19 +8788,19 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     // source path happens not to exist, which is what path resolution would
     // report first and which reads as a transient, retryable condition.
     if fs_rename_intent_lba(s).is_none() {
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     }
     if arg.is_null() || arg_len < 4 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let a = core::slice::from_raw_parts(arg, arg_len);
     let src_len = u16::from_le_bytes([a[0], a[1]]) as usize;
     if src_len == 0 || arg_len < 4 + src_len {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let dst_len = u16::from_le_bytes([a[2 + src_len], a[3 + src_len]]) as usize;
     if dst_len == 0 || arg_len < 4 + src_len + dst_len {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let src_path = &a[2..2 + src_len];
     let dst_path = &a[4 + src_len..4 + src_len + dst_len];
@@ -8827,19 +8808,19 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     s.io_rc = 0;
     let (src_parent, src_name) = match fs_split_parent(s, src_path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     let (dst_parent, dst_name) = match fs_split_parent(s, dst_path) {
         Some(p) => p,
-        None => return fs_io_errno(s, -2), // ENOENT
+        None => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     let src = match fs_name_walk(s, src_parent, &src_name, 1) {
         DirScan::Found(l) => l,
-        DirScan::Pending => return E_AGAIN,
-        _ => return fs_io_errno(s, -2), // ENOENT
+        DirScan::Pending => return answer::RETRY,
+        _ => return fs_io_answer(s, abi::answer::NOT_FOUND),
     };
     if src.is_dir {
-        return -21; // EISDIR — directory rename is not in this surface
+        return abi::answer::IS_DIRECTORY; // IS_DIRECTORY — directory rename is not in this surface
     }
     // A destination that needs a long name needs its companion slots
     // reserved with the entry's, contiguously and in front of it.
@@ -8848,15 +8829,15 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     let mut dst = match fs_name_walk(s, dst_parent, &dst_name, dst_need) {
         DirScan::Found(l) => l,
         DirScan::Free(l) => l,
-        DirScan::Pending => return E_AGAIN,
+        DirScan::Pending => return answer::RETRY,
         DirScan::Full => match fs_dir_grow(s, dst_parent) {
             Some(l) => l,
-            None => return fs_alloc_errno(s),
+            None => return fs_alloc_answer(s),
         },
-        DirScan::Io => return fs_io_errno(s, -5), // EIO
+        DirScan::Io => return fs_io_answer(s, abi::answer::IO_FAILED),
     };
     if dst.exists && dst.is_dir {
-        return -21; // EISDIR
+        return abi::answer::IS_DIRECTORY;
     }
     if dst.lba == src.lba && dst.off == src.off {
         return 0; // the same entry under the same 8.3 name
@@ -8878,10 +8859,10 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
                 || (dst.exists && dst.start_cluster >= 2 && of.start_cluster == dst.start_cluster))
         {
             return if of.in_use == OF_DETACHED {
-                E_AGAIN
+                answer::RETRY
             } else {
-                -16
-            }; // EBUSY
+                abi::answer::BUSY
+            };
         }
         k += 1;
     }
@@ -8900,7 +8881,7 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         // `fsck` reports and declines to repair.
         match fs_dirent_short_name(s, &dst) {
             Some(n) => dst_name.short = n,
-            None => return fs_io_errno(s, -5),
+            None => return fs_io_answer(s, abi::answer::IO_FAILED),
         }
     }
     if !dst.exists && dst_name.long_len > 0 {
@@ -8910,13 +8891,13 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         }
         let lrc = fs_lfn_retire(s, &dst);
         if lrc != 0 {
-            return fs_rc_errno(lrc);
+            return fs_rc_answer(lrc);
         }
         let run_start = dst;
         let companions = dst_name.lfn_entries();
         let wrc = fs_lfn_write(s, &run_start, &dst_name, companions);
         if wrc != 0 {
-            return fs_rc_errno(wrc);
+            return fs_rc_answer(wrc);
         }
         match fs_dirent_advance(s, dst_parent, run_start.lba, run_start.off, companions) {
             Some((lba, off)) => {
@@ -8926,7 +8907,7 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
                 dst.lfn_off = run_start.off;
                 dst.lfn_run = companions;
             }
-            None => return fs_io_errno(s, -5), // EIO
+            None => return fs_io_answer(s, abi::answer::IO_FAILED),
         }
         if dst.lba == src.lba && dst.off == src.off {
             return 0;
@@ -8937,7 +8918,7 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     // attributes and timestamps — under the destination's 8.3 name.
     let rc = fs_read_blockbuf(s, src.lba);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     let mut src_ent = [0u8; DIR_ENTRY_SIZE];
     let mut i = 0usize;
@@ -8966,7 +8947,7 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         s.block_buf[src.off as usize] = 0xE5;
         let wrc = fs_write_staged(s, src.lba);
         if wrc != 0 {
-            return fs_rc_errno(wrc);
+            return fs_rc_answer(wrc);
         }
         // The source's long-name companions name an entry that is now gone.
         // Leaving them is not tidying debt: `fsck` reports an orphaned long
@@ -8974,11 +8955,11 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
         // name.
         let lrc = fs_lfn_retire(s, &src);
         if lrc != 0 {
-            return fs_rc_errno(lrc);
+            return fs_rc_answer(lrc);
         }
         let frc = fs_durable_point(s);
         if frc != 0 {
-            return fs_rc_errno(frc);
+            return fs_rc_answer(frc);
         }
         let e = s.op_wait_epoch;
         fs_rename_reclaim_replaced(s, &src, &dst);
@@ -8988,12 +8969,12 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
 
     let intent_lba = match fs_rename_intent_lba(s) {
         Some(l) => l,
-        None => return -38, // ENOSYS — matches the cleared capability bit
+        None => return abi::answer::UNKNOWN_OP, // UNKNOWN_OP — matches the cleared capability bit
     };
 
     let rc = fs_read_blockbuf(s, dst.lba);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     let mut rec = [0u8; BLOCK_SIZE];
     let mut i = 0usize;
@@ -9025,17 +9006,17 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     // Phase 1 — arm. Nothing in either directory has changed yet.
     let wrc = fs_write_sector_from(s, intent_lba, 1, rec.as_ptr());
     if wrc != 0 {
-        return fs_rc_errno(wrc);
+        return fs_rc_answer(wrc);
     }
     let frc = fs_durable_point(s);
     if frc != 0 {
-        return fs_rc_errno(frc);
+        return fs_rc_answer(frc);
     }
 
     // Phase 2 — publish the destination.
     let rc = fs_read_blockbuf(s, dst.lba);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     let mut i = 0usize;
     while i < DIR_ENTRY_SIZE {
@@ -9044,23 +9025,23 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     }
     let wrc = fs_write_staged(s, dst.lba);
     if wrc != 0 {
-        return fs_rc_errno(wrc);
+        return fs_rc_answer(wrc);
     }
     let frc = fs_durable_point(s);
     if frc != 0 {
-        return fs_rc_errno(frc);
+        return fs_rc_answer(frc);
     }
 
     // Phase 3 — retire the source. From here the destination is
     // authoritative; a failure leaves the armed record to complete it.
     let rc = fs_read_blockbuf(s, src.lba);
     if rc != 0 {
-        return fs_rc_errno(rc);
+        return fs_rc_answer(rc);
     }
     s.block_buf[src.off as usize] = 0xE5;
     let wrc = fs_write_staged(s, src.lba);
     if wrc != 0 {
-        return fs_rc_errno(wrc);
+        return fs_rc_answer(wrc);
     }
     // The source's long-name companions name an entry that is now gone.
     // Retired after the short entry, for the same reason `fs_dirent_retire`
@@ -9068,18 +9049,18 @@ unsafe fn fs_op_rename(s: &mut Fat32State, arg: *const u8, arg_len: usize) -> i3
     // resolving, and stranded companions resolve to nothing.
     let lrc = fs_lfn_retire(s, &src);
     if lrc != 0 {
-        return fs_rc_errno(lrc);
+        return fs_rc_answer(lrc);
     }
     let frc = fs_durable_point(s);
     if frc != 0 {
-        return fs_rc_errno(frc);
+        return fs_rc_answer(frc);
     }
 
     // Phase 4 — disarm. Both names are settled; the record has no work
     // left to describe. The call is decided when this boundary is durable.
     let drc = fs_rename_disarm(s, intent_lba);
     if drc != 0 {
-        return fs_rc_errno(drc);
+        return fs_rc_answer(drc);
     }
     let e = s.op_wait_epoch;
     fs_rename_reclaim_replaced(s, &src, &dst);
@@ -9109,7 +9090,7 @@ fn fs_rename_reclaim_replaced(s: &mut Fat32State, src: &DirentLoc, dst: &DirentL
 /// touches no entry.
 ///
 /// Runs as a transaction like any operation: a sector still on its way
-/// answers `EAGAIN` (the caller tries again), and what the replay writes
+/// answers `RETRY` (the caller tries again), and what the replay writes
 /// reaches the device behind durable boundaries in the order below. The
 /// ops that follow it see the replayed cache at once.
 unsafe fn fs_rename_recover(s: &mut Fat32State) -> i32 {
@@ -9122,22 +9103,22 @@ unsafe fn fs_rename_recover(s: &mut Fat32State) -> i32 {
     s.dir_cursor_pool = [DirCursor::empty(); DIR_CURSOR_POOL];
     s.dir_cache = [DirCacheEntry::EMPTY; DIR_CACHE];
     let rc = fs_read_blockbuf(s, intent_lba);
-    if rc == E_AGAIN {
-        return E_AGAIN;
+    if rc == answer::RETRY {
+        return answer::RETRY;
     }
     if rc != 0 {
         return 0;
     }
     let rec: [u8; BLOCK_SIZE] = s.block_buf;
-    if read_u32_le(&rec, RI_MAGIC) != RENAME_INTENT_MAGIC
-        || read_u32_le(&rec, RI_STATE) != RENAME_INTENT_ARMED
-        || read_u32_le(&rec, RI_VOL_ID) != s.volume_id
-        || read_u32_le(&rec, RI_CHECK) != fs_intent_check(&rec)
+    if le::read_u32(&rec, RI_MAGIC) != RENAME_INTENT_MAGIC
+        || le::read_u32(&rec, RI_STATE) != RENAME_INTENT_ARMED
+        || le::read_u32(&rec, RI_VOL_ID) != s.volume_id
+        || le::read_u32(&rec, RI_CHECK) != fs_intent_check(&rec)
     {
         return 0;
     }
-    let src_lba = read_u32_le(&rec, RI_SRC_LBA);
-    let dst_lba = read_u32_le(&rec, RI_DST_LBA);
+    let src_lba = le::read_u32(&rec, RI_SRC_LBA);
+    let dst_lba = le::read_u32(&rec, RI_DST_LBA);
     let src_off = u16::from_le_bytes([rec[RI_SRC_OFF], rec[RI_SRC_OFF + 1]]) as usize;
     let dst_off = u16::from_le_bytes([rec[RI_DST_OFF], rec[RI_DST_OFF + 1]]) as usize;
     if src_off + DIR_ENTRY_SIZE > BLOCK_SIZE || dst_off + DIR_ENTRY_SIZE > BLOCK_SIZE {
@@ -9151,20 +9132,32 @@ unsafe fn fs_rename_recover(s: &mut Fat32State) -> i32 {
     }
     let rc = fs_read_blockbuf(s, dst_lba);
     if rc != 0 {
-        return if rc == E_AGAIN { E_AGAIN } else { 0 };
+        return if rc == answer::RETRY {
+            answer::RETRY
+        } else {
+            0
+        };
     }
     let published = fs_entry_matches(&s.block_buf, dst_off, &rec, RI_ENT);
     let untouched = fs_entry_matches(&s.block_buf, dst_off, &rec, RI_DST_PREV);
     if published {
         let rc = fs_read_blockbuf(s, src_lba);
         if rc != 0 {
-            return if rc == E_AGAIN { E_AGAIN } else { 0 };
+            return if rc == answer::RETRY {
+                answer::RETRY
+            } else {
+                0
+            };
         }
         if fs_entry_matches(&s.block_buf, src_off, &rec, RI_SRC_ENT) {
             s.block_buf[src_off] = 0xE5;
             let rc = fs_write_staged(s, src_lba);
             if rc != 0 {
-                return if rc == E_AGAIN { E_AGAIN } else { 0 };
+                return if rc == answer::RETRY {
+                    answer::RETRY
+                } else {
+                    0
+                };
             }
             let rc = fs_durable_point(s);
             if rc != 0 {
@@ -9177,13 +9170,13 @@ unsafe fn fs_rename_recover(s: &mut Fat32State) -> i32 {
         return 0;
     }
     let rc = fs_rename_disarm(s, intent_lba);
-    if rc == E_AGAIN {
-        return E_AGAIN;
+    if rc == answer::RETRY {
+        return answer::RETRY;
     }
     0
 }
 
-/// FSYNC_SUBMIT: open a non-blocking durability fence over this FD's
+/// FSYNC_SUBMIT: open a non-blocking durability fence over this file's
 /// writes, returning its ticket (`u64` LE) in `arg` (≥8 bytes). Submits the
 /// pending run so the fence covers it, closes a durable boundary behind
 /// everything written so far — the data and every FAT link it needs — and
@@ -9192,20 +9185,20 @@ unsafe fn fs_rename_recover(s: &mut Fat32State) -> i32 {
 /// The snapshot is what makes the ticket answerable for a fixed extent.
 /// A caller may submit further writes, growing the file, before it polls
 /// this ticket; the directory entry published on completion carries the
-/// size recorded here, never the FD's later size, because only the bytes
+/// size recorded here, never the file's later size, because only the bytes
 /// below this frontier are covered by this ticket's boundary.
 ///
-/// No device work is done or waited for here. `EAGAIN` — with nothing
+/// No device work is done or waited for here. `RETRY` — with nothing
 /// consumed — when every fence slot is outstanding, the run cannot be
 /// submitted yet, or the window of boundaries is full: real backpressure,
 /// not a downgrade.
 unsafe fn fs_op_fsync_submit(s: &mut Fat32State, handle: i32, arg: *mut u8, arg_len: usize) -> i32 {
     let slot = handle as usize;
     if slot >= MAX_OPEN_FILES || s.open_files[slot].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if arg.is_null() || arg_len < 8 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.open_files[slot].writable == 0 {
         let mut i = 0usize;
@@ -9220,22 +9213,22 @@ unsafe fn fs_op_fsync_submit(s: &mut Fat32State, handle: i32, arg: *mut u8, arg_
         idx += 1;
     }
     if idx >= MAX_FENCES {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if s.epoch.wrapping_sub(s.wb_epoch) >= EPOCH_WINDOW as u32 - 1 {
         s.wb_kick = 1;
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let sr = fs_data_submit(s, slot);
-    if sr == E_AGAIN {
-        return E_AGAIN;
+    if sr == answer::RETRY {
+        return answer::RETRY;
     }
     if sr != 0 {
-        return -5; // EIO
+        return abi::answer::IO_FAILED;
     }
     let e = fs_barrier(s, true);
     if e == 0 {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let generation = s.fences[idx].generation.wrapping_add(1);
     s.fences[idx] = FenceSlot {
@@ -9256,12 +9249,12 @@ unsafe fn fs_op_fsync_submit(s: &mut Fat32State, handle: i32, arg: *mut u8, arg_
 }
 
 /// FSYNC_POLL: non-blocking poll of a fence ticket (`u64` LE in `arg`).
-/// Returns 0 = durable, 1 = pending, or a negative errno if a fenced write
-/// failed or the ticket does not name a live fence on this FD.
+/// Returns 0 = durable, 1 = pending, or a negative answer if a fenced write
+/// failed or the ticket does not name a live fence on this file.
 ///
 /// ## What a 0 return means
 ///
-/// Every byte written to this FD before the ticket's `FSYNC_SUBMIT`, and a
+/// Every byte written to this file before the ticket's `FSYNC_SUBMIT`, and a
 /// directory entry recording a size at least that frontier, are both on
 /// non-volatile media. It is a LOWER bound: writes issued after the submit
 /// may also have reached media, and a larger on-media size is a valid
@@ -9280,16 +9273,16 @@ unsafe fn fs_op_fsync_submit(s: &mut Fat32State, handle: i32, arg: *mut u8, arg_
 /// A ticket whose snapshot is already covered by a durable directory entry
 /// (the preallocated fixed-capacity file, whose size never changes) skips
 /// the metadata stage entirely. The entry is only rewritten when a
-/// ticket's frontier exceeds what has been written for this FD, so
+/// ticket's frontier exceeds what has been written for this file, so
 /// polling tickets out of order can never move the on-media size
 /// backwards.
 unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_len: usize) -> i32 {
     let slot = handle as usize;
     if slot >= MAX_OPEN_FILES || s.open_files[slot].in_use != OF_OPEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if arg.is_null() || arg_len < 8 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let ticket = u64::from_le_bytes([
         *arg,
@@ -9301,16 +9294,16 @@ unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_
         *arg.add(6),
         *arg.add(7),
     ]);
-    // Ticket 0 is the read-only FD's "nothing to fence" reply.
+    // Ticket 0 is the read-only file's "nothing to fence" reply.
     if ticket == 0 {
         return 0;
     }
     let Some(idx) = fence_ticket_slot(s, ticket, slot) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if s.wb_err != 0 {
         s.fences[idx].stage = 0;
-        return -5; // EIO
+        return abi::answer::IO_FAILED;
     }
     let wait = s.fences[idx].device_ticket as u32;
     if !fs_durable(s, wait) {
@@ -9347,7 +9340,7 @@ unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_
             tx_save_file(s, slot);
             let (lba, off) = (s.open_files[slot].dir_lba, s.open_files[slot].dir_off);
             if lba == 0 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let wr = fs_patch_dirent(s, lba, off, start_cluster, size);
             if wr != 0 {
@@ -9363,7 +9356,7 @@ unsafe fn fs_op_fsync_poll(s: &mut Fat32State, handle: i32, arg: *const u8, arg_
         }
         fs_durable_point(s)
     });
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         // A sector on its way or a full window — retry on the next poll.
         // The ticket stays in the data stage with nothing consumed.
         return 1;
@@ -9397,7 +9390,7 @@ pub unsafe extern "C" fn fat32_fs_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut Fat32State);
     if !s.syscalls.is_null() {
@@ -9412,15 +9405,15 @@ pub unsafe extern "C" fn fat32_fs_dispatch(
     // with unflushed writes, AND any read-only handle — is `Volatile`, per the
     // fence contract ("plain reads ... land [in Volatile]") and
     // `contracts/storage/fs.rs` (OPEN/READ report Volatile). The handle is
-    // validated like every other op: `EINVAL` for a malformed buffer,
-    // `ENOSYS` for handles this provider does not own.
+    // validated like every other op: `INVALID` for a malformed buffer,
+    // `UNKNOWN_OP` for handles this provider does not own.
     if opcode == abi::fence::QUERY_OP {
         if arg.is_null() || arg_len < abi::fence::WIRE_MAX_LEN {
-            return E_INVAL;
+            return answer::INVALID;
         }
         let slot_idx = handle as usize;
         if slot_idx >= MAX_OPEN_FILES || s.open_files[slot_idx].in_use != OF_OPEN {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         }
         let of = &s.open_files[slot_idx];
         let fence = if of.writable != 0 && of.durable != 0 {
@@ -9434,19 +9427,19 @@ pub unsafe extern "C" fn fat32_fs_dispatch(
         let buf = core::slice::from_raw_parts_mut(arg, arg_len);
         return match fence.encode(buf) {
             Some(n) => n as i32,
-            None => E_INVAL,
+            None => answer::INVALID,
         };
     }
     // FS capability bitmap (crates/fluxor-abi/src/contracts/storage/fs.rs::CAPS).
     // The CAPS query is the canonical way for callers to discover which
     // surfaces this provider serves before they call an opcode and get
-    // ENOSYS.
+    // UNKNOWN_OP.
     //
     // `RENAME` is read from the MOUNTED volume's geometry: the intent
     // record needs a spare reserved sector, which is a property of this
     // volume, not of this provider. Before the boot sector is parsed
     // `reserved_sectors` is 0 and that bit would read clear — so CAPS
-    // answers `E_AGAIN` until the mount resolves, exactly like every
+    // answers `RETRY` until the mount resolves, exactly like every
     // other opcode. Returning a pessimistic bitmap instead would be
     // worse than useless: a consumer may latch the bitmap it reads, so a
     // boot-order probe would record as absent a capability the volume
@@ -9456,10 +9449,10 @@ pub unsafe extern "C" fn fat32_fs_dispatch(
     // meaningful once there is a volume to answer about.
     if opcode == FS_CAPS {
         if arg.is_null() || arg_len != abi::kernel_abi::caps_word::LEN {
-            return E_INVAL;
+            return answer::INVALID;
         }
         if s.init_phase != Fat32InitPhase::Done {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         let mut caps: u32 = FS_CAP_OPEN
             | FS_CAP_OPENDIR
@@ -9503,14 +9496,14 @@ pub unsafe extern "C" fn fat32_fs_dispatch(
     if fs_step_detached(s) {
         fs_pump(s);
     }
-    // A full reclamation ring refuses the next unlink (`EAGAIN`) until a
+    // A full reclamation ring refuses the next unlink (`RETRY`) until a
     // chain drains; drain one batch now rather than only on the next step,
     // so a caller re-asking inside one burst of calls still gets through.
     if !fs_free_queue_has_room(s) {
         fs_step_free_chains(s);
         fs_pump(s);
     }
-    if s.cache_defeated != 0 && rc != E_AGAIN && rc != E_INPROGRESS {
+    if s.cache_defeated != 0 && rc != answer::RETRY && rc != answer::IN_PROGRESS {
         fs_cache_drop_clean(s);
     }
     rc
@@ -9539,7 +9532,7 @@ unsafe fn fs_settle_mount(s: &mut Fat32State) -> bool {
         }
         s.settle_stage = 2;
     }
-    if fs_tx(s, |s| fs_rename_recover(s)) == E_AGAIN {
+    if fs_tx(s, |s| fs_rename_recover(s)) == answer::RETRY {
         return false;
     }
     s.settle_stage = 3;
@@ -9569,7 +9562,7 @@ fn fs_cache_drop_clean(s: &mut Fat32State) {
 /// crash visible to whatever mounts the volume next. A write-back failure
 /// does not stop it: what it cannot prove is reported by the fences that
 /// would have proved it (`FSYNC`, the async fence, `FSYNC_NAME`), which
-/// latch `EIO` from then on.
+/// latch `IO_FAILED` from then on.
 unsafe fn fs_mutate<F: FnOnce(&mut Fat32State) -> i32>(s: &mut Fat32State, f: F) -> i32 {
     fs_tx(s, |s| {
         let b = fs_begin_mutation(s);
@@ -9580,16 +9573,16 @@ unsafe fn fs_mutate<F: FnOnce(&mut Fat32State) -> i32>(s: &mut Fat32State, f: F)
     })
 }
 
-/// An operation that may answer `EINPROGRESS`: `FSYNC_NAME`, `RENAME`,
+/// An operation that may answer `IN_PROGRESS`: `FSYNC_NAME`, `RENAME`,
 /// `TRUNCATE`, `PREALLOCATE`.
 ///
 /// A request is identified by who asked and its byte-identical (opcode,
 /// handle, argument). The first ask commits the operation — or decides it,
 /// when it fails or needs nothing durable — and takes a slot; asks with the
-/// same identity answer `EINPROGRESS` until it is decided, then the
+/// same identity answer `IN_PROGRESS` until it is decided, then the
 /// decision, which frees the slot. The step keeps the operation moving
 /// whether or not anyone asks. With every slot holding an operation in
-/// progress, a new request answers `EAGAIN`; an uncollected decision is
+/// progress, a new request answers `RETRY`; an uncollected decision is
 /// dropped when a new request needs its slot.
 unsafe fn fs_op_slotted(
     s: &mut Fat32State,
@@ -9602,7 +9595,7 @@ unsafe fn fs_op_slotted(
     // longer than the slot keeps is refused, deterministically, rather than
     // taken on a key that could match another request.
     if arg_len > OP_ARG_MAX {
-        return -7; // E2BIG
+        return abi::answer::TOO_BIG;
     }
     let key = fs_op_key(s, opcode, handle, arg as *const u8, arg_len);
     if let Some(i) = fs_op_find(s, &key, arg as *const u8, arg_len) {
@@ -9619,7 +9612,7 @@ unsafe fn fs_op_slotted(
         i += 1;
     }
     if !room {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if opcode == FS_PREALLOCATE {
         let (capacity, target) = match fs_prealloc_check(s, handle, arg as *const u8, arg_len) {
@@ -9627,11 +9620,11 @@ unsafe fn fs_op_slotted(
             Err(rc) => return rc,
         };
         let Some(i) = fs_op_slot(s) else {
-            return E_AGAIN;
+            return answer::RETRY;
         };
         s.ops[i] = OpSlot {
             state: OPS_PREALLOC,
-            fd: handle as u16,
+            file: handle as u16,
             capacity,
             target,
             ..key
@@ -9653,7 +9646,7 @@ unsafe fn fs_op_slotted(
             FS_FSYNC_NAME => fs_op_fsync_name(s, a, arg_len),
             FS_RENAME => fs_op_rename(s, a, arg_len),
             FS_TRUNCATE => fs_op_truncate(s, a, arg_len),
-            _ => E_NOSYS,
+            _ => answer::UNKNOWN_OP,
         };
         if rc >= 0 && s.op_wait_epoch == 0 {
             // Nothing of its own to make durable (a rename onto itself,
@@ -9669,7 +9662,7 @@ unsafe fn fs_op_slotted(
         return rc;
     }
     let Some(i) = fs_op_slot(s) else {
-        return E_AGAIN;
+        return answer::RETRY;
     };
     s.ops[i] = OpSlot {
         state: OPS_WAIT,
@@ -9697,7 +9690,7 @@ unsafe fn fs_dispatch_op(
     // that runs before the free summary is read would start from a default
     // rather than from where the last mount left off.
     if s.rename_recovered == 0 && s.init_phase == Fat32InitPhase::Done && !fs_settle_mount(s) {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     // A graph that named a volume gets that volume or nothing. Refusing
     // every operation — rather than only the destructive ones — is the point:
@@ -9723,7 +9716,10 @@ unsafe fn fs_dispatch_op(
             n += fmt_volume_id(mp.add(n), s.expect_volume_id);
             dev_log(s.sys(), 2, mp, n);
         }
-        return E_NODEV;
+        // The device behind this provider is not the one the graph asked
+        // for: the operation exists, the volume does not, and no fallback
+        // is appropriate.
+        return abi::answer::NO_DEVICE;
     }
     // Clean-slate wipe BEFORE the first operation of any kind (see the
     // `clean_root` field doc): boot readers and the first writer must see
@@ -9759,8 +9755,8 @@ unsafe fn fs_dispatch_op(
                 }
                 0
             });
-            if rc == E_AGAIN {
-                return E_AGAIN;
+            if rc == answer::RETRY {
+                return answer::RETRY;
             }
         }
     }
@@ -9768,8 +9764,8 @@ unsafe fn fs_dispatch_op(
     // transaction: however large, every step of it can commit.
     while s.clear_next < s.clear_end {
         let rc = fs_tx(s, |s| fs_clear_fat_step(s));
-        if rc == E_AGAIN {
-            return E_AGAIN;
+        if rc == answer::RETRY {
+            return answer::RETRY;
         }
         if rc < 0 {
             s.clear_next = s.clear_end;
@@ -9795,7 +9791,7 @@ unsafe fn fs_dispatch_op(
         FS_FSYNC_NAME | FS_RENAME | FS_TRUNCATE | FS_PREALLOCATE => {
             fs_op_slotted(s, opcode, handle, arg, arg_len)
         }
-        _ => -38, // ENOSYS
+        _ => abi::answer::UNKNOWN_OP,
     }
 }
 
@@ -9855,10 +9851,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<Fat32State>() {
-            return -3;
+            return abi::answer::INVALID;
         }
 
         let s = &mut *(state as *mut Fat32State);
@@ -9889,15 +9885,15 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut Fat32State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         if s.in_chan < 0 {
             log_info(s, b"[fat32] no block stream channel on blocks");
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         s.tick_count = s.tick_count.wrapping_add(1);
@@ -9971,9 +9967,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // Open handles and whether the volume is currently recorded as
             // cleanly shut down — the two things about a mounted provider an
             // operator cannot see any other way.
-            let fd_tag = b" fds=";
-            core::ptr::copy_nonoverlapping(fd_tag.as_ptr(), p.add(pos), fd_tag.len());
-            pos += fd_tag.len();
+            let open_tag = b" open=";
+            core::ptr::copy_nonoverlapping(open_tag.as_ptr(), p.add(pos), open_tag.len());
+            pos += open_tag.len();
             let mut open = 0u32;
             let mut k = 0usize;
             while k < MAX_OPEN_FILES {
@@ -10183,11 +10179,11 @@ unsafe fn format_begin(s: &mut Fat32State) -> StepReturn {
             s,
             b"[fat32] format needs a writable, queueing storage.block source",
         );
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     if s.blk.block_size() as usize != BLOCK_SIZE {
         log_info(s, b"[fat32] format: device block size unsupported");
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     let count = s.blk.block_count();
     let total = if count > u64::from(u32::MAX) {
@@ -10200,7 +10196,7 @@ unsafe fn format_begin(s: &mut Fat32State) -> StepReturn {
             s,
             b"[fat32] format: no FAT32 volume fits this source and cluster size",
         );
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     };
     // The serial is the volume's only identity: taken from the clock and the
     // device, so two formats of one device, or one moment on two, differ.
@@ -10273,12 +10269,12 @@ unsafe fn format_zero_step(s: &mut Fat32State) -> StepReturn {
             }
             rc
         };
-        if rc == E_AGAIN {
+        if rc == answer::RETRY {
             return StepReturn::Continue;
         }
         if rc < 0 {
             log_info(s, b"[fat32] format write failed");
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         n += 1;
     }
@@ -10292,7 +10288,7 @@ unsafe fn format_zero_step(s: &mut Fat32State) -> StepReturn {
         1 => return StepReturn::Continue,
         _ => {
             log_info(s, b"[fat32] format write failed");
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
     }
     s.fmt.cursor = 0;
@@ -10370,7 +10366,7 @@ fn format_fat_head(s: &mut Fat32State) {
 }
 
 /// Write the volume's metadata, one record per `cursor` value, and commit it
-/// with the boot sector. Resumes where an `EAGAIN` stopped it.
+/// with the boot sector. Resumes where an `RETRY` stopped it.
 unsafe fn format_meta_step(s: &mut Fat32State) -> StepReturn {
     s.block_buf_lba = LBA_NONE;
     while s.fmt.cursor < 8 {
@@ -10385,7 +10381,7 @@ unsafe fn format_meta_step(s: &mut Fat32State) -> StepReturn {
             s.fmt_seq = 0;
             if st < 0 {
                 log_info(s, b"[fat32] format write failed");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
         }
         let lba: u32 = match s.fmt.cursor {
@@ -10423,18 +10419,18 @@ unsafe fn format_meta_step(s: &mut Fat32State) -> StepReturn {
                 1 => return StepReturn::Continue,
                 _ => {
                     log_info(s, b"[fat32] format write failed");
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
             }
         } else {
             let buf = s.block_buf.as_ptr();
             let rc = s.blk.submit_write(&*s.syscalls, u64::from(lba), 1, buf);
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc < 0 {
                 log_info(s, b"[fat32] format write failed");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             s.fmt_seq = s.blk.last_seq();
         }
@@ -10454,8 +10450,8 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
         Fat32InitPhase::Idle => {
             // How the volume is read follows from the source's description,
             // so the mount waits until the source gives one: a driver still
-            // bringing its device up answers EAGAIN.
-            if s.blk.describe(&*s.syscalls) == E_AGAIN {
+            // bringing its device up answers RETRY.
+            if s.blk.describe(&*s.syscalls) == answer::RETRY {
                 return StepReturn::Continue;
             }
             s.sync_src = u8::from(writable_block_source(s));
@@ -10464,14 +10460,14 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             // the callers' steps, which the fs contract forbids.
             if s.sync_src != 0 && !s.blk.is_async() {
                 log_info(s, b"[fat32] block source does not queue (no F_ASYNC)");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             match start_read(s, 0) {
                 0 => {}
                 1 => return StepReturn::Continue,
                 rc => {
                     log_rc(s, b"[fat32] blk0 read not started rc=-", rc);
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
             }
             s.init_phase = Fat32InitPhase::WaitBlock0;
@@ -10482,7 +10478,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             let res = try_read_block(s);
             if res < 0 {
                 log_info(s, b"[fat32] blk0 read fail");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if res == 0 {
                 // A source still attaching when the stream was sought may be
@@ -10531,7 +10527,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
                 // provider does not mount from, or another filesystem.
                 // `format` never overwrites it.
                 log_info(s, b"[fat32] no fat32");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             // Only a first sector that is entirely zero is blank. Filesystems
             // such as ext4 and containers such as LUKS sign nothing at
@@ -10539,7 +10535,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             // data, and `format` leaves it alone.
             if s.format == 0 || s.block_buf.iter().any(|&b| b != 0) {
                 log_info(s, b"[fat32] no fat32");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             format_begin(s)
         }
@@ -10548,7 +10544,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             match start_read(s, s.partition_lba) {
                 0 => {}
                 1 => return StepReturn::Continue,
-                _ => return StepReturn::error(-1),
+                _ => return StepReturn::error(abi::answer::FAILED),
             }
             s.init_phase = Fat32InitPhase::WaitBoot;
             StepReturn::Continue
@@ -10558,7 +10554,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             let res = try_read_block(s);
             if res < 0 {
                 log_info(s, b"[fat32] boot read fail");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if res == 0 {
                 return StepReturn::Continue;
@@ -10566,7 +10562,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
 
             if !parse_boot_sector(s) {
                 log_info(s, b"[fat32] not fat32");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             log_info(s, b"[fat32] boot ok");
             start_enumeration(s);
@@ -10579,7 +10575,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             match start_read(s, fs_abs_lba(s, sector)) {
                 0 => {}
                 1 => return StepReturn::Continue,
-                _ => return StepReturn::error(-1),
+                _ => return StepReturn::error(abi::answer::FAILED),
             }
             s.init_phase = Fat32InitPhase::WaitRoot;
             StepReturn::Continue
@@ -10589,7 +10585,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             let res = try_read_block(s);
             if res < 0 {
                 log_info(s, b"[fat32] dir read fail");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if res == 0 {
                 return StepReturn::Continue;
@@ -10606,7 +10602,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
 
                     if first_byte == 0x00 {
                         log_info(s, b"[fat32] path not found");
-                        return StepReturn::error(-1);
+                        return StepReturn::error(abi::answer::FAILED);
                     }
 
                     s.dir_entry_in_sector += 1;
@@ -10635,8 +10631,8 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
 
                     if matches_83(pp.add(comp_start), comp_len, entry_ptr) {
                         // Found matching subdir
-                        let cluster_hi = read_u16_le(&s.block_buf, offset + 20) as u32;
-                        let cluster_lo = read_u16_le(&s.block_buf, offset + 26) as u32;
+                        let cluster_hi = le::read_u16(&s.block_buf, offset + 20) as u32;
+                        let cluster_lo = le::read_u16(&s.block_buf, offset + 26) as u32;
                         let cluster = (cluster_hi << 16) | cluster_lo;
                         if cluster < 2 {
                             continue;
@@ -10710,7 +10706,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             match start_read(s, fs_abs_lba(s, fat_sector)) {
                 0 => {}
                 1 => return StepReturn::Continue,
-                _ => return StepReturn::error(-1),
+                _ => return StepReturn::error(abi::answer::FAILED),
             }
             s.init_phase = Fat32InitPhase::WaitDirFat;
             StepReturn::Continue
@@ -10721,7 +10717,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             if res < 0 {
                 if s.dir_mode == 0 {
                     log_info(s, b"[fat32] path not found");
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 s.init_phase = Fat32InitPhase::Done;
                 return StepReturn::Continue;
@@ -10734,17 +10730,17 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             if offset + 4 > BLOCK_SIZE {
                 if s.dir_mode == 0 {
                     log_info(s, b"[fat32] path not found");
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 s.init_phase = Fat32InitPhase::Done;
                 return StepReturn::Continue;
             }
-            let next_cluster = read_u32_le(&s.block_buf, offset) & FAT32_MASK;
+            let next_cluster = le::read_u32(&s.block_buf, offset) & FAT32_MASK;
 
             if !(2..FAT32_EOC).contains(&next_cluster) {
                 if s.dir_mode == 0 {
                     log_info(s, b"[fat32] path not found");
-                    return StepReturn::error(-1);
+                    return StepReturn::error(abi::answer::FAILED);
                 }
                 log_info(s, b"[fat32] enum done");
                 s.init_phase = Fat32InitPhase::Done;
@@ -10763,7 +10759,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             match start_read(s, 1) {
                 0 => {}
                 1 => return StepReturn::Continue,
-                _ => return StepReturn::error(-1),
+                _ => return StepReturn::error(abi::answer::FAILED),
             }
             s.init_phase = Fat32InitPhase::WaitGptHeader;
             StepReturn::Continue
@@ -10773,7 +10769,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             let res = try_read_block(s);
             if res < 0 {
                 log_info(s, b"[fat32] gpt hdr read fail");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if res == 0 {
                 return StepReturn::Continue;
@@ -10793,12 +10789,12 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             }
             if !valid {
                 log_info(s, b"[fat32] bad gpt hdr");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
 
             // Partition entry array start LBA: the u64 at offset 72.
-            s.pending_block = u64::from(read_u32_le(&s.block_buf, 72))
-                | (u64::from(read_u32_le(&s.block_buf, 76)) << 32);
+            s.pending_block = u64::from(le::read_u32(&s.block_buf, 72))
+                | (u64::from(le::read_u32(&s.block_buf, 76)) << 32);
             s.init_phase = Fat32InitPhase::ReadGptEntry;
             StepReturn::Burst // read partition entries
         }
@@ -10807,7 +10803,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             match start_read(s, s.pending_block) {
                 0 => {}
                 1 => return StepReturn::Continue,
-                _ => return StepReturn::error(-1),
+                _ => return StepReturn::error(abi::answer::FAILED),
             }
             s.init_phase = Fat32InitPhase::WaitGptEntry;
             StepReturn::Continue
@@ -10817,7 +10813,7 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             let res = try_read_block(s);
             if res < 0 {
                 log_info(s, b"[fat32] gpt entry read fail");
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
             if res == 0 {
                 return StepReturn::Continue;
@@ -10856,8 +10852,8 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
 
                     if !is_efi {
                         // Starting LBA: the u64 at offset 32 within the entry.
-                        let lba = u64::from(read_u32_le(&s.block_buf, offset + 32))
-                            | (u64::from(read_u32_le(&s.block_buf, offset + 36)) << 32);
+                        let lba = u64::from(le::read_u32(&s.block_buf, offset + 32))
+                            | (u64::from(le::read_u32(&s.block_buf, offset + 36)) << 32);
                         if lba > 0 {
                             s.partition_lba = lba;
                             s.init_phase = Fat32InitPhase::ReadBoot;
@@ -10871,15 +10867,13 @@ unsafe fn init_step(s: &mut Fat32State) -> StepReturn {
             // Only the four entries of the first partition-entry sector are
             // scanned; a data partition listed beyond them is not found.
             log_info(s, b"[fat32] no gpt part");
-            StepReturn::error(-1)
+            StepReturn::error(abi::answer::FAILED)
         }
 
         Fat32InitPhase::FormatZero => format_zero_step(s),
         Fat32InitPhase::FormatMeta => format_meta_step(s),
 
         Fat32InitPhase::Done => StepReturn::Continue,
-
-        _ => StepReturn::error(-1),
     }
 }
 
@@ -10897,7 +10891,7 @@ fluxor_rt::wasm_entry!();
 #[cfg(feature = "host-test")]
 pub const TEST_VOLUME_ID: u32 = 0xF1A7_0032;
 
-/// FS_CONTRACT opcodes, re-exported so the host-test harness can drive
+/// FS_CONTRACT opcodes, re-exported so a host build can drive
 /// `fat32_fs_dispatch` without re-declaring the magic numbers.
 #[cfg(feature = "host-test")]
 pub mod test_ops {
@@ -10920,10 +10914,10 @@ pub mod test_ops {
     pub const FS_CAP_FSYNC_ASYNC: u32 = super::FS_CAP_FSYNC_ASYNC;
     pub const FS_CAP_FSYNC_NAME: u32 = super::FS_CAP_FSYNC_NAME;
     pub const FS_CAP_RENAME: u32 = super::FS_CAP_RENAME;
-    /// LBA of the rename-intent record on the harness geometry, so a crash
+    /// LBA of the rename-intent record on the forced-mount geometry, so a crash
     /// test can inspect or corrupt it directly.
     pub const RENAME_INTENT_LBA: u32 = 31;
-    /// FAT end-of-chain marker; the harness writes it into FAT[root] so the
+    /// FAT end-of-chain marker; a forced mount writes it into FAT[root] so the
     /// allocator never hands out the root-directory cluster.
     pub const FAT32_TAIL: u32 = super::FAT32_TAIL;
     pub const FS_CAP_OPEN: u32 = super::FS_CAP_OPEN;
@@ -10968,7 +10962,7 @@ pub unsafe fn test_set_sector_cache(state: *mut u8, enabled: bool) {
 /// and report whether more remains.
 ///
 /// The per-step path proper is gated on a wired block channel, which a
-/// dispatch-only harness does not have. Reclamation is not optional
+/// dispatch-only host build does not have. Reclamation is not optional
 /// behaviour a test may skip: cluster frees are deliberately deferred out of
 /// the operation that triggers them so no single `provider_call` walks an
 /// N-cluster chain, so a test that measures space without draining is
@@ -10990,7 +10984,7 @@ pub unsafe fn test_background_step(state: *mut u8) -> bool {
 /// other tool formatted.
 ///
 /// Returned as a plain tuple rather than a struct so `test_ops` stays a
-/// namespace of constants and this stays the single place the harness reads
+/// namespace of constants and this stays the single place a host build reads
 /// mount state.
 ///
 /// `(fat_start, fat_size, num_fats, data_start, sectors_per_cluster,
@@ -11029,14 +11023,14 @@ pub unsafe fn test_intent_lba(state: *const u8) -> u32 {
 /// Host-test only: force an already-`module_new`'d `Fat32State` into a
 /// mounted state with an explicit minimal FAT32 geometry, bypassing the
 /// async init state machine (which needs a streaming block source). The
-/// harness backs the synchronous `storage.block` requests with a zeroed RAM
-/// disk; the geometry below must match what the harness sizes that disk
+/// caller backs the synchronous `storage.block` requests with a zeroed RAM
+/// disk; the geometry below must match what the caller sizes that disk
 /// for.
 ///
 /// Geometry: 512 B sectors, 8 sectors/cluster (4 KiB clusters),
 /// 32 reserved sectors, 2 FATs of `fat_size_32` sectors each, root at
 /// cluster 2, data starting right after FAT2. `next_free_hint = 3` so the
-/// allocator skips the root-dir cluster (the harness marks FAT[2] = EOC).
+/// allocator skips the root-dir cluster (the caller marks FAT[2] = EOC).
 ///
 /// # Safety
 /// `state` must point at a live `Fat32State` of at least
@@ -11058,7 +11052,7 @@ pub unsafe fn test_force_ready(state: *mut u8, fat_size_32: u32, fsinfo_sector: 
     s.next_free_hint = 2; // mount default; the allocator skips FAT[2]=EOC (root)
                           // Addressable data clusters. `parse_boot_sector` derives this from the
                           // volume's total-sector count; with no boot sector to read, the FAT's own
-                          // capacity is the honest ceiling for a harness disk sized to match it.
+                          // capacity is the honest ceiling for a RAM disk sized to match it.
     s.count_of_clusters = fat_size_32 * (512 / 4);
     // A synthetic volume serial. Real mounts read `BS_VolID` from the boot
     // sector; a forced mount has no boot sector, and a serial of 0 would

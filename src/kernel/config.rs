@@ -20,42 +20,45 @@
 //! tools test fails if a kernel capacity constant reappears in the SDK or in
 //! module source.
 //!
-//! One profile per kind of kernel: `process` (a process of a host operating
-//! system, the target TOML's `[kernel] process`), and per platform
-//! `chip-bcm2712`, `host-uefi`, `host-wasm` and `rp`. The process, bcm2712 and
-//! uefi profiles are separate even where their values agree, so a kernel that
-//! is a host's process is not bound to what a Pi 5's linker regions can hold,
-//! nor a board or a cloud instance to what a host process can map.
+//! One profile per shape of kernel, chosen by the target TOML's `[kernel]
+//! profile` (`cfg(fluxor_profile)`, build.rs): `process` (a process of a host
+//! operating system), `soc` (bare metal on a board whose firmware and device
+//! tree give the memory map), `server` (bare metal booted by UEFI firmware),
+//! `static` (planned at compile time) and `mcu` (one static pool split per
+//! graph). The process, soc and server profiles are separate even where their
+//! values agree, so a kernel that is a host's process is not bound to what a
+//! board's linker regions can hold, nor a board or a cloud instance to what a
+//! host process can map.
 //!
 //! The composer reads these profiles as data (`tools/src/capacity.rs` embeds
 //! this file) and runs the kernel's boot plan with them, so a value changed
 //! here reaches it with a tools rebuild. Raising one means editing the limit
 //! register row in the same change — and no ABI epoch.
 
-#[cfg(fluxor_process)]
+#[cfg(fluxor_profile = "process")]
 pub use self::profile_process::*;
 
-#[cfg(feature = "chip-bcm2712")]
-pub use self::profile_bcm2712::*;
+#[cfg(fluxor_profile = "soc")]
+pub use self::profile_soc::*;
 
-#[cfg(feature = "host-uefi")]
-pub use self::profile_uefi::*;
+#[cfg(fluxor_profile = "server")]
+pub use self::profile_server::*;
 
-#[cfg(feature = "host-wasm")]
-pub use self::profile_wasm::*;
+#[cfg(fluxor_profile = "static")]
+pub use self::profile_static::*;
 
-#[cfg(feature = "rp")]
-pub use self::profile_rp::*;
+#[cfg(fluxor_profile = "mcu")]
+pub use self::profile_mcu::*;
 
 // ── A process of a host ────────────────────────────────────────────────────
 //
 // A kernel that runs as a process of a host operating system, on any machine
 // (`[kernel] process` in its target TOML, whose arena sizes it takes). Its
-// figures match the bcm2712 profile's and are stated separately so they
+// figures match the soc profile's and are stated separately so they
 // follow the host rather than the board. The pools of the host-process
 // backend (sandboxes, terminal sessions) are the process platform's.
 
-#[cfg(fluxor_process)]
+#[cfg(fluxor_profile = "process")]
 mod profile_process {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
@@ -126,7 +129,6 @@ mod profile_process {
         (res::POOL_EVENTS, 32),
         (res::POOL_TIMERS, 16),
         (res::POOL_SANDBOXES, 64),
-        (res::POOL_TTY_SESSIONS, 8),
         (res::POOL_HANDLES, 128),
         (res::POOL_LENDS, LENDS),
         (res::POOL_ISOLATED_SLOTS, 0),
@@ -152,8 +154,8 @@ mod profile_process {
 // only, and must stay below the firmware's reservation
 // (`linker/memory-bcm2712.x` asserts it).
 
-#[cfg(feature = "chip-bcm2712")]
-mod profile_bcm2712 {
+#[cfg(fluxor_profile = "soc")]
+mod profile_soc {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
@@ -172,9 +174,9 @@ mod profile_bcm2712 {
     /// Loader sanity ceiling for a single module's code segment (see the
     /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
-    /// Early-boot log ring. Not raised past 64 KiB: the whole ring is
-    /// replayed in one burst when a consumer attaches, and on the Pi 5 rig a
-    /// 256 KiB ring outran the collector's socket buffer.
+    /// Early-boot log ring. A consumer that attaches is sent the whole ring
+    /// in one burst, so the ring is no larger than a collector's socket
+    /// buffer takes in one burst: 64 KiB.
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
@@ -235,8 +237,8 @@ mod profile_bcm2712 {
 // and its boot stack lie in the span `targets/host/uefi.toml` reserves
 // (`[memory]`).
 
-#[cfg(feature = "host-uefi")]
-mod profile_uefi {
+#[cfg(fluxor_profile = "server")]
+mod profile_server {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
@@ -252,7 +254,7 @@ mod profile_uefi {
     /// Loader sanity ceiling for a single module's code segment (see the
     /// process profile).
     pub const MAX_MODULE_CODE_SIZE: usize = 1024 * 1024;
-    /// Early-boot log ring (see the BCM2712 profile).
+    /// Early-boot log ring (see the soc profile).
     pub const LOG_RING_CAPACITY: usize = 65536;
     /// The telemetry ring (`kernel::sys::telemetry_ring`): one whole PSTATUS
     /// round for `MAX_MODULES` slots, and never under 32 KiB.
@@ -261,10 +263,10 @@ mod profile_uefi {
     pub const ELASTIC_QUANTUM: usize = 64 * 1024;
     /// Segments one module heap may carve (see the process profile).
     pub const HEAP_SEGMENTS: usize = 8;
-    /// How far the state arena's zeroed frontier runs ahead (see the BCM2712
+    /// How far the state arena's zeroed frontier runs ahead (see the soc
     /// profile).
     pub const ZERO_AHEAD_BYTES: usize = 64 * 1024 * 1024;
-    /// Bytes one slack claim zeroes (see the BCM2712 profile).
+    /// Bytes one slack claim zeroes (see the soc profile).
     pub const ZERO_CHUNK_BYTES: usize = 64 * 1024;
 
     /// Lends open at once: a block cache per storage consumer, a buffer per
@@ -299,8 +301,8 @@ mod profile_uefi {
 // User-space-class memory but tighter budgets than a process host — browser tabs
 // are squeezed; edge runtimes have memory ceilings.
 
-#[cfg(feature = "host-wasm")]
-mod profile_wasm {
+#[cfg(fluxor_profile = "static")]
+mod profile_static {
     /// The arenas the zone's split places at the plan's ceilings, whose
     /// defaults these are: the target TOML's `[kernel]` section (`state_arena_kb`,
     /// `buffer_arena_kb`, `elastic_region_kb`, `code_region_kb`), generated
@@ -396,8 +398,8 @@ mod profile_wasm {
 // What stays compile-time is the domains: module ids within `MAX_MODULES`,
 // channel ids within the config blob's `GRAPH_EDGES` slots.
 
-#[cfg(feature = "rp")]
-mod profile_rp {
+#[cfg(fluxor_profile = "mcu")]
+mod profile_mcu {
     /// The kernel's static pool, from `[kernel] kernel_pool_kb` in the silicon
     /// TOML: the silicon's static-RAM budget (`ram_static_max_kb`) less the
     /// kernel's fixed statics. Every table the plan sizes, the buffer arena
@@ -528,7 +530,7 @@ pub const fn telemetry_ring_holding(round: usize) -> usize {
 }
 
 /// A telemetry ring for `max_modules` slots ([`telemetry_ring_holding`]).
-#[cfg(not(feature = "rp"))]
+#[cfg(not(fluxor_profile = "mcu"))]
 const fn telemetry_ring_for(max_modules: usize) -> usize {
     telemetry_ring_holding(pstatus_round(max_modules))
 }

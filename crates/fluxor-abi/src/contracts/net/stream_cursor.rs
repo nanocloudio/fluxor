@@ -12,16 +12,7 @@
 // `conn_id` it does not hold.
 
 use super::net_proto::CONN_ID_LEN;
-
-fn u16_at(p: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([p[at], p[at + 1]])
-}
-
-fn u64_at(p: &[u8], at: usize) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&p[at..at + 8]);
-    u64::from_le_bytes(b)
-}
+use crate::wire::le;
 
 /// The connection's output horizon moved: every clear byte the consumer
 /// handed down on `conn_id` up to `bytes_through` is in records the
@@ -45,7 +36,7 @@ pub fn horizon_parts(p: &[u8]) -> Option<(u16, u64)> {
     if p.len() != HORIZON_LEN {
         return None;
     }
-    Some((u16_at(p, 0), u64_at(p, 2)))
+    Some((le::read_u16(p, 0), le::read_u64(p, 2)))
 }
 
 /// A `MSG_CURSOR_HORIZON` payload.
@@ -82,7 +73,12 @@ pub fn resumed_parts(p: &[u8]) -> Option<(u16, u64, u64, u64)> {
     if p.len() != RESUMED_LEN {
         return None;
     }
-    Some((u16_at(p, 0), u64_at(p, 2), u64_at(p, 10), u64_at(p, 18)))
+    Some((
+        le::read_u16(p, 0),
+        le::read_u64(p, 2),
+        le::read_u64(p, 10),
+        le::read_u64(p, 18),
+    ))
 }
 
 /// A `MSG_CURSOR_RESUMED` payload.
@@ -119,7 +115,7 @@ pub fn delivered_parts(p: &[u8]) -> Option<(u16, u64, u64)> {
     if p.len() != DELIVERED_LEN {
         return None;
     }
-    Some((u16_at(p, 0), u64_at(p, 2), u64_at(p, 10)))
+    Some((le::read_u16(p, 0), le::read_u64(p, 2), le::read_u64(p, 10)))
 }
 
 /// A `CMD_CURSOR_DELIVERED` payload.

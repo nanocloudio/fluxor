@@ -23,7 +23,7 @@
 //! directory exists.
 //!
 //! The orchestrator knows nothing about specific backends (plugs, TFTP
-//! servers, ttys, clouds). It resolves capability → backend executable
+//! servers, serial devices, clouds). It resolves capability → backend executable
 //! via `rig::backend` and speaks only the subprocess protocol.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +65,8 @@ pub struct RunOutcome {
 pub struct RunOptions {
     /// Skip the build step. Useful when the operator ran `make` themselves.
     pub skip_build: bool,
+    /// Skip the deploy step: the board runs the image it already holds.
+    pub skip_deploy: bool,
     /// Force-release any existing lock on the rig.
     pub force_lock: bool,
     /// Actuator subprocess timeout when the binding sets no
@@ -82,6 +84,7 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             skip_build: false,
+            skip_deploy: false,
             force_lock: false,
             actuator_timeout: Duration::from_secs(DEFAULT_ACTUATOR_TIMEOUT_S),
             hold: None,
@@ -669,28 +672,38 @@ impl<'a> Session<'a> {
             Err(e) => return aborted(format!("attaching transports: {e}")),
         }
 
-        // 5 — deploy artifact (actuator).
-        let stage_invocation = BackendInvocation {
-            binding: wire_binding(self.backends.deploy.1),
-            context: self.context(PHASE_RUN),
-            artifact: wire_artifact(&self.plan.artifact),
-            args: None,
-            relay: None,
-        };
-        let opts = invoke_options(
-            &self.backends.deploy.0,
-            self.backends.deploy.1,
-            self.options.actuator_timeout,
-            self.run_dir,
-            "stage",
-            PHASE_RUN,
-        );
-        let stage = step(&self.backends.deploy.0, "stage", &stage_invocation, &opts);
-        let stage_ok = stage.is_ok();
-        let stage_outcome = stage.outcome.clone();
-        self.reports.stage = Some(stage);
-        if !stage_ok {
-            return aborted(format!("deploy stage: {stage_outcome}"));
+        // 5 — deploy artifact (actuator), unless the operator keeps the
+        // image the board already holds.
+        if self.options.skip_deploy {
+            self.reports.stage = Some(ActuatorRecord {
+                verb: "stage".into(),
+                outcome: "skipped".into(),
+                info: Some("--skip-deploy: the board runs the image it already holds".into()),
+                detail: None,
+            });
+        } else {
+            let stage_invocation = BackendInvocation {
+                binding: wire_binding(self.backends.deploy.1),
+                context: self.context(PHASE_RUN),
+                artifact: wire_artifact(&self.plan.artifact),
+                args: None,
+                relay: None,
+            };
+            let opts = invoke_options(
+                &self.backends.deploy.0,
+                self.backends.deploy.1,
+                self.options.actuator_timeout,
+                self.run_dir,
+                "stage",
+                PHASE_RUN,
+            );
+            let stage = step(&self.backends.deploy.0, "stage", &stage_invocation, &opts);
+            let stage_ok = stage.is_ok();
+            let stage_outcome = stage.outcome.clone();
+            self.reports.stage = Some(stage);
+            if !stage_ok {
+                return aborted(format!("deploy stage: {stage_outcome}"));
+            }
         }
         if abort_requested() {
             return aborted("interrupted by signal".into());
@@ -808,7 +821,7 @@ impl<'a> Session<'a> {
     }
 
     /// Nothing touches the rig until every transport is observing: a console
-    /// still opening its tty when the power step runs would miss the first
+    /// still opening its serial device when the power step runs would miss the first
     /// bytes of the boot, and an event it reports on opening (a fresh boot
     /// it found) would land after the power step and be taken for this
     /// run's. Bounded, because `ready` is the backend's to send; a backend

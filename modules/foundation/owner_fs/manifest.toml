@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 # FS state is readiness-driven; no scheduler-step deadline.
 timer_class = "wall_clock"
 
@@ -7,7 +7,7 @@ timer_class = "wall_clock"
 # beneath a root of its own under `root` (`<root>/<uid hex>/files/`) on the
 # node's file system, which this module reaches as the node through the layer
 # beneath it (the node's `fat32` or `mount` on metal, the host file system on
-# Linux). What a workload holds is charged to its owner's storage line; a
+# a process host). What a workload holds is charged to its owner's storage line; a
 # released owner's root is removed in the background. A node-owned module
 # alone may register it, and the node itself never reaches it.
 provides = ["fs"]

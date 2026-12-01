@@ -264,7 +264,12 @@ pub fn stage_package(
     let docs = if dir.join("graph.yaml").is_file() {
         dir.clone()
     } else {
-        dir.join("linux")
+        // An emitted root carries each process host's documents under its
+        // target's name.
+        crate::target::process_hosts()
+            .map(|h| dir.join(h.name))
+            .find(|d| d.join("graph.yaml").is_file())
+            .unwrap_or_else(|| dir.clone())
     };
     let read = |name: &str| -> Result<Vec<u8>> {
         fs::read(docs.join(name))
@@ -336,7 +341,7 @@ fn package_dir_modules(
             None,
             project_root,
             &project_root.join("target/fluxor"),
-            "linux",
+            crate::target::build_host()?.name,
         )?
     };
     let mut modules: Vec<(String, Vec<u8>)> = Vec::new();

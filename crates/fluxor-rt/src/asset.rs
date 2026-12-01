@@ -7,14 +7,15 @@
 //! |---|---|---|
 //! | `program:<slot>` | a node image that carries programs | the instance's program in that slot: in place where the kernel answers an address, else through `PROGRAM_READ` |
 //! | `asset://<name>` | a wasm bundle | the `fs` contract |
-//! | a path | linux | the `fs` contract |
+//! | a path | a process host | the `fs` contract |
 //!
 //! [`open`] tells them apart. A module that wants zero copy where the
 //! target offers it and correctness everywhere writes one branch for
 //! [`Asset::InPlace`] and one for streamed reads.
 
 use crate::*;
-use abi::kernel_abi::{errno, program as pg, PROGRAM_INFO, PROGRAM_READ};
+use abi::kernel_abi::{answer, program as pg, PROGRAM_INFO, PROGRAM_READ};
+use fluxor_abi::wire::le;
 
 /// The prefix of a param value that names a program slot.
 pub const PROGRAM_PREFIX: &[u8] = b"program:";
@@ -74,11 +75,7 @@ pub fn slot(param: &[u8]) -> Option<u8> {
     }
 }
 
-fn u32_at(info: &[u8; pg::INFO_LEN], at: usize) -> u32 {
-    u32::from_le_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]])
-}
-
-/// What `PROGRAM_INFO` answers for `slot`, or its errno.
+/// What `PROGRAM_INFO` answers for `slot`, or its answer.
 unsafe fn program_info(sys: &SyscallTable, slot: u8) -> Result<[u8; pg::INFO_LEN], i32> {
     let mut info = [0u8; pg::INFO_LEN];
     info[0] = slot;
@@ -100,21 +97,21 @@ unsafe fn program_info(sys: &SyscallTable, slot: u8) -> Result<[u8; pg::INFO_LEN
 ///
 /// `program:<slot>` asks the kernel for that program of the calling
 /// instance: `InPlace` over its bytes where the kernel answers an address,
-/// `Program(slot)` where it answers none. The kernel's errno comes back
-/// unchanged: `ENOENT` when the instance has no program in the slot, on
+/// `Program(slot)` where it answers none. The kernel's answer comes back
+/// unchanged: `NOT_FOUND` when the instance has no program in the slot, on
 /// which a module refuses to construct. Any other value is `Fs`, the bytes
 /// to open through the `fs` contract. An empty value, or `program:` with
-/// anything but a slot after it, is `EINVAL`.
+/// anything but a slot after it, is `INVALID`.
 ///
 /// # Safety
 /// `sys` is the kernel's syscall table, as the module was given it.
 pub unsafe fn open<'p>(sys: &SyscallTable, param: &'p [u8]) -> Result<Asset<'p>, i32> {
     if param.is_empty() {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     let slot = match program_slot(param) {
         None => return Ok(Asset::Fs(param)),
-        Some(Err(())) => return Err(errno::EINVAL),
+        Some(Err(())) => return Err(answer::INVALID),
         Some(Ok(slot)) => slot,
     };
     let info = program_info(sys, slot)?;
@@ -132,7 +129,7 @@ pub unsafe fn open<'p>(sys: &SyscallTable, param: &'p [u8]) -> Result<Asset<'p>,
     if addr == 0 {
         return Ok(Asset::Program(slot));
     }
-    let len = u32_at(&info, pg::info::LEN) as usize;
+    let len = le::read_u32(&info, pg::info::LEN) as usize;
     // SAFETY: the kernel answers `[addr, addr + len)` as the program's
     // bytes in the node image, readable by this module and unchanged for
     // as long as the image runs.
@@ -147,12 +144,12 @@ pub unsafe fn open<'p>(sys: &SyscallTable, param: &'p [u8]) -> Result<Asset<'p>,
 /// # Safety
 /// `sys` is the kernel's syscall table, as the module was given it.
 pub unsafe fn size(sys: &SyscallTable, slot: u8) -> Result<u32, i32> {
-    Ok(u32_at(&program_info(sys, slot)?, pg::info::SIZE))
+    Ok(le::read_u32(&program_info(sys, slot)?, pg::info::SIZE))
 }
 
 /// Copy bytes of the program in `slot`, from `offset`, into `out`: how an
 /// [`Asset::Program`] is read. Answers the bytes copied, 0 at the end, or
-/// the kernel's errno.
+/// the kernel's answer.
 ///
 /// # Safety
 /// `sys` is the kernel's syscall table, as the module was given it.

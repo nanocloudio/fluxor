@@ -3,17 +3,17 @@
 // With `custody = token`, labelled P-256 keys asked to persist with uses the
 // token gives, and every unnamed P-256 key, are made and held by the
 // `key_custody` provider; their slots here carry the token's handle. Every
-// token call is resumable (the provider answers `EAGAIN` until it has
+// token call is resumable (the provider answers `RETRY` until it has
 // answered, and the identical repeat collects), and the provider takes one
 // call at a time from this vault, so the vault holds one token job: the
 // caller, op and bytes it serves, the stage it is at and each finished
 // stage's answer. A vault call makes at most one token call; a vault op
-// needing two answers `EAGAIN` between them and, repeated unchanged, replays
+// needing two answers `RETRY` between them and, repeated unchanged, replays
 // the finished stage and makes the next. Another caller's op waits
-// (`EAGAIN`) until the job finishes or is abandoned past the sign-job idle
+// (`RETRY`) until the job finishes or is abandoned past the sign-job idle
 // bound.
 //
-// A provider that is not there (`ENOSYS`, `ENODEV`) is a refusal, never a
+// A provider that is not there (`UNKNOWN_OP`, `NO_DEVICE`) is a refusal, never a
 // cue to make the key in software.
 
 use abi::contracts::key_custody as kc;
@@ -81,14 +81,14 @@ fn job_key(s: &State, op: u32, handle: i32, arg: &[u8], data: &[u8]) -> JobKey {
 
 /// Stage `stage` of the job `jk`: token op `op` on `handle` with `arg`,
 /// whose answer is written back over `arg`. The finished stage's answer,
-/// `EAGAIN` while the token or another job is in the way, or the token's
+/// `RETRY` while the token or another job is in the way, or the token's
 /// refusal.
 fn token_call(s: &mut State, jk: &JobKey, stage: u8, op: u32, handle: i32, arg: &mut [u8]) -> i32 {
     let now = now_ms(s);
     let cc = &mut s.custody_call;
     if cc.active != 0 && cc.key != *jk {
         if now.saturating_sub(cc.touched) < kv::sign::JOB_IDLE_MS {
-            return EAGAIN;
+            return RETRY;
         }
         *cc = CustodyCall::idle();
     }
@@ -100,7 +100,7 @@ fn token_call(s: &mut State, jk: &JobKey, stage: u8, op: u32, handle: i32, arg: 
     cc.touched = now;
     let st = usize::from(stage);
     if st >= STAGES {
-        return EINVAL;
+        return INVALID;
     }
     if stage < cc.stage {
         let n = arg.len().min(ANSWER_MAX);
@@ -108,16 +108,16 @@ fn token_call(s: &mut State, jk: &JobKey, stage: u8, op: u32, handle: i32, arg: 
         return cc.rc[st];
     }
     if stage > cc.stage || cc.issued != 0 {
-        return EAGAIN;
+        return RETRY;
     }
     cc.issued = 1;
     let rc = kcall(s, handle, op, arg, &mut []);
     let rc = match rc {
-        EAGAIN | EBUSY => return EAGAIN,
+        RETRY | BUSY => return RETRY,
         // No provider: refused, and the job is over.
-        ENOSYS | ENODEV => {
+        UNKNOWN_OP | NO_DEVICE => {
             s.custody_call = CustodyCall::idle();
-            return ENODEV;
+            return NO_DEVICE;
         }
         rc => rc,
     };
@@ -155,10 +155,10 @@ fn token_done(s: &mut State, jk: &JobKey) {
     }
 }
 
-/// `e` as the vault op's answer: the job stays for an `EAGAIN`, and is
+/// `e` as the vault op's answer: the job stays for an `RETRY`, and is
 /// over otherwise.
 fn token_settle(s: &mut State, jk: &JobKey, e: i32) -> i32 {
-    if e != EAGAIN {
+    if e != RETRY {
         token_done(s, jk);
     }
     e
@@ -175,7 +175,7 @@ fn token_slot(
     label: &[u8],
 ) -> Result<i32, i32> {
     let Some(i) = alloc_slot(s) else {
-        return Err(ENOMEM);
+        return Err(NO_MEMORY);
     };
     label_slot(s, i, label);
     let flags = FLAG_IN_USE | FLAG_TOKEN | if persisted { FLAG_PERSISTED } else { 0 };
@@ -194,20 +194,20 @@ fn token_generate(
 ) -> i32 {
     let _ = flags;
     if usage == 0 || usage & !kc::USAGE != 0 {
-        return EINVAL;
+        return INVALID;
     }
     if buf.len() < kc::PUB_LEN {
         kv::generate::set_len(arg, kc::PUB_LEN);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let jk = job_key(s, kv::GENERATE, handle, arg, &[]);
     let Some((who, scope)) = caller_scope(s) else {
-        return EINVAL;
+        return INVALID;
     };
     // An unnamed key has no name to come back by: never persisted.
     let mut a = [0u8; kc::generate::ARG_LEN];
     if kc::generate::encode(scope.namespace, usage & !kv::usage::PERSIST, &[], &mut a).is_none() {
-        return EINVAL;
+        return INVALID;
     }
     let th = token_call(s, &jk, 0, kc::GENERATE, -1, &mut a);
     if th < 0 {
@@ -232,11 +232,15 @@ fn token_open(
     opcode: u32,
     arg: &mut [u8],
     buf: &mut [u8],
-    who: Caller,
-    scope: Scope,
-    label: &[u8],
-    usage: u32,
+    req: &LabelOpen<'_>,
 ) -> i32 {
+    let LabelOpen {
+        who,
+        scope,
+        label,
+        usage,
+        ..
+    } = *req;
     let jk = job_key(s, opcode, handle, arg, &[]);
     let mut a = [0u8; kc::find::ARG_LEN];
     a[..4].copy_from_slice(&scope.namespace.to_le_bytes());
@@ -245,12 +249,12 @@ fn token_open(
     let rc = token_call(s, &jk, 0, kc::FIND, -1, &mut a);
     if rc >= 0 {
         let Some(found) = kc::find::parse_found(&a) else {
-            return token_settle(s, &jk, ERROR);
+            return token_settle(s, &jk, FAILED);
         };
         token_done(s, &jk);
         // The mask is checked against the key's sealed uses, never applied.
         if usage & !found.usage != 0 {
-            return EACCES;
+            return DENIED;
         }
         buf[..kc::PUB_LEN].copy_from_slice(&found.public);
         kv::open::set_len(arg, kc::PUB_LEN);
@@ -259,32 +263,26 @@ fn token_open(
             Err(e) => e,
         };
     }
-    if rc != ENOENT {
+    if rc != NOT_FOUND {
         return token_settle(s, &jk, rc);
     }
     if opcode == kv::OPEN {
         token_done(s, &jk);
-        return ENOENT;
+        return NOT_FOUND;
     }
     // A use the token cannot give (WRAP: its key's bytes are nowhere to
     // wrap) keeps the key in software.
     if usage & kv::usage::PERSIST == 0 || usage & !kc::USAGE != 0 {
         token_done(s, &jk);
-        return open_software(
-            s,
-            opcode,
-            arg,
-            buf,
-            who,
-            scope,
-            label,
-            kv::suite::P256,
-            usage,
-        );
+        let req = LabelOpen {
+            suite: kv::suite::P256,
+            ..*req
+        };
+        return open_software(s, opcode, arg, buf, &req);
     }
     let mut g = [0u8; kc::generate::ARG_LEN];
     if kc::generate::encode(scope.namespace, usage, label, &mut g).is_none() {
-        return token_settle(s, &jk, EINVAL);
+        return token_settle(s, &jk, INVALID);
     }
     let th = token_call(s, &jk, 1, kc::GENERATE, -1, &mut g);
     if th < 0 {
@@ -329,7 +327,7 @@ fn token_public_of(s: &mut State, jk: &JobKey, i: usize, out: &mut [u8; 65]) -> 
         return Err(rc);
     }
     if rc as usize != kc::PUB_LEN {
-        return Err(ERROR);
+        return Err(FAILED);
     }
     out.copy_from_slice(&a[..kc::PUB_LEN]);
     Ok(())
@@ -346,20 +344,20 @@ fn token_agree(
 ) -> Result<[u8; 65], i32> {
     let sl = slots(s)[i];
     if !sl.permits(kv::usage::AGREE) || !sl.permits(kv::usage::EXPORT_PUBLIC) {
-        return Err(EACCES);
+        return Err(DENIED);
     }
     let mut public = [0u8; 65];
     token_public_of(s, jk, i, &mut public)?;
     let mut a = [0u8; kc::ecdh::ARG_LEN];
     if kc::ecdh::encode(peer, &mut a).is_none() {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let rc = token_call(s, jk, 1, kc::ECDH, sl.token_handle(), &mut a);
     if rc < 0 {
         return Err(rc);
     }
     if rc as usize != kc::SECRET_LEN {
-        return Err(ERROR);
+        return Err(FAILED);
     }
     shared.copy_from_slice(&a[..32]);
     zeroize(&mut a);
@@ -381,7 +379,7 @@ fn token_destroy_by_label(
     a[4] = label.len() as u8;
     a[5..5 + label.len()].copy_from_slice(label);
     let th = token_call(s, &jk, 0, kc::FIND, -1, &mut a);
-    if th == ENOENT {
+    if th == NOT_FOUND {
         token_done(s, &jk);
         return Ok(false);
     }
@@ -390,7 +388,7 @@ fn token_destroy_by_label(
     }
     let mut d = [kc::destroy::REMOVE];
     let rc = token_call(s, &jk, 1, kc::DESTROY, th, &mut d);
-    if rc < 0 && rc != ENOENT {
+    if rc < 0 && rc != NOT_FOUND {
         return Err(token_settle(s, &jk, rc));
     }
     token_done(s, &jk);
@@ -421,19 +419,19 @@ fn token_sign(
     buf: &mut [u8],
 ) -> i32 {
     if mode != kv::sign_mode::DIGEST || input_len == 0 || input_len > kv::sign::DIGEST_MAX {
-        return EINVAL;
+        return INVALID;
     }
     if input_len > buf.len() {
-        return EINVAL;
+        return INVALID;
     }
     if buf.len() < kc::SIG_LEN {
         kv::sign::set_len(arg, kc::SIG_LEN);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let jk = job_key(s, kv::SIGN, handle, arg, &buf[..input_len]);
     let mut a = [0u8; kc::sign::ARG_LEN];
     if kc::sign::encode(&buf[..input_len], &mut a).is_none() {
-        return EINVAL;
+        return INVALID;
     }
     let th = slots(s)[idx].token_handle();
     let rc = token_call(s, &jk, 0, kc::SIGN, th, &mut a);
@@ -469,18 +467,18 @@ fn token_key_op(
                 },
             };
             let Some(out) = arg.get_mut(..kv::describe::ARG_LEN) else {
-                return EINVAL;
+                return INVALID;
             };
             out.copy_from_slice(&kv::describe::encode(&d));
             kv::describe::ARG_LEN as i32
         }
         kv::PUBLIC => {
             if !sl.permits(kv::usage::EXPORT_PUBLIC) {
-                return EACCES;
+                return DENIED;
             }
             if data.len() < kc::PUB_LEN {
                 kv::public::set_len(arg, kc::PUB_LEN);
-                return ERANGE;
+                return SHORT_BUFFER;
             }
             let jk = job_key(s, opcode, handle, arg, &[]);
             let mut p = [0u8; 65];
@@ -493,22 +491,22 @@ fn token_key_op(
         }
         kv::ECDH => {
             let Some(peer_len) = kv::ecdh::parse(arg) else {
-                return EINVAL;
+                return INVALID;
             };
             if !sl.permits(kv::usage::AGREE) {
-                return EACCES;
+                return DENIED;
             }
             if peer_len == 0 || peer_len > data.len() {
-                return EINVAL;
+                return INVALID;
             }
             if data.len() < 32 {
                 kv::ecdh::set_len(arg, 32);
-                return ERANGE;
+                return SHORT_BUFFER;
             }
             let jk = job_key(s, opcode, handle, arg, &data[..peer_len]);
             let mut a = [0u8; kc::ecdh::ARG_LEN];
             if kc::ecdh::encode(&data[..peer_len], &mut a).is_none() {
-                return EINVAL;
+                return INVALID;
             }
             let rc = token_call(s, &jk, 0, kc::ECDH, sl.token_handle(), &mut a);
             if rc < 0 {
@@ -523,8 +521,8 @@ fn token_key_op(
             let jk = job_key(s, opcode, handle, arg, &[]);
             let mut d = [0u8; kc::destroy::ARG_LEN];
             let rc = token_call(s, &jk, 0, kc::DESTROY, sl.token_handle(), &mut d);
-            if rc == EAGAIN {
-                return EAGAIN;
+            if rc == RETRY {
+                return RETRY;
             }
             token_done(s, &jk);
             // The handle is the caller's no more whatever the token said: a
@@ -535,7 +533,7 @@ fn token_key_op(
         kv::ATTEST_COMPOSITION => token_attest_composition(s, idx, handle, arg, data),
         // A key held where its bytes cannot be read cannot be split, wrapped
         // or used to unwrap.
-        _ => ENOSYS,
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -549,24 +547,24 @@ fn token_attest_composition(
     buf: &mut [u8],
 ) -> i32 {
     let Some(challenge) = kv::attest_composition::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     if arg.len() < kv::attest_composition::ARG_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let sl = slots(s)[idx];
     if !sl.permits(kv::usage::SIGN) {
-        return EACCES;
+        return DENIED;
     }
     let jk = job_key(s, kv::ATTEST_COMPOSITION, handle, arg, &[]);
     let room = buf.len().saturating_sub(kc::SIG_LEN);
     let rec_len = match composition_record(s, &challenge, kv::custody::PROCESS_HW, &mut buf[..room])
     {
         Ok(n) => n,
-        Err(0) => return ENOMEM,
+        Err(0) => return NO_MEMORY,
         Err(need) => {
             kv::attest_composition::set_len(arg, need + kc::SIG_LEN);
-            return ERANGE;
+            return SHORT_BUFFER;
         }
     };
     let mut h = Sha256::new();
@@ -574,7 +572,7 @@ fn token_attest_composition(
     let digest = h.finalize();
     let mut a = [0u8; kc::sign::ARG_LEN];
     if kc::sign::encode(&digest, &mut a).is_none() {
-        return EINVAL;
+        return INVALID;
     }
     let rc = token_call(s, &jk, 0, kc::SIGN, sl.token_handle(), &mut a);
     if rc < 0 {
@@ -609,7 +607,7 @@ fn custody_step(s: &mut State) {
         fingerprint: [0; 32],
     };
     let mut d = [0u8; kc::destroy::ARG_LEN];
-    if token_call(s, &jk, 0, kc::DESTROY, th, &mut d) == EAGAIN {
+    if token_call(s, &jk, 0, kc::DESTROY, th, &mut d) == RETRY {
         return;
     }
     token_done(s, &jk);

@@ -18,6 +18,10 @@ description = "Linux hosted (aarch64 userspace)"
 # The hosted runtime on aarch64 loads `aarch64` modules: the same bytes
 # bare-metal bcm2712 runs, placed by the runtime each module names.
 runtime = "linux"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x10
 module_abi = "aarch64"
 # The platform runs host-provider modules: executables beside the runtime.
 host_providers = true
@@ -27,6 +31,9 @@ rust_target = "aarch64-unknown-linux-gnu"
 cargo_features = ["host-linux"]
 uf2_family_id = "0x00000000"
 module_target = "aarch64-unknown-linux-gnu"
+# The runtime binary this host's graphs run on, built for `rust_target`
+# (`target/<rust_target>/release/<runtime_bin>`).
+runtime_bin = "fluxor-linux"
 
 [gpio]
 max_pin = 0
@@ -43,7 +50,7 @@ dma_channels = 0
 
 # Kernel capacity for the Linux host (arenas, module slots, heap segments,
 # the log ring) lives in `src/kernel/config.rs::profile_process`, selected
-# by `[kernel] process = true` below. It is kernel capacity, not ABI: changing it
+# by `[kernel] profile = "process"` below. It is kernel capacity, not ABI: changing it
 # rebuilds the kernel and moves no ABI epoch.
 
 [memory]
@@ -54,6 +61,10 @@ flash_size = "0x00000000"
 
 [platform.net]
 provider = "host"
+# The module the node network role (`node_net`) names on this host: the net
+# provider a workload's lanes reach, and the module a node graph's `ip` wiring
+# is carried to when a silicon graph runs here.
+module = "linux_net"
 
 # Service facts (D-BOARD-STACK): the host presents OS-backed audio/display
 # sinks; stacks map these facts to driver modules.
@@ -91,15 +102,20 @@ cycles = "system"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 # `fs` is the host filesystem for the node's own modules alone; a workload
 # reaches node storage through the node graph's workload layer (`owner_fs`).
-platform = ["fs", "host_mount", "trust", "workload"]
-workload = ["host_mount", "trust", "workload"]
+# `host_mount` and the volumes' files are the volume provider's
+# (`linux_volume`), a module of the graph.
+platform = ["fs", "trust", "workload"]
+workload = ["trust", "workload"]
 
 [kernel]
+# The kernel capacity profile, by shape: a process of a host operating system
+# (`kernel::config::profile_process`, `cfg(fluxor_profile)`).
+profile = "process"
 # The kernel log facade's compile-time floor. Every level is compiled in on
 # Linux; `FLUXOR_LOG` filters at run time.
 log_level = "trace"
@@ -110,11 +126,9 @@ process = true
 # The kernel takes update images into its code region and rebuilds onto a
 # committed one.
 update_images = true
-# The host-process backend's index ranges: the sandboxes (a workload's host
-# process each) and the interactive terminal sessions its tables are held
-# within. A boot plan past either is refused, naming the pool.
+# The sandbox-index range: the most host-process workloads (a sandbox each)
+# the kernel admits at once. A boot plan past it is refused, naming the pool.
 sandbox_range = 4096
-terminal_session_range = 4096
 # The module state arena: every loaded module's state and heap, and the
 # elastic grants below. A node's control plane seats some 250 MiB and hosts
 # workload subgraphs beside it from the same arena. Never zeroed whole: it is
@@ -133,3 +147,73 @@ elastic_region_kb = 16384
 # kernel takes update images, the plan adds room for two of them (the live
 # one and one being streamed) on top.
 code_region_kb = 16384
+
+# The platform's row of target facts (`tools/src/target_facts.rs`
+# `TargetFacts::for_runtime`), read generically. Hosted on an operating
+# system that runs a time protocol (`[clock] wall` above): its public root
+# store answers `trust = "system"`; the sealing key is one the host can read,
+# so a key vault stays software custody; the ip ceilings are the aarch64 host
+# profile; TCP lives in the host kernel, so a stream anchor owns no transport
+# and no Fluxor driver drains a transmit ring; the host scheduler owns the
+# latency tail.
+[facts]
+trust_system = true
+seal_provenance = "host_readable"
+vault_custody_ceiling = "software"
+net = "host"
+step_budget_us = 1000
+nic_tx_drain = false
+owns_transport = false
+host_scheduler = true
+
+# The descriptor-creating calls of this host, for the hygiene rule over its
+# platform directory (`src/platform/linux/`): each call with the flag that
+# makes its descriptor close-on-exec at creation, or "" where the call cannot
+# take one (its flag-taking sibling is used instead). `syscalls` are the raw
+# system calls (`libc::syscall(libc::SYS_<name>, ..)`) whose names differ
+# from the wrappers; `openat2` is absent, as it takes its flags in an
+# `open_how` the call's text does not show.
+[descriptors]
+calls = [
+    ["socket", "SOCK_CLOEXEC"],
+    ["socketpair", "SOCK_CLOEXEC"],
+    ["accept4", "SOCK_CLOEXEC"],
+    ["accept", ""],
+    ["open", "O_CLOEXEC"],
+    ["open64", "O_CLOEXEC"],
+    ["openat", "O_CLOEXEC"],
+    ["creat", ""],
+    ["pipe", ""],
+    ["pipe2", "O_CLOEXEC"],
+    ["dup", ""],
+    ["dup3", "O_CLOEXEC"],
+    ["posix_openpt", "O_CLOEXEC"],
+    ["epoll_create", ""],
+    ["epoll_create1", "EPOLL_CLOEXEC"],
+    ["eventfd", "EFD_CLOEXEC"],
+    ["timerfd_create", "TFD_CLOEXEC"],
+    ["inotify_init", ""],
+    ["inotify_init1", "IN_CLOEXEC"],
+    ["memfd_create", "MFD_CLOEXEC"],
+    ["signalfd", "SFD_CLOEXEC"],
+]
+syscalls = [
+    ["eventfd2", "EFD_CLOEXEC"],
+    ["signalfd4", "SFD_CLOEXEC"],
+    ["open_tree", "OPEN_TREE_CLOEXEC"],
+    ["fsopen", "FSOPEN_CLOEXEC"],
+    ["fsmount", "FSMOUNT_CLOEXEC"],
+    ["fspick", "FSPICK_CLOEXEC"],
+]
+
+# This host's own mechanism names: the vocabulary rule refuses them in the
+# portable surface, the kernel and the architecture docs (with the neutral
+# mechanism words it holds itself).
+[vocabulary]
+mechanisms = ["netns", "cgroup", "cgroups", "cgroup2", "unshare", "nftables", "nft", "netlink"]
+
+# The surface-traits authority of this host: the module a graph presents its
+# surface through (the presentation lint reads its surface from it: no host
+# chrome region, the app owning its framebuffer).
+[surface]
+authority = "linux_surface_traits"

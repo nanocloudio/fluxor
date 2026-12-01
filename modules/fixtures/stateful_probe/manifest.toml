@@ -1,6 +1,6 @@
 name = "stateful_probe"
 version = "1.0.0"
-hardware_targets = ["bcm2712", "uefi", "linux"]
+hardware_targets = ["bcm2712", "uefi", "process"]
 
 # The smallest stateful workload: on its block source's first block it
 # keeps a magic and an epoch; every start reads the epoch back, adds one,
@@ -10,7 +10,7 @@ hardware_targets = ["bcm2712", "uefi", "linux"]
 # prove the workload's state lived in the volume between them.
 #
 #   [stateful_probe] epoch=<n>
-#   [stateful_probe] FAIL <phase> rc=-<errno>
+#   [stateful_probe] FAIL <phase> rc=-<answer>
 
 [[ports]]
 name = "blocks"

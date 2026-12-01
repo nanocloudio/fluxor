@@ -22,36 +22,38 @@
 // reads `refused(reason)` or `unknown`, never silently nothing.
 //
 // The tables are held and realized by the node's net provider (the `ip`
-// module on metal, the host net provider on Linux). Every op answers
-// `EACCES` to a module not acting with the node's authority; SEGMENTS,
+// module on metal, the host net provider on a process host). Every op answers
+// `DENIED` to a module not acting with the node's authority; SEGMENTS,
 // ROUTES, HOLD, READ and RESYNC_END also need `net_route.table`.
 //
 // Little-endian integers; addresses in network order, family-tagged and 16
 // bytes wide (IPv4 in the first four, the rest zero), so IPv6 needs no format
 // change.
 
+use crate::wire::le;
+
 /// Provider class id (opcode class 0x16xx).
 pub const CLASS: u16 = super::super::super::registry::net_route::ID;
 
 /// Capability bitmap. handle=-1 (or a bound handle); `arg` out is exactly 4
 /// bytes, the `u32` LE [`caps`] word; no `data`. Returns 0. Every provider
-/// implements it; `ENOSYS` from `CAPS` means there is no provider.
+/// implements it; `UNKNOWN_OP` from `CAPS` means there is no provider.
 pub use super::super::super::registry::net_route::CAPS;
 
 /// Replace the segment table, whole and atomically. handle=-1, `data` in =
-/// `[count:u8][segment]×count` ([`segment`]). Returns 0, or `EINVAL`
+/// `[count:u8][segment]×count` ([`segment`]). Returns 0, or `INVALID`
 /// (malformed: a segment 0, a gateway outside its prefix, two segments with
-/// one id or one gateway, trailing bytes), `ENOSPC` (past capacity), `EBUSY`
+/// one id or one gateway, trailing bytes), `NO_SPACE` (past capacity), `BUSY`
 /// (a segment a workload is attached to would go or change its prefix or
-/// gateway, or another module is the writer), `EAGAIN` (the store stayed
+/// gateway, or another module is the writer), `RETRY` (the store stayed
 /// busy; nothing changed), or the platform's error realizing it. On any
 /// error the table is as it was.
 pub use super::super::super::registry::net_route::SEGMENTS;
 
 /// Replace the peer-route table, whole and atomically. handle=-1, `data` in =
-/// `[count:u16][route]×count` ([`peer`]). Returns 0, `EINVAL` (malformed, or
-/// a default route: a prefix of length 0), `ENOSPC` (past capacity), `EBUSY`
-/// (another writer) or `EAGAIN`, as [`SEGMENTS`].
+/// `[count:u16][route]×count` ([`peer`]). Returns 0, `INVALID` (malformed, or
+/// a default route: a prefix of length 0), `NO_SPACE` (past capacity), `BUSY`
+/// (another writer) or `RETRY`, as [`SEGMENTS`].
 ///
 /// A peer route never takes the node's own links: a route whose prefix
 /// overlaps the connected prefix of one of the node's addresses (contains
@@ -65,9 +67,9 @@ pub use super::super::super::registry::net_route::ROUTES;
 
 /// Replace the held-address table, whole. handle=-1, `data` in =
 /// `[count:u16][held]×count` ([`held`]), one entry per address. Realization
-/// is asynchronous: poll `READ`. Returns 0, `EINVAL` (malformed, or an
-/// address twice), `ENOSPC`, `EBUSY` (another writer, or a node whose held
-/// addresses are written to its network stack directly) or `EAGAIN`, as
+/// is asynchronous: poll `READ`. Returns 0, `INVALID` (malformed, or an
+/// address twice), `NO_SPACE`, `BUSY` (another writer, or a node whose held
+/// addresses are written to its network stack directly) or `RETRY`, as
 /// [`SEGMENTS`].
 pub use super::super::super::registry::net_route::HOLD;
 
@@ -75,17 +77,17 @@ pub use super::super::super::registry::net_route::HOLD;
 /// `[state_generation:u64]` then one [`entry`] per segment, route and held
 /// address, in table order. The generation advances whenever a table or an
 /// entry's state changes, so a caller polls it. Returns the byte count
-/// written; `ERANGE` when the entries do not fit (the generation is still
-/// written, so a buffer of exactly 8 bytes is a cheap poll); `EINVAL` under 8
-/// bytes; `EAGAIN` when a concurrent writer kept the state from being read
+/// written; `SHORT_BUFFER` when the entries do not fit (the generation is still
+/// written, so a buffer of exactly 8 bytes is a cheap poll); `INVALID` under 8
+/// bytes; `RETRY` when a concurrent writer kept the state from being read
 /// consistently (the caller keeps its previous copy).
 pub use super::super::super::registry::net_route::READ;
 
 /// The writer has pushed everything it holds — segments, peer routes, held
 /// addresses, the node's policy tables and its workloads' addresses — after
 /// the provider started again. handle=-1, no `arg`, no `data`. Returns 0, or
-/// `EACCES` to a module not acting with the node's authority. A provider that
-/// kept host state from an earlier start (the Linux host provider: links,
+/// `DENIED` to a module not acting with the node's authority. A provider that
+/// kept host state from an earlier start (a process host's provider: links,
 /// addresses, routes and rule tables outlive its process) holds that state
 /// until this call, then removes whatever was not pushed again; a provider
 /// that keeps nothing across a start (`ip`) answers 0 and does nothing. A
@@ -360,25 +362,6 @@ fn byte(b: &[u8], at: usize) -> Option<u8> {
     b.get(at).copied()
 }
 
-fn u16_le(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([byte(b, at)?, byte(b, at + 1)?]))
-}
-
-fn u32_le(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes([
-        byte(b, at)?,
-        byte(b, at + 1)?,
-        byte(b, at + 2)?,
-        byte(b, at + 3)?,
-    ]))
-}
-
-fn u64_le(b: &[u8], at: usize) -> Option<u64> {
-    let lo = u32_le(b, at)? as u64;
-    let hi = u32_le(b, at + 4)? as u64;
-    Some(lo | (hi << 32))
-}
-
 fn addr16(b: &[u8], at: usize) -> Option<[u8; ADDR_LEN]> {
     let mut a = [0u8; ADDR_LEN];
     for (i, d) in a.iter_mut().enumerate() {
@@ -441,7 +424,7 @@ fn addr_ok(family: u8, a: &[u8; ADDR_LEN]) -> bool {
 /// malformed or runs past the end. A segment with more cluster prefixes than
 /// [`MAX_CLUSTER_PREFIXES`] is malformed.
 pub fn segment_at(b: &[u8], at: usize) -> Option<(Segment, usize)> {
-    let id = u16_le(b, at)?;
+    let id = le::u16_at(b, at)?;
     let family = byte(b, at + 2)?;
     let prefix_len = byte(b, at + 3)?;
     let prefix = Prefix {
@@ -450,7 +433,7 @@ pub fn segment_at(b: &[u8], at: usize) -> Option<(Segment, usize)> {
         addr: addr16(b, at + 4)?,
     };
     let gateway = addr16(b, at + 20)?;
-    let mtu = u16_le(b, at + 36)?;
+    let mtu = le::u16_at(b, at + 36)?;
     let egress = byte(b, at + 38)?;
     let n = byte(b, at + 39)? as usize;
     if id == 0
@@ -566,9 +549,9 @@ pub fn entry_at(b: &[u8], at: usize) -> Option<EntryState> {
         state: byte(b, at + 1)?,
         reason: byte(b, at + 2)?,
         cutoff_kind: byte(b, at + 3)?,
-        index: u16_le(b, at + 4)?,
-        install_gen: u32_le(b, at + 8)?,
-        cutoff: u64_le(b, at + 16)?,
+        index: le::u16_at(b, at + 4)?,
+        install_gen: le::u32_at(b, at + 8)?,
+        cutoff: le::u64_at(b, at + 16)?,
     };
     if !(entry::KIND_SEGMENT..=entry::KIND_HELD).contains(&e.kind)
         || e.state > state::UNKNOWN
@@ -595,5 +578,5 @@ pub fn write_entry(out: &mut [u8], at: usize, e: &EntryState) -> Option<usize> {
 
 /// The leading u64 of a READ buffer.
 pub fn generation(b: &[u8]) -> Option<u64> {
-    u64_le(b, 0)
+    le::u64_at(b, 0)
 }

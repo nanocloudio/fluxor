@@ -129,10 +129,10 @@ fn release_subs_of(s: &mut State, owner: &[u8; 8]) {
 /// and ring it at once when a ring is owed.
 fn ns_bind_doorbell(s: &mut State, handle: i32, a: &[u8]) -> i32 {
     let Some((d, _)) = doorbell::parse_bind(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(i) = callers_sub(s, handle) else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     let sub = sub_mut(s, i);
     sub.doorbell = d as i32;
@@ -155,12 +155,12 @@ fn namespace_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut
     // A guarded store is reached through `storage.object` under a grant;
     // this surface cannot carry one, so it answers nothing a scope hides.
     if s.guarded() {
-        return EACCES;
+        return DENIED;
     }
     match opcode {
         ns_op::LIST => {
             let Some(req) = ns_op::list::parse_request(a) else {
-                return EINVAL;
+                return INVALID;
             };
             let after = match list_cursor(req.cursor, req.prefix) {
                 Ok(after) => after,
@@ -182,7 +182,7 @@ fn namespace_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut
                     continue;
                 }
                 if key.len() > STORAGE_KEY_MAX {
-                    return EOVERFLOW;
+                    return OVERFLOW;
                 }
                 if !page.push(key, ns_op::KIND_OBJECT) {
                     more = true;
@@ -192,26 +192,26 @@ fn namespace_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut
             }
             let cursor: &[u8] = match last {
                 Some(slot) if more => key_of(s, slot),
-                None if more => return ENOMEM,
+                None if more => return NO_MEMORY,
                 _ => &[],
             };
             let Some(n) = page.finish(cursor) else {
-                return ENOMEM;
+                return NO_MEMORY;
             };
             write_fence(view_fence(s), a);
             n as i32
         }
         ns_op::SUBSCRIBE => {
             let Some(req) = ns_op::subscribe::parse(a) else {
-                return EINVAL;
+                return INVALID;
             };
             // Keys are UTF-8: a prefix that is not could match nothing.
             if req.prefix.len() > STORAGE_KEY_MAX || !utf8_valid(req.prefix) {
-                return EINVAL;
+                return INVALID;
             }
             let owner = caller_owner(s);
             let Some(i) = take_sub(s) else {
-                return ENOMEM;
+                return NO_MEMORY;
             };
             let sub = sub_mut(s, i);
             sub.in_use = 1;
@@ -227,15 +227,15 @@ fn namespace_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut
             // answers inside the call and never rings one later. It is the
             // caller's own or none.
             if handle >= 0 && callers_sub(s, handle).is_none() {
-                return EBADF;
+                return BAD_HANDLE;
             }
             let Some(req) = ns_op::changes::parse_request(a) else {
-                return EINVAL;
+                return INVALID;
             };
             let mut prefix = [0u8; STORAGE_KEY_MAX];
             let mut token = [0u8; RELIST_TOKEN_HEAD + STORAGE_KEY_MAX];
             if req.prefix.len() > prefix.len() || req.token.len() > token.len() {
-                return EINVAL;
+                return INVALID;
             }
             let (pl, tl) = (req.prefix.len(), req.token.len());
             prefix[..pl].copy_from_slice(req.prefix);
@@ -246,7 +246,7 @@ fn namespace_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut
             }
             n
         }
-        ns_op::LOOKUP | ns_op::STAT => ENOSYS,
-        _ => ENOSYS,
+        ns_op::LOOKUP | ns_op::STAT => UNKNOWN_OP,
+        _ => UNKNOWN_OP,
     }
 }

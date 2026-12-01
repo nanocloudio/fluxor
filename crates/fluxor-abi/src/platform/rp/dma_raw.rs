@@ -9,8 +9,8 @@
 //     `channel::ALLOC` returns. The caller polls BUSY itself. Suited to
 //     driver-controlled transfers (`spi_pl022`, `pio_rp` CMD transfers).
 //
-//   fd::*       — PLATFORM_DMA_FD contract
-//     Async DMA fd with ping-pong queuing. Handle = tagged DMA fd. The
+//   handle::*       — PLATFORM_DMA_HANDLE contract
+//     Async DMA handle with ping-pong queuing. Handle = tagged DMA handle. The
 //     kernel manages two underlying channels and exposes poll/queue
 //     semantics for zero-gap chaining, or runs a scan list (`list_start`)
 //     whose timing depends on no software. Suited to streaming workloads
@@ -22,7 +22,7 @@
 // holds a raw claim on (`raw_claim::CLAIM`); a TX DREQ moves memory to the
 // FIFO, an RX DREQ moves the FIFO to memory. The memory side is a span the
 // caller lent on the transfer's own handle (`lend::OPEN` with the channel or
-// fd handle as the session; in for a TX DREQ, out for RX), named by the
+// DMA handle as the session; in for a TX DREQ, out for RX), named by the
 // lend's cookie and an offset into it. The kernel checks that every unit the
 // transfer touches lies inside the lend.
 //
@@ -30,9 +30,9 @@
 //   [[resources]]
 //   requires_contract = "platform_dma"       # channel family
 //   [[resources]]
-//   requires_contract = "platform_dma_fd"    # fd family
+//   requires_contract = "platform_dma_handle"    # handle family
 
-/// The transfer argument of `channel::START` and `fd::START`:
+/// The transfer argument of `channel::START` and `handle::START`:
 /// `[lend u32][offset u32][count u32][dreq u8][flags u8]`.
 pub mod start {
     /// `u32` LE — the cookie of the caller's lend on this handle.
@@ -60,8 +60,8 @@ pub mod start {
     }
 }
 
-/// The argument of `fd::QUEUE` and `fd::RESTART`: `[lend u32][offset u32]
-/// [count u32]` — the next memory span for an fd whose `START` moved memory
+/// The argument of `handle::QUEUE` and `handle::RESTART`: `[lend u32][offset u32]
+/// [count u32]` — the next memory span for a handle whose `START` moved memory
 /// to a FIFO.
 pub mod reload {
     /// Total length, in bytes.
@@ -77,17 +77,17 @@ pub mod reload {
     }
 }
 
-/// The argument of `fd::LIST_START`: `[lend u32][entries u16][dreq u8]
+/// The argument of `handle::LIST_START`: `[lend u32][entries u16][dreq u8]
 /// [flags u8][fill u32][count u32]`.
 ///
 /// A scan list is a cyclic sequence of `entries` transfers to one FIFO,
-/// each exactly `count` units: a span of the fd's lend when the entry is
+/// each exactly `count` units: a span of the handle's lend when the entry is
 /// armed, the fill value otherwise. The list starts with every entry fill
-/// and runs until the fd is freed; an armed entry is sent once and returns
+/// and runs until the handle is freed; an armed entry is sent once and returns
 /// to fill. Every entry moves the same number of units whatever its state,
 /// so the FIFO's consumer never loses alignment with the data.
 pub mod list_start {
-    /// `u32` LE — the cookie of the caller's lend on this fd.
+    /// `u32` LE — the cookie of the caller's lend on this handle.
     pub const LEND: usize = 0;
     /// `u16` LE — entries in the list, at least 2.
     pub const ENTRIES: usize = 4;
@@ -159,7 +159,7 @@ pub mod list_start {
     }
 }
 
-/// The argument of `fd::LIST_ARM`: `[entry u16][0 u16][offset u32]` —
+/// The argument of `handle::LIST_ARM`: `[entry u16][0 u16][offset u32]` —
 /// entry `entry` sends the list's `count` units from `offset` in the lend
 /// the next time the scan reaches it.
 pub mod list_arm {
@@ -191,7 +191,7 @@ pub mod list_arm {
     }
 }
 
-/// The answer of `fd::LIST_STATUS`: `[position u32][underruns u32]`, both
+/// The answer of `handle::LIST_STATUS`: `[position u32][underruns u32]`, both
 /// wrapping counts since `LIST_START`.
 ///
 /// The kernel counts from where the scan stands in the list each time it
@@ -261,48 +261,48 @@ pub mod channel {
     pub use super::super::super::super::registry::platform_dma::ABORT;
 }
 
-pub mod fd {
-    //! PLATFORM_DMA_FD contract opcodes. Handle = a DMA fd.
+pub mod handle {
+    //! PLATFORM_DMA_HANDLE contract opcodes. Handle = a DMA handle.
 
-    /// Create a DMA fd: allocates two underlying channels, returns its
-    /// handle. Issued via `provider_open(PLATFORM_DMA_FD, fd::CREATE,
+    /// Create a DMA handle: allocates two underlying channels, returns its
+    /// handle. Issued via `provider_open(PLATFORM_DMA_HANDLE, handle::CREATE,
     /// null, 0)`.
-    pub use super::super::super::super::registry::platform_dma_fd::CREATE;
+    pub use super::super::super::super::registry::platform_dma_handle::CREATE;
 
-    /// Start a transfer on the fd (full configuration). `handle = fd`,
-    /// arg = [`super::start`] against a lend on `fd`.
-    pub use super::super::super::super::registry::platform_dma_fd::START;
+    /// Start a transfer on the handle (full configuration). `handle` = the DMA handle,
+    /// arg = [`super::start`] against a lend on `handle`.
+    pub use super::super::super::super::registry::platform_dma_handle::START;
 
     /// Re-trigger the active channel from a new memory span, keeping the
-    /// FIFO, DREQ and flags of `START` (memory-to-FIFO fds only).
-    /// `handle = fd`, arg = [`super::reload`].
-    pub use super::super::super::super::registry::platform_dma_fd::RESTART;
+    /// FIFO, DREQ and flags of `START` (memory-to-FIFO handles only).
+    /// `handle` = the DMA handle, arg = [`super::reload`].
+    pub use super::super::super::super::registry::platform_dma_handle::RESTART;
 
-    /// Free the fd: frees both channels, releases the slot. `handle = fd`,
+    /// Free the handle: frees both channels, releases the slot. `handle` = the DMA handle,
     /// no arg.
-    pub use super::super::super::super::registry::platform_dma_fd::FREE;
+    pub use super::super::super::super::registry::platform_dma_handle::FREE;
 
     /// Queue the next transfer (ping-pong): configures the inactive channel
     /// and chains the active one to it for zero-gap hand-off
-    /// (memory-to-FIFO fds only). `handle = fd`, arg = [`super::reload`].
-    pub use super::super::super::super::registry::platform_dma_fd::QUEUE;
+    /// (memory-to-FIFO handles only). `handle` = the DMA handle, arg = [`super::reload`].
+    pub use super::super::super::super::registry::platform_dma_handle::QUEUE;
 
-    /// Start a scan list on the fd, every entry fill. `handle = fd`, arg =
-    /// [`super::list_start`] against a lend on `fd`. `EBUSY` while a
-    /// `START` transfer runs on the fd; `EINVAL` if `count` units exceed
-    /// the lend or the list has fewer than two entries; `ENOMEM` when the
+    /// Start a scan list on the handle, every entry fill. `handle` = the DMA handle, arg =
+    /// [`super::list_start`] against a lend on `handle`. `BUSY` while a
+    /// `START` transfer runs on the handle; `INVALID` if `count` units exceed
+    /// the lend or the list has fewer than two entries; `NO_MEMORY` when the
     /// kernel has no room for the list. While a list runs, `START`,
-    /// `RESTART` and `QUEUE` answer `EBUSY`, `FREE` stops it, and the fd
+    /// `RESTART` and `QUEUE` answer `BUSY`, `FREE` stops it, and the handle
     /// polls readable when entries have been sent since the last
     /// `LIST_STATUS`.
-    pub use super::super::super::super::registry::platform_dma_fd::LIST_START;
+    pub use super::super::super::super::registry::platform_dma_handle::LIST_START;
 
-    /// Arm one entry. `handle = fd`, arg = [`super::list_arm`]. `EINVAL`
-    /// past the lend or the list; `EBUSY` if the entry is armed, being
+    /// Arm one entry. `handle` = the DMA handle, arg = [`super::list_arm`]. `INVALID`
+    /// past the lend or the list; `BUSY` if the entry is armed, being
     /// sent, or the next to be sent.
-    pub use super::super::super::super::registry::platform_dma_fd::LIST_ARM;
+    pub use super::super::super::super::registry::platform_dma_handle::LIST_ARM;
 
-    /// How far the scan has run. `handle = fd`, arg out =
+    /// How far the scan has run. `handle` = the DMA handle, arg out =
     /// [`super::list_status`].
-    pub use super::super::super::super::registry::platform_dma_fd::LIST_STATUS;
+    pub use super::super::super::super::registry::platform_dma_handle::LIST_STATUS;
 }

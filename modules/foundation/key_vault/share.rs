@@ -11,6 +11,7 @@
 pub mod key_share {
     use super::{derive_key, p256, zeroize, Sha256};
     use abi::contracts::key_vault::share as env;
+    use abi::wire::le;
     use fluxor_abi as abi;
 
     /// Multiply in GF(2^8), constant time.
@@ -202,18 +203,13 @@ pub mod key_share {
             let mut policy = [0u8; 32];
             policy.copy_from_slice(&b[g::POLICY..g::POLICY + 32]);
             Self {
-                aead: u16::from_le_bytes([b[g::AEAD], b[g::AEAD + 1]]),
+                aead: le::read_u16(b, g::AEAD),
                 purpose: b[g::PURPOSE],
                 set_id,
                 resource,
-                epoch: u32::from_le_bytes([
-                    b[g::EPOCH],
-                    b[g::EPOCH + 1],
-                    b[g::EPOCH + 2],
-                    b[g::EPOCH + 3],
-                ]),
-                fence: field_u64(b, g::FENCE),
-                expiry_ms: field_u64(b, g::EXPIRY),
+                epoch: le::read_u32(b, g::EPOCH),
+                fence: le::read_u64(b, g::FENCE),
+                expiry_ms: le::read_u64(b, g::EXPIRY),
                 policy,
             }
         }
@@ -313,7 +309,7 @@ pub mod key_share {
 
     /// The envelope's AEAD suite id.
     pub fn aead_of(envelope: &[u8]) -> u16 {
-        u16::from_le_bytes([envelope[env::AEAD], envelope[env::AEAD + 1]])
+        le::read_u16(envelope, env::AEAD)
     }
 
     /// Whether `envelope` has the shape of a v1 P-256 envelope this vault can
@@ -321,9 +317,8 @@ pub mod key_share {
     pub fn well_formed(envelope: &[u8]) -> bool {
         envelope.len() == env::P256_LEN
             && envelope[..4] == env::MAGIC
-            && u16::from_le_bytes([envelope[env::KEM], envelope[env::KEM + 1]]) == env::kem::P256
-            && u16::from_le_bytes([envelope[env::ENC_LEN], envelope[env::ENC_LEN + 1]]) as usize
-                == env::P256_PUB_LEN
+            && le::read_u16(envelope, env::KEM) == env::kem::P256
+            && le::read_u16(envelope, env::ENC_LEN) as usize == env::P256_PUB_LEN
             && aead_supported(aead_of(envelope))
             && envelope[env::THRESHOLD] == env::THRESHOLD_V1
             && envelope[env::COUNT] == env::COUNT_V1
@@ -332,13 +327,6 @@ pub mod key_share {
                 envelope[env::PURPOSE],
                 env::purpose::ATTACHMENT | env::purpose::RECOVERY
             )
-    }
-
-    /// Read a little-endian `u64` field.
-    pub fn field_u64(envelope: &[u8], off: usize) -> u64 {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&envelope[off..off + 8]);
-        u64::from_le_bytes(b)
     }
 }
 
@@ -406,27 +394,27 @@ fn consume(s: &mut State, id: &[u8]) {
 fn share_split(s: &mut State, i: usize, arg: &[u8], out: &mut [u8]) -> i32 {
     use kv::share::{self as sh, split as a};
     if arg.len() < a::ARG_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let sl = slots(s)[i];
     if !splittable(sl.suite) || sl.key_len != 32 {
-        return EINVAL;
+        return INVALID;
     }
     if !sl.permits(kv::usage::WRAP) {
-        return EACCES;
+        return DENIED;
     }
     let grant = key_share::Grant::read(&arg[..sh::grant::LEN]);
     if !grant.valid() {
-        return EINVAL;
+        return INVALID;
     }
     if out.len() < a::OUT_LEN {
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let out = &mut out[..a::OUT_LEN];
     let recipients = &arg[a::RECIPIENTS..a::ARG_LEN];
     let mut coeff = [0u8; 32];
     if !random(s, &mut coeff) {
-        return ERROR;
+        return FAILED;
     }
     let mut secret = [0u8; 32];
     secret.copy_from_slice(&sl.data[..32]);
@@ -452,7 +440,7 @@ fn share_split(s: &mut State, i: usize, arg: &[u8], out: &mut [u8]) -> i32 {
             _ => false,
         };
         if !sealed {
-            rc = EINVAL;
+            rc = INVALID;
             break;
         }
         out[k * sh::P256_LEN..(k + 1) * sh::P256_LEN].copy_from_slice(&envelope);
@@ -472,7 +460,7 @@ fn share_split(s: &mut State, i: usize, arg: &[u8], out: &mut [u8]) -> i32 {
 /// refused: an unchecked grant is not one.
 fn unexpired(s: &State, envelope: &[u8]) -> Result<(), i32> {
     use abi::kernel_abi::trusted_time as tt;
-    let expiry = key_share::field_u64(envelope, kv::share::EXPIRY);
+    let expiry = le::read_u64(envelope, kv::share::EXPIRY);
     if expiry == 0 {
         return Ok(());
     }
@@ -481,10 +469,10 @@ fn unexpired(s: &State, envelope: &[u8]) -> Result<(), i32> {
     let class = trusted[tt::OFF_SOURCE_CLASS];
     let synced = trusted[tt::OFF_FLAGS] & tt::flags::SYNCHRONIZED != 0;
     if now == 0 || (class >= tt::source::NETWORK_SYNC && !synced) {
-        return Err(EACCES);
+        return Err(DENIED);
     }
     if now >= expiry {
-        Err(EACCES)
+        Err(DENIED)
     } else {
         Ok(())
     }
@@ -508,14 +496,14 @@ fn agree(
     #[cfg(target_arch = "arm")]
     let _ = jk;
     if sl.suite != kv::suite::P256 || sl.key_len != 32 {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     if !sl.permits(kv::usage::AGREE) || !sl.permits(kv::usage::EXPORT_PUBLIC) {
-        return Err(EACCES);
+        return Err(DENIED);
     }
     let mut public = [0u8; 65];
     if !write_public(s, opener, &mut public) {
-        return Err(ERROR);
+        return Err(FAILED);
     }
     let mut priv_key = [0u8; 32];
     priv_key.copy_from_slice(&sl.data[..32]);
@@ -527,7 +515,7 @@ fn agree(
             zeroize(&mut x);
             Ok(public)
         }
-        None => Err(EINVAL),
+        None => Err(INVALID),
     }
 }
 
@@ -540,7 +528,7 @@ fn open_share(
     y: &mut [u8; 32],
 ) -> Result<u8, i32> {
     if !key_share::well_formed(envelope) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let mut shared = [0u8; 32];
     let public = agree(
@@ -553,8 +541,8 @@ fn open_share(
     let opened = key_share::open(envelope, &shared, &public, y);
     zeroize(&mut shared);
     opened.map_err(|e| match e {
-        key_share::OpenError::NotRecipient => EACCES,
-        key_share::OpenError::Malformed => EINVAL,
+        key_share::OpenError::NotRecipient => DENIED,
+        key_share::OpenError::Malformed => INVALID,
     })
 }
 
@@ -563,7 +551,7 @@ fn open_share(
 fn share_rewrap(s: &mut State, opener: i32, args: &[u8], data: &mut [u8]) -> i32 {
     use kv::share::{self as sh, rewrap as a};
     if args.len() < a::ARG_LEN || data.len() < sh::P256_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let jk = job_key(s, kv::SHARE_REWRAP, opener, args, data);
     let o = match resolve(s, opener) {
@@ -572,7 +560,7 @@ fn share_rewrap(s: &mut State, opener: i32, args: &[u8], data: &mut [u8]) -> i32
     };
     let grant = key_share::Grant::read(&args[..sh::grant::LEN]);
     if !grant.valid() {
-        return EINVAL;
+        return INVALID;
     }
     let mut envelope = [0u8; sh::P256_LEN];
     envelope.copy_from_slice(&data[..sh::P256_LEN]);
@@ -597,7 +585,7 @@ fn share_rewrap(s: &mut State, opener: i32, args: &[u8], data: &mut [u8]) -> i32
     };
     zeroize(&mut y);
     if !sealed {
-        return EINVAL;
+        return INVALID;
     }
     data[..sh::P256_LEN].copy_from_slice(&out);
     sh::P256_LEN as i32
@@ -668,7 +656,7 @@ fn share_owner_released(s: &mut State) {
 fn share_combine(s: &mut State, opener: i32, args: &[u8], env: &[u8]) -> i32 {
     let jk = job_key(s, kv::SHARE_COMBINE, opener, args, env);
     let Some(who) = caller(s) else {
-        return EINVAL;
+        return INVALID;
     };
     share_owner_released(s);
     let mine = s
@@ -676,12 +664,12 @@ fn share_combine(s: &mut State, opener: i32, args: &[u8], env: &[u8]) -> i32 {
         .iter()
         .position(|h| h.used != 0 && h.owner == who.occupancy);
     let rc = combine_step(s, &jk, opener, args, env, who, mine);
-    if rc == EAGAIN {
+    if rc == RETRY {
         return rc;
     }
     token_done(s, &jk);
     // A refusal drops the share held; a reconstruction spends it.
-    if rc != EINPROGRESS {
+    if rc != IN_PROGRESS {
         if let Some(m) = mine {
             s.held[m].clear();
         }
@@ -689,7 +677,7 @@ fn share_combine(s: &mut State, opener: i32, args: &[u8], env: &[u8]) -> i32 {
     rc
 }
 
-/// One `SHARE_COMBINE` call: hold the first share (`EINPROGRESS`), or
+/// One `SHARE_COMBINE` call: hold the first share (`IN_PROGRESS`), or
 /// reconstruct from the share held and this one.
 fn combine_step(
     s: &mut State,
@@ -702,7 +690,7 @@ fn combine_step(
 ) -> i32 {
     use kv::share::{self as sh, combine as a};
     if args.len() < a::ARG_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let suite = u16::from_le_bytes([args[a::TARGET_SUITE], args[a::TARGET_SUITE + 1]]);
     let usage = u32::from_le_bytes([
@@ -712,21 +700,21 @@ fn combine_step(
         args[a::TARGET_USAGE + 3],
     ]);
     if !session_key_admissible(suite, usage) {
-        return EINVAL;
+        return INVALID;
     }
     if !key_share::well_formed(env) {
-        return EINVAL;
+        return INVALID;
     }
     if env[sh::RESOURCE..sh::RESOURCE + 16] != args[a::RESOURCE..a::RESOURCE + 16]
         || env[sh::EPOCH..sh::EPOCH + 4] != args[a::EPOCH..a::EPOCH + 4]
     {
-        return EACCES;
+        return DENIED;
     }
     if let Err(e) = unexpired(s, env) {
         return e;
     }
     if consumed(s, &env[sh::ANTI_REPLAY..sh::ANTI_REPLAY + 16]) {
-        return EACCES;
+        return DENIED;
     }
     let pairs = mine.map(|m| {
         let h = &s.held[m];
@@ -738,7 +726,7 @@ fn combine_step(
             && h.usage == usage
     });
     if pairs == Some(true) && s.held[mine.unwrap_or(0)].index == env[sh::INDEX] {
-        return EINVAL;
+        return INVALID;
     }
     let o = match resolve(s, opener) {
         Ok(i) => i,
@@ -754,7 +742,7 @@ fn combine_step(
         // replacing whatever this caller held.
         let Some(k) = mine.or_else(|| s.held.iter().position(|h| h.used == 0)) else {
             zeroize(&mut y);
-            return ENOMEM;
+            return NO_MEMORY;
         };
         let h = &mut s.held[k];
         h.clear();
@@ -772,19 +760,19 @@ fn combine_step(
         h.index = index;
         h.y = y;
         zeroize(&mut y);
-        return EINPROGRESS;
+        return IN_PROGRESS;
     };
     let first = s.held[m];
     if consumed(s, &first.anti_replay) {
         zeroize(&mut y);
-        return EACCES;
+        return DENIED;
     }
     let mut key = [0u8; 32];
     let combined = key_share::combine(first.index, &first.y, index, &y, &mut key);
     zeroize(&mut y);
     if combined.is_none() {
         zeroize(&mut key);
-        return EINVAL;
+        return INVALID;
     }
     let handle = import_session_key(s, suite, usage, &key);
     zeroize(&mut key);
@@ -798,13 +786,13 @@ fn combine_step(
 /// Import `key` as a never-persisted key of the caller's.
 fn import_session_key(s: &mut State, suite: u16, usage: u32, key: &[u8; 32]) -> i32 {
     if !session_key_admissible(suite, usage) {
-        return EINVAL;
+        return INVALID;
     }
     let Some((c, scope)) = caller_scope(s) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(idx) = alloc_slot(s) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     fill_slot(s, idx, suite, usage, key, FLAG_IN_USE);
     mint(s, idx, c, scope)

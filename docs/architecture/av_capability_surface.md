@@ -14,17 +14,17 @@ This document is the AV peer of `protocol_surfaces.md` (net) and
 
 ## 1. Canonical surface family
 
-Source: `contracts/src/lib.rs` (`CONTENT_TYPES`).
+Source: `crates/fluxor-contracts/src/lib.rs` (`CONTENT_TYPES`).
 
 AV pipelines move data on channels typed by `content_type`:
 
 | Surface         | Carries                             | Typical producers / consumers                             |
 |-----------------|-------------------------------------|-----------------------------------------------------------|
-| `AudioSample`   | Decoded audio samples               | tone/sample sources, mixers; `i2s_pio`, `linux_audio`, `wasm_browser_audio` (sinks) |
+| `AudioSample`   | Decoded audio samples               | tone/sample sources, mixers; `i2s_pio`, the host's audio provider, `wasm_browser_audio` (sinks) |
 | `AudioEncoded`  | Encoded audio access units          | re-encode, RTP / VoIP, storage paths                      |
 | `VideoEncoded`  | Encoded video access units          | hardware decode, transcoders, broadcast packagers         |
 | `VideoDraw`     | Retained / replayable draw lists    | UI / layout, dashboards, remote-desktop UI (sources); `st7701s`, `draw_raster` (consumers) |
-| `VideoRaster`   | Raw pixel frames / regions          | image codecs, `draw_raster`, `wasm_browser_display_capture` (sources); `linux_display`, `wasm_browser_canvas` (sinks); `st7701s` and `draw_raster` (surfaces a draw list places) |
+| `VideoRaster`   | Raw pixel frames / regions          | image codecs, `draw_raster`, `wasm_browser_display_capture` (sources); the host's display window, `wasm_browser_canvas` (sinks); `st7701s` and `draw_raster` (surfaces a draw list places) |
 | `VideoScanout`  | Present-ready frames to a paced sink| compositor → HDMI / DSI sink, page-flip, vsync handoff    |
 | `MediaMuxed`    | Deliberate AV / timing / container  | recording, broadcast packaging, MP4 / TS streams          |
 
@@ -224,7 +224,7 @@ build-time check on top of it.
 | `wasm_browser_image_codec` | producer | one whole-surface region a decoded picture |
 | `wasm_browser_display_capture` | producer | one whole-surface region a captured frame |
 | `wasm_browser_canvas` | consumer | both kinds, RGB565 and RGBA8, up to its `width` x `height` |
-| `linux_display` | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096; file mode writes one PPM a presented frame |
+| the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096; file mode writes one PPM a presented frame |
 | `draw_raster` (`surface0`, `surface1`) | consumer | both kinds, held whole for `SURFACE` records |
 | `st7701s` (`surface0`) | consumer | both kinds, RGB565 and RGBA8, held whole up to `surface_bytes` for `SURFACE` records; shown scaled to the panel when `draw` is not wired. On an RP target the edge states its rate class (`rate: transaction`) |
 
@@ -232,7 +232,7 @@ build-time check on top of it.
 
 Wiring edges that mismatch surfaces fail the build with a content-type
 mismatch error from `tools/src/config/manifest.rs::validate_wiring_types`.
-The surface-ID table is `CONTENT_TYPES` in `contracts/src/lib.rs`, a
+The surface-ID table is `CONTENT_TYPES` in `crates/fluxor-contracts/src/lib.rs`, a
 positional table whose IDs become the on-wire `content_type` byte; it
 is re-exported through `tools/src/manifest.rs` so manifest parsing and
 decoded-config rendering share one table.
@@ -241,7 +241,7 @@ decoded-config rendering share one table.
 
 ## 2. Capability declarations
 
-Source: `contracts/src/vocabulary.rs` (`CAPABILITY_NAMES`), enforced at
+Source: `crates/fluxor-contracts/src/vocabulary.rs` (`CAPABILITY_NAMES`), enforced at
 manifest parse time in `tools/src/manifest.rs`.
 
 Modules declare AV-side capabilities via the manifest top-level field:
@@ -415,7 +415,7 @@ Four AV roles sit above the surface family:
 - **Clock authority** — owns the group timeline; audio sinks realise
   this role by exposing `StreamTime`
   (`crates/fluxor-abi/src/contracts/stream_clock.rs`). Examples: `i2s_pio`
-  (rp2350), `linux_audio` in `playback` mode, `wasm_browser_audio`
+  (rp2350), the host's audio provider in `playback` mode, `wasm_browser_audio`
   (browser AudioWorklet sink).
 - **Presentation anchor** — owns the stable attachment to a sink or sink
   group. Stays up while backend workers move.

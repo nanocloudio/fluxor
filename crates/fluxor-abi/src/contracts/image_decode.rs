@@ -13,7 +13,7 @@
 //
 // One decode is one job: `DECODE` opens it and mints its handle, `RECV`
 // drains the pixels, `CLOSE` releases it. The decode runs behind the call:
-// `RECV` answers `EAGAIN` until the pixels exist.
+// `RECV` answers `RETRY` until the pixels exist.
 //
 // A consumer that names its decoder reaches it through a handle bound to it
 // (`kernel_abi::bind`, `NAME`); `DECODE` takes that bound handle in place of
@@ -39,19 +39,19 @@ pub const CLASS: u16 = super::super::registry::image_decode::ID;
 /// ```
 ///
 /// The image is scaled to exactly `width` x `height` (its aspect is not
-/// kept). Returns the job handle, `EINVAL` for a malformed record, `ENOTSUP`
-/// for a format the provider does not produce, `ENOMEM` when it holds no
-/// room for another job, or `ENODEV` when it cannot start the decode.
+/// kept). Returns the job handle, `INVALID` for a malformed record, `WRONG_MODE`
+/// for a format the provider does not produce, `NO_MEMORY` when it holds no
+/// room for another job, or `NO_DEVICE` when it cannot start the decode.
 pub use super::super::registry::image_decode::DECODE;
 
 /// Drain decoded pixels. `handle` = the job; no `arg`; `data` out receives
 /// the next pixels in row order, top-left first, `width * height *
 /// format::bytes_per_pixel(format)` bytes in all ([`pixels_len`]).
 ///
-/// Returns the bytes written, `EAGAIN` while the decode is still running,
-/// 0 once every pixel has been delivered, `EIO` when the decode failed (the
+/// Returns the bytes written, `RETRY` while the decode is still running,
+/// 0 once every pixel has been delivered, `IO_FAILED` when the decode failed (the
 /// source is missing, short, or not an image the provider reads), or
-/// `EINVAL` for a handle that names no job or an empty `data`.
+/// `INVALID` for a handle that names no job or an empty `data`.
 pub use super::super::registry::image_decode::RECV;
 
 /// Release a job, running or finished. `handle` = the job; no `arg`.

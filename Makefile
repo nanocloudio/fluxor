@@ -36,7 +36,7 @@ TARGET      ?= pico2w
 
 .DEFAULT_GOAL := build
 
-.PHONY: help build test lint ci publish clean install firmware shadow-add
+.PHONY: help build test lint ci publish clean install node-users firmware shadow-add
 
 # ── Lifecycle ──────────────────────────────────────────────────────────
 
@@ -92,7 +92,7 @@ clean:
 install:
 	cargo build --release -p fluxor-tools -p fluxor-launcher -p fluxor-rig-observers --target $(HOST_TRIPLE)
 	cargo build --release --bin fluxor-linux --no-default-features --features host-linux --target $(HOST_TRIPLE)
-	cargo build --release --bins -p fluxor-provider-eth -p fluxor-provider-evdev -p fluxor-provider-gpu -p fluxor-provider-hsm -p fluxor-provider-net -p fluxor-provider-playback -p fluxor-provider-terminal -p fluxor-provider-window --target $(HOST_TRIPLE)
+	cargo build --release --bins -p fluxor-provider-eth -p fluxor-provider-evdev -p fluxor-provider-gpu -p fluxor-provider-hsm -p fluxor-provider-net -p fluxor-provider-playback -p fluxor-provider-terminal -p fluxor-provider-volume -p fluxor-provider-window -p fluxor-provider-workload --target $(HOST_TRIPLE)
 	tools/firmware.sh wasm
 	$(HOST_DIR)/fluxor publish --only runtime
 	install -D -m755 $(LAUNCHER) $(BINDIR)/fluxor
@@ -106,6 +106,29 @@ install:
 	@for b in $(CURDIR)/tools/rig/backends/*; do \
 	  [ -f "$$b" ] && ln -snf "$$b" $(RIG_BACKEND_DIR)/$$(basename "$$b"); \
 	done; true
+	@id -u fluxor >/dev/null 2>&1 || echo "note: a node started as root needs its users (fluxor, fluxor-provider, fluxor-secret): sudo make node-users"
+
+# The workload provider's default id range (the `fluxor-provider` user's
+# subuids and subgids): one slice of host ids per sandbox slot, the slice
+# being the provider's own `SLICE` (hosts/linux/workload/src/plan.rs), for
+# WORKLOAD_SLOTS slots from WORKLOAD_ID_BASE. 64 slots is the node agent's
+# sandbox table; the provider seats as many as the range holds.
+WORKLOAD_ID_BASE = 2000000
+WORKLOAD_SLOTS   = 64
+WORKLOAD_SLICE   = $(shell sed -n 's/^pub const SLICE: u32 = \([0-9_]*\);/\1/p' hosts/linux/workload/src/plan.rs | tr -d _)
+WORKLOAD_ID_COUNT = $(shell echo $$(( $(WORKLOAD_SLOTS) * $(WORKLOAD_SLICE) )))
+
+# The identities a node started as root runs under (run as root, once per
+# host or after the range changes; a package's postinst does the same): the
+# runtime drops to `fluxor` once its spawner is up, providers run as
+# `fluxor-provider` (its subuid and subgid range, WORKLOAD_ID_COUNT ids from
+# WORKLOAD_ID_BASE, is the workload provider's default id range; a different
+# row is replaced, an equal one left) and secret holders as `fluxor-secret`.
+# None of them logs in. The runtime's own state (the `--state-dir`, the
+# directory beside `--plan`, a `--param-store`) must be the `fluxor` user's;
+# the mount root stays root's.
+node-users:
+	tools/node-users.sh $(WORKLOAD_ID_BASE) $(WORKLOAD_ID_COUNT)
 
 RIG_BACKEND_DIR := $(if $(XDG_DATA_HOME),$(XDG_DATA_HOME),$(HOME)/.local/share)/fluxor/backends
 

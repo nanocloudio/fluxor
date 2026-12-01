@@ -9,48 +9,39 @@
 
 #![allow(
     unsafe_code,
-    reason = "host CLI wraps libc, mmap, ELF parsing, UF2 packing, and IPC primitives"
+    reason = "the binary's own commands call libc where std stops: `up` signals its children, the agent sets its umask, the rig probes a lock holder's pid and reads the host name"
 )]
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
-    reason = "CLI is the user-facing product surface; `println!`/`eprintln!` is intentional output, not log misuse"
+    reason = "the subcommand dispatch prints usage, results and refusals: the binary's output is its interface"
 )]
 //!     fluxor build config.yaml --emit=firmware --firmware fw.uf2 -o out.uf2
 //!     fluxor modules pack module.o -o module.fmod  # Pack ELF into .fmod
 
-mod abi_pin;
-mod abi_registry;
-mod add_subgraph;
+pub(crate) use fluxor_tools::abi_pin;
+pub(crate) use fluxor_tools::add_subgraph;
 mod agent_cli;
-mod asset_bank;
-// The binary reaches for the decode half only (PEM trust anchors); the lib
-// uses both. One source, two crates, so the unused half is dead here and
-// not there.
-#[allow(
-    dead_code,
-    reason = "consumer-conditional: this crate uses decode only, the lib uses both"
-)]
-mod b64;
+pub(crate) use fluxor_tools::asset_bank;
+pub(crate) use fluxor_tools::b64;
 mod board;
 mod capability;
-mod capacity;
-mod ci;
+pub(crate) use fluxor_tools::capacity;
+pub(crate) use fluxor_tools::ci;
 mod config;
-mod contract_claims;
 mod crypto;
-mod error;
-mod gpu_contract;
-mod gpu_pack;
+pub(crate) use fluxor_tools::error;
+pub(crate) use fluxor_tools::gpu_pack;
 mod graph_assets;
-mod hash;
-mod hygiene;
-mod identity_key;
-mod manifest;
-mod module_resolver;
-mod modules;
-mod modules_build;
-mod monitor;
+pub(crate) use fluxor_tools::hash;
+pub(crate) use fluxor_tools::hosts;
+pub(crate) use fluxor_tools::hygiene;
+pub(crate) use fluxor_tools::identity_key;
+pub(crate) use fluxor_tools::manifest;
+pub(crate) use fluxor_tools::module_resolver;
+pub(crate) use fluxor_tools::modules;
+pub(crate) use fluxor_tools::modules_build;
+pub(crate) use fluxor_tools::monitor;
 mod node_image;
 // `ci.rs` is shared between the lib and this bin; it refers to the
 // observability lint as `crate::observability`. Re-export the lib's single
@@ -71,57 +62,48 @@ pub(crate) use fluxor_tools::presentation_resolver;
 // `ci.rs` runs the limit-register gate as `crate::limit_register`; it is
 // lib-only (pure text analysis over the register and its sources), so the
 // bin reaches the lib's single copy rather than mounting it twice.
-pub(crate) use fluxor_tools::limit_register;
 // The `irq-neon-free` phase `ci.rs` runs.
-pub(crate) use fluxor_tools::irq_neon_free;
 pub(crate) use fluxor_tools::oci_store;
 pub(crate) use fluxor_tools::protection;
-pub(crate) use fluxor_tools::stack_depth;
 pub(crate) use fluxor_tools::store_resolve;
 pub(crate) use fluxor_tools::store_sync;
 // `ci.rs` runs the `fluxor.toml` schema and Makefile-conformance
 // phases as `crate::ci_schema` / `crate::makefile_lint`; both are
 // lib-only (the schema phase reads the project shape through
 // `lifecycle`), so re-export the lib's single copies.
-pub(crate) use fluxor_tools::ci_schema;
-pub(crate) use fluxor_tools::makefile_lint;
 // `ci.rs` checks stacks and packages through `crate::packaging` and
 // `crate::stack`, which are lib-only; the bin reaches the lib's single
 // copies.
 pub(crate) use fluxor_tools::packaging;
+pub(crate) use fluxor_tools::project;
+pub(crate) use fluxor_tools::provider_chain;
 pub(crate) use fluxor_tools::stack;
-mod project;
-mod provider_chain;
 pub mod reconfigure;
-mod render_template;
+pub(crate) use fluxor_tools::render_template;
 pub mod rig;
 mod ring_demand;
-mod runtime_abi;
+pub(crate) use fluxor_tools::runtime_abi;
 mod scenario;
-mod schema;
-mod signing;
+pub(crate) use fluxor_tools::schema;
+pub(crate) use fluxor_tools::signing;
 mod stack_expand;
 mod store_cli;
-pub mod target;
-mod target_facts;
-mod text_distance;
-mod trust_anchors;
+pub(crate) use fluxor_tools::target;
+pub(crate) use fluxor_tools::target_facts;
+#[cfg(test)]
+pub(crate) use fluxor_tools::test_host;
+pub(crate) use fluxor_tools::text_distance;
+pub(crate) use fluxor_tools::trust_anchors;
 mod uefi_disk;
 mod uf2;
 mod up;
 mod wasm_bundle;
 mod workload_src;
-mod workspace;
-
-/// Wire-format constants shared byte-for-byte with the kernel and modules.
-use fluxor_abi::wire;
+pub(crate) use fluxor_tools::workspace;
 
 /// The `.fmod` container's signed region, the definition the kernel loader
 /// verifies against, so the signer hashes exactly the bytes the loader does.
 use fluxor_abi::wire::fmod;
-
-/// The ABI wire-surface encoding the kernel folds into the same digest.
-use fluxor_abi::abi_surface;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -467,15 +449,17 @@ fn main() {
             } => gpu_pack::cmd_pack(
                 &artifact,
                 &output,
-                &entry,
-                &target,
-                target_rev,
-                toolchain.as_deref(),
-                &workgroup,
-                min_align,
-                &bindings,
-                budget_resident,
-                budget_scratch,
+                &gpu_pack::PackManifest {
+                    entry: &entry,
+                    target: &target,
+                    target_rev,
+                    toolchain: toolchain.as_deref(),
+                    workgroup: &workgroup,
+                    min_align,
+                    bindings: &bindings,
+                    budget_resident,
+                    budget_scratch,
+                },
             ),
             GpuAction::Caps { provider, output } => gpu_pack::cmd_caps(&provider, &output),
             GpuAction::Inspect { pack, json } => gpu_pack::cmd_inspect(&pack, json),

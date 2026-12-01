@@ -6,35 +6,35 @@
 //! caller acting with the node's, so a workload's `fs` call lands here and
 //! the node's own calls pass it by. This module's dispatch runs as the node,
 //! so what it asks of `fs` reaches the layer beneath it — the node's `fat32`
-//! (or `mount`) on metal, the host file system on Linux.
+//! (or `mount`) on metal, the host file system on a process host.
 //!
 //! - every path a workload names resolves inside `<root>/<uid hex>/files/`.
 //!   `..` (or any all-dots name), a backslash or a NUL is refused, so no path
 //!   leads out; an empty path or `/` names the root. Nothing here makes a
-//!   link (`LINK`/`READLINK` are `ENOSYS` and absent from `CAPS`), so the
+//!   link (`LINK`/`READLINK` are `UNKNOWN_OP` and absent from `CAPS`), so the
 //!   confinement is lexical and sound on every file system beneath;
 //! - every handle opened through a root is a slot of this module's own
 //!   table, stamped with its opener: it means nothing to anyone else
-//!   (`EBADF`), and the handle beneath it is never handed out;
+//!   (`BAD_HANDLE`), and the handle beneath it is never handed out;
 //! - what the owner holds is charged to its storage line
 //!   (`resource::LEDGER_CHARGE`, always in the owner's own call: the kernel
 //!   charges the call's caller) by one rule on every file system: each file
 //!   [`file_cost`] of its size, each directory [`ENTRY_COST`]. Growth is
-//!   charged before it is asked for and refused with `ENOSPC` past the cap; a
+//!   charged before it is asked for and refused with `NO_SPACE` past the cap; a
 //!   truncate, an unlink, a rmdir and a rename over an existing name give
 //!   back what they removed. An owner with no storage line is refused
-//!   `EACCES` before anything is made;
+//!   `DENIED` before anything is made;
 //! - volumes lent to an owner (the `ctl` port's records, keyed by its uid)
 //!   are reached at and under each volume's `dst`, uncharged; a read-only one refuses
-//!   everything that would change it (`EROFS`).
+//!   everything that would change it (`READ_ONLY`).
 //!
-//! Nothing here waits. The layer beneath may answer `EAGAIN` or
-//! `EINPROGRESS` to anything; a workload's own request is passed down with
+//! Nothing here waits. The layer beneath may answer `RETRY` or
+//! `IN_PROGRESS` to anything; a workload's own request is passed down with
 //! its answer, byte-identical for every re-ask, and the layer's own work —
 //! making a root, measuring what it holds, removing it — is a resumable job:
 //! one outstanding request at a time, re-asked with the same bytes, advanced
 //! by `module_step` and by the owner's own calls while its root is not
-//! ready (`EAGAIN` until it is). What a job measures is charged at the
+//! ready (`RETRY` until it is). What a job measures is charged at the
 //! owner's next call, past its cap if need be.
 //!
 //! ## A root's life
@@ -53,18 +53,14 @@
 //!   removed. Removal gives nothing back: the line goes with the owner.
 //! - **A half-removed root is never reused.** The tombstone is durable before
 //!   the first entry is removed. A root carrying one is finished, never
-//!   served: its owner waits (`EAGAIN`) while it is removed and is then given
+//!   served: its owner waits (`RETRY`) while it is removed and is then given
 //!   an empty root, and at start every `<root>/*` carrying one is queued for
 //!   removal.
 //!
-//! An `EINPROGRESS` a workload abandons still completes beneath; what it
+//! An `IN_PROGRESS` a workload abandons still completes beneath; what it
 //! would have given back is then not given back, in the owner's disfavour.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ =>` arms in state-machine matches, so a new variant cannot bypass the error path"
-)]
 
 use core::ffi::c_void;
 
@@ -75,7 +71,7 @@ use fluxor_rt::*;
 
 use abi::contracts::resource as res;
 use abi::contracts::storage::fs as op;
-use abi::kernel_abi::errno;
+use abi::kernel_abi::answer;
 
 /// What a name costs its owner besides a file's bytes: an inode and a
 /// directory entry.
@@ -87,7 +83,7 @@ pub const fn file_cost(size: u64) -> u64 {
 }
 
 /// The flags of the charge that admits a new root: an owner the kernel
-/// refuses it is answered `EACCES` before anything is made.
+/// refuses it is answered `DENIED` before anything is made.
 const ROOT_ADMIT_FLAGS: u8 = 0;
 
 /// Longest path an owner names.
@@ -96,7 +92,7 @@ const PATH_MAX: usize = 255;
 const PMAX: usize = 400;
 /// Longest `root` param.
 const ROOT_MAX: usize = 96;
-/// Undecided (`EINPROGRESS`) path operations one owner may have outstanding.
+/// Undecided (`IN_PROGRESS`) path operations one owner may have outstanding.
 const MAX_PENDING: usize = 4;
 /// Directory levels the charging walk descends; deeper is charged as a name.
 const SCAN_DEPTH: usize = 12;
@@ -113,9 +109,8 @@ const CTL_MAX: usize = 1 + 16 + 1 + DST_MAX + 1 + VOL_MAX + 2 + VPATH_MAX + 1;
 const CTL_ADD: u8 = 1;
 const CTL_REMOVE: u8 = 2;
 
-const EBADF: i32 = errno::EBADF;
-const ENOTDIR: i32 = -20;
-const EIO: i32 = errno::EIO;
+const BAD_HANDLE: i32 = answer::BAD_HANDLE;
+const IO_FAILED: i32 = answer::IO_FAILED;
 
 const FILES: &[u8] = b"files";
 const TOMBSTONE: &[u8] = b"gone";
@@ -186,12 +181,8 @@ impl Name {
     const EMPTY: Self = Self { b: [0; 64], n: 0 };
 
     fn hex(uid: &[u8; 16]) -> Self {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
         let mut s = Self::EMPTY;
-        for (i, b) in uid.iter().enumerate() {
-            s.b[2 * i] = DIGITS[(b >> 4) as usize];
-            s.b[2 * i + 1] = DIGITS[(b & 15) as usize];
-        }
+        hex::encode(uid, &mut s.b);
         s.n = 32;
         s
     }
@@ -222,12 +213,12 @@ impl Name {
 }
 
 /// The components of an owner's `path`, checked: empty and `.` components
-/// skipped, an all-dots component (`..` above all) `EACCES`, a NUL, a
+/// skipped, an all-dots component (`..` above all) `DENIED`, a NUL, a
 /// backslash, or a trailing dot or space (which a volume would strip into
-/// another name) `EINVAL`. Calls `f` with each component in order.
+/// another name) `INVALID`. Calls `f` with each component in order.
 fn each_comp<'a>(path: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) -> Result<usize, i32> {
     if path.len() > PATH_MAX {
-        return Err(errno::E2BIG);
+        return Err(answer::TOO_BIG);
     }
     let mut comps = 0usize;
     for comp in path.split(|&b| b == b'/') {
@@ -235,15 +226,15 @@ fn each_comp<'a>(path: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) -> Result<
             continue;
         }
         if comp.iter().all(|&b| b == b'.') {
-            return Err(errno::EACCES);
+            return Err(answer::DENIED);
         }
         if comp.iter().any(|&b| b == 0 || b == b'\\')
             || matches!(comp.last(), Some(b'.') | Some(b' '))
         {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         if !f(comp) {
-            return Err(errno::E2BIG);
+            return Err(answer::TOO_BIG);
         }
         comps += 1;
     }
@@ -251,11 +242,11 @@ fn each_comp<'a>(path: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) -> Result<
 }
 
 /// `path` as the owner names it, appended beneath `out`. With `allow_root`
-/// false a path that names the root itself is `EINVAL`: it names no entry.
+/// false a path that names the root itself is `INVALID`: it names no entry.
 fn rooted_under(mut out: Path, path: &[u8], allow_root: bool) -> Result<Path, i32> {
     let comps = each_comp(path, |c| out.push_comp(c))?;
     if comps == 0 && !allow_root {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     Ok(out)
 }
@@ -275,11 +266,11 @@ fn fnv64(parts: &[&[u8]]) -> u64 {
 /// a directory, or (from a file system that does not tell the two apart)
 /// no such device.
 fn no_dir(rc: i32) -> bool {
-    rc == errno::ENOENT || rc == ENOTDIR || rc == errno::ENODEV
+    rc == answer::NOT_FOUND || rc == answer::NOT_DIRECTORY || rc == answer::NO_DEVICE
 }
 
 fn retry(rc: i32) -> bool {
-    rc == errno::EAGAIN || rc == errno::EINPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
 // ── Tables ─────────────────────────────────────────────────────────────────
@@ -621,11 +612,11 @@ fn log(s: &State, level: u8, msg: &[u8]) {
     unsafe { dev_log(s.sys(), level, msg.as_ptr(), msg.len()) };
 }
 
-/// Log `msg`, a name and an errno.
+/// Log `msg`, a name and an answer.
 fn log_name(s: &State, level: u8, msg: &[u8], name: &[u8], rc: i32) {
     let mut line = [0u8; 160];
     let mut n = 0usize;
-    for part in [msg, b" ", name, b" errno "] {
+    for part in [msg, b" ", name, b" answer "] {
         let k = part.len().min(line.len() - n);
         line[n..n + k].copy_from_slice(&part[..k]);
         n += k;
@@ -686,8 +677,8 @@ fn caller_uid(s: &State) -> Option<[u8; 16]> {
     (query(s, abi::kernel_abi::query_key::CALLER_OWNER_UID, &mut u) == 16).then_some(u)
 }
 
-/// Charge the calling owner's storage line: 0, `ENOSPC` past its cap,
-/// `EACCES` when it holds no line.
+/// Charge the calling owner's storage line: 0, `NO_SPACE` past its cap,
+/// `DENIED` when it holds no line.
 fn charge(s: &State, bytes: u64, flags: u8) -> i32 {
     let mut a = [0u8; res::LEDGER_CHARGE_ARG_LEN];
     a[..2].copy_from_slice(&res::OWNER_LINE_STORAGE.to_le_bytes());
@@ -716,11 +707,11 @@ fn give_back(s: &State, bytes: u64) {
 }
 
 /// The size of the file at `path`: `Ok(None)` when nothing is there, `Err`
-/// for `EAGAIN` (ask again; nothing was done) or a name that is not a file.
+/// for `RETRY` (ask again; nothing was done) or a name that is not a file.
 fn probe_size(s: &State, path: &Path) -> Result<Option<u64>, i32> {
     let mut p = *path;
     let rc = fs_call(s, -1, op::OPEN, p.arg(), &mut []);
-    if rc == errno::ENOENT {
+    if rc == answer::NOT_FOUND {
         return Ok(None);
     }
     if rc < 0 {
@@ -738,7 +729,9 @@ fn handle_size(s: &State, handle: i32) -> Result<u64, i32> {
     if rc < 0 {
         return Err(rc);
     }
-    op::Stat::decode(&st).map(|st| st.size).ok_or(errno::EINVAL)
+    op::Stat::decode(&st)
+        .map(|st| st.size)
+        .ok_or(answer::INVALID)
 }
 
 /// Whether a directory is at `path`.
@@ -763,7 +756,7 @@ fn ask(s: &State, r: &mut Req) -> Option<i32> {
     } else {
         fs_call(s, r.handle, r.opcode, &mut r.arg[..n], &mut [])
     };
-    if retry(rc) || rc == errno::EBUSY {
+    if retry(rc) || rc == answer::BUSY {
         return None;
     }
     r.live = false;
@@ -772,8 +765,8 @@ fn ask(s: &State, r: &mut Req) -> Option<i32> {
 
 // ── Roots ──────────────────────────────────────────────────────────────────
 
-/// The owner's root, ready to serve, or why not: `EAGAIN` while it is made,
-/// measured, or waits for an old root under its identity to go; `EACCES` for
+/// The owner's root, ready to serve, or why not: `RETRY` while it is made,
+/// measured, or waits for an old root under its identity to go; `DENIED` for
 /// an owner the kernel will not charge.
 fn ready_root(s: &mut State, owner: Owner) -> Result<usize, i32> {
     for attempt in 0..2 {
@@ -800,7 +793,7 @@ fn ready_root(s: &mut State, owner: Owner) -> Result<usize, i32> {
                     pump(s);
                     continue;
                 }
-                _ => Err(errno::EAGAIN),
+                _ => Err(answer::RETRY),
             };
         }
         // An owner the kernel will not charge makes no root.
@@ -809,7 +802,7 @@ fn ready_root(s: &mut State, owner: Owner) -> Result<usize, i32> {
             return Err(rc);
         }
         let Some(uid) = caller_uid(s) else {
-            return Err(errno::EACCES);
+            return Err(answer::DENIED);
         };
         let name = Name::hex(&uid);
         // An old root under this identity still going: wait for it.
@@ -821,7 +814,7 @@ fn ready_root(s: &mut State, owner: Owner) -> Result<usize, i32> {
             Some((Phase::Failed, failed)) => return Err(failed),
             Some(_) => {
                 pump(s);
-                return Err(errno::EAGAIN);
+                return Err(answer::RETRY);
             }
             None => {}
         }
@@ -829,11 +822,11 @@ fn ready_root(s: &mut State, owner: Owner) -> Result<usize, i32> {
         // so, rather than "not yet" for ever.
         let mut caps = [0u8; abi::kernel_abi::caps_word::LEN];
         let rc = fs_call(s, -1, op::CAPS, &mut caps, &mut []);
-        if rc == errno::ENOSYS || rc == errno::ENODEV {
+        if rc == answer::UNKNOWN_OP || rc == answer::NO_DEVICE {
             return Err(rc);
         }
         let Some(i) = rs.iter().position(|r| r.phase == Phase::Free) else {
-            return Err(errno::ENOMEM);
+            return Err(answer::NO_MEMORY);
         };
         rs[i] = Root {
             phase: Phase::Setup,
@@ -844,7 +837,7 @@ fn ready_root(s: &mut State, owner: Owner) -> Result<usize, i32> {
         };
         pump(s);
     }
-    Err(errno::EAGAIN)
+    Err(answer::RETRY)
 }
 
 /// Advance both jobs by a bounded number of requests.
@@ -858,13 +851,13 @@ fn scan_fail(s: &mut State, rc: i32) {
     let i = s.scan.root;
     if i < rs.len() {
         log_name(s, 1, b"[owner_fs] root not made:", rs[i].name.bytes(), rc);
-        if rc == errno::ENOSYS || rc == errno::ENODEV {
+        if rc == answer::UNKNOWN_OP || rc == answer::NO_DEVICE {
             // The file system beneath went away: nothing is wrong with the
             // root, and the next call asks again.
             rs[i] = ROOT_EMPTY;
         } else {
             rs[i].phase = Phase::Failed;
-            rs[i].failed = if rc < 0 { rc } else { errno::EINVAL };
+            rs[i].failed = if rc < 0 { rc } else { answer::INVALID };
         }
     }
     scan_reset(s);
@@ -962,7 +955,7 @@ fn pump_scan(s: &mut State) {
                 if rc >= 0 {
                     s.scan.held = rc;
                     s.scan.stage = ScanStage::TombstoneClose;
-                } else if rc == errno::ENOENT {
+                } else if rc == answer::NOT_FOUND {
                     s.scan.stage = ScanStage::Make(0);
                 } else {
                     return scan_fail(s, rc);
@@ -1066,7 +1059,7 @@ fn rm_done(s: &mut State, failed: Option<i32>) {
                     rc,
                 );
                 r.phase = Phase::Failed;
-                r.failed = if rc < 0 { rc } else { EIO };
+                r.failed = if rc < 0 { rc } else { IO_FAILED };
             }
             None if r.then_setup && r.owner != NOBODY => {
                 r.phase = Phase::Setup;
@@ -1147,7 +1140,7 @@ fn pump_remove(s: &mut State) {
                     s.remove.held = rc;
                     s.remove.stage = RmStage::SweepRead;
                 } else {
-                    if rc != errno::ENOENT {
+                    if rc != answer::NOT_FOUND {
                         log_name(s, 2, b"[owner_fs] start sweep:", base.bytes(), rc);
                     }
                     s.remove.stage = RmStage::Idle;
@@ -1193,7 +1186,7 @@ fn pump_remove(s: &mut State) {
                 if rc >= 0 {
                     s.remove.held = rc;
                     s.remove.stage = RmStage::MarkClose;
-                } else if rc == errno::ENOENT {
+                } else if rc == answer::NOT_FOUND {
                     // No root there (or no tombstone on a found one): nothing
                     // to remove.
                     return rm_done(s, None);
@@ -1249,7 +1242,7 @@ fn pump_remove(s: &mut State) {
                     fs_close(s, s.remove.held);
                     s.remove.held = -1;
                     if !s.remove.path.push_comp(n.bytes()) {
-                        return rm_done(s, Some(errno::E2BIG));
+                        return rm_done(s, Some(answer::TOO_BIG));
                     }
                     if is_dir {
                         s.remove.stage = RmStage::WalkOpen;
@@ -1271,9 +1264,9 @@ fn pump_remove(s: &mut State) {
                 }
             }
             RmStage::Unlink | RmStage::Rmdir => {
-                // `ENOTEMPTY` here is an entry the walk cannot see: fail
+                // `NOT_EMPTY` here is an entry the walk cannot see: fail
                 // rather than walk for ever.
-                if rc < 0 && rc != errno::ENOENT {
+                if rc < 0 && rc != answer::NOT_FOUND {
                     return rm_done(s, Some(rc));
                 }
                 s.remove.stage = RmStage::WalkOpen;
@@ -1285,13 +1278,13 @@ fn pump_remove(s: &mut State) {
                 s.remove.stage = RmStage::Unmark;
             }
             RmStage::Unmark => {
-                if rc < 0 && rc != errno::ENOENT {
+                if rc < 0 && rc != answer::NOT_FOUND {
                     return rm_done(s, Some(rc));
                 }
                 s.remove.stage = RmStage::RmRoot;
             }
             RmStage::RmRoot => {
-                if rc < 0 && rc != errno::ENOENT {
+                if rc < 0 && rc != answer::NOT_FOUND {
                     return rm_done(s, Some(rc));
                 }
                 return rm_done(s, None);
@@ -1464,7 +1457,7 @@ fn apply_ctl(s: &mut State, m: &[u8]) {
 }
 
 /// Close every handle opened on volume `i`: a workload's next op on one is
-/// `EBADF`.
+/// `BAD_HANDLE`.
 fn revoke_volume(s: &State, i: usize) {
     for sl in slots(s).iter_mut() {
         if sl.in_use && sl.lent && usize::from(sl.vol) == i {
@@ -1582,7 +1575,7 @@ fn resolve(
         }
     }
     let Some(name) = name else {
-        return Err(errno::EAGAIN);
+        return Err(answer::RETRY);
     };
     rooted_under(name.sub(&s.base, FILES), path, allow_root).map(Where::Root)
 }
@@ -1607,7 +1600,7 @@ fn volume_handle(s: &State, i: usize) -> Result<i32, i32> {
 fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     service_ctl(s);
     let Some(owner) = caller(s) else {
-        return errno::EACCES;
+        return answer::DENIED;
     };
     if opcode == op::CAPS {
         let rc = fs_call(s, -1, op::CAPS, arg, &mut []);
@@ -1620,13 +1613,13 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
             Some(c) => {
                 abi::kernel_abi::caps_word::answer(arg, c & !(op::caps::LINK | op::caps::SYMLINK))
             }
-            None => errno::EINVAL,
+            None => answer::INVALID,
         };
     }
     // No second name for a file, and no link that could lead out of a root
     // or a volume: refused before any root or volume is consulted.
     if opcode == op::LINK || opcode == op::READLINK {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     if handle >= 0 {
         return handle_op(s, owner, handle, opcode, arg, data);
@@ -1650,14 +1643,14 @@ fn path_entry(s: &mut State, owner: Owner, opcode: u32, arg: &mut [u8]) -> i32 {
     path_op(s, owner, ri, uid.as_ref(), opcode, arg)
 }
 
-/// A free slot `owner` may take, or `ENOMEM` when the table, or the owner's
+/// A free slot `owner` may take, or `NO_MEMORY` when the table, or the owner's
 /// share of it, is full — asked before anything is opened.
 fn free_slot(s: &State, owner: Owner) -> Result<usize, i32> {
     let ss = slots(s);
     if ss.iter().filter(|x| x.in_use && x.owner == owner).count() >= usize::from(s.max_open) {
-        return Err(errno::ENOMEM);
+        return Err(answer::NO_MEMORY);
     }
-    ss.iter().position(|x| !x.in_use).ok_or(errno::ENOMEM)
+    ss.iter().position(|x| !x.in_use).ok_or(answer::NO_MEMORY)
 }
 
 fn claim(s: &State, i: usize, owner: Owner, inner: i32, created: bool) -> i32 {
@@ -1682,7 +1675,7 @@ fn handle_op(
     let i = handle as usize;
     let ss = slots(s);
     let Some(sl) = ss.get_mut(i).filter(|x| x.in_use && x.owner == owner) else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     let inner = sl.inner;
     match opcode {
@@ -1700,7 +1693,7 @@ fn handle_op(
         }
         op::SEEK => {
             let Some(to) = op::seek::parse(arg) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let rc = fs_call(s, inner, opcode, arg, data);
             if rc == 0 {
@@ -1708,7 +1701,7 @@ fn handle_op(
             }
             rc
         }
-        op::WRITE | op::WRITE_ASYNC if sl.ro => errno::EROFS,
+        op::WRITE | op::WRITE_ASYNC if sl.ro => answer::READ_ONLY,
         op::WRITE | op::WRITE_ASYNC if sl.lent => {
             let rc = fs_call(s, inner, opcode, arg, data);
             if rc > 0 {
@@ -1738,11 +1731,11 @@ fn handle_op(
             give_back(s, grow - used.min(grow));
             rc
         }
-        op::PREALLOCATE if sl.ro => errno::EROFS,
+        op::PREALLOCATE if sl.ro => answer::READ_ONLY,
         op::PREALLOCATE if sl.lent => fs_call(s, inner, opcode, arg, data),
         op::PREALLOCATE => {
             let Some(b) = arg.get(..4) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let cap = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             let reserved = match sl.prealloc {
@@ -1765,7 +1758,7 @@ fn handle_op(
                 }
             };
             let rc = fs_call(s, inner, opcode, arg, data);
-            if rc == errno::EINPROGRESS {
+            if rc == answer::IN_PROGRESS {
                 sl.prealloc = Some((cap, reserved));
                 return rc;
             }
@@ -1782,7 +1775,7 @@ fn handle_op(
             fs_call(s, inner, opcode, arg, data)
         }
         _ if opcode == abi::fence::QUERY_OP => fs_call(s, inner, opcode, arg, data),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1799,10 +1792,10 @@ fn know_size(s: &State, sl: &mut Slot) -> Result<(), i32> {
 /// The path, or the error, of a single-path request.
 fn path_arg(arg: &[u8]) -> Result<&[u8], i32> {
     if arg.is_empty() {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     if arg.len() > PATH_MAX {
-        return Err(errno::E2BIG);
+        return Err(answer::TOO_BIG);
     }
     Ok(arg)
 }
@@ -1833,12 +1826,12 @@ fn two_path_req(a: &Path, b: &Path) -> Result<Path, i32> {
     if ok {
         Ok(req)
     } else {
-        Err(errno::E2BIG)
+        Err(answer::TOO_BIG)
     }
 }
 
 /// A path op on a volume lent to the owner, uncharged; `None` when the path
-/// is in its root. A rename between a volume and anything else is `EXDEV`.
+/// is in its root. A rename between a volume and anything else is `CROSS_DEVICE`.
 fn lent_op(
     s: &mut State,
     owner: Owner,
@@ -1866,38 +1859,38 @@ fn lent_op(
                 // The volume itself is the node's lending, not the owner's
                 // entry to remove.
                 Ok(Where::Lent(_, _, true)) if matches!(opcode, op::UNLINK | op::RMDIR) => {
-                    return Some(errno::EBUSY)
+                    return Some(answer::BUSY)
                 }
                 Ok(Where::Lent(i, p, _)) => (i, p),
-                Ok(Where::Root(_)) | Err(errno::EAGAIN) => return None,
+                Ok(Where::Root(_)) | Err(answer::RETRY) => return None,
                 Err(e) => return Some(e),
             }
         }
         op::TRUNCATE => {
             if arg.len() < 9 {
-                return Some(errno::EINVAL);
+                return Some(answer::INVALID);
             }
             match resolve(s, Some(uid), None, &arg[8..], false) {
                 Ok(Where::Lent(i, p, _)) => {
                     let mut req = Path::of(&arg[..8]);
                     if !req.push(p.bytes()) {
-                        return Some(errno::E2BIG);
+                        return Some(answer::TOO_BIG);
                     }
                     (i, req)
                 }
-                Ok(Where::Root(_)) | Err(errno::EAGAIN) => return None,
+                Ok(Where::Root(_)) | Err(answer::RETRY) => return None,
                 Err(e) => return Some(e),
             }
         }
         op::RENAME => {
             let Some((src, dst)) = two_paths(arg) else {
-                return Some(errno::EINVAL);
+                return Some(answer::INVALID);
             };
             let a = resolve(s, Some(uid), None, src, false);
             let b = resolve(s, Some(uid), None, dst, false);
             match (a, b) {
                 (Ok(Where::Lent(_, _, true)), _) | (_, Ok(Where::Lent(_, _, true))) => {
-                    return Some(errno::EBUSY)
+                    return Some(answer::BUSY)
                 }
                 (Ok(Where::Lent(i, a, _)), Ok(Where::Lent(j, b, _))) if i == j => {
                     match two_path_req(&a, &b) {
@@ -1905,14 +1898,16 @@ fn lent_op(
                         Err(e) => return Some(e),
                     }
                 }
-                (Ok(Where::Lent(..)), _) | (_, Ok(Where::Lent(..))) => return Some(errno::EXDEV),
+                (Ok(Where::Lent(..)), _) | (_, Ok(Where::Lent(..))) => {
+                    return Some(answer::CROSS_DEVICE)
+                }
                 _ => return None,
             }
         }
         _ => return None,
     };
     if changes && vols(s)[vi].ro {
-        return Some(errno::EROFS);
+        return Some(answer::READ_ONLY);
     }
     let bound = match volume_handle(s, vi) {
         Ok(h) => h,
@@ -1944,8 +1939,8 @@ fn find_pending(s: &State, ri: usize, opcode: u32, hash: u64, len: usize) -> Opt
         .position(|p| p.live && p.opcode == opcode && p.hash == hash && p.len == len)
 }
 
-/// Settle the ledger on a path operation's answer. `EAGAIN` consumed
-/// nothing: what was reserved goes back. `EINPROGRESS` is kept with what it
+/// Settle the ledger on a path operation's answer. `RETRY` consumed
+/// nothing: what was reserved goes back. `IN_PROGRESS` is kept with what it
 /// reserved and would give back, for the ask that decides it.
 fn settle(
     s: &State,
@@ -1955,7 +1950,7 @@ fn settle(
     reserved: u64,
     refund: u64,
 ) -> i32 {
-    if rc == errno::EINPROGRESS {
+    if rc == answer::IN_PROGRESS {
         let pend = &mut roots(s)[ri].pend;
         // Full: the oldest stays charged and is no longer tracked, which is
         // in the owner's disfavour only.
@@ -1970,7 +1965,7 @@ fn settle(
         };
         return rc;
     }
-    if rc == errno::EAGAIN || rc < 0 {
+    if rc == answer::RETRY || rc < 0 {
         give_back(s, reserved);
     } else {
         give_back(s, refund);
@@ -1995,7 +1990,7 @@ fn reask(s: &State, ri: usize, pi: usize, req: &mut Path) -> i32 {
 }
 
 /// The path beneath the owner's root: `Err` for a path the owner may not
-/// name, `Err(EXDEV)` for one on a lent volume (only a rename gets here
+/// name, `Err(CROSS_DEVICE)` for one on a lent volume (only a rename gets here
 /// with one, the other end in the root).
 fn in_root(
     s: &State,
@@ -2006,7 +2001,7 @@ fn in_root(
 ) -> Result<Path, i32> {
     match resolve(s, uid, Some(name), p, allow_root)? {
         Where::Root(p) => Ok(p),
-        Where::Lent(..) => Err(errno::EXDEV),
+        Where::Lent(..) => Err(answer::CROSS_DEVICE),
     }
 }
 
@@ -2054,7 +2049,7 @@ fn path_op(
                 let (reserved, before) = match probe_size(s, &p) {
                     Ok(Some(size)) => (0, Some(size)),
                     Ok(None) => (ENTRY_COST, None),
-                    Err(errno::EAGAIN) => return errno::EAGAIN,
+                    Err(answer::RETRY) => return answer::RETRY,
                     Err(_) => (0, None),
                 };
                 let rc = reserve(s, reserved);
@@ -2092,7 +2087,7 @@ fn path_op(
                 op::UNLINK => match probe_size(s, &p) {
                     Ok(Some(size)) => (0, file_cost(size)),
                     Ok(None) => (0, 0),
-                    Err(errno::EAGAIN) => return errno::EAGAIN,
+                    Err(answer::RETRY) => return answer::RETRY,
                     Err(_) => (0, 0),
                 },
                 op::RMDIR => (0, ENTRY_COST),
@@ -2112,7 +2107,7 @@ fn path_op(
         }
         op::TRUNCATE => {
             if arg.len() < 9 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let mut lb = [0u8; 8];
             lb.copy_from_slice(&arg[..8]);
@@ -2123,7 +2118,7 @@ fn path_op(
             };
             let mut req = Path::of(&lb);
             if !req.push(path.bytes()) {
-                return errno::E2BIG;
+                return answer::TOO_BIG;
             }
             let key = (opcode, fnv64(&[req.bytes()]), req.n);
             if let Some(pi) = find_pending(s, ri, key.0, key.1, key.2) {
@@ -2133,7 +2128,7 @@ fn path_op(
             let (reserved, refund) = match probe_size(s, &path) {
                 Ok(Some(size)) => (len.saturating_sub(size), size.saturating_sub(len)),
                 Ok(None) => (0, 0),
-                Err(errno::EAGAIN) => return errno::EAGAIN,
+                Err(answer::RETRY) => return answer::RETRY,
                 Err(_) => (0, 0),
             };
             let rc = reserve(s, reserved);
@@ -2145,7 +2140,7 @@ fn path_op(
         }
         op::RENAME => {
             let Some((src, dst)) = two_paths(arg) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let (a, b) = match (
                 in_root(s, uid, &name, src, false),
@@ -2169,7 +2164,7 @@ fn path_op(
                 match probe_size(s, &b) {
                     Ok(Some(size)) => file_cost(size),
                     Ok(None) => 0,
-                    Err(errno::EAGAIN) => return errno::EAGAIN,
+                    Err(answer::RETRY) => return answer::RETRY,
                     Err(_) => 0,
                 }
             };
@@ -2178,8 +2173,8 @@ fn path_op(
         }
         // No second name for a file (one inode charged once, given back
         // twice), and no link that could lead out of the root.
-        op::LINK | op::READLINK => errno::ENOSYS,
-        _ => errno::ENOSYS,
+        op::LINK | op::READLINK => answer::UNKNOWN_OP,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -2279,10 +2274,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() {
-        return -2;
+        return answer::INVALID;
     }
     if state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -3;
+        return answer::INVALID;
     }
     // SAFETY: the loader's block, sized for `State`; written whole before
     // any field is read.
@@ -2317,7 +2312,7 @@ pub unsafe extern "C" fn module_new(
             1,
             b"[owner_fs] refusing to construct: `root` is not an absolute path of at most 96 bytes",
         );
-        return -1;
+        return answer::FAILED;
     }
     if s.n_roots == 0 || s.n_slots == 0 || s.max_open == 0 {
         log(
@@ -2325,7 +2320,7 @@ pub unsafe extern "C" fn module_new(
             1,
             b"[owner_fs] refusing to construct: max_roots, max_slots and max_open_per_owner must be at least 1",
         );
-        return -1;
+        return answer::FAILED;
     }
     s.roots = take_table(s, usize::from(s.n_roots), ROOT_EMPTY);
     s.slots = take_table(s, usize::from(s.n_slots), SLOT_EMPTY);
@@ -2336,7 +2331,7 @@ pub unsafe extern "C" fn module_new(
             1,
             b"[owner_fs] refusing to construct: the heap cannot hold the tables",
         );
-        return -1;
+        return answer::FAILED;
     }
     0
 }
@@ -2345,12 +2340,12 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(answer::FAILED);
     }
     // SAFETY: the kernel passes this module's initialised state.
     let s = unsafe { &mut *state.cast::<State>() };
     if s.syscalls.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(answer::FAILED);
     }
     service_ctl(s);
     pump(s);
@@ -2377,7 +2372,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: the kernel passes this module's own state, and the caller's
     // spans, valid and disjoint for the call.
@@ -2396,7 +2391,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
         (s, a, d)
     };
     if s.syscalls.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if opcode == abi::internal::reconfigure::OWNER_RELEASED {
         owner_released(s, a);

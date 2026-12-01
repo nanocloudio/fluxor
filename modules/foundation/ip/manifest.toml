@@ -1,10 +1,11 @@
 version = "1.0.0"
 # timer_class: TCP/ARP timers increment on a 50 ms wall-clock gate (dev_millis), not per tick.
 timer_class = "wall_clock"
-# `linux`: over the `linux_eth` native frame driver the module is the hosted runtime's
-# own TCP/IP stack (the transport-continuity surfaces need a stack that owns
-# its connections; `linux_net`'s host sockets cannot checkpoint one).
-hardware_targets = ["rp2040", "rp2350", "bcm2712", "linux", "uefi"]
+# The process hosts: over the host's native frame driver the module is the
+# hosted runtime's own TCP/IP stack (the transport-continuity surfaces need a
+# stack that owns its connections; the host net provider's sockets cannot
+# checkpoint one).
+hardware_targets = ["rp2040", "rp2350", "bcm2712", "process", "uefi"]
 
 # The node's `net.route` and `net.policy` provider on bare metal: the node
 # agent writes segments, peer routes, held addresses and packet policy here,
@@ -219,7 +220,7 @@ spans = ["tcp.connection"]
 
 # Execution envelope, measured profile. The numbers
 # are this module's thread-CPU-time maxima under the mixed TCP / ARP / UDP
-# load of the evidence gate, on an aarch64 Linux host (Pi 5) that was also
+# load of the evidence gate, on an aarch64 process host (Pi 5) that was also
 # running concurrent builds: observed max_step 28-168 us (p50 0.7 us, p99
 # 14-17 us) and max_dispatch 24-68 us across runs. Each declaration is the
 # largest observed maximum times a safety factor of 3, rounded. A step

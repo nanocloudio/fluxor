@@ -1,7 +1,7 @@
 //! wasm_browser_compute: the generic GPU contract on WebGPU.
 //!
 //! Same contract, same shared cores and same lifetime corpus as the
-//! replay provider and the native Linux one; the only thing that differs
+//! replay provider and the native process-host one; the only thing that differs
 //! is which device objects sit behind the slot numbers.
 //!
 //! ## The split
@@ -365,7 +365,7 @@ unsafe fn refuse(st: &mut GpuComputeState) {
         gw::REASON_DEVICE_LOST,
         |bytes| {
             if out_chan < 0 {
-                return -1;
+                return abi::answer::BAD_HANDLE;
             }
             (sys().channel_write)(out_chan, bytes.as_ptr(), bytes.len())
         },
@@ -534,7 +534,7 @@ unsafe fn step(st: &mut GpuComputeState) {
     let out_chan = st.out_chan;
     let mut write = |bytes: &[u8]| -> i32 {
         if out_chan < 0 {
-            return -1;
+            return abi::answer::BAD_HANDLE;
         }
         (sys().channel_write)(out_chan, bytes.as_ptr(), bytes.len())
     };
@@ -675,7 +675,7 @@ unsafe fn poll_backend(dev: &mut gw::GpuDevice<'_>, awaiting: &mut [Await], rb: 
                     rb.as_mut_ptr(),
                     want as u32,
                 );
-                if got == -1 {
+                if got == abi::answer::RETRY {
                     // Still mapping. Nothing is lost by waiting a step.
                     continue;
                 }
@@ -806,7 +806,7 @@ unsafe fn translate(
             let payload = &record[gw::HEADER_LEN..];
             let kind = gw::get_u8(payload, 8).unwrap_or(gw::QUEUE_COMPUTE);
             let rc = if kind == gw::QUEUE_RASTER {
-                let len = gw::get_u32(payload, 12).unwrap_or(0) as usize;
+                let len = abi::wire::le::u32_at(payload, 12).unwrap_or(0) as usize;
                 let state = payload.get(16..16 + len).unwrap_or(&[]);
                 host_gpu_service_raster_pipeline(
                     slot as u32,
@@ -950,8 +950,8 @@ fn encode_exec(
                 let mut off = at + exec::exec_put_dispatch(&mut out[at..], pslot, bind_count)?;
                 for i in 0..bind_count {
                     let e = binds_offset + i * gw::BIND_ENTRY_LEN;
-                    let slot = gw::get_u16(bytes, e)?;
-                    let view = gw::get_u64(bytes, e + 4)?;
+                    let slot = abi::wire::le::u16_at(bytes, e)?;
+                    let view = abi::wire::le::u64_at(bytes, e + 4)?;
                     let vslot = dev.slot_of(view, gw::KIND_VIEW, OWNER)?;
                     let (res, offset, len) = dev.view_range(vslot)?;
                     // The pack's binding slot IS the shader's `@binding`
@@ -994,8 +994,8 @@ fn encode_exec(
                 let mut off = at + exec::exec_put_draw(&mut out[at..], pslot, bind_count)?;
                 for i in 0..bind_count {
                     let e = binds_offset + i * gw::BIND_ENTRY_LEN;
-                    let slot = gw::get_u16(bytes, e)?;
-                    let view = gw::get_u64(bytes, e + 4)?;
+                    let slot = abi::wire::le::u16_at(bytes, e)?;
+                    let view = abi::wire::le::u64_at(bytes, e + 4)?;
                     let vslot = dev.slot_of(view, gw::KIND_VIEW, OWNER)?;
                     let (res, offset, len) = dev.view_range(vslot)?;
                     exec::exec_put_bind(out, off, u32::from(slot), res, offset, len);
@@ -1057,8 +1057,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract; the provider is built on the heap the
     // module's arena sized, once, before any step.
@@ -1066,7 +1069,7 @@ pub unsafe extern "C" fn module_new(
         SYSCALLS = syscalls as *const SyscallTable;
         let provider = alloc_state(in_chan, out_chan);
         if provider.is_null() {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
         core::ptr::write(state as *mut State, State { provider });
     }

@@ -20,19 +20,6 @@
 //! error and logged — not silently mis-read.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
-#![allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    clippy::too_many_arguments,
-    reason = "fluxor module ABI: raw-pointer entry points are the contract and ABI fns carry a fixed arity"
-)]
 
 use core::ffi::c_void;
 
@@ -256,8 +243,8 @@ mod params_def {
                     let mut ok = true;
                     let mut i = 0;
                     while i < 32 {
-                        let hi = super::hex_nibble(unsafe { *d.add(i * 2) });
-                        let lo = super::hex_nibble(unsafe { *d.add(i * 2 + 1) });
+                        let hi = fluxor_abi::wire::hex::nibble(unsafe { *d.add(i * 2) });
+                        let lo = fluxor_abi::wire::hex::nibble(unsafe { *d.add(i * 2 + 1) });
                         match (hi, lo) {
                             (Some(h), Some(l)) => s.directive_pubkey[i] = (h << 4) | l,
                             _ => { ok = false; break; }
@@ -405,17 +392,6 @@ fn parse_dec(b: &[u8], at: usize) -> (u64, usize) {
     (v, i - at)
 }
 
-/// One hex nibble (lowercase or uppercase digit set of the CA/pubkey
-/// params).
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Parse 64 lowercase hex chars at `at` into `out`.
 fn parse_hex32(b: &[u8], at: usize, out: &mut [u8; 32]) -> bool {
     if at + 64 > b.len() {
@@ -559,15 +535,9 @@ unsafe fn build_request(s: &mut State) -> usize {
     } else {
         put(s, b"/blobs/sha256:");
         let digest = cur_fetch_digest(s);
-        let mut hex = [0u8; 64];
-        let mut i = 0;
-        while i < 32 {
-            const H: &[u8; 16] = b"0123456789abcdef";
-            hex[i * 2] = H[(digest[i] >> 4) as usize];
-            hex[i * 2 + 1] = H[(digest[i] & 0x0F) as usize];
-            i += 1;
-        }
-        put(s, &hex);
+        let mut text = [0u8; 64];
+        hex::encode(&digest, &mut text);
+        put(s, &text);
     }
     put(s, b" HTTP/1.1\r\nHost: ");
     let authority_len = s.authority_len as usize;
@@ -989,7 +959,7 @@ unsafe fn body_complete(s: &mut State) -> bool {
             s.phase = Phase::Idle;
             s.next_poll_ms = dev_millis(sys) + (s.poll_s as u64) * 1000;
             true
-        } else if rc == E_BUSY {
+        } else if rc == answer::BUSY {
             log_msg(s, b"[ota_reg] image already live (epoch not newer)");
             s.phase = Phase::Idle;
             s.next_poll_ms = dev_millis(sys) + (s.poll_s as u64) * 1000;
@@ -1297,9 +1267,13 @@ fluxor_rt::module_facts! {
 #[link_section = ".text.module_init"]
 pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
+/// # Safety
+/// Kernel module-ABI entry point: `state` is the loader-owned instance block
+/// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
+/// the config TLV blob of `params_len` bytes (may be null when it is empty).
 #[no_mangle]
 #[link_section = ".text.module_new"]
-pub extern "C" fn module_new(
+pub unsafe extern "C" fn module_new(
     in_chan: i32,
     out_chan: i32,
     _ctrl_chan: i32,
@@ -1309,31 +1283,29 @@ pub extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    unsafe {
-        if syscalls.is_null() || state.is_null() {
-            return -1;
-        }
-        if state_size < core::mem::size_of::<State>() {
-            return -2;
-        }
-        let s = &mut *(state as *mut State);
-        core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
-        s.syscalls = syscalls as *const SyscallTable;
-        s.net_in = in_chan;
-        s.net_out = out_chan;
-        s.phase = Phase::Init;
-        s.directive_chan = -1;
-        s.hasher = Sha256::new();
-        params_def::parse_tlv(s, params, params_len);
-        if !adopt_authority(s) {
-            log_err(
-                s,
-                b"[ota_reg] refusing to construct: authority must be host[:port], at most 128 bytes",
-            );
-            return -22;
-        }
-        0
+    if syscalls.is_null() || state.is_null() {
+        return abi::answer::INVALID;
     }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
+    }
+    let s = &mut *(state as *mut State);
+    core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
+    s.syscalls = syscalls as *const SyscallTable;
+    s.net_in = in_chan;
+    s.net_out = out_chan;
+    s.phase = Phase::Init;
+    s.directive_chan = -1;
+    s.hasher = Sha256::new();
+    params_def::parse_tlv(s, params, params_len);
+    if !adopt_authority(s) {
+        log_err(
+            s,
+            b"[ota_reg] refusing to construct: authority must be host[:port], at most 128 bytes",
+        );
+        return abi::answer::INVALID;
+    }
+    0
 }
 
 #[no_mangle]
@@ -1341,11 +1313,11 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         pump(s)
     }

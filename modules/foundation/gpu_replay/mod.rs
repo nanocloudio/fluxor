@@ -205,7 +205,7 @@ pub unsafe extern "C" fn module_new(
     s.arena = unsafe { (sys.heap_alloc)(ARENA_BYTES as u32) };
     s.pack_buf = unsafe { (sys.heap_alloc)(PACK_BUF as u32) };
     if s.cmd_buf.is_null() || s.ring.is_null() || s.arena.is_null() || s.pack_buf.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
 
     s.resources = [ResourceSlot::EMPTY; MAX_RESOURCES];
@@ -232,7 +232,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     // per step, single-threaded within this module's domain.
     let s = unsafe { &mut *(state as *mut GpuNullState) };
     if !s.ready {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     step(s);
     StepReturn::Continue
@@ -303,7 +303,7 @@ fn step(s: &mut GpuNullState) {
     };
     let write = |bytes: &[u8]| -> i32 {
         if out_chan < 0 {
-            return -1;
+            return abi::answer::FAILED;
         }
         // SAFETY: `bytes` is a live slice of the staging buffer for the
         // duration of the call.

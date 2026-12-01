@@ -36,7 +36,7 @@ use fluxor_rt::*;
 extern "C" {
     /// Open a WebSocket to `url_ptr[..url_len]` (URL is a UTF-8 string
     /// in the module's memory). Returns a non-negative socket handle on
-    /// success or negative errno. The shim opens the connection
+    /// success or negative answer. The shim opens the connection
     /// asynchronously — `host_ws_send` / `host_ws_recv` may return
     /// 0 / pending until the handshake completes.
     fn host_ws_open(url_ptr: *const u8, url_len: usize) -> i32;
@@ -129,8 +129,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<WsState>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<WsState>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.

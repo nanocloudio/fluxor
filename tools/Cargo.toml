@@ -46,6 +46,12 @@ default = ["host-test"]
 # cannot be enabled from a test target's own crate root.
 host-test = []
 
+# The tests' hold on the process environment (`project::test_env`) and the
+# hand-written schema helpers (`schema::raw_param`), for the binary's tests,
+# which link the library: on only through the dev-dependency on this package
+# below, never in a release build.
+test-support = []
+
 # Library target — gives integration tests under `tools/tests/` and
 # the auxiliary backend binaries under `src/bin/` access to individual
 # tool modules. `src/main.rs` remains the CLI entry point;
@@ -64,7 +70,7 @@ fluxor-abi = { path = "../crates/fluxor-abi" }
 # The library code modules link — crypto, the GPU device model, the continuity
 # cores, the font — so the host tools and their tests run the same code.
 fluxor-sdk = { path = "../crates/fluxor-sdk" }
-fluxor-contracts = { path = "../contracts" }
+fluxor-contracts = { path = "../crates/fluxor-contracts" }
 libc = "0.2.186"
 regex = "1.12.3"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -101,6 +107,8 @@ webpki-roots = "0.26.11"
 toml = "1.1.2"
 
 [dev-dependencies]
+# This package's own library with `test-support`, for the binary's tests.
+fluxor-tools = { path = ".", features = ["test-support"] }
 # The module runtime, for the tests that mount a module source as its
 # `.fmod` build compiles it.
 fluxor-rt = { path = "../crates/fluxor-rt" }

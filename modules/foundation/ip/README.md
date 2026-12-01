@@ -50,7 +50,7 @@ for a graph whose traffic is a few datagrams.
 | `auth_rsp` | input | `OctetStream` |  |
 | `auth_req` | output | `OctetStream` |  |
 
-Builds for: `rp2040`, `rp2350`, `bcm2712`, `linux`, `uefi`. [manifest.toml](manifest.toml) is the declaration.
+Builds for: `rp2040`, `rp2350`, `bcm2712`, `process`, `uefi`. [manifest.toml](manifest.toml) is the declaration.
 
 Every consumer reaches `ip` over a lane of its own (`[lanes]`), a module of
 the node's graph under the node owner and a workload's under its own:
@@ -165,11 +165,11 @@ IPv6 (aarch64; `v6t.rs`):
 A consumer opens a stream with `CMD_CONNECT_TO` (`net_proto`, 0x13), whose
 target carries an address family: `AF_INET` dials the literal at once,
 `AF_INET6` dials from an IPv6 address of the dialler's own — a workload's
-own, or for the node its first armed one no workload owns (`ENETUNREACH`
+own, or for the node its first armed one no workload owns (`UNREACHABLE`
 with none, or with the peer table full of live peers) — and `AF_NAME` is
 resolved here before the SYN goes out. A dial asking for a sideband the
 surface does not define (`flags` outside `TRACE | CURSORS`) is refused
-`EINVAL` on its tag.
+`INVALID` on its tag.
 
 The stub resolver is this module's: it owns the datagram path and the DHCP
 lease's DNS server, so resolution needs no sibling module and no contract of
@@ -181,7 +181,7 @@ DHCP's are, and only from port 53 of that server. Two dials of one name in
 flight share one query. A query unanswered after 3 s is sent once more with a
 fresh CSPRNG-drawn id; a second silence, a negative answer (NXDOMAIN, an
 error code, NOERROR with no A record), or no resolver to ask fails the dial
-`ENOENT` on its requester tag. `EAGAIN` means every pending slot is taken,
+`NOT_FOUND` on its requester tag. `RETRY` means every pending slot is taken,
 or the CSPRNG had no id to give.
 
 Answers are cached by TTL per owner — the node and each workload lane hold
@@ -202,7 +202,7 @@ codec the two share is `crates/fluxor-abi/src/contracts/net/dns_wire.rs`.
 name not in hand starts the lookup and the datagram is dropped without a
 report, because a datagram sender retransmits and the next send finds the
 answer. An address family other than `AF_INET` / `AF_NAME` is refused
-`EAFNOSUPPORT`.
+`WRONG_MODE`.
 
 ## Workload reachability
 
@@ -225,7 +225,7 @@ and realizes what the node agent writes to the kernel:
 - **Address removal.** An address removed (`ADDR_DEL`, a held address
   withdrawn) or given to another owner takes what was latched to it:
   connections close with nothing on the wire, their consumers told
-  (`MSG_CLOSED`, or `ENETUNREACH` for a connect still opening); a listener
+  (`MSG_CLOSED`, or `UNREACHABLE` for a connect still opening); a listener
   or datagram endpoint moves to another address its owner holds, or closes
   when there is none. Nothing made for one address ever sends from whatever
   later takes its slot.
@@ -235,7 +235,7 @@ and realizes what the node agent writes to the kernel:
   there is no solicitation.
 - **`net.policy` tables** named by `policy_tables` (`policy.rs`): this
   module ATTACHes as their one enforcer, declaring `policy_bytes` as the
-  most of each it holds (the store refuses a larger REPLACE, `E2BIG`), and
+  most of each it holds (the store refuses a larger REPLACE, `TOO_BIG`), and
   judges each flow's first packet with the shared evaluator — streams at
   connect and at an inbound SYN, datagrams when their flow begins (and per
   packet for an inbound datagram on no flow), echo requests to a workload.
@@ -254,15 +254,16 @@ and realizes what the node agent writes to the kernel:
   no two services on the node overlap — and a backend port of 0 is the port
   dialled. A stream keeps its backend; a datagram flow re-picks when its
   backend leaves the set; a service with no backends refuses
-  (`ECONNREFUSED`, `MSG_DG_ERROR`). Inbound translation for clients off the
+  (`REFUSED`, `MSG_DG_ERROR`). Inbound translation for clients off the
   node is not offered (`DNAT_LOCAL` without `DNAT`).
 
-## On Linux
+## On a process host
 
-The hosted runtime ordinarily uses `linux_net` (host sockets) and no `ip`.
-A graph that needs a stack owning its connections — the transport-continuity
-surfaces checkpoint them — runs `ip` over the `linux_eth` native frame
-driver instead.
+A process host's runtime ordinarily uses the host's own net provider (host
+sockets) and no `ip`. A graph that needs a stack owning its connections — the
+transport-continuity surfaces checkpoint them — runs `ip` over the host's
+native frame driver instead. Each host's pair is in its docs under
+[docs/hosts/](../../../docs/hosts/).
 
 ## Transport continuity
 
@@ -343,7 +344,7 @@ loopback or IPv4-mapped source; off-subnet traffic leaves by the longest
 matching peer route whose peer is on the link, else by the configured
 gateway, and with neither is not sent; ARP mappings are created only by a
 correlated ARP reply; one transmit frame per datagram, no packet past the
-1500-byte link MTU (`EMSGSIZE` past it). `net.policy` tables name IPv4
+1500-byte link MTU (`MESSAGE_TOO_LONG` past it). `net.policy` tables name IPv4
 addresses: while one judges packets, an IPv6 flow it would judge is dropped.
 See the module doc comment and [network.md](../../../docs/architecture/network.md).
 
@@ -358,12 +359,12 @@ cannot be used for reflection; suppressions are counted, not logged.
 An `ep_id` is a slot index in the shared connection table, allocated from a
 random offset and echoed by the consumer on every `CMD_DG_SEND_TO` /
 `CMD_DG_CLOSE`. A command naming a slot that holds no live endpoint is
-refused with `ENOTSOCK` and metered.
+refused with `BAD_HANDLE` and metered.
 
 The bind identity is `(protocol, local_port, local_slot)` plus the owner
 it is made as. A repeated bind of the same identity by the same owner resolves to the
 existing endpoint; a bind whose reachability overlaps one already held is
-refused with `EADDRINUSE`. The same port at two workloads' addresses is two
+refused with `ADDRESS_IN_USE`. The same port at two workloads' addresses is two
 endpoints.
 
 An owner's bind — a TCP listener or a datagram endpoint — serves every
@@ -371,7 +372,7 @@ address its owner holds, IPv4 and IPv6 alike, so a dual-stack workload is
 reached on both families through one bind; the host wildcard serves only the
 addresses no workload owns. What it sends leaves from the owner's own address
 of the destination's family, and a family the owner holds no address of is
-refused `ENETUNREACH`: a workload's traffic never leaves from the node's or
+refused `UNREACHABLE`: a workload's traffic never leaves from the node's or
 another workload's address, except IPv4 to a destination outside its cluster
 prefixes, which leaves from the node's address and the endpoint's egress port.
 
@@ -379,9 +380,9 @@ prefixes, which leaves from the node's address and the endpoint's egress port.
 kernel's to say: a bind is made as the owner `channel::FACTS` attests for
 the channel it arrived on (a workload lane's owner from `NET_LANE_TAKE`), on
 that owner's own address, and a send or close is admitted only on an
-endpoint its channel's owner holds — `EPERM` otherwise, counted in
+endpoint its channel's owner holds — `DENIED` otherwise, counted in
 `dg_ep_perm`. Liveness is decided first, so a released handle still answers
-`ENOTSOCK`. No datagram or stream record carries an owner; a bind naming
+`BAD_HANDLE`. No datagram or stream record carries an owner; a bind naming
 nothing but a port and flags is the only bind there is. Within one channel
 the owner is one: the modules sharing the node's `net_in` through a merge
 are the graph owner's, and a lane is one workload's.

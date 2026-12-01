@@ -46,7 +46,7 @@ const RING_MASK: u32 = (RING_SLOTS - 1) as u32;
 /// `abi::CHANNEL_BUFFER_SIZE` so any payload the producer-side mailbox
 /// can hold also fits in a cross-domain SPSC slot — undersizing this
 /// stalls the producer mailbox at READY (the pump's `channel_read`
-/// returns EINVAL, the frame is never consumed).
+/// returns INVALID, the frame is never consumed).
 pub const SLOT_DATA_SIZE: usize = crate::abi::CHANNEL_BUFFER_SIZE;
 
 // ── Cross-domain telemetry ────────────────────────────────────────────────
@@ -62,8 +62,7 @@ pub const SLOT_DATA_SIZE: usize = crate::abi::CHANNEL_BUFFER_SIZE;
 //   channel without room for the next frame. Nothing is lost, but a sustained
 //   rate means the destination is under-served.
 //
-// `cross_domain_stats()` reads both and `cross_domain_stats_reset()` zeroes
-// them.
+// `cross_domain_stats()` reads both.
 
 use crate::arch::atomic::AtomicU64;
 
@@ -77,13 +76,6 @@ pub fn cross_domain_stats() -> (u64, u64) {
         CROSS_DOMAIN_DROPS.load(Ordering::Relaxed),
         CROSS_DOMAIN_BACKPRESSURE.load(Ordering::Relaxed),
     )
-}
-
-/// Zero the cross-domain counters, for a diagnostic window.
-pub fn cross_domain_stats_reset() {
-    use crate::arch::atomic::Ordering;
-    CROSS_DOMAIN_DROPS.store(0, Ordering::Relaxed);
-    CROSS_DOMAIN_BACKPRESSURE.store(0, Ordering::Relaxed);
 }
 
 /// Per-domain queue depth, indexed by destination `domain_id`. The

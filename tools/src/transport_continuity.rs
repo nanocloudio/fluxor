@@ -7,11 +7,6 @@
 //! to guarantee that is one source. The canonical encoding is also pinned
 //! by a digest vector, so an implementation outside this source is held to
 //! the same bytes.
-#![allow(
-    dead_code,
-    reason = "the contract surface is shared by anchors, providers and \
-              mirrors; the host tests reach the provider half"
-)]
 
 pub use fluxor_sdk::cores::transport_continuity::*;
 pub use fluxor_sdk::cores::transport_continuity_record::*;
@@ -1135,7 +1130,7 @@ mod tests {
     /// All-zero bytes must be a value of `T`.
     #[expect(
         clippy::unnecessary_box_returns,
-        reason = "the value is built in heap memory: it is larger than a test thread's stack"
+        reason = "a `TsState` is larger than a test thread's stack, so it is zeroed in the heap"
     )]
     unsafe fn zeroed<T>() -> Box<T> {
         // SAFETY: the caller's.

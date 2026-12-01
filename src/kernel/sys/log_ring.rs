@@ -36,7 +36,7 @@
 //! pointers, which a consumer on another core reads without the lock.
 //! Drop-new leaves every tail to its consumer.
 
-use super::ring::{DropUnit, Ring, WhenIdle};
+use super::ring::{DropUnit, Pushed, Ring, WhenIdle};
 
 /// Ring capacity, from the kernel's capacity profile
 /// (`config::LOG_RING_CAPACITY`): a power of two, sized to cover early boot
@@ -122,6 +122,15 @@ impl LogRing {
     #[inline]
     pub fn push_record(&self, bytes: &[u8]) {
         let _ = self.0.push_bytes(bytes);
+    }
+
+    /// Publish one record only if every active consumer keeps a quarter of
+    /// the ring free after it ([`Ring::try_push`]), so a producer that fills
+    /// the ring as fast as it drains never crowds out the kernel's own
+    /// records. A refusal is counted in the dropped bytes of each consumer it
+    /// would have crowded, as a drop is.
+    pub fn try_push_record(&self, bytes: &[u8]) -> Pushed {
+        self.0.try_push(bytes.len(), CAPACITY / 4, |i| bytes[i])
     }
 
     /// Drain for the local (platform-owned) debug transport. Advances the
@@ -248,6 +257,11 @@ pub fn disable_local() {
 #[inline]
 pub fn push_record(bytes: &[u8]) {
     LOG.push_record(bytes)
+}
+
+/// [`LogRing::try_push_record`] on the kernel's ring, [`LOG`].
+pub fn try_push_record(bytes: &[u8]) -> Pushed {
+    LOG.try_push_record(bytes)
 }
 
 /// [`LogRing::drain_local`] on the kernel's ring, [`LOG`].

@@ -11,7 +11,7 @@
 //! is pulled only once the previous one is fully written, so a consumer sees
 //! whole frames back to back with natural back-pressure.
 //!
-//! **Stopping is final here.** When the host reports `ENDED` this leaf
+//! **Stopping is final here.** When the host reports `NO_DEVICE` this leaf
 //! latches and never pulls again. Re-asking would re-open the browser's
 //! share dialog — a graph that quietly re-acquired someone's screen after
 //! they stopped sharing it would be doing the one thing this whole surface
@@ -23,7 +23,7 @@
 //! with one frame of the shared surface as RGB565 little-endian pixels, rows
 //! top to bottom, writes its width and height to `extent` (two `u32`s), and
 //! answers the pixel bytes written, 0 when no frame is available yet, or a
-//! negative to end the capture — `ENDED` when the person ended it. The host
+//! negative to end the capture — `NO_DEVICE` when the person ended it. The host
 //! starts `getDisplayMedia` lazily on the first call and scales the shared
 //! surface down to the room it is given.
 
@@ -40,14 +40,6 @@ use fluxor_rt::*;
 extern "C" {
     fn host_display_frame(buf: *mut u8, len: usize, extent: *mut u32) -> i32;
 }
-
-/// The host's "the person stopped sharing" answer.
-///
-/// Mirrored as `DISPLAY_ENDED` in `host_shims.js`; the two sides of one
-/// value, so a change here is a change there. Everything else the host can
-/// answer is a length or 0 — see [`module_step`] for why anything outside
-/// that set ends the capture rather than being waited on.
-const ENDED: i32 = -2;
 
 /// The format this source produces.
 const FORMAT: u8 = video_raster::FORMAT_RGB565;
@@ -179,8 +171,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -213,7 +208,7 @@ pub unsafe extern "C" fn module_new(
                 sys,
                 format_args!("[display-capture] `width` and `height` are required"),
             );
-            return abi::registry::errno::EINVAL;
+            return abi::registry::answer::INVALID;
         }
         let cap = frame_bytes(s.max_w, s.max_h);
         s.buf_ptr = grow(cap);
@@ -222,7 +217,7 @@ pub unsafe extern "C" fn module_new(
                 sys,
                 format_args!("[display-capture] no memory for a {cap}-byte frame buffer"),
             );
-            return abi::registry::errno::ENOMEM;
+            return abi::registry::answer::NO_MEMORY;
         }
         s.buf_cap = cap as u32;
     }
@@ -264,14 +259,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 break; // no frame ready
             }
             if n < 0 {
-                // `ENDED` is the person stopping. Any other negative is a
+                // `NO_DEVICE` is the person stopping (`DISPLAY_ENDED` in
+                // `host_shims.js`). Any other negative is a
                 // host that cannot serve this capture at all — a different
                 // reason with the same honest answer, that the stream is
                 // over. Waiting on the second instead would be
                 // indistinguishable from a share dialog nobody has answered
                 // yet: a leaf producing nothing, forever, for a reason no one
                 // can see.
-                debug_assert!(n == ENDED, "host_display_frame returned an undeclared rc");
+                debug_assert!(
+                    n == abi::answer::NO_DEVICE,
+                    "host_display_frame returned an undeclared rc"
+                );
                 st.ended = true;
                 break;
             }

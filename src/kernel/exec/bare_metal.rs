@@ -9,10 +9,8 @@
 //! - bounded pending-module completion, under one budget
 //!   (`graph_build::GraphWalk` counts polls against it).
 //!
-//! The rest of the boot sequence is still platform-owned. It is expressed as
-//! shared functions rather than a platform trait because the steps that
-//! genuinely differ have not settled, and a trait spanning them would fix one
-//! platform's shape as the contract for both.
+//! The rest of the boot sequence is each platform's, calling these shared
+//! functions where the steps are the same.
 
 use crate::kernel::workload::owner_plan;
 

@@ -7,7 +7,7 @@ use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
 use crate::kernel::ipc::event;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::sys::hal;
 
 /// The timer contract's id: the contract field of every timer handle.
@@ -27,7 +27,7 @@ struct TimerSlot {
     generation: AtomicU16,
     /// Deadline in milliseconds (from Instant epoch), wrapping-safe comparison
     deadline_ms: AtomicU32,
-    /// The owner has been woken for THIS arming. A timer is an fd: the
+    /// The owner has been woken for THIS arming. A timer is a handle: the
     /// kernel steps its owner once when it fires (`timer_pump`), and the
     /// owner reads `POLL_IN` and re-arms or cancels. Without the latch an
     /// expired-but-unconsumed timer would wake its owner every pass — a
@@ -82,13 +82,13 @@ fn now_ms() -> u32 {
 }
 
 /// Create a new timer owned by the current module: its handle, or a negative
-/// errno.
+/// answer.
 pub fn timer_create() -> i32 {
     use crate::abi::contracts::resource::POOL_TIMERS;
     use crate::kernel::sys::resource_ledger as ledger;
     if !ledger::enforced_allows(POOL_TIMERS, timer_in_use_count() as u32 + 1) {
         ledger::deny(POOL_TIMERS);
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     }
     let owner = crate::kernel::exec::scheduler::current_module_id();
     for (i, timer) in timers().iter().enumerate() {
@@ -108,7 +108,7 @@ pub fn timer_create() -> i32 {
         }
     }
     crate::kernel::sys::resource_ledger::deny(crate::abi::contracts::resource::POOL_TIMERS);
-    errno::ENOSPC
+    answer::NO_SPACE
 }
 
 /// Allocated timer slots — resource-ledger sample for `POOL_TIMERS`.
@@ -119,21 +119,21 @@ pub fn timer_in_use_count() -> usize {
         .count()
 }
 
-/// The timer `fd` names, when it is live and the calling module's; `EBADF`
+/// The timer `handle` names, when it is live and the calling module's; `BAD_HANDLE`
 /// otherwise.
-fn owned_timer(fd: i32) -> Result<&'static TimerSlot, i32> {
+fn owned_timer(handle: i32) -> Result<&'static TimerSlot, i32> {
     crate::kernel::ipc::handle::resolve_owned(
         timers(),
         TIMER,
-        fd,
+        handle,
         crate::kernel::exec::scheduler::current_module_id(),
     )
     .map(|(_, t)| t)
 }
 
 /// Start (or restart) a timer with a delay in milliseconds.
-pub fn timer_set(fd: i32, delay_ms: u32) -> i32 {
-    let timer = match owned_timer(fd) {
+pub fn timer_set(handle: i32, delay_ms: u32) -> i32 {
+    let timer = match owned_timer(handle) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -145,8 +145,8 @@ pub fn timer_set(fd: i32, delay_ms: u32) -> i32 {
 }
 
 /// Cancel an active timer (stop it without destroying).
-pub fn timer_cancel(fd: i32) -> i32 {
-    let timer = match owned_timer(fd) {
+pub fn timer_cancel(handle: i32) -> i32 {
+    let timer = match owned_timer(handle) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -156,8 +156,8 @@ pub fn timer_cancel(fd: i32) -> i32 {
 }
 
 /// Destroy a timer and free its slot.
-pub fn timer_destroy(fd: i32) -> i32 {
-    let timer = match owned_timer(fd) {
+pub fn timer_destroy(handle: i32) -> i32 {
+    let timer = match owned_timer(handle) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -168,7 +168,7 @@ pub fn timer_destroy(fd: i32) -> i32 {
     0
 }
 
-/// The kernel's side of "a timer is an fd": service every armed timer once
+/// The kernel's side of "a timer is a handle": service every armed timer once
 /// per pacing pass. An expired timer whose owner has not yet been woken for
 /// this arming latches the owner's wake bit — exactly what `event_signal`
 /// does for an event — so a wake pass runs it and it finds
@@ -213,8 +213,8 @@ pub fn timer_pump(domain_id: u8) -> Option<u32> {
 
 /// Non-destructive readiness of a timer the calling module owns: the timer
 /// contract's `HANDLE_POLL`.
-pub fn timer_poll(fd: i32, events: u32) -> i32 {
-    match owned_timer(fd) {
+pub fn timer_poll(handle: i32, events: u32) -> i32 {
+    match owned_timer(handle) {
         Ok(t) if events & crate::abi::kernel_abi::poll::IN != 0 && timer_is_expired(t) => {
             crate::abi::kernel_abi::poll::IN as i32
         }

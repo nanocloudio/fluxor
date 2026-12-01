@@ -60,7 +60,7 @@ struct Open {
     phase: u8,
     /// The store has answered `Ready`.
     announced: u8,
-    /// The open could not finish: every op answers `EIO`.
+    /// The open could not finish: every op answers `IO_FAILED`.
     failed: u8,
     /// `store.bak` existed: it is the authority this open replays.
     from_bak: u8,
@@ -131,9 +131,9 @@ enum OpenStep {
 }
 
 /// A filesystem answer that is not yet a decision: the call is asked again
-/// next step (`EAGAIN`), byte-identical (`EINPROGRESS`).
+/// next step (`RETRY`), byte-identical (`IN_PROGRESS`).
 fn undecided(rc: i32) -> bool {
-    rc == EAGAIN || rc == EINPROGRESS
+    rc == RETRY || rc == IN_PROGRESS
 }
 
 fn fs_call(s: &State, handle: i32, op: u32, arg: &mut [u8]) -> i32 {
@@ -178,18 +178,19 @@ fn fs_publish(s: &State, name: &[u8]) -> i32 {
     fs_path(s, fs::FSYNC_NAME, name)
 }
 
-fn fs_close(s: &State, fd: i32) {
-    if fd >= 0 {
-        let _ = fs_call(s, fd, fs::CLOSE, &mut []);
+fn fs_close(s: &State, file: i32) {
+    if file >= 0 {
+        let _ = fs_call(s, file, fs::CLOSE, &mut []);
     }
 }
 
-/// The device a `LocalDurable` fence on `fd` names.
-fn fs_device(s: &State, fd: i32) -> Option<u64> {
+/// The device a `LocalDurable` fence on `file` names.
+fn fs_device(s: &State, file: i32) -> Option<u64> {
     let mut out = [0u8; abi::fence::WIRE_MAX_LEN];
     // SAFETY: `out` is writable for its length.
-    let rc =
-        unsafe { (s.sys().provider_query)(fd, query_key::LAST_FENCE, out.as_mut_ptr(), out.len()) };
+    let rc = unsafe {
+        (s.sys().provider_query)(file, query_key::LAST_FENCE, out.as_mut_ptr(), out.len())
+    };
     if rc <= 0 {
         return None;
     }
@@ -200,7 +201,7 @@ fn fs_device(s: &State, fd: i32) -> Option<u64> {
 }
 
 /// The open cannot finish: say where and why, close what it holds, and
-/// answer `EIO` from now on. Phases and errnos are numbers in the log line
+/// answer `IO_FAILED` from now on. Phases and answers are numbers in the log line
 /// (the open's phases are the `OPEN_*` constants of `log.rs`).
 fn open_fail(s: &mut State, e: i32) -> OpenStep {
     let mut msg = [0u8; 64];
@@ -208,7 +209,7 @@ fn open_fail(s: &mut State, e: i32) -> OpenStep {
     msg[..head.len()].copy_from_slice(head);
     let mut n = head.len();
     n += fmt_u32(u32::from(s.open.phase), &mut msg[n..]);
-    let mid = b" errno -";
+    let mid = b" answer -";
     msg[n..n + mid.len()].copy_from_slice(mid);
     n += mid.len();
     n += fmt_u32(e.unsigned_abs(), &mut msg[n..]);
@@ -271,11 +272,11 @@ fn open_phase(s: &mut State) -> PhaseResult {
                 return Ok(false);
             }
             if rc < 0 {
-                return Err(EIO);
+                return Err(IO_FAILED);
             }
             s.open.caps = u32::from_le_bytes(w);
             if s.open.caps & FS_NEEDS != FS_NEEDS {
-                return Err(ENOSYS);
+                return Err(UNKNOWN_OP);
             }
             s.open.phase = OPEN_MKDIR;
             s.open.level = 1;
@@ -298,7 +299,7 @@ fn open_phase(s: &mut State) -> PhaseResult {
             if undecided(rc) {
                 return Ok(false);
             }
-            if rc < 0 && rc != EEXIST {
+            if rc < 0 && rc != EXISTS {
                 return Err(rc);
             }
             s.open.level = (end + 1) as u16;
@@ -336,7 +337,7 @@ fn open_phase(s: &mut State) -> PhaseResult {
             if undecided(rc) {
                 return Ok(false);
             }
-            if rc == ENOENT {
+            if rc == NOT_FOUND {
                 s.open.phase = OPEN_FRESH;
             } else if rc < 0 {
                 return Err(rc);
@@ -427,7 +428,7 @@ fn open_phase(s: &mut State) -> PhaseResult {
             if undecided(rc) {
                 return Ok(false);
             }
-            if rc < 0 && rc != ENOENT {
+            if rc < 0 && rc != NOT_FOUND {
                 return Err(rc);
             }
             s.open.phase = OPEN_LOG_CREATE;
@@ -472,7 +473,7 @@ fn open_phase(s: &mut State) -> PhaseResult {
             }
             fs_close(s, s.open.src);
             s.open.src = -1;
-            s.log_fd = s.open.dst;
+            s.log_file = s.open.dst;
             s.log_len = s.open.valid;
             s.open.dst = -1;
             s.open.phase = OPEN_BAK_UNLINK;
@@ -483,7 +484,7 @@ fn open_phase(s: &mut State) -> PhaseResult {
             if undecided(rc) {
                 return Ok(false);
             }
-            if rc < 0 && rc != ENOENT {
+            if rc < 0 && rc != NOT_FOUND {
                 return Err(rc);
             }
             s.open.phase = OPEN_BAK_GONE;
@@ -505,7 +506,7 @@ fn open_phase(s: &mut State) -> PhaseResult {
             if rc < 0 {
                 return Err(rc);
             }
-            s.log_fd = rc;
+            s.log_file = rc;
             s.log_len = 0;
             s.open.phase = OPEN_FRESH_NAME;
             Ok(true)
@@ -587,17 +588,17 @@ fn feed(s: &mut State, at: &mut usize, end: usize) -> Result<(), i32> {
                 s.open.kl = u16::from_le_bytes([h[9], h[10]]);
                 s.open.vl = u32::from_le_bytes([h[11], h[12], h[13], h[14]]);
                 if s.open.op != OP_PUT && s.open.op != OP_DELETE {
-                    return Err(EIO);
+                    return Err(IO_FAILED);
                 }
                 if s.open.kl == 0 {
-                    return Err(EIO);
+                    return Err(IO_FAILED);
                 }
                 // The record's block, its key written in as it is read: a
                 // put's with room for its value, a delete's the key alone.
                 let vl = if s.open.op == OP_PUT { s.open.vl } else { 0 };
                 let b = block_alloc_raw(s, usize::from(s.open.kl), vl);
                 if b.is_null() {
-                    return Err(ENOSPC);
+                    return Err(NO_SPACE);
                 }
                 s.open.block = b;
                 s.open.key_got = 0;
@@ -617,7 +618,7 @@ fn feed(s: &mut State, at: &mut usize, end: usize) -> Result<(), i32> {
             *at += take;
             if s.open.key_got == s.open.kl {
                 if !utf8_valid(block_key(s.open.block, s.open.kl)) {
-                    return Err(EIO);
+                    return Err(IO_FAILED);
                 }
                 s.open.val_got = 0;
                 s.open.pstate = PARSE_VAL;
@@ -657,7 +658,7 @@ fn replay_record(s: &mut State) -> Result<(), i32> {
     if s.open.op == OP_PUT {
         let Some((slot, at)) = slot_for(s, key) else {
             block_release(s, b);
-            return Err(ENOMEM);
+            return Err(NO_MEMORY);
         };
         apply_put(s, slot, at, b, s.open.kl, s.open.vl, rev);
     } else {
@@ -697,7 +698,7 @@ fn copy_some(s: &mut State, next: u8) -> PhaseResult {
             return Ok(false);
         }
         if n <= 0 {
-            return Err(EIO);
+            return Err(IO_FAILED);
         }
         s.open.read += n as u64;
         s.open.buf_at = 0;
@@ -712,7 +713,7 @@ fn copy_some(s: &mut State, next: u8) -> PhaseResult {
         return Ok(false);
     }
     if n <= 0 {
-        return Err(if n < 0 { n } else { ENOSPC });
+        return Err(if n < 0 { n } else { NO_SPACE });
     }
     s.open.buf_at += n as u32;
     s.open.written += n as u64;
@@ -787,29 +788,35 @@ fn ask_of(s: &State, opcode: u32, a: &[u8], extra: u64) -> [u8; 32] {
     h.finalize()
 }
 
-/// Begin a write of `block` (a put, `op` OP_PUT) or of `slot`'s delete into
-/// the log, decided now when the log takes it whole and fenced inside this
-/// call. `Some(rc)` decided, `None` in flight.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a write's whole description: the ask, op, slot, its place and the block's parts"
-)]
-fn begin_write(
-    s: &mut State,
-    ask: [u8; 32],
+/// One write the log takes: a put of `block` (`op` OP_PUT, its key `kl`
+/// and value `vl` bytes long) or the delete of `slot` (`kl` its key's
+/// length), and `at`, its place in the table.
+#[derive(Clone, Copy)]
+struct LogWrite {
     op: u8,
     slot: u32,
     at: Option<usize>,
     block: *mut u8,
     kl: u16,
     vl: u32,
-    stream: i16,
-) -> Option<i32> {
+}
+
+/// Begin `write` into the log, decided now when the log takes it whole
+/// and fenced inside this call. `Some(rc)` decided, `None` in flight.
+fn begin_write(s: &mut State, ask: [u8; 32], write: LogWrite, stream: i16) -> Option<i32> {
     let rev = s.revision + 1;
     if s.durable == DURABLE_OFF {
-        land(s, op, slot, at, block, kl, vl, rev);
+        land(s, &write, rev);
         return Some(0);
     }
+    let LogWrite {
+        op,
+        slot,
+        at,
+        block,
+        kl,
+        vl,
+    } = write;
     let w = &mut s.inflight;
     *w = InFlight::EMPTY;
     w.live = 1;
@@ -840,21 +847,16 @@ fn begin_write(
     drive(s)
 }
 
-/// Install a write that has reached the log.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the landed write's whole description: op, slot, its place, the block's parts and its revision"
-)]
-fn land(
-    s: &mut State,
-    op: u8,
-    slot: u32,
-    at: Option<usize>,
-    block: *mut u8,
-    kl: u16,
-    vl: u32,
-    rev: u64,
-) {
+/// Install a write that has reached the log, at revision `rev`.
+fn land(s: &mut State, write: &LogWrite, rev: u64) {
+    let LogWrite {
+        op,
+        slot,
+        at,
+        block,
+        kl,
+        vl,
+    } = *write;
     let key = {
         let mut k = [0u8; STORAGE_KEY_MAX];
         let src = if op == OP_PUT {
@@ -903,7 +905,7 @@ fn drive(s: &mut State) -> Option<i32> {
                     let v = block_val(block, kl, vl);
                     (v[at..].as_mut_ptr(), v.len() - at)
                 };
-                let n = fs_bulk(s, s.log_fd, fs::WRITE, p, len);
+                let n = fs_bulk(s, s.log_file, fs::WRITE, p, len);
                 if undecided(n) {
                     return None;
                 }
@@ -913,14 +915,14 @@ fn drive(s: &mut State) -> Option<i32> {
                 s.inflight.written += n as u64;
             }
             _ => {
-                let rc = fs_call(s, s.log_fd, fs::FSYNC, &mut []);
+                let rc = fs_call(s, s.log_file, fs::FSYNC, &mut []);
                 if undecided(rc) {
                     return None;
                 }
                 if rc < 0 {
                     return Some(write_failed(s));
                 }
-                if let Some(d) = fs_device(s, s.log_fd) {
+                if let Some(d) = fs_device(s, s.log_file) {
                     s.device = d;
                     s.device_known = 1;
                 }
@@ -930,7 +932,15 @@ fn drive(s: &mut State) -> Option<i32> {
                 let at = (w.at != u32::MAX).then_some(w.at as usize);
                 s.log_len += w.written;
                 s.inflight.live = 0;
-                land(s, op, slot, at, block, kl, vl, rev);
+                let write = LogWrite {
+                    op,
+                    slot,
+                    at,
+                    block,
+                    kl,
+                    vl,
+                };
+                land(s, &write, rev);
                 if stream >= 0 {
                     writes_mut(s)[stream as usize].committed = 1;
                 }
@@ -943,7 +953,7 @@ fn drive(s: &mut State) -> Option<i32> {
 /// A write the log refused: nothing lands. The log may now end in part of
 /// its record, so it is rewritten from its fenced records the way an open
 /// rewrites it (copied out to `store.bak`, then back), which cuts the part
-/// off; the store answers `EAGAIN` until that is done.
+/// off; the store answers `RETRY` until that is done.
 fn write_failed(s: &mut State) -> i32 {
     log(
         s,
@@ -956,13 +966,13 @@ fn write_failed(s: &mut State) -> i32 {
     if op == OP_PUT {
         block_release(s, block);
     }
-    fs_close(s, s.log_fd);
-    s.log_fd = -1;
+    fs_close(s, s.log_file);
+    s.log_file = -1;
     s.open.valid = s.log_len;
     s.open.from_bak = 0;
     s.open.announced = 0;
     s.open.phase = OPEN_CPY_CREATE;
-    ERROR
+    FAILED
 }
 
 /// The store's step: an undecided write whose caller stopped asking is
@@ -984,16 +994,16 @@ fn carry_inflight(s: &mut State) {
 }
 
 /// Answer a write asked again: the write in flight driven on, a decision
-/// the step kept, or `None` for a request not seen before. `EBUSY` while a
+/// the step kept, or `None` for a request not seen before. `BUSY` while a
 /// different write is in flight.
 fn reask(s: &mut State, ask: &[u8; 32], arg: &mut [u8]) -> Option<i32> {
     if s.inflight.live != 0 {
         if &s.inflight.ask != ask {
-            return Some(EBUSY);
+            return Some(BUSY);
         }
         let rev = s.inflight.rev;
         return Some(match drive(s) {
-            None => EINPROGRESS,
+            None => IN_PROGRESS,
             Some(0) => {
                 write_fence(write_fence_of(s, rev), arg);
                 0
@@ -1015,7 +1025,7 @@ fn reask(s: &mut State, ask: &[u8; 32], arg: &mut [u8]) -> Option<i32> {
 /// The answer of a write `begin_write` started.
 fn answer_write(s: &mut State, started: Option<i32>, arg: &mut [u8]) -> i32 {
     match started {
-        None => EINPROGRESS,
+        None => IN_PROGRESS,
         Some(0) => {
             let rev = s.revision;
             write_fence(write_fence_of(s, rev), arg);

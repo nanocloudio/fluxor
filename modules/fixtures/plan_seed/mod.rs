@@ -21,7 +21,7 @@ const BATCH: usize = 256;
 #[repr(C)]
 pub struct State {
     syscalls: *const SyscallTable,
-    /// The telemetry slot `TLM_SUBSCRIBE` answered, or the errno.
+    /// The telemetry slot `TLM_SUBSCRIBE` answered, or the answer.
     slot: i32,
     /// The PSTATUS cadence asked of the kernel, in ms.
     interval_ms: u32,
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return abi::answer::INVALID;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);

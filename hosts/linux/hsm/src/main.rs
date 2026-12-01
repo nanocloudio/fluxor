@@ -31,7 +31,7 @@
 //! - `CKA_ID` is the sealed record: `FXVK` ‖ namespace:u32 ‖ suite:u16 ‖
 //!   usage:u32, little-endian. The usage is sealed at creation and checked
 //!   on every op; a key under the name whose record this provider did not
-//!   write is refused (`EACCES`), never generated over.
+//!   write is refused (`DENIED`), never generated over.
 //!
 //! These are the names the in-kernel PKCS#11 backend writes, so a token
 //! keeps its keys across the move.
@@ -55,9 +55,12 @@ use cryptoki::session::{Session, UserType};
 use cryptoki::slot::Slot;
 use cryptoki::types::AuthPin;
 
+use fluxor_abi::answer::{
+    BUSY, DENIED, EXISTS, FAILED, INVALID, NOT_FOUND, NO_MEMORY, SHORT_BUFFER, UNKNOWN_OP,
+};
 use fluxor_abi::contracts::key_custody as kc;
 use fluxor_abi::contracts::key_vault::{suite, usage};
-use fluxor_abi::errno::{EACCES, EBUSY, EEXIST, EINVAL, ENOENT, ENOMEM, ENOSYS, ERANGE, ERROR};
+use fluxor_abi::wire::hex::Hex;
 use fluxor_host_lane::provider::{args, Call, Handler, Identity, Provider};
 
 /// DER of the `secp256r1` named-curve OID `1.2.840.10045.3.1.7`, for
@@ -102,12 +105,7 @@ fn normalise_low_s(sig: &mut [u8; 64]) {
 
 /// The `CKA_LABEL` a named key is filed under.
 fn token_name(ns: u32, label: &[u8]) -> Vec<u8> {
-    use std::fmt::Write;
-    let mut s = format!("fluxor-kv/{ns:08x}/");
-    for b in label {
-        let _ = write!(s, "{b:02x}");
-    }
-    s.into_bytes()
+    format!("fluxor-kv/{ns:08x}/{}", Hex(label)).into_bytes()
 }
 
 /// A token key's `CKA_ID`.
@@ -308,8 +306,8 @@ struct Found {
     usage: u32,
 }
 
-/// The token key `(ns, label)` names: `Ok(None)` when none, `EACCES` for one
-/// whose record this provider did not write, `ERROR` when the token cannot
+/// The token key `(ns, label)` names: `Ok(None)` when none, `DENIED` for one
+/// whose record this provider did not write, `FAILED` when the token cannot
 /// be searched or the name holds more than one key.
 fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Found>, i32> {
     let name = token_name(ns, label);
@@ -321,7 +319,7 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
         ])
         .map_err(|e| {
             fluxor_host_lane::error!("C_FindObjects: {e}");
-            ERROR
+            FAILED
         })?;
     let private = match privs.as_slice() {
         [] => return Ok(None),
@@ -331,7 +329,7 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
                 "the token holds {} private keys under one name; refusing to pick",
                 many.len()
             );
-            return Err(ERROR);
+            return Err(FAILED);
         }
     };
     let record = session
@@ -346,7 +344,7 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
         .unwrap_or_default();
     let Some((suite, usage)) = parse_record(ns, &record) else {
         fluxor_host_lane::error!("a token key under a vault name carries no vault record");
-        return Err(EACCES);
+        return Err(DENIED);
     };
     let pubs = session
         .find_objects(&[
@@ -357,14 +355,14 @@ fn find_token_key(session: &Session, ns: u32, label: &[u8]) -> Result<Option<Fou
         ])
         .map_err(|e| {
             fluxor_host_lane::error!("C_FindObjects: {e}");
-            ERROR
+            FAILED
         })?;
     let [public] = pubs.as_slice() else {
         fluxor_host_lane::error!(
             "a token key has {} public halves under its name",
             pubs.len()
         );
-        return Err(ERROR);
+        return Err(FAILED);
     };
     Ok(Some(Found {
         private,
@@ -385,22 +383,22 @@ impl Hsm {
         }
     }
 
-    /// The key `handle` names, if `caller` minted it: `EINVAL` for a value
-    /// that is no handle, `ENOENT` for a freed one, `EACCES` for another
+    /// The key `handle` names, if `caller` minted it: `INVALID` for a value
+    /// that is no handle, `NOT_FOUND` for a freed one, `DENIED` for another
     /// caller's; and whether it permits `want`.
     fn resolve(&self, handle: i32, caller: (u16, u32), want: u32) -> Result<usize, i32> {
-        let idx = usize::try_from(handle).map_err(|_| EINVAL)?;
+        let idx = usize::try_from(handle).map_err(|_| INVALID)?;
         let Some(slot) = self.keys.get(idx) else {
-            return Err(EINVAL);
+            return Err(INVALID);
         };
         let Some(k) = slot else {
-            return Err(ENOENT);
+            return Err(NOT_FOUND);
         };
         if k.owner != caller {
-            return Err(EACCES);
+            return Err(DENIED);
         }
         if k.usage & want != want {
-            return Err(EACCES);
+            return Err(DENIED);
         }
         Ok(idx)
     }
@@ -417,27 +415,27 @@ impl Hsm {
 
     fn generate(&mut self, caller: (u16, u32), arg: &[u8], out: &mut [u8]) -> (i32, usize) {
         let Some(req) = kc::generate::parse(arg) else {
-            return (EINVAL, 0);
+            return (INVALID, 0);
         };
         if !kc::generate::usage_ok(&req) {
-            return (EINVAL, 0);
+            return (INVALID, 0);
         }
         if out.len() < kc::PUB_LEN {
-            return (ERANGE, 0);
+            return (SHORT_BUFFER, 0);
         }
         let label = req.label.to_vec();
         if !label.is_empty() {
             if self.named(req.ns, &label).is_some() {
-                return (EEXIST, 0);
+                return (EXISTS, 0);
             }
             match find_token_key(&self.session, req.ns, &label) {
                 Ok(None) => {}
-                Ok(Some(_)) => return (EEXIST, 0),
+                Ok(Some(_)) => return (EXISTS, 0),
                 Err(e) => return (e, 0),
             }
         }
         let Some(idx) = self.free_slot() else {
-            return (ENOMEM, 0);
+            return (NO_MEMORY, 0);
         };
         let persist = req.usage & usage::PERSIST != 0;
         let name = token_name(req.ns, &label);
@@ -447,7 +445,7 @@ impl Hsm {
                 Ok(p) => p,
                 Err(e) => {
                     fluxor_host_lane::error!("{e}");
-                    return (ERROR, 0);
+                    return (FAILED, 0);
                 }
             };
         let point = match read_point(&self.session, public) {
@@ -456,7 +454,7 @@ impl Hsm {
                 fluxor_host_lane::error!("{e}");
                 let _ = self.session.destroy_object(private);
                 let _ = self.session.destroy_object(public);
-                return (ERROR, 0);
+                return (FAILED, 0);
             }
         };
         out[..kc::PUB_LEN].copy_from_slice(&point);
@@ -474,32 +472,32 @@ impl Hsm {
 
     fn find(&mut self, caller: (u16, u32), arg: &[u8], out: &mut [u8]) -> (i32, usize) {
         let Some((ns, label)) = kc::name::parse(arg) else {
-            return (EINVAL, 0);
+            return (INVALID, 0);
         };
         if label.is_empty() {
-            return (EINVAL, 0);
+            return (INVALID, 0);
         }
         if out.len() < kc::find::OUT_LEN {
-            return (ERANGE, 0);
+            return (SHORT_BUFFER, 0);
         }
         let label = label.to_vec();
         let idx = if let Some(i) = self.named(ns, &label) {
             // One handle per open key: two would each free it.
             if self.keys[i].as_ref().is_some_and(|k| k.owner != caller) {
-                return (EBUSY, 0);
+                return (BUSY, 0);
             }
             i
         } else {
             let found = match find_token_key(&self.session, ns, &label) {
                 Ok(Some(f)) => f,
-                Ok(None) => return (ENOENT, 0),
+                Ok(None) => return (NOT_FOUND, 0),
                 Err(e) => return (e, 0),
             };
             if found.suite != suite::P256 {
-                return (EACCES, 0);
+                return (DENIED, 0);
             }
             let Some(i) = self.free_slot() else {
-                return (ENOMEM, 0);
+                return (NO_MEMORY, 0);
             };
             self.keys[i] = Some(Key {
                 private: found.private,
@@ -513,13 +511,13 @@ impl Hsm {
             i
         };
         let Some(k) = &self.keys[idx] else {
-            return (ERROR, 0);
+            return (FAILED, 0);
         };
         let point = match read_point(&self.session, k.public) {
             Ok(p) => p,
             Err(e) => {
                 fluxor_host_lane::error!("{e}");
-                return (ERROR, 0);
+                return (FAILED, 0);
             }
         };
         let f = kc::find::Found {
@@ -529,7 +527,7 @@ impl Hsm {
         };
         match kc::find::encode_found(&f, out) {
             Some(n) => (idx as i32, n),
-            None => (ERANGE, 0),
+            None => (SHORT_BUFFER, 0),
         }
     }
 
@@ -545,24 +543,24 @@ impl Hsm {
             Err(e) => return (e, 0),
         };
         let Some(digest) = kc::sign::parse(arg) else {
-            return (EINVAL, 0);
+            return (INVALID, 0);
         };
         if out.len() < kc::SIG_LEN {
-            return (ERANGE, 0);
+            return (SHORT_BUFFER, 0);
         }
         let Some(k) = &self.keys[idx] else {
-            return (ENOENT, 0);
+            return (NOT_FOUND, 0);
         };
         let sig = match self.session.sign(&Mechanism::Ecdsa, k.private, digest) {
             Ok(s) => s,
             Err(e) => {
                 fluxor_host_lane::error!("C_Sign: {e}");
-                return (ERROR, 0);
+                return (FAILED, 0);
             }
         };
         let Ok(mut sig): Result<[u8; 64], _> = sig.as_slice().try_into() else {
             fluxor_host_lane::error!("a {}-byte signature, not r‖s", sig.len());
-            return (ERROR, 0);
+            return (FAILED, 0);
         };
         normalise_low_s(&mut sig);
         out[..kc::SIG_LEN].copy_from_slice(&sig);
@@ -581,10 +579,10 @@ impl Hsm {
             Err(e) => return (e, 0),
         };
         let Some(peer) = kc::ecdh::parse(arg) else {
-            return (EINVAL, 0);
+            return (INVALID, 0);
         };
         if out.len() < kc::SECRET_LEN {
-            return (ERANGE, 0);
+            return (SHORT_BUFFER, 0);
         }
         // CKM_ECDH1_DERIVE takes the peer as `04 ‖ X ‖ Y`; the bare `X ‖ Y`
         // is accepted too. The token checks the point is on the curve.
@@ -595,10 +593,10 @@ impl Hsm {
                 point[0] = 0x04;
                 point[1..].copy_from_slice(peer);
             }
-            _ => return (EINVAL, 0),
+            _ => return (INVALID, 0),
         }
         let Some(k) = &self.keys[idx] else {
-            return (ENOENT, 0);
+            return (NOT_FOUND, 0);
         };
         let template = [
             Attribute::Token(false),
@@ -613,7 +611,7 @@ impl Hsm {
             Ok(d) => d,
             Err(e) => {
                 fluxor_host_lane::error!("C_DeriveKey (ECDH): {e}");
-                return (EINVAL, 0);
+                return (INVALID, 0);
             }
         };
         let attrs = self
@@ -626,18 +624,18 @@ impl Hsm {
                 _ => None,
             }) {
                 Some(v) => v,
-                None => return (ERROR, 0),
+                None => return (FAILED, 0),
             },
             Err(e) => {
                 fluxor_host_lane::error!("reading the derived secret: {e}");
-                return (ERROR, 0);
+                return (FAILED, 0);
             }
         };
         let r = if secret.len() == kc::SECRET_LEN {
             out[..kc::SECRET_LEN].copy_from_slice(&secret);
             (kc::SECRET_LEN as i32, kc::SECRET_LEN)
         } else {
-            (ERROR, 0)
+            (FAILED, 0)
         };
         // The secret crossed this process's memory on its way to the caller;
         // this copy goes now rather than with the allocator.
@@ -652,10 +650,10 @@ impl Hsm {
             Err(e) => return (e, 0),
         };
         if out.len() < kc::PUB_LEN {
-            return (ERANGE, 0);
+            return (SHORT_BUFFER, 0);
         }
         let Some(k) = &self.keys[idx] else {
-            return (ENOENT, 0);
+            return (NOT_FOUND, 0);
         };
         match read_point(&self.session, k.public) {
             Ok(p) => {
@@ -664,7 +662,7 @@ impl Hsm {
             }
             Err(e) => {
                 fluxor_host_lane::error!("{e}");
-                (ERROR, 0)
+                (FAILED, 0)
             }
         }
     }
@@ -673,7 +671,7 @@ impl Hsm {
     /// retire every other handle open on its name.
     fn destroy(&mut self, caller: (u16, u32), handle: i32, arg: &[u8]) -> i32 {
         let Some(flags) = kc::destroy::parse(arg) else {
-            return EINVAL;
+            return INVALID;
         };
         let idx = match self.resolve(handle, caller, 0) {
             Ok(i) => i,
@@ -684,7 +682,7 @@ impl Hsm {
             return 0;
         }
         let Some(k) = &self.keys[idx] else {
-            return ENOENT;
+            return NOT_FOUND;
         };
         let (ns, label) = (k.ns, k.label.clone());
         let Some(label) = label else {
@@ -707,13 +705,13 @@ impl Hsm {
             Ok(o) => o,
             Err(e) => {
                 fluxor_host_lane::error!("C_FindObjects: {e}");
-                return ERROR;
+                return FAILED;
             }
         };
         for o in objects {
             if let Err(e) = self.session.destroy_object(o) {
                 fluxor_host_lane::error!("a token object could not be removed: {e}");
-                return ERROR;
+                return FAILED;
             }
         }
         0
@@ -730,7 +728,7 @@ impl Handler for Hsm {
             kc::ECDH => self.ecdh(caller, call.handle, call.arg, out),
             kc::PUBLIC => self.public(caller, call.handle, out),
             kc::DESTROY => (self.destroy(caller, call.handle, call.arg), 0),
-            _ => (ENOSYS, 0),
+            _ => (UNKNOWN_OP, 0),
         }
     }
 
@@ -747,6 +745,7 @@ impl Handler for Hsm {
 }
 
 fn main() {
+    fluxor_host_lane::provider::hold_secret();
     let (module, token) = match parse_args(&args()) {
         Ok(c) => c,
         Err(e) => {
@@ -771,7 +770,7 @@ fn main() {
         requires: 0,
         wants: 0,
     };
-    let mut lane = match Provider::connect(&id, fluxor_host_lane::ABI_SURFACE_DIGEST) {
+    let mut lane = match Provider::connect(&id) {
         Ok(l) => l,
         Err(e) => {
             fluxor_host_lane::error!("{e}");

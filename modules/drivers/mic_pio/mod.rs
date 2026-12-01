@@ -11,14 +11,6 @@
 //! Output: raw u32 words from PIO (I2S stereo frames, 4 bytes each)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -162,10 +154,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<MicState>() {
-            return -5;
+            return abi::answer::INVALID;
         }
 
         let s = &mut *(state as *mut MicState);
@@ -194,11 +186,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut MicState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         match s.phase {
@@ -210,8 +202,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 step_running(s)
             }
             MicPhase::Running => step_running(s),
-            MicPhase::Error => StepReturn::error(-1),
-            _ => StepReturn::error(-1),
+            MicPhase::Error => StepReturn::error(abi::answer::FAILED),
         }
     }
 }
@@ -235,7 +226,7 @@ unsafe fn step_init(s: &mut MicState) -> StepReturn {
     if handle < 0 {
         dev_log(sys, 1, b"[mic] alloc fail".as_ptr(), 16);
         s.phase = MicPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     // Load RX PIO program
@@ -272,7 +263,7 @@ unsafe fn step_init(s: &mut MicState) -> StepReturn {
             0,
         );
         s.phase = MicPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     // Configure RX stream (pins, clock divider, shift width)
@@ -304,7 +295,7 @@ unsafe fn step_init(s: &mut MicState) -> StepReturn {
             0,
         );
         s.phase = MicPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     // Set stream rate (Q16.16)
@@ -382,8 +373,8 @@ unsafe fn step_running(s: &mut MicState) -> StepReturn {
 
     // Write to output channel
     let written = (sys.channel_write)(out_chan, s.io_buf.as_ptr(), copy_len);
-    if written < 0 && written != E_AGAIN {
-        return StepReturn::error(-1);
+    if written < 0 && written != answer::RETRY {
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     track_pending(written, copy_len, &mut s.pending_out, &mut s.pending_offset);

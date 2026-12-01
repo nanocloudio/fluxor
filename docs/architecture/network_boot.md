@@ -11,7 +11,7 @@ Two delivery paths exist:
 
 - **Pi 5** netboots its firmware image over TFTP, then pulls node images
   over TLS from an OCI registry and stages them in RAM through a kernel
-  staging surface (which a hosted Linux runtime also provides).
+  staging surface (which a process host's runtime also provides).
 - **RP-class targets** stage node images into on-flash A/B graph
   slots through the `ota_ingest` / `graph_slot` module pair.
 
@@ -48,8 +48,8 @@ The same header opens every graph a kernel runs: an RP flash slot, an
 OTA image staged in RAM, the node image a firmware image carries
 after the kernel (RP UF2, Pi 5 and uefi raw images: the header on the
 first 256-byte boundary past the kernel's file-backed end), and the
-`node.img` file `fluxor build` writes for Linux and `fluxor-linux
---image` runs. Every reader admits it the same way: the header is well
+`node.img` file `fluxor build` writes for a process host and the host's
+runtime binary runs with `--image`. Every reader admits it the same way: the header is well
 formed for the bytes holding it, the ABI-surface digest equals the
 running kernel's, the signature verifies under a signing root (below),
 and the payload hashes to the header's digest. The OTA image excludes
@@ -92,14 +92,14 @@ kernel image with a root:
   strict (S below the group order, canonical encodings, no small-order
   points) and is the same in the kernel and in `graph_slot`, so the boot
   selector and ACTIVATE agree on every image;
-- stages a RAM image only when the same holds (`-EACCES` otherwise);
+- stages a RAM image only when the same holds (`-DENIED` otherwise);
 - tells `graph_slot` the root (`SIGNING_ROOT`), which then activates
   a slot only when the same holds, so a successful activation is one the
   next boot honours.
 
 A kernel built without a root checks no signature: signed and unsigned
 images are admitted alike, on their structure, ABI pin, digest and epoch.
-`fluxor build` signs the node image a firmware image or a Linux
+`fluxor build` signs the node image a firmware image or a process host's
 `node.img` carries with the workspace signing key, whose public half is
 the root it writes, and refuses a `--root` the workspace holds no key
 for, since that kernel would refuse its own graph.
@@ -166,9 +166,9 @@ not the one dialled.
 `trust` names its file one of two ways, chosen by what the target can
 read at runtime. A bare absolute path, `trust: /etc/fluxor/ca.der`, is
 read by the instance where it runs, through the `fs` contract — the only
-form a Linux image takes, so the image carries no deployment's trust and
+form a process host's image takes, so the image carries no deployment's trust and
 a build reads nothing; until the file is read the client dials nothing
-(`EAGAIN`), and a rotated file is taken without a restart. On a target
+(`RETRY`), and a rotated file is taken without a restart. On a target
 with no file surface at runtime the build embeds it instead:
 `trust: "${file:pki/ca.der}"` reads the file at build, and a file that
 cannot be read or holds none fails the build naming the file and the
@@ -181,7 +181,7 @@ A device with no synchronised wall clock must also choose
 `clock_policy: unchecked`, which states that certificate lifetimes are
 not enforced on it.
 
-On a Linux host, `fluxor run --ca <pem>` and `fluxor exec --ca <pem>`
+On a process host, `fluxor run --ca <pem>` and `fluxor exec --ca <pem>`
 append the PEM's certificates to the anchors of every client-mode `tls`
 and `quic` instance for that run. A server instance is never widened,
 whether or not it verifies its clients; there is no environment-variable
@@ -257,18 +257,18 @@ available to modules holding the `reconfigure.ota` grant:
 
 - `OTA_STAGE_WRITE` (`0x2020`) — `arg` is `[offset: u32 LE]`, `data` the
   bytes to stage there. Offset 0 begins a fresh stage; a forward gap is
-  zero-filled; an offset below the bytes already staged is `-EINVAL`,
-  and a write past the stage's capacity `-ENOSPC`.
+  zero-filled; an offset below the bytes already staged is `-INVALID`,
+  and a write past the stage's capacity `-NO_SPACE`.
 - `OTA_STAGE_CTRL` (`0x2021`) — `arg` is one command byte: `COMMIT` (0),
   `ABORT` (1), `EPOCH` (2, returns the live epoch).
 
 The stage is RAM: two 8 MiB, 64 KiB-aligned static buffers used
 alternately A/B. `COMMIT` admits the staged image as boot admits one —
 FXSL magic and version, region bounds and SHA-256 over modules ‖ config
-against the header (`-EINVAL`), strict ABI-surface-pin equality against
+against the header (`-INVALID`), strict ABI-surface-pin equality against
 the running kernel and, on a kernel image with a signing root, the
-header's signature (`-EACCES`) — and requires an epoch above the live
-one (`-EBUSY`); it then flips the region non-writable and executable via the
+header's signature (`-DENIED`) — and requires an epoch above the live
+one (`-BUSY`); it then flips the region non-writable and executable via the
 platform HAL, re-points the static loader at it, and requests a
 scheduler graph rebuild. Staged code is never executed before
 validation, and is loaded from the same buffer that was validated.
@@ -282,7 +282,7 @@ within a boot an older or equal epoch is refused, and after a power
 cycle any image with an epoch of 1 or more is accepted. Recovering an
 older version means a power cycle and a re-pull, or publishing it under
 a newer epoch. On every other target (RP, uefi, wasm) both opcodes
-return `ENOSYS`.
+return `UNKNOWN_OP`.
 
 Activating a new node image restarts the graph. For graphs holding
 storage state, treat activation as reboot-class maintenance rather
@@ -358,7 +358,7 @@ which carries the magic and epoch the boot selector reads) is held in
 RAM when written and programmed only by `gs.activate`, after the epoch,
 the ABI pin, the SHA-256 over the rest of the slot and, on a kernel
 image with a signing root, the header's signature check out (a refused
-signature answers `-EACCES` and logs `[graph_slot] refused: signature`).
+signature answers `-DENIED` and logs `[graph_slot] refused: signature`).
 A slot that was half-written or failed a check therefore has no magic
 and cannot be selected at boot. `gs.query_cfg` answers the running
 slot's config address, which stays readable until the next reset;

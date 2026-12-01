@@ -12,8 +12,6 @@ use fluxor_rt::*;
 /// The most bytes one read takes and one line shows.
 const MAX_RECORD: usize = 64;
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
@@ -60,7 +58,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+        return abi::answer::INVALID;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -117,8 +115,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         line[at + 2] = b' ';
         at += 3;
         for &b in &buf[..n as usize] {
-            line[at] = HEX[(b >> 4) as usize];
-            line[at + 1] = HEX[(b & 0xF) as usize];
+            line[at] = hex::digit(b >> 4);
+            line[at + 1] = hex::digit(b & 0xF);
             at += 2;
         }
         // SAFETY: `at` readable bytes of `line`.

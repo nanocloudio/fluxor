@@ -30,9 +30,10 @@
 //
 // `target_feature = "aes"` is set for the bcm2712 module build
 // (`tools/src/modules_build.rs` appends `-C
-// target-feature=+aes,+sha2,+neon`) and for every build for
-// `aarch64-unknown-linux-gnu` (`.cargo/config.toml` carries the same
-// flags): the Linux host's kernel, the CLI and the host test harness. Every
+// target-feature=+aes,+sha2,+neon`) and for every build for the
+// aarch64 process-host triple (`.cargo/config.toml` carries the same
+// flags): the process host's kernel, the CLI and every host build of the
+// known-answer tests. Every
 // other build — x86-64 hosts, wasm32, rp2040, rp2350 — compiles the scalar
 // path, because rustc does not infer the build host's CPU features without
 // `-C target-cpu=native`.
@@ -189,12 +190,12 @@ impl AesKey {
         //
         // The feature is set for every aarch64 build of this file:
         // `.cargo/config.toml` carries `-C target-feature=+aes,+sha2,+neon`
-        // for `aarch64-unknown-linux-gnu`, and the bcm2712 PIC module build
-        // passes the same flags. That includes the host test harness, so the
-        // KATs cover this path, which is what bcm2712 ships. wasm32, rp2040,
+        // for the aarch64 process-host triple, and the bcm2712 PIC module build
+        // passes the same flags, so known-answer tests built on an aarch64
+        // host cover this path, which is what bcm2712 ships. wasm32, rp2040,
         // rp2350 and x86-64 hosts take the scalar path, with the S-box
-        // cache-timing exposure documented at the top of this file; the
-        // aarch64 harness does not exercise it.
+        // cache-timing exposure documented at the top of this file; an
+        // aarch64 build does not exercise it.
         //
         // No `return` here: the two arms are mutually exclusive by cfg, so
         // the scalar block below is absent whenever this one is present.
@@ -545,8 +546,8 @@ pub const GCM_TAG_LEN: usize = 16;
 /// constant describes the block cipher only.
 ///
 /// True for the aarch64 builds, which carry the extension: the bcm2712
-/// PIC module build and every `aarch64-unknown-linux-gnu` build (the Linux
-/// host's kernel, the CLI, the test harness). wasm32, rp2040, rp2350 and
+/// PIC module build and every build for the aarch64 process-host triple
+/// (the process host's kernel, the CLI, the known-answer tests). wasm32, rp2040, rp2350 and
 /// x86-64 hosts are false.
 pub const AES_IS_CONSTANT_TIME: bool = cfg!(all(target_arch = "aarch64", target_feature = "aes"));
 
@@ -599,10 +600,6 @@ impl Drop for AesKey {
 /// The function inlines the round-key expansion each call; callers
 /// who do header protection per-packet should cache the expanded key
 /// in `Aes128Hp` instead.
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 pub fn aes128_ecb_encrypt_block(key: &[u8; 16], block: &mut [u8; 16]) {
     let aes = AesKey::expand_128(key);
     aes.encrypt_block(block);
@@ -615,10 +612,6 @@ pub struct Aes128Hp {
     pub aes: AesKey,
 }
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 impl Aes128Hp {
     pub fn new(key: &[u8; 16]) -> Self {
         Self {

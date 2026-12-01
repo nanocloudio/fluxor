@@ -6,7 +6,7 @@ wrong layer = redraw before coding.
 
 | Layer | Source | Who may reach it | Contents |
 |-------|--------|------------------|----------|
-| `kernel_abi` | `crates/fluxor-abi/src/kernel_abi.rs` | Every module (implicit) | Primitives the kernel owns: `SyscallTable`, channel, timer, buffer, event, log, random, arena, poll/errno, query keys, BIND_IRQ, STREAM_TIME |
+| `kernel_abi` | `crates/fluxor-abi/src/kernel_abi.rs` | Every module (implicit) | Primitives the kernel owns: `SyscallTable`, channel, timer, buffer, event, log, random, arena, poll/answer, query keys, BIND_IRQ, STREAM_TIME |
 | `hal` | `crates/fluxor-abi/src/contracts/hal/*.rs` | Modules that claim the hardware contract in their manifest | Privileged hardware contracts — portable abstraction of peripherals (GPIO, SPI, I2C, PIO, UART, ADC, PWM, PCIe) |
 | stable module contracts | `crates/fluxor-abi/src/contracts/` (net, storage, key_vault, workload, input, telemetry, …) | Any consumer module | Portable module-provided contracts. Channel-served protocols live here too. |
 | `internal` | `crates/fluxor-abi/src/internal/*.rs` | Kernel and first-party orchestrator modules only | Kernel-private orchestration: bridge, fault monitor, reconfigure, flash raw, platform MMIO/DMA/PCIe. Not public; not an extension point. |
@@ -108,21 +108,21 @@ platform) implements the vtable, and consumers reach it through
 
 | Contract | Id | Provider | Notes |
 |----------|----|----------|-------|
-| `FS` | `0x000D` | PIC (`fat32`, `owner_fs`), platform (`linux_fs_dispatch`, node-only) | Filesystem dispatch: open/read/write/seek/stat/close. |
+| `FS` | `0x000D` | PIC (`fat32`, `owner_fs`), platform (the host filesystem's dispatch, node-only) | Filesystem dispatch: open/read/write/seek/stat/close. |
 | `PLATFORM_NIC_RING` | `0x001D` | Kernel (platform) | NIC DMA ring management: `NIC_RING_CREATE` / `INFO` / `DESTROY`. A privileged module only. |
 | `PLATFORM_DMA` | `0x001E` | Kernel (platform) | Raw DMA channel allocation. Handle = channel number. Opcodes under `dma_raw::channel::*`. |
-| `PLATFORM_DMA_FD` | `0x001F` | Kernel (platform) | Async DMA fd with ping-pong queuing. Opcodes under `dma_raw::fd::*`; its handle polls ready when a transfer completes. Separate contract from `PLATFORM_DMA`; see the DMA section below. |
+| `PLATFORM_DMA_HANDLE` | `0x001F` | Kernel (platform) | Async DMA handle with ping-pong queuing. Opcodes under `dma_raw::handle::*`; its handle polls ready when a transfer completes. Separate contract from `PLATFORM_DMA`; see the DMA section below. |
 | `PCIE_DEVICE` | `0x001C` | Kernel (platform) | Handle-scoped PCIe device binding. A privileged module only. |
 | `METAL_DEVICE` | `0x0024` | Kernel (bcm2712, uefi) | Device registers, DMA memory and cache maintenance for bare-metal drivers; register access needs `metal_device.mmio`, a PCIe rescan or config access `metal_device.pcie`, DMA and cache ops `metal_device.dma`. |
 | `STORAGE_NAMESPACE` | `0x000E` | PIC (platform on wasm) | Directory-like name-keyed storage surface (opcode class 0x0Exx). See [storage_capability_surface.md](storage_capability_surface.md). |
 | `STORAGE_OBJECT` | `0x000F` | PIC (platform on wasm) | Whole-blob byte-addressed storage surface (opcode class 0x0Fxx). See [storage_capability_surface.md](storage_capability_surface.md). |
-| `IMAGE_DECODE` | `0x002C` | Platform (wasm) / PIC | Decode a byte range of a `storage.object` object, named by key, to raw pixels at a caller-named size (opcode class 0x2Cxx): `DECODE` mints a job, `RECV` drains its pixels into `data` (`EAGAIN` while decoding), `CLOSE` releases it. |
+| `IMAGE_DECODE` | `0x002C` | Platform (wasm) / PIC | Decode a byte range of a `storage.object` object, named by key, to raw pixels at a caller-named size (opcode class 0x2Cxx): `DECODE` mints a job, `RECV` drains its pixels into `data` (`RETRY` while decoding), `CLOSE` releases it. |
 | `USB_HOST` | `0x001B` | Kernel (platform) — scaffold only | Handle-scoped USB host controller binding. The id is reserved and no platform serves it. |
 | `WORKLOAD` | `0x0017` | Kernel (platform backends) | Platform-neutral isolated-workload surface (opcode class 0x17xx): run an isolated workload with a declared capability envelope. |
 | `STREAM_CLOCK` | `0x0013` | Kernel (platform) | Generic stream-clock capability (opcode class 0x13xx) answering the `STREAM_TIME` audio-clock query independently of PIO hardware. |
-| `STREAM_SELECT` | `0x0003` | PIC (`flash_rp`, `host_asset_index`, `synth_source`) — an edge contract | Restart the stream a producer writes on one edge at a position the consumer names (opcode class 0x03xx): the consumer binds `[PORT][in][index]` to the producer at the other end of its input port and calls `SELECT`; the producer is handed its own output port ref as the handle, drops what it had pending, writes the selected item and ends it with `SET_HUP`. A position the producer does not hold is `EINVAL`. |
+| `STREAM_SELECT` | `0x0003` | PIC (`flash_rp`, `host_asset_index`, `synth_source`) — an edge contract | Restart the stream a producer writes on one edge at a position the consumer names (opcode class 0x03xx): the consumer binds `[PORT][in][index]` to the producer at the other end of its input port and calls `SELECT`; the producer is handed its own output port ref as the handle, drops what it had pending, writes the selected item and ends it with `SET_HUP`. A position the producer does not hold is `INVALID`. |
 | `TRUST` | `0x0014` | Module (`trust_store`) | Certificate-chain verification against a host's public root store (opcode class 0x14xx): the provider answers for a chain, or refuses every chain. The composer adds `trust_store` to a host graph that names `trust = "system"`; a target that cannot hold a root store lacks `trust.system`, which is why a graph names it in `[[requires_when]]`. |
-| `NET_POLICY` | `0x0015` | Kernel (platform) | Packet policy and service NAT (opcode class 0x15xx): a consumer states what traffic is allowed and where a virtual address leads, and the platform decides how — the host's packet filter on Linux, the in-graph packet filter on bare metal. Tables are replaced whole and atomically, each REPLACE advancing the table's generation. A provider that records a table it cannot act on leaves the `ENFORCED` capability bit clear rather than implying enforcement. |
+| `NET_POLICY` | `0x0015` | Kernel (platform) | Packet policy and service NAT (opcode class 0x15xx): a consumer states what traffic is allowed and where a virtual address leads, and the platform decides how — the host's packet filter on a process host, the in-graph packet filter on bare metal. Tables are replaced whole and atomically, each REPLACE advancing the table's generation. A provider that records a table it cannot act on leaves the `ENFORCED` capability bit clear rather than implying enforcement. |
 | `NET_ROUTE` | `0x0016` | Kernel (platform), realized by the platform or by a registered net-identity module | Node reachability (opcode class 0x16xx): the node's segments (each a local network whose gateway the node holds), peer routes (another node's segment, reached through that node) and held addresses (answered for the node with no workload owning them). Each table is replaced whole and atomically by a single bound writer and persists across that writer's exit and graph rebuilds; `READ` reports each entry as realized, pending, fenced, refused (with a reason) or unknown, so a realization the host defeats is reported rather than lost. |
 
 `FS` STAT output is 8 bytes, `[size:u32 LE, mtime:u32 LE]`. The
@@ -137,13 +137,14 @@ code.
 
 `USB_HOST` opcodes (`BIND`, `OPEN_ENDPOINT`, `BULK_READ` / `WRITE`,
 `INTERRUPT_POLL`, `RELEASE`) are reserved, and no platform registers a
-host-controller driver, so `provider_open` answers `-ENOSYS`.
+host-controller driver, so `provider_open` answers `-UNKNOWN_OP`.
 First declared consumer: `modules/foundation/usb_midi_host`.
 
 `WORKLOAD` has two placement-resolved backends: an fmod-graph backend,
 which splices the workload's subgraph into the node's own graph under an
 owner and its leases, and a host-process backend (a host process in an
-isolation region of its own, Linux). Creating and driving a workload needs the
+isolation region of its own, on a process host: the workload provider, a host provider
+of the node graph bound by the name `host`). Creating and driving a workload needs the
 `workload.create` grant; the node's IP stack serves workloads' network lanes
 with `workload.net`.
 
@@ -151,44 +152,44 @@ The fmod-graph backend realizes the shared posture only. The host-process
 backend realizes the shared and isolated postures, and the hardened one
 where it can reduce a workload's call and privilege surface; `CAPS` says
 which. The posture is the isolation: the host-process source's own
-isolation flag must agree with it (`EINVAL` otherwise). At every posture
+isolation flag must agree with it (`INVALID` otherwise). At every posture
 each process of a host-process workload starts with only the privileges it
 was granted and no means to gain more, and ends with the runtime that
 started it; a privileged workload is granted more, or runs without the call
 filter, only when its source says so, and never at the hardened posture.
 A workload handle acts for the owner whose module created it: every op on
 it, and `LOOKUP` and `DESTROY` by identity, answer another owner's caller
-`EACCES`, while a caller acting with the node's authority acts on every
+`DENIED`, while a caller acting with the node's authority acts on every
 workload. A `CREATE` staged across calls is the owner's that began it in
 the same way: another owner can neither continue, find nor abandon it, and
 the workload it ends in is that owner's whoever finishes it. A workload runs
-for an owner of its own: both backends refuse the null identity (`EINVAL`),
+for an owner of its own: both backends refuse the null identity (`INVALID`),
 since everything keyed on an owner's identity would see every such
 workload as one. The graph backend refuses a subgraph any of whose modules
 holds a grant that reaches past the gateway (`reach = "kernel"` in the
-registry) with `EACCES`, checked before anything is allocated. One subgraph holds at most 64
+registry) with `DENIED`, checked before anything is allocated. One subgraph holds at most 64
 modules and 192 edges (`MAX_ADD_MODULES`, `MAX_ADD_EDGES`); the build
 refuses a workload past either.
 
 A workload's `CREATE` header carries its quotas: `memory_bytes` for its
 state and buffers, and `storage_bytes` for what it may hold in the node's
 storage, its files and its store values, charged by the platform providers
-and refused with `ENOSPC` past the cap (0 is unlimited; see
+and refused with `NO_SPACE` past the cap (0 is unlimited; see
 [storage](storage_capability_surface.md#what-a-workload-reaches)).
 
 One identity is one workload, whichever backend runs it. `CREATE` for an
-identity that already has a live workload answers `EEXIST`, so a caller
+identity that already has a live workload answers `EXISTS`, so a caller
 that lost its handle recovers it with `LOOKUP` by identity rather than
 creating a second owner. The graph backend stages a subgraph a few
 modules per call (`CREATE_MODULES_PER_CALL`, 4): the first call admits
 the spec, copies the subgraph into the backend's own memory, reserves the
 owner, opens the channels and instantiates the first batch, then answers
-`EINPROGRESS`; the caller asks again each step with the same spec, byte
+`IN_PROGRESS`; the caller asks again each step with the same spec, byte
 for byte, until the handle comes back, so no single call holds the
 scheduler for longer than a few module loads. The backend never writes
 into the spec. One `CREATE` is staged at a time: any other spec answers
-`EBUSY` until it is published or abandoned. `LOOKUP` on the identity being
-staged answers `EINPROGRESS`, and `DESTROY` with no handle and the
+`BUSY` until it is published or abandoned. `LOOKUP` on the identity being
+staged answers `IN_PROGRESS`, and `DESTROY` with no handle and the
 identity as its argument abandons the staged `CREATE` or destroys a live
 workload. A rebuild drops a staged `CREATE` with every workload.
 
@@ -199,15 +200,15 @@ of a code pool that is 16 MiB on a 64-bit node and absent elsewhere,
 validates it as it does the boot table, and admits each module only when
 its full `.fmod` bytes hash to one of the pins (the digest its OCI layer
 is addressed by) or the node's signing root verifies its signature;
-otherwise `CREATE` fails `EACCES`; a kernel built to enforce signatures
+otherwise `CREATE` fails `DENIED`; a kernel built to enforce signatures
 also requires a valid signature of a pinned module. Once admitted, the
-region is sealed: on Linux it is mapped read-execute, never writable and
+region is sealed: on a process host it is mapped read-execute, never writable and
 executable at once; on bare metal its caches are made coherent for
 execution, the kernel's memory being writable and executable throughout.
 The subgraph's names resolve in the pack first, the node's image second.
 The code is the owner's for as long as the owner lives, freed with it, on
 a rolled-back add, and on a rebuild. A node without a pool answers
-`ENOSYS`, and `CAPS` advertises packs only where there is one.
+`UNKNOWN_OP`, and `CAPS` advertises packs only where there is one.
 `MODULE_DIGESTS` lists the node's own image, `name_hash` and SHA-256 per
 module, so an orchestrator pins a workload against what the node holds.
 
@@ -215,43 +216,46 @@ module, so an orchestrator pins a workload against what the node holds.
 bare-metal RP the clock is a property of the active PIO stream, so no
 provider is registered and the query falls back to `HAL_PIO`.
 
-`HOST_PROCESS` (`0x0018`) is host-scoped, not stable: Linux
-host-process mechanics (a workload's output, exec and PTY sessions in a
+`HOST_PROCESS` (`0x0018`) is host-scoped, not stable: a process host's
+host-process mechanics (a workload's output, exec and terminal sessions in a
 workload, the commands the node runs itself, the host-process source),
 registered only by
-the Linux platform, with semantic constants at
-`abi::platform::linux::host_process`. Unregistered platforms return
-`ENOSYS`, which doubles as discovery. Every op names what it acts on in
+a process host's platform, with semantic constants in that host's platform
+facts (`abi::platform::<host>::host_process`). Unregistered platforms return
+`UNKNOWN_OP`, which doubles as discovery. Every op names what it acts on in
 the handle slot: an op on a workload takes the caller's `workload` handle
 (the contract declares `accepts = ["workload"]`, so the kernel resolves
 that handle for its owner and hands the provider serving both contracts
 its index); a terminal session and a node command are `host_process`
 handles the contract mints. A terminal session belongs to the module that
 opened it, under that module's owner: any other caller is answered
-`EACCES`, and the session closes when its opener's owner is released or
+`DENIED`, and the session closes when its opener's owner is released or
 its workload destroyed. A node command runs with the node's authority, so
 only the node and an owner acting with it spawn one; what it may run is
-the operator's configuration of the runtime (`fluxor-linux --proc-allow`,
-none unless given).
+the operator's configuration of the host's runtime binary (its process
+allow-list, none unless given).
 
 `HOST_MOUNT` (`0x0019`) is host-scoped the same way: mounting a block
 device onto a directory under the operator's mount root
-(`fluxor-linux --mount-root`) and unmounting it, with semantic constants at
-`abi::platform::linux::host_mount`. The platform holds the policy — the
-source must be a block device, every mount point lies under the root, every
-mount is `nodev,nosuid`, no symlink under the root is followed — and answers
-with the kernel's errno. An unmount identifies the mount it removes by its
+(an option of the host's runtime binary) and unmounting it, with semantic
+constants in the host's platform facts (`abi::platform::<host>::host_mount`). The host's volume provider (a host
+provider under the `mount` privilege, never the runtime) holds the policy,
+told it by the spawner — the source must be a
+block device, and one this node serves itself (an export of its own) only
+when the image declares it a node volume, every mount point lies under the
+root, every mount is `nodev,nosuid`, no symlink under the root is followed —
+and answers with the kernel's answer. An unmount identifies the mount it removes by its
 id, read through the held parent directory, and removes only a mount the
 class itself makes at exactly that directory; removing a tree detaches the
 projections inside it through a descriptor of each mount, so a rename in
 the meantime never puts another mount in its place. Mount and unmount run off the
-scheduler thread and
-answer `EAGAIN` until a repeat of the same request finds the result; each
+provider's lane thread and
+answer `RETRY` until a repeat of the same request finds the result; each
 caller holds a bounded number of jobs, uncollected results expire, and both
 operations are idempotent against the host mount table. The same class
 projects files with modes, a group and an atomic `..data` swap (optionally
 memory-backed, the memory bounded), removes a tree without following a link or crossing a mount
-(any mount inside but a projection's is `EBUSY`), gives a volume's tree a
+(any mount inside but a projection's is `BUSY`), gives a volume's tree a
 group, and makes a directory of an exact mode — the permission model the portable `fs` contract does not carry.
 Making or checking a filesystem is a userland tool and goes through the
 process executor.
@@ -283,7 +287,7 @@ need:
 | Contract | Id | Opener → handle | Opcodes | Import path |
 |----------|----|-----------------|---------|-------------|
 | `PLATFORM_DMA` | `0x001E` | `channel::ALLOC` → raw DMA channel number | `ALLOC` / `FREE` / `START` / `BUSY` / `ABORT` | `abi::platform::rp::dma_raw::channel` |
-| `PLATFORM_DMA_FD` | `0x001F` | `fd::CREATE` → a DMA fd handle | `CREATE` / `START` / `RESTART` / `QUEUE` / `FREE` | `abi::platform::rp::dma_raw::fd` |
+| `PLATFORM_DMA_HANDLE` | `0x001F` | `handle::CREATE` → a DMA handle | `CREATE` / `START` / `RESTART` / `QUEUE` / `FREE` | `abi::platform::rp::dma_raw::handle` |
 
 Manifest:
 ```toml
@@ -291,22 +295,22 @@ Manifest:
 requires_contract = "platform_dma"       # raw channel family
 
 [[resources]]
-requires_contract = "platform_dma_fd"    # async fd family
+requires_contract = "platform_dma_handle"    # async handle family
 ```
 
 A driver that needs only one family (`spi_pl022` — channels only;
-`st7701s` — fds only) declares only that one. A driver that needs
-both (`pio_rp` — channels for CMD transfers, fds for streams)
+`st7701s` — handles only) declares only that one. A driver that needs
+both (`pio_rp` — channels for CMD transfers, handles for streams)
 declares both.
 
 The kernel registers separate vtable slots for each contract. Each
 contract's dispatcher accepts only its own opcodes; passing a handle
 or opcode from the other family routes through the wrong vtable and
 fails at dispatch. On top of that, every handler validates the
-incoming handle shape (`is_dma_channel_handle` and `is_dma_fd_handle`
+incoming handle shape (`is_dma_channel_handle` and `is_dma_handle`
 in [`src/platform/rp/providers.rs`](../../src/platform/rp/providers.rs))
-so a raw channel number passed to an fd op — or vice versa — returns
-`EINVAL` at the kernel boundary, not an opaque failure downstream.
+so a raw channel number passed to a handle op — or vice versa — returns
+`INVALID` at the kernel boundary, not an opaque failure downstream.
 
 Every contract id in 0..63 is a bit of a module's first grant word, so
 both DMA contracts are granted like any other and neither relies on a
@@ -335,9 +339,9 @@ The registry gives every op one of three answers:
 - **an op-level grant**: a privileged family inside a contract, held by
   naming it in `grants`.
 
-An op the registry does not list does not exist (`ENOSYS`); one it lists but
-the caller does not hold the grant for is refused (`EACCES`); a handle that
-is not the caller's is `EBADF`. The check runs on every path into a provider
+An op the registry does not list does not exist (`UNKNOWN_OP`); one it lists but
+the caller does not hold the grant for is refused (`DENIED`); a handle that
+is not the caller's is `BAD_HANDLE`. The check runs on every path into a provider
 — by opcode class, by handle, by selector, by query key — and a gated
 module's calls through the gateway reach the same table. No module type,
 trust class or name bypasses it.
@@ -351,7 +355,7 @@ trust class or name bypasses it.
 | `net_route.stack` | Report to and take from it as the IP stack | `ip` |
 | `workload.create` | Create, run and inspect workloads | a workload manager |
 | `workload.net` | Serve workloads' network lanes | `ip` |
-| `host_process.exec` | Run processes and terminals on the host | a Linux node |
+| `host_process.exec` | Run processes and terminals on the host | a node on a process host |
 | `host_mount.mount` | Mount, project and remove host trees | a mount actuator |
 | `reconfigure.owner` | Add a subgraph; pause, resume or free an owner | a reconfiguration driver |
 | `reconfigure.ota` | Stage an OTA image | `ota_registry` |
@@ -372,7 +376,7 @@ workload.
 The RP raw register bridges (`rp_raw`) act only on a peripheral instance the
 caller has claimed (`raw_claim::CLAIM`): a PIO block, a PWM slice, an SPI,
 I2C or UART bus, the ADC. The first module to claim an instance holds it, a
-second is refused `EBUSY`, and every raw op names the claim as its handle.
+second is refused `BUSY`, and every raw op names the claim as its handle.
 Pins and DMA channels are owned the same way: a raw op configures only a pin
 the caller holds and starts only a channel it allocated.
 
@@ -382,7 +386,7 @@ aperture handle and an offset, never by an address: `MMIO_OPEN` opens one of
 the machine's device apertures (on bcm2712 a gigabyte of the board's device
 apertures, never DRAM or an empty hole) and answers where it lies, and
 `MMIO_READ32` / `MMIO_WRITE32` reach an aligned word inside it; anything
-else is refused `EFAULT`. DMA memory is named by
+else is refused `BAD_ADDRESS`. DMA memory is named by
 the handle its allocation (`DMA_ALLOC_CONTIG`, `DMA_ALLOC_STREAMING`)
 minted, never by address: cache maintenance (`CACHE_FLUSH_RANGE`,
 `DMA_FLUSH`, `DMA_INVALIDATE`) names that handle and a range inside it, so
@@ -428,7 +432,7 @@ parameter schema directly in `manifest.toml`:
 
 ```toml
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["<host>"]
 
 [host_provider]
 runtime = "fluxor-provider-window"
@@ -464,7 +468,8 @@ required = true
 
 `[host_provider] privileges` names what the host grants the provider beyond
 an ordinary process of its host (`network_admin`, `raw_frames`,
-`low_ports`; none by default). The build refuses any other name and carries
+`low_ports`, `input`, `display`, `audio`, `isolate`, `identity`; none by
+default). The build refuses any other name and carries
 them in the module's implementation record, so the image pins them; the
 runtime grants exactly those and no others.
 
@@ -473,7 +478,7 @@ explicit tag — `tag = N` in `[[params]]`, the leading literal in a
 module's `define_params!` — and the tag is the wire ABI: a param keeps
 its number for life, a retired one is never reused, and declaration
 order carries no meaning. The manifest and the matching tag constants
-in `src/platform/linux/<name>.rs` change together or not at all.
+in the host platform's `<name>.rs` change together or not at all.
 
 Validation runs at config-build time, in `fluxor build` and
 `fluxor build --check` alike:
@@ -520,10 +525,10 @@ quic) and the tools.
 
 #### Host providers
 
-`fluxor-linux` is one binary with no optional backend. A display, an audio
-device and a GPU are host providers (`hosts/linux/{window,playback,gpu}`),
-processes of their own published beside the runtime; the modules they
-realise (`linux_display`, `linux_audio`, `linux_gpu`, `linux_net`) declare
+A process host's runtime binary is one binary with no optional backend. A
+display, an audio device and a GPU are host providers (under
+`hosts/<host>/`), processes of their own published beside the runtime; the
+modules they realise (the host's display, audio, GPU and net modules) declare
 `[host_provider]`, and the build writes each instance's implementation
 record. The node image pins each provider binary (the record's pin):
 a project that builds the provider pins what it built, any other the one
@@ -541,7 +546,7 @@ selected at compile time via `cfg(target_arch)`:
 
 | Profile | Selected for | Sample sizes |
 |---|---|---|
-| `profile_host` | `target_arch = "aarch64"` (Linux host, bcm2712, uefi) | `TARGET_CLASS = HOST`, http `MAX_CONCURRENT_CONNS = 256`, ip `MAX_TCP_CONNS = 65536`, tls `MAX_SESSIONS = 512` |
+| `profile_host` | `target_arch = "aarch64"` (process host, bcm2712, uefi) | `TARGET_CLASS = HOST`, http `MAX_CONCURRENT_CONNS = 256`, ip `MAX_TCP_CONNS = 65536`, tls `MAX_SESSIONS = 512` |
 | `profile_wasm` | `target_arch = "wasm32"` | `TARGET_CLASS = HOST`, http `MAX_CONCURRENT_CONNS = 256`, ip `MAX_TCP_CONNS = 256`, tls `MAX_SESSIONS = 64` |
 | `profile_embedded` | anything else (`thumbv*`) | `TARGET_CLASS = SMALL` (rp2350) / `TINY` (rp2040), http `MAX_CONCURRENT_CONNS = 4` / `1`, ip `MAX_TCP_CONNS = 8` / `2` |
 
@@ -561,10 +566,10 @@ The kernel's own capacity — state and buffer arenas, the RP override-merge
 buffer, the log ring, the elastic region, heap segments, module and bridge
 slots, the code-size ceiling — is NOT in this file. (Module params need no
 arena: the kernel borrows them from the config blob in place.) It lives in
-`src/kernel/config.rs`, one profile per kernel platform
-(`profile_process`, `profile_bcm2712`, `profile_uefi`, `profile_wasm`,
-`profile_rp`),
-selected by the platform feature; the RP arenas come from the silicon
+`src/kernel/config.rs`, one profile per shape of kernel
+(`profile_process`, `profile_soc`, `profile_server`, `profile_static`,
+`profile_mcu`),
+selected by the target TOML's `[kernel] profile` (`cfg(fluxor_profile)`); the RP arenas come from the silicon
 TOMLs through `build.rs` → `chip_generated.rs` → `platform::chip`.
 Everything in `crates/fluxor-abi` is hashed into the ABI-surface digest, so
 a kernel size stated here would make raising it an ABI epoch and a
@@ -579,7 +584,7 @@ or in module source.
 ## Platform layer — not public
 
 Chip-specific register bridges and layout constants (`platform::rp::*`,
-`platform::bcm2712::*`, `platform::linux::*`). Only drivers under
+`platform::bcm2712::*`, `platform::<host>::*`). Only drivers under
 `modules/drivers/` and the owning platform may reach these. They are
 not portable, and there is no stability promise — a new chip port
 rewrites this layer.
@@ -605,7 +610,7 @@ bit 31  30        24 23          15 14                    0
 
 The split is the registry's (`handle_contract_bits`, `handle_generation_bits`,
 `handle_index_bits`; `abi::kernel_abi::handle::{encode, decode}`), so a
-negative value is always an errno. A native handle — a channel, event, timer
+negative value is always an answer. A native handle — a channel, event, timer
 or lend — names its slot in the kernel's own table. Every other handle names
 a route: the kernel's record of which provider serves it (a module, or the
 platform) and what that provider calls it. A provider — kernel, platform or
@@ -613,10 +618,10 @@ PIC module — returns and receives only its own index, a non-negative `i32`
 it chooses; an op the registry marks as minting (`mints`, `scoped_mints`,
 `minted_mints`) has its answer wrapped in a route. A slot's generation moves
 each time it is claimed, so a handle kept past its close names nothing
-(`EBADF`), and a routed handle answers only its minter's owner. Routes are
+(`BAD_HANDLE`), and a routed handle answers only its minter's owner. Routes are
 claimed next-fit from a table sized by the boot plan (the `handles` pool: the
 platform's provider tables plus a reserve for module providers' handles); a
-mint past it is `ENOSPC`, counted. `HANDLE_POLL` asks the handle's contract
+mint past it is `NO_SPACE`, counted. `HANDLE_POLL` asks the handle's contract
 (`ProviderVTable::poll`).
 
 A provider signals the module that minted one of its handles through a
@@ -641,7 +646,7 @@ ring and its minter is woken; a ring after the handle closed rings nothing.
   a `CAPS` op at low byte `0xFF`: `handle = -1` or a bound handle, no
   `data`, `arg` out exactly four bytes holding the `u32` word
   (`kernel_abi::caps_word`), answering 0. Every provider of such a contract
-  implements it, so `ENOSYS` from `CAPS` means no provider; no contract has
+  implements it, so `UNKNOWN_OP` from `CAPS` means no provider; no contract has
   a separate presence probe, and a graph that needs a provider says so at
   composition (`requires_contract`, a target capability). A contract whose
   optional parts are properties of one attached device answers them in a
@@ -682,7 +687,7 @@ A provider's manifest may say `provider_scope = "workloads"` (manifest flag
 `FLAG_WORKLOAD_SCOPE`): its layers then serve every workload and not the
 node, rather than its own owner. Only a node-owned module registers one,
 and only for a contract the registry marks `workload_served` (`fs`); the
-kernel refuses anything else `EACCES`. Inside such a layer's frame the
+kernel refuses anything else `DENIED`. Inside such a layer's frame the
 module may charge the caller's owner's storage line
 (`resource::LEDGER_CHARGE`, grant `resource.owner_charge`).
 
@@ -773,7 +778,7 @@ The platform subdirectory makes the binding explicit:
 
 | Subtree                 | Binding                                                                                  | Examples                                                |
 |-------------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------|
-| `modules/platform/linux/` | The host: the modules its host providers realise (`[host_provider]`), and `.fmod`s over its `fs` binding | `linux_display`, `linux_audio`, `linux_gpu`, `linux_net`, `linux_pointer` and `linux_surface_traits`, `linux_eth` and the key-custody token (served by `fluxor-provider-window`, `-playback`, `-gpu`, `-net`, `-evdev`, `-eth`, `-hsm`); PIC modules over the `fs` contract: `host_asset_source`, `host_asset_index` |
+| `modules/platform/<host>/` | A process host: the modules its host providers realise (`[host_provider]`), and `.fmod`s over its `fs` binding | the host's display, audio, GPU, net, pointer and surface-traits modules, its frame-level ethernet module and the key-custody token (served by `fluxor-provider-window`, `-playback`, `-gpu`, `-net`, `-eth`, `-hsm` and the host's input provider); PIC modules over the `fs` contract: `host_asset_source`, `host_asset_index` |
 | `modules/platform/wasm/`  | Browser APIs (Canvas, WebAudio, DOM, fetch)                                            | `wasm_browser_canvas`, `wasm_browser_audio`, `wasm_browser_keyboard`, `host_browser_fetch` |
 
 Served vs PIC is a **deployment** distinction: a host provider holds what
@@ -823,7 +828,7 @@ the mechanism that keeps kernel-resident drivers accountable.
 
 Fluxor owns every shared naming and numeric namespace — `CONTENT_TYPES`
 wire bytes, `CAPABILITY_NAMES`, the ABI registry's contract names and ids,
-grants, fd tags. Centrality is what makes cross-repo wiring
+grants, handle tags. Centrality is what makes cross-repo wiring
 and drift-guarding possible, so the tables stay here; the question is
 only what earns an entry. Apply this two-question test to every
 proposed name:
@@ -875,14 +880,14 @@ Standing decisions on ABI vocabulary and surface placement. Code
 comments may summarise these; this section is the authority. Each
 ruling records the condition under which it reopens.
 
-### POSIX vocabulary at the kernel boundary: retained
+### Fluxor's own vocabulary at the kernel boundary
 
-`fd` (a handle), `errno` (negative error code), poll flags, and
-syscall terminology at the kernel/module boundary are retained
-deliberately. They are universally understood OS primitives, not
-orchestrator vocabulary; renaming them to invented equivalents
-(handle/readiness/control-op) would churn the entire ABI and every
-consumer for no architectural gain. Higher-level orchestration
+A `handle` (what a call opens and later names), an `answer` (the negative
+return value: one registry row per meaning, `answer::INVALID`,
+`answer::RETRY`, …) and poll flags are Fluxor's words at the kernel/module
+boundary. A host's words for its own mechanisms (a descriptor, a host
+`errno`) appear only in that host's binding, which translates at its
+boundary (one translation in each host binding). Higher-level orchestration
 vocabulary is native Fluxor (`owner`, `workload`, `lease`, `posture`,
 `endpoint`, `drain`, `grant`); an orchestrator's vocabulary lives in the
 orchestrator, which translates at its boundary. No user, group or mode bit
@@ -896,9 +901,9 @@ it. A ruling that must name a backend sits inside a reasoned exempt block
 (`VOCABULARY_EXEMPT_BEGIN` / `VOCABULARY_EXEMPT_END` in the same file: an HTML
 comment in Markdown, a line comment in Rust).
 
-Reopens if: Fluxor grows a public API audience for whom POSIX
-vocabulary actively misleads (e.g. an `fd` that stops behaving like a
-handle table).
+Reopens if: a value is answered that no registry row names, or a host
+word is needed outside its binding to say what a handle or an answer
+means.
 
 ### Source organisation: area directories
 
@@ -915,9 +920,10 @@ concern).
 
 ### What a module links
 
-A module links four crates: the three above and `contracts/`
-(`fluxor-contracts`). The ABI-surface digest hashes `crates/fluxor-abi`
-and `contracts/src`, so the ABI is the first and the contracts' vocabulary;
+A module links four crates: the three above and `crates/fluxor-contracts`
+(`fluxor-contracts`), which the runtime depends on for the params layout
+and its walk. The ABI-surface digest hashes `crates/fluxor-abi`
+and `crates/fluxor-contracts/src`, so the ABI is the first and the contracts' vocabulary;
 the SDK and the runtime are library code outside it. Linking the contracts
 crate into a module adds nothing to the digest: it is the same source the
 kernel and the tools already link, which is the point — a module that
@@ -943,58 +949,41 @@ The stable workload contract (`0x0017`) carries only the native core
 (CREATE / START / WAIT / portable SIGNAL / DESTROY / PAUSE / RESUME /
 LOOKUP / MODULE_DIGESTS / OPTIONS / CAPS, the network-lane ops `LANE` /
 `NET_PROVIDE` / `NET_LANE_TAKE` / `NET_LANE_ADMIT` / `NET_RESOLVER`, plus
-the header). Host-process mechanics — READ / EXEC /
-TTY_* / PROC_* opcodes and SOURCE_HOST_PROCESS — live
-in the host-scoped class `abi::platform::linux::host_process`, registered
-only by the Linux platform; unregistered = `ENOSYS` = discovery.
-Workload-targeting ops take the workload's handle in the handle slot: a
-handle is of one contract, and `host_process` declares that it accepts
-`workload` handles, which the kernel resolves as that contract's.
+the header). Host-process mechanics — the PROC_* opcodes (the node's own
+commands), SOURCE_HOST_PROCESS and its CAPS, and the session records of a
+command, a terminal or a workload's own output — live in the host-scoped
+class `abi::platform::<host>::host_process`, registered only by a process
+host's platform; unregistered = `UNKNOWN_OP` = discovery. A command or a terminal
+joined to a workload is a session on the workload provider's lanes, named
+by the workload's identity, never an op on its handle.
 The workload `CAPS` word holds the postures in byte
 0, the source kinds in byte 1 (bit 8 an fmod graph, bit 10 a graph with
-its own modules, bit 9 the host-process source the Linux backend
+its own modules, bit 9 the host-process source the host-process backend
 defines), the optional ops in byte 2 and the network fields in byte 3. The generic kernel carries no host vocabulary: the
-process executor's handles are routes to the Linux platform's provider like
+process executor's handles are routes to the host platform's provider like
 any other.
 
 ### Container isolation: generic primitive in fluxor, OCI policy in nanocloud
 
-<!-- vocabulary-exempt-begin: this ruling places the Linux backend's isolation mechanism, so it names it -->
-The isolation mechanism (`src/platform/linux/host_backend.rs`:
-fork/unshare/cgroups/rootfs) needs host `std`, and nanocloud has no
-std-native code — it is entirely no_std PIC modules run by
-fluxor-linux, the only std host on a node. So the mechanism cannot be
-a nanocloud module. Instead it stays in fluxor's Linux platform,
-reduced to a generic isolation primitive that knows no OCI format:
-`build_plan(argv, rootfs, isolate)` takes explicit parameters, cgroup
-limits come solely from the portable `ResourceEnvelope`, and the
-workload CREATE source section carries explicit spawn params
-(`[flags:u8]` isolated / read-only root / capability addition / no
-syscall filter, then length-prefixed rootfs, argv, env, cwd, user,
-numeric groups and, when flagged, the added capabilities — the layout at
-`abi::platform::linux::host_process::SOURCE_HOST_PROCESS`) rather than a
+The isolation mechanism is the host's workload provider. It needs host
+`std` and the host's privilege, and nanocloud has no std-native code — it is
+entirely no_std PIC modules run by the host's runtime binary. So the
+mechanism cannot be a nanocloud module, and it is not the runtime's either:
+it is a host provider process of its own, started by the spawner under the
+`isolate` and `identity` privileges and enforcing the operator's policy,
+reduced to a generic isolation primitive that knows no OCI format: its plan
+takes explicit parameters (argv, root, isolation), its resource limits come
+solely from the portable `ResourceEnvelope`, and the workload CREATE source
+section carries explicit spawn params (`[flags:u8]` isolated / read-only
+root / capability addition / no syscall filter, then length-prefixed root,
+argv, env, cwd, user, numeric groups and, when flagged, the added
+capabilities — the layout at
+`abi::platform::<host>::host_process::SOURCE_HOST_PROCESS`) rather than a
 workload package directory path. Nanocloud owns the OCI→params mapping — the
-policy half — mirroring how the nanocloud CLI is built: a PIC fmod
-owning logic plus fluxor host native modules for host facts.
+policy half — mirroring how the nanocloud CLI is built: a PIC fmod owning
+logic plus fluxor host native modules for host facts.
 
-The primitive confines every process of a workload by itself
-(`src/platform/linux/confine.rs`): `no_new_privs`, the capability
-bounding set cut to the OCI default capabilities plus the source's
-additions, the sets for the uid it runs as, and a seccomp allowlist
-modelled on the Docker default profile (aarch64 only), installed last
-before exec. An intermediate process bound to the runtime with
-`PR_SET_PDEATHSIG` stands between the runtime and each workload's init,
-relays its status exactly and delivers SIGNAL and DESTROY to the init's
-process group — it alone reaps the init, so a signal never reaches a
-process that took the init's pid; a runtime that dies takes every workload
-with it, and a shared workload's intermediate, a child subreaper, also ends
-every process the workload started. An EXEC or terminal session of an
-isolated workload joins its namespaces through a pid descriptor of the
-init and runs inside its pid namespace. An isolated workload with a rootfs
-gets a `nodev` root and volumes, a minimal `/dev` of its own (the OCI
-default devices bound from the host, a new devpts instance, a sized
-`/dev/shm`) and a `/proc` of its own whose host controls are read-only and
-whose host internals are masked; it is entered with `pivot_root`, never a
-`chroot` a default capability could leave. The hardened posture is that
-confinement whole, in an isolated workload.
-<!-- vocabulary-exempt-end -->
+What an isolated workload is confined by — its identity domain, its root
+and devices, the capability and syscall limits on every process, and how a
+session joins it — is the host's, and its host docs ([host docs](../hosts/))
+state it.

@@ -4,15 +4,6 @@
 //! from TweetNaCl (public domain); the kernel loader runs the same verify
 //! path against signatures produced here.
 
-#![expect(
-    clippy::needless_range_loop,
-    reason = "iteration over indices avoids borrow conflicts on the collection"
-)]
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 // ============================================================================
 // SHA-512 (FIPS 180-4 §6.4).
 // ============================================================================
@@ -206,18 +197,8 @@ impl Sha512 {
         }
 
         let mut w = [0u64; 80];
-        for i in 0..16 {
-            let off = i * 8;
-            w[i] = u64::from_be_bytes([
-                block[off],
-                block[off + 1],
-                block[off + 2],
-                block[off + 3],
-                block[off + 4],
-                block[off + 5],
-                block[off + 6],
-                block[off + 7],
-            ]);
+        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(8)) {
+            *word = u64::from_be_bytes(bytes.try_into().expect("an 8-byte chunk"));
         }
         for i in 16..80 {
             w[i] = small_s1(w[i - 2])

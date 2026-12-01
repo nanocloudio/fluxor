@@ -2907,8 +2907,8 @@ pub unsafe fn build_transport_params_server(
 /// `&mut dyn FnMut(u64, u64)` is a trait object, and a trait object is a
 /// vtable: these modules are position-independent with no relocation
 /// processing for one, so calling through it jumps to an unrelocated
-/// address. That failure is invisible to both the build and the host
-/// harness — it faults the runtime the first time a handshake completes.
+/// address. That failure is invisible to both the build and a host build —
+/// it faults the runtime the first time a handshake completes.
 #[derive(Clone, Copy)]
 pub struct PeerTransportLimits {
     pub max_data: u64,

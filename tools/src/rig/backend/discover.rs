@@ -219,7 +219,7 @@ mod tests {
     fn resolves_real_executable() {
         // Hold the exec-spawn serialisation guard even though this test
         // never exec's the file itself — other tests may be spawning
-        // from their own fixtures concurrently, and Linux's ETXTBSY
+        // from their own fixtures concurrently, and the host's ETXTBSY
         // check reacts to write-fds on any executable in the process.
         let _exec_guard = crate::rig::test_utils::lock_exec_spawn();
         let tmp = crate::rig::test_utils::unique_tmp_dir("discover-resolve");

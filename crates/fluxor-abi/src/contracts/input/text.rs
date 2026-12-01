@@ -52,6 +52,7 @@
 // many bytes) together with the composition in progress, and counted;
 // `Sequence` holds the composition rule.
 
+use crate::wire::le;
 use crate::wire::utf8_text;
 
 /// Bytes before the payload's message-specific part: the record header and
@@ -157,14 +158,6 @@ pub enum Parse<'a> {
     Fault { fault: Fault, skip: usize },
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
 /// The number of Unicode scalar values in `s`.
 pub fn scalars(s: &str) -> usize {
     utf8_text::scalars(s)
@@ -182,7 +175,7 @@ pub fn parse(buf: &[u8]) -> Parse<'_> {
     if buf.len() < PREFIX {
         return Parse::NeedMore;
     }
-    let len = u16_at(buf, OFF_LEN) as usize;
+    let len = le::read_u16(buf, OFF_LEN) as usize;
     if len > MAX_LEN {
         return Parse::Fault {
             fault: Fault::Oversize,
@@ -198,7 +191,7 @@ pub fn parse(buf: &[u8]) -> Parse<'_> {
         return refuse(Fault::BadLen);
     }
     let flags = buf[OFF_FLAGS];
-    let target = u32_at(buf, OFF_TARGET);
+    let target = le::read_u32(buf, OFF_TARGET);
     let body = &buf[HEADER..total];
     let record = match buf[OFF_MSG] {
         MSG_COMMIT => {
@@ -224,8 +217,8 @@ pub fn parse(buf: &[u8]) -> Parse<'_> {
             if body.len() < 4 || body.len() - 4 > TEXT_MAX {
                 return refuse(Fault::BadLen);
             }
-            let hl_start = u16_at(body, 0);
-            let hl_end = u16_at(body, 2);
+            let hl_start = le::read_u16(body, 0);
+            let hl_end = le::read_u16(body, 2);
             let Some(preedit) = utf8_text::text(&body[4..]) else {
                 return refuse(Fault::BadText);
             };
@@ -250,7 +243,7 @@ pub fn parse(buf: &[u8]) -> Parse<'_> {
             if len != DELETE_LEN {
                 return refuse(Fault::BadLen);
             }
-            let (a, b) = (u32_at(body, 0), u32_at(body, 4));
+            let (a, b) = (le::read_u32(body, 0), le::read_u32(body, 4));
             if buf[OFF_MSG] == MSG_DELETE {
                 Record::Delete {
                     target,

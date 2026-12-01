@@ -3,7 +3,7 @@
 //!
 //! The store a board can have without a storage cluster: objects are files
 //! under one directory (`root`), so on a Pi 5 or a Pico they live on the
-//! FAT32 volume `fat32` serves, and on Linux in a host directory. Every op is
+//! FAT32 volume `fat32` serves, and on a process host in a host directory. Every op is
 //! decided by this module from the filesystem alone: there is no index, no
 //! cache of objects and no background work, and a reset loses nothing a
 //! write reported `LocalDurable`.
@@ -18,7 +18,7 @@
 //! so the key is not the file name: it is carried in the file's header, and
 //! every read, overwrite, delete and listing checks that the header names
 //! the key the file name was derived from. Two keys whose names collide are
-//! told apart by that check: the second is refused `EEXIST` rather than
+//! told apart by that check: the second is refused `EXISTS` rather than
 //! written over the first. The name is 8.3 rather than long because on FAT32
 //! a long name costs companion entries beside the short one and a `~N` alias
 //! that must be unique in the directory, so every create and lookup walks
@@ -37,7 +37,7 @@
 //! ## Writes
 //!
 //! The filesystem must offer `OPEN_CREATE`, `WRITE`, `FSYNC`, `UNLINK` and an
-//! atomic `RENAME`; without them a `PUT` is refused `ENOSYS`, since a write
+//! atomic `RENAME`; without them a `PUT` is refused `UNKNOWN_OP`, since a write
 //! could not then be published whole. A `PUT` hashes the body, removes any
 //! temporary an interrupted attempt left, writes the temporary, fences its
 //! bytes (`FSYNC`), closes it and `RENAME`s it over the object's name. A
@@ -54,29 +54,28 @@
 //! write, a flush, a rename, an unlink) or hashes at most `HASH_CHUNK` bytes
 //! of the body, because a board's step budget is a few milliseconds and the
 //! whole sequence is more. Until the write is decided it answers
-//! `EINPROGRESS`; the caller asks again with byte-identical arguments, which
+//! `IN_PROGRESS`; the caller asks again with byte-identical arguments, which
 //! is how the request is recognised, and it carries on from where it
-//! stopped. A filesystem's own "not yet" (`EAGAIN` -- FAT32 answers it while
+//! stopped. A filesystem's own "not yet" (`RETRY` -- FAT32 answers it while
 //! it walks a large directory) leaves the sequence where it was.
 //!
 //! The store has one write in flight, `PUT` or `DELETE`. A different write
-//! is refused `EBUSY` meanwhile, so the key check a write makes and the
+//! is refused `BUSY` meanwhile, so the key check a write makes and the
 //! rename or unlink that acts on it see the same store; that is what makes
 //! `ABSENT` honest. After `SUPERSEDE_AFTER` refusals the write in flight
 //! counts as abandoned and is superseded: a `PUT` asked again afterwards
 //! starts over (nothing of it was published), and a `DELETE` whose unlink had
 //! already happened answers success, if it is asked again before another
 //! `PUT` lands. An object held open by a `GET` handle cannot be replaced or
-//! deleted on FAT32 (it refuses `EBUSY`) until the handle is closed.
+//! deleted on FAT32 (it refuses `BUSY`) until the handle is closed.
 //!
 //! ## Reads
 //!
 //! `GET` opens the object's file and holds it as the handle (`READS` at
 //! once); `HEAD` reads the header and closes it. Both, and `RANGE_GET`,
-//! answer `EAGAIN` while the filesystem does, to be asked again. An absent
-//! key -- including one whose name another key's object holds -- is `ENOENT`
-//! from `GET` and `DELETE`, and `ENXIO` from `HEAD`, as the contract states
-//! for `HEAD`.
+//! answer `RETRY` while the filesystem does, to be asked again. An absent
+//! key -- including one whose name another key's object holds -- is `NOT_FOUND`
+//! from `GET`, `HEAD` and `DELETE`.
 //!
 //! ## Listings
 //!
@@ -85,18 +84,18 @@
 //! each object's header, so a page costs an open per object in the store,
 //! whatever its prefix. That is the price of having no index, and the right
 //! one for the stores this is for: tens or hundreds of keys, not millions.
-//! A call reads at most `SCAN_OPENS_PER_CALL` headers and answers `EAGAIN`
+//! A call reads at most `SCAN_OPENS_PER_CALL` headers and answers `RETRY`
 //! to be asked again with the same request; the scan resumes where it
-//! stopped. One scan runs at a time: another listing is answered `EAGAIN`
+//! stopped. One scan runs at a time: another listing is answered `RETRY`
 //! until it finishes, and supersedes it after `SUPERSEDE_AFTER` refusals. A
 //! page holds at most `PAGE_KEYS` keys, and each page carries a `Volatile`
 //! fence.
 //!
 //! ## What it does not do
 //!
-//! No grants (`PRESENT` answers `ENOSYS`: a store with no mesh roots), no
-//! streamed puts, no `ETAG` precondition (`ENOSYS`), no key reference,
-//! retention or legal hold (`ENOSYS`, and none in a `HEAD` record), no change
+//! No grants (`PRESENT` answers `UNKNOWN_OP`: a store with no mesh roots), no
+//! streamed puts, no `ETAG` precondition (`UNKNOWN_OP`), no key reference,
+//! retention or legal hold (`UNKNOWN_OP`, and none in a `HEAD` record), no change
 //! subscription, and of the namespace surface only `LIST` and `CAPS`. Its
 //! `storage.object` `CAPS` says the same.
 
@@ -114,20 +113,8 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 pub use fluxor_sdk::crypto::sha256::*;
 
-// ── errno ─────────────────────────────────────────────────────────────
-
-const ERR_NOENT: i32 = -2;
-const ERR_IO: i32 = -5;
-const ERR_NXIO: i32 = -6;
-const ERR_BADF: i32 = -9;
-const ERR_AGAIN: i32 = -11;
-const ERR_NOMEM: i32 = -12;
-const ERR_BUSY: i32 = -16;
-const ERR_EXIST: i32 = -17;
-const ERR_INVAL: i32 = -22;
-const ERR_NOSPC: i32 = -28;
-const ERR_INPROGRESS: i32 = -36;
-const ERR_NOSYS: i32 = -38;
+/// The scan's directory handle when none is open.
+const NO_DIR: i32 = -1;
 
 // ── sizes ─────────────────────────────────────────────────────────────
 
@@ -170,7 +157,7 @@ const PUT_NEEDS: u32 =
 
 #[derive(Clone, Copy)]
 struct ReadSlot {
-    fd: i32,
+    file: i32,
     hdr_len: u32,
     /// Body bytes.
     size: u64,
@@ -178,7 +165,7 @@ struct ReadSlot {
 }
 
 const READ_EMPTY: ReadSlot = ReadSlot {
-    fd: -1,
+    file: -1,
     hdr_len: 0,
     size: 0,
     live: 0,
@@ -212,7 +199,7 @@ struct Write {
     /// One of the `PUT_*` or `DEL_*` stages.
     stage: u8,
     /// The temporary being written, open across asks; -1 when none is.
-    fd: i32,
+    file: i32,
     /// Header and body bytes written so far.
     written: u64,
     /// Body bytes hashed so far, and the running digest.
@@ -344,15 +331,15 @@ impl Fs {
     }
 
     /// A call the filesystem may take and decide later (`MKDIR`, `UNLINK`,
-    /// `OPEN_CREATE`, `FSYNC`, `FSYNC_NAME`, `RENAME`). Its `EINPROGRESS`
-    /// ("taken, re-ask the same request") is answered as `ERR_AGAIN`: every
+    /// `OPEN_CREATE`, `FSYNC`, `FSYNC_NAME`, `RENAME`). Its `IN_PROGRESS`
+    /// ("taken, re-ask the same request") is answered as `RETRY`: every
     /// caller is a write-slot stage that stays where it is and, on the next
     /// ask, issues the byte-identical call again, which collects the
     /// decision. Never a failure.
     fn settle(self, handle: i32, op: u32, arg: *mut u8, len: usize) -> i32 {
         let rc = self.call(handle, op, arg, len);
-        if rc == ERR_INPROGRESS {
-            ERR_AGAIN
+        if rc == abi::answer::IN_PROGRESS {
+            abi::answer::RETRY
         } else {
             rc
         }
@@ -363,23 +350,23 @@ impl Fs {
         self.settle(-1, op, path.as_mut_ptr(), path.len())
     }
 
-    fn close(self, fd: i32) {
-        let _ = self.call(fd, fs::CLOSE, core::ptr::null_mut(), 0);
+    fn close(self, file: i32) {
+        let _ = self.call(file, fs::CLOSE, core::ptr::null_mut(), 0);
     }
 
-    /// Read exactly `len` bytes from `fd` into `out`, stopping early only at
-    /// the end of the file: the count, or an errno.
+    /// Read exactly `len` bytes from `file` into `out`, stopping early only at
+    /// the end of the file: the count, or an answer.
     ///
-    /// `ERR_AGAIN` once the filesystem defers, even after a short count: the
+    /// `RETRY` once the filesystem defers, even after a short count: the
     /// bytes already read are not a whole answer, and the file offset has
-    /// moved past them, so the caller must CLOSE `fd` and ask again from a
+    /// moved past them, so the caller must CLOSE `file` and ask again from a
     /// fresh open (`read_header`'s callers do). For a read that can answer
     /// what it has, see [`Fs::read_some`].
-    fn read_full(self, fd: i32, out: *mut u8, len: usize) -> i32 {
+    fn read_full(self, file: i32, out: *mut u8, len: usize) -> i32 {
         let mut got = 0usize;
         while got < len {
             // SAFETY: `out` is writable for `len` bytes.
-            let rc = self.bulk(fd, fs::READ, unsafe { out.add(got) }, len - got);
+            let rc = self.bulk(file, fs::READ, unsafe { out.add(got) }, len - got);
             if rc < 0 {
                 return rc;
             }
@@ -387,22 +374,22 @@ impl Fs {
                 break;
             }
             if rc as usize > len - got {
-                return ERR_IO;
+                return abi::answer::IO_FAILED;
             }
             got += rc as usize;
         }
         got as i32
     }
 
-    /// Read up to `len` bytes from `fd` into `out`: the count moved (short
+    /// Read up to `len` bytes from `file` into `out`: the count moved (short
     /// when the filesystem defers part-way or the file ends — progress is
-    /// never discarded), `ERR_AGAIN` only when nothing moved, or an errno.
-    fn read_some(self, fd: i32, out: *mut u8, len: usize) -> i32 {
+    /// never discarded), `RETRY` only when nothing moved, or an answer.
+    fn read_some(self, file: i32, out: *mut u8, len: usize) -> i32 {
         let mut got = 0usize;
         while got < len {
             // SAFETY: `out` is writable for `len` bytes.
-            let rc = self.bulk(fd, fs::READ, unsafe { out.add(got) }, len - got);
-            if rc == ERR_AGAIN && got > 0 {
+            let rc = self.bulk(file, fs::READ, unsafe { out.add(got) }, len - got);
+            if rc == abi::answer::RETRY && got > 0 {
                 break;
             }
             if rc < 0 {
@@ -412,33 +399,33 @@ impl Fs {
                 break;
             }
             if rc as usize > len - got {
-                return ERR_IO;
+                return abi::answer::IO_FAILED;
             }
             got += rc as usize;
         }
         got as i32
     }
 
-    /// (size, mtime) of the open file `fd`.
-    fn stat(self, fd: i32) -> Result<(u64, u64), i32> {
+    /// (size, mtime) of the open file `file`.
+    fn stat(self, file: i32) -> Result<(u64, u64), i32> {
         let mut out = [0u8; fs::stat::LEN];
-        let rc = self.call(fd, fs::STAT, out.as_mut_ptr(), out.len());
+        let rc = self.call(file, fs::STAT, out.as_mut_ptr(), out.len());
         if rc < 0 {
             return Err(rc);
         }
         match fs::Stat::decode(&out) {
             Some(st) => Ok((st.size, st.mtime)),
-            None => Err(ERR_INVAL),
+            None => Err(abi::answer::INVALID),
         }
     }
 
-    /// The device a `LocalDurable` fence on `fd` names, if it reports one.
-    fn durable_device(self, fd: i32) -> Option<u64> {
+    /// The device a `LocalDurable` fence on `file` names, if it reports one.
+    fn durable_device(self, file: i32) -> Option<u64> {
         let mut out = [0u8; abi::fence::WIRE_MAX_LEN];
         // SAFETY: `out` is writable for its length.
         let rc = unsafe {
             (self.table().provider_query)(
-                fd,
+                file,
                 abi::kernel_abi::query_key::LAST_FENCE,
                 out.as_mut_ptr(),
                 out.len(),
@@ -465,10 +452,6 @@ impl State {
 }
 
 // ── little helpers ────────────────────────────────────────────────────
-
-fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
-}
 
 /// The kind of request an identity names: the same argument bytes asked of
 /// two different ops are two requests.
@@ -504,7 +487,7 @@ fn caps(s: &mut State) -> Option<u32> {
     if s.caps_known == 0 {
         let mut out = [0u8; abi::kernel_abi::caps_word::LEN];
         let rc = s.io().call(-1, fs::CAPS, out.as_mut_ptr(), out.len());
-        if rc == ERR_AGAIN {
+        if rc == abi::answer::RETRY {
             return None;
         }
         if rc != 0 {
@@ -517,11 +500,11 @@ fn caps(s: &mut State) -> Option<u32> {
 }
 
 /// `storage.object` `CAPS`: writes (and `ABSENT` puts) where the filesystem
-/// can publish and remove a file durably, and listing always. `EAGAIN` until
+/// can publish and remove a file durably, and listing always. `RETRY` until
 /// the filesystem knows its own capabilities.
 fn op_caps(s: &mut State, a: &mut [u8]) -> i32 {
     let Some(fs_caps) = caps(s) else {
-        return ERR_AGAIN;
+        return abi::answer::RETRY;
     };
     let mut word = obj::caps::LIST;
     if fs_caps & PUT_NEEDS == PUT_NEEDS && fs_caps & fs::caps::UNLINK != 0 {
@@ -601,38 +584,38 @@ impl State {
     }
 }
 
-/// Read and check the header of the open file `fd` into `s.hdr`: `ERR_NXIO`
-/// for a file that is not a whole object header.
-fn read_header(s: &mut State, fd: i32) -> Result<Header, i32> {
+/// Read and check the header of the open file `file` into `s.hdr`: `NOT_FOUND`
+/// for a file that is not a whole object header (it holds no object).
+fn read_header(s: &mut State, file: i32) -> Result<Header, i32> {
     let io = s.io();
-    let rc = io.read_full(fd, s.hdr.as_mut_ptr(), HDR_FIXED);
+    let rc = io.read_full(file, s.hdr.as_mut_ptr(), HDR_FIXED);
     if rc < 0 {
         return Err(rc);
     }
     if (rc as usize) < HDR_FIXED || s.hdr[..4] != MAGIC {
-        return Err(ERR_NXIO);
+        return Err(abi::answer::NOT_FOUND);
     }
-    let hdr_len = u16_at(&s.hdr, 4).unwrap_or(0) as usize;
-    let key_len = u16_at(&s.hdr, 6).unwrap_or(0) as usize;
+    let hdr_len = le::u16_at(&s.hdr, 4).unwrap_or(0) as usize;
+    let key_len = le::u16_at(&s.hdr, 6).unwrap_or(0) as usize;
     if key_len == 0
         || key_len > KEY_MAX
         || hdr_len > HDR_MAX
         || hdr_len < HDR_FIXED + key_len + 1 + ETAG_LEN
     {
-        return Err(ERR_NXIO);
+        return Err(abi::answer::NOT_FOUND);
     }
     let rest = hdr_len - HDR_FIXED;
-    let rc = io.read_full(fd, s.hdr[HDR_FIXED..].as_mut_ptr(), rest);
+    let rc = io.read_full(file, s.hdr[HDR_FIXED..].as_mut_ptr(), rest);
     if rc < 0 {
         return Err(rc);
     }
     if rc as usize != rest {
-        return Err(ERR_NXIO);
+        return Err(abi::answer::NOT_FOUND);
     }
     let ct_at = HDR_FIXED + key_len + 1;
     let ct_len = s.hdr[HDR_FIXED + key_len] as usize;
     if ct_at + ct_len + ETAG_LEN != hdr_len {
-        return Err(ERR_NXIO);
+        return Err(abi::answer::NOT_FOUND);
     }
     Ok(Header {
         hdr_len,
@@ -648,7 +631,7 @@ enum Holder {
     /// No file, or one that is not an object (a torn or foreign file, which
     /// a write replaces).
     Nobody,
-    /// `key`'s object, open as `fd` with its header in `s.hdr`.
+    /// `key`'s object, open as `file` with its header in `s.hdr`.
     This(i32, Header),
     /// Another key's object: the two keys' names collide.
     Another,
@@ -659,22 +642,22 @@ fn name_holder(s: &mut State, key: &[u8]) -> Result<Holder, i32> {
     let mut path = [0u8; PATH_MAX];
     let n = path_for(s, key, KIND_OBJECT, &mut path);
     let io = s.io();
-    let fd = io.path(fs::OPEN, &mut path[..n]);
-    if fd == ERR_NOENT {
+    let file = io.path(fs::OPEN, &mut path[..n]);
+    if file == abi::answer::NOT_FOUND {
         return Ok(Holder::Nobody);
     }
-    if fd < 0 {
-        return Err(fd);
+    if file < 0 {
+        return Err(file);
     }
-    match read_header(s, fd) {
-        Ok(h) if s.hdr_key(&h) == key => Ok(Holder::This(fd, h)),
+    match read_header(s, file) {
+        Ok(h) if s.hdr_key(&h) == key => Ok(Holder::This(file, h)),
         Ok(_) => {
-            io.close(fd);
+            io.close(file);
             Ok(Holder::Another)
         }
         Err(e) => {
-            io.close(fd);
-            if e == ERR_NXIO {
+            io.close(file);
+            if e == abi::answer::NOT_FOUND {
                 Ok(Holder::Nobody)
             } else {
                 Err(e)
@@ -683,12 +666,12 @@ fn name_holder(s: &mut State, key: &[u8]) -> Result<Holder, i32> {
     }
 }
 
-/// Open `key`'s object: its fd and header, `ERR_NXIO` when the store does not
-/// hold `key`, or the filesystem's errno.
+/// Open `key`'s object: its file and header, `NOT_FOUND` when the store does not
+/// hold `key`, or the filesystem's answer.
 fn open_object(s: &mut State, key: &[u8]) -> Result<(i32, Header), i32> {
     match name_holder(s, key)? {
-        Holder::This(fd, h) => Ok((fd, h)),
-        Holder::Nobody | Holder::Another => Err(ERR_NXIO),
+        Holder::This(file, h) => Ok((file, h)),
+        Holder::Nobody | Holder::Another => Err(abi::answer::NOT_FOUND),
     }
 }
 
@@ -696,7 +679,7 @@ fn open_object(s: &mut State, key: &[u8]) -> Result<(i32, Header), i32> {
 
 /// Take the store's write slot for the request `ask`, or say why not: `Ok`
 /// with the slot held (fresh, or this request's own from an earlier ask),
-/// `Err(EBUSY)` while another write holds it.
+/// `Err(BUSY)` while another write holds it.
 fn claim_write(s: &mut State, ask: [u8; 32], first_stage: u8) -> Result<(), i32> {
     if s.write.live != 0 && s.write.ask == ask {
         return Ok(());
@@ -704,7 +687,7 @@ fn claim_write(s: &mut State, ask: [u8; 32], first_stage: u8) -> Result<(), i32>
     if s.write.live != 0 {
         if s.write.refused < SUPERSEDE_AFTER {
             s.write.refused += 1;
-            return Err(ERR_BUSY);
+            return Err(abi::answer::BUSY);
         }
         // Abandoned. A `PUT` has published nothing until its final ask, so
         // asked again it starts over; a `DELETE` past its unlink is decided,
@@ -719,7 +702,7 @@ fn claim_write(s: &mut State, ask: [u8; 32], first_stage: u8) -> Result<(), i32>
         ask,
         live: 1,
         stage: first_stage,
-        fd: -1,
+        file: -1,
         written: 0,
         hashed: 0,
         hash: Sha256::new(),
@@ -733,9 +716,9 @@ fn claim_write(s: &mut State, ask: [u8; 32], first_stage: u8) -> Result<(), i32>
 
 /// Free the write slot, closing the temporary if it is open.
 fn release_write(s: &mut State) {
-    if s.write.fd >= 0 {
-        s.io().close(s.write.fd);
-        s.write.fd = -1;
+    if s.write.file >= 0 {
+        s.io().close(s.write.file);
+        s.write.file = -1;
     }
     s.write.live = 0;
 }
@@ -746,44 +729,44 @@ fn release_write(s: &mut State) {
 /// `body`.
 fn op_put(s: &mut State, a: &mut [u8], body: &[u8]) -> i32 {
     let Some(req) = obj::put::parse(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     let (key, ct, pre) = (req.key, req.content_type, req.precondition);
     if !valid_key(key) {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     if body.len() > isize::MAX as usize {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     if pre == obj::precondition::ETAG || !req.kept.is_none() {
-        return ERR_NOSYS;
+        return abi::answer::UNKNOWN_OP;
     }
     if pre != obj::precondition::ANY && pre != obj::precondition::ABSENT {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     let Some(caps) = caps(s) else {
-        return ERR_INPROGRESS;
+        return abi::answer::IN_PROGRESS;
     };
     if caps & PUT_NEEDS != PUT_NEEDS {
-        return ERR_NOSYS;
+        return abi::answer::UNKNOWN_OP;
     }
     let ask = ask_of(Ask::Put, a, &(body.len() as u64).to_le_bytes());
     if let Err(e) = claim_write(s, ask, PUT_ROOT) {
         return e;
     }
     let rc = put_step(s, key, ct, body, pre);
-    if rc == ERR_AGAIN {
-        return ERR_INPROGRESS;
+    if rc == abi::answer::RETRY {
+        return abi::answer::IN_PROGRESS;
     }
     if rc < 0 && s.write.stage > PUT_CREATE && s.write.stage != PUT_DISCARD {
         // The temporary exists: remove it before answering.
-        if s.write.fd >= 0 {
-            s.io().close(s.write.fd);
-            s.write.fd = -1;
+        if s.write.file >= 0 {
+            s.io().close(s.write.file);
+            s.write.file = -1;
         }
         s.write.failed = rc;
         s.write.stage = PUT_DISCARD;
-        return ERR_INPROGRESS;
+        return abi::answer::IN_PROGRESS;
     }
     let durable = s.write.durable != 0;
     release_write(s);
@@ -803,8 +786,8 @@ fn op_put(s: &mut State, a: &mut [u8], body: &[u8]) -> i32 {
     0
 }
 
-/// One ask's step of a `PUT`: 0 when it is done, `ERR_AGAIN` to be asked
-/// again from where `s.write` says it got, or the errno that decided it.
+/// One ask's step of a `PUT`: 0 when it is done, `RETRY` to be asked
+/// again from where `s.write` says it got, or the answer that decided it.
 fn put_step(s: &mut State, key: &[u8], ct: &[u8], body: &[u8], pre: u8) -> i32 {
     let io = s.io();
     let hdr_len = HDR_FIXED + key.len() + 1 + ct.len() + ETAG_LEN;
@@ -821,29 +804,29 @@ fn put_step(s: &mut State, key: &[u8], ct: &[u8], body: &[u8], pre: u8) -> i32 {
             // existing directory is success.
             let mut root = s.root;
             let rc = io.settle_path(fs::MKDIR, &mut root[..s.root_len]);
-            if rc < 0 && rc != ERR_EXIST {
+            if rc < 0 && rc != abi::answer::EXISTS {
                 s.write.stage = PUT_ROOT;
                 return rc;
             }
             s.root_made = 1;
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_CHECK => {
             // What the object's name holds now: nothing, this key, or --
             // a collision -- another key, which a write must not replace.
             match name_holder(s, key) {
                 Ok(Holder::Nobody) => {}
-                Ok(Holder::This(fd, _)) => {
-                    io.close(fd);
+                Ok(Holder::This(file, _)) => {
+                    io.close(file);
                     if pre == obj::precondition::ABSENT {
-                        return ERR_EXIST;
+                        return abi::answer::EXISTS;
                     }
                 }
-                Ok(Holder::Another) => return ERR_EXIST,
+                Ok(Holder::Another) => return abi::answer::EXISTS,
                 Err(e) => return e,
             }
             s.write.stage = PUT_HASH;
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_HASH => {
             let at = s.write.hashed as usize;
@@ -855,27 +838,27 @@ fn put_step(s: &mut State, key: &[u8], ct: &[u8], body: &[u8], pre: u8) -> i32 {
                 s.write.etag = h.finalize();
                 s.write.stage = PUT_CLEAR;
             }
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_CLEAR => {
             // A temporary left by an interrupted attempt is removed, not
             // written over: OPEN_CREATE does not truncate.
             let rc = io.settle_path(fs::UNLINK, &mut tmp[..tn]);
-            if rc < 0 && rc != ERR_NOENT {
+            if rc < 0 && rc != abi::answer::NOT_FOUND {
                 return rc;
             }
             s.write.stage = PUT_CREATE;
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_CREATE => {
-            let fd = io.settle_path(fs::OPEN_CREATE, &mut tmp[..tn]);
-            if fd < 0 {
-                return fd;
+            let file = io.settle_path(fs::OPEN_CREATE, &mut tmp[..tn]);
+            if file < 0 {
+                return file;
             }
-            s.write.fd = fd;
+            s.write.file = file;
             s.write.written = 0;
             s.write.stage = PUT_WRITE;
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_WRITE => {
             let at = s.write.written as usize;
@@ -884,7 +867,7 @@ fn put_step(s: &mut State, key: &[u8], ct: &[u8], body: &[u8], pre: u8) -> i32 {
                 // and written from where the last ask stopped.
                 build_header(s, key, ct);
                 io.bulk(
-                    s.write.fd,
+                    s.write.file,
                     fs::WRITE,
                     s.hdr[at..].as_mut_ptr(),
                     hdr_len - at,
@@ -892,38 +875,38 @@ fn put_step(s: &mut State, key: &[u8], ct: &[u8], body: &[u8], pre: u8) -> i32 {
             } else {
                 let at = at - hdr_len;
                 let n = core::cmp::min(WRITE_CHUNK, body.len() - at);
-                io.bulk(s.write.fd, fs::WRITE, body[at..].as_ptr() as *mut u8, n)
+                io.bulk(s.write.file, fs::WRITE, body[at..].as_ptr() as *mut u8, n)
             };
             if rc < 0 {
                 return rc;
             }
             if rc == 0 {
                 // A filesystem that takes no bytes is full.
-                return ERR_NOSPC;
+                return abi::answer::NO_SPACE;
             }
             s.write.written += rc as u64;
             if s.write.written >= total {
                 s.write.stage = PUT_FSYNC;
             }
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_FSYNC => {
-            let rc = io.settle(s.write.fd, fs::FSYNC, core::ptr::null_mut(), 0);
+            let rc = io.settle(s.write.file, fs::FSYNC, core::ptr::null_mut(), 0);
             if rc < 0 {
                 return rc;
             }
-            if let Some(d) = io.durable_device(s.write.fd) {
+            if let Some(d) = io.durable_device(s.write.file) {
                 s.device = d;
                 s.device_known = 1;
                 s.write.durable = 1;
             }
             s.write.stage = PUT_PUBLISH;
-            ERR_AGAIN
+            abi::answer::RETRY
         }
         PUT_PUBLISH => {
-            if s.write.fd >= 0 {
-                io.close(s.write.fd);
-                s.write.fd = -1;
+            if s.write.file >= 0 {
+                io.close(s.write.file);
+                s.write.file = -1;
             }
             let mut fin = [0u8; PATH_MAX];
             let fname = path_for(s, key, KIND_OBJECT, &mut fin);
@@ -936,12 +919,12 @@ fn put_step(s: &mut State, key: &[u8], ct: &[u8], body: &[u8], pre: u8) -> i32 {
         }
         PUT_DISCARD => {
             let rc = io.settle_path(fs::UNLINK, &mut tmp[..tn]);
-            if rc == ERR_AGAIN {
-                return ERR_AGAIN;
+            if rc == abi::answer::RETRY {
+                return abi::answer::RETRY;
             }
             s.write.failed
         }
-        _ => ERR_INVAL,
+        _ => abi::answer::INVALID,
     }
 }
 
@@ -966,17 +949,17 @@ fn build_header(s: &mut State, key: &[u8], ct: &[u8]) {
 /// `storage.object::DELETE`: the record and fence trailer in `a`.
 fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
     let Some(req) = obj::delete::parse_request(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     let (key, pre) = (req.key, req.precondition);
     if key.is_empty() {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     if pre == obj::precondition::ABSENT || pre == obj::precondition::ETAG {
-        return ERR_NOSYS;
+        return abi::answer::UNKNOWN_OP;
     }
     if pre != obj::precondition::ANY {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     let mut kb = [0u8; KEY_MAX];
     let kl = key.len().min(KEY_MAX);
@@ -989,10 +972,10 @@ fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
         return 0;
     }
     let Some(caps) = caps(s) else {
-        return ERR_INPROGRESS;
+        return abi::answer::IN_PROGRESS;
     };
     if caps & fs::caps::UNLINK == 0 {
-        return ERR_NOSYS;
+        return abi::answer::UNKNOWN_OP;
     }
     if let Err(e) = claim_write(s, ask, DEL_CHECK) {
         return e;
@@ -1008,12 +991,11 @@ fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
             // open and an unlink of one name in the same ask would resume
             // each other's walk and start their own over.
             match open_object(s, key) {
-                Ok((fd, _)) => {
-                    io.close(fd);
+                Ok((file, _)) => {
+                    io.close(file);
                     s.write.stage = DEL_UNLINK;
-                    ERR_AGAIN
+                    abi::answer::RETRY
                 }
-                Err(ERR_NXIO) => ERR_NOENT,
                 Err(e) => e,
             }
         }
@@ -1024,7 +1006,7 @@ fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
             } else if caps & fs::caps::FSYNC_NAME != 0 {
                 // The name's fence is a flush of its own: the next ask.
                 s.write.stage = DEL_FENCE;
-                ERR_AGAIN
+                abi::answer::RETRY
             } else {
                 release_write(s);
                 write_fence(Fence::Volatile, a);
@@ -1033,8 +1015,8 @@ fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
         }
         DEL_FENCE => {
             let rc = io.settle_path(fs::FSYNC_NAME, &mut path[..n]);
-            if rc == ERR_AGAIN {
-                return ERR_INPROGRESS;
+            if rc == abi::answer::RETRY {
+                return abi::answer::IN_PROGRESS;
             }
             release_write(s);
             // The object is gone either way; the fence says whether its
@@ -1049,10 +1031,10 @@ fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
             write_fence(fence, a);
             return 0;
         }
-        _ => ERR_INVAL,
+        _ => abi::answer::INVALID,
     };
-    if rc == ERR_AGAIN {
-        return ERR_INPROGRESS;
+    if rc == abi::answer::RETRY {
+        return abi::answer::IN_PROGRESS;
     }
     release_write(s);
     rc
@@ -1062,29 +1044,28 @@ fn op_delete(s: &mut State, a: &mut [u8]) -> i32 {
 
 fn op_get(s: &mut State, a: &[u8]) -> i32 {
     let Some(a) = obj::key::parse(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     if a.is_empty() {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     let Some(slot) = s.reads.iter().position(|r| r.live == 0) else {
-        return ERR_BUSY;
+        return abi::answer::BUSY;
     };
-    let (fd, h) = match open_object(s, a) {
+    let (file, h) = match open_object(s, a) {
         Ok(x) => x,
-        Err(ERR_NXIO) => return ERR_NOENT,
         Err(e) => return e,
     };
     let io = s.io();
-    let size = match io.stat(fd) {
+    let size = match io.stat(file) {
         Ok((size, _)) => size,
         Err(e) => {
-            io.close(fd);
+            io.close(file);
             return e;
         }
     };
     s.reads[slot] = ReadSlot {
-        fd,
+        file,
         hdr_len: h.hdr_len as u32,
         size: size.saturating_sub(h.hdr_len as u64),
         live: 1,
@@ -1108,10 +1089,10 @@ fn read_slot(s: &State, handle: i32) -> Option<(usize, ReadSlot)> {
 /// `[offset:u64]`, the range into `out`.
 fn op_range(s: &mut State, handle: i32, a: &[u8], out: &mut [u8]) -> i32 {
     let Some((_, r)) = read_slot(s, handle) else {
-        return ERR_BADF;
+        return abi::answer::BAD_HANDLE;
     };
     let Some(offset) = obj::range_get::parse(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     if offset >= r.size {
         return 0;
@@ -1121,20 +1102,20 @@ fn op_range(s: &mut State, handle: i32, a: &[u8], out: &mut [u8]) -> i32 {
     let len = core::cmp::min(len, i32::MAX as u64) as usize;
     let io = s.io();
     let mut seek = fs::seek::encode(offset + u64::from(r.hdr_len));
-    let rc = io.call(r.fd, fs::SEEK, seek.as_mut_ptr(), seek.len());
+    let rc = io.call(r.file, fs::SEEK, seek.as_mut_ptr(), seek.len());
     if rc < 0 {
         return rc;
     }
     // A short count is an answer: the caller asks for the rest at the
     // offset it reaches.
-    io.read_some(r.fd, out.as_mut_ptr(), len)
+    io.read_some(r.file, out.as_mut_ptr(), len)
 }
 
 fn op_close(s: &mut State, handle: i32) -> i32 {
     let Some((slot, r)) = read_slot(s, handle) else {
-        return ERR_BADF;
+        return abi::answer::BAD_HANDLE;
     };
-    s.io().close(r.fd);
+    s.io().close(r.file);
     s.reads[slot] = READ_EMPTY;
     0
 }
@@ -1142,25 +1123,25 @@ fn op_close(s: &mut State, handle: i32) -> i32 {
 /// `storage.object::HEAD`: the key in, the record out, in place in `a`.
 fn op_head(s: &mut State, a: &mut [u8]) -> i32 {
     let Some(k) = obj::head::parse_request(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     let mut kb = [0u8; KEY_MAX];
     let kl = k.len().min(KEY_MAX);
     kb[..kl].copy_from_slice(&k[..kl]);
     let key = &kb[..kl];
-    let (fd, h) = match open_object(s, key) {
+    let (file, h) = match open_object(s, key) {
         Ok(x) => x,
         Err(e) => return e,
     };
     let io = s.io();
-    let st = io.stat(fd);
-    io.close(fd);
+    let st = io.stat(file);
+    io.close(file);
     let (size, mtime) = match st {
         Ok(x) => x,
         Err(e) => return e,
     };
     let Some(o) = obj::head::answer_area(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     let Some(n) = obj::range::encode_head(
         o,
@@ -1170,7 +1151,7 @@ fn op_head(s: &mut State, a: &mut [u8]) -> i32 {
         &s.hdr[h.etag_at..h.etag_at + ETAG_LEN],
         obj::Kept::none(),
     ) else {
-        return ERR_NOMEM;
+        return abi::answer::NO_MEMORY;
     };
     write_fence(Fence::Volatile, a);
     n as i32
@@ -1180,14 +1161,14 @@ fn op_head(s: &mut State, a: &mut [u8]) -> i32 {
 /// is `Volatile`.
 fn op_fence_query(s: &State, handle: i32, buf: &mut [u8]) -> i32 {
     if buf.len() < abi::fence::WIRE_MAX_LEN {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     if read_slot(s, handle).is_none() {
-        return ERR_NOSYS;
+        return abi::answer::UNKNOWN_OP;
     }
     match Fence::Volatile.encode(buf) {
         Some(n) => n as i32,
-        None => ERR_INVAL,
+        None => abi::answer::INVALID,
     }
 }
 
@@ -1201,28 +1182,28 @@ fn cursor_ok(cursor: &[u8], prefix: &[u8]) -> bool {
 
 /// Walk the object directory, picking the `max` smallest keys that start
 /// with `prefix` and sort after `cursor`. `Ok(())` once the walk is whole;
-/// `Err(ERR_AGAIN)` to be resumed by the same request. A different request
-/// waits (`ERR_AGAIN`) while another scan is in flight, and supersedes it
+/// `Err(RETRY)` to be resumed by the same request. A different request
+/// waits (`RETRY`) while another scan is in flight, and supersedes it
 /// once it has waited `SUPERSEDE_AFTER` times.
 fn scan(s: &mut State, ask: [u8; 32], prefix: &[u8], cursor: &[u8], max: usize) -> Result<(), i32> {
     let io = s.io();
     if s.scan.live != 0 && s.scan.ask != ask {
         if s.scan.refused < SUPERSEDE_AFTER {
             s.scan.refused += 1;
-            return Err(ERR_AGAIN);
+            return Err(abi::answer::RETRY);
         }
         end_scan(s);
     }
     if s.scan.live == 0 {
         let mut root = s.root;
         let dir = io.path(fs::OPENDIR, &mut root[..s.root_len]);
-        if dir < 0 && dir != ERR_NOENT {
+        if dir < 0 && dir != abi::answer::NOT_FOUND {
             return Err(dir);
         }
         s.scan.ask = ask;
         s.scan.live = 1;
         // No directory: nothing has been written, an empty store.
-        s.scan.dir = if dir < 0 { -1 } else { dir };
+        s.scan.dir = if dir < 0 { NO_DIR } else { dir };
         s.scan.count = 0;
         s.scan.more = 0;
         s.scan.refused = 0;
@@ -1244,22 +1225,22 @@ fn scan(s: &mut State, ask: [u8; 32], prefix: &[u8], cursor: &[u8], max: usize) 
             }
             if rc == 0 {
                 io.close(s.scan.dir);
-                s.scan.dir = -1;
+                s.scan.dir = NO_DIR;
                 break;
             }
             s.scan.batch_len = rc as u16;
-            s.scan.batch_left = u16_at(&s.scan.batch, 0).unwrap_or(0);
+            s.scan.batch_left = le::u16_at(&s.scan.batch, 0).unwrap_or(0);
             s.scan.batch_at = 2;
             continue;
         }
         let at = s.scan.batch_at as usize;
         let (Some(&name_len), Some(&kind)) = (s.scan.batch.get(at), s.scan.batch.get(at + 1))
         else {
-            return Err(ERR_IO);
+            return Err(abi::answer::IO_FAILED);
         };
         let end = at + 2 + name_len as usize;
         if end > s.scan.batch_len as usize {
-            return Err(ERR_IO);
+            return Err(abi::answer::IO_FAILED);
         }
         let mut name = [0u8; NAME_LEN];
         let is_object_name = kind == 0
@@ -1283,7 +1264,7 @@ fn scan(s: &mut State, ask: [u8; 32], prefix: &[u8], cursor: &[u8], max: usize) 
 fn end_scan(s: &mut State) {
     if s.scan.dir >= 0 {
         s.io().close(s.scan.dir);
-        s.scan.dir = -1;
+        s.scan.dir = NO_DIR;
     }
     s.scan.live = 0;
 }
@@ -1298,30 +1279,30 @@ fn consider(
     max: usize,
 ) -> Result<(), i32> {
     if s.scan.opens >= SCAN_OPENS_PER_CALL {
-        return Err(ERR_AGAIN);
+        return Err(abi::answer::RETRY);
     }
     s.scan.opens += 1;
     let io = s.io();
     let mut path = [0u8; PATH_MAX];
     let n = path_of(s, name, &mut path);
-    let fd = io.path(fs::OPEN, &mut path[..n]);
-    if fd == ERR_AGAIN {
-        return Err(ERR_AGAIN);
+    let file = io.path(fs::OPEN, &mut path[..n]);
+    if file == abi::answer::RETRY {
+        return Err(abi::answer::RETRY);
     }
-    if fd < 0 {
+    if file < 0 {
         return Ok(());
     }
-    let h = read_header(s, fd);
-    let st = io.stat(fd);
-    io.close(fd);
+    let h = read_header(s, file);
+    let st = io.stat(file);
+    io.close(file);
     let h = match h {
         Ok(h) => h,
-        Err(ERR_AGAIN) => return Err(ERR_AGAIN),
+        Err(abi::answer::RETRY) => return Err(abi::answer::RETRY),
         Err(_) => return Ok(()),
     };
     let (size, mtime) = match st {
         Ok(x) => x,
-        Err(ERR_AGAIN) => return Err(ERR_AGAIN),
+        Err(abi::answer::RETRY) => return Err(abi::answer::RETRY),
         Err(_) => return Ok(()),
     };
     let mut key_buf = [0u8; KEY_MAX];
@@ -1377,7 +1358,7 @@ fn run_scan(s: &mut State, ask: [u8; 32], prefix: &[u8], cursor: &[u8], max: usi
             end_scan(s);
             0
         }
-        Err(ERR_AGAIN) => ERR_AGAIN,
+        Err(abi::answer::RETRY) => abi::answer::RETRY,
         Err(e) => {
             end_scan(s);
             e
@@ -1399,10 +1380,10 @@ fn page_cursor(s: &State, emitted: usize, cut: bool) -> &[u8] {
 /// `storage.object::LIST`.
 fn op_obj_list(s: &mut State, a: &mut [u8], out: &mut [u8]) -> i32 {
     let Some(req) = obj::list::parse_request(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     if !cursor_ok(req.cursor, req.prefix) {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     let max = core::cmp::min(req.max_keys as usize, PAGE_KEYS);
     let rc = run_scan(
@@ -1427,10 +1408,10 @@ fn op_obj_list(s: &mut State, a: &mut [u8], out: &mut [u8]) -> i32 {
         emitted += 1;
     }
     if cut && emitted == 0 {
-        return ERR_NOMEM;
+        return abi::answer::NO_MEMORY;
     }
     let Some(n) = w.finish(page_cursor(s, emitted, cut)) else {
-        return ERR_NOMEM;
+        return abi::answer::NO_MEMORY;
     };
     write_fence(Fence::Volatile, a);
     n as i32
@@ -1439,10 +1420,10 @@ fn op_obj_list(s: &mut State, a: &mut [u8], out: &mut [u8]) -> i32 {
 /// `storage.namespace::LIST`, key-shaped: every key under the prefix.
 fn op_ns_list(s: &mut State, a: &mut [u8], out: &mut [u8]) -> i32 {
     let Some(req) = ns::list::parse_request(a) else {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     };
     if !cursor_ok(req.cursor, req.prefix) {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     let rc = run_scan(
         s,
@@ -1466,10 +1447,10 @@ fn op_ns_list(s: &mut State, a: &mut [u8], out: &mut [u8]) -> i32 {
         emitted += 1;
     }
     if cut && emitted == 0 {
-        return ERR_NOMEM;
+        return abi::answer::NO_MEMORY;
     }
     let Some(n) = w.finish(page_cursor(s, emitted, cut)) else {
-        return ERR_NOMEM;
+        return abi::answer::NO_MEMORY;
     };
     write_fence(Fence::Volatile, a);
     n as i32
@@ -1500,10 +1481,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the loader hands a block of at least `State`'s size, which is
     // zeroed here before it is read as a `State`; every field is valid at
@@ -1513,8 +1494,8 @@ pub unsafe extern "C" fn module_new(
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
         s.reads = [READ_EMPTY; READS];
-        s.write.fd = -1;
-        s.scan.dir = -1;
+        s.write.file = -1;
+        s.scan.dir = NO_DIR;
         if !params.is_null() && params_len > 0 {
             params_def::parse_tlv(s, params, params_len);
         }
@@ -1522,7 +1503,7 @@ pub unsafe extern "C" fn module_new(
     // SAFETY: as above; the block is a `State` now.
     let s = unsafe { &mut *(state as *mut State) };
     if s.root_len > ROOT_MAX {
-        return -3;
+        return abi::answer::INVALID;
     }
     if s.root_len == 0 {
         let d = b"/objects";
@@ -1563,7 +1544,7 @@ pub unsafe extern "C" fn fs_object_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return ERR_INVAL;
+        return abi::answer::INVALID;
     }
     // SAFETY: the kernel passes the state block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
@@ -1592,12 +1573,12 @@ pub unsafe extern "C" fn fs_object_dispatch(
         obj::CLOSE => op_close(s, handle),
         obj::LIST => op_obj_list(s, a, d),
         // No mesh roots: an unguarded store, served with `handle = -1`.
-        obj::PRESENT => ERR_NOSYS,
+        obj::PRESENT => abi::answer::UNKNOWN_OP,
         obj::CAPS => op_caps(s, a),
         // Key-shaped, with no optional namespace opcode.
         ns::CAPS => abi::kernel_abi::caps_word::answer(a, 0),
         ns::LIST => op_ns_list(s, a, d),
-        _ => ERR_NOSYS,
+        _ => abi::answer::UNKNOWN_OP,
     }
 }
 

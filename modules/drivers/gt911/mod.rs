@@ -16,14 +16,6 @@
 //! (0x8150+), clear status, write TouchEvent to output channel.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -90,10 +82,10 @@ const TOUCH_MOVE: u8 = 3;
 struct Gt911State {
     syscalls: *const SyscallTable,
     out_chan: i32,
-    timer_fd: i32,
+    timer_handle: i32,
     i2c_handle: i32,
     /// The INT pin's edge watch.
-    watch_fd: i32,
+    watch_handle: i32,
 
     // GPIO handles
     int_handle: i32,
@@ -181,7 +173,7 @@ unsafe fn i2c_write_reg_start(s: &mut Gt911State, reg: u16, bytes: &[u8]) -> i32
     )
 }
 
-/// The started transfer: `E_AGAIN` while it runs, then its byte count (the
+/// The started transfer: `RETRY` while it runs, then its byte count (the
 /// bytes read land at `xfer_buf[0..]`) or its error.
 unsafe fn i2c_poll(s: &mut Gt911State) -> i32 {
     let sys = &*s.syscalls;
@@ -240,10 +232,10 @@ unsafe fn gpio_set_mode_input(sys: &SyscallTable, handle: i32) {
     // GPIO_SET_MODE
 }
 
-unsafe fn timer_set(sys: &SyscallTable, timer_fd: i32, delay_ms: u32) -> i32 {
+unsafe fn timer_set(sys: &SyscallTable, timer_handle: i32, delay_ms: u32) -> i32 {
     let mut ms_buf = delay_ms.to_le_bytes();
     (sys.provider_call)(
-        timer_fd,
+        timer_handle,
         abi::registry::timer::SET,
         ms_buf.as_mut_ptr(),
         4,
@@ -253,8 +245,8 @@ unsafe fn timer_set(sys: &SyscallTable, timer_fd: i32, delay_ms: u32) -> i32 {
     // TIMER_SET
 }
 
-unsafe fn timer_expired(sys: &SyscallTable, timer_fd: i32) -> bool {
-    dev_fd_poll(sys, timer_fd, POLL_IN) & (POLL_IN as i32) != 0
+unsafe fn timer_expired(sys: &SyscallTable, timer_handle: i32) -> bool {
+    dev_handle_poll(sys, timer_handle, POLL_IN) & (POLL_IN as i32) != 0
 }
 
 // ============================================================================
@@ -284,10 +276,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -22; // EINVAL
+        return abi::answer::INVALID; // INVALID
     }
     if state_size < core::mem::size_of::<Gt911State>() {
-        return -12; // ENOMEM
+        return abi::answer::NO_MEMORY; // NO_MEMORY
     }
 
     let s = unsafe { &mut *(state as *mut Gt911State) };
@@ -302,9 +294,9 @@ pub unsafe extern "C" fn module_new(
     }
 
     s.out_chan = out_chan;
-    s.timer_fd = -1;
+    s.timer_handle = -1;
     s.i2c_handle = -1;
-    s.watch_fd = -1;
+    s.watch_handle = -1;
     s.int_handle = -1;
     s.rst_handle = -1;
     s.phase = Gt911Phase::ResetLow;
@@ -315,14 +307,14 @@ pub unsafe extern "C" fn module_new(
         let sys = &*s.syscalls;
 
         // Create timer — tracked against TIMER contract.
-        s.timer_fd = (sys.provider_open)(
+        s.timer_handle = (sys.provider_open)(
             TIMER_CONTRACT,
             abi::registry::timer::CREATE,
             core::ptr::null_mut(),
             0,
         );
-        if s.timer_fd < 0 {
-            return -12;
+        if s.timer_handle < 0 {
+            return abi::answer::NO_MEMORY;
         }
 
         // GT911 address selection protocol:
@@ -345,7 +337,7 @@ pub unsafe extern "C" fn module_new(
         // RST low → assert reset
         gpio_set(sys, s.rst_handle, 0);
 
-        timer_set(sys, s.timer_fd, 10);
+        timer_set(sys, s.timer_handle, 10);
     }
 
     0
@@ -360,13 +352,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     match s.phase {
         Gt911Phase::ResetLow => {
             // Wait 10ms with RST+INT low
-            if !unsafe { timer_expired(sys, s.timer_fd) } {
+            if !unsafe { timer_expired(sys, s.timer_handle) } {
                 return StepReturn::Continue;
             }
             // Release RST (high), keep INT low for addr selection
             unsafe {
                 gpio_set(sys, s.rst_handle, 1);
-                timer_set(sys, s.timer_fd, 55);
+                timer_set(sys, s.timer_handle, 55);
             }
             s.phase = Gt911Phase::AddrSelect;
             StepReturn::Continue
@@ -374,13 +366,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         Gt911Phase::AddrSelect => {
             // Wait 55ms for RST rise
-            if !unsafe { timer_expired(sys, s.timer_fd) } {
+            if !unsafe { timer_expired(sys, s.timer_handle) } {
                 return StepReturn::Continue;
             }
             // Change INT to input (release bus)
             unsafe {
                 gpio_set_mode_input(sys, s.int_handle);
-                timer_set(sys, s.timer_fd, 50);
+                timer_set(sys, s.timer_handle, 50);
             }
             s.phase = Gt911Phase::WaitBoot;
             StepReturn::Continue
@@ -388,7 +380,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         Gt911Phase::WaitBoot => {
             // Wait 50ms for GT911 boot
-            if !unsafe { timer_expired(sys, s.timer_fd) } {
+            if !unsafe { timer_expired(sys, s.timer_handle) } {
                 return StepReturn::Continue;
             }
             s.phase = Gt911Phase::OpenI2c;
@@ -430,26 +422,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         Gt911Phase::ReadIdPoll => {
             // Poll for I2C completion
             let rc = unsafe { i2c_poll(s) };
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue; // Still pending
             }
             if rc <= 0 {
                 s.phase = Gt911Phase::Error;
-                return StepReturn::error(if rc == 0 { E_IO } else { rc });
+                return StepReturn::error(if rc == 0 { answer::IO_FAILED } else { rc });
             }
             // Product ID is at xfer_buf[0..4].
             // Expected: "911\0" or similar. Just verify non-zero.
             // GT911 returns ASCII: '9','1','1','\0'
             if s.xfer_buf[0] == 0 {
                 s.phase = Gt911Phase::Error;
-                return StepReturn::error(-19); // ENODEV
+                return StepReturn::error(abi::answer::NO_DEVICE); // NO_DEVICE
             }
 
             // Watch the INT pin's falling edge: the watch handle polls
             // ready once per edge.
             unsafe {
                 let mut edge = [2u8]; // FALLING
-                s.watch_fd = (sys.provider_call)(
+                s.watch_handle = (sys.provider_call)(
                     s.int_handle,
                     abi::registry::gpio::WATCH_EDGE,
                     edge.as_mut_ptr(),
@@ -457,9 +449,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     core::ptr::null_mut(),
                     0,
                 );
-                if s.watch_fd < 0 {
+                if s.watch_handle < 0 {
                     s.phase = Gt911Phase::Error;
-                    return StepReturn::error(s.watch_fd);
+                    return StepReturn::error(s.watch_handle);
                 }
             }
 
@@ -470,7 +462,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         Gt911Phase::Running => {
             // An INT edge since the last poll (touch data available); the
             // poll takes it.
-            let poll = unsafe { dev_fd_poll(sys, s.watch_fd, POLL_IN) };
+            let poll = unsafe { dev_handle_poll(sys, s.watch_handle, POLL_IN) };
             if poll < 0 || poll & (POLL_IN as i32) == 0 {
                 return StepReturn::Continue; // No touch event pending
             }
@@ -491,7 +483,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         Gt911Phase::ReadStatusPoll => {
             let rc = unsafe { i2c_poll(s) };
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc <= 0 {
@@ -551,7 +543,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         Gt911Phase::ReadPointsPoll => {
             let rx_len = (s.touch_count as usize) * POINT_SIZE;
             let rc = unsafe { i2c_poll(s) };
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             // The read answers the bytes it moved: anything short of the
@@ -609,7 +601,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         Gt911Phase::ClearStatusPoll => {
             let rc = unsafe { i2c_poll(s) };
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             // Done or error — return to waiting
@@ -617,7 +609,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             StepReturn::Continue
         }
 
-        _ => StepReturn::error(-1),
+        _ => StepReturn::error(abi::answer::FAILED),
     }
 }
 

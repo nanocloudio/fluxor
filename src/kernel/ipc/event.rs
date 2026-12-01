@@ -20,7 +20,7 @@ use crate::arch::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::sys::hal;
 use crate::kernel::workload::bitmask::{ModuleMask, MODULE_MASK_WORDS};
 
@@ -252,7 +252,7 @@ fn claim(owner: ModuleId, ringer: ModuleId) -> i32 {
     use crate::kernel::sys::resource_ledger as ledger;
     if !ledger::enforced_allows(POOL_EVENTS, in_use_count() as u32 + 1) {
         ledger::deny(POOL_EVENTS);
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     }
     for (i, slot) in slots().iter().enumerate() {
         if slot
@@ -270,7 +270,7 @@ fn claim(owner: ModuleId, ringer: ModuleId) -> i32 {
         }
     }
     ledger::deny(POOL_EVENTS);
-    errno::ENOSPC
+    answer::NO_SPACE
 }
 
 // ============================================================================
@@ -278,7 +278,7 @@ fn claim(owner: ModuleId, ringer: ModuleId) -> i32 {
 // ============================================================================
 
 /// Create a new event owned by the currently executing module: its handle,
-/// or a negative errno.
+/// or a negative answer.
 pub fn event_create() -> i32 {
     claim(
         crate::kernel::exec::scheduler::current_module_id(),
@@ -386,7 +386,7 @@ pub fn event_destroy(handle: i32) -> i32 {
 // ============================================================================
 
 /// Claim a doorbell for `minter`, rung by `ringer` (a module provider) or by
-/// the platform (`NO_MODULE`). Its word, or `ENOSPC` when the event pool is
+/// the platform (`NO_MODULE`). Its word, or `NO_SPACE` when the event pool is
 /// spent.
 pub fn doorbell_claim(minter: ModuleId, ringer: ModuleId) -> i32 {
     claim(minter, ringer)
@@ -408,14 +408,14 @@ pub fn doorbell_ring(doorbell: i32) -> bool {
 }
 
 /// `DOORBELL_RING` from module `ringer`: 0, also for a doorbell whose handle
-/// closed; `EACCES` when the doorbell was handed to another provider.
+/// closed; `DENIED` when the doorbell was handed to another provider.
 pub fn doorbell_ring_by(doorbell: i32, ringer: ModuleId) -> i32 {
     match committed_slot(doorbell) {
         Some(slot) if slot.ringer.load(Ordering::Acquire) == ringer => {
             raise(slot);
             0
         }
-        Some(_) => errno::EACCES,
+        Some(_) => answer::DENIED,
         None => 0,
     }
 }

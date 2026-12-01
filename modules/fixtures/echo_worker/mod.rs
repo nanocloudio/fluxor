@@ -68,20 +68,13 @@
 //! session_epoch is 4 bytes little-endian.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
+use fluxor_abi::wire::crc32;
 use fluxor_rt::*;
 pub use fluxor_sdk::cores::session_handoff::*;
 
@@ -280,19 +273,19 @@ unsafe fn mon_emit(s: &mut WorkerState, event: u8, reason: &[u8], status: &[u8])
     let session_ptr = s.session_id.as_ptr();
     let anchor_ptr = s.anchor_id.as_ptr();
     let worker_ptr = WORKER_ID.as_ptr();
-    let _ = dev_mon_session(
-        &*sys_ptr,
-        s.self_idx,
+    let session = MonSession {
+        self_idx: s.self_idx,
+        session_id: session_ptr,
+        epoch: s.session_epoch,
+    };
+    let ev = MonSessionEvent {
         event,
-        session_ptr,
-        s.session_epoch,
-        anchor_ptr,
-        worker_ptr,
+        anchor_id: anchor_ptr,
+        worker_id: worker_ptr,
         reason,
         status,
-        mon_ptr,
-        MON_BUF_SIZE,
-    );
+    };
+    let _ = dev_mon_session(&*sys_ptr, &session, &ev, mon_ptr, MON_BUF_SIZE);
 }
 
 /// Emit MSG_SC_HELLO_ACK: [role: u8] [worker_id: 8 BE] [flags: u8].
@@ -379,7 +372,7 @@ unsafe fn export_state(s: &mut WorkerState) {
     // EXPORT_END: [sid:16][epoch:4][crc32:4 LE]
     let mut end = [0u8; SESSION_ID_BYTES + EPOCH_BYTES + 4];
     sid_epoch(s, &mut end);
-    end[SESSION_ID_BYTES + EPOCH_BYTES..].copy_from_slice(&handoff_crc32(&blob).to_le_bytes());
+    end[SESSION_ID_BYTES + EPOCH_BYTES..].copy_from_slice(&crc32(&blob).to_le_bytes());
     sc_write(s, SC_CMD_EXPORT_END, end.as_ptr(), end.len());
 
     mon_emit(s, MON_EV_EXPORTED, b"", b"");
@@ -756,13 +749,13 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<WorkerState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut WorkerState);
@@ -792,11 +785,11 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut WorkerState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         handle_ctrl(s);

@@ -22,11 +22,6 @@
 //! registered multiplexer instead ([`set_irq_mux`]) — a PCIe MSI mux that
 //! services many vectors through one SPI, for instance.
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 use crate::arch::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use super::exception::MAX_CORES;
@@ -396,7 +391,7 @@ pub(crate) fn irq_mux() -> Option<fn()> {
 /// peripheral interrupt: it is serviced on core 0, which only an SPI can be
 /// routed to.
 ///
-/// Returns 0 on success, negative errno on failure: `EINVAL` for an INTID
+/// Returns 0 on success, negative answer on failure: `INVALID` for an INTID
 /// past the GIC's, or an SGI or PPI bound to an event.
 pub fn irq_bind(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> i32 {
     // 1020..=1023 are special IDs and must never be programmed into the
@@ -404,14 +399,14 @@ pub fn irq_bind(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> 
     // runtime backstop). A larger value would also index ISENABLER,
     // IPRIORITYR and ITARGETSR past their banks.
     if irq > MAX_INTID {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     // An event binding is serviced on core 0, where a table move masks it
     // (`kernel::mem::table`). Only a shared peripheral interrupt can be
     // routed there; an SGI or PPI is taken on whichever core it is raised
     // on, so one is never bound to an event.
     if irq < 32 && event_handle >= 0 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let level = line == IrqLine::Level;
     let gicd = gicd_base();
@@ -454,7 +449,7 @@ pub fn irq_bind(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> 
             }
             None => {
                 if count >= MAX_IRQ_BINDINGS {
-                    return crate::kernel::sys::errno::ENOMEM;
+                    return crate::kernel::sys::answer::NO_MEMORY;
                 }
                 bindings[count] = IrqBinding {
                     irq,
@@ -495,10 +490,10 @@ pub fn irq_bind(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> 
 /// before its bindings go. Called on the scheduler thread of the core the
 /// line was routed to.
 ///
-/// Returns 0, or `EINVAL` for an INTID past the GIC's.
+/// Returns 0, or `INVALID` for an INTID past the GIC's.
 pub fn irq_unbind(irq: u32) -> i32 {
     if irq > MAX_INTID {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let gicd = gicd_base();
     // SAFETY: the distributor and redistributors are mapped by the boot page
@@ -571,12 +566,12 @@ pub fn irq_mask(irq: u32, masked: bool) {
 /// nothing is programmed here: the binding is what the IRQ path dispatches on.
 pub fn bind_lpi(intid: u32, event_handle: i32) -> i32 {
     if intid < FIRST_LPI || event_handle < 0 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     // SAFETY: as in `irq_bind`: scheduler-thread-only, grows at configure time.
     unsafe {
         if IRQ_BINDING_COUNT >= MAX_IRQ_BINDINGS {
-            return crate::kernel::sys::errno::ENOMEM;
+            return crate::kernel::sys::answer::NO_MEMORY;
         }
         IRQ_BINDINGS[IRQ_BINDING_COUNT] = IrqBinding {
             irq: intid,

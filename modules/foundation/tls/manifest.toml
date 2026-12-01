@@ -3,9 +3,9 @@ version = "1.0.0"
 timer_class = "wall_clock"
 # The implementation is target-neutral PIC, so the target list is a statement
 # about what has been built and run, not about what the code can express.
-# `linux` is here because a Linux graph that terminates TLS is a first-class
+# The process hosts are here because a host graph that terminates TLS is a first-class
 # deployment, and a consumer cannot wire a module its target list excludes.
-hardware_targets = ["rp2350", "bcm2712", "linux", "uefi"]
+hardware_targets = ["rp2350", "bcm2712", "process", "uefi"]
 
 # Ingress anchor role: tls terminates the client-visible secure stream in
 # front of the consumer it serves, so it owns the attachment a client sees
@@ -76,11 +76,11 @@ access = "read"
 # Credentials named by path. `cert_file`, `key_file` and `trust` given as an
 # absolute path are read by the instance at runtime through the `fs`
 # contract (cred_file.rs), PEM or DER, so an image carries no credential and
-# no deployment's trust: on the Linux host a node graph reads the host's
+# no deployment's trust: on a process host a node graph reads the host's
 # paths, and a workload reads beneath its owner root and the volumes lent to
 # it — a lent credential volume. Until every named file is read the instance is not
 # ready: a server refuses handshakes before presenting anything and a client
-# answers a dial `EAGAIN`. An unreadable file is retried every second, a
+# answers a dial `RETRY`. An unreadable file is retried every second, a
 # malformed one is refused (logged once per content) and taken once fixed.
 # On aarch64 targets the files are re-read every 10 s and a changed set —
 # read the same twice running, validated whole — is installed between
@@ -104,7 +104,7 @@ active_when_params = ["cert_file", "key_file", "identity_label"]
 
 # The build-time form, `${file:<path>}`, is for targets with no file surface
 # at runtime: the builder reads the file and embeds the chain, the key and
-# the anchors as extended tags 10, 11 and 12. A Linux image refuses it. A
+# the anchors as extended tags 10, 11 and 12. A process host's image refuses it. A
 # credential has one source; a path beside an embedded blob for the same
 # credential refuses to construct.
 #
@@ -143,9 +143,9 @@ active_when_params = ["cert_file", "key_file", "identity_label"]
 #
 # Dial completions on `clear_out`: a `CMD_CONNECT_TO` is answered by the
 # held `MSG_CONNECTED` once the handshake completes, or by a tagged
-# `MSG_ERROR` on the requester's tag — `ECONNREFUSED` when the handshake
+# `MSG_ERROR` on the requester's tag — `REFUSED` when the handshake
 # fails or the transport loses the connection before it completes, and
-# `EAGAIN` (nothing dialled) while a client's `identity_label` holds no
+# `RETRY` (nothing dialled) while a client's `identity_label` holds no
 # certificate yet. Never a `MSG_CLOSED` for a connection the requester was
 # not told of.
 

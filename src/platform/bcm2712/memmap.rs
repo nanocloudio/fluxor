@@ -188,9 +188,9 @@ pub fn dram_bytes() -> u64 {
     }
 }
 
-/// Log the map: where it came from, the memory, the reservations, the zone,
-/// what the carves took and what the arena holds. Re-emitted on the heap
-/// heartbeat, since a one-shot boot line can miss the rig's capture.
+/// Log the map: where it came from, the memory, the reservations, the zone
+/// and what the arena holds. The heap heartbeat logs it again, so an
+/// observer that attaches after boot still reads it.
 pub fn report() {
     let m = map();
     let (permanent, transient, leaked, refused) = crate::kernel::mem::zone::stats();

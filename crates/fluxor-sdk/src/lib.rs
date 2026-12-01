@@ -33,6 +33,14 @@ pub mod crypto {
     pub mod zeroize;
 }
 
+pub mod archive {
+    //! Archive formats a module unpacks as a stream: DEFLATE, gzip and tar,
+    //! each resumable at any byte, with no allocation.
+    pub mod gzip;
+    pub mod inflate;
+    pub mod tar;
+}
+
 /// DNSSEC record validation over the crypto above.
 pub mod dnssec;
 

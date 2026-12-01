@@ -10,10 +10,10 @@ the replacement for each one in the way.
 | Term | Definition | Relations |
 |---|---|---|
 | **target** | A build descriptor: the silicon, board or host class (`targets/silicon/`, `targets/boards/`, `targets/host/`) a build is made for. Graph `target:` names one. | A target resolves to one runtime and one module ABI ([runtimes_and_abis.md](runtimes_and_abis.md)). A target is never the running machine: that is a node. |
-| **node** | A running Fluxor instance: one kernel on one machine (a board, a cloud instance, a Linux host process, a browser tab), the unit an orchestrator manages. | A node is built for one target, runs one node graph and the workloads its owners place on it, and is reached through its node agent. |
+| **node** | A running Fluxor instance: one kernel on one machine (a board, a cloud instance, a process of a host OS, a browser tab), the unit an orchestrator manages. | A node is built for one target, runs one node graph and the workloads its owners place on it, and is reached through its node agent. |
 | **node agent** | A node's control endpoint: the end of the [agent protocol](agent_protocol.md) a controller talks to. | One per node. It commits workloads into the node's store; the kernel runs them. |
-| **core** | A processor core of the node's machine. | A target maps each domain index to a core (`domain_cores`): on bcm2712 and uefi domain d runs on core d; on RP2350 domain 1 runs on core 1 and domains 0, 2 and 3 on core 0; on RP2040, Linux and wasm every domain runs on core 0's one thread ([concurrency.md](concurrency.md)). |
-| **host** | Never bare. A **Linux host** is the machine a Linux node runs on; a **host class** is a target under `targets/host/` (uefi, wasm, Linux); the **host-process backend** runs a workload as a Linux process; the **build host** is the machine running `fluxor build`. | |
+| **core** | A processor core of the node's machine. | A target maps each domain index to a core (`domain_cores`): on bcm2712 and uefi domain d runs on core d; on RP2350 domain 1 runs on core 1 and domains 0, 2 and 3 on core 0; on RP2040, a process host and wasm every domain runs on core 0's one thread ([concurrency.md](concurrency.md)). |
+| **host** | Never bare. A **process host** is a host class whose kernel runs as a process of a host OS (`[kernel] process = true` in its target file), and its **host machine** the machine such a node runs on; a **host class** is a target under `targets/host/` (uefi, wasm, each process host); the **host-process backend** runs a workload as a process of the host OS (the workload provider, a host provider of the graph); the **build host** is the machine running `fluxor build`. | Each host's own docs are under `docs/hosts/` ([host docs](../hosts/)). |
 
 ## Execution
 
@@ -41,6 +41,7 @@ the replacement for each one in the way.
 | **workload graph** | The graph of one workload: its modules and wiring, staged into a running node. | Runs for the workload's owner, beside the node graph. |
 | **composed graph** | A graph in its wire form, the `FLXG` record the composer emits (`fluxor_contracts::graph`). | Both node graphs and workload graphs travel and are admitted as composed graphs. |
 | **resident graph** | Any graph a node has admitted and is running: the node graph and every workload graph. | The pass engine steps each resident graph per domain ([scheduler.md](scheduler.md#passes)). |
+| **`node_net`** | The role a workload's wiring names for the node's network: `node_net.net_out` into a module's input, a module's output into `node_net.net_in`. | The composer binds it to the net module the node's target names (the host net provider on a process host, `ip` on bare metal); each module wired to it gets a lane of its own ([network.md](network.md#lanes-for-a-workload-staged-at-runtime)). |
 
 ## Owners and workloads
 
@@ -68,7 +69,7 @@ form a build or a run compiles.
 |---|---|---|
 | **workload package** | The artefact `fluxor publish package` publishes from `packaging/`: `workload.json`, `resources.json`, the source graph and the `.fmod`s ([workload-packages.md](../guides/workload-packages.md)). | A node agent admits a workload by its package's digest; a run renders the package's graph with its params. |
 | **workload image** | The artefact `fluxor build --emit=workload` writes and `fluxor publish workload` publishes: the composed graph and the `.fmod` of every module it loads. | The compiled form of one workload. Never the package. |
-| **node image** | The `FXSL` image of a node graph: a header that pins it to the kernel it runs on, the module table and the compiled config ([network_boot.md](network_boot.md)). | What an RP flash slot holds, what OTA stages and activates, and what a Linux node loads (`node.img`). `fluxor build --emit=node` writes it and `fluxor publish node` publishes it. |
+| **node image** | The `FXSL` image of a node graph: a header that pins it to the kernel it runs on, the module table and the compiled config ([network_boot.md](network_boot.md)). | What an RP flash slot holds, what OTA stages and activates, and what a node on a process host loads (`node.img`). `fluxor build --emit=node` writes it and `fluxor publish node` publishes it. |
 | **firmware image** | The kernel with a node image appended (`fluxor build --emit=firmware`). | What a board boots or netboots; the node image it carries is the fallback an OTA stage returns to. |
 | **wasm bundle** | The `.wasm` file a wasm build writes: kernel, modules and config in one web asset ([wasm_platform.md](wasm_platform.md)). | The wasm target's firmware form; "bundle" in its web sense. |
 

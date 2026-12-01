@@ -417,7 +417,7 @@ INIT_DONE
 | State | Value | Description |
 |-------|-------|-------------|
 | `MOD_READING` | 0 | Reading blocks from SD card |
-| `MOD_WRITING` | 1 | Retrying a channel write after EAGAIN |
+| `MOD_WRITING` | 1 | Retrying a channel write after RETRY |
 | `MOD_DONE` | 2 | All blocks read, module complete |
 
 ---
@@ -472,9 +472,7 @@ From `PicModuleParams` (ABI):
 |-------|---------|
 | 0 | Pending - call step() again |
 | 1 | Done - all blocks read successfully |
-| -20 | Initialization failed |
-| -21 | Block read failed |
-| -22 | Channel write failed |
+| `IO_FAILED` | Initialization failed, a block read failed (including one the card cannot address), or a channel write failed |
 
 ---
 

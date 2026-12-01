@@ -5,7 +5,7 @@ A FAT32 filesystem provider for the `fs` contract
 
 ## What it is for
 
-FAT32 is the format a Linux host can mount, `fsck`, and copy files onto with
+FAT32 is the format any desktop operating system can mount, `fsck`, and copy files onto with
 no tooling of ours involved. That is the whole reason this provider exists:
 it is the interchange filesystem, the one a person can read on a laptop after
 pulling the card. Everything below follows from taking that seriously — a
@@ -28,14 +28,14 @@ implementation accepts, not merely one this provider can read back.
 `CAPS` (0x0DFF) reports what this provider serves. Two things about it are
 load-bearing for consumers:
 
-- **It returns `EAGAIN` until the volume is mounted.** `RENAME` is derived
+- **It returns `RETRY` until the volume is mounted.** `RENAME` is derived
   from the *volume's* reserved-sector geometry, not from the provider, so
   there is no honest answer before the boot sector is read. A consumer that
   probes during graph bring-up and latches a bitmap it never successfully
   read will run its degraded surface forever.
 - **`RENAME` tracks the volume.** A volume formatted with fewer than ten
   reserved sectors cannot carry the rename intent record, so the bit stays
-  clear and the opcode returns `ENOSYS`. This is not a failure; it is the
+  clear and the opcode returns `UNKNOWN_OP`. This is not a failure; it is the
   capability surface working.
 
 Served: `OPEN`, `OPENDIR`, `OPEN_CREATE`, `WRITE`, `FSYNC`, `UNLINK`,
@@ -115,7 +115,7 @@ and `crates/fluxor-abi/src/contracts/storage/fs.rs`.
 Every path that stops referencing storage hands it back:
 
 - `UNLINK` and create-over-existing queue the chain for background
-  reclamation, and **refuse with `EAGAIN` when the queue is full** rather
+  reclamation, and **refuse with `RETRY` when the queue is full** rather
   than stranding it. Reclamation is deferred out of the operation because
   walking an N-cluster chain inside one `provider_call` would hold the
   caller's step for as long as the chain is long.
@@ -149,7 +149,7 @@ contract's rule). Three mechanisms make that hold:
 - **A sector cache.** Every metadata sector — FAT, directory, FSINFO, the
   rename intent record — lives in a cache slot (`CACHE_SLOTS`: 128 on
   aarch64, 24 on a microcontroller). A read of a sector the cache does not
-  hold submits a `storage.block` read and the operation answers `EAGAIN`; a
+  hold submits a `storage.block` read and the operation answers `RETRY`; a
   later ask finds it. A write only changes the slot and marks it dirty.
 - **Epochs.** A dirty slot carries the epoch it was written in. The engine,
   run at every dispatch and every step, writes one epoch and starts the
@@ -162,26 +162,26 @@ contract's rule). Three mechanisms make that hold:
 - **Transactions.** An operation's cache writes are tentative and the state
   it may change is saved. If a sector it needed was not cached, or the
   cache or epoch window was momentarily full, it aborts: tentative slots are
-  dropped, the state is put back, and it answers `EAGAIN` with nothing
+  dropped, the state is put back, and it answers `RETRY` with nothing
   consumed. Once everything it touches is cached, the whole operation runs
   against memory inside one call and commits.
 
 What an operation promises to have made durable — `FSYNC`, `RENAME`,
 `TRUNCATE`, `PREALLOCATE`, `FSYNC_NAME` — is decided by its last durable
-boundary reaching the device; until then it answers `EINPROGRESS`, and the
+boundary reaching the device; until then it answers `IN_PROGRESS`, and the
 caller asks again with the same request.
 
 Scans are bounded by CPU and cache pins rather than device waits:
 
 - A directory walk reads at most `DIR_SCAN_BUDGET_SECTORS` sectors (32 on
-  aarch64, 6 on a microcontroller), then returns `EAGAIN` with its position
+  aarch64, 6 on a microcontroller), then returns `RETRY` with its position
   saved. A directory large enough to matter is not exotic.
 - A free-cluster scan reads at most `FAT_SCAN_BUDGET_SECTORS` (32) FAT
-  sectors, then returns `EAGAIN` with its cursor saved, so a retry converges
+  sectors, then returns `RETRY` with its cursor saved, so a retry converges
   rather than restarts. A scan that has been all the way round *stays*
-  answered until something is freed, so a full volume costs one `ENOSPC`
-  rather than a full-FAT read per request. `ENOSPC` tells a consumer to
-  stop, `EAGAIN` to ask again; collapsing either into the other either spins
+  answered until something is freed, so a full volume costs one `NO_SPACE`
+  rather than a full-FAT read per request. `NO_SPACE` tells a consumer to
+  stop, `RETRY` to ask again; collapsing either into the other either spins
   forever or fails a write that would have succeeded.
 
 A directory entry is what *references* clusters, so the FAT sectors holding
@@ -247,7 +247,7 @@ The serial to put in `expect_volume_id` is reported by the module itself,
 as `vol=` on its heartbeat:
 
 ```
-[fat32] hb init=12 files=003 fds=2 clean=0 vol=1A2B-3C4D
+[fat32] hb init=12 files=003 open=2 clean=0 vol=1A2B-3C4D
 ```
 
 It is printed in the `XXXX-XXXX` form `blkid` and `fatlabel -i` use, so a
@@ -325,7 +325,7 @@ accident would then be the seam:
 
 What is worth reusing from here is the *lower* half — the sector cache and
 its write chokepoints, the bounded resumable-scan shape, the fence and
-ticket machinery, and the errno taxonomy. What is not worth reusing is
+ticket machinery, and the answer taxonomy. What is not worth reusing is
 anything above that:
 FAT's path resolution, its directory format and its allocation model have
 nothing in common with an inode-and-extent filesystem, and a shared

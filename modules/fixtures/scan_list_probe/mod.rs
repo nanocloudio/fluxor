@@ -11,7 +11,7 @@
 
 use core::ffi::c_void;
 
-use abi::platform::rp::dma_raw::{self, fd as dma_fd};
+use abi::platform::rp::dma_raw::{self, handle as dma_handle};
 use abi::platform::rp::{raw_claim, uart_raw};
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -19,7 +19,7 @@ use fluxor_abi as abi;
 use fluxor_rt::*;
 
 /// Bytes an entry sends, spans in the ring the entries are armed from, and
-/// the cookie of the ring's lend on the fd.
+/// the cookie of the ring's lend on the handle.
 const SPAN: usize = 256;
 const SLOTS: usize = 4;
 const RING_LEND: u32 = 1;
@@ -50,8 +50,8 @@ pub struct State {
     /// The UART's system clock in hertz and its baud.
     clock_hz: u32,
     baud: u32,
-    /// The list's fd, or negative.
-    fd: i32,
+    /// The list's handle, or negative.
+    handle: i32,
     /// The next band to arm, counted from the list's start: band `k` is
     /// entry `k % entries`, armed from span `k % SLOTS`.
     next_band: u32,
@@ -66,7 +66,7 @@ pub struct State {
     uart: u8,
     dreq: u8,
     phase: u8,
-    /// The spans the entries send, lent to the kernel on the fd.
+    /// The spans the entries send, lent to the kernel on the handle.
     ring: [u8; SPAN * SLOTS],
 }
 
@@ -142,12 +142,12 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return abi::answer::INVALID;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);
     s.syscalls = syscalls as *const SyscallTable;
-    s.fd = -1;
+    s.handle = -1;
     params_def::set_defaults(s);
     if !params.is_null() && params_len > 0 {
         params_def::parse_tlv(s, params, params_len);
@@ -169,8 +169,8 @@ unsafe fn uart_write(sys: &SyscallTable, claim: i32, offset: u8, value: u32) -> 
     dev_call(sys, claim, uart_raw::REG_WRITE, arg.as_mut_ptr(), arg.len())
 }
 
-/// Claim the UART, set it transmitting, open the fd with the ring lent on
-/// it, and start the list. `Err((errno, step))` names the step that failed.
+/// Claim the UART, set it transmitting, open the handle with the ring lent on
+/// it, and start the list. `Err((answer, step))` names the step that failed.
 unsafe fn start(s: &mut State, sys: &SyscallTable) -> Result<(), (i32, i64)> {
     let mut claim_arg = [raw_claim::family::UART, s.uart];
     let claim = dev_call(sys, -1, raw_claim::CLAIM, claim_arg.as_mut_ptr(), 2);
@@ -199,15 +199,20 @@ unsafe fn start(s: &mut State, sys: &SyscallTable) -> Result<(), (i32, i64)> {
         return Err((rc, 3));
     }
 
-    const PLATFORM_DMA_FD: u32 = abi::registry::platform_dma_fd::ID as u32;
-    let fd = (sys.provider_open)(PLATFORM_DMA_FD, dma_fd::CREATE, core::ptr::null(), 0);
-    if fd < 0 {
-        return Err((fd, 4));
+    const PLATFORM_DMA_HANDLE: u32 = abi::registry::platform_dma_handle::ID as u32;
+    let handle = (sys.provider_open)(
+        PLATFORM_DMA_HANDLE,
+        dma_handle::CREATE,
+        core::ptr::null(),
+        0,
+    );
+    if handle < 0 {
+        return Err((handle, 4));
     }
-    s.fd = fd;
+    s.handle = handle;
     let rc = dev_lend_open(
         sys,
-        fd,
+        handle,
         LEND_IN,
         RING_LEND,
         s.ring.as_mut_ptr(),
@@ -224,7 +229,13 @@ unsafe fn start(s: &mut State, sys: &SyscallTable) -> Result<(), (i32, i64)> {
         u32::from(b'.'),
         SPAN as u32,
     );
-    let rc = dev_call(sys, fd, dma_fd::LIST_START, arg.as_mut_ptr(), arg.len());
+    let rc = dev_call(
+        sys,
+        handle,
+        dma_handle::LIST_START,
+        arg.as_mut_ptr(),
+        arg.len(),
+    );
     if rc < 0 {
         return Err((rc, 6));
     }
@@ -270,8 +281,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let mut status = [0u8; dma_raw::list_status::LEN];
     if dev_call(
         sys,
-        s.fd,
-        dma_fd::LIST_STATUS,
+        s.handle,
+        dma_handle::LIST_STATUS,
         status.as_mut_ptr(),
         status.len(),
     ) < 0
@@ -293,7 +304,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         let entry = (s.next_band % u32::from(s.entries.max(1))) as u16;
         let offset = (s.next_band as usize % SLOTS * SPAN) as u32;
         let mut arg = dma_raw::list_arm::encode(entry, offset);
-        let rc = dev_call(sys, s.fd, dma_fd::LIST_ARM, arg.as_mut_ptr(), arg.len());
+        let rc = dev_call(
+            sys,
+            s.handle,
+            dma_handle::LIST_ARM,
+            arg.as_mut_ptr(),
+            arg.len(),
+        );
         if rc == 0 {
             s.armed = s.armed.wrapping_add(1);
             s.next_band = s.next_band.wrapping_add(1);

@@ -6,7 +6,7 @@ same graph model covers file playback, synthesis, network audio, and
 hybrid chains.
 
 Source: `modules/foundation/format/`, `modules/drivers/i2s_pio/`,
-`modules/platform/linux/linux_audio/`,
+the host's audio provider module under `modules/platform/<host>/`,
 `modules/platform/wasm/wasm_browser_audio/`.
 
 ## Reference pipeline
@@ -48,11 +48,11 @@ the target so the same graph runs on hardware DACs and the host:
 
 - `i2s_pio` drives an I2S DAC through PIO on RP2350
   (`data_pin`, `clock_base`, `sample_rate`)
-- `linux_audio` runs on the Linux host; its `mode` selects `wav` or
-  `raw` file capture, `null` (drain), or live `playback` through the
-  host audio device, where the sink can also act as the presentation
+- the host's audio provider runs on a process host; its `mode` selects
+  `wav` or `raw` file capture, `null` (drain), or live `playback` through
+  the host audio device, where the sink can also act as the presentation
   clock. Every mode is the host provider `fluxor-provider-playback`,
-  published beside `fluxor-linux`; a playback mode with no output device
+  published beside the host's runtime binary; a playback mode with no output device
   refuses the instance.
 - `wasm_browser_audio` plays through the browser's audio output
 

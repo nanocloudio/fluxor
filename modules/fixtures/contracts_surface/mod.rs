@@ -109,6 +109,11 @@ fn params(acc: &mut u32, b: &[u8], out: &mut [u8]) {
     let n = usize::from(byte(b, 0));
     some(acc, params_tlv::terminator_at(b, n));
     params_tlv::walk_declared(b, |tag, v| fold(acc, u64::from(tag) + v.len() as u64));
+    let mut walk = params_tlv::entries(b);
+    for (tag, v) in &mut walk {
+        fold(acc, u64::from(tag) + v.len() as u64);
+    }
+    fold(acc, walk.offset() as u64);
     fold(
         acc,
         params_tlv::merge_room(n, usize::from(byte(b, 1))) as u64,
@@ -323,7 +328,7 @@ fn configs(acc: &mut u32, b: &[u8]) {
             boot_config::tag_bytes(word(b, 1) as u32),
         )),
     );
-    fold(acc, u64::from(boot_config::crc32(b)));
+    fold(acc, u64::from(c::checksum::crc32(b)));
     match boot_config::decode(b) {
         Ok(cfg) => {
             fold(acc, cfg.total_len() as u64 + u64::from(cfg.checksum()));
@@ -432,10 +437,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     unsafe {
         core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
@@ -449,7 +454,7 @@ pub unsafe extern "C" fn module_new(
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     // SAFETY: the loader hands back the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };

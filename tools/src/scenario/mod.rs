@@ -11,7 +11,7 @@
 //!     checks, and each component's modules held to the runtime of its
 //!     effective target.
 //!   - Synthesiser: writes the scenario's document root and builds the
-//!     linux host graph that serves it, including the `@file_server`
+//!     process-host graph that serves it, including the `@file_server`
 //!     stack the scenario's project binds.
 //!   - Re-validation of the host graph, its includes expanded, via
 //!     `tools::board::validate_config`.

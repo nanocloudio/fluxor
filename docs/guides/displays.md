@@ -32,8 +32,8 @@ The panel driver owns the refresh timeline. It declares `video.draw`,
 so a display group with one panel driver has its presentation clock with
 nothing more configured.
 
-On a target whose display takes pixels (`linux_display`,
-`wasm_browser_canvas`), `draw_raster` stands between the two: the same
+On a target whose display takes pixels (the host's display window on a
+process host, `wasm_browser_canvas`), `draw_raster` stands between the two: the same
 rasteriser as a module, a draw list in and region rasters out. A draw list
 gives the same pixels through either.
 
@@ -51,7 +51,7 @@ gives the same pixels through either.
 The driver draws a refresh a band at a time: `band_rows` rows (default 16)
 into one scratch band of three bytes a pixel, converted to RGB565 into a
 slot of a ring of `ring_rows / band_rows` slots (default three). A DMA scan
-list (`platform_dma_fd` `LIST_START`) sends one entry a band to the PIO
+list (`platform_dma_handle` `LIST_START`) sends one entry a band to the PIO
 state machine that puts pixels on the pins: from a ring slot when the
 driver armed the entry in time, and as one fill colour when it did not.
 Four PIO state machines make HSYNC, VSYNC, DE and the pixel clock and never

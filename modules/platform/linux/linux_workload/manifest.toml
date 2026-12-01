@@ -1,0 +1,75 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+
+# Workloads as host processes on a Linux host: the `workload` contract's
+# host-process source kind (CREATE and every op on its handles, LOOKUP and
+# DESTROY by identity, CAPS, OPTIONS), reached by binding the name `host`
+# beside the kernel's own graph backend, which stays the node's default;
+# `host_process`'s CAPS through the same name; and sessions — a command or
+# a terminal joined to a workload, a workload's own output — on its lanes.
+# A host provider serves it, out of the runtime's process: the build
+# realises an instance as `fluxor-provider-workload`.
+#
+# Its policy is the spawner's, never the runtime's: the source roots a
+# workload's root and volumes may lie beneath (`--workload-source-root`,
+# the mount root and the volume roots when none is named), the ids its
+# workloads run as (`--workload-ids`, a slice of 65536 per sandbox, each
+# isolated workload in a user namespace of its own), whether a workload
+# without namespaces of its own runs at all (`--allow-null-sandboxes`), the
+# capabilities a workload may add (`--workload-cap-ceiling`) and the
+# control-group subtree it owns (beneath `--cgroup-root`). Every CREATE is
+# checked against it here.
+[host_provider]
+runtime = "fluxor-provider-workload"
+serves = ["workload", "host_process"]
+args = ["link"]
+# A call is never dropped: a full lane holds its caller.
+overload = "block"
+# It gives each workload namespaces, a control group, a root and mounts of
+# its own (`isolate`) and runs it under ids of the policy's range, in a user
+# namespace whose maps it writes (`identity`).
+privileges = ["isolate", "identity"]
+
+# Sessions: every consumer reaches it over a lane — the node agent's under
+# the node owner. A lane's commands are its session records down
+# (`host_process::session`), its events the records up.
+[lanes]
+capacity_param = "lanes"
+
+# The module whose provider is handed each workload's own network (its
+# init's process and a `NETLINK_ROUTE` socket opened inside its user and
+# network namespaces) over a link the spawner makes: the node's network
+# provider. Empty: no link, and a workload with a network of its own gets
+# no address.
+[[params]]
+name = "link"
+tag = 10
+type = "str"
+default = "linux_net"
+
+# Consumer lanes served at once, beside the node graph's, which the build
+# adds; 0 serves none.
+[[params]]
+name = "lanes"
+tag = 11
+type = "u8"
+default = 4
+range = [0, 255]
+
+# A lane's session records: `[kind:u8][len:u16][body]`, an output record at
+# most 16 KiB of output and its session number.
+[[ports]]
+name = "net_out"
+direction = "output"
+content_type = "NetProto"
+max_record = 16391
+
+# A session record down: an OPEN with its command, or INPUT.
+[[ports]]
+name = "net_in"
+direction = "input"
+content_type = "NetProto"
+accepts_record = 16391
+
+[observability]
+exempt = "host workload provider — every CREATE, op and session is answered to the module that asked, which records it; the provider logs each workload it realises and every refusal"

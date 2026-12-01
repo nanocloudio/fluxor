@@ -72,7 +72,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return abi::answer::INVALID;
     }
     let s = &mut *(state as *mut State);
     s.syscalls = syscalls as *const SyscallTable;

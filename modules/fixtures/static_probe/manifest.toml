@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "bcm2712", "linux"]
+hardware_targets = ["rp2350", "bcm2712", "process"]
 
 # Holds the claim that a module reads its pointer-free read-only data
 # correctly wherever the kernel places it, whether the table is a `const`

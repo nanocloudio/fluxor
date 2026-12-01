@@ -26,14 +26,6 @@
 //! ```
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -322,10 +314,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<WifiConnectState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         // State memory is already zeroed by kernel's alloc_state()
@@ -340,7 +332,7 @@ pub unsafe extern "C" fn module_new(
         // Require in[0] (status from cyw43) and out[0] (commands to cyw43)
         if in_chan < 0 || out_chan < 0 {
             log_err(s, b"[wifi] in[0]+out[0] required");
-            return -3;
+            return abi::answer::INVALID;
         }
 
         // Discover secondary inputs: binary scan results (in[1]) and
@@ -362,7 +354,7 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut WifiConnectState);
         let sys_ptr = s.syscalls;
@@ -566,10 +558,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
             WifiPhase::ScanDone => {
                 // Terminal state — module idle after scan
-            }
-
-            _ => {
-                s.phase = WifiPhase::Init;
             }
         }
 

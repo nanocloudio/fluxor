@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 
 # The body of the workload `churn_driver` admits and reaps.
 # `mode: source` writes a little-endian u32 step counter on `data_out` every step;

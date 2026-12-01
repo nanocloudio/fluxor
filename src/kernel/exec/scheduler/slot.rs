@@ -19,11 +19,6 @@ pub enum ModuleSlot {
 }
 
 impl ModuleSlot {
-    /// Returns true if this slot contains a dynamically loaded PIC module
-    pub fn is_dynamic(&self) -> bool {
-        matches!(self, ModuleSlot::Dynamic(_))
-    }
-
     /// Returns the module type as a string for logging
     pub fn type_name(&self) -> &'static str {
         match self {

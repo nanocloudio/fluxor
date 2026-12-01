@@ -226,16 +226,9 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 /// Parse `N` bytes of hex, dashes allowed.
 pub fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], String> {
-    let cleaned: Vec<u8> = text.bytes().filter(|c| *c != b'-').collect();
-    if cleaned.len() != N * 2 || !cleaned.iter().all(u8::is_ascii_hexdigit) {
-        return Err(format!("'{text}' is not {} hex characters", N * 2));
-    }
-    let nibble = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
-    let mut out = [0u8; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = nibble(cleaned[i * 2]) << 4 | nibble(cleaned[i * 2 + 1]);
-    }
-    Ok(out)
+    let cleaned: String = text.chars().filter(|c| *c != '-').collect();
+    crate::hash::unhex_array(&cleaned)
+        .ok_or_else(|| format!("'{text}' is not {} hex characters", N * 2))
 }
 
 /// The revision of a node descriptor: the sha256 of the file.
@@ -848,28 +841,19 @@ pub fn serve_stream(
     }
 }
 
-/// Start a `fluxor-linux` that carries frames on its stdin and stdout: the
+/// Start a runtime that carries frames on its stdin and stdout: the
 /// graph's `cli_in` and `cli_out` wired to the agent channel. It ends with this
 /// process. It is told nothing of a plan: a transport's graph is the node's
 /// connection to its controllers, and it must not rebuild when a workload
 /// changes.
 pub fn spawn_transport(runtime: &Path, image: &Path, log: Stdio) -> io::Result<Child> {
-    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(runtime);
     cmd.arg("--image")
         .arg(image)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(log);
-    // SAFETY: prctl is async-signal-safe and touches no memory of this process.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::hosts::tie_to_parent(&mut cmd, libc::SIGTERM)?;
     cmd.spawn()
 }
 
@@ -1036,7 +1020,7 @@ mod tests {
 
     #[test]
     fn response_round_trips_and_is_exact() {
-        let diag = b"no linux implementation";
+        let diag = b"no implementation for this host";
         let mut buf = [0u8; RESPONSE_FIXED_LEN + 64];
         let n = response(diag).encode(&mut buf).unwrap();
         assert_eq!(n, RESPONSE_FIXED_LEN + diag.len());

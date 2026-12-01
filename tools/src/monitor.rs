@@ -4,9 +4,8 @@
 //! protocol (see `docs/architecture/monitor-protocol.md`) and renders a
 //! periodically-refreshed per-module dashboard.
 //!
-//! The serial device is opened as a plain file; baud and termios
-//! configuration are left to the caller (for example:
-//! `stty -F /dev/ttyACM0 115200 raw -echo`). Keeping the tool free of a
+//! The serial device is opened as a plain file; baud rate and line
+//! settings are left to the caller (the host's own serial tooling). Keeping the tool free of a
 //! `serialport` dependency matters for cross-host portability of the
 //! config toolchain.
 

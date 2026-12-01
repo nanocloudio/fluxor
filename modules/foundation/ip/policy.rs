@@ -14,9 +14,9 @@
 //! table the store does not hold judges nothing.
 //!
 //! **Evaluation** is the shared one (`net::policy::evaluate`), the same
-//! rules as the Linux rendering, so a policy means the same on every node.
+//! rules as a process host's rendering, so a policy means the same on every node.
 //!
-//! **Where it judges** — the traffic Linux's forward hook sees, and nothing
+//! **Where it judges** — the traffic a host's forwarding hook sees, and nothing
 //! the node itself originates (its lanes are exempt):
 //! - a stream from a workload at its connect, and a stream to a workload
 //!   address at its inbound SYN and again when a SYN cookie installs it;

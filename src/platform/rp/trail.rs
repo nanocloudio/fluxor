@@ -37,7 +37,9 @@ pub enum Point {
     Step = 2,
     /// The module step returned; `aux` is the module.
     Stepped = 3,
-    /// The core waits for an event or an interrupt.
+    /// The core waits for an event or an interrupt; on core 1 `aux` is 1
+    /// when it waits with its interrupts masked (a call to core 0), which
+    /// only an event from core 0 ends.
     Wait = 4,
     /// The wait returned.
     Woke = 5,
@@ -337,12 +339,26 @@ pub fn report_preserved() {
     }
 }
 
+/// The name of a primary-core call's state, as
+/// `domains::primary_call_state` answers it.
+fn call_name(state: u32) -> &'static str {
+    match state {
+        0 => "none",
+        1 => "posted",
+        2 => "serving",
+        3 => "answered",
+        _ => "?",
+    }
+}
+
 /// Core 0, while core 1 is not passing and is not parked for it: log both
-/// records, before the watchdog runs out.
+/// records and where core 1's call to core 0 is, before the watchdog runs
+/// out. A call `answered` beside a core 1 in `wait/1` is a core 1 that was
+/// answered and never woke for it.
 pub fn report_stalled() {
     let now = now_us();
     crate::error!(
-        "[trail] core 1 is not passing: {} {}",
+        "[trail] core 1 is not passing: {} {} call={}",
         Shown {
             core: 0,
             seen: read(0),
@@ -352,7 +368,29 @@ pub fn report_stalled() {
             core: 1,
             seen: read(1),
             now
-        }
+        },
+        call_name(crate::kernel::exec::domains::primary_call_state(1))
+    );
+}
+
+/// Core 0, when core 1 has waited [`STALL_REPORT_US`] on a call to core 0
+/// that core 0 has not answered: log both records. Core 1 counts as live
+/// while it waits, so the watchdog never names this.
+pub fn report_unserved() {
+    let now = now_us();
+    crate::error!(
+        "[trail] core 1 waits on a call core 0 has not answered: {} {} call={}",
+        Shown {
+            core: 0,
+            seen: read(0),
+            now
+        },
+        Shown {
+            core: 1,
+            seen: read(1),
+            now
+        },
+        call_name(crate::kernel::exec::domains::primary_call_state(1))
     );
 }
 

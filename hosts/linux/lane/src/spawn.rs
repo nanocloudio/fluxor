@@ -1,24 +1,26 @@
-//! Starting a provider process.
-//!
-//! Every provider is forked by one long-lived spawner thread: a provider
-//! asks the kernel for `SIGKILL` when its parent dies (`PR_SET_PDEATHSIG`),
-//! and "parent" there means the thread that forked it, so a provider
-//! forked by a short-lived thread would die with that thread.
+//! Starting a provider process: the spawner's work
+//! ([`crate::spawner`]), never the runtime's.
 //!
 //! The child starts with the environment it is given and nothing else
 //! besides [`LANE_ENV`], its stdin and stdout on `/dev/null`, its stderr the
-//! runtime's, in a process group of its own, and holding exactly one
-//! inherited descriptor beyond stdio: the lane's control socket, at
-//! descriptor 3, which [`LANE_ENV`] names. Rings travel over that socket
-//! later (`SCM_RIGHTS`); nothing else is inherited, whatever the runtime has
-//! open. It holds the capabilities its [`Privilege`] names and no others
-//! ([`crate::privilege`]).
+//! spawner's (the runtime's), in a process group of its own, and holding
+//! exactly one inherited descriptor beyond stdio: the lane's control socket,
+//! at descriptor 3, which [`LANE_ENV`] names. Rings travel over that socket
+//! later (`SCM_RIGHTS`); nothing else is inherited, whatever the spawner
+//! has open. It runs under the identity and holds the capabilities and
+//! groups its [`Privilege`] and [`ChildIdentity`] name and no others
+//! ([`crate::privilege`]); every signal disposition the spawner set is
+//! put back to its default (a terminal's provider keeps its interrupts
+//! ignored, [`Launch::terminal`]).
+//!
+//! A provider asks the kernel for a signal when its parent dies
+//! (`PR_SET_PDEATHSIG`), and "parent" there means the thread that forked
+//! it: the spawner forks every provider from one thread that lives as long
+//! as its session.
 //!
 //! The binary is opened before the fork, with the privileges that found it,
-//! and executed by that descriptor once the child has given them up: a
-//! runtime running as root keeps no `CAP_DAC_READ_SEARCH` across the drop,
-//! so the path itself may no longer resolve for the child (a provider
-//! beside a runtime under a `0700` home).
+//! and executed by the descriptor of its sealed copy once the child has
+//! given them up, so the path itself need not resolve for the child.
 
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,10 +28,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
 
-use crate::privilege::{self, Privilege};
+use crate::privilege::{self, ChildIdentity, Privilege};
 
 /// The descriptor a provider finds its control socket at.
 pub const LANE_FD: RawFd = 3;
@@ -54,6 +54,14 @@ pub struct Launch {
     pub env: Vec<(OsString, OsString)>,
     /// The capabilities it keeps.
     pub privilege: Privilege,
+    /// The identity it runs under; `None` for the spawner's own (a spawner
+    /// that cannot change identity).
+    pub identity: Option<ChildIdentity>,
+    /// It holds a secret: it is started so that it cannot be inspected or
+    /// dumped by any process without privilege over it, the runtime's
+    /// identity included (the executed copy is not readable to it, which
+    /// makes the process non-dumpable from its first instruction).
+    pub secret: bool,
     /// It serves the runtime's terminal: it inherits the runtime's stdin
     /// and stdout and stays in the runtime's process group (a process
     /// outside the terminal's foreground group that reads it is stopped by
@@ -64,61 +72,37 @@ pub struct Launch {
     /// it can put the terminal's modes back. Every other provider has stdin and stdout on `/dev/null` and
     /// a process group of its own.
     pub terminal: bool,
+    /// Its end of a provider-to-provider link the spawner made
+    /// ([`crate::link`]), placed at [`crate::link::LINK_FD`] and named by
+    /// [`crate::link::LINK_ENV`].
+    pub link: Option<OwnedFd>,
+    /// The control group it starts in: the leaf the spawner made for it
+    /// inside the subtree its policy gives it, entered before it gives up
+    /// the spawner's privileges.
+    pub cgroup: Option<PathBuf>,
 }
 
-struct Job {
-    launch: Launch,
-    sock: OwnedFd,
-    reply: mpsc::Sender<std::io::Result<Child>>,
-}
-
-static SPAWNER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-
-fn spawner() -> &'static Mutex<mpsc::Sender<Job>> {
-    SPAWNER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("lane-spawner".into())
-            .spawn(move || {
-                for job in rx {
-                    let _ = job.reply.send(start(job.launch, &job.sock));
-                }
-            })
-            .expect("the lane spawner thread starts");
-        Mutex::new(tx)
-    })
-}
-
-/// Start `launch` with `sock` (the provider's end of the control socket) as
-/// its descriptor 3, from the spawner thread.
-pub fn spawn(launch: Launch, sock: OwnedFd) -> std::io::Result<Child> {
-    let (reply, rx) = mpsc::channel();
-    {
-        let tx = spawner()
-            .lock()
-            .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
-        tx.send(Job {
-            launch,
-            sock,
-            reply,
-        })
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?;
-    }
-    rx.recv()
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EIO))?
-}
-
-fn start(launch: Launch, sock: &OwnedFd) -> std::io::Result<Child> {
-    let binary = open_binary(&launch.binary)?;
-    // What is hashed is what runs: the bytes are copied into a sealed memfd
-    // as they are hashed, and the child executes that copy, which nothing
-    // can change after the check.
-    let (digest, sealed) = sealed_copy(&binary)?;
+/// Start `launch` from `binary` (a regular file opened by the caller),
+/// which must hash to `launch.pin`, with `sock` as its descriptor 3. What
+/// is hashed is what runs: the bytes are copied into a sealed memfd as they
+/// are hashed, and the child executes that copy, which nothing can change
+/// after the check. `InvalidData` for another binary.
+pub(crate) fn start(launch: Launch, binary: &OwnedFd, sock: &OwnedFd) -> std::io::Result<Child> {
+    let (digest, sealed) = sealed_copy(binary)?;
     if digest != launch.pin {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "the provider binary is not the one the node image pins",
         ));
+    }
+    if launch.secret {
+        // Execute-only to the child: a binary its identity cannot read
+        // makes the exec non-dumpable, so nothing without privilege over
+        // the provider traces it or reads its memory or environment.
+        // SAFETY: integer arguments on a descriptor this function owns.
+        if unsafe { libc::fchmod(sealed.as_raw_fd(), 0o111) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     start_opened(launch, &sealed, sock)
 }
@@ -127,14 +111,14 @@ fn start(launch: Launch, sock: &OwnedFd) -> std::io::Result<Child> {
 /// seal the copy against every change (`F_SEAL_WRITE | F_SEAL_SHRINK |
 /// F_SEAL_GROW | F_SEAL_SEAL`). The SHA-256 of the bytes copied, and the
 /// sealed copy, above the lane's descriptor.
-pub(crate) fn sealed_copy(fd: &OwnedFd) -> std::io::Result<([u8; 32], OwnedFd)> {
+pub fn sealed_copy(fd: &OwnedFd) -> std::io::Result<([u8; 32], OwnedFd)> {
     use std::io::Write;
     use std::os::unix::fs::FileExt;
     let name = c"fluxor-provider";
     let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
     // SAFETY: a NUL-terminated name, live for the call; integer flags.
     let mut raw = unsafe { libc::memfd_create(name.as_ptr(), flags | libc::MFD_EXEC) };
-    if raw < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+    if raw < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::InvalidInput {
         // A kernel that predates MFD_EXEC makes every memfd executable.
         // SAFETY: as above.
         raw = unsafe { libc::memfd_create(name.as_ptr(), flags) };
@@ -167,14 +151,20 @@ pub(crate) fn sealed_copy(fd: &OwnedFd) -> std::io::Result<([u8; 32], OwnedFd)> 
     Ok((h.finalize(), above_lane(copy)?))
 }
 
-/// `fd`, moved above the lane's descriptor, which the child places over
-/// whatever holds it.
+/// `fd`, moved above the lane's descriptor and the link's, which the child
+/// places over whatever holds them.
 fn above_lane(fd: OwnedFd) -> std::io::Result<OwnedFd> {
-    if fd.as_raw_fd() > LANE_FD {
+    if fd.as_raw_fd() > crate::link::LINK_FD {
         return Ok(fd);
     }
     // SAFETY: integer arguments only.
-    let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, LANE_FD + 1) };
+    let high = unsafe {
+        libc::fcntl(
+            fd.as_raw_fd(),
+            libc::F_DUPFD_CLOEXEC,
+            crate::link::LINK_FD + 1,
+        )
+    };
     if high < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -243,7 +233,9 @@ impl Exec {
         }
         let mut envp = Vec::with_capacity(launch.env.len() + 1);
         for (k, v) in &launch.env {
-            if k.as_bytes() == LANE_ENV.as_bytes() {
+            if k.as_bytes() == LANE_ENV.as_bytes()
+                || k.as_bytes() == crate::link::LINK_ENV.as_bytes()
+            {
                 continue;
             }
             let mut kv = k.as_bytes().to_vec();
@@ -252,6 +244,11 @@ impl Exec {
             envp.push(cstr(&kv)?);
         }
         envp.push(cstr(format!("{LANE_ENV}={LANE_FD}").as_bytes())?);
+        if launch.link.is_some() {
+            envp.push(cstr(
+                format!("{}={}", crate::link::LINK_ENV, crate::link::LINK_FD).as_bytes(),
+            )?);
+        }
         let ptrs = |v: &[CString]| {
             v.iter()
                 .map(|c| c.as_ptr())
@@ -293,8 +290,17 @@ pub(crate) fn start_opened(
             .process_group(0);
     }
     let sock_fd = sock.as_raw_fd();
+    let link_fd = launch.link.as_ref().map_or(-1, |l| l.as_raw_fd());
     let bin_fd = binary.as_raw_fd();
     let grant = launch.privilege;
+    let launch_has_link = launch.link.is_some();
+    let cgroup_procs = launch
+        .cgroup
+        .as_ref()
+        .map(|c| CString::new(c.join("cgroup.procs").as_os_str().as_bytes()))
+        .transpose()
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let identity = launch.identity.clone();
     // SAFETY: getpid takes no arguments.
     let parent = unsafe { libc::getpid() };
     // SAFETY: the hook runs between fork and exec in the child and calls
@@ -318,22 +324,70 @@ pub(crate) fn start_opened(
             if libc::getppid() != parent {
                 return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
             }
-            if terminal {
-                // An ignored disposition survives the exec.
-                for sig in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
-                    if libc::signal(sig, libc::SIG_IGN) == libc::SIG_ERR {
-                        return Err(std::io::Error::last_os_error());
-                    }
+            // An ignored disposition survives the exec: what the spawner
+            // ignores goes back to its default, and a terminal's provider
+            // ignores the terminal's interrupts.
+            for sig in [
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGTSTP,
+            ] {
+                let keep_ignored = terminal && sig != libc::SIGHUP && sig != libc::SIGTSTP;
+                let to = if keep_ignored {
+                    libc::SIG_IGN
+                } else {
+                    libc::SIG_DFL
+                };
+                if libc::signal(sig, to) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
                 }
             }
             sweep_inherited()?;
-            privilege::apply_in_child(grant)?;
+            // Into its control group while it still holds the spawner's
+            // privilege ("0" moves the writer itself).
+            if let Some(procs) = cgroup_procs.as_ref() {
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let n = libc::write(fd, b"0".as_ptr().cast(), 1);
+                libc::close(fd);
+                if n != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            privilege::apply_in_child(grant, identity.as_ref())?;
+            // Neither end may sit where the other goes before both are
+            // placed.
+            let link_at = crate::link::LINK_FD;
+            let mut sock_fd = sock_fd;
+            let mut link_fd = link_fd;
+            if link_fd == LANE_FD {
+                link_fd = libc::fcntl(link_fd, libc::F_DUPFD_CLOEXEC, link_at + 1);
+            }
+            if sock_fd == link_at && link_fd >= 0 {
+                sock_fd = libc::fcntl(sock_fd, libc::F_DUPFD_CLOEXEC, link_at + 1);
+            }
+            if sock_fd < 0 || (launch_has_link && link_fd < 0) {
+                return Err(std::io::Error::last_os_error());
+            }
             if sock_fd == LANE_FD {
                 if libc::fcntl(LANE_FD, libc::F_SETFD, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             } else if libc::dup2(sock_fd, LANE_FD) != LANE_FD {
                 return Err(std::io::Error::last_os_error());
+            }
+            if launch_has_link {
+                if link_fd == link_at {
+                    if libc::fcntl(link_at, libc::F_SETFD, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::dup2(link_fd, link_at) != link_at {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             // By the descriptor made before the fork (the sealed copy that
             // was hashed): no path is resolved again under the dropped
@@ -355,7 +409,7 @@ pub(crate) fn start_opened(
 
 /// Mark every descriptor from 3 up close-on-exec, so the program starts
 /// with stdio and the one descriptor placed after this. Async-signal-safe.
-fn sweep_inherited() -> std::io::Result<()> {
+pub(crate) fn sweep_inherited() -> std::io::Result<()> {
     // SAFETY: integer arguments only.
     let rc = unsafe {
         libc::syscall(
@@ -431,7 +485,11 @@ mod tests {
             told: String::new(),
             env,
             privilege: Privilege::NONE,
+            identity: None,
+            secret: false,
             terminal: false,
+            link: None,
+            cgroup: None,
         }
     }
 

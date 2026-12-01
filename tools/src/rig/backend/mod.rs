@@ -1,7 +1,7 @@
 //! Rig backend subprocess contract.
 //!
 //! The Rust core treats every concrete mechanism (power-cycling a specific
-//! plug model, streaming bytes off a specific tty, tailing a specific
+//! plug model, streaming bytes off a specific serial device, tailing a specific
 //! netboot log) as an opaque external executable. A mechanism is an
 //! executable on the discovery path — no recompile, no trait impl inside
 //! this crate.
@@ -53,7 +53,7 @@ pub(crate) fn terminate_group(child: &mut Child, grace: Duration) {
             _ => break,
         }
     }
-    // SAFETY: as above. An empty group makes kill report ESRCH and
+    // SAFETY: as above. An empty group makes kill report NO_SUBJECT and
     // nothing happens.
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);

@@ -6,14 +6,6 @@
 //! hand the kernel the tightest of those through `timer::DISCIPLINE`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -177,10 +169,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     unsafe {
         core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
@@ -439,16 +431,12 @@ unsafe fn send_pending(sys: &SyscallTable, s: &mut State, now_ms: u64) {
             pkt[40 + k] = b;
         }
         let now = dev_micros(sys);
-        let sent = s.ep.send_to(
-            sys,
-            s.net_out,
-            sv.ip,
-            NTP_PORT,
-            pkt.as_ptr(),
-            pkt.len(),
-            s.scratch.as_mut_ptr(),
-            SCRATCH,
-        );
+        let to = DgPeer::V4 {
+            ip: sv.ip,
+            port: NTP_PORT,
+        };
+        let sent =
+            s.ep.send_to(sys, s.net_out, to, &pkt, s.scratch.as_mut_ptr(), SCRATCH);
         if sent == 0 {
             return; // channel full or not bound: retry next step
         }
@@ -568,7 +556,7 @@ unsafe fn on_kiss(sys: &SyscallTable, s: &mut State, i: usize, code: [u8; 4], no
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
@@ -614,8 +602,20 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         s.ep.poll_bind(sys, s.net_out, 0, scratch, SCRATCH);
         while let Some(ev) = dg_recv(sys, s.net_in, scratch, SCRATCH) {
             match ev {
-                DgEvent::Bound { ep_id, .. } => s.ep.on_bound(ep_id),
-                DgEvent::Err { .. } => s.ep.on_error(sys),
+                DgEvent::Bound {
+                    ep_id,
+                    local_port,
+                    requester_tag,
+                } => {
+                    s.ep.on_bound(ep_id, local_port, requester_tag);
+                }
+                DgEvent::Err {
+                    ep_id,
+                    requester_tag,
+                    ..
+                } => {
+                    s.ep.on_error(sys, ep_id, requester_tag);
+                }
                 DgEvent::Rx {
                     src_ip,
                     src_port,

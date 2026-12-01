@@ -34,7 +34,7 @@
 // first proves nothing about an earlier one.
 //
 // The non-blocking family needs a source that queues (`F_ASYNC`); against
-// one that does not, every call of it answers `ENOSYS`. It never falls back
+// one that does not, every call of it answers `UNKNOWN_OP`. It never falls back
 // to `EXEC`, which may wait. Every source in this tree that can sit under a
 // provider answering inside a step reports `F_ASYNC`: nvme, `file_block`,
 // `crypt_block` and `sd`.
@@ -153,8 +153,8 @@ impl BlockClient {
         self.bind(port, region, len);
     }
 
-    /// The bound handle, binding it on first use. `ENODEV` while the port is
-    /// not wired, `ENOSYS` when the module there serves no `storage.block`.
+    /// The bound handle, binding it on first use. `NO_DEVICE` while the port is
+    /// not wired, `UNKNOWN_OP` when the module there serves no `storage.block`.
     unsafe fn session(&self, sys: &SyscallTable) -> Result<i32, i32> {
         let h = self.handle.get();
         if h >= 0 {
@@ -180,7 +180,7 @@ impl BlockClient {
             return Ok(h);
         }
         if self.region_len == 0 {
-            return Err(E_INVAL);
+            return Err(answer::INVALID);
         }
         let l = dev_lend_open(
             sys,
@@ -280,13 +280,13 @@ impl BlockClient {
     }
 
     /// Whether the source queues requests (`F_ASYNC`), once `describe` has
-    /// answered. Without it the non-blocking calls answer `ENOSYS`.
+    /// answered. Without it the non-blocking calls answer `UNKNOWN_OP`.
     pub fn is_async(&self) -> bool {
         self.has(abi::contracts::storage::block::describe::F_ASYNC)
     }
 
-    /// Ask the source for its description once. Returns 0, `EAGAIN` while
-    /// the device attaches, or the source's error (`ENOSYS` from a source
+    /// Ask the source for its description once. Returns 0, `RETRY` while
+    /// the device attaches, or the source's error (`UNKNOWN_OP` from a source
     /// that does not speak this contract).
     ///
     /// # Safety
@@ -312,7 +312,7 @@ impl BlockClient {
             return rc;
         }
         let Some(c) = blk::Description::decode(&buf) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         self.max_blocks.set(c.max_blocks);
         self.block_count.set(c.block_count);
@@ -329,7 +329,7 @@ impl BlockClient {
     }
 
     /// Queue one request the caller built and tagged. Returns 0 when queued,
-    /// `EAGAIN` when the source's queue is full, or the source's refusal.
+    /// `RETRY` when the source's queue is full, or the source's refusal.
     ///
     /// The client does not track caller-tagged requests: a consumer that
     /// submits them collects its completions with [`BlockClient::reap_one`].
@@ -354,14 +354,14 @@ impl BlockClient {
             return rc;
         }
         if !self.has(blk::describe::F_ASYNC) {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         }
         self.submit_raw(sys, r)
     }
 
     /// Hand back one finished completion of a caller-tagged request into
     /// `out`. Returns 1 when one was written, 0 when none is ready, or a
-    /// negative errno.
+    /// negative answer.
     ///
     /// # Safety
     /// `sys` must be the syscall table this module was started with.
@@ -381,7 +381,7 @@ impl BlockClient {
                 *out = c;
                 1
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         }
     }
 
@@ -450,7 +450,7 @@ impl BlockClient {
                 *out = c;
                 c.status
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         }
     }
 
@@ -570,7 +570,7 @@ impl BlockClient {
     }
 
     /// Flush the volatile cache through `EXEC`, which may wait on the
-    /// device. Returns `EAGAIN` without flushing while a tracked write is
+    /// device. Returns `RETRY` without flushing while a tracked write is
     /// still in flight: this reaps once and never spins on the device. For
     /// a consumer outside any step's deadline; inside one, use
     /// [`BlockClient::flush_submit`] / [`BlockClient::flush_poll`].
@@ -585,10 +585,10 @@ impl BlockClient {
         }
         self.reap(sys);
         if self.writes_in_flight() != 0 {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         if self.first_fail != 0 {
-            return E_IO;
+            return answer::IO_FAILED;
         }
         if !self.has(blk::describe::F_FLUSH) {
             return 0;
@@ -677,20 +677,20 @@ impl BlockClient {
         let offset = if op == blk::op::WRITE {
             match self.offset_of(buf, len) {
                 Some(o) => o,
-                None => return E_INVAL,
+                None => return answer::INVALID,
             }
         } else {
             0
         };
         if !self.has(blk::describe::F_ASYNC) {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         }
         self.reap(sys);
         if !self.queue_room() {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         let Some(slot) = self.free_write_slot() else {
-            return E_AGAIN;
+            return answer::RETRY;
         };
         let seq = self.next_seq + 1;
         let r = Self::data_req(op, 0, lba, nblocks, offset, len, seq);
@@ -703,10 +703,10 @@ impl BlockClient {
     }
 
     /// Queue a write of `nblocks` blocks at `lba` without waiting. Returns
-    /// 0, or `EAGAIN` when nothing more can be in flight; its sequence is
+    /// 0, or `RETRY` when nothing more can be in flight; its sequence is
     /// [`BlockClient::last_seq`] once it returns 0.
     ///
-    /// `buf` lies in the region given at [`BlockClient::bind`]; `EINVAL`
+    /// `buf` lies in the region given at [`BlockClient::bind`]; `INVALID`
     /// otherwise.
     ///
     /// # Safety
@@ -751,7 +751,7 @@ impl BlockClient {
     }
 
     /// Where tracked write `seq` stands: 1 while in flight, 0 once it
-    /// completed, `EIO` when it failed. Reflects completions reaped so far.
+    /// completed, `IO_FAILED` when it failed. Reflects completions reaped so far.
     pub fn write_state(&self, seq: u64) -> i32 {
         if seq == 0 {
             return 0;
@@ -766,22 +766,22 @@ impl BlockClient {
         let mut k = 0usize;
         while k < BLK_FAILED_SLOTS {
             if self.failed[k] == seq {
-                return E_IO;
+                return answer::IO_FAILED;
             }
             k += 1;
         }
         if self.failed_overflow != 0 && self.first_fail != 0 && seq >= self.first_fail {
-            return E_IO;
+            return answer::IO_FAILED;
         }
         0
     }
 
     /// Queue a read of `nblocks` blocks at `lba` into `buf` under `tag`
-    /// (at most [`BLK_READ_TAG_MAX`]). Returns 0 when queued, `EAGAIN` when
+    /// (at most [`BLK_READ_TAG_MAX`]). Returns 0 when queued, `RETRY` when
     /// nothing more can be in flight, or the source's refusal. Its
     /// completion comes back through [`BlockClient::take_read`].
     ///
-    /// `buf` lies in the region given at [`BlockClient::bind`]; `EINVAL`
+    /// `buf` lies in the region given at [`BlockClient::bind`]; `INVALID`
     /// otherwise.
     ///
     /// # Safety
@@ -802,23 +802,23 @@ impl BlockClient {
             return rc;
         }
         if tag > BLK_READ_TAG_MAX {
-            return E_INVAL;
+            return answer::INVALID;
         }
         // Every read submitted ends up in the ring, so admitting it only
         // while the ring has room for it means the ring never overflows.
         if usize::from(self.reads_inflight) + usize::from(self.done_len) >= BLK_CLIENT_SLOTS {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         let len = nblocks.saturating_mul(self.lbs.get());
         let Some(offset) = self.offset_of(buf, len) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         if !self.has(blk::describe::F_ASYNC) {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         }
         self.reap(sys);
         if !self.queue_room() {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         let r = Self::data_req(
             blk::op::READ,
@@ -885,7 +885,7 @@ impl BlockClient {
     }
 
     /// Poll a fence. Returns 0 when durable, 1 while pending, or a negative
-    /// errno when it never can be. Never waits on the device: it reaps,
+    /// answer when it never can be. Never waits on the device: it reaps,
     /// and submits a `FLUSH` once every covered write has been reaped.
     ///
     /// # Safety
@@ -894,7 +894,7 @@ impl BlockClient {
         use abi::contracts::storage::block as blk;
         self.reap(sys);
         if self.first_fail != 0 && self.first_fail <= ticket {
-            return E_IO;
+            return answer::IO_FAILED;
         }
         let mut i = 0usize;
         while i < BLK_CLIENT_SLOTS {
@@ -930,7 +930,7 @@ impl BlockClient {
         let covers = if low == 0 { self.next_seq } else { low - 1 };
         let r = Self::data_req(blk::op::FLUSH, 0, 0, 0, 0, 0, BLK_FLUSH_TAG | covers);
         if !self.has(blk::describe::F_ASYNC) {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         }
         if !self.queue_room() {
             return 1;
@@ -938,7 +938,7 @@ impl BlockClient {
         let rc = self.submit_raw(sys, &r);
         if rc == 0 {
             self.flush_inflight = covers.max(1);
-        } else if rc != E_AGAIN {
+        } else if rc != answer::RETRY {
             self.flush_err = rc;
             return rc;
         }
@@ -1001,9 +1001,9 @@ impl BlockClient {
 
 /// A source borrows a queued request's buffer: the bytes `r` names in the
 /// lend its consumer opened on the session `handle` (the port reference the
-/// source was handed), one borrow out. `EINVAL` for a range outside the
-/// lend, `EACCES` for a lend whose direction does not let the op move its
-/// bytes (a read writes the buffer, a write reads it), `ENOENT` for no such
+/// source was handed), one borrow out. `INVALID` for a range outside the
+/// lend, `DENIED` for a lend whose direction does not let the op move its
+/// bytes (a read writes the buffer, a write reads it), `NOT_FOUND` for no such
 /// lend. Every borrow is given back with [`blk_give_back`] before the
 /// request's completion becomes reapable.
 ///
@@ -1015,16 +1015,16 @@ pub unsafe fn blk_borrow(
     r: &abi::contracts::storage::block::Req,
 ) -> Result<*mut u8, i32> {
     let Some((base, len, dir)) = dev_lend_resolve(sys, handle, r.lend) else {
-        return Err(-2);
+        return Err(abi::answer::NOT_FOUND);
     };
     let need = if r.writes_buffer() { LEND_OUT } else { LEND_IN };
     let Some(range) = r.range_in(len) else {
         dev_lend_return(sys, handle, r.lend);
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     };
     if dir & need == 0 {
         dev_lend_return(sys, handle, r.lend);
-        return Err(-13);
+        return Err(abi::answer::DENIED);
     }
     Ok(base.add(range.start))
 }

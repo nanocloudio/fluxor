@@ -1,4 +1,4 @@
-# The ABI number registry: every contract id, opcode, grant, errno, poll
+# The ABI number registry: every contract id, opcode, grant, answer, poll
 # bit and channel message type is declared here once.
 # `fluxor abi-regen` generates `registry.rs` from it; nothing else may
 # restate a number. A contract's id is its opcode class byte, its vtable
@@ -130,128 +130,162 @@ bit = 19
 reach = "kernel"
 doc = "Bind a hardware interrupt line to an event this module owns (`BIND_IRQ`). A line is the node's device, so a workload's module never holds it."
 
-[[errno]]
+[[grant]]
+name = "kernel.entropy_raw"
+bit = 20
+reach = "kernel"
+doc = "Read the platform's slow raw noise source sample by sample (`ENTROPY_RAW`), for an operator's re-validation of the source under the random pool. The samples are never credited to the pool nor absorbed into it."
+
+[[answer]]
 name = "OK"
 value = 0
 
-[[errno]]
-name = "ERROR"
+[[answer]]
+name = "FAILED"
 value = -1
 
-[[errno]]
-name = "EACCES"
+[[answer]]
+name = "DENIED"
 value = -13
 
-[[errno]]
-name = "EFAULT"
+[[answer]]
+name = "BAD_ADDRESS"
 value = -14
 
-[[errno]]
-name = "ENXIO"
+[[answer]]
+name = "NO_UNIT"
 value = -6
 
-[[errno]]
-name = "EBADF"
+[[answer]]
+name = "BAD_HANDLE"
 value = -9
 
-[[errno]]
-name = "EIO"
+[[answer]]
+name = "IO_FAILED"
 value = -5
 
-[[errno]]
-name = "EAGAIN"
+[[answer]]
+name = "RETRY"
 value = -11
 
-[[errno]]
-name = "ENOMEM"
+[[answer]]
+name = "NO_MEMORY"
 value = -12
 
-[[errno]]
-name = "ENOSPC"
+[[answer]]
+name = "NO_SPACE"
 value = -28
 
-[[errno]]
-name = "EROFS"
+[[answer]]
+name = "READ_ONLY"
 value = -30
 
-[[errno]]
-name = "E2BIG"
+[[answer]]
+name = "TOO_BIG"
 value = -7
 
-[[errno]]
-name = "EEXIST"
+[[answer]]
+name = "EXISTS"
 value = -17
 
-[[errno]]
-name = "EISDIR"
+[[answer]]
+name = "IS_DIRECTORY"
 value = -21
 
-[[errno]]
-name = "EXDEV"
+[[answer]]
+name = "NOT_DIRECTORY"
+value = -20
+
+[[answer]]
+name = "TOO_MANY_OPEN"
+value = -23
+
+[[answer]]
+name = "CROSS_DEVICE"
 value = -18
 
-[[errno]]
-name = "ENOTEMPTY"
+[[answer]]
+name = "NOT_EMPTY"
 value = -39
 
-[[errno]]
-name = "ESRCH"
+[[answer]]
+name = "NO_SUBJECT"
 value = -3
 
-[[errno]]
-name = "EBUSY"
+[[answer]]
+name = "BUSY"
 value = -16
 
-[[errno]]
-name = "ENODEV"
+[[answer]]
+name = "NO_DEVICE"
 value = -19
 
-[[errno]]
-name = "ENOEXEC"
+[[answer]]
+name = "NOT_EXECUTABLE"
 value = -8
 
-[[errno]]
-name = "EINVAL"
+[[answer]]
+name = "INVALID"
 value = -22
 
-[[errno]]
-name = "EINPROGRESS"
+[[answer]]
+name = "IN_PROGRESS"
 value = -36
 
-[[errno]]
-name = "ENOSYS"
+[[answer]]
+name = "UNKNOWN_OP"
 value = -38
 
-[[errno]]
-name = "ENOENT"
+[[answer]]
+name = "NOT_FOUND"
 value = -2
 
-[[errno]]
-name = "ERANGE"
+[[answer]]
+name = "SHORT_BUFFER"
 value = -34
 
-[[errno]]
-name = "EOVERFLOW"
+[[answer]]
+name = "OVERFLOW"
 value = -75
 
-[[errno]]
-name = "ENOTSUP"
+[[answer]]
+name = "WRONG_MODE"
 value = -95
 
-[[errno]]
-name = "ENOTCONN"
+[[answer]]
+name = "MESSAGE_TOO_LONG"
+value = -90
+
+[[answer]]
+name = "ADDRESS_IN_USE"
+value = -98
+
+[[answer]]
+name = "ADDRESS_UNAVAILABLE"
+value = -99
+
+[[answer]]
+name = "UNREACHABLE"
+value = -101
+
+[[answer]]
+name = "NO_BUFFERS"
+value = -105
+
+[[answer]]
+name = "NOT_CONNECTED"
 value = -107
 
-[[errno]]
-name = "ETIMEDOUT"
+[[answer]]
+name = "TIMED_OUT"
 value = -110
 
-[[errno]]
-name = "ECONNREFUSED"
+[[answer]]
+name = "REFUSED"
 value = -111
 
-[[errno]]
-name = "ERETAINED"
+[[answer]]
+name = "RETAINED"
 value = -200
 
 [[poll]]
@@ -310,7 +344,7 @@ doc = "Event slot table (slots)."
 [[pool]]
 name = "timers"
 id = 0x0006
-doc = "Timer-fd slot table (slots)."
+doc = "Timer-handle slot table (slots)."
 
 [[pool]]
 name = "owners"
@@ -334,44 +368,39 @@ id = 0x000A
 doc = "Host-process sandboxes held at once, finished ones included (slots)."
 
 [[pool]]
-name = "tty_sessions"
-id = 0x000B
-doc = "Interactive terminal sessions open at once (slots)."
-
-[[pool]]
 name = "handles"
-id = 0x000C
+id = 0x000B
 doc = "Provider handles the kernel tracks for teardown at once (slots)."
 
 [[pool]]
 name = "state_free_list"
-id = 0x000D
+id = 0x000C
 doc = "State-arena free-list entries: the holes freed modules leave below the bump mark (slots)."
 
 [[pool]]
 name = "lends"
-id = 0x000E
+id = 0x000D
 doc = "Lends open at once (slots): spans a module registered for the provider of one of its sessions to use past a call."
 
 [[pool]]
 name = "isolated_slots"
-id = 0x000F
+id = 0x000E
 doc = "Isolation slots (slots): modules a node runs under their own translation regime at once; a gated workload module takes one for its life."
 
 [[pool]]
 name = "code_region"
-id = 0x0010
+id = 0x000F
 arena = true
 doc = "Code region (bytes): workload packs and update images, in 64 KiB granules."
 
 [[pool]]
 name = "buffer_free_list"
-id = 0x0011
+id = 0x0010
 doc = "Buffer-arena free extents (slots): the holes closed channels leave below the bump mark."
 
 [[pool]]
 name = "elastic_grants"
-id = 0x0012
+id = 0x0011
 doc = "Elastic grants live at once (slots): rows of the state arena's grant table."
 
 [[contract]]
@@ -380,6 +409,16 @@ grant = "none"
 id = 0x00
 route = "class"
 
+  # One log record: `handle` = its level (1 error .. 5 trace), `data` = its
+  # text (bytes that are not UTF-8 drop the record whole). On the kernel log
+  # ring the record must leave every reader a quarter of the ring free:
+  # `RETRY` when it would not, and the record is refused whole and counted
+  # in the ring's dropped bytes of each reader it would have crowded (most
+  # callers never retry, so that counter keeps meaning "records that did
+  # not reach the ring"); a caller whose output must arrive whole offers the
+  # same record again (`entropy_capture`). `NOT_CONNECTED` when nothing reads the
+  # ring yet: the record is kept as history a reader replays on attach.
+  # Otherwise 0, as it is wherever records go to a host's own sink.
   [[contract.op]]
   name = "LOG_WRITE"
   op = 0x40
@@ -565,7 +604,7 @@ route = "class"
   # bytes) in, `[provenance u8][key 32]` out. The key is HKDF-SHA256 over
   # the platform's sealing key, salt `fluxor/seal`, info = the caller's
   # module type hash (u32 LE) then `ctx`: one key per module type and
-  # context, which only that module type can derive again. `ENOSYS` on a
+  # context, which only that module type can derive again. `UNKNOWN_OP` on a
   # platform with no sealing key.
   [[contract.op]]
   name = "SEAL_KEY_DERIVE"
@@ -575,7 +614,7 @@ route = "class"
 
   # The graph's composition record, as the key vault's
   # `ATTEST_COMPOSITION` signs it: `arg` = `[challenge 32][custody u8]`,
-  # the record out in `data`. Returns its length, or `ERANGE` with the
+  # the record out in `data`. Returns its length, or `SHORT_BUFFER` with the
   # length needed written as `[len u32]` to `arg` when `data` is short.
   # Read only: it names hashes of what the node runs and nothing secret.
   [[contract.op]]
@@ -586,7 +625,7 @@ route = "class"
   # The next lane change the kernel queued for the calling module, a node
   # module that serves lanes: `arg` out = one `lane` record
   # (`kernel_abi::lane`). Returns the record's length, 0 when none is
-  # queued, `EACCES` to a module that serves no lanes.
+  # queued, `DENIED` to a module that serves no lanes.
   [[contract.op]]
   name = "LANE_TAKE"
   op = 0x58
@@ -595,8 +634,8 @@ route = "class"
   # An owner's grants from the committed owner plan, opaque to the kernel:
   # `arg` in = `[slot u16][0 u16][generation u32]`, `data` out = its grant
   # records `[kind u16][len u16][bytes]`. Answered only to a module holding
-  # one of that owner's lanes (`EACCES` otherwise); `ENOENT` when no plan is
-  # committed (nothing is granted or refused); `ERANGE` with the length
+  # one of that owner's lanes (`DENIED` otherwise); `NOT_FOUND` when no plan is
+  # committed (nothing is granted or refused); `SHORT_BUFFER` with the length
   # needed as `[len u32]` in `arg` when `data` is short.
   [[contract.op]]
   name = "OWNER_GRANTS"
@@ -604,7 +643,7 @@ route = "class"
   gate = { handle = "global", arg = "inout", max = 8, data = "out", data_max = "any" }
 
   # The node image's modules: `[count u16][0 u16]` then `[name_hash u32]
-  # [sha256 32]` per module, into `data`. Returns the length, or `ERANGE`
+  # [sha256 32]` per module, into `data`. Returns the length, or `SHORT_BUFFER`
   # when `data` cannot hold it.
   [[contract.op]]
   name = "MODULE_DIGESTS"
@@ -635,7 +674,7 @@ manifest = true
   op = 0x01
   gate = { handle = "channel", arg = "none", max = 0 }
 
-  # Either end: drop what is buffered (a mailbox's READY record; `EBUSY` while
+  # Either end: drop what is buffered (a mailbox's READY record; `BUSY` while
   # its record is lent), clear WROTE and the owed discard, and clear HUP unless
   # the producer is gone. ERR stays.
   [[contract.op]]
@@ -657,7 +696,7 @@ manifest = true
   gate = { handle = "channel", arg = "out", max = 4 }
 
   # The consumer: the unread bytes of the record at the head of the channel,
-  # as the call's result; `EAGAIN` when none is buffered.
+  # as the call's result; `RETRY` when none is buffered.
   [[contract.op]]
   name = "RECORD_LEN"
   op = 0x05
@@ -1789,14 +1828,19 @@ module_provided = true
   gate = { handle = "scoped", arg = "out", max = 4 }
 
 [[contract]]
+# The kernel's own graph backend is the platform's default; a host's
+# workload provider (a host provider of the graph) runs workloads as host
+# processes, reached by binding the name `host`.
 name = "workload"
 id = 0x17
 manifest = true
+module_provided = true
 
   [[contract.op]]
   name = "CREATE"
   grant = "workload.create"
   op = 0x00
+  admits_owner = true
   gate = { handle = "mints", arg = "in", max = 1024, data = "in", data_max = "any" }
 
   [[contract.op]]
@@ -1866,47 +1910,17 @@ manifest = true
   gate = { handle = "scoped", arg = "out", max = 4 }
 
 [[contract]]
-# Host processes on a host node: a workload's own output, a command or a
-# terminal session joined to a running workload, and a command the node
-# runs itself. An op on a workload takes the caller's workload handle in
-# the handle slot (`accepts`); a terminal session and a spawned command are
-# handles this contract mints. Served by the host platform alone.
+# Host processes on a host node: a command the node runs itself, served by
+# the host platform; and what a host's workload provider realises of a
+# host-process source (`CAPS` through the name `host`). A workload's own
+# output, a command or a terminal session joined to a running workload are
+# sessions on the workload provider's lanes, never calls.
 name = "host_process"
 grant = "host_process.exec"
 reach = "kernel"
 id = 0x18
-accepts = ["workload"]
-
-  [[contract.op]]
-  name = "READ"
-  op = 0x00
-  gate = { handle = "accepted", arg = "none", max = 0, data = "out", data_max = "any" }
-
-  [[contract.op]]
-  name = "EXEC"
-  op = 0x01
-  gate = { handle = "accepted", arg = "inout", max = 4, data = "inout", data_max = "any" }
-
-  [[contract.op]]
-  name = "TTY_OPEN"
-  op = 0x02
-  gate = { handle = "accepted_mints", arg = "in", max = 4, data = "in", data_max = "any" }
-
-  [[contract.op]]
-  name = "TTY_STEP"
-  op = 0x03
-  gate = { handle = "minted", arg = "inout", max = 9, data = "inout", data_max = "any" }
-
-  [[contract.op]]
-  name = "TTY_RESIZE"
-  op = 0x04
-  gate = { handle = "minted", arg = "in", max = 4 }
-
-  [[contract.op]]
-  name = "TTY_CLOSE"
-  op = 0x05
-  gate = { handle = "minted", arg = "none", max = 0 }
-  closes = true
+manifest = true
+module_provided = true
 
   [[contract.op]]
   name = "PROC_SPAWN"
@@ -1935,9 +1949,12 @@ accepts = ["workload"]
   gate = { handle = "scoped", arg = "out", max = 4 }
 
 [[contract]]
+# Served by the host's volume provider, a host provider of the graph, never
+# by the runtime.
 name = "host_mount"
 id = 0x19
 manifest = true
+module_provided = true
 
   [[contract.op]]
   name = "MOUNT"
@@ -1978,6 +1995,42 @@ manifest = true
   name = "MKDIR_MODE"
   grant = "host_mount.mount"
   op = 0x06
+  gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "NBD_ATTACH"
+  grant = "host_mount.mount"
+  op = 0x07
+  gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "NBD_DETACH"
+  grant = "host_mount.mount"
+  op = 0x08
+  gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "FLUSH"
+  grant = "host_mount.mount"
+  op = 0x09
+  gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "MKFS"
+  grant = "host_mount.mount"
+  op = 0x0A
+  gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "FSCK"
+  grant = "host_mount.mount"
+  op = 0x0B
+  gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "SIGNATURE"
+  grant = "host_mount.mount"
+  op = 0x0C
   gate = { handle = "global", arg = "none", max = 0, data = "in", data_max = "any" }
 
   [[contract.op]]
@@ -2107,7 +2160,7 @@ route = "class"
 
 
 [[contract]]
-name = "platform_dma_fd"
+name = "platform_dma_handle"
 reach = "kernel"
 id = 0x1F
 manifest = true
@@ -2356,6 +2409,25 @@ route = "class"
   name = "LOG_RING_DRAIN"
   op = 0x64
   gate = { handle = "global", arg = "none", max = 0, data = "out", data_max = "any" }
+
+  # The platform's slow raw noise source, read raw: the operator's
+  # re-validation of the source under the random pool (SP 800-90B §3.2.4);
+  # its consumer is the `entropy_capture` module. `arg` = `[count u32]` in,
+  # `[min_us u32][max_us u32]` out; `data` out takes one sample a byte (0 or
+  # 1). Takes min(count, data length, 64) samples, so a call lasts under a
+  # millisecond at 10 µs a sample, and answers how many; min/max are the
+  # least and greatest interval before a returned sample since the source's
+  # previous one (0 when none had one). The samples share the pool's
+  # collector's pacing: none lands within the source's minimum interval of
+  # another, whether the op or the kernel's own collection took it. They are
+  # never credited to the pool nor absorbed into it, so nothing returned is
+  # seed material, and they pass no health test. `UNKNOWN_OP` where the target
+  # declares no slow raw source (`[kernel] raw_noise`).
+  [[contract.op]]
+  name = "ENTROPY_RAW"
+  grant = "kernel.entropy_raw"
+  op = 0x65
+  gate = { handle = "global", arg = "inout", max = 8, data = "out", data_max = 64 }
 
 [[contract]]
 name = "rp_raw"
@@ -2774,6 +2846,67 @@ manifest = true
   op = 0x02
   gate = { handle = "minted", arg = "none", max = 0 }
   closes = true
+
+[[contract]]
+# Served by the host's volume provider, a host provider of the graph, never
+# by the runtime: a workload root built entry by entry with the host's
+# permission model, published whole and removed whole.
+name = "host_tree"
+id = 0x2D
+module_provided = true
+manifest = true
+
+  [[contract.op]]
+  name = "BEGIN"
+  op = 0x00
+  admission = true
+  gate = { handle = "mints", arg = "in", max = 255 }
+
+  [[contract.op]]
+  name = "ENTRY"
+  op = 0x01
+  gate = { handle = "minted", arg = "none", max = 0, data = "in", data_max = 8223 }
+
+  [[contract.op]]
+  name = "WRITE"
+  op = 0x02
+  gate = { handle = "minted", arg = "none", max = 0, data = "in", data_max = "any" }
+
+  [[contract.op]]
+  name = "WHITEOUT"
+  op = 0x03
+  gate = { handle = "minted", arg = "none", max = 0, data = "in", data_max = 4096 }
+
+  [[contract.op]]
+  name = "OPAQUE"
+  op = 0x04
+  gate = { handle = "minted", arg = "none", max = 0, data = "in", data_max = 4096 }
+
+  [[contract.op]]
+  name = "LAYER"
+  op = 0x05
+  gate = { handle = "minted", arg = "none", max = 0 }
+
+  [[contract.op]]
+  name = "COMMIT"
+  op = 0x06
+  gate = { handle = "minted", arg = "none", max = 0 }
+
+  [[contract.op]]
+  name = "CLOSE"
+  op = 0x07
+  gate = { handle = "minted", arg = "none", max = 0 }
+  closes = true
+
+  [[contract.op]]
+  name = "REMOVE"
+  op = 0x08
+  gate = { handle = "global", arg = "in", max = 255 }
+
+  [[contract.op]]
+  name = "CAPS"
+  op = 0xFF
+  gate = { handle = "scoped", arg = "out", max = 4 }
 
 [[contract]]
 # Cycle and instruction-cache counters (`contracts::counters`): served by the

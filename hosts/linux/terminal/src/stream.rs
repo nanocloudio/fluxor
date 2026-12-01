@@ -34,9 +34,9 @@ pub fn write_stream(fd: i32, buf: &[u8]) -> bool {
             wait_fd(fd, libc::POLLOUT);
             continue;
         }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => {}
-            Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => wait_fd(fd, libc::POLLOUT),
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock => wait_fd(fd, libc::POLLOUT),
             _ => return false,
         }
     }
@@ -54,9 +54,9 @@ pub fn read_stream(fd: i32, buf: &mut [u8]) -> Option<usize> {
         if r == 0 {
             return None;
         }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EINTR) => {}
-            Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK => wait_fd(fd, libc::POLLIN),
+        match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::Interrupted => {}
+            std::io::ErrorKind::WouldBlock => wait_fd(fd, libc::POLLIN),
             _ => return None,
         }
     }

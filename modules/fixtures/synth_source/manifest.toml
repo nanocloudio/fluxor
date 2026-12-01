@@ -1,6 +1,6 @@
 version = "1.0.0"
 type = "Source"
-hardware_targets = ["rp2350", "bcm2712", "linux"]
+hardware_targets = ["rp2350", "bcm2712", "process"]
 # `stream` serves `stream_select`: the consumer restarts the emit.
 provider_contracts = ["stream_select"]
 

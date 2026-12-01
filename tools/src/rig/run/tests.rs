@@ -24,7 +24,7 @@ const BOARD: &str = r#"
 
 struct Bench {
     _guards: (
-        crate::project::tests::EnvLockGuard,
+        crate::project::test_env::EnvLockGuard,
         std::sync::MutexGuard<'static, ()>,
     ),
     home: crate::rig::test_utils::UniqueTmpDir,
@@ -38,7 +38,7 @@ impl Bench {
     /// Install the three doubles, point `$FLUXOR_BACKEND_PATH` at them and
     /// `$HOME` at a scratch directory.
     fn new(label: &str) -> Self {
-        let env_lock = match crate::project::tests::ENV_LOCK.lock() {
+        let env_lock = match crate::project::test_env::ENV_LOCK.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
@@ -303,6 +303,31 @@ fn a_boot_on_first_open_does_not_unhide_the_old_image() {
         "{:?}",
         outcome.record.reason
     );
+}
+
+/// `--skip-deploy`: no stage is invoked (one that would fail is never
+/// reached), the power step still restarts the board, and the record's
+/// stage says it was skipped.
+#[test]
+fn skip_deploy_runs_the_held_image_and_records_the_stage_skipped() {
+    let bench = Bench::new("skip-deploy");
+    let (plan, profile) = bench.plan("", "fail_stage = true", "");
+    let options = RunOptions {
+        skip_deploy: true,
+        ..RunOptions::default()
+    };
+    let outcome = execute_plan(&plan, &profile, &options).unwrap();
+    assert_eq!(
+        outcome.record.verdict,
+        Verdict::Passed,
+        "{:?}",
+        outcome.record.reason
+    );
+    let log = bench.recorded();
+    assert!(!log.iter().any(|l| l == "stage run"), "{log:?}");
+    assert!(log.iter().any(|l| l == "cycle run"), "{log:?}");
+    let stage = manifest(&outcome.run_dir).reports.stage.unwrap();
+    assert_eq!(stage.outcome, "skipped");
 }
 
 #[test]

@@ -96,8 +96,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -114,7 +117,7 @@ pub unsafe extern "C" fn module_new(
         }
         // A sink with no sample rate cannot schedule a sample.
         if s.sample_rate == 0 {
-            return -22;
+            return abi::answer::INVALID;
         }
         s.lead_target_us = if s.lead_ms > 0 {
             s.lead_ms as u64 * 1000

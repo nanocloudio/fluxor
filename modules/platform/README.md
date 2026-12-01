@@ -1,6 +1,6 @@
 # Platform-layer modules
 
-The modules of the Linux and wasm hosts. Each is code (a `mod.rs` beside
+The modules of the hosts (`<p>/`, one directory per host). Each is code (a `mod.rs` beside
 its manifest, built to a `.fmod`) or a host-provider module: an executable
 the host runs (`hosts/<p>/`), declared by the manifest's `[host_provider]`
 table, whose `manifest.toml` here is the whole declaration.
@@ -39,7 +39,7 @@ from the kernel's state arena, in 64-byte units: `state_bytes_64`. It is
 generated as `STATE_BYTES` beside the name hash. The platform's vtable takes
 exactly that (a compile-time assertion holds it to the instance's real state
 type), and `fluxor build` charges the instance exactly that against the state
-arena, by the arena's carve rule (`contracts/src/state_arena.rs`). A
+arena, by the arena's carve rule (`crates/fluxor-contracts/src/state_arena.rs`). A
 manifest that describes a native module the kernel does not instantiate as a graph
 module (a boot-time provider backend) declares none, and a graph naming it is
 refused at build.

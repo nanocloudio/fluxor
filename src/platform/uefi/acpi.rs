@@ -5,6 +5,8 @@
 // Every length comes from the tables themselves, so every read is bounded and
 // every table is checksummed before anything in it is believed.
 
+use crate::abi::wire::le;
+
 /// Physical memory, as the parser sees it.
 pub trait Memory {
     /// `len` bytes at physical `addr`; `None` where the machine has none.
@@ -113,16 +115,6 @@ impl Machine {
             hw_reduced: false,
         }
     }
-
-    #[allow(
-        dead_code,
-        reason = "the host tests ask for a table by name; the kernel reads the parsed fields"
-    )]
-    pub fn has_table(&self, signature: &[u8; 4]) -> bool {
-        self.tables[..self.table_count]
-            .iter()
-            .any(|t| t == signature)
-    }
 }
 
 const HEADER: usize = 36;
@@ -131,18 +123,6 @@ const RSDP_V2: usize = 36;
 /// A table bigger than this is corrupt, whatever its length field says.
 const MAX_TABLE: usize = 1 << 24;
 
-fn u16_at(b: &[u8], i: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?))
-}
-
-fn u32_at(b: &[u8], i: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?))
-}
-
-fn u64_at(b: &[u8], i: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?))
-}
-
 fn checksum_ok(b: &[u8]) -> bool {
     b.iter().fold(0u8, |sum, x| sum.wrapping_add(*x)) == 0
 }
@@ -150,7 +130,7 @@ fn checksum_ok(b: &[u8]) -> bool {
 /// A table with a plausible length and a good checksum.
 fn table<M: Memory>(mem: &M, addr: u64) -> Option<&[u8]> {
     let header = mem.bytes(addr, HEADER)?;
-    let len = u32_at(header, 4)? as usize;
+    let len = le::u32_at(header, 4)? as usize;
     if !(HEADER..=MAX_TABLE).contains(&len) {
         return None;
     }
@@ -174,14 +154,14 @@ pub fn parse<M: Memory>(mem: &M, rsdp: u64) -> Result<Machine, Error> {
     if !checksum_ok(full) {
         return Err(Error::BadRsdp);
     }
-    let xsdt_addr = u64_at(full, 24).ok_or(Error::BadRsdp)?;
+    let xsdt_addr = le::u64_at(full, 24).ok_or(Error::BadRsdp)?;
     let xsdt = table(mem, xsdt_addr).ok_or(Error::BadXsdt)?;
     if &xsdt[..4] != b"XSDT" {
         return Err(Error::BadXsdt);
     }
     let mut machine = Machine::empty();
     let mut at = HEADER;
-    while let Some(addr) = u64_at(xsdt, at) {
+    while let Some(addr) = le::u64_at(xsdt, at) {
         at += 8;
         match table(mem, addr) {
             Some(body) => read_table(body, &mut machine),
@@ -223,13 +203,13 @@ fn read_madt(b: &[u8], m: &mut Machine) -> Option<()> {
         match kind {
             // GICC: flags bit 0 enabled, bit 3 online capable.
             0x0B if len >= 76 => {
-                let flags = u32_at(e, 12)?;
+                let flags = le::u32_at(e, 12)?;
                 if flags & 0b1001 != 0 {
                     if m.cpu_count < MAX_CPUS {
                         m.cpus[m.cpu_count] = Cpu {
-                            mpidr: u64_at(e, 68)?,
-                            gicc_base: u64_at(e, 32)?,
-                            gicr_base: u64_at(e, 60)?,
+                            mpidr: le::u64_at(e, 68)?,
+                            gicc_base: le::u64_at(e, 32)?,
+                            gicr_base: le::u64_at(e, 60)?,
                         };
                         m.cpu_count += 1;
                     } else {
@@ -239,26 +219,26 @@ fn read_madt(b: &[u8], m: &mut Machine) -> Option<()> {
             }
             // GICD.
             0x0C if len >= 21 => {
-                m.gicd_base = u64_at(e, 8)?;
+                m.gicd_base = le::u64_at(e, 8)?;
                 m.gic_version = e[20];
             }
             // GIC MSI frame (GICv2m).
             0x0D if len >= 16 => {
                 if m.v2m_count == 0 {
-                    m.v2m_base = u64_at(e, 8)?;
+                    m.v2m_base = le::u64_at(e, 8)?;
                 }
                 m.v2m_count += 1;
             }
             // GICR discovery range.
             0x0E if len >= 16 => {
                 if m.gicr_range_base == 0 {
-                    m.gicr_range_base = u64_at(e, 4)?;
+                    m.gicr_range_base = le::u64_at(e, 4)?;
                 }
             }
             // GIC ITS.
             0x0F if len >= 16 => {
                 if m.its_count == 0 {
-                    m.its_base = u64_at(e, 8)?;
+                    m.its_base = le::u64_at(e, 8)?;
                 }
                 m.its_count += 1;
             }
@@ -272,8 +252,8 @@ fn read_madt(b: &[u8], m: &mut Machine) -> Option<()> {
 fn read_gtdt(b: &[u8], m: &mut Machine) -> Option<()> {
     // CntControlBase, reserved, then GSIV and flags pairs: secure EL1,
     // non-secure EL1, virtual.
-    m.timer_phys_gsiv = u32_at(b, HEADER + 20)?;
-    m.timer_virt_gsiv = u32_at(b, HEADER + 28)?;
+    m.timer_phys_gsiv = le::u32_at(b, HEADER + 20)?;
+    m.timer_virt_gsiv = le::u32_at(b, HEADER + 28)?;
     Some(())
 }
 
@@ -281,7 +261,7 @@ fn read_spcr(b: &[u8], m: &mut Machine) -> Option<()> {
     // Interface type and 3 reserved bytes, then the register block as a
     // generic address: space, width, offset and access size, then the address.
     m.console_type = u32::from(*b.get(HEADER)?);
-    m.console_base = u64_at(b, HEADER + 8)?;
+    m.console_base = le::u64_at(b, HEADER + 8)?;
     Some(())
 }
 
@@ -291,25 +271,28 @@ fn read_spcr(b: &[u8], m: &mut Machine) -> Option<()> {
 fn read_iort(b: &[u8], m: &mut Machine) -> Option<()> {
     const ITS_GROUP: u8 = 0;
     const ROOT_COMPLEX: u8 = 2;
-    let count = u32_at(b, HEADER)? as usize;
-    let mut node = u32_at(b, HEADER + 4)? as usize;
+    let count = le::u32_at(b, HEADER)? as usize;
+    let mut node = le::u32_at(b, HEADER + 4)? as usize;
     for _ in 0..count.min(64) {
         let kind = *b.get(node)?;
-        let len = usize::from(u16_at(b, node + 1)?);
+        let len = usize::from(le::u16_at(b, node + 1)?);
         if len == 0 {
             return None;
         }
-        if kind == ROOT_COMPLEX && u32_at(b, node + 28)? == 0 {
-            let maps = u32_at(b, node + 8)? as usize;
-            let first = u32_at(b, node + 12)? as usize;
+        if kind == ROOT_COMPLEX && le::u32_at(b, node + 28)? == 0 {
+            let maps = le::u32_at(b, node + 8)? as usize;
+            let first = le::u32_at(b, node + 12)? as usize;
             for i in 0..maps.min(MAX_RID_MAPS) {
                 let at = node + first + i * 20;
-                let target = u32_at(b, at + 12)? as usize;
+                let target = le::u32_at(b, at + 12)? as usize;
                 if *b.get(target)? != ITS_GROUP || m.rid_map_count == MAX_RID_MAPS {
                     continue;
                 }
-                m.rid_maps[m.rid_map_count] =
-                    (u32_at(b, at)?, u32_at(b, at + 4)?, u32_at(b, at + 8)?);
+                m.rid_maps[m.rid_map_count] = (
+                    le::u32_at(b, at)?,
+                    le::u32_at(b, at + 4)?,
+                    le::u32_at(b, at + 8)?,
+                );
                 m.rid_map_count += 1;
             }
         }
@@ -333,8 +316,8 @@ fn read_mcfg(b: &[u8], m: &mut Machine) -> Option<()> {
     // and last bus, 4 reserved.
     let mut e = HEADER + 8;
     while e + 16 <= b.len() {
-        if u16_at(b, e + 8)? == 0 {
-            m.ecam_base = u64_at(b, e)?;
+        if le::u16_at(b, e + 8)? == 0 {
+            m.ecam_base = le::u64_at(b, e)?;
             m.ecam_bus_start = *b.get(e + 10)?;
             m.ecam_bus_end = *b.get(e + 11)?;
             break;
@@ -345,8 +328,8 @@ fn read_mcfg(b: &[u8], m: &mut Machine) -> Option<()> {
 }
 
 fn read_fadt(b: &[u8], m: &mut Machine) -> Option<()> {
-    m.hw_reduced = u32_at(b, 112)? & (1 << 20) != 0;
-    let arm = u16_at(b, 129)?;
+    m.hw_reduced = le::u32_at(b, 112)? & (1 << 20) != 0;
+    let arm = le::u16_at(b, 129)?;
     m.psci = arm & 1 != 0;
     m.psci_hvc = arm & 2 != 0;
     Some(())

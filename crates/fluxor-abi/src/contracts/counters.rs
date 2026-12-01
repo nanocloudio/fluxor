@@ -35,6 +35,8 @@
 // and anything else reading through the cache. No attribution per module is
 // claimed. The cost of a read is the caller's own to measure and subtract.
 
+use crate::wire::le;
+
 /// Contract id and opcode class.
 pub const CLASS: u16 = super::super::registry::counters::ID;
 
@@ -106,10 +108,6 @@ pub struct Reading {
     pub icache_access: u32,
 }
 
-const fn u32_at(b: &[u8; 16], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
 /// The DESCRIBE record for `d`, or `None` when it is not valid.
 pub const fn encode_describe(d: &Description) -> Option<[u8; DESCRIBE_SIZE]> {
     if !d.is_valid() {
@@ -139,14 +137,14 @@ pub const fn encode_describe(d: &Description) -> Option<[u8; DESCRIBE_SIZE]> {
 /// Read a DESCRIBE record. `None` for a non-zero reserved byte or an answer
 /// `Description::is_valid` refuses.
 pub const fn decode_describe(b: &[u8; DESCRIBE_SIZE]) -> Option<Description> {
-    if b[OFF_DESCRIBE_RESERVED] != 0 || u32_at(b, 8) != 0 || u32_at(b, 12) != 0 {
+    if b[OFF_DESCRIBE_RESERVED] != 0 || le::read_u32(b, 8) != 0 || le::read_u32(b, 12) != 0 {
         return None;
     }
     let d = Description {
         present: b[OFF_PRESENT],
         cycles_clock: b[OFF_CYCLES_CLOCK],
         icache_scope: b[OFF_ICACHE_SCOPE],
-        cycles_hz: u32_at(b, OFF_CYCLES_HZ),
+        cycles_hz: le::read_u32(b, OFF_CYCLES_HZ),
     };
     if d.is_valid() {
         Some(d)
@@ -181,9 +179,9 @@ pub const fn encode_read(r: &Reading) -> Option<[u8; READ_SIZE]> {
 pub const fn decode_read(b: &[u8; READ_SIZE]) -> Option<Reading> {
     let r = Reading {
         present: b[OFF_PRESENT],
-        cycles: u32_at(b, OFF_CYCLES),
-        icache_hit: u32_at(b, OFF_ICACHE_HIT),
-        icache_access: u32_at(b, OFF_ICACHE_ACCESS),
+        cycles: le::read_u32(b, OFF_CYCLES),
+        icache_hit: le::read_u32(b, OFF_ICACHE_HIT),
+        icache_access: le::read_u32(b, OFF_ICACHE_ACCESS),
     };
     if r.present & !PRESENT_KNOWN != 0
         || b[1] != 0

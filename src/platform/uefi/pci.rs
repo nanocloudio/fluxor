@@ -8,7 +8,7 @@
 // which a test may write to without touching the disk it booted from.
 
 use crate::arch::aarch64::mmio;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 const MAX_DEVICES: usize = 32;
 const MAX_BUSES: usize = 16;
@@ -215,32 +215,32 @@ fn resolve(selector: &str) -> Result<usize, i32> {
         let class = match name {
             "nvme" => NVME_CLASS,
             "ethernet" => ETHERNET_CLASS,
-            _ => return Err(errno::EINVAL),
+            _ => return Err(answer::INVALID),
         };
-        let found = nth_of_class(class, 0).ok_or(errno::ENODEV)?;
+        let found = nth_of_class(class, 0).ok_or(answer::NO_DEVICE)?;
         return match nth_of_class(class, 1) {
-            Some(_) => Err(errno::EBUSY),
+            Some(_) => Err(answer::BUSY),
             None => Ok(found),
         };
     }
     if let Some(text) = selector.strip_prefix("@bdf=") {
-        let (bus, dev, func) = parse_bdf(text).ok_or(errno::EINVAL)?;
+        let (bus, dev, func) = parse_bdf(text).ok_or(answer::INVALID)?;
         return devices()
             .iter()
             .position(|d| d.bus == bus && d.dev == dev && d.func == func)
-            .ok_or(errno::ENODEV);
+            .ok_or(answer::NO_DEVICE);
     }
     match selector {
-        "boot_nvme" => nth_of_class(NVME_CLASS, 0).ok_or(errno::ENODEV),
-        "scratch_nvme" => nth_of_class(NVME_CLASS, 1).ok_or(errno::ENODEV),
-        _ => Err(errno::ENODEV),
+        "boot_nvme" => nth_of_class(NVME_CLASS, 0).ok_or(answer::NO_DEVICE),
+        "scratch_nvme" => nth_of_class(NVME_CLASS, 1).ok_or(answer::NO_DEVICE),
+        _ => Err(answer::NO_DEVICE),
     }
 }
 
 /// Bind the device `selector` names; the bound handle.
 pub fn bind(selector: &[u8]) -> i32 {
     let Ok(text) = core::str::from_utf8(selector) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let selector = text.trim_end_matches('\0').trim();
     let index = match resolve(selector) {
@@ -316,19 +316,19 @@ pub fn close(handle: i32) -> i32 {
             bus().devices[index].bound = false;
             0
         }
-        None => errno::EINVAL,
+        None => answer::INVALID,
     }
 }
 
 /// `CFG_READ32`: arg = `[offset u16][0 u16]`, the word written to arg[4..8].
 pub fn cfg_read(handle: i32, arg: &mut [u8]) -> i32 {
     let Some(index) = bound(handle).filter(|_| arg.len() >= 8) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let offset = u16::from_le_bytes([arg[0], arg[1]]) as usize;
     let d = bus().devices[index];
     let Some(addr) = config(bus(), d.bus, d.dev, d.func, offset) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // SAFETY: inside the ECAM window MCFG described, mapped Device.
     let value = unsafe { mmio::read32(addr) };
@@ -339,7 +339,7 @@ pub fn cfg_read(handle: i32, arg: &mut [u8]) -> i32 {
 /// `CFG_WRITE32`: arg = `[offset u16][0 u16][value u32]`.
 pub fn cfg_write(handle: i32, arg: &[u8]) -> i32 {
     let Some(index) = bound(handle).filter(|_| arg.len() >= 8) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let offset = u16::from_le_bytes([arg[0], arg[1]]) as usize;
     let value = u32::from_le_bytes([arg[4], arg[5], arg[6], arg[7]]);
@@ -347,7 +347,7 @@ pub fn cfg_write(handle: i32, arg: &[u8]) -> i32 {
     if write(bus(), d.bus, d.dev, d.func, offset, value) {
         0
     } else {
-        errno::EINVAL
+        answer::INVALID
     }
 }
 
@@ -459,19 +459,19 @@ fn bar_size(index: usize, n: usize) -> Option<u64> {
 /// `BAR_MAP`: in `[bar u8]`, out `[addr u64][len u32]`.
 pub fn bar_map(handle: i32, arg: &mut [u8]) -> i32 {
     let Some(index) = bound(handle).filter(|_| arg.len() >= 12) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let d = bus().devices[index];
     let n = usize::from(arg[0]);
     let Some((address, size)) = bar_address(&d, n).and_then(|a| Some((a, bar_size(index, n)?)))
     else {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     };
     let Ok(len) = u32::try_from(size) else {
-        return errno::ERANGE;
+        return answer::OVERFLOW;
     };
     let Some(address) = reachable(address, size) else {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     };
     arg[0..8].copy_from_slice(&address.to_le_bytes());
     arg[8..12].copy_from_slice(&len.to_le_bytes());
@@ -482,7 +482,7 @@ pub fn bar_map(handle: i32, arg: &mut [u8]) -> i32 {
 /// [dev u8][func u8][0; 21]`.
 pub fn info(handle: i32, arg: &mut [u8]) -> i32 {
     let Some(index) = bound(handle).filter(|_| arg.len() >= 32) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let d = bus().devices[index];
     let out = &mut arg[..32];

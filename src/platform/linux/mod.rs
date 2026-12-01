@@ -5,10 +5,13 @@
 //! of their own behind `host_lane` (`hosts/linux/`), never code in this one.
 //!
 //! Host-only: they use `std`/`libc` and spawn real processes, so the whole tree
-//! is gated on `host-linux`.
+//! is gated on `host-linux`, here rather than in the platform hub, which names
+//! the module and nothing else of it.
+#![cfg(feature = "host-linux")]
 
 /// The command line, the boot sequence and the step loop.
 mod entry;
+mod spawner;
 pub use entry::main;
 /// The HAL table: time, wake, entropy, code protection, provider bring-up.
 mod hal;
@@ -17,6 +20,8 @@ mod hal;
 mod owner_log_tee;
 /// Runtime parameter overrides, file-backed.
 pub mod param_store;
+/// The runtime gives up its host privilege once its spawner is up.
+mod service;
 /// Stop signals and the drain they start.
 mod stop;
 /// The runtime's terminal modes, put back as it ends.
@@ -29,20 +34,16 @@ pub mod flags;
 pub mod chip;
 /// The wall clock the operating system keeps, and whether it is synchronised.
 pub mod clock;
-/// The privilege and system-call surface of a host-process workload:
-/// capability sets, `no_new_privs`, the system-call filter, parent death.
-pub mod confine;
+pub use fluxor_host_lane::confine;
 pub mod descriptors;
-pub mod host_backend;
 /// A host provider process behind ports or contracts, through a host lane.
 pub mod host_lane;
-pub mod host_mount;
+/// The commands the node runs itself, confined.
+pub mod node_command;
 /// Where the kernel's owner facts land for the node agent.
 pub mod owner_facts;
 pub mod owner_log;
 pub mod owner_release;
-/// External processes for externally hosted graph nodes.
-pub mod proc_executor;
 /// What the kernel asks of its host as a process: its zone, freed memory
 /// returned to zero, the host-process backend's index ranges.
 pub mod process;
@@ -51,4 +52,7 @@ pub mod providers;
 pub mod state_cell;
 /// The runtime's own state directory, held exclusively.
 pub mod state_dir;
+/// The node's own file system stops at the volumes: those files are the
+/// volume provider's.
+pub mod volume_paths;
 pub mod workload;

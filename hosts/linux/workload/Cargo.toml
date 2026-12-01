@@ -1,0 +1,32 @@
+[package]
+name              = "fluxor-provider-workload"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Host provider of workloads as host processes on Linux: sandboxes in user namespaces of their own, and sessions joined to them"
+
+# The library holds the realisation (the policy, the plan, the forked
+# children, the sandboxes, the user namespaces, the sessions); the binary
+# serves it through a host lane. The harness drives the binary through
+# `fluxor-host-lane` and pins the rules through the library.
+[lib]
+name = "fluxor_provider_workload"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxor-provider-workload"
+path = "src/main.rs"
+
+[dependencies]
+# The contracts it serves (`workload`, `host_process`) and the ABI surface
+# digest its HELLO states.
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+fluxor-host-lane = { path = "../lane", features = ["log"] }
+# Its argument's and its policy's words, and the link's messages.
+fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
+libc = "0.2.186"
+log = "0.4.29"
+
+[lints]
+workspace = true

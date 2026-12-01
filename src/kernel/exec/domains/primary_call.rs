@@ -14,7 +14,7 @@
 //! steps, at its pass boundary, and inside its own waits for the other cores
 //! to park), serves each posted slot as the caller (its module context,
 //! grants and realm) and marks it done. A caller whose module slot was freed
-//! or reused while it waited is answered `ESRCH` without running.
+//! or reused while it waited is answered `NO_SUBJECT` without running.
 //!
 //! While its call is served the caller counts as parked for a structural
 //! quiesce: a served op that changes the graph (an add, a removal) parks
@@ -32,7 +32,7 @@ use core::cell::UnsafeCell;
 
 use super::quiesce::MAX_CORES;
 
-use crate::kernel::sys::errno::ESRCH;
+use crate::kernel::sys::answer::NO_SUBJECT;
 
 const FREE: u32 = 0;
 const POSTED: u32 = 1;
@@ -149,6 +149,14 @@ impl PrimaryCalls {
             .is_some_and(|s| matches!(s.state.load(Ordering::Acquire), POSTED | SERVING))
     }
 
+    /// Where core `core`'s call is: 0 free, 1 posted, 2 being served, 3
+    /// answered and not yet collected by its core.
+    pub fn state(&self, core: usize) -> u32 {
+        self.slots
+            .get(core)
+            .map_or(FREE, |s| s.state.load(Ordering::Acquire))
+    }
+
     /// Whether any core has a call posted.
     #[inline]
     pub fn any_posted(&self) -> bool {
@@ -193,7 +201,7 @@ impl PrimaryCalls {
                     away(core, false);
                     rc
                 }
-                _ => ESRCH,
+                _ => NO_SUBJECT,
             };
             slot.rc.store(rc, Ordering::Relaxed);
             slot.state.store(DONE, Ordering::Release);

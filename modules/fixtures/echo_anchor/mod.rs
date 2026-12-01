@@ -4,7 +4,7 @@
 //! described in `docs/architecture/protocol_surfaces.md`. This module
 //! plays the **transport anchor** role: it owns the client-visible TCP
 //! attachment (bound listener + accepted client conn over the stream
-//! surface, net_proto, against the IP module or linux_net), and forwards
+//! surface, net_proto, against the IP module or the host net provider), and forwards
 //! cleartext bytes over a channel to a session worker.
 //!
 //! The worker in turn owns the session state (trivial here: uppercase
@@ -13,8 +13,8 @@
 //!
 //! Channel topology:
 //!
-//!   linux_net.net_out  →  anchor.net_in    (net_proto events)
-//!   anchor.net_out      →  linux_net.net_in (net_proto commands)
+//!   <net>.net_out      →  anchor.net_in     (net_proto events)
+//!   anchor.net_out     →  <net>.net_in      (net_proto commands)
 //!   anchor.ctrl_out    →  worker.ctrl_in    (session-control)
 //!   worker.ctrl_out    →  anchor.ctrl_in    (session-control replies)
 //!   anchor.data_out    →  worker.data_in    (client bytes → worker)
@@ -75,14 +75,6 @@
 //! and `crates/fluxor-abi/src/contracts/net/net_proto.rs` for the stream surface.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -363,19 +355,19 @@ unsafe fn mon_emit(s: &mut AnchorState, event: u8, reason: &[u8], status: &[u8])
     let mon_ptr = s.mon_buf.as_mut_ptr();
     let session_ptr = s.session_id.as_ptr();
     let anchor_ptr = ANCHOR_ID.as_ptr();
-    let _ = dev_mon_session(
-        &*sys_ptr,
-        s.self_idx,
+    let session = MonSession {
+        self_idx: s.self_idx,
+        session_id: session_ptr,
+        epoch: s.session_epoch,
+    };
+    let ev = MonSessionEvent {
         event,
-        session_ptr,
-        s.session_epoch,
-        anchor_ptr,
-        core::ptr::null(), // worker_id unknown to anchor
+        anchor_id: anchor_ptr,
+        worker_id: core::ptr::null(), // worker_id unknown to anchor
         reason,
         status,
-        mon_ptr,
-        MON_BUF_SIZE,
-    );
+    };
+    let _ = dev_mon_session(&*sys_ptr, &session, &ev, mon_ptr, MON_BUF_SIZE);
 }
 
 // ============================================================================
@@ -1197,13 +1189,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<AnchorState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut AnchorState);
@@ -1244,11 +1236,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut AnchorState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         match s.phase {

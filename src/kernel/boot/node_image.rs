@@ -59,12 +59,26 @@ pub fn own_abi_pin() -> [u8; 32] {
 /// shape, then pin, then (under the kernel image's signing root) signature and
 /// payload digest. Answers the header, whose regions lie inside `image`.
 pub fn admit(image: &[u8], own_pin: &[u8; 32]) -> Result<Header, Refusal> {
+    admit_under(
+        image,
+        own_pin,
+        crate::kernel::security::root::signing_root().as_ref(),
+    )
+}
+
+/// [`admit`] under signing root `root`, given rather than asked of the
+/// running kernel's HAL: what a host's spawner checks before any kernel is
+/// booted in its process.
+pub fn admit_under(
+    image: &[u8],
+    own_pin: &[u8; 32],
+    root: Option<&[u8; 32]>,
+) -> Result<Header, Refusal> {
     let header = Header::decode(image, image.len() as u64).map_err(Refusal::Malformed)?;
     if header.abi_pin != *own_pin {
         return Err(Refusal::Pin);
     }
-    let root = crate::kernel::security::root::signing_root();
-    image_signature::admits(image, root.as_ref()).map_err(Refusal::Signature)?;
+    image_signature::admits(image, root).map_err(Refusal::Signature)?;
     if root.is_none() {
         return Ok(header);
     }

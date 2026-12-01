@@ -48,7 +48,7 @@
 //!   nor move an existing one.
 //! - **One transmit frame per datagram.** There is no transmit-side
 //!   fragmentation, so a UDP payload whose packet would pass the link MTU
-//!   (1500 bytes, either family) is refused with `EMSGSIZE` rather than
+//!   (1500 bytes, either family) is refused with `MESSAGE_TOO_LONG` rather than
 //!   truncated or sent oversize.
 //!
 //! # Config Parameters
@@ -69,7 +69,7 @@
 //! A consumer dials with `CMD_CONNECT_TO` (`net_proto`), which carries an
 //! address family: an IPv4 literal is dialled at once, an IPv6 literal is
 //! dialled from an IPv6 address of the dialler's own (`lane_source`,
-//! `v6t.rs`; `ENETUNREACH` with none, with the peer table full of live
+//! `v6t.rs`; `UNREACHABLE` with none, with the peer table full of live
 //! peers, or on a build without IPv6 transports), and a name is resolved by
 //! the stub resolver this module owns before the SYN goes out. The resolver
 //! sends one A query per name from an ephemeral port it holds for its
@@ -79,7 +79,7 @@
 //! entries and `dns_pending` queries, so no lane joins or reads another's —
 //! and a repeated dial pays no round trip. Names
 //! are held whole up to the protocol's 253 bytes. A query unanswered after 3 s is sent once more with a fresh id,
-//! then the dial fails `ENOENT` on its requester tag, as does a negative
+//! then the dial fails `NOT_FOUND` on its requester tag, as does a negative
 //! answer or a dial with no resolver known. `CMD_DG_SEND_TO` takes the same
 //! `AF_NAME`: a cached name sends at once; a name not in hand starts the
 //! lookup and drops that datagram, which a datagram sender retransmits.
@@ -93,23 +93,12 @@
 //! asks the consumer over `stream_retx`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unsafe_code,
-    reason = "PIC module: ABI shim, zero-copy packet buffers, and MMIO-adjacent operations"
-)]
 // PIC library code must not panic; surface errors through the ABI.
 #![deny(clippy::unwrap_used)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
+use abi::kernel_abi::answer;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 
@@ -118,48 +107,25 @@ use fluxor_abi::contracts::net::dns_wire;
 
 use fluxor_rt::*;
 // SHA-256 and the chunked-handoff core, for transport-continuity records.
+use fluxor_abi::wire::crc32;
 pub use fluxor_sdk::cores::session_handoff::*;
 pub use fluxor_sdk::crypto::sha256::*;
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod arp;
 /// The connection table's storage: inline first block, elastic growth.
 mod conn_arena;
 /// TCP transport continuity: checkpoint codec, mirror stream, cut-over.
 pub mod continuity;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod dhcp;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod eth;
 /// The datagram flow table: egress-port liveness, verdicts, pins.
 mod flows;
 /// Held addresses realized from `net.route` HOLD.
 mod held;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod icmp;
 mod index;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod ipv4;
 /// IPv6 at the decision seam: header, checksum, address text, ND answers.
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod ipv6;
 /// The `net.policy` store, and the tables this instance enforces.
 mod policy;
@@ -171,15 +137,7 @@ mod route;
 mod send_pool;
 /// Service translation (`net.policy` DNAT, `scope = local`).
 mod service;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod tcp;
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod udp;
 /// IPv6 TCP: the TCP machine reached over IPv6 through stand-in addresses.
 mod v6t;
@@ -224,7 +182,7 @@ const LINK_MTU: usize = 1500;
 const _: () = assert!(eth::ETH_HEADER_LEN + LINK_MTU <= MAX_TX_FRAME_PAYLOAD);
 
 /// Largest UDP payload one IPv4 packet carries on the link. A datagram past
-/// it is refused before any copy (`EMSGSIZE`), never truncated or sent
+/// it is refused before any copy (`MESSAGE_TOO_LONG`), never truncated or sent
 /// oversize.
 const MAX_UDP_TX_PAYLOAD: usize = LINK_MTU - ipv4::IPV4_HEADER_LEN - udp::UDP_HEADER_LEN;
 
@@ -238,10 +196,11 @@ const MAX_TCP_TX_PAYLOAD: usize =
 /// in place from the request, so the request bounds the reply).
 const MAX_ICMP_TX_LEN: usize = MAX_TX_FRAME_PAYLOAD - eth::ETH_HEADER_LEN - ipv4::IPV4_HEADER_LEN;
 
-/// Errno values surfaced to consumers through `MSG_ERROR` / `MSG_DG_ERROR`.
-/// Linux numbering, negated on the wire like the rest of the net surface.
-const E_MSGSIZE: i8 = -90;
-const E_NETUNREACH: i8 = -101;
+/// A free slot's index as the conn tables carry it, or this when none is.
+const NO_SLOT: i32 = -1;
+
+/// A lane's event channel when the lane is absent or gone.
+const NO_CHANNEL: i32 = -1;
 
 /// CMD_SEND stash capacity: the largest command `net_in` accepts
 /// (`NET_IN_ACCEPTS_RECORD`, the port's `accepts_record`, is this plus the
@@ -692,7 +651,7 @@ pub struct LocalAddr {
     pub _fence_pad: u8,
     /// The `net.route` segment the address joined (`ADDR_ADD`'s trailer;
     /// 0: none). A segment an address joined is not removed or re-shaped
-    /// under it (`EBUSY` on the SEGMENTS replace).
+    /// under it (`BUSY` on the SEGMENTS replace).
     pub segment: u16,
     pub fence_deadline_ms: u32,
     /// The generation of the owner `owner_tag` names (0 for the node): an
@@ -818,11 +777,11 @@ const NOTIFY_ERROR_REFUSED: u8 = 2;
 /// Successful outbound connect whose `MSG_CONNECTED` couldn't be delivered yet
 /// — retried so a waiter always learns it connected (conn stays Established).
 const NOTIFY_CONNECTED: u8 = 3;
-/// Connect timeout (`ETIMEDOUT`) whose `MSG_ERROR` couldn't be delivered yet —
+/// Connect timeout (`TIMED_OUT`) whose `MSG_ERROR` couldn't be delivered yet —
 /// retried, then the slot frees (conn is `Closed`).
 const NOTIFY_ERROR_TIMEOUT: u8 = 4;
 /// A connect whose local address was removed before it completed
-/// (`ENETUNREACH`); retried, then the slot frees (conn is `Closed`).
+/// (`UNREACHABLE`); retried, then the slot frees (conn is `Closed`).
 const NOTIFY_ERROR_UNREACH: u8 = 5;
 /// The peer's FIN whose `MSG_CLOSED` (`CLOSED_PEER_FIN`) couldn't be
 /// delivered yet — retried; the connection stays open for the consumer to
@@ -1406,19 +1365,19 @@ pub struct IpDrops {
     /// the one that last set `snd_wnd` (`SND.WL1`/`SND.WL2`).
     pub tcp_stale_window: u32,
     /// Datagram binds refused because the local identity is already held by
-    /// another endpoint (`EADDRINUSE`).
+    /// another endpoint (`ADDRESS_IN_USE`).
     pub dg_bind_conflict: u32,
     /// Datagram commands refused because the named endpoint slot is not a
     /// live endpoint of the requesting consumer.
     pub dg_ep_unowned: u32,
     /// Datagram commands refused because the owner tag presented does not
-    /// match the tag recorded when the endpoint was bound (`EPERM`). This is
+    /// match the tag recorded when the endpoint was bound (`DENIED`). This is
     /// the cross-consumer axis: a live slot reached by a consumer that does
     /// not own it.
     pub dg_ep_perm: u32,
     /// Name lookups that ended without an address: a negative answer, a
     /// timeout after the retry, or no resolver to ask. A dial counted here
-    /// was answered `ENOENT`; a named datagram send was dropped.
+    /// was answered `NOT_FOUND`; a named datagram send was dropped.
     pub dns_unresolved: u32,
     /// Datagrams delivered between endpoints of this node without touching
     /// the wire (the same-node path).
@@ -2164,7 +2123,7 @@ mod params_def {
         4, dhcp_compat, u8, 0, enum { strict=0, bootp_and_direct_ack=1 }
             => |s, d, len| { s.dhcp_compat = p_u8(d, len, 0, 1); };
         // Seconds an Established connection may carry no payload in either
-        // direction before this module closes it (FIN, then ETIMEDOUT to the
+        // direction before this module closes it (FIN, then TIMED_OUT to the
         // consumer). 0 disables the backstop entirely.
         // A transport-level backstop under the consumer's own lifetime
         // policy: the consumer knows what "idle" means for its protocol, but
@@ -2235,7 +2194,7 @@ mod params_def {
         12, lanes, u8, LANES_DEFAULT
             => |s, d, len| { s.lane_cap = p_u8(d, len, 0, LANES_DEFAULT); };
         // Datagram endpoints one lane may hold at once; a bind past it is
-        // refused EMFILE. The endpoint id is a u8, so all lanes together
+        // refused TOO_MANY_OPEN. The endpoint id is a u8, so all lanes together
         // share 256.
         13, lane_endpoints, u8, LANE_ENDPOINTS_DEFAULT
             => |s, d, len| { s.lane_endpoints = p_u8(d, len, 0, LANE_ENDPOINTS_DEFAULT); };
@@ -2285,7 +2244,7 @@ mod params_def {
             => |s, d, len| { s.policy_bytes = p_u16(d, len, 0, policy::BYTES_DEFAULT); };
         // net.policy tables this instance stores for the node (each of
         // `policy_bytes`): one per controller. 0 stores none: every REPLACE
-        // is refused ENOSPC.
+        // is refused NO_SPACE.
         35, policy_store, u8, policy::STORE_DEFAULT
             => |s, d, len| { s.pol_store_n = p_u8(d, len, 0, policy::STORE_DEFAULT); };
         // Decision seam: MIRROR copies per second (a token bucket that
@@ -2350,10 +2309,6 @@ unsafe fn log_info(s: &IpState, msg: &[u8]) {
     dev_log(sys, 3, msg.as_ptr(), msg.len());
 }
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 unsafe fn log_error(s: &IpState, msg: &[u8]) {
     let sys = &*s.syscalls;
     dev_log(sys, 1, msg.as_ptr(), msg.len());
@@ -2794,7 +2749,7 @@ fn slot_is_owned(s: &IpState, slot: u16) -> bool {
 /// either family. The bind serves every address the owner holds
 /// (`bind_serves`), so the anchor only names the bind. `None` = the owner has
 /// no configured address on this host, so a bind stamped with it is refused
-/// (the metal analogue of the Linux lease-owner gate). Owner 0 (host) is
+/// (the metal analogue of a process host's lease-owner gate). Owner 0 (host) is
 /// never resolved here — it binds the wildcard slot.
 #[inline]
 fn slot_for_owner(s: &IpState, owner_tag: u16) -> Option<u16> {
@@ -2972,16 +2927,16 @@ unsafe fn addr_evt_refused(s: &mut IpState, addr16: &[u8; 16], op: u8, reason: u
 }
 
 /// Mint an emission token: CSPRNG bytes mixed with the boot incarnation,
-/// so it is fresh per install and unmatchable across boots. `Err(EAGAIN)`
+/// so it is fresh per install and unmatchable across boots. `Err(RETRY)`
 /// while either source is still being seeded (the install waits); any other
 /// error when a source failed (the install fails closed).
 unsafe fn mint_token(s: &IpState) -> Result<[u8; 16], i32> {
-    const EAGAIN: i32 = abi::kernel_abi::errno::EAGAIN;
+    const RETRY: i32 = abi::kernel_abi::answer::RETRY;
     let sys = &*s.syscalls;
     let mut t = [0u8; 16];
     let rc = dev_csprng_fill(sys, t.as_mut_ptr(), 16);
-    if rc == EAGAIN {
-        return Err(EAGAIN);
+    if rc == RETRY {
+        return Err(RETRY);
     }
     if rc < 0 {
         log_info(s, b"[ip] token: no entropy");
@@ -2997,8 +2952,8 @@ unsafe fn mint_token(s: &IpState) -> Result<[u8; 16], i32> {
             core::ptr::null_mut(),
             0,
         );
-        if rc == EAGAIN {
-            return Err(EAGAIN);
+        if rc == RETRY {
+            return Err(RETRY);
         }
         let mut line = *b"[ip] token: no boot incarnation rc=-000";
         let e = rc.unsigned_abs();
@@ -3006,7 +2961,7 @@ unsafe fn mint_token(s: &IpState) -> Result<[u8; 16], i32> {
         line[37] = b'0' + ((e / 10) % 10) as u8;
         line[38] = b'0' + (e % 10) as u8;
         log_info(s, &line);
-        return Err(abi::kernel_abi::errno::ERROR);
+        return Err(abi::kernel_abi::answer::FAILED);
     };
     let mut i = 0;
     while i < 16 {
@@ -3014,7 +2969,7 @@ unsafe fn mint_token(s: &IpState) -> Result<[u8; 16], i32> {
         i += 1;
     }
     if t == [0u8; 16] {
-        return Err(abi::kernel_abi::errno::ERROR);
+        return Err(abi::kernel_abi::answer::FAILED);
     }
     Ok(t)
 }
@@ -3260,7 +3215,7 @@ unsafe fn driver_tx_drained(s: &mut IpState) -> DrainAnswer {
     );
     if rc == 0 {
         DrainAnswer::Drained(u64::from(u32::from_le_bytes(arg)))
-    } else if rc == abi::kernel_abi::errno::EAGAIN {
+    } else if rc == abi::kernel_abi::answer::RETRY {
         DrainAnswer::Draining
     } else {
         DrainAnswer::Unsupported
@@ -3352,7 +3307,7 @@ unsafe fn ip_net_write_frame(
     let total = NET_FRAME_HDR + payload_len;
     let written = (sys.channel_write)(chan, scratch, total);
     if written < total as i32 {
-        -1
+        answer::FAILED
     } else {
         0
     }
@@ -3364,12 +3319,12 @@ unsafe fn ip_net_write_frame(
 /// `delivered_bytes` advancement and the outbound ACK on the return:
 /// ACKing data the consumer never received makes the peer think it
 /// landed and stop retransmitting, permanently losing payload.
-/// The event channel of lane `lane`, -1 for no lane or one that is gone.
+/// The event channel of lane `lane`, `NO_CHANNEL` for no lane or one that is gone.
 #[inline(always)]
 unsafe fn lane_evt(s: &IpState, lane: u8) -> i32 {
     match lane_at(s, lane) {
         Some(l) if l.active != 0 => l.evt,
-        _ => -1,
+        _ => NO_CHANNEL,
     }
 }
 
@@ -3789,17 +3744,14 @@ unsafe fn emit_conn_span(s: &mut IpState, idx: usize) {
         parent_id: [0u8; 8], // ip is the ingress → root span (no parent)
         flags: sampled_flags,
     };
-    dev_telemetry_span(
-        sys,
-        -1,
-        me as u16,
-        0, // name_id 0 = tcp.connection
-        abi::contracts::telemetry::SPAN_SERVER,
-        abi::contracts::telemetry::STATUS_OK,
-        &ctx,
-        start,
-        end,
-    );
+    let span = abi::contracts::telemetry::Span {
+        name_id: 0, // tcp.connection
+        kind: abi::contracts::telemetry::SPAN_SERVER,
+        status: abi::contracts::telemetry::STATUS_OK,
+        start_micros: start,
+        end_micros: end,
+    };
+    dev_telemetry_span(sys, -1, me as u16, &span, &ctx);
 }
 
 /// MSG_BOUND payload: `[conn_id][local_port][flags_granted]`. Consumers
@@ -3927,37 +3879,37 @@ unsafe fn net_send_connected_only(s: &mut IpState, conn_id: u16) -> bool {
 /// or queued; callers latching `pending_close_notify` on connect /
 /// accept failure use the bool to know whether the latch is needed.
 #[inline(always)]
-unsafe fn net_send_error(s: &mut IpState, conn_id: u16, errno: i8, tag: RequesterTag) -> bool {
+unsafe fn net_send_error(s: &mut IpState, conn_id: u16, answer: i8, tag: RequesterTag) -> bool {
     let lane = out_lane_conn(s, conn_id as usize);
-    net_send_error_to(s, lane, conn_id, errno, tag)
+    net_send_error_to(s, lane, conn_id, answer, tag)
 }
 
 /// An error answering the command being served, naming no endpoint
 /// (`conn_id` 0): a refused bind or dial. It goes to the lane that sent the
 /// command.
-unsafe fn net_send_reply_error(s: &mut IpState, errno: i8, tag: RequesterTag) -> bool {
+unsafe fn net_send_reply_error(s: &mut IpState, answer: i8, tag: RequesterTag) -> bool {
     let lane = s.cur_lane;
-    net_send_error_to(s, lane, 0, errno, tag)
+    net_send_error_to(s, lane, 0, answer, tag)
 }
 
 /// An error about the node itself, naming no endpoint: the node's own
 /// consumer hears it, no workload lane does.
-unsafe fn net_send_node_error(s: &mut IpState, errno: i8) -> bool {
-    net_send_error_to(s, 0, 0, errno, REQUESTER_TAG_NONE)
+unsafe fn net_send_node_error(s: &mut IpState, answer: i8) -> bool {
+    net_send_error_to(s, 0, 0, answer, REQUESTER_TAG_NONE)
 }
 
 unsafe fn net_send_error_to(
     s: &mut IpState,
     lane: u8,
     conn_id: u16,
-    errno: i8,
+    answer: i8,
     tag: RequesterTag,
 ) -> bool {
-    // `[conn_id][errno][requester_tag]`. The tag echoes the failing dial's
+    // `[conn_id][answer][requester_tag]`. The tag echoes the failing dial's
     // tag so a consumer sharing a fanned net_out attributes a connect
     // failure to the right requester (it has no conn_id yet). Errors not
     // tied to an outbound connect carry tag 0.
-    let p = abi::contracts::net::net_proto::error(conn_id, errno, tag);
+    let p = abi::contracts::net::net_proto::error(conn_id, answer, tag);
     let mut frame = [0u8; NET_OUT_FRAME_MAX];
     let len = ctl_frame(&mut frame, NET_MSG_ERROR, &p);
     net_send_or_queue_lane(s, lane, &frame[..len])
@@ -4053,18 +4005,15 @@ unsafe fn report_ack(s: &mut IpState, idx: usize, queue: bool) {
 // addresses are wire-order big-endian; ports are little-endian (matching
 // the contract spec).
 
-/// MSG_DG_BOUND payload: `[ep_id:1][local_port:2 LE]`.
+/// A `MSG_DG_BOUND` (`datagram::bound`): endpoint `ep_id` on `local_port`,
+/// echoing the bind's `tag`.
 #[inline(always)]
-unsafe fn dg_send_bound(s: &mut IpState, ep_id: u8, local_port: u16) {
-    let mut frame = [0u8; 6];
-    use core::ptr::write_volatile as wv;
-    wv(frame.as_mut_ptr(), DG_MSG_BOUND);
-    wv(frame.as_mut_ptr().add(1), 3u8);
-    wv(frame.as_mut_ptr().add(2), 0u8);
-    wv(frame.as_mut_ptr().add(3), ep_id);
-    let pb = local_port.to_le_bytes();
-    wv(frame.as_mut_ptr().add(4), pb[0]);
-    wv(frame.as_mut_ptr().add(5), pb[1]);
+unsafe fn dg_send_bound(s: &mut IpState, ep_id: u8, local_port: u16, tag: u16) {
+    use abi::contracts::net::datagram as dg;
+    let [e, p0, p1, t0, t1] = dg::bound(ep_id, local_port, tag);
+    let len = (dg::BOUND_LEN as u16).to_le_bytes();
+    let frame: [u8; dg::FRAME_HDR + dg::BOUND_LEN] =
+        [DG_MSG_BOUND, len[0], len[1], e, p0, p1, t0, t1];
     net_send_or_queue(s, &frame);
 }
 
@@ -4160,19 +4109,33 @@ unsafe fn dg_send_closed(s: &mut IpState, ep_id: u8) {
     net_send_or_queue(s, &frame);
 }
 
-/// MSG_DG_ERROR payload: `[ep_id:1][errno:i8]`.
+/// A `MSG_DG_ERROR` (`datagram::error`) for endpoint `ep_id`, carrying the
+/// negative Fluxor answer `answer`, untagged: an established endpoint's
+/// error. A datagram error answers the command being served — a refused
+/// bind or send — so it goes to the lane that sent it.
 #[inline(always)]
-/// A datagram error answers the command being served — a refused bind or
-/// send — so it goes to the lane that sent it.
-unsafe fn dg_send_error(s: &mut IpState, ep_id: u8, errno: i8) {
+unsafe fn dg_send_error(s: &mut IpState, ep_id: u8, answer: i8) {
+    dg_send_error_tagged(
+        s,
+        ep_id,
+        answer,
+        abi::contracts::net::datagram::REQUESTER_TAG_NONE,
+    );
+}
+
+/// A refused `CMD_DG_BIND`: no endpoint, on the bind's `tag`.
+#[inline(always)]
+unsafe fn dg_refuse_bind(s: &mut IpState, answer: i8, tag: u16) {
+    dg_send_error_tagged(s, abi::contracts::net::datagram::NO_ENDPOINT, answer, tag);
+}
+
+#[inline(always)]
+unsafe fn dg_send_error_tagged(s: &mut IpState, ep_id: u8, answer: i8, tag: u16) {
+    use abi::contracts::net::datagram as dg;
     let lane = s.cur_lane;
-    let mut frame = [0u8; 5];
-    use core::ptr::write_volatile as wv;
-    wv(frame.as_mut_ptr(), DG_MSG_ERROR);
-    wv(frame.as_mut_ptr().add(1), 2u8);
-    wv(frame.as_mut_ptr().add(2), 0u8);
-    wv(frame.as_mut_ptr().add(3), ep_id);
-    wv(frame.as_mut_ptr().add(4), errno as u8);
+    let [e, a, t0, t1] = dg::error(ep_id, answer, tag);
+    let len = (dg::ERROR_LEN as u16).to_le_bytes();
+    let frame: [u8; dg::FRAME_HDR + dg::ERROR_LEN] = [DG_MSG_ERROR, len[0], len[1], e, a, t0, t1];
     net_send_or_queue_lane(s, lane, &frame);
 }
 
@@ -4553,9 +4516,9 @@ unsafe fn ensure_isn_secret(s: &mut IpState) -> bool {
     let rc = dev_csprng_fill(sys, s.isn_secret.as_mut_ptr(), 16);
     if rc < 0 {
         s.drops.entropy_unavailable = s.drops.entropy_unavailable.wrapping_add(1);
-        // `EAGAIN` is the pool still being seeded: a wait, not a failure,
+        // `RETRY` is the pool still being seeded: a wait, not a failure,
         // so it is neither logged nor latched.
-        if rc != abi::kernel_abi::errno::EAGAIN && !s.entropy_warned {
+        if rc != abi::kernel_abi::answer::RETRY && !s.entropy_warned {
             s.entropy_warned = true;
             log_error(s, b"[ip] no entropy: tcp opens refused");
         }
@@ -4844,10 +4807,10 @@ pub unsafe extern "C" fn module_new(
     // zero-initialised by `alloc_state()`.
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return answer::INVALID;
         }
         if state_size < core::mem::size_of::<IpState>() {
-            return -2;
+            return answer::NO_MEMORY;
         }
 
         // State memory is already zeroed by kernel's alloc_state()
@@ -5050,17 +5013,17 @@ pub unsafe extern "C" fn module_new(
             params_def::parse_tlv(s, params, params_len);
         }
         if !size_declared_tables(s) {
-            return -12; // ENOMEM
+            return answer::NO_MEMORY;
         }
         if !route::size_tables(s) {
             refuse_capacity(s, b"the route tables (max_segments, max_peers, max_held)");
-            return -12;
+            return answer::NO_MEMORY;
         }
         if !flows::size(s) {
-            return -12;
+            return answer::NO_MEMORY;
         }
         if !policy::size(s) || !service::size(s) {
-            return -12;
+            return answer::NO_MEMORY;
         }
         // The IPv6 addresses this stack terminates: `ip6`'s, and the seam's
         // (a director may deliver a packet for one LOCAL). Host-owned and
@@ -5095,27 +5058,27 @@ pub unsafe extern "C" fn module_new(
         if s.pkt_decision != PKT_DECISION_OFF && !seam_wired {
             let msg = b"[ip] refusing to construct: packet_decision=pre_transport needs packet_in and packet_out wired";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return -1;
+            return answer::INVALID;
         }
         if s.pkt_decision == PKT_DECISION_OFF && (s.pkt_in_chan >= 0 || s.pkt_out_chan >= 0) {
             let msg = b"[ip] refusing to construct: packet ports wired but packet_decision=off";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return -1;
+            return answer::INVALID;
         }
         if s.seam_v6_bad != 0 {
             let msg = b"[ip] refusing to construct: seam_v6 names something other than up to four IPv6 unicast addresses";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return -1;
+            return answer::INVALID;
         }
         if s.ip6_bad != 0 || (!v6t::V6T && (s.ip6_param_count != 0 || s.v6_gateway_set)) {
             let msg = b"[ip] refusing to construct: ip6/gateway6 name something other than IPv6 unicast addresses (ip6 at most four, each installed), or this build carries no IPv6 transports";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return -1;
+            return answer::INVALID;
         }
         if s.seam_v6_count != 0 && s.pkt_decision == PKT_DECISION_OFF {
             let msg = b"[ip] refusing to construct: seam_v6 needs packet_decision=pre_transport";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return -1;
+            return answer::INVALID;
         }
 
         log_info(s, b"[ip] module loaded");
@@ -5209,15 +5172,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             i += 1;
         }
         // Format MAC as hex
-        let hex = b"0123456789abcdef";
         let bp = buf.as_mut_ptr();
-        let hp = hex.as_ptr();
         let mut p = prefix.len();
         let mut m = 0usize;
         while m < 6 && p + 2 < 40 {
             let byte = *s.mac_addr.as_ptr().add(m);
-            *bp.add(p) = *hp.add((byte >> 4) as usize);
-            *bp.add(p + 1) = *hp.add((byte & 0x0F) as usize);
+            *bp.add(p) = hex::digit(byte >> 4);
+            *bp.add(p + 1) = hex::digit(byte & 0x0F);
             p += 2;
             if m < 5 && p < 40 {
                 *bp.add(p) = b':';
@@ -5772,7 +5733,7 @@ unsafe fn process_arp(s: &mut IpState, data: *const u8, len: usize) {
         if s.mac_valid {
             send_gratuitous_arp(s, sender_ip);
         }
-        net_send_node_error(s, -1);
+        net_send_node_error(s, answer::FAILED as i8);
         return;
     }
 
@@ -6397,23 +6358,13 @@ unsafe fn reject_held(s: &mut IpState, slot: usize, response: u8) {
             if tcp_hdr.flags & tcp::RST != 0 {
                 return;
             }
-            let (seq, ack, flags) = if (tcp_hdr.flags & tcp::ACK) != 0 {
-                (tcp_hdr.ack_num, 0u32, tcp::RST)
-            } else {
-                let ack = tcp_hdr
-                    .seq_num
-                    .wrapping_add(tcp::seg_len(tcp_hdr.flags, tcp_hdr.payload_len));
-                (0u32, ack, tcp::RST | tcp::ACK)
-            };
             let src_mac = eth::src_mac(s.rx_frame.as_ptr());
             send_tcp_rst_to(
                 s,
                 ip_hdr.src_ip,
                 tcp_hdr.src_port,
                 tcp_hdr.dst_port,
-                seq,
-                ack,
-                flags,
+                TcpRst::answering(&tcp_hdr),
                 reply_src,
                 &src_mac,
             );
@@ -7652,7 +7603,7 @@ unsafe fn process_tcp_segment(
                     }
                     let accept_idx: i32 = match alloc_free_slot(s) {
                         Some(i) => i as i32,
-                        None => -1,
+                        None => NO_SLOT,
                     };
                     if accept_idx < 0 {
                         // No free slot — drop the SYN silently and let
@@ -8421,21 +8372,6 @@ unsafe fn send_tcp_rst(
         return;
     }
 
-    // RFC 9293 §3.10.7.1. Without an ACK to mirror, the RST must acknowledge
-    // the whole of the offending segment's sequence space — its payload plus
-    // one for each of SYN and FIN. A closed-port RST answering a bare SYN
-    // with `SEG.SEQ` alone is one short, and the peer discards it as
-    // out-of-window, so the connect hangs to its own timeout instead of
-    // failing immediately.
-    let (seq, ack, flags) = if (hdr.flags & tcp::ACK) != 0 {
-        (hdr.ack_num, 0u32, tcp::RST)
-    } else {
-        let ack = hdr
-            .seq_num
-            .wrapping_add(tcp::seg_len(hdr.flags, hdr.payload_len));
-        (0u32, ack, tcp::RST | tcp::ACK)
-    };
-
     // Resolve MAC
     let dst_mac = resolve_mac(s, remote_ip, local_src);
     let dst_mac = match dst_mac {
@@ -8447,32 +8383,59 @@ unsafe fn send_tcp_rst(
         remote_ip,
         remote_port,
         local_port,
-        seq,
-        ack,
-        flags,
+        TcpRst::answering(hdr),
         local_src,
         &dst_mac,
     );
 }
 
+/// The sequence, acknowledgement and flags of an RST.
+#[derive(Clone, Copy)]
+struct TcpRst {
+    seq: u32,
+    ack: u32,
+    flags: u8,
+}
+
+impl TcpRst {
+    /// The RST that answers segment `hdr` (RFC 9293 §3.10.7.1). Without an
+    /// ACK to mirror, the RST must acknowledge the whole of the offending
+    /// segment's sequence space — its payload plus one for each of SYN and
+    /// FIN. A closed-port RST answering a bare SYN with `SEG.SEQ` alone is
+    /// one short, and the peer discards it as out-of-window, so the connect
+    /// hangs to its own timeout instead of failing immediately.
+    fn answering(hdr: &tcp::TcpHeader) -> Self {
+        if (hdr.flags & tcp::ACK) != 0 {
+            TcpRst {
+                seq: hdr.ack_num,
+                ack: 0,
+                flags: tcp::RST,
+            }
+        } else {
+            TcpRst {
+                seq: 0,
+                ack: hdr
+                    .seq_num
+                    .wrapping_add(tcp::seg_len(hdr.flags, hdr.payload_len)),
+                flags: tcp::RST | tcp::ACK,
+            }
+        }
+    }
+}
+
 /// Emit an RST to a known MAC. The decision seam answers the frame it
 /// holds, whose source MAC is in hand, rather than resolving the sender —
 /// a REJECT must not turn into an ARP exchange with the party it refuses.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one wire frame's fields; a struct would be built and unpacked at the single call site"
-)]
 unsafe fn send_tcp_rst_to(
     s: &mut IpState,
     remote_ip: u32,
     remote_port: u16,
     local_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
+    rst: TcpRst,
     local_src: u32,
     dst_mac: &[u8; 6],
 ) {
+    let TcpRst { seq, ack, flags } = rst;
     let dst_mac = *dst_mac;
     let tcp_start = s
         .tx_frame
@@ -8583,7 +8546,7 @@ unsafe fn try_cookie_accept(
 
     let accept_idx: i32 = match alloc_free_slot(s) {
         Some(i) => i as i32,
-        None => -1,
+        None => NO_SLOT,
     };
     if accept_idx < 0 {
         s.tcp_half_open_refused = s.tcp_half_open_refused.wrapping_add(1);
@@ -8924,10 +8887,10 @@ fn is_broadcast_dst(dst: u32, local_ip: u32, netmask: u32) -> bool {
 /// Where endpoint `ep`'s datagram to `(dst_ip, dst_port)` leaves from.
 ///
 /// The address it leaves from is the endpoint's own of the destination's
-/// family ([`endpoint_source`]; `ENETUNREACH` for a family its owner holds no
+/// family ([`endpoint_source`]; `UNREACHABLE` for a family its owner holds no
 /// address of). The node's own endpoints, and every datagram delivered on
 /// this node, leave from there. A workload's endpoint keeps a flow per peer
-/// it sends to (`flows.rs`) — refused `ENOBUFS` when its lane is at its floor
+/// it sends to (`flows.rs`) — refused `NO_BUFFERS` when its lane is at its floor
 /// and the shared part is spent. From the workload's own IPv4 address it is
 /// reached there by its cluster; to an IPv4 destination outside the cluster
 /// prefixes it leaves from the node's address and the endpoint's egress
@@ -8962,7 +8925,7 @@ unsafe fn dg_route(s: &mut IpState, ep: usize, dst_ip: u32, dst_port: u16) -> Re
             let (peer_ip, peer_port) = match svc {
                 Some(v) => match service::pick(s, v, service::salt(s), dst_port) {
                     Some(b) => b,
-                    None => return Err(-111), // ECONNREFUSED: no backends
+                    None => return Err(answer::REFUSED as i8), // no backends
                 },
                 None => (dst_ip, dst_port),
             };
@@ -9013,7 +8976,7 @@ unsafe fn dg_route(s: &mut IpState, ep: usize, dst_ip: u32, dst_port: u16) -> Re
             } else {
                 match service::pick(s, v, service::salt(s), dst_port) {
                     Some((a, p)) => flows::repin(s, fi, a, p, s.svc_gen),
-                    None => return Err(-111),
+                    None => return Err(answer::REFUSED as i8),
                 }
             }
         }
@@ -9038,7 +9001,7 @@ unsafe fn egress_port_of(s: &mut IpState, ep: usize) -> Result<u16, i8> {
         return Ok(have);
     }
     let Some(p) = next_port(s) else {
-        return Err(-99); // EADDRNOTAVAIL
+        return Err(answer::ADDRESS_UNAVAILABLE as i8);
     };
     port_ref_inc(s, p);
     (*s.tcp_conns.ptr_mut(ep)).egress_port = p;
@@ -9082,7 +9045,7 @@ struct UdpTo {
 /// own frame and bypass this path.
 ///
 /// Returns `0` when the datagram was staged (or transiently dropped for an
-/// unresolved neighbour, which UDP permits), or a negative errno the caller
+/// unresolved neighbour, which UDP permits), or a negative answer the caller
 /// must report to the consumer. The size bound is enforced BEFORE any copy:
 /// the command buffer is larger than `tx_frame` on aarch64, so a late check
 /// would already have run past the end of the frame buffer.
@@ -9100,7 +9063,7 @@ unsafe fn send_udp_data(s: &mut IpState, to: &UdpTo, payload: *const u8, payload
     };
     if payload_len > max {
         s.drops.udp_oversize = s.drops.udp_oversize.wrapping_add(1);
-        return E_MSGSIZE;
+        return answer::MESSAGE_TOO_LONG as i8;
     }
 
     if !can_reach(s, dst_ip) || payload_len == 0 {
@@ -9148,7 +9111,7 @@ unsafe fn send_udp_data(s: &mut IpState, to: &UdpTo, payload: *const u8, payload
 
     if next_hop(s, dst_ip).is_none() {
         s.drops.route_unreachable = s.drops.route_unreachable.wrapping_add(1);
-        return E_NETUNREACH;
+        return answer::UNREACHABLE as i8;
     }
 
     let dst_mac = resolve_mac(s, dst_ip, src_ip);
@@ -9271,7 +9234,7 @@ unsafe fn step_arp_maintenance(s: &mut IpState) {
 /// subnet plus one default gateway. `None` means there is no route — an
 /// off-subnet destination with no gateway configured. ARPing directly for
 /// such a destination would let anything on the local segment answer for an
-/// address it does not own, so the send fails with `ENETUNREACH` instead.
+/// address it does not own, so the send fails with `UNREACHABLE` instead.
 ///
 /// Ahead of the gateway, the node's peer routes (`net.route` ROUTES): a
 /// destination inside a peer node's prefix goes to that node directly, the
@@ -9482,7 +9445,7 @@ unsafe fn step_dhcp(s: &mut IpState) {
                 let sys = &*s.syscalls;
                 let mut xid_bytes = [0u8; 4];
                 let rc = dev_csprng_fill(sys, xid_bytes.as_mut_ptr(), 4);
-                if rc == abi::kernel_abi::errno::EAGAIN {
+                if rc == abi::kernel_abi::answer::RETRY {
                     // The kernel's pool is still being seeded: discover on
                     // a later step, with an XID drawn from it.
                     return;
@@ -9816,7 +9779,7 @@ unsafe fn lane_owner_slot(s: &IpState, lane: u8) -> u16 {
 ///
 /// A workload that holds addresses of its own uses only those: its IPv4
 /// address for IPv4, its IPv6 address for IPv6, and a family it holds no
-/// address of is unreachable to it (`ENETUNREACH`) — never sourced from the
+/// address of is unreachable to it (`UNREACHABLE`) — never sourced from the
 /// node's or another owner's address. A node lane, and a workload holding
 /// no address (which shares the node's, as its wildcard binds do), leave
 /// from the node's: the primary for IPv4 (`LOCAL_SLOT_ANY`), the node's own
@@ -9828,17 +9791,17 @@ unsafe fn lane_source(s: &IpState, lane: u8, v6: bool) -> Result<u16, i8> {
         .and_then(|l| v6t::owner_slot(s, l.owner_slot));
     if v4_slot == LOCAL_SLOT_ANY && v6_slot.is_none() {
         return if v6 {
-            v6t::node_slot(s, 0).ok_or(E_NETUNREACH)
+            v6t::node_slot(s, 0).ok_or(answer::UNREACHABLE as i8)
         } else {
             Ok(LOCAL_SLOT_ANY)
         };
     }
     if v6 {
-        v6_slot.ok_or(E_NETUNREACH)
+        v6_slot.ok_or(answer::UNREACHABLE as i8)
     } else if v4_slot != LOCAL_SLOT_ANY {
         Ok(v4_slot)
     } else {
-        Err(E_NETUNREACH)
+        Err(answer::UNREACHABLE as i8)
     }
 }
 
@@ -9869,7 +9832,7 @@ unsafe fn source_for(s: &IpState, lane: u8, dst: u32) -> Result<u16, i8> {
 ///
 /// The bound slot itself when it is of that family. An owner's endpoint
 /// (a concrete anchor) otherwise leaves from the same owner's address of
-/// that family, and from nothing else: none is `ENETUNREACH`. The wildcard,
+/// that family, and from nothing else: none is `UNREACHABLE`. The wildcard,
 /// and a concrete slot bound as the node, leave from the node's: the primary
 /// for IPv4 (`LOCAL_SLOT_ANY`), for IPv6 the node's own address the peer
 /// last reached (`via`), else its first armed one.
@@ -9881,7 +9844,7 @@ unsafe fn endpoint_source(s: &IpState, ep: usize, v6: bool, via: u16) -> Result<
     }
     if bound == LOCAL_SLOT_ANY || owner == 0 {
         return if v6 {
-            v6t::node_slot(s, via).ok_or(E_NETUNREACH)
+            v6t::node_slot(s, via).ok_or(answer::UNREACHABLE as i8)
         } else {
             Ok(LOCAL_SLOT_ANY)
         };
@@ -9893,7 +9856,7 @@ unsafe fn endpoint_source(s: &IpState, ep: usize, v6: bool, via: u16) -> Result<
     } else {
         owner_slot_v4(s, owner)
     };
-    slot.ok_or(E_NETUNREACH)
+    slot.ok_or(answer::UNREACHABLE as i8)
 }
 
 // ── Packet policy (the evaluator is `policy.rs`) ──
@@ -9960,10 +9923,10 @@ unsafe fn dg_to_workload(s: &IpState, dst_slot: u16, port: u16) -> bool {
 /// find the listener the SYN demux would ([`bind_serves`], so an owned
 /// workload address is served only by its owner's own listener), bind
 /// a conn-slot PAIR as `Established`, and notify both consumers. Failure
-/// surfaces exactly like the TCP path's: ECONNREFUSED when nothing listens,
-/// EPERM when packet policy refuses the stream, ENOMEM when the table is full,
-/// ENOBUFS when the dialling lane holds its declared fast-path pairs,
-/// ENETUNREACH when the dialling workload holds no IPv4 address — a
+/// surfaces exactly like the TCP path's: REFUSED when nothing listens,
+/// DENIED when packet policy refuses the stream, NO_MEMORY when the table is full,
+/// NO_BUFFERS when the dialling lane holds its declared fast-path pairs,
+/// UNREACHABLE when the dialling workload holds no IPv4 address — a
 /// consumer cannot tell the fastpath from a real connect.
 ///
 /// The halves keep `remote_ip == 0`: that is what identifies a pair to
@@ -9972,7 +9935,7 @@ unsafe fn dg_to_workload(s: &IpState, dst_slot: u16, port: u16) -> bool {
 unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_tag: RequesterTag) {
     // A listener must exist BEFORE the pair is allocated.
     let Some(li) = find_listener_indexed(s, port, dst_slot) else {
-        let _ = net_send_reply_error(s, -111, requester_tag); // ECONNREFUSED
+        let _ = net_send_reply_error(s, answer::REFUSED as i8, requester_tag);
         return;
     };
     let src_slot = match lane_source(s, s.cur_lane, false) {
@@ -9998,34 +9961,34 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         dialler_lane,
         listener_lane,
     ) {
-        let _ = net_send_reply_error(s, -1, requester_tag); // EPERM, as a dropped connect
+        let _ = net_send_reply_error(s, answer::DENIED as i8, requester_tag); // as a dropped connect
         return;
     }
     let cap = s.lane_pairs as u16;
     let full = |lane: u8| lane_state(s, lane).is_none_or(|st| st.pairs >= cap);
     if full(dialler_lane) || full(listener_lane) {
-        let _ = net_send_reply_error(s, -105, requester_tag); // ENOBUFS
+        let _ = net_send_reply_error(s, answer::NO_BUFFERS as i8, requester_tag);
         return;
     }
 
     // Two free slots: the connector's and the accepted side's.
-    let ci: i32 = alloc_free_slot(s).map(|i| i as i32).unwrap_or(-1);
-    let mut si: i32 = alloc_free_slot(s).map(|i| i as i32).unwrap_or(-1);
+    let ci: i32 = alloc_free_slot(s).map_or(NO_SLOT, |i| i as i32);
+    let mut si: i32 = alloc_free_slot(s).map_or(NO_SLOT, |i| i as i32);
     if si == ci {
-        si = alloc_free_slot(s).map(|i| i as i32).unwrap_or(-1);
+        si = alloc_free_slot(s).map_or(NO_SLOT, |i| i as i32);
         if si == ci {
-            si = -1;
+            si = NO_SLOT;
         }
     }
     if ci < 0 || si < 0 {
-        let _ = net_send_reply_error(s, -12, requester_tag); // ENOMEM
+        let _ = net_send_reply_error(s, answer::NO_MEMORY as i8, requester_tag);
         return;
     }
     let (ci, si) = (ci as usize, si as usize);
     let local_port = match next_port(s) {
         Some(p) => p,
         None => {
-            let _ = net_send_reply_error(s, -99, requester_tag); // EADDRNOTAVAIL
+            let _ = net_send_reply_error(s, answer::ADDRESS_UNAVAILABLE as i8, requester_tag);
             return;
         }
     };
@@ -10089,7 +10052,7 @@ unsafe fn connect_loopback(s: &mut IpState, dst_slot: u16, port: u16, requester_
         loopback_unpair(s, ci);
         conn_reset(s, ci);
         conn_reset(s, si);
-        let _ = net_send_reply_error(s, -12, requester_tag);
+        let _ = net_send_reply_error(s, answer::NO_MEMORY as i8, requester_tag);
         return;
     }
     log_info(s, b"[ip] loopback pair");
@@ -10795,7 +10758,7 @@ fn addr_ctl_slot(s: &IpState, addr16: &[u8; 16]) -> Option<u16> {
 /// - A connection — established, opening or closing — is closed with
 ///   nothing on the wire (the address is no longer this node's to send
 ///   from) and its consumer told: `MSG_CLOSED` (in TIME-WAIT too, which
-///   tells its consumer when it ends), or `ENETUNREACH` for a connect still
+///   tells its consumer when it ends), or `UNREACHABLE` for a connect still
 ///   opening; a handshake not yet accepted is released quietly.
 /// - A listener or datagram endpoint of an owner that still holds another
 ///   address is anchored there and keeps serving it (`bind_serves`); one
@@ -10850,7 +10813,7 @@ unsafe fn release_slot_bindings(s: &mut IpState, slot: u16) {
 unsafe fn close_released(s: &mut IpState, idx: usize, kind: u8) {
     let tag = (*s.tcp_conns.ptr(idx)).connect_tag;
     let delivered = if kind == NOTIFY_ERROR_UNREACH {
-        net_send_error(s, idx as u16, E_NETUNREACH, tag)
+        net_send_error(s, idx as u16, answer::UNREACHABLE as i8, tag)
     } else {
         net_send_closed(s, idx as u16, CLOSED_GONE)
     };
@@ -10968,7 +10931,7 @@ unsafe fn service_addr_ctl(s: &mut IpState) {
         if (sys.channel_peek)(s.addr_ctl_chan, &mut head, 1) == 1 && head == IP_ADDR_ADD {
             match mint_token(s) {
                 Ok(t) => token = Some(t),
-                Err(abi::kernel_abi::errno::EAGAIN) => break,
+                Err(abi::kernel_abi::answer::RETRY) => break,
                 Err(_) => {}
             }
         }
@@ -11103,7 +11066,7 @@ unsafe fn lane_may_command(s: &IpState, msg_type: u8, p: *const u8, plen: usize)
 }
 
 /// Where a lane's bind lands, and as whom: `(owner_tag, local slot)`, or the
-/// errno that refuses it.
+/// answer that refuses it.
 ///
 /// A lane's bind is stamped with the lane's own owner, never with an owner
 /// tag its payload names: a workload cannot bind as another — the same owner
@@ -11115,16 +11078,16 @@ unsafe fn lane_may_command(s: &IpState, msg_type: u8, p: *const u8, plen: usize)
 /// owner holds one, and serves every address it holds of either family
 /// (`bind_serves`); the grant is what lets an owner holding none listen on
 /// the wildcard, unless its grants confine it to addresses of its own
-/// (`OWN_ADDRESS`): then it listens nowhere (`EADDRNOTAVAIL`) until it
+/// (`OWN_ADDRESS`): then it listens nowhere (`ADDRESS_UNAVAILABLE`) until it
 /// holds one, for its endpoints are no lease on the node's addresses.
 /// Port 0 (an ephemeral source) is never a claim. An owner the kernel said
 /// is draining binds nothing new.
 unsafe fn lane_bind_target(s: &IpState, protocol: u8, port: u16) -> Result<(u16, u16), i8> {
     let Some(l) = lane_at(s, s.cur_lane).map(|l| *l) else {
-        return Err(-13); // EACCES: no such lane
+        return Err(answer::DENIED as i8); // no such lane
     };
     if l.draining != 0 {
-        return Err(-1); // EPERM: a draining owner binds nothing new
+        return Err(answer::DENIED as i8); // a draining owner binds nothing new
     }
     if l.owner_slot == 0 {
         return Ok((0, LOCAL_SLOT_ANY));
@@ -11133,10 +11096,10 @@ unsafe fn lane_bind_target(s: &IpState, protocol: u8, port: u16) -> Result<(u16,
     if port != 0 {
         let (granted, own_address) = owner_grants_for(s, l.owner_slot, l.owner_gen, protocol, port);
         if !granted {
-            return Err(-13);
+            return Err(answer::DENIED as i8);
         }
         if own_address && own.is_none() {
-            return Err(-99); // EADDRNOTAVAIL: no address of its own yet
+            return Err(answer::ADDRESS_UNAVAILABLE as i8); // no address of its own yet
         }
     }
     Ok((l.owner_slot, own.unwrap_or(LOCAL_SLOT_ANY)))
@@ -11554,13 +11517,13 @@ unsafe fn service_net_channel(s: &mut IpState) {
                 let bind = abi::contracts::net::net_proto::bind_parts(&buf[..plen]);
                 if let Some((port, req_flags)) = bind {
                     if req_flags & !net_flag::REQUESTABLE != 0 {
-                        net_send_reply_error(s, -22, 0); // EINVAL: an undefined flag
+                        net_send_reply_error(s, answer::INVALID as i8, 0); // an undefined flag
                         count += 1;
                         continue;
                     }
                     let granted = grant_flags(s, req_flags);
                     if granted & net_flag::RETX == 0 && s.send_pool.grant() == 0 {
-                        net_send_reply_error(s, -95, 0); // EOPNOTSUPP: nothing retains it
+                        net_send_reply_error(s, answer::WRONG_MODE as i8, 0); // nothing retains it
                         count += 1;
                         continue;
                     }
@@ -11572,9 +11535,9 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         port,
                     ) {
                         Ok(t) => t,
-                        Err(errno) => {
+                        Err(answer) => {
                             log_info(s, b"[ip] net bind: lane bind refused");
-                            net_send_reply_error(s, errno, 0);
+                            net_send_reply_error(s, answer, 0);
                             count += 1;
                             continue;
                         }
@@ -11626,7 +11589,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     }
                     if taken {
                         log_info(s, b"[ip] net bind: port held by another lane");
-                        net_send_reply_error(s, -98, 0); // EADDRINUSE
+                        net_send_reply_error(s, answer::ADDRESS_IN_USE as i8, 0);
                     } else if let Some(idx) = existing {
                         log_info(s, b"[ip] net bind: existing listener");
                         (*s.tcp_conns.ptr_mut(idx)).flags = granted;
@@ -11652,7 +11615,8 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             net_send_bound(s, ci as u16, port);
                         } else {
                             log_info(s, b"[ip] net bind: no free conn");
-                            net_send_reply_error(s, -12, 0); // ENOMEM (bind — untagged)
+                            net_send_reply_error(s, answer::NO_MEMORY as i8, 0);
+                            // bind — untagged
                         }
                     }
                 }
@@ -11673,10 +11637,10 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     }) => {
                         let granted = grant_flags(s, flags);
                         if sock_type != SOCK_TYPE_STREAM || flags & !net_flag::REQUESTABLE != 0 {
-                            net_send_reply_error(s, -22, requester_tag); // EINVAL
+                            net_send_reply_error(s, answer::INVALID as i8, requester_tag);
                         } else if granted & net_flag::RETX == 0 && s.send_pool.grant() == 0 {
                             // Nothing would retain what this stream sends.
-                            net_send_reply_error(s, -95, requester_tag); // EOPNOTSUPP
+                            net_send_reply_error(s, answer::WRONG_MODE as i8, requester_tag);
                         } else {
                             s.dial_flags = granted;
                             match target {
@@ -11698,7 +11662,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                                         None => {
                                             let _ = net_send_reply_error(
                                                 s,
-                                                E_NETUNREACH,
+                                                answer::UNREACHABLE as i8,
                                                 requester_tag,
                                             );
                                         }
@@ -11712,12 +11676,12 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     }
                     None => {
                         // Malformed: a truncated address, an unknown family,
-                        // a name past the ceiling. EINVAL goes to the tag
+                        // a name past the ceiling. INVALID goes to the tag
                         // the record's last two bytes spell, as
                         // `read_connect_to` states.
                         let tag =
                             abi::contracts::net::net_proto::malformed_connect_to_tag(&buf[..plen]);
-                        net_send_reply_error(s, -22, tag);
+                        net_send_reply_error(s, answer::INVALID as i8, tag);
                     }
                 }
                 s.dial_flags = 0;
@@ -11803,12 +11767,14 @@ unsafe fn service_net_channel(s: &mut IpState) {
                 }
             }
             DG_CMD_BIND => {
-                // datagram bind. Payload: `[port: u16 LE][flags: u8]`.
-                // Port 0 requests ephemeral allocation. Provider responds
-                // with MSG_DG_BOUND [ep_id, local_port]. The endpoint is
+                // datagram bind. Payload: `[port: u16 LE][flags: u8]
+                // [requester_tag: u16 LE]`. Port 0 requests ephemeral
+                // allocation. Provider responds with MSG_DG_BOUND [ep_id,
+                // local_port, tag], or a refusal on NO_ENDPOINT and the
+                // tag. The endpoint is
                 // bound as the owner the kernel attests for the channel
                 // being served (`cmd_owner`), as a stream bind is.
-                if let Some((req_port, _flags)) =
+                if let Some((req_port, _flags, tag)) =
                     abi::contracts::net::datagram::bind_parts(&buf[..plen])
                 {
                     // A lane binds as its own owner (`lane_bind_target`), at
@@ -11822,9 +11788,9 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         req_port,
                     ) {
                         Ok(t) => t,
-                        Err(errno) => {
+                        Err(answer) => {
                             log_info(s, b"[ip] dg bind: lane bind refused");
-                            dg_send_error(s, 0, errno);
+                            dg_refuse_bind(s, answer, tag);
                             count += 1;
                             continue;
                         }
@@ -11836,7 +11802,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         && dg_bind_existing(s, req_port, s.cur_lane).is_none()
                     {
                         s.lane_ep_refused = s.lane_ep_refused.wrapping_add(1);
-                        dg_send_error(s, 0, -24); // EMFILE
+                        dg_refuse_bind(s, answer::TOO_MANY_OPEN as i8, tag);
                         count += 1;
                         continue;
                     }
@@ -11848,7 +11814,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             Some(p) => p,
                             None => {
                                 log_info(s, b"[ip] dg bind: no ephemeral port");
-                                dg_send_error(s, 0, -99); // EADDRNOTAVAIL
+                                dg_refuse_bind(s, answer::ADDRESS_UNAVAILABLE as i8, tag);
                                 count += 1;
                                 continue;
                             }
@@ -11868,14 +11834,14 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     match dg_bind_admission(s, port, target_slot, owner_tag, s.cur_lane) {
                         DgBind::Existing(idx) => {
                             log_info(s, b"[ip] dg bind: existing endpoint");
-                            dg_send_bound(s, idx as u8, port);
+                            dg_send_bound(s, idx as u8, port, tag);
                             count += 1;
                             continue;
                         }
                         DgBind::Conflict => {
                             log_info(s, b"[ip] dg bind: in use");
                             s.drops.dg_bind_conflict = s.drops.dg_bind_conflict.wrapping_add(1);
-                            dg_send_error(s, 0, -98); // EADDRINUSE
+                            dg_refuse_bind(s, answer::ADDRESS_IN_USE as i8, tag);
                             count += 1;
                             continue;
                         }
@@ -11897,13 +11863,18 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             conn.lane = s.cur_lane;
                             conn_index_insert(s, ci);
                             log_info(s, b"[ip] dg bind");
-                            dg_send_bound(s, ci as u8, port);
+                            dg_send_bound(s, ci as u8, port, tag);
                         }
                         None => {
                             log_info(s, b"[ip] dg bind: no free conn");
-                            dg_send_error(s, 0, -12); // ENOMEM
+                            dg_refuse_bind(s, answer::NO_MEMORY as i8, tag);
                         }
                     }
+                } else {
+                    // Not a bind: refused INVALID on the tag it ends with,
+                    // as a malformed dial is, so its requester is answered.
+                    let tag = abi::contracts::net::datagram::malformed_bind_tag(&buf[..plen]);
+                    dg_refuse_bind(s, answer::INVALID as i8, tag);
                 }
             }
             DG_CMD_SEND_TO => {
@@ -11923,7 +11894,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     // authority, and a consumer that does not hold the endpoint gets
                     // neither a datagram out nor a name lookup out of it.
                     let source_port = if ep_id >= MAX_DG_ENDPOINTS {
-                        dg_send_error(s, ep_id as u8, -97); // EAFNOSUPPORT
+                        dg_send_error(s, ep_id as u8, answer::WRONG_MODE as i8);
                         None
                     } else {
                         let conn = &*s.tcp_conns.ptr(ep_id);
@@ -11932,13 +11903,13 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             // endpoint: a stale handle whose endpoint was
                             // closed, or a slot that was never bound.
                             s.drops.dg_ep_unowned = s.drops.dg_ep_unowned.wrapping_add(1);
-                            dg_send_error(s, ep_id as u8, -88); // ENOTSOCK
+                            dg_send_error(s, ep_id as u8, answer::BAD_HANDLE as i8);
                             None
                         } else if conn.owner_tag != commander {
                             // A live endpoint reached by a consumer that does
                             // not hold it.
                             s.drops.dg_ep_perm = s.drops.dg_ep_perm.wrapping_add(1);
-                            dg_send_error(s, ep_id as u8, -1); // EPERM
+                            dg_send_error(s, ep_id as u8, answer::DENIED as i8);
                             None
                         } else {
                             Some(conn.local_port)
@@ -11946,7 +11917,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                     };
                     // Destination: `(host-order address, port, data offset)`, or
                     // `None` when this datagram goes nowhere — an address family
-                    // this stack does not serve (answered EAFNOSUPPORT), a
+                    // this stack does not serve (answered WRONG_MODE), a
                     // truncated record, or a name not yet in hand (the lookup
                     // starts and the datagram is dropped for the sender to
                     // retransmit).
@@ -11977,7 +11948,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             {
                                 Some(standin) => Some((standin, dst_port, dest_off + 19)),
                                 None => {
-                                    dg_send_error(s, ep_id as u8, E_NETUNREACH);
+                                    dg_send_error(s, ep_id as u8, answer::UNREACHABLE as i8);
                                     None
                                 }
                             }
@@ -11999,7 +11970,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             resolve_for_datagram(s, name).map(|ip| (ip, dst_port, name_end + 2))
                         }
                     } else {
-                        dg_send_error(s, ep_id as u8, -97); // EAFNOSUPPORT
+                        dg_send_error(s, ep_id as u8, answer::WRONG_MODE as i8);
                         None
                     };
                     if let (Some(local_port), Some((dst_ip, dst_port, data_off))) =
@@ -12034,7 +12005,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         dg_send_closed(s, ep_id as u8);
                     } else if live {
                         s.drops.dg_ep_perm = s.drops.dg_ep_perm.wrapping_add(1);
-                        dg_send_error(s, ep_id as u8, -1); // EPERM
+                        dg_send_error(s, ep_id as u8, answer::DENIED as i8);
                     } else {
                         // A close naming a slot that is not a live endpoint
                         // is answered rather than silently absorbed: the
@@ -12042,7 +12013,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         // duplicate close from a probe across the shared
                         // command channel.
                         s.drops.dg_ep_unowned = s.drops.dg_ep_unowned.wrapping_add(1);
-                        dg_send_error(s, ep_id as u8, -88); // ENOTSOCK
+                        dg_send_error(s, ep_id as u8, answer::BAD_HANDLE as i8);
                     }
                 }
             }
@@ -12072,7 +12043,7 @@ unsafe fn connect_v4(s: &mut IpState, ip: u32, port: u16, requester_tag: Request
     // as its peer.
     if let Some(v) = service::lookup(s, POLICY_PROTO_TCP, ip, port) {
         let Some((addr, bport)) = service::pick(s, v, service::salt(s), port) else {
-            net_send_reply_error(s, -111, requester_tag); // ECONNREFUSED: no backends
+            net_send_reply_error(s, answer::REFUSED as i8, requester_tag); // no backends
             return;
         };
         s.dial_vip = ip;
@@ -12116,25 +12087,25 @@ unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: Requ
         }
     };
     let Some(ci) = alloc_free_slot(s) else {
-        net_send_reply_error(s, -12, requester_tag); // ENOMEM
+        net_send_reply_error(s, answer::NO_MEMORY as i8, requester_tag);
         return;
     };
     if !ensure_isn_secret(s) {
-        // EAGAIN — entropy may arrive later; the caller may retry, but the
+        // RETRY — entropy may arrive later; the caller may retry, but the
         // stack will not substitute a predictable sequence in the meantime.
-        net_send_reply_error(s, -11, requester_tag);
+        net_send_reply_error(s, answer::RETRY as i8, requester_tag);
         return;
     }
     let Some(local_port) = next_port(s) else {
-        // EADDRNOTAVAIL — no ephemeral port available.
-        net_send_reply_error(s, -99, requester_tag);
+        // ADDRESS_UNAVAILABLE — no ephemeral port available.
+        net_send_reply_error(s, answer::ADDRESS_UNAVAILABLE as i8, requester_tag);
         return;
     };
     // The source slot is set concretely so the peer's replies match on the
     // demux axis. Reset explicitly — this path reuses a slot in place.
     // A workload's stream is judged at its connect, from the workload's own
     // address (what the host's forward hook would see before any source
-    // translation). Refused as a locally dropped packet is: EPERM.
+    // translation). Refused as a locally dropped packet is: DENIED.
     if lane_is_workload(s, s.cur_lane) {
         let src = match lane_owner_slot(s, s.cur_lane) {
             LOCAL_SLOT_ANY => s.local_ip,
@@ -12142,7 +12113,7 @@ unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: Requ
         };
         if !policy_allows(s, src, ip, POLICY_PROTO_TCP, port) {
             conn_reset(s, ci);
-            net_send_reply_error(s, -1, requester_tag); // EPERM
+            net_send_reply_error(s, answer::DENIED as i8, requester_tag);
             return;
         }
     }
@@ -12407,7 +12378,7 @@ unsafe fn connect_by_name(s: &mut IpState, name: &[u8], port: u16, requester_tag
     let mut held = [0u8; DNS_NAME_CAP];
     let len = resolver_normalise(name, &mut held);
     let Some(name) = held.get(..len).filter(|_| len != 0) else {
-        net_send_reply_error(s, -22, requester_tag); // EINVAL
+        net_send_reply_error(s, answer::INVALID as i8, requester_tag);
         return;
     };
     let now_ms = dev_millis(&*s.syscalls) as u32;
@@ -12415,9 +12386,9 @@ unsafe fn connect_by_name(s: &mut IpState, name: &[u8], port: u16, requester_tag
         connect_v4(s, ip, port, requester_tag);
         return;
     }
-    if let Err(errno) = resolver_start(s, name, port, requester_tag, false, now_ms) {
+    if let Err(answer) = resolver_start(s, name, port, requester_tag, false, now_ms) {
         s.drops.dns_unresolved = s.drops.dns_unresolved.wrapping_add(1);
-        net_send_reply_error(s, errno, requester_tag);
+        net_send_reply_error(s, answer, requester_tag);
     }
 }
 
@@ -12471,7 +12442,7 @@ unsafe fn resolver_draw_id(s: &mut IpState) -> Option<u16> {
 }
 
 /// Send the A query for pending entry `slot` to its pinned server, from the
-/// slot it was pinned to leave from. A negative errno means the datagram
+/// slot it was pinned to leave from. A negative answer means the datagram
 /// could not be staged at all (no route); a neighbour still resolving drops
 /// it silently, and the retry covers that.
 unsafe fn resolver_send(s: &mut IpState, slot: usize) -> i8 {
@@ -12479,12 +12450,12 @@ unsafe fn resolver_send(s: &mut IpState, slot: usize) -> i8 {
     let mut qname = [0u8; DNS_NAME_CAP];
     let qlen = query_name(s, &e, &mut qname);
     let Some(q) = qname.get(..qlen).filter(|_| qlen != 0) else {
-        return -22; // EINVAL — an expansion past the name ceiling
+        return answer::INVALID as i8; // an expansion past the name ceiling
     };
     let mut pkt = [0u8; DNS_QUERY_BUF];
     let n = dns_wire::build_query(e.id, q, dns_wire::QTYPE_A, &mut pkt);
     if n == 0 {
-        return -22; // EINVAL — the name was checked to encode at admission
+        return answer::INVALID as i8; // the name was checked to encode at admission
     }
     let to = UdpTo {
         src_slot: e.src_slot,
@@ -12498,9 +12469,9 @@ unsafe fn resolver_send(s: &mut IpState, slot: usize) -> i8 {
 /// Park a dial (or a cache warm) on a lookup for `name`, in the partition of
 /// the lane being served: it joins that owner's query already in flight for
 /// the name, or becomes the leader of a new one and sends it. Owners never
-/// join each other's queries. `Err` carries the errno the requester is
-/// answered with: `ENOENT` when there is no resolver to ask or no port to ask
-/// from, `EAGAIN` when the owner's partition or the entropy source has
+/// join each other's queries. `Err` carries the answer the requester is
+/// answered with: `NOT_FOUND` when there is no resolver to ask or no port to ask
+/// from, `RETRY` when the owner's partition or the entropy source has
 /// nothing to give.
 unsafe fn resolver_start(
     s: &mut IpState,
@@ -12513,12 +12484,12 @@ unsafe fn resolver_start(
     let lane = s.cur_lane;
     let (server, _) = lane_resolver(s, lane);
     if server == 0 {
-        return Err(-2); // ENOENT
+        return Err(answer::NOT_FOUND as i8);
     }
     if s.resolver_port == 0 {
         match next_port(s) {
             Some(p) => s.resolver_port = p,
-            None => return Err(-2), // ENOENT
+            None => return Err(answer::NOT_FOUND as i8),
         }
     }
 
@@ -12539,7 +12510,7 @@ unsafe fn resolver_start(
         i += 1;
     }
     if slot == none {
-        return Err(-11); // EAGAIN
+        return Err(answer::RETRY as i8);
     }
 
     let mut flags = DNS_PEND_ACTIVE;
@@ -12560,7 +12531,7 @@ unsafe fn resolver_start(
     } else {
         flags |= DNS_PEND_LEADER;
         let Some(id) = resolver_draw_id(s) else {
-            return Err(-11); // EAGAIN
+            return Err(answer::RETRY as i8);
         };
         // The owner's server may be a service address: the query goes to one
         // of its backends, pinned for the life of the lookup, from the
@@ -12569,7 +12540,7 @@ unsafe fn resolver_start(
             match service::lookup(s, POLICY_PROTO_UDP, server, dns_wire::DNS_PORT) {
                 Some(v) => match service::pick(s, v, service::salt(s), dns_wire::DNS_PORT) {
                     Some(b) => b,
-                    None => return Err(-2), // ENOENT: the name service has no backends
+                    None => return Err(answer::NOT_FOUND as i8), // the name service has no backends
                 },
                 None => (server, dns_wire::DNS_PORT),
             };
@@ -12581,7 +12552,7 @@ unsafe fn resolver_start(
                 slot => local_ip_for_slot(s, slot),
             };
             if !policy_allows(s, src, srv_ip, POLICY_PROTO_UDP, srv_port) {
-                return Err(-1); // EPERM
+                return Err(answer::DENIED as i8);
             }
         }
         (
@@ -12656,8 +12627,8 @@ unsafe fn resolver_complete_group(s: &mut IpState, id: u16, addr: u32) {
     }
 }
 
-/// Fail every dial waiting on query `id` with `errno` on its tag.
-unsafe fn resolver_fail_group(s: &mut IpState, id: u16, errno: i8) {
+/// Fail every dial waiting on query `id` with `answer` on its tag.
+unsafe fn resolver_fail_group(s: &mut IpState, id: u16, answer: i8) {
     let total = dns_pending_total(s);
     let mut i = 0;
     while i < total {
@@ -12671,7 +12642,7 @@ unsafe fn resolver_fail_group(s: &mut IpState, id: u16, errno: i8) {
             if flags & DNS_PEND_CACHE_ONLY == 0 {
                 let was = s.cur_lane;
                 s.cur_lane = lane;
-                net_send_reply_error(s, errno, tag);
+                net_send_reply_error(s, answer, tag);
                 s.cur_lane = was;
             }
         }
@@ -12734,7 +12705,7 @@ unsafe fn resolver_rx(s: &mut IpState, a: &DgAddr, data: *const u8, len: usize) 
         dns_wire::AnswerA::Negative => match next_search(s, e.lane, e.search) {
             // The next name of the search list, under a fresh id.
             Some(next) => resolver_reask(s, leader, id, next),
-            None => resolver_fail_group(s, id, -2), // ENOENT
+            None => resolver_fail_group(s, id, answer::NOT_FOUND as i8),
         },
         dns_wire::AnswerA::Unrelated => {}
     }
@@ -12761,7 +12732,7 @@ unsafe fn resolver_reask(s: &mut IpState, leader: usize, id: u16, next: u8) {
 /// says so, else the same question.
 unsafe fn resolver_retry(s: &mut IpState, leader: usize, id: u16, search: Option<u8>) {
     let Some(new_id) = resolver_draw_id(s) else {
-        resolver_fail_group(s, id, -11); // EAGAIN
+        resolver_fail_group(s, id, answer::RETRY as i8);
         return;
     };
     let now_ms = dev_millis(&*s.syscalls) as u32;
@@ -12780,7 +12751,7 @@ unsafe fn resolver_retry(s: &mut IpState, leader: usize, id: u16, search: Option
         j += 1;
     }
     if resolver_send(s, leader) < 0 {
-        resolver_fail_group(s, new_id, -2); // ENOENT
+        resolver_fail_group(s, new_id, answer::NOT_FOUND as i8);
     }
 }
 
@@ -12808,7 +12779,7 @@ unsafe fn step_resolver(s: &mut IpState) {
                 dns_pending_at(s, i).retries = retries + 1;
                 resolver_retry(s, i, id, None);
             } else {
-                resolver_fail_group(s, id, -2); // ENOENT
+                resolver_fail_group(s, id, answer::NOT_FOUND as i8);
             }
         }
         i += 1;
@@ -12961,7 +12932,9 @@ unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
                     NOTIFY_PEER_FIN => net_send_closed(s, i as u16, CLOSED_PEER_FIN),
                     NOTIFY_ERROR_REFUSED => net_send_error(s, i as u16, -111i8, tag),
                     NOTIFY_ERROR_TIMEOUT => net_send_error(s, i as u16, -110i8, tag),
-                    NOTIFY_ERROR_UNREACH => net_send_error(s, i as u16, E_NETUNREACH, tag),
+                    NOTIFY_ERROR_UNREACH => {
+                        net_send_error(s, i as u16, answer::UNREACHABLE as i8, tag)
+                    }
                     NOTIFY_CONNECTED => net_send_connected(s, i as u16),
                     _ => true, // unknown code → drop the latch
                 };
@@ -13013,14 +12986,14 @@ unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
                     send_tcp_control(s, i, tcp::SYN, true);
                 }
                 // Connect timeout after ~15 s: emit exactly one TAGGED terminal
-                // result (ETIMEDOUT) so the requester completes its connect and
+                // result (TIMED_OUT) so the requester completes its connect and
                 // can drop the orphan, then free the slot. Without this the
                 // consumer (HTTP/MQTT/OTLP) would wait forever with no conn_id.
                 if conn.retransmit_timer >= 300 {
                     let tag = conn.connect_tag;
                     // Free on delivery; else latch (Closed + retry) so the
                     // requester always gets exactly one tagged terminal result.
-                    if net_send_error(s, i as u16, -110, tag) {
+                    if net_send_error(s, i as u16, answer::TIMED_OUT as i8, tag) {
                         conn_reset(s, i);
                     } else {
                         let conn = &mut *s.tcp_conns.ptr_mut(i);
@@ -13110,7 +13083,7 @@ unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
                 // moves (RX commit, CMD_SEND); pure ACKs and window updates do
                 // not count as activity. Closing goes the same way a
                 // CMD_CLOSE from Established does — FIN, FinWait1 — and the
-                // consumer learns through an untagged ETIMEDOUT, which routes
+                // consumer learns through an untagged TIMED_OUT, which routes
                 // by connection id like a close does.
                 if s.tcp_idle_ticks != 0 {
                     conn.idle_timer = conn.idle_timer.saturating_add(1);
@@ -13128,7 +13101,7 @@ unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
                             s.tcp_idle_closed = s.tcp_idle_closed.wrapping_add(1);
                             continuity::on_sent(s, i, seq, 0, true, &[]);
                             continuity::on_state(s, i);
-                            let _ = net_send_error(s, i as u16, -110, 0);
+                            let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8, 0);
                         }
                         i += 1;
                         continue;
@@ -13231,7 +13204,7 @@ pub mod test_helpers {
     }
 
     /// Install a fixed ISN secret so a test can assert an exact sequence
-    /// number without depending on the harness CSPRNG. Production seeds this
+    /// number without depending on a host CSPRNG. Production seeds this
     /// from the kernel CSPRNG and refuses to open connections without it.
     ///
     /// # Safety

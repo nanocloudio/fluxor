@@ -38,9 +38,9 @@
 ///   - "@class=<name>" → PCI-class match, must resolve to exactly
 ///     one device (e.g. "@class=nvme")
 ///
-/// Returns a non-negative device handle on success or a negative errno
-/// (ENODEV if unresolved, EAGAIN if the link hasn't trained yet,
-/// EBUSY if a class selector matches more than one device).
+/// Returns a non-negative device handle on success or a negative answer
+/// (NO_DEVICE if unresolved, RETRY if the link hasn't trained yet,
+/// BUSY if a class selector matches more than one device).
 pub use super::super::super::registry::pcie_device::BIND;
 
 /// Release the handle. Default close op invoked by `provider_close`.
@@ -49,21 +49,21 @@ pub use super::super::super::registry::pcie_device::CLOSE;
 
 /// Read a 32-bit word from the device's PCI configuration space.
 /// `handle = dev_handle`, arg = [offset:u16 LE] at bytes 0..2;
-/// writes value:u32 LE to arg[4..8] on success. Returns 0 or -errno.
+/// writes value:u32 LE to arg[4..8] on success. Returns 0 or -answer.
 /// Caller must pass at least 8 bytes so the output slot exists.
 pub use super::super::super::registry::pcie_device::CFG_READ32;
 
 /// Write a 32-bit word to the device's PCI configuration space.
 /// `handle = dev_handle`, arg = [offset:u16 LE, _pad:u16, value:u32 LE]
-/// (8 bytes). Returns 0 or -errno.
+/// (8 bytes). Returns 0 or -answer.
 pub use super::super::super::registry::pcie_device::CFG_WRITE32;
 
 /// Map the device's BAR `bar_idx` and answer where it lies: an address
 /// answer. `handle = dev_handle`, arg in = `[bar_idx:u8]`, arg out =
 /// `[addr:u64 LE][len:u32 LE]` (12 bytes; `len` is the BAR's size). Mapping
-/// a BAR already mapped answers the same window. Returns 0 or -errno:
-/// `ENODEV` for a BAR the device does not implement, `ERANGE` for one of
-/// 4 GiB or more, which the answer cannot state.
+/// a BAR already mapped answers the same window. Returns 0 or -answer:
+/// `NO_DEVICE` for a BAR the device does not implement, `OVERFLOW` for one of
+/// 4 GiB or more, which the answer's `len` cannot state.
 pub use super::super::super::registry::pcie_device::BAR_MAP;
 
 /// Allocate an MSI-X vector for the device. The kernel brings up the root
@@ -94,5 +94,5 @@ pub mod msi {
 ///   [ vendor_id:u16 LE, device_id:u16 LE, class:u32 LE,
 ///     bus:u8, dev:u8, func:u8, _pad:u8,
 ///     alias:[u8; 20] null-terminated (empty if bound by class) ]
-/// Returns 32 on success or -errno.
+/// Returns 32 on success or -answer.
 pub use super::super::super::registry::pcie_device::INFO;

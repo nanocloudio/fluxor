@@ -48,13 +48,6 @@ pub fn set_module_owner(module_idx: usize, owner: OwnerHandle) {
     }
 }
 
-/// Authorize `caller` to touch a resource owned by module `target_idx`.
-/// Returns true when the target is node-owned or the same owner.
-#[inline]
-pub fn authorize_module_access(caller: OwnerHandle, target_idx: usize) -> bool {
-    crate::kernel::workload::owner::same_or_node(caller, module_owner(target_idx))
-}
-
 /// Owner of the currently-executing module (the syscall caller).
 #[inline]
 pub fn caller_owner() -> OwnerHandle {

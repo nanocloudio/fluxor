@@ -64,9 +64,9 @@ impl FaultKind {
     /// The code the module is finalized with when it does not restart.
     fn rc(self) -> i32 {
         match self {
-            FaultKind::Timeout | FaultKind::ForcedOut => -110,
+            FaultKind::Timeout | FaultKind::ForcedOut => crate::kernel::sys::answer::TIMED_OUT,
             FaultKind::Error(rc) => rc,
-            FaultKind::Protection => -14,
+            FaultKind::Protection => crate::kernel::sys::answer::BAD_ADDRESS,
         }
     }
 }

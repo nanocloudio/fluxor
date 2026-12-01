@@ -23,7 +23,7 @@
 //!
 //! The tables live in the module heap, sized from declared inputs
 //! (`max_segments`, `max_peers`, `max_held`); a replace past them is refused
-//! `ENOSPC` by the store.
+//! `NO_SPACE` by the store.
 
 use super::*;
 use abi::contracts::net::route as nr;
@@ -201,7 +201,7 @@ pub(crate) unsafe fn route_peer(s: &IpState, dst: u32) -> Option<u32> {
 /// Whether `dst` lies inside the segment that holds `src` (a workload's own
 /// address) or one of its cluster prefixes: such a destination is reached
 /// from the workload's address; anything else leaves from the node's — as
-/// a Linux node translates a segment's egress outside those same prefixes.
+/// a process-host node translates a segment's egress outside those same prefixes.
 pub(crate) unsafe fn in_cluster(s: &IpState, src: u32, dst: u32) -> bool {
     let a = addr16(src);
     let d = addr16(dst);

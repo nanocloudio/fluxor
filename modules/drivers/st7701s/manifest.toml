@@ -161,7 +161,7 @@ access = "write"
 # Its channels are allocated from the platform's pool, so the claim is
 # shared with every other DMA user in the graph.
 [[resources]]
-requires_contract = "platform_dma_fd"
+requires_contract = "platform_dma_handle"
 access = "write"
 
 [capacities]

@@ -37,7 +37,7 @@ struct StreamTime {
 ```
 
 The kernel answers from the registered `stream_clock` provider (the
-Linux and wasm hosts register one backed by their audio sink); where none
+process host and wasm register one backed by their audio sink); where none
 is registered (bare-metal RP) it answers from the first active PIO
 stream, whose rate is set with the PIO `STREAM_SET_RATE` op. A
 non-negative handle names one stream instead of the first.
@@ -176,7 +176,7 @@ What the numbers mean is the target's, and `describe` says it:
 | rp2350 | the calling core's own cycle counter, at the system clock | the execute-in-place cache's hits and accesses, one pair for both cores and every flash-reading transfer (`node`) |
 | rp2040 | the 1 MHz timer (`system`): microseconds, not core cycles | the execute-in-place cache's, for the node |
 | bcm2712 | the calling core's cycle counter | the calling core's L1 instruction-cache accesses and hits (`core`); on a machine that enters the kernel below EL2, the system clock and no cache count |
-| uefi, linux, wasm | a system clock (`system`), at the rate `describe` reports | none |
+| uefi, process host, wasm | a system clock (`system`), at the rate `describe` reports | none |
 
 A target states the same in its `[counters]` table, as the facts of the
 target capabilities `counter.cycles` (`clock = "core" | "system"`) and

@@ -45,7 +45,7 @@
 
 use crate::abi::kernel_abi::lane;
 use crate::kernel::mem::table::Table as BootTable;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::workload::owner::OwnerHandle;
 // The lane lock's compare-exchange: ARMv6-M (RP2040) has no LDREX/STREX, and
 // `arch::atomic` supplies it there over a critical section.
@@ -182,7 +182,7 @@ unsafe fn size_lanes(lanes: usize) -> i32 {
         && live.reserve(lanes).is_ok()
         && live.grow(lanes).is_ok();
     if !sized || ops.len() < 3 * lanes || live.len() < lanes {
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     }
     // The ring's slots are `[0, 3 * old cap)`; lay the queued changes out
     // from slot 0 so the larger ring keeps their order.
@@ -277,12 +277,12 @@ impl Lanes<'_> {
 
 /// The module at `slot` serves up to `cap` lanes (its manifest's `[lanes]`,
 /// read as it is instantiated); a lane endpoint naming `name_hash` resolves
-/// to it. A refusal refuses the module. `EINVAL` for no lanes or more than a key can name, `EEXIST` when
-/// another live target carries the name, `ENOSPC` when the kernel cannot
+/// to it. A refusal refuses the module. `INVALID` for no lanes or more than a key can name, `EXISTS` when
+/// another live target carries the name, `NO_SPACE` when the kernel cannot
 /// hold that many lanes or that many targets.
 pub fn declare(slot: usize, name_hash: u32, cap: usize) -> i32 {
     if cap == 0 || cap > LANE_CEILING {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let generation = crate::kernel::exec::scheduler::module_slot_generation(slot);
     with_lanes(|l| {
@@ -301,10 +301,10 @@ pub fn declare(slot: usize, name_hash: u32, cap: usize) -> i32 {
             .flatten()
             .any(|t| t.name_hash == name_hash)
         {
-            return errno::EEXIST;
+            return answer::EXISTS;
         }
         let Some(free) = l.q.targets.iter().position(Option::is_none) else {
-            return errno::ENOSPC;
+            return answer::NO_SPACE;
         };
         let total: usize = l.q.targets.iter().flatten().map(|t| t.cap).sum::<usize>() + cap;
         // SAFETY: `LANES_LOCK` is held for the closure's duration.
@@ -334,9 +334,9 @@ pub fn resolve(name_hash: u32) -> Option<usize> {
     })
 }
 
-/// Hand a lane of `owner` to the target at `target`. `ENODEV` for a slot
-/// that serves no lanes, `EINVAL` for a missing or shared channel, `EEXIST`
-/// for an `(owner, key)` the target already holds, `ENOSPC` past its
+/// Hand a lane of `owner` to the target at `target`. `NO_DEVICE` for a slot
+/// that serves no lanes, `INVALID` for a missing or shared channel, `EXISTS`
+/// for an `(owner, key)` the target already holds, `NO_SPACE` past its
 /// capacity.
 ///
 /// # Safety
@@ -349,24 +349,24 @@ pub unsafe fn attach(
     events: i32,
 ) -> i32 {
     if commands < 0 || events < 0 || commands == events {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     with_lanes(|l| {
         let Some(t) = l.target(target) else {
-            return errno::ENODEV;
+            return answer::NO_DEVICE;
         };
         let mut held = 0usize;
         for x in l.live.iter().flatten().filter(|x| x.target == target) {
             if x.owner == owner && x.key == key {
-                return errno::EEXIST;
+                return answer::EXISTS;
             }
             held += 1;
         }
         if held >= t.cap {
-            return errno::ENOSPC;
+            return answer::NO_SPACE;
         }
         let Some(free) = l.live.iter().position(Option::is_none) else {
-            return errno::ENOSPC;
+            return answer::NO_SPACE;
         };
         let pushed = l.push(LaneOp {
             op: lane::OP_ATTACH,
@@ -378,7 +378,7 @@ pub unsafe fn attach(
         });
         debug_assert!(pushed, "a live lane always has queue room");
         if !pushed {
-            return errno::EAGAIN;
+            return answer::RETRY;
         }
         l.live[free] = Some(LiveLane {
             owner,
@@ -499,10 +499,10 @@ pub fn reset() {
 
 /// The next queued lane change for the target at `slot`, as a
 /// `kernel_abi::lane` record in `out` (`LANE_TAKE`): `RECORD_LEN`, 0 when
-/// none is queued, or `EACCES` for a module that serves no lanes.
+/// none is queued, or `DENIED` for a module that serves no lanes.
 pub fn take(slot: usize, out: &mut [u8]) -> i32 {
     if out.len() < lane::RECORD_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let taken = with_lanes(|l| {
         l.target(slot)?;
@@ -519,7 +519,7 @@ pub fn take(slot: usize, out: &mut [u8]) -> i32 {
         Some(Some(op))
     });
     let op = match taken {
-        None => return errno::EACCES,
+        None => return answer::DENIED,
         Some(None) => return 0,
         Some(Some(op)) => op,
     };

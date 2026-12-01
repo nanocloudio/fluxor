@@ -272,7 +272,7 @@ pub fn read_package(path: &Path) -> Result<PackageSource, String> {
     })
 }
 
-/// A package's params: its linux graphs' `params:`, which every linux
+/// A package's params: its process host graphs' `params:`, which every such
 /// implementation declares alike. An applet's graph declares none: it takes
 /// argv.
 pub fn package_params(
@@ -282,7 +282,7 @@ pub fn package_params(
     let first = graphs.first().cloned().unwrap_or_default();
     if graphs.iter().any(|g| g != &first) {
         return Err(format!(
-            "workload package '{}': its linux graphs declare different `params:`; one package has one \
+            "workload package '{}': its process host graphs declare different `params:`; one package has one \
              set of params",
             src.name
         ));
@@ -299,10 +299,11 @@ pub fn package_params(
 
 /// A package source manifest checked the way the publish reads it: its
 /// identity, its place (`packaging/<service|applet>/<name>/workload.toml`
-/// of `project_root`, with the role its directory names), and each linux
-/// graph read with its includes expanded and rendered with its params'
-/// defaults and examples. Returns `(graph path, rendered expanded graph)`
-/// per linux implementation, for `fluxor build --check`.
+/// of `project_root`, with the role its directory names), and each process
+/// host graph (an implementation whose target has `[kernel] process`) read
+/// with its includes expanded and rendered with its params' defaults and
+/// examples. Returns `(graph path, rendered expanded graph)` per such
+/// implementation, for `fluxor build --check`.
 pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let src = read_package(path)?;
     let at = |e: String| format!("{}: {e}", path.display());
@@ -333,17 +334,17 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
             kind.role()
         )));
     }
-    let linux: Vec<&PathBuf> = src
+    let hosted: Vec<&PathBuf> = src
         .implementations
         .iter()
-        .filter(|(t, _)| t == "linux")
+        .filter(|(t, _)| crate::target::is_process_target(t))
         .map(|(_, g)| g)
         .collect();
-    if linux.is_empty() {
-        return Err(at("no linux implementation to check".into()));
+    if hosted.is_empty() {
+        return Err(at("no process host implementation to check".into()));
     }
     let mut read = Vec::new();
-    for graph in &linux {
+    for graph in &hosted {
         let (doc, declared) = crate::stack::read_expanded(graph, project_root, None)
             .map_err(|e| format!("{}: {e}", graph.display()))?;
         read.push((graph, doc, declared));
@@ -524,20 +525,20 @@ mod tests {
 
     const PACKAGE: &str =
         "[workload]\nname = \"N\"\nversion = \"1\"\nrole = \"R\"\n\n[[implementation]]\n\
-         target = \"linux\"\ngraph = \"linux.yaml\"\n";
+         target = \"$HOST\"\ngraph = \"$HOST.yaml\"\n";
 
     fn package(root: &Path, dir: &str, name: &str, role: &str) {
         write(
             root,
             &format!("{dir}/{name}/workload.toml"),
-            &PACKAGE
+            &crate::test_host::sub(PACKAGE)
                 .replace("\"N\"", &format!("\"{name}\""))
                 .replace("\"R\"", &format!("\"{role}\"")),
         );
         write(
             root,
-            &format!("{dir}/{name}/linux.yaml"),
-            "target: linux\nmodules:\n  - name: out\n    type: cli_out\n",
+            &format!("{dir}/{name}/{}.yaml", crate::test_host::host()),
+            &crate::test_host::sub("target: $HOST\nmodules:\n  - name: out\n    type: cli_out\n"),
         );
     }
 
@@ -619,7 +620,7 @@ mod tests {
         write(
             root,
             "packaging/service/other/workload.toml",
-            &PACKAGE
+            &crate::test_host::sub(PACKAGE)
                 .replace("\"N\"", "\"svc2\"")
                 .replace("\"R\"", "\"service\""),
         );
@@ -648,9 +649,9 @@ mod tests {
         package(root, "packaging/applet", "tool", "cli");
         write(
             root,
-            "packaging/applet/tool/linux.yaml",
-            "target: linux\nparams:\n  n: {type: integer, default: 1}\nmodules:\n  - name: out\n    \
-             type: cli_out\n    level: ${param:n}\n",
+            &crate::test_host::sub("packaging/applet/tool/$HOST.yaml"),
+            &crate::test_host::sub("target: $HOST\nparams:\n  n: {type: integer, default: 1}\nmodules:\n  - name: out\n    \
+             type: cli_out\n    level: ${param:n}\n"),
         );
         let e = check_package(&root.join("packaging/applet/tool/workload.toml"), root).unwrap_err();
         assert!(e.contains("an applet takes argv"), "{e}");

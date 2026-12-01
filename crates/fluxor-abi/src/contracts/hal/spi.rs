@@ -18,7 +18,7 @@ pub use super::super::super::registry::spi::TRANSFER_START;
 
 /// The SPI modes this controller drives, as the [`caps`] word. `handle = -1`
 /// (or a bound handle); `arg` out is exactly 4 bytes, the `u32` LE word; no
-/// `data`. Returns 0. Every provider implements it; `ENOSYS` from `CAPS`
+/// `data`. Returns 0. Every provider implements it; `UNKNOWN_OP` from `CAPS`
 /// means there is no provider. A caller opens or configures a mode only
 /// when its bit is set.
 pub use super::super::super::registry::spi::CAPS;

@@ -1,12 +1,7 @@
 // ML-DSA (FIPS 204) — the module-lattice digital signature algorithm,
 // all three parameter sets. Pure Rust, no_std, no heap.
 //
-// REQUIRED INCLUDE SET — this file is written for the flat `include!()`
-// consumption pattern (see crates/fluxor-sdk/src/lib.rs `sdk_flat`) and
-// references items defined in sibling SDK files by bare name. A consumer
-// that `include!()`s or `#[path]`-mounts ml_dsa.rs MUST also mount:
-//
-//   - sha3.rs — `Keccak`, `SHAKE128_RATE`, `SHAKE256_RATE`, `SHAKE_PAD`
+// It takes Keccak and the SHAKE rates from `sha3`.
 //
 // ML-DSA is a Fiat-Shamir-with-aborts signature over the ring
 // Z_q[X]/(X^256 + 1) with q = 8380417. Signing samples a masking vector,

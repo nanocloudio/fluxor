@@ -23,14 +23,6 @@
 //! | 3   | content_type | str  | (none)        | `content-type` meta of a request   |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -405,10 +397,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<PosterState>() {
-            return -5;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut PosterState);
         s.init(syscalls as *const SyscallTable);
@@ -418,7 +410,7 @@ pub unsafe extern "C" fn module_new(
                                   // the graph wires one of them.
         let publish_chan = dev_channel_port(sys, 1, 2); // out[2]
         if out_chan >= 0 && publish_chan >= 0 {
-            return -22;
+            return abi::answer::INVALID;
         }
         s.publish = u8::from(publish_chan >= 0);
         s.request_chan = if s.publish != 0 {
@@ -439,7 +431,7 @@ pub unsafe extern "C" fn module_new(
         if s.oversize {
             let why = b"[exchange_poster] refusing to construct: `path` or `content_type` is longer than its field";
             dev_log(sys, 1, why.as_ptr(), why.len());
-            return -22;
+            return abi::answer::INVALID;
         }
         0
     }
@@ -450,7 +442,7 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut PosterState);
         step_send(s);

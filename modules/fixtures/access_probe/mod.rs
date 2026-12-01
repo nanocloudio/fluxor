@@ -6,27 +6,19 @@
 //!
 //! On its first step it checks, in order (the case number is what a failure
 //! names):
-//!   1. opening an aperture past the machine's last is refused ENOENT, and a
-//!      read through a handle naming none is refused EBADF;
+//!   1. opening an aperture past the machine's last is refused NOT_FOUND, and a
+//!      read through a handle naming none is refused BAD_HANDLE;
 //!   2. a read of aperture 0's first register (offset 0) is served;
-//!   3. an unaligned read (offset 1) is refused EFAULT;
-//!   4. a read past the aperture's end is refused EFAULT;
-//!   5. a cache flush naming no allocation of its own is refused EBADF;
+//!   3. an unaligned read (offset 1) is refused BAD_ADDRESS;
+//!   4. a read past the aperture's end is refused BAD_ADDRESS;
+//!   5. a cache flush naming no allocation of its own is refused BAD_HANDLE;
 //!   6. a flush of a streaming DMA buffer it was given is served;
 //!   7. a flush running past that buffer's end, or whose end wraps, is
-//!      refused EFAULT.
+//!      refused BAD_ADDRESS.
 //!
 //! **Pipeline:** standalone — no channels required.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -37,9 +29,7 @@ use fluxor_rt::*;
 
 use abi::contracts::hal::metal_device as md;
 
-const ENOENT: i32 = -2;
-const EFAULT: i32 = -14;
-const EBADF: i32 = -9;
+use abi::answer::{BAD_ADDRESS, BAD_HANDLE, NOT_FOUND};
 
 #[repr(C)]
 struct AccessProbeState {
@@ -48,7 +38,7 @@ struct AccessProbeState {
     _pad: [u8; 7],
 }
 
-/// Open aperture `index`: its handle and length, or the errno.
+/// Open aperture `index`: its handle and length, or the answer.
 unsafe fn mmio_open(sys: &SyscallTable, index: u8) -> Result<(i32, u32), i32> {
     let mut arg = [0u8; md::mmio::OPEN_LEN];
     arg[0] = index;
@@ -81,7 +71,7 @@ unsafe fn mmio_read(sys: &SyscallTable, aperture: i32, offset: u32) -> i32 {
 /// The first failing case, or 0 when every case holds.
 unsafe fn run_cases(sys: &SyscallTable) -> u8 {
     let forged = abi::kernel_abi::handle::encode(abi::registry::metal_device::ID, 0, 0x3FFF);
-    if mmio_open(sys, 0xFF) != Err(ENOENT) || mmio_read(sys, forged, 0) != EBADF {
+    if mmio_open(sys, 0xFF) != Err(NOT_FOUND) || mmio_read(sys, forged, 0) != BAD_HANDLE {
         return 1;
     }
     let Ok((ap, len)) = mmio_open(sys, 0) else {
@@ -90,13 +80,15 @@ unsafe fn run_cases(sys: &SyscallTable) -> u8 {
     if mmio_read(sys, ap, 0) != 0 {
         return 2;
     }
-    if mmio_read(sys, ap, 1) != EFAULT {
+    if mmio_read(sys, ap, 1) != BAD_ADDRESS {
         return 3;
     }
-    if mmio_read(sys, ap, len) != EFAULT {
+    if mmio_read(sys, ap, len) != BAD_ADDRESS {
         return 4;
     }
-    if dev_dma_flush(sys, -1, 0, 64) != EBADF || dev_dma_flush(sys, forged, 0, 64) != EBADF {
+    if dev_dma_flush(sys, -1, 0, 64) != BAD_HANDLE
+        || dev_dma_flush(sys, forged, 0, 64) != BAD_HANDLE
+    {
         return 5;
     }
     let Some(buf) = dev_dma_alloc_streaming(sys, 64, 64) else {
@@ -105,8 +97,8 @@ unsafe fn run_cases(sys: &SyscallTable) -> u8 {
     if dev_dma_flush(sys, buf.handle, 0, 64) != 0 {
         return 6;
     }
-    if dev_dma_flush(sys, buf.handle, 32, 64) != EFAULT
-        || dev_dma_flush(sys, buf.handle, u32::MAX - 31, 64) != EFAULT
+    if dev_dma_flush(sys, buf.handle, 32, 64) != BAD_ADDRESS
+        || dev_dma_flush(sys, buf.handle, u32::MAX - 31, 64) != BAD_ADDRESS
     {
         return 7;
     }
@@ -135,10 +127,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() {
-        return -2;
+        return abi::answer::INVALID;
     }
     if state.is_null() || state_size < core::mem::size_of::<AccessProbeState>() {
-        return -3;
+        return abi::answer::INVALID;
     }
     let s = &mut *(state as *mut AccessProbeState);
     s.syscalls = syscalls as *const SyscallTable;

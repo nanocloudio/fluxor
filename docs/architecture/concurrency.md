@@ -12,7 +12,7 @@ core that has a domain:
 | RP2350 | 2 | up to 4: domain 1 on core 1, domains 0, 2, 3 on core 0 | one loop per core over its domains; core 1 parks whenever XIP is detached |
 | BCM2712 (Pi 5) | 4 | up to 4, domain d on core d | one bare-metal domain loop per core, each running its own domain's modules |
 | uefi | up to 4 used | up to 4, domain d on core d | as BCM2712: the boot core runs domain 0, secondary n runs domain n |
-| Linux | 1 (cooperative) | up to 4, all on one thread | the main thread of the process runs a pass of every domain in index order (`pass::tick_all`) |
+| Process host | 1 (cooperative) | up to 4, all on one thread | the main thread of the process runs a pass of every domain in index order (`pass::tick_all`) |
 | WASM | 1 (single-threaded) | up to 4, all on one thread | the browser host calls `kernel_step()` on its event loop, which runs a pass of every domain in index order |
 
 This document classifies every `static mut` in `src/kernel/` by access
@@ -44,7 +44,7 @@ After init these are read-only. The multi-core platforms (bcm2712, uefi)
 publish them to their secondaries with the release store `domains::release()`
 makes, which each secondary's acquire load pairs with before it reads them;
 the RP2350 lets core 1 leave its wait in RAM after the same release; RP2040,
-Linux and WASM have no secondary core to release. Writes during
+the process host and WASM have no secondary core to release. Writes during
 reconfigure happen on core 0 with all secondaries parked, restoring
 boot-only semantics for the duration of the rebuild. The parsed config's
 module entries borrow their params from the resident config blob in place
@@ -60,7 +60,7 @@ over the bounded bookkeeping and never while the carved bytes are zeroed.
 The boot-sized kernel tables (`src/kernel/mem/table.rs`) move to a larger
 block only while a graph is prepared, and the block a table moves out of is
 freed at once: on bcm2712 and uefi to the carve zone, for the next carve,
-and on Linux to the host's allocator. The move copies the table, publishes the new block
+and on a process host to the host's allocator. The move copies the table, publishes the new block
 with a release store, and then frees the old one, so the argument that no
 reader can still hold the old block is made per platform.
 
@@ -92,11 +92,11 @@ its next read. Interrupts are covered by three facts:
 A table its own lock guards (the net-attach lane tables) may move on a step,
 on any core, under that lock, which every reader of it holds.
 
-On Linux the hosted runtime reads its tables from one thread. The scheduler,
+On a process host the runtime reads its tables from one thread. The scheduler,
 every module step and every call a module makes run on the main thread,
 which takes a rebuild between passes, when no pass holds a slice. The
 runtime's other threads (the process executor's and the CLI's pipe pumps, the
-`host_mount` workers, the resolver, GPU and display threads, the `net_route`
+resolver, GPU and display threads, the `net_route`
 prober and announcer, the audio callback) exchange with the scheduler through
 bridges, channels and their own locked state, never a kernel table. Their log
 records reach the owner-attribution tee, which reads the module owner table
@@ -203,7 +203,7 @@ monotonic and ledger counters, the log and telemetry rings) go through the
 critical section (`arch/critical_section_impl.rs`), which masks the local
 core's interrupts and then takes one lock word with the exclusive accesses
 (`arch/core_lock.rs`); a nested section takes the lock once. The platform
-providers (`gpio`, `platform_dma`, `platform_dma_fd`, the raw register
+providers (`gpio`, `platform_dma`, `platform_dma_handle`, the raw register
 bridges) run each call inside the same section while core 1 runs a domain
 (`rp_providers::exclusive`). Every lock word and every atomic is a static in
 main SRAM, the only memory where the two cores' exclusive accesses are
@@ -226,7 +226,7 @@ them goes through `with_xip_detached` (`rp/flash.rs`), on core 0 only: core
 with its interrupts masked, records from inside that loop that it has
 parked, and returns only once core 0 has restored XIP. Core 0 waits no
 longer than the deadline of the step core 1 is in plus a millisecond, and
-answers `EBUSY` past it. Core 1 is started for the first graph that places a
+answers `BUSY` past it. Core 1 is started for the first graph that places a
 module on it, waits in the same RAM loop until that graph is released, and
 parks there for a structural quiesce. Core 0 detaches only once core 1 has
 joined both quiesces (`domains::in_loop`): a core that has joined one is
@@ -265,14 +265,14 @@ and never a structural one; the primary serves it between two module steps,
 at its pass boundary and inside its own waits for the other cores to park,
 as the caller (its module context, grants and realm), and the call returns
 its answer synchronously, the caller's frame and lends live throughout. A
-caller whose module slot was freed while it waited is answered `ESRCH`.
+caller whose module slot was freed while it waited is answered `NO_SUBJECT`.
 While its call runs the caller counts as parked for a structural quiesce the
 call itself takes (an add, a removal), as the primary's own pass is
 suspended under such a call; a posted call is served before a structural
 change lands, so the change never lands under a step in flight. The time
 the caller waits is not its module's: its step deadline moves past it, and
 the time core 0 serves is not core 0's stepping module's. Called from an
-interrupt handler, a primary-core op answers `ENOTSUP`.
+interrupt handler, a primary-core op answers `WRONG_MODE`.
 
 **Faults.** A module's fault on core 1 is taken by its policy like any
 other, and the work of the policy is core 0's: on every kernel that runs
@@ -292,7 +292,7 @@ reset) it first returns core 1 to the bootrom, so nothing runs beside it.
 A static declared inside a function is an atomic, never a `static mut`:
 the gateway's refusal-log throttle (`LOGGED`, `src/kernel/module/gateway.rs`),
 the key vault's once-only warning (`WARNED`), the host page size read once
-(`PAGE`, Linux), and the gateway's minted-handle table (`MINTED`). The
+(`PAGE`, process host), and the gateway's minted-handle table (`MINTED`). The
 throttles and once-flags tolerate a race with at worst a duplicate log
 line; the handle table is updated by compare-exchange.
 

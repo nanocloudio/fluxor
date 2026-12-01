@@ -29,7 +29,7 @@ fn composition_record(
     if rc >= 0 {
         return Ok(rc as usize);
     }
-    if rc == ERANGE {
+    if rc == SHORT_BUFFER {
         return Err(u32::from_le_bytes([a[0], a[1], a[2], a[3]]) as usize);
     }
     Err(0)
@@ -39,34 +39,34 @@ fn composition_record(
 /// signature, both written into the caller's `buf`.
 fn attest_composition(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some(challenge) = kv::attest_composition::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     if arg.len() < kv::attest_composition::ARG_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let sl = slots(s)[idx];
     if !sl.permits(kv::usage::SIGN) {
-        return EACCES;
+        return DENIED;
     }
     let sig_len = suite_signature_len(sl.suite);
     if sig_len == 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let custody = current_custody(s);
     let room = buf.len().saturating_sub(sig_len);
     let rec_len = match composition_record(s, &challenge, custody, &mut buf[..room]) {
         Ok(n) => n,
-        Err(0) => return ENOMEM,
+        Err(0) => return NO_MEMORY,
         Err(need) => {
             kv::attest_composition::set_len(arg, need + sig_len);
-            return ERANGE;
+            return SHORT_BUFFER;
         }
     };
     let Some((rec, sig)) = buf.split_at_mut_checked(rec_len) else {
-        return ERROR;
+        return FAILED;
     };
     let Some(written) = sign_bytes(s, idx, rec, &mut sig[..sig_len]) else {
-        return ERROR;
+        return FAILED;
     };
     (rec_len + written) as i32
 }
@@ -76,7 +76,7 @@ fn attest_composition(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8])
 fn attest_key(s: &mut State, subject: i32, args: &[u8], out: &mut [u8]) -> i32 {
     use kv::attest_key as a;
     if args.len() < a::ARG_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let jk = job_key(s, kv::ATTEST_KEY, subject, args, &[]);
     let i = match resolve(s, subject) {
@@ -84,7 +84,7 @@ fn attest_key(s: &mut State, subject: i32, args: &[u8], out: &mut [u8]) -> i32 {
         Err(e) => return e,
     };
     if out.len() < a::RECORD_LEN {
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let sl = slots(s)[i];
     let mut record = [0u8; a::RECORD_LEN];
@@ -115,7 +115,7 @@ fn attest_key(s: &mut State, subject: i32, args: &[u8], out: &mut [u8]) -> i32 {
     #[cfg(target_arch = "arm")]
     let _ = jk;
     if is_rsa_suite(sl.suite) || sl.key_len == 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let custody = if sl.flags & FLAG_CLEAR != 0 {
         kv::custody::SOFTWARE
@@ -132,14 +132,14 @@ fn attest_key(s: &mut State, subject: i32, args: &[u8], out: &mut [u8]) -> i32 {
     if pub_len != 0 && pub_len <= 65 && sl.permits(kv::usage::EXPORT_PUBLIC) {
         let mut p = [0u8; 65];
         if !write_public(s, i, &mut p[..pub_len]) {
-            return ERROR;
+            return FAILED;
         }
         let mut h = Sha256::new();
         h.update(&p[..pub_len]);
         record[a::R_THUMBPRINT..a::R_THUMBPRINT + 32].copy_from_slice(&h.finalize());
     } else if pub_len > 65 && sl.permits(kv::usage::EXPORT_PUBLIC) {
         let Some(t) = wide_public_thumbprint(s, i) else {
-            return ERROR;
+            return FAILED;
         };
         record[a::R_THUMBPRINT..a::R_THUMBPRINT + 32].copy_from_slice(&t);
     }
@@ -157,7 +157,7 @@ fn attest_record_out(
     use kv::attest_key as a;
     record[a::R_CUSTODY] = custody;
     let Some(composition) = composition_digest(s, custody) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     record[a::R_COMPOSITION..a::R_COMPOSITION + 32].copy_from_slice(&composition);
     out[..a::RECORD_LEN].copy_from_slice(record);

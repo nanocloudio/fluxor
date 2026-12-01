@@ -57,6 +57,9 @@ pub enum Pushed {
     Dropped,
     /// Dropped because no consumer is active and the ring discards then.
     NoConsumer,
+    /// Written as history while no consumer is active ([`Ring::try_push`]
+    /// alone reports it; [`Ring::push`] answers `Written`).
+    Unread,
 }
 
 /// A ring of `CAP` bytes (a power of two) with `N` consumer slots.
@@ -144,7 +147,7 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
 
     /// Publish a record of `len` bytes whose byte `i` is `byte(i)`, whole or
     /// not at all.
-    pub fn push(&self, len: usize, mut byte: impl FnMut(usize) -> u8) -> Pushed {
+    pub fn push(&self, len: usize, byte: impl FnMut(usize) -> u8) -> Pushed {
         if len == 0 {
             return Pushed::Written;
         }
@@ -175,6 +178,55 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
             }
             return Pushed::Dropped;
         }
+        self.write_at(head, len, byte);
+        Pushed::Written
+    }
+
+    /// [`push`](Self::push) with room held back: the record is published
+    /// only if every active consumer still has `reserve` bytes of room after
+    /// it. Refused, it is written nowhere and counted, like a drop, against
+    /// each consumer it would have crowded (`Dropped`). With no consumer
+    /// active it is kept as history when [`WhenIdle::Retain`] (`Unread`) and
+    /// discarded otherwise (`NoConsumer`).
+    pub fn try_push(&self, len: usize, reserve: usize, byte: impl FnMut(usize) -> u8) -> Pushed {
+        if len == 0 {
+            return Pushed::Written;
+        }
+        if len.saturating_add(reserve) > CAP {
+            self.count_drop_all(len);
+            return Pushed::Dropped;
+        }
+        let _g = self.lock();
+        let head = self.head.load(Ordering::Relaxed);
+        let mut any_active = false;
+        let mut short = [false; N];
+        for (slot, s) in short.iter_mut().enumerate() {
+            if self.active[slot].load(Ordering::Acquire) {
+                any_active = true;
+                *s = self.lag(slot, head) + len + reserve > CAP;
+            }
+        }
+        if short.contains(&true) {
+            let unit = self.unit(len);
+            for (slot, _) in short.iter().enumerate().filter(|(_, s)| **s) {
+                self.dropped[slot].fetch_add(unit, Ordering::Relaxed);
+            }
+            return Pushed::Dropped;
+        }
+        if !any_active && self.when_idle == WhenIdle::Discard {
+            return Pushed::NoConsumer;
+        }
+        self.write_at(head, len, byte);
+        if any_active {
+            Pushed::Written
+        } else {
+            Pushed::Unread
+        }
+    }
+
+    /// Copy a record to `head` and publish it. The caller holds the lock
+    /// and has found room.
+    fn write_at(&self, head: u32, len: usize, mut byte: impl FnMut(usize) -> u8) {
         let base = self.buf.get().cast::<u8>();
         for i in 0..len {
             let idx = (head.wrapping_add(i as u32) as usize) & Self::MASK;
@@ -184,7 +236,6 @@ impl<const CAP: usize, const N: usize> Ring<CAP, N> {
         }
         self.head
             .store(head.wrapping_add(len as u32), Ordering::Release);
-        Pushed::Written
     }
 
     /// [`push`](Self::push) a byte slice.

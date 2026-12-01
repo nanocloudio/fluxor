@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 grants = ["telemetry"]
 
 # Owner-plan probe: reads the resource ledger's `owners` pool from the

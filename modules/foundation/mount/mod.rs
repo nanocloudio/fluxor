@@ -32,21 +32,13 @@
 //! the mount slot.
 //!
 //! A mount may name `platform` as its volume: the platform's own FS provider
-//! (the host filesystem on Linux), beneath this module.
+//! (the host filesystem on a process host), beneath this module.
 //!
 //! # Configuration
 //!
 //!   mounts: "/boot=sd0;/data=nvme0"   (prefix=volume, ';'-separated)
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -69,21 +61,12 @@ const FS_LINK: u32 = abi::registry::fs::LINK;
 const FS_RMDIR: u32 = abi::registry::fs::RMDIR;
 const FS_CAPS: u32 = abi::registry::fs::CAPS;
 
-// errno
-const EINVAL: i32 = -22;
-const EAGAIN: i32 = -11;
-const ENODEV: i32 = -19;
-const EBADF: i32 = -9;
-const ENFILE: i32 = -23;
-/// A two-path op whose paths live on different volumes.
-const EXDEV: i32 = -18;
-
 /// Mount-table entries. Several prefixes may share one volume, so this bounds
 /// prefixes, not backends. The number of DISTINCT volumes is capped lower, by
 /// the kernel's per-target `MAX_CHAIN_DEPTH` (one layer for this module plus
 /// one per volume): 7 on bcm2712/host, 3 on rp2350, 2 on rp2040. A volume past
-/// that ceiling fails to register with `EBUSY` and its mounts resolve to
-/// `ENODEV`.
+/// that ceiling fails to register with `BUSY` and its mounts resolve to
+/// `NO_DEVICE`.
 const MAX_MOUNTS: usize = 8;
 const MAX_OPEN: usize = 64;
 const PREFIX_MAX: usize = 48;
@@ -133,7 +116,7 @@ impl MountEntry {
 struct OpenSlot {
     in_use: bool,
     /// Set when the backing volume is unmounted; the next op on this handle
-    /// fails `ENODEV` and frees the slot (the lease/revocation the storage
+    /// fails `NO_DEVICE` and frees the slot (the lease/revocation the storage
     /// contract specifies, enforced at the handle authority — this module).
     revoked: bool,
     mount_idx: u8,
@@ -166,7 +149,7 @@ struct MountState {
     /// Cumulative FS ops forwarded to a volume backend (metric id 0).
     ops_routed: u64,
     /// Cumulative ops that matched no mount prefix, or whose volume had been
-    /// unmounted under them — every one is an `ENODEV` the caller saw (id 1).
+    /// unmounted under them — every one is an `NO_DEVICE` the caller saw (id 1).
     /// A step in this counter is the signal that a drive went away or a mount
     /// table names a prefix nothing serves.
     route_misses: u64,
@@ -245,7 +228,7 @@ unsafe fn parse_mounts(s: &mut MountState, d: *const u8, len: usize) {
 // ── hotplug control (add / remove a volume at runtime) ──────────────────────
 
 /// Mark every open handle on volume `mi` revoked, so in-flight consumers
-/// get `ENODEV`; a fresh open after re-add routes to the new backend.
+/// get `NO_DEVICE`; a fresh open after re-add routes to the new backend.
 ///
 /// Each backend file is closed now, while the entry still names its volume:
 /// the consumer's handle stays until its next op reports the revocation, but
@@ -429,7 +412,7 @@ unsafe fn rewrite_path(s: &mut MountState, mi: usize, path: *const u8, path_len:
 }
 
 /// [`rewrite_path`] into `s.scratch[at..]`. The same path and mount table
-/// always give the same bytes, so a re-ask after `EINPROGRESS` reaches the
+/// always give the same bytes, so a re-ask after `IN_PROGRESS` reaches the
 /// backend byte-identical.
 unsafe fn rewrite_path_at(
     s: &mut MountState,
@@ -463,19 +446,19 @@ unsafe fn rewrite_path_at(
 
 /// Route a two-path op (`RENAME`, `LINK`: `[src_len:u16][src][dst_len:u16]
 /// [dst]`). Both paths must live on one mount — a volume cannot rename onto
-/// another (`EXDEV`). The forwarded argument is both paths prefix-stripped,
+/// another (`CROSS_DEVICE`). The forwarded argument is both paths prefix-stripped,
 /// in the same layout.
 unsafe fn route_two_paths(s: &mut MountState, op: u32, arg: *mut u8, arg_len: usize) -> i32 {
     if arg.is_null() || arg_len < 4 {
-        return EINVAL;
+        return abi::answer::INVALID;
     }
     let sl = u16::from_le_bytes([*arg, *arg.add(1)]) as usize;
     if sl == 0 || sl > PATH_MAX || 2 + sl + 2 > arg_len {
-        return EINVAL;
+        return abi::answer::INVALID;
     }
     let dl = u16::from_le_bytes([*arg.add(2 + sl), *arg.add(3 + sl)]) as usize;
     if dl == 0 || dl > PATH_MAX || 4 + sl + dl > arg_len {
-        return EINVAL;
+        return abi::answer::INVALID;
     }
     let src = arg.add(2) as *const u8;
     let dst = arg.add(4 + sl) as *const u8;
@@ -484,10 +467,10 @@ unsafe fn route_two_paths(s: &mut MountState, op: u32, arg: *mut u8, arg_len: us
         longest_prefix_match(s, dst, dl),
     ) else {
         s.route_misses = s.route_misses.wrapping_add(1);
-        return ENODEV;
+        return abi::answer::NO_DEVICE;
     };
     if ms != md {
-        return EXDEV;
+        return abi::answer::CROSS_DEVICE;
     }
     let n1 = rewrite_path_at(s, ms, src, sl, 2);
     let at = 2 + n1;
@@ -505,7 +488,7 @@ unsafe fn route_two_paths(s: &mut MountState, op: u32, arg: *mut u8, arg_len: us
 /// Forward a path op to the backend for mount `mi`, through the handle
 /// bound to its volume: bound on first use and kept, and bound again after
 /// a refusal (a volume whose backend has not registered yet answers
-/// `ENODEV`). A handle an open through it returns is routed to that backend.
+/// `NO_DEVICE`). A handle an open through it returns is routed to that backend.
 unsafe fn call_volume(s: &mut MountState, mi: usize, op: u32, arg: *mut u8, arg_len: usize) -> i32 {
     let sys = &*s.syscalls;
     if s.mounts[mi].bound < 0 {
@@ -576,11 +559,11 @@ unsafe fn alloc_slot(s: &mut MountState, mount_idx: u8, backend_handle: i32) -> 
 /// The FS provider dispatch. Routes open-family and one-shot ops by path
 /// prefix; routes handle-bound ops by the mount slot recorded at open.
 ///
-/// Every answer of the backend passes through unchanged, `EAGAIN` and
-/// `EINPROGRESS` included: a caller re-asking after `EINPROGRESS` sends the
+/// Every answer of the backend passes through unchanged, `RETRY` and
+/// `IN_PROGRESS` included: a caller re-asking after `IN_PROGRESS` sends the
 /// same bytes, and the deterministic prefix rewrite and the handle the slot
 /// recorded hand the backend the same bytes too, so the backend sees the
-/// identical request it took. An open answered `EINPROGRESS` takes no
+/// identical request it took. An open answered `IN_PROGRESS` takes no
 /// mount slot until the re-ask that decides it returns a handle.
 unsafe fn mount_dispatch(
     s: &mut MountState,
@@ -597,7 +580,7 @@ unsafe fn mount_dispatch(
                 Some(i) => i,
                 None => {
                     s.route_misses = s.route_misses.wrapping_add(1);
-                    return ENODEV;
+                    return abi::answer::NO_DEVICE;
                 }
             };
             let n = rewrite_path(s, mi, arg, arg_len);
@@ -612,7 +595,7 @@ unsafe fn mount_dispatch(
                     // No free mount slot — close the backend handle so it
                     // doesn't leak, then report the table-full error.
                     call_backend(s, backend_h, FS_CLOSE, core::ptr::null_mut(), 0);
-                    ENFILE
+                    abi::answer::TOO_MANY_OPEN
                 }
             }
         }
@@ -621,7 +604,7 @@ unsafe fn mount_dispatch(
                 Some(i) => i,
                 None => {
                     s.route_misses = s.route_misses.wrapping_add(1);
-                    return ENODEV;
+                    return abi::answer::NO_DEVICE;
                 }
             };
             let n = rewrite_path(s, mi, arg, arg_len);
@@ -632,14 +615,14 @@ unsafe fn mount_dispatch(
         FS_TRUNCATE => {
             // `[len:u64][path]`: route by the path, forward the length.
             if arg.is_null() || arg_len <= 8 || arg_len - 8 > PATH_MAX {
-                return EINVAL;
+                return abi::answer::INVALID;
             }
             let path = arg.add(8);
             let mi = match longest_prefix_match(s, path, arg_len - 8) {
                 Some(i) => i,
                 None => {
                     s.route_misses = s.route_misses.wrapping_add(1);
-                    return ENODEV;
+                    return abi::answer::NO_DEVICE;
                 }
             };
             let n = rewrite_path_at(s, mi, path, arg_len - 8, 8);
@@ -661,25 +644,25 @@ unsafe fn mount_dispatch(
             // No volume up yet: the word is not known, so ask again.
             match mi {
                 Some(i) => call_volume(s, i, FS_CAPS, arg, arg_len),
-                None => EAGAIN,
+                None => abi::answer::RETRY,
             }
         }
         _ => {
             // Handle-bound op: decode the mount slot and forward to the
             // backend that owns it.
             if handle < 0 {
-                return EINVAL;
+                return abi::answer::INVALID;
             }
             let slot = handle as usize;
             if slot >= MAX_OPEN || !s.opens[slot].in_use {
-                return EBADF;
+                return abi::answer::BAD_HANDLE;
             }
             // Revoked by a volume unmount — fail the op and free the slot,
             // per the storage handle lease/revocation contract.
             if s.opens[slot].revoked {
                 s.opens[slot].in_use = false;
                 s.route_misses = s.route_misses.wrapping_add(1);
-                return ENODEV;
+                return abi::answer::NO_DEVICE;
             }
             let bh = s.opens[slot].backend_handle;
             let rc = call_backend_data(s, bh, op, arg, arg_len, data, data_len);
@@ -717,10 +700,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<MountState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut MountState);
         s.init(syscalls as *const SyscallTable);
@@ -744,7 +727,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // The FS path is served through provider calls; the only per-tick work
     // is draining the hotplug control channel (add/remove volumes).
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     // SAFETY: kernel passes this module's initialised state buffer.
     unsafe {
@@ -801,14 +784,14 @@ pub unsafe extern "C" fn module_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return EINVAL;
+        return abi::answer::INVALID;
     }
     // SAFETY: the kernel passes this module's own state buffer, sized for
     // `MountState` and initialised by `module_new`.
     unsafe {
         let s = &mut *(state as *mut MountState);
         if s.syscalls.is_null() {
-            return EINVAL;
+            return abi::answer::INVALID;
         }
         mount_dispatch(s, handle, op, arg, arg_len, data, data_len)
     }

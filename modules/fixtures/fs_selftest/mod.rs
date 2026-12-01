@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! [fs_selftest] PASS <n> checks
-//! [fs_selftest] FAIL <phase> rc=<errno>
+//! [fs_selftest] FAIL <phase> rc=<answer>
 //! ```
 //!
 //! One operation per step is not politeness. The provider answers inside
@@ -21,21 +21,13 @@
 //! between steps: a fixture that ran the whole script in one step would spin
 //! for ever, and would hide precisely the stalls it should be surfacing.
 //!
-//! `EAGAIN` and `EINPROGRESS` are asked again — `EINPROGRESS` with the
+//! `RETRY` and `IN_PROGRESS` are asked again — `IN_PROGRESS` with the
 //! same request — rather than failed. The contract defines both as "ask
 //! again" — a mount that has not resolved, a bounded internal table that is
 //! momentarily full — and a fixture that treated it as failure would report a
 //! defect every time it started before the device did.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -119,7 +111,7 @@ fluxor_rt::name_table!(
 struct SelfTestState {
     syscalls: *const SyscallTable,
     /// Open FS handle, or -1.
-    fd: i32,
+    file: i32,
     /// Current script phase.
     phase: u8,
     /// 1 once a verdict has been logged.
@@ -131,7 +123,7 @@ struct SelfTestState {
     checks: u32,
     /// Bytes written / verified so far within the current phase.
     progress: u32,
-    /// Steps spent in the current phase, so a provider that answers `EAGAIN`
+    /// Steps spent in the current phase, so a provider that answers `RETRY`
     /// forever is reported rather than retried silently until the scenario
     /// times out with no explanation.
     waits: u32,
@@ -139,7 +131,7 @@ struct SelfTestState {
     caps: u32,
     /// Steps since the last heartbeat.
     since_beat: u32,
-    /// Errno recorded with a FAIL verdict, so the heartbeat can repeat it.
+    /// Answer recorded with a FAIL verdict, so the heartbeat can repeat it.
     verdict_rc: i32,
     /// Phase the verdict was reached in.
     verdict_phase: u8,
@@ -148,7 +140,7 @@ struct SelfTestState {
     buf: [u8; 512],
 }
 
-/// A provider that answers `EAGAIN` for this many consecutive steps is not
+/// A provider that answers `RETRY` for this many consecutive steps is not
 /// being transiently busy any more; it is stuck, and saying so beats a
 /// scenario timeout with no line explaining it.
 const MAX_WAITS: u32 = 200_000;
@@ -291,10 +283,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<SelfTestState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut SelfTestState);
         core::ptr::write_bytes(
@@ -303,7 +295,7 @@ pub unsafe extern "C" fn module_new(
             core::mem::size_of::<SelfTestState>(),
         );
         s.syscalls = syscalls as *const SyscallTable;
-        s.fd = -1;
+        s.file = -1;
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
         if is_tlv {
@@ -352,7 +344,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
     s.waits += 1;
     if s.waits > MAX_WAITS {
-        return fail(s, E_AGAIN);
+        return fail(s, answer::RETRY);
     }
 
     match s.phase {
@@ -363,7 +355,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let mut caps = [0u8; 4];
             let rc =
                 (sys.provider_call)(-1, FS_CAPS, caps.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -390,11 +382,11 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             // An existing directory is success, per the contract.
-            if rc < 0 && rc != -17 {
+            if rc < 0 && rc != abi::answer::EXISTS {
                 return fail(s, rc);
             }
             advance(s);
@@ -410,13 +402,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
                 return fail(s, rc);
             }
-            s.fd = rc;
+            s.file = rc;
             advance(s);
             StepReturn::Continue
         }
@@ -437,14 +429,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 i += 1;
             }
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_WRITE,
                 core::ptr::null_mut(),
                 0,
                 chunk.as_mut_ptr(),
                 n,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -457,14 +449,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_FSYNC => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_FSYNC,
                 core::ptr::null_mut(),
                 0,
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -476,7 +468,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_CLOSE => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -486,7 +478,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             if rc < 0 {
                 return fail(s, rc);
             }
-            s.fd = -1;
+            s.file = -1;
             advance(s);
             StepReturn::Continue
         }
@@ -503,7 +495,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -520,7 +512,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let n = rename_arg(&mut arg, TMP_PATH, FINAL_PATH);
             let rc =
                 (sys.provider_call)(-1, FS_RENAME, arg.as_mut_ptr(), n, core::ptr::null_mut(), 0);
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -546,7 +538,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -567,7 +559,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -586,7 +578,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc >= 0 {
@@ -618,7 +610,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -639,7 +631,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 /// position-dependent so a read that lands on the wrong chain fails.
 unsafe fn verify(s: &mut SelfTestState, path: &[u8], len: usize) -> StepReturn {
     let sys = &*s.syscalls;
-    if s.fd < 0 {
+    if s.file < 0 {
         let rc = (sys.provider_call)(
             -1,
             FS_OPEN,
@@ -648,13 +640,13 @@ unsafe fn verify(s: &mut SelfTestState, path: &[u8], len: usize) -> StepReturn {
             core::ptr::null_mut(),
             0,
         );
-        if rc == E_AGAIN || rc == E_INPROGRESS {
+        if rc == answer::RETRY || rc == answer::IN_PROGRESS {
             return StepReturn::Continue;
         }
         if rc < 0 {
             return fail(s, rc);
         }
-        s.fd = rc;
+        s.file = rc;
         s.progress = 0;
         // The size the entry claims must be the size that was written.
         // Reading the bytes back alone cannot catch a size field that
@@ -662,7 +654,7 @@ unsafe fn verify(s: &mut SelfTestState, path: &[u8], len: usize) -> StepReturn {
         // file — so ask the entry directly first.
         let mut st = [0u8; abi::contracts::storage::fs::stat::LEN];
         let rc = (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_STAT,
             st.as_mut_ptr(),
             st.len(),
@@ -674,63 +666,63 @@ unsafe fn verify(s: &mut SelfTestState, path: &[u8], len: usize) -> StepReturn {
         }
         let size = u64::from_le_bytes([st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]]);
         if size != len as u64 {
-            return fail(s, -75); // EOVERFLOW — the entry describes another file
+            return fail(s, -75); // OVERFLOW — the entry describes another file
         }
         return StepReturn::Continue;
     }
     let off = s.progress as usize;
     if off >= len {
         (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fd = -1;
+        s.file = -1;
         advance(s);
         return StepReturn::Continue;
     }
     let want = core::cmp::min(512, len - off);
     let rc = (sys.provider_call)(
-        s.fd,
+        s.file,
         FS_READ,
         core::ptr::null_mut(),
         0,
         s.buf.as_mut_ptr(),
         want,
     );
-    if rc == E_AGAIN || rc == E_INPROGRESS {
+    if rc == answer::RETRY || rc == answer::IN_PROGRESS {
         return StepReturn::Continue;
     }
     if rc <= 0 {
         // Short of the length the entry claims: the size field and the chain
         // disagree, which is the shape a lost cluster takes on read.
         (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fd = -1;
-        return fail(s, if rc == 0 { -5 } else { rc });
+        s.file = -1;
+        return fail(s, if rc == 0 { abi::answer::IO_FAILED } else { rc });
     }
     let n = rc as usize;
     let mut i = 0usize;
     while i < n {
         if *s.buf.as_ptr().add(i) != payload_byte(off + i) {
             (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
                 core::ptr::null_mut(),
                 0,
             );
-            s.fd = -1;
+            s.file = -1;
             return fail(s, -5);
         }
         i += 1;

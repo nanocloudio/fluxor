@@ -17,7 +17,7 @@
 //! ## File layout
 //!
 //! This crate is the ABI and nothing else: `ABI_SURFACE_DIGEST` hashes its
-//! source, `contracts/` (the host vocabulary) and the registry. Library code
+//! source, `crates/fluxor-contracts/src` (the host vocabulary) and the registry. Library code
 //! modules link lives in `fluxor-sdk` and the module runtime in `fluxor-rt`;
 //! neither is hashed. Every layer file is a module of its own; this file
 //! composes the namespace and exposes a handful of top-level conveniences
@@ -54,7 +54,7 @@ pub mod wire;
 pub mod config;
 
 /// Every ABI number, generated from `abi/registry.toml` by `fluxor
-/// abi-regen`: contract ids, opcodes, grants, errno, poll bits and the
+/// abi-regen`: contract ids, opcodes, grants, answer, poll bits and the
 /// handle word, with the lookups the kernel and tools derive from them.
 pub mod registry;
 
@@ -165,6 +165,8 @@ pub mod contracts {
         pub mod graph_slot;
         /// Leased mesh Handle specialised for storage surfaces.
         pub mod handle;
+        /// The `image_unpack` module's requests and verdicts.
+        pub mod image_unpack;
         /// Directory-like name-keyed surface
         /// (see `storage_capability_surface.md`).
         pub mod namespace;
@@ -237,41 +239,16 @@ pub mod internal {
     pub mod reconfigure;
 }
 
-pub mod platform {
-    pub mod rp {
-        pub mod adc_raw;
-        pub mod dma_raw;
-        pub mod flash_layout;
-        pub mod i2c_raw;
-        /// PIO capability contract — RP silicon only, so it lives here rather
-        /// than the portable HAL (docs/architecture/hal_architecture.md
-        /// D-HW-TAXONOMY). Numeric contract id unchanged (wire is stable).
-        pub mod pio;
-        pub mod pio_raw;
-        pub mod pwm_raw;
-        pub mod raw_claim;
-        pub mod spi_raw;
-        pub mod uart_raw;
-    }
-    /// Linux host-platform mechanics (host-process ops; see the file header).
-    pub mod linux {
-        pub mod host_mount;
-        pub mod host_process;
-        pub mod writer;
-    }
-    pub mod bcm2712 {
-        pub mod nic_ring;
-    }
-}
+pub mod platform;
 
 // ─── Top-level conveniences ──────────────────────────────────────────
 //
 // The handful of symbols that virtually every module references — the
 // syscall table, the version byte, the standard channel buffer size,
-// the ChannelAddr struct, and the poll / errno submodules — are
+// the ChannelAddr struct, and the poll / answer submodules — are
 // re-exported at the top of `abi` for ergonomics. Everything else
 // lives in its layer file and is accessed by its full path.
 
 pub use self::kernel_abi::{
-    errno, poll, ChannelAddr, StreamTime, SyscallTable, ABI_VERSION, CHANNEL_BUFFER_SIZE,
+    answer, poll, ChannelAddr, StreamTime, SyscallTable, ABI_VERSION, CHANNEL_BUFFER_SIZE,
 };

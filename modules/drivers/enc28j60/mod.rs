@@ -19,14 +19,6 @@
 //!   Raw Ethernet frame (14-byte header + payload, no FCS)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -286,10 +278,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<Enc28State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut Enc28State);
@@ -320,7 +312,7 @@ pub unsafe extern "C" fn module_new(
         let cs_pin = s.cs_pin;
         let cs_handle = dev_gpio_claim(sys, cs_pin);
         if cs_handle < 0 {
-            return -4;
+            return cs_handle;
         }
         dev_gpio_set_mode(sys, cs_handle, 1, 1); // Output, initially high
         s.cs_handle = cs_handle;
@@ -329,12 +321,12 @@ pub unsafe extern "C" fn module_new(
         let bus = s.spi_bus;
         let spi_handle = dev_spi_open(sys, bus, 10_000_000, 0);
         if spi_handle < 0 {
-            return -5;
+            return abi::answer::IO_FAILED;
         }
         s.spi_handle = spi_handle;
         // The one byte a write sends, read by the SPI provider.
         if dev_lend_open(sys, spi_handle, LEND_IN, SPI_LEND, &mut s.spi_byte, 1) < 0 {
-            return -5;
+            return abi::answer::IO_FAILED;
         }
 
         0
@@ -346,11 +338,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut Enc28State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let sys = &*s.syscalls;

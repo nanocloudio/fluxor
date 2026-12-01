@@ -611,8 +611,9 @@ mod tests {
             .to_path_buf()
     }
 
-    fn linux() -> TargetDescriptor {
-        crate::target::load_target("linux", &root()).expect("linux target")
+    fn host_target() -> TargetDescriptor {
+        crate::target::load_target(crate::test_host::host(), &root())
+            .expect("the process host target")
     }
 
     /// `n` producer→consumer pairs, each edge asking for `ring` bytes
@@ -692,7 +693,7 @@ mod tests {
         facts: &HashMap<u32, ModuleFacts<'_>>,
         manifests: &HashMap<String, Manifest>,
     ) -> Result<()> {
-        let target = linux();
+        let target = host_target();
         let arena = buffer_arena_bytes(&target).unwrap();
         let composed = fluxor_contracts::graph::decode(blob).unwrap();
         check_composed(config, &composed, facts, manifests, &target, arena)
@@ -773,8 +774,8 @@ mod tests {
             overload: "block".to_string(),
             privileges: Vec::new(),
         });
-        let names = vec!["linux_net".to_string()];
-        let manifests = HashMap::from([("linux_net".to_string(), net)]);
+        let names = vec![crate::test_host::host_net().to_string()];
+        let manifests = HashMap::from([(crate::test_host::host_net().to_string(), net)]);
         let namer = Namer {
             names: &names,
             manifests: &manifests,
@@ -801,7 +802,7 @@ mod tests {
         let (config, blob, _, _) = graph(3, 1 << 20);
         let composed = fluxor_contracts::graph::decode(&blob).unwrap();
         let graph = decode(&config, &composed, &HashMap::new()).unwrap();
-        let plan = graph.plan(platform(&linux())).unwrap();
+        let plan = graph.plan(platform(&host_target())).unwrap();
         assert_eq!(plan.total(), 3 * ring_size::DEFAULT_RING_BYTES as u64);
     }
 
@@ -817,14 +818,14 @@ mod tests {
             e.contains("buffer arena is 4194304 B (its capacity envelope) — over by 4194304 B"),
             "{e}"
         );
-        // Linux's arena is a fixed array: an envelope above it raises nothing,
+        // The process host's arena is a fixed array: an envelope above it raises nothing,
         // and the arena itself binds.
         config["capacity"] = serde_json::json!({"buffer_arena": 1u64 << 40});
         run(&config, &blob, &facts(&src, &dst), &HashMap::new()).unwrap();
     }
 
     /// A `channels:` envelope entry is a live-add reserve on top of what the
-    /// graph derives, never a lower ceiling: Linux sizes its channel table to
+    /// graph derives, never a lower ceiling: a process host sizes its channel table to
     /// the graph's edges and fans plus the reserve, so a zero reserve still
     /// seats every ring this graph opens.
     #[test]
@@ -875,7 +876,11 @@ mod tests {
             crate::capacity::plan_pool(target, "channels", &shape(target), &[], &entries).ceiling()
         };
         assert_eq!(channels("pi5"), 6);
-        assert_eq!(channels("linux"), 3, "Linux steps every domain on one core");
+        assert_eq!(
+            channels(crate::test_host::host()),
+            3,
+            "a process host steps every domain on one core"
+        );
         assert_eq!(channels("rp2040"), 3, "RP2040 steps every domain on core 0");
         assert_eq!(channels("pico2w"), 6, "RP2350 steps domain 1 on core 1");
     }
@@ -900,7 +905,7 @@ mod tests {
         assert_eq!(count("rp2350", &[(Some(0), Some(0), true)]), 1);
         assert_eq!(count("bcm2712", &[d(0, 2), d(2, 3), d(0, 0)]), 2);
         assert_eq!(count("rp2040", &[d(0, 1), (Some(0), Some(0), true)]), 0);
-        assert_eq!(count("linux", &[d(0, 1), d(2, 3)]), 0);
+        assert_eq!(count(crate::test_host::host(), &[d(0, 1), d(2, 3)]), 0);
     }
 
     /// The ring plan splits the same edges the channel count bridges.
@@ -924,7 +929,7 @@ mod tests {
     }
 
     /// RP places its buffer arena per graph at the plan's figure, so an entry
-    /// above the silicon default is the arena's size there, where on Linux it
+    /// above the silicon default is the arena's size there, where on a process host it
     /// raises nothing.
     #[test]
     fn an_rp_buffer_arena_entry_is_its_size() {
@@ -955,8 +960,8 @@ mod tests {
         assert_eq!(buffer_arena_bytes(&rp2040), Some(16 * 1024));
         assert_eq!(buffer_arena_bytes(&pico2w), Some(64 * 1024));
         assert_eq!(
-            buffer_arena_bytes(&linux()),
-            crate::capacity::kernel_buffer_arena("linux")
+            buffer_arena_bytes(&host_target()),
+            crate::capacity::kernel_buffer_arena(crate::test_host::host())
         );
     }
 }

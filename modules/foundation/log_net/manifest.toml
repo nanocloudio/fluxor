@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "rp2350", "rp2040", "linux"]
+hardware_targets = ["bcm2712", "rp2350", "rp2040", "process"]
 grants = ["diag"]
 # Cadence-independent telemetry forwarder (drains the log ring → UDP); its emit
 # cadence is cosmetic, not correctness-bearing. Explicit attestation to run on a

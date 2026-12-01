@@ -10,14 +10,6 @@
 //! that a known string on disk reaches the log viewer verbatim.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -34,15 +26,12 @@ const MAX_PATH_LEN: usize = 96;
 const FS_OPEN: u32 = abi::registry::fs::OPEN;
 const FS_READ: u32 = abi::registry::fs::READ;
 const FS_CLOSE: u32 = abi::registry::fs::CLOSE;
-/// Decided `FS_OPEN` answers about the path itself.
-const ERR_NOENT: i32 = -2;
-const ERR_NOTDIR: i32 = -20;
 
 #[repr(C)]
 struct FsTapState {
     syscalls: *const SyscallTable,
     /// FS_CONTRACT handle for the open file (-1 between opens / after close).
-    fs_fd: i32,
+    fs_file: i32,
     /// Bytes accumulated in `line_buf` since the last flush.
     fill: u16,
     /// 1 = `path` configured, 0 = nothing to do.
@@ -88,7 +77,7 @@ mod params_def {
 }
 
 /// Log `prefix` followed by `-rc` in decimal.
-unsafe fn report_errno(sys: &SyscallTable, prefix: &[u8], rc: i32) {
+unsafe fn report_answer(sys: &SyscallTable, prefix: &[u8], rc: i32) {
     let mut out = [0u8; 48];
     let n = prefix.len().min(out.len() - 11);
     core::ptr::copy_nonoverlapping(prefix.as_ptr(), out.as_mut_ptr(), n);
@@ -143,10 +132,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<FsTapState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut FsTapState);
         core::ptr::write_bytes(
@@ -155,7 +144,7 @@ pub unsafe extern "C" fn module_new(
             core::mem::size_of::<FsTapState>(),
         );
         s.syscalls = syscalls as *const SyscallTable;
-        s.fs_fd = -1;
+        s.fs_file = -1;
 
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
@@ -190,9 +179,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             b"[fs_tap] drained"
         } else if s.have_path == 0 {
             b"[fs_tap] no path configured"
-        } else if s.fs_fd < 0 && s.open_rc != 0 {
+        } else if s.fs_file < 0 && s.open_rc != 0 {
             b"[fs_tap] open refused; retrying"
-        } else if s.fs_fd < 0 {
+        } else if s.fs_file < 0 {
             b"[fs_tap] waiting on FS provider"
         } else {
             b"[fs_tap] reading"
@@ -206,33 +195,37 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
     // First step (or until the open is decided): try to open the
     // configured path.
-    //   - `EAGAIN` is the contract's "not yet" (mount not up, directory
+    //   - `RETRY` is the contract's "not yet" (mount not up, directory
     //     sectors being fetched): asked again next step, silently.
-    //   - `ENOENT` / `ENOTDIR` / `EINVAL` are decided answers about the
+    //   - `NOT_FOUND` / `NOT_DIRECTORY` / `INVALID` are decided answers about the
     //     path: reported once, and the tap stops — there is nothing to
     //     read and asking again cannot change that without a writer.
-    //   - anything else (no provider registered yet, `EIO`, …) is
-    //     reported once per distinct errno and asked again next step.
-    if s.fs_fd < 0 {
+    //   - anything else (no provider registered yet, `IO_FAILED`, …) is
+    //     reported once per distinct answer and asked again next step.
+    if s.fs_file < 0 {
         let mut path = [0u8; MAX_PATH_LEN];
         let n = s.path_len as usize;
         path[..n].copy_from_slice(&s.path[..n]);
-        let fd = (sys.provider_call)(-1, FS_OPEN, path.as_mut_ptr(), n, core::ptr::null_mut(), 0);
-        if fd == E_AGAIN {
+        let file = (sys.provider_call)(-1, FS_OPEN, path.as_mut_ptr(), n, core::ptr::null_mut(), 0);
+        if file == answer::RETRY {
             return StepReturn::Continue;
         }
-        if fd < 0 {
-            if fd != s.open_rc {
-                s.open_rc = fd;
-                report_errno(sys, b"[fs_tap] open failed errno=", fd);
+        if file < 0 {
+            if file != s.open_rc {
+                s.open_rc = file;
+                report_answer(sys, b"[fs_tap] open failed answer=", file);
             }
-            if fd == ERR_NOENT || fd == ERR_NOTDIR || fd == E_INVAL {
+            // Decided answers about the path itself.
+            if file == abi::answer::NOT_FOUND
+                || file == abi::answer::NOT_DIRECTORY
+                || file == answer::INVALID
+            {
                 s.done = 1;
             }
             return StepReturn::Continue;
         }
         s.open_rc = 0;
-        s.fs_fd = fd;
+        s.fs_file = file;
     }
 
     // Read one chunk per tick into the line accumulator. The buffer
@@ -243,29 +236,29 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         return StepReturn::Continue;
     }
     let dst = s.line_buf.as_mut_ptr().add(s.fill as usize);
-    let n = (sys.provider_call)(s.fs_fd, FS_READ, core::ptr::null_mut(), 0, dst, space);
-    // EAGAIN: provider has no bytes but the stream isn't finished
-    // (async FS provider). Hold the fd and retry next tick.
-    if n == -11 {
+    let n = (sys.provider_call)(s.fs_file, FS_READ, core::ptr::null_mut(), 0, dst, space);
+    // RETRY: provider has no bytes but the stream isn't finished
+    // (async FS provider). Hold the file and retry next tick.
+    if n == abi::answer::RETRY {
         return StepReturn::Continue;
     }
     if n <= 0 {
         // EOF (n == 0) or hard error (n < 0). Flush + close.
         flush_line(s);
         (sys.provider_call)(
-            s.fs_fd,
+            s.fs_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fs_fd = -1;
+        s.fs_file = -1;
         s.done = 1;
         if n == 0 {
             dev_log(sys, 3, c"[fs_tap] eof".as_ptr().cast(), 12);
         } else {
-            report_errno(sys, b"[fs_tap] read failed errno=", n);
+            report_answer(sys, b"[fs_tap] read failed answer=", n);
         }
         return StepReturn::Continue;
     }

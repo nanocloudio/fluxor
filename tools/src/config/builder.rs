@@ -386,7 +386,7 @@ fn validate_scheduler_budgets(
 ///     unless the domain asserts `guaranteed_wcet_revalidated: true` (the
 ///     operator re-ran WCET/budget schedulability at `tick_min_us`).
 ///   * **`tick_count()`-as-milliseconds**: no gate is needed here — the
-///     bcm2712/Linux HAL `tick_count` is wall-clock-backed and timer FDs use
+///     bcm2712 and process-host HAL `tick_count` is wall-clock-backed and timer FDs use
 ///     `hal::now_millis`; a module that counts ticks as time declares
 ///     `tick_counted` and is rejected by the timer-class gate above.
 ///
@@ -405,7 +405,7 @@ fn module_param_u64(m: &Value, key: &str) -> Option<u64> {
 
 /// Whether `target`'s kernel runs each execution domain on a core of its own
 /// (domain `d` on core `d`): the SMP kernels, bcm2712 and uefi. Every other
-/// target (rp, Linux, wasm) and an unresolved one runs all domains' loops on
+/// target (rp, a process host, wasm) and an unresolved one runs all domains' loops on
 /// one thread.
 fn domains_have_own_cores(target: Option<&str>, project: &Path) -> bool {
     let Some(name) = target else {
@@ -415,21 +415,28 @@ fn domains_have_own_cores(target: Option<&str>, project: &Path) -> bool {
         .is_ok_and(|desc| matches!(desc.id.as_str(), "bcm2712" | "uefi"))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "validation context is threaded positionally to match the other \
-              validate_* helpers; bundling into a struct would not improve clarity"
-)]
+/// The graph's scheduling domains as tick validation reads them: the
+/// graph's own tick, and each domain's name with its tick, index for index.
+#[derive(Clone, Copy)]
+struct TickDomains<'a> {
+    tick_us: u16,
+    names: &'a [String],
+    ticks: &'a [u16],
+}
+
 fn validate_adaptive_tick(
     config: &Value,
     module_list: &[Value],
-    tick_us: u16,
-    domain_names: &[String],
-    domain_tick_us: &[u16],
+    domains: &TickDomains<'_>,
     manifests: &HashMap<String, Manifest>,
     resolved_target: Option<&str>,
     project: &Path,
 ) -> Result<()> {
+    let TickDomains {
+        tick_us,
+        names: domain_names,
+        ticks: domain_tick_us,
+    } = *domains;
     // Read RAW u64 values (not `as u16`/`as u8`) so out-of-range inputs are
     // caught BEFORE the wire cast silently wraps them (e.g. tick_max_us=200000
     // would wrap to 3392 in a u16 and slip past the range check).
@@ -447,7 +454,7 @@ fn validate_adaptive_tick(
     let mut replica_agreed = [false; MAX_DOMAINS];
     // Per-domain core bitmask (shared-core detection). On a target whose
     // kernel runs domain `d` on core `d` every domain has its own core; on
-    // the others (rp, Linux, wasm) every domain's loop runs on one thread.
+    // the others (rp, a process host, wasm) every domain's loop runs on one thread.
     // Two domains whose bitmasks overlap share a core.
     let own_cores = domains_have_own_cores(
         resolved_target.or_else(|| config.get("target").and_then(|t| t.as_str())),
@@ -569,9 +576,9 @@ fn validate_adaptive_tick(
     // interrupt that kicks the idle core, opt-in), or `wfe` (only where the
     // platform contract proves it safe). The declaration
     // forces the deployment to acknowledge "bounded idle polling", not
-    // "event-driven idle". rp/Linux/wasm are event-driven and exempt.
+    // "event-driven idle". rp, the process hosts and wasm are event-driven and exempt.
     // Registry-resolved: bcm2712 silicon (pi5, raw bcm2712),
-    // NOT the linux host (event-driven, exempt) — no substring matching.
+    // NOT a process host (event-driven, exempt) — no substring matching.
     let is_bcm = silicon
         .and_then(|s| crate::target::load_target(s, project).ok())
         .is_some_and(|d| !d.is_host() && d.id == "bcm2712");
@@ -975,7 +982,7 @@ fn validate_interrupt_admission(
     // `resolved_target` (the CLI target) is authoritative; a `target:` in
     // the YAML is the fallback. Board names resolve to silicon through the
     // `targets/` registry (the only board→silicon mapping); the IRQ bound
-    // is then keyed on the exact silicon id. Host targets (linux/wasm)
+    // is then keyed on the exact silicon id. Host targets (process hosts, wasm)
     // and unknown names keep the u16 bound.
     {
         let target_name = resolved_target
@@ -1788,17 +1795,15 @@ fn instance_heap_cap(
             "heap_per_demand",
         )
     });
-    let counted = manifest
-        .and_then(|m| m.heap_per_param.as_ref())
-        .map(|r| {
-            let (extra, terms) = r.extra_for(tlv);
-            let what = terms
-                .iter()
-                .map(|(tag, count, each)| format!("{count} × {each} B of params tag {tag}"))
-                .collect::<Vec<_>>()
-                .join(" + ");
-            (extra, what, "heap_per_param")
-        });
+    let counted = manifest.and_then(|m| m.heap_per_param.as_ref()).map(|r| {
+        let (extra, terms) = r.extra_for(tlv);
+        let what = terms
+            .iter()
+            .map(|(tag, count, each)| format!("{count} × {each} B of params tag {tag}"))
+            .collect::<Vec<_>>()
+            .join(" + ");
+        (extra, what, "heap_per_param")
+    });
     let per_unit: Option<(u64, String, &str)> = match (demand, counted) {
         (Some(d), Some(c)) => Some((
             d.0.saturating_add(c.0),
@@ -1855,19 +1860,14 @@ fn instance_heap_cap(
 /// TLV, walked as the kernel walks it: entries from byte 4 to the first
 /// 0xFF tag.
 pub(crate) fn heap_cap_offset(tlv: &[u8]) -> Option<usize> {
-    let mut off = 4usize;
-    while off + 2 <= tlv.len() {
-        let (tag, len) = (tlv[off], tlv[off + 1] as usize);
-        off += 2;
-        if tag == 0xFF {
-            break;
+    let mut walk = fluxor_contracts::params_tlv::entries(tlv);
+    loop {
+        let at = walk.offset();
+        let (tag, value) = walk.next()?;
+        if tag == 0xEF && value.len() == 4 {
+            return Some(at + 2);
         }
-        if tag == 0xEF && len == 4 && off + 4 <= tlv.len() {
-            return Some(off);
-        }
-        off += len;
     }
-    None
 }
 
 /// Write `name`'s planned heap cap over the placeholder a `counting` plan
@@ -2124,9 +2124,7 @@ fn validate_required_params(
         .map(|p| &p.name)
         .chain(manifest.required_params.iter());
     for name in required {
-        let value = obj
-            .get(name)
-            .or_else(|| inner.and_then(|i| i.get(name)));
+        let value = obj.get(name).or_else(|| inner.and_then(|i| i.get(name)));
         let Some(v) = value else {
             return Err(Error::Config(format!(
                 "module '{module_name}': required param '{name}' is missing from YAML"
@@ -2600,42 +2598,34 @@ pub(crate) fn workload_step_budget(
     Ok(budget)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "module-entry compilation threads the resolved graph context (config, manifests, modules_dir); splitting it into a context struct is a larger refactor than the argument count warrants"
-)]
+/// What compiling one module entry reads from the graph around it: the
+/// `data` section presets resolve against, the whole config, the module
+/// resolver, the graph's resolved manifests, the kernel profile's module
+/// ceiling, the target's isolation facts, and the heap plan.
+#[derive(Clone, Copy)]
+struct GraphContext<'a> {
+    data_section: Option<&'a Value>,
+    config: &'a Value,
+    resolver: &'a ModuleResolver,
+    manifests: &'a HashMap<String, Manifest>,
+    max_modules: usize,
+    isolation: &'a crate::target::IsolationFacts,
+    plan: &'a HeapPlan,
+}
+
 fn build_module_entry(
     name: &str,
     module: &Value,
     id: u16,
-    data_section: Option<&Value>,
-    config: &Value,
-    r: &ModuleResolver,
-    manifests: &HashMap<String, Manifest>,
-    max_modules: usize,
-    isolation: &crate::target::IsolationFacts,
-    plan: &HeapPlan,
+    graph: &GraphContext<'_>,
 ) -> Result<ModuleEntry> {
     // The params buffer grows to fit the entry: an entry that ran out of room,
     // or left too little to prove nothing was skipped, is rebuilt in a buffer
     // twice the size. There is no params ceiling.
-    let mut cap = params_buffer_for(module, data_section);
+    let mut cap = params_buffer_for(module, graph.data_section);
     loop {
         let mut out_of_room = false;
-        let built = build_module_entry_in(
-            cap,
-            &mut out_of_room,
-            name,
-            module,
-            id,
-            data_section,
-            config,
-            r,
-            manifests,
-            max_modules,
-            isolation,
-            plan,
-        );
+        let built = build_module_entry_in(cap, &mut out_of_room, name, module, id, graph);
         match built {
             Ok(entry) if cap - entry.params.len() >= PARAMS_BUFFER_HEADROOM => {
                 return Ok(entry);
@@ -2661,24 +2651,23 @@ fn out_of_room_or(out_of_room: &mut bool, e: String) -> Error {
 
 /// [`build_module_entry`] over a params buffer of `cap` bytes. Sets
 /// `out_of_room` when it failed only because `cap` was too small.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "build_module_entry's arguments plus the buffer it is building in"
-)]
 fn build_module_entry_in(
     cap: usize,
     out_of_room: &mut bool,
     name: &str,
     module: &Value,
     id: u16,
-    data_section: Option<&Value>,
-    config: &Value,
-    r: &ModuleResolver,
-    manifests: &HashMap<String, Manifest>,
-    max_modules: usize,
-    isolation: &crate::target::IsolationFacts,
-    plan: &HeapPlan,
+    graph: &GraphContext<'_>,
 ) -> Result<ModuleEntry> {
+    let GraphContext {
+        data_section,
+        config,
+        resolver: r,
+        manifests,
+        max_modules,
+        isolation,
+        plan,
+    } = *graph;
     // Room for this pass's params; truncated to what the entry used.
     let mut entry = vec![0u8; cap];
 
@@ -3355,20 +3344,11 @@ fn build_module_entry_in(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "build_module_entry's graph context, threaded through for every entry"
-)]
-pub(crate) fn parse_modules_map(
+fn parse_modules_map(
     modules: &Value,
-    data_section: Option<&Value>,
-    config: &Value,
-    r: &ModuleResolver,
-    manifests: &HashMap<String, Manifest>,
-    max_modules: usize,
-    isolation: &crate::target::IsolationFacts,
-    plan: &HeapPlan,
+    graph: &GraphContext<'_>,
 ) -> Result<(Vec<ModuleEntry>, Vec<String>)> {
+    let max_modules = graph.max_modules;
     let mut entries = Vec::new();
     let mut names = Vec::new();
 
@@ -3463,18 +3443,7 @@ pub(crate) fn parse_modules_map(
         }
 
         let id = idx as u16;
-        let entry = build_module_entry(
-            name,
-            &module_owned,
-            id,
-            data_section,
-            config,
-            r,
-            manifests,
-            max_modules,
-            isolation,
-            plan,
-        )?;
+        let entry = build_module_entry(name, &module_owned, id, graph)?;
         entries.push(entry);
         names.push(name.to_string());
     }
@@ -3644,16 +3613,16 @@ mod tests {
         let r = ModuleResolver::for_project(&fluxor, crate::module_resolver::Abi::Unplaced, None)
             .expect("fluxor's resolver");
         let manifest = r
-            .resolve("linux_net", None)
-            .expect("linux_net resolves")
-            .expect("linux_net is a module of fluxor")
+            .resolve(crate::test_host::host_net(), None)
+            .expect("the net provider resolves")
+            .expect("the net provider is a module of fluxor")
             .manifest
             .clone();
         let schema = schema::ParamSchema::from_manifest(&manifest);
         let check = |module: Value| -> std::result::Result<(), String> {
             let mut entry = vec![0u8; 512];
             let n = schema::build_params_from_schema(&module, &schema, &mut entry, 0, None, "x")?;
-            schema::check_bounds(&schema, &entry[..n], "linux_net")
+            schema::check_bounds(&schema, &entry[..n], crate::test_host::host_net())
         };
         let check_one = |v: Value| check(json!({ "max_conns": v }));
         for ok in [json!(2), json!(65535), json!("128"), json!("0x80")] {

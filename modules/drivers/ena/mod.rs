@@ -28,10 +28,6 @@
 //! Interface reference: the BSD-licensed `ena_com` definitions Amazon publishes.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "the SDK's mounted matches are exhaustive on some targets"
-)]
 
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
@@ -177,7 +173,7 @@ struct EnaState {
     rx_bufs: u64,
     host_info: u64,
     /// One handle per MSI-X vector: each polls ready once per interrupt.
-    msix_vec_fd: [i32; MSIX_VECTORS],
+    msix_vec_handle: [i32; MSIX_VECTORS],
     aenq_groups: u32,
     reset_deadline_us: u64,
     tx_inflight: u16,
@@ -208,7 +204,7 @@ unsafe fn say_hex(s: &EnaState, text: &[u8], value: u32) {
     line[n + 1] = b'x';
     for i in 0..8 {
         let d = ((value >> (28 - i * 4)) & 0xF) as u8;
-        line[n + 2 + i] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+        line[n + 2 + i] = hex::digit(d);
     }
     dev_log(sys(s), 3, line.as_ptr(), n + 10);
 }
@@ -484,7 +480,7 @@ unsafe fn enable_msix(s: &mut EnaState) -> bool {
         let Some((vfd, _, addr, data)) = dev_pcie_device_msi_alloc(sys_table, s.pci) else {
             return false;
         };
-        s.msix_vec_fd[vector] = vfd;
+        s.msix_vec_handle[vector] = vfd;
         let entry = entries + vector * 16;
         reg_write_at(entry, addr as u32);
         reg_write_at(entry + 4, (addr >> 32) as u32);
@@ -693,7 +689,7 @@ unsafe fn step_rx(s: &mut EnaState) {
 /// every poll: a frame that lands between this write and the next step
 /// raises the vector, whose ring wakes this module's core.
 unsafe fn arm_rx_interrupt(s: &mut EnaState) {
-    if s.rx.unmask != 0 && s.msix_vec_fd[0] >= 0 {
+    if s.rx.unmask != 0 && s.msix_vec_handle[0] >= 0 {
         fence();
         reg_write(s, s.rx.unmask - s.bar0, INTR_UNMASK);
     }
@@ -938,10 +934,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<EnaState>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<EnaState>());
     let s = &mut *(state as *mut EnaState);
@@ -949,7 +945,7 @@ pub unsafe extern "C" fn module_new(
     s.in_chan = in_chan;
     s.out_chan = out_chan;
     s.pci = -1;
-    s.msix_vec_fd = [-1; MSIX_VECTORS];
+    s.msix_vec_handle = [-1; MSIX_VECTORS];
     s.phase = Phase::Bind;
     0
 }
@@ -980,9 +976,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
         }
         Phase::Run => {
-            for vfd in s.msix_vec_fd {
+            for vfd in s.msix_vec_handle {
                 if vfd >= 0 {
-                    let _ = dev_fd_poll(sys(s), vfd, POLL_IN);
+                    let _ = dev_handle_poll(sys(s), vfd, POLL_IN);
                 }
             }
             step_aenq(s);

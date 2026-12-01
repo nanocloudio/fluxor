@@ -139,7 +139,7 @@ Further capabilities are manifest facts or optional entry points:
 | `1` | Done — module reached terminal completion |
 | `2` | Burst — re-step immediately, more work this tick |
 | `3` | Ready — initialisation complete, downstream may run |
-| `<0` | Error (errno-style negative codes) |
+| `<0` | Error (answer-style negative codes) |
 
 `Burst` is a scheduling hint, not a licence for unbounded work. The
 scheduler re-steps a bursting module under a burst deadline: either the
@@ -161,7 +161,7 @@ contract (`requires_contract` in its manifest) whose default provider is
 a deferred-ready module waits for that provider's `Ready` exactly as a
 module downstream of it on an edge would: the consumer reaches the
 provider through `provider_call`, not a channel, but a store whose disk
-mounts only once the graph steps answers `EAGAIN` until then, and a
+mounts only once the graph steps answers `RETRY` until then, and a
 consumer that subscribes or reads once at its first step would take that
 for a refusal. Deferred-ready consumers are left ungated, so providers
 that require each other's contracts still step to readiness. The gate is
@@ -194,7 +194,7 @@ Source: `src/kernel/exec/scheduler/pass.rs`, `src/platform/rp.rs`,
 Every target's loop drives the one pass engine; [scheduler.md](scheduler.md#passes)
 describes the passes and [events.md](events.md#scheduler-wake-integration)
 the loop around them. A loop over every domain of its core (RP core 0,
-Linux, wasm) runs a tick pass over each, then a wake pass for what the tick
+the process host, wasm) runs a tick pass over each, then a wake pass for what the tick
 latched, then
 sleeps until the pass's deadline or a wake, then runs a wake pass again; a
 domain loop on its own core (bcm2712, uefi) does the same for its one
@@ -271,7 +271,7 @@ each fanned edge beyond it is sized by its other end and its
 `buffer_bytes`. On bcm2712 every edge between two domains, or of class
 `cross_core`, adds a default consumer-side ring.
 
-`contracts/src/ring_size.rs` states this rule once: the scheduler opens
+`crates/fluxor-contracts/src/ring_size.rs` states this rule once: the scheduler opens
 rings by it, `channel_open` bounds them by it, and `fluxor build` (and
 `--check`) replays graph preparation by it over the compiled config. It
 prints the largest rings beside the total, the share of the target's
@@ -299,14 +299,14 @@ the caller's end:
 | Producer | `channel_write`, `SET_HUP`, `WRITABLE`, `ACQUIRE_WRITE` |
 | Either | `channel_poll`, `FLUSH`, `CLOSE`, `RELEASE_WRITE` (its lend's holder only) |
 
-Anyone else gets `EBADF`. In a mailbox alias chain the in-place module
+Anyone else gets `BAD_HANDLE`. In a mailbox alias chain the in-place module
 between producer and consumer is the chain's relay and acts from the
 consumer side. The kernel's own code acts from every end.
 
 ### FIFO Mode
 
 The default channel mode is FIFO with copy semantics. `channel_write`
-copies one record into the ring, whole or not at all (`EAGAIN` when it
+copies one record into the ring, whole or not at all (`RETRY` when it
 does not fit now); `channel_read` copies bytes out. This is the right
 mode for byte-stream producers that build their output incrementally: a
 decoder emitting partial frames, a sensor emitting timestamped readings,
@@ -320,7 +320,7 @@ several records. Reads, peeks and discards are a byte stream over the
 payload that consume prefixes as they cross them, so a consumer that
 frames by its own headers reads exactly what the producer wrote. A
 consumer that frames by records asks `channel::RECORD_LEN`: the unread
-bytes of the record at the head (`EAGAIN` when nothing is buffered). The
+bytes of the record at the head (`RETRY` when nothing is buffered). The
 prefix costs ring space — a ring of N bytes takes a write of at most
 N − 2, and a write of the ring's whole capacity is refused —
 and `WRITABLE` answers the largest single write that fits now. The
@@ -359,16 +359,16 @@ The record moves through four states (`src/kernel/ipc/buffer_pool.rs`):
     │     (len == 0)            │ acquire_inplace       │ └──── cancel_read ─────┤
     │                           └─ (READY && !processed)┘     (bit untouched)    │
     │◄────────────────────────── release_read ──────────────────────────────────┘
-    │◄── FLUSH (READY only; processed = 0)       FLUSH on WRITING/READING = EBUSY
+    │◄── FLUSH (READY only; processed = 0)       FLUSH on WRITING/READING = BUSY
 ```
 
 - A lend (WRITING or READING) names its **holder**, and ends only with
   it: the holder's release or cancel, the holder's retirement (its write
   lend is cancelled, its read lend returned unconsumed), or the channel's
   close, which abandons the memory rather than hand it to the next
-  channel. Another module's release answers `EBUSY`.
+  channel. Another module's release answers `BUSY`.
 - `FLUSH` never ends a lend: on a WRITING or READING record it answers
-  `EBUSY` and changes nothing. On a READY record it drops the record.
+  `BUSY` and changes nothing. On a READY record it drops the record.
 - The `processed` bit is set when a WRITING that began as an in-place
   acquire publishes, and cleared when the record leaves READY for IDLE.
   `ACQUIRE_INPLACE` takes only a READY record that is not processed, so
@@ -389,16 +389,16 @@ it (a mailbox record left READY when the reader retires is dropped).
 
 - A write of 0 bytes publishes nothing and returns 0; `RELEASE_WRITE(0)`
   cancels the lend (WRITING → IDLE) and returns 0. `RELEASE_WRITE(n)`
-  returns `n`; a length past the buffer's capacity is `EINVAL`, the lend
+  returns `n`; a length past the buffer's capacity is `INVALID`, the lend
   kept.
 - A read that fits no byte (`len == 0`, or nothing buffered) returns
-  `EAGAIN`.
+  `RETRY`.
 - A mailbox read needs room for the whole record: a shorter buffer is
-  `EINVAL` and the record stays READY. A copied write larger than the
-  buffer is `EINVAL`, its lend given back.
+  `INVALID` and the record stays READY. A copied write larger than the
+  buffer is `INVALID`, its lend given back.
 - A mailbox discard drops whole records: `n` at least the record's
   length releases it and returns the length, `0 < n < record` is
-  `EINVAL`, `n == 0` returns 0.
+  `INVALID`, `n == 0` returns 0.
 
 #### Capability flags
 
@@ -494,7 +494,7 @@ emitting Ethernet frames, or fanning out an application event; see
 
 ## Tee and Merge
 
-Source: `contracts/src/graph/plan.rs`, `modules/foundation/tee`,
+Source: `crates/fluxor-contracts/src/graph/plan.rs`, `modules/foundation/tee`,
 `modules/foundation/merge`
 
 When the wiring connects one output to multiple inputs, or multiple
@@ -567,14 +567,14 @@ module proceeds.
 Modules that need dynamic allocation declare an arena (`module_facts!`'s
 `arena:`, written into the manifest), which the graph may resize per instance with
 `heap.arena_bytes`. The SDK helpers `heap_alloc`, `heap_free`,
-`heap_realloc` allocate within that cap; on linux, bcm2712 and uefi the heap
+`heap_realloc` allocate within that cap; on the process host, bcm2712 and uefi the heap
 commits the declared arena at instantiation and the room a larger graph cap
 grants as it is used, elsewhere the cap is carved at instantiation. Modules with no
 arena get no heap and pay zero cost. See [heap.md](heap.md).
 
 ### Protection and fault policy
 
-Source: `contracts/src/isolation.rs`, `src/kernel/exec/step_guard.rs`
+Source: `crates/fluxor-contracts/src/isolation.rs`, `src/kernel/exec/step_guard.rs`
 
 Every module runs under the step guard at one protection level
 (`protection:`, config tag `0xF5`):
@@ -625,7 +625,7 @@ and drain state all live in one struct with a single `reset()`.
 
 Kernel capacity — modules, edges, events, the state and buffer arenas —
 is stated in one place, `src/kernel/config.rs`, one profile per kernel
-platform (linux, bcm2712, uefi, wasm, RP); on RP the arena sizes come from
+platform (process host, bcm2712, uefi, wasm, RP); on RP the arena sizes come from
 the per-silicon TOML files under `targets/silicon/`. Where a plan sizes a
 table at boot, the profile states its bound. None of it is part of the
 module ABI. [limit_register.md](limit_register.md) holds every figure, and

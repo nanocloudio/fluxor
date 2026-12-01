@@ -7,14 +7,14 @@
 
 #![allow(
     unsafe_code,
-    reason = "host CLI wraps libc, mmap, ELF parsing, UF2 packing, and IPC primitives"
+    reason = "the agent's store lock is `flock` on a descriptor, and the tests set the process environment and zero provider state in place: calls std does not make safe"
 )]
 // The CLI prints subcommand output (`info`, `decode`, `inspect`, …)
 // to stdout and errors / progress to stderr.
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
-    reason = "CLI is the user-facing product surface; `println!`/`eprintln!` is intentional output, not log misuse"
+    reason = "the library's commands (`ci`, `inspect`, `modules build`) write their reports to stdout and their progress and errors to stderr"
 )]
 
 pub mod abi_pin;
@@ -38,6 +38,8 @@ pub mod genstore;
 pub mod gpu_contract;
 pub mod gpu_pack;
 pub mod hash;
+// What the tools ask of the operating system they run on (`hosts/`).
+pub mod hosts;
 pub mod hygiene;
 pub mod identity_key;
 // `fluxor ci`'s `irq-neon-free` phase: the AArch64 kernel's IRQ path, walked
@@ -111,6 +113,10 @@ pub mod store_resolve;
 pub mod store_sync;
 pub mod target;
 pub mod target_facts;
+/// The process host a test pins as its fixture (`$HOST`, `$NET`, …), for the
+/// library's and the binary's tests alike.
+#[doc(hidden)]
+pub mod test_host;
 pub mod text_distance;
 pub mod trust;
 pub mod trust_anchors;

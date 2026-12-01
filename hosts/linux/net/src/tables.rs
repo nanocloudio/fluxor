@@ -19,7 +19,7 @@ use fluxor_abi::contracts::net::policy as pol;
 use fluxor_abi::contracts::net::route as rt;
 use fluxor_sdk::cores::net_tables::{
     PolicyBinding, PolicyMeta, PolicyStore, PolicyTable, RouteMeta, RouteRealizer, RouteTables,
-    Writer,
+    TableCall, Writer,
 };
 
 pub use fluxor_sdk::cores::net_tables::Caller;
@@ -156,9 +156,15 @@ pub fn route_dispatch(
     data: &mut [u8],
 ) -> i32 {
     // A segment's use is the realizer's to say.
+    let call = TableCall {
+        caller: c,
+        opcode,
+        arg,
+        data,
+    };
     routes()
         .tables()
-        .dispatch(c, 0, opcode, arg, data, &live, &|_| false, Some(realizer))
+        .dispatch(call, 0, &live, &|_| false, Some(realizer))
 }
 
 /// The segment `addr` lies in, as the table holds it now.
@@ -167,12 +173,12 @@ pub fn segment_for(family: u8, addr: &[u8; rt::ADDR_LEN]) -> Option<rt::Segment>
 }
 
 /// Run `f` with the segment the table holds as `id`, while no replace runs:
-/// `ENOENT` when it holds none.
+/// `NOT_FOUND` when it holds none.
 pub fn with_segment(id: u16, f: impl FnOnce(&rt::Segment) -> i32) -> i32 {
     let mut g = routes();
     match g.tables().segment(id) {
         Some(s) => f(&s),
-        None => fluxor_abi::errno::ENOENT,
+        None => fluxor_abi::answer::NOT_FOUND,
     }
 }
 
@@ -187,9 +193,15 @@ pub fn policy_dispatch(
     data: &mut [u8],
 ) -> i32 {
     let enforces = caps & pol::caps::ENFORCED != 0;
+    let call = TableCall {
+        caller: c,
+        opcode,
+        arg,
+        data,
+    };
     policies()
         .store()
-        .dispatch(c, caps, enforces, opcode, arg, data, &live, Some(apply))
+        .dispatch(call, caps, enforces, &live, Some(apply))
 }
 
 /// The rules of stored table `name`, if it is stored.

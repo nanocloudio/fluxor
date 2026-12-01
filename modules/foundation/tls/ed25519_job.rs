@@ -26,8 +26,7 @@
 // the small-order test and the walk table.
 //
 // Every input is public, so the job is variable-time, as `ed25519_verify`
-// is. `tests/harness/tests/ed25519_kat.rs` holds the two to the same
-// verdicts at every pace.
+// is, and gives the same verdict as `ed25519_verify` at every pace.
 
 const ED_PHASE_DECODE_A: u8 = 0;
 const ED_PHASE_DECODE_R: u8 = 1;

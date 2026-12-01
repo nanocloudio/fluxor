@@ -35,7 +35,7 @@
 //! the epoch, which only discards a cache, never keeps a stale one.
 
 use crate::arch::atomic::{AtomicU64, AtomicU8, Ordering};
-use crate::kernel::sys::{errno, hal};
+use crate::kernel::sys::{answer, hal};
 
 /// Oscillator drift the wall clock admits, in parts per million of the time
 /// elapsed: the anchor's error bound grows by it, and a step is only a step
@@ -157,12 +157,12 @@ impl Clock {
     }
 
     /// Install an anchor: at monotonic `mono_us` it was `unix_us`, within
-    /// `err_us`, read at monotonic `now_mono_us`. Returns 0, or `EINVAL` for an
+    /// `err_us`, read at monotonic `now_mono_us`. Returns 0, or `INVALID` for an
     /// anchor that cannot be true (before [`MIN_UNIX_US`], or a monotonic instant
     /// in the future).
     pub fn discipline(&self, unix_us: u64, mono_us: u64, err_us: u64, now_mono_us: u64) -> i32 {
         if unix_us < MIN_UNIX_US || mono_us > now_mono_us {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         self.write_anchor(|| {
             self.anchor_mono_us.store(mono_us, Ordering::Release);
@@ -214,11 +214,11 @@ impl Clock {
     }
 
     /// `timer::DISCIPLINE`: anchor the wall clock. A platform whose host keeps
-    /// the calendar clock answers `ENOSYS`: an anchor there would be a second
+    /// the calendar clock answers `UNKNOWN_OP`: an anchor there would be a second
     /// clock nobody reads.
     pub fn discipline_now(&self, unix_us: u64, mono_us: u64, err_us: u64) -> i32 {
         if hal::wall_clock().is_some() {
-            return errno::ENOSYS;
+            return answer::UNKNOWN_OP;
         }
         let rc = self.discipline(unix_us, mono_us, err_us, hal::now_micros());
         if rc == 0 {
@@ -274,12 +274,10 @@ impl Clock {
         let mut rec = [0u8; tt::LEN];
         rec[tt::OFF_UNIX_SECONDS..tt::OFF_UNIX_SECONDS + 8]
             .copy_from_slice(&(unix_ms / 1000).to_le_bytes());
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "sub-second remainder, always < 1e9"
-        )]
+        // The sub-second remainder is below 1e9, so its low four bytes are
+        // the whole u32 field.
         rec[tt::OFF_UNIX_NANOS..tt::OFF_UNIX_NANOS + 4]
-            .copy_from_slice(&(((unix_ms % 1000) * 1_000_000) as u32).to_le_bytes());
+            .copy_from_slice(&((unix_ms % 1000) * 1_000_000).to_le_bytes()[..4]);
         rec[tt::OFF_UNCERTAINTY_MS..tt::OFF_UNCERTAINTY_MS + 4]
             .copy_from_slice(&uncertainty_ms.to_le_bytes());
         rec[tt::OFF_MONOTONIC_US..tt::OFF_MONOTONIC_US + 8]

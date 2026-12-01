@@ -223,10 +223,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     // The tables the rasteriser borrows are reached through `me`: they live
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn module_new(
     };
     if let Some(m) = refuse {
         log(sys, m);
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     let parts = [
         s.record_bytes as usize,
@@ -281,7 +281,7 @@ pub unsafe extern "C" fn module_new(
         total = total.saturating_add(aligned(part));
     }
     let Ok(total32) = u32::try_from(total) else {
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     };
     let block = (sys.heap_alloc)(total32);
     if block.is_null() {
@@ -290,7 +290,7 @@ pub unsafe extern "C" fn module_new(
             b"[draw_raster] refusing to construct: the heap cannot hold the buffers the params size \
               (heap.arena_bytes below what heap_per_param sizes)",
         );
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(block, 0, total);
     let mut at = 0usize;
@@ -332,7 +332,7 @@ pub unsafe extern "C" fn module_new(
                 b"[draw_raster] refusing to construct: a `pack` param must name an asset this \
                   target keeps readable in place (a program of the instance)",
             );
-            return abi::errno::EINVAL;
+            return abi::answer::INVALID;
         };
         core::ptr::write(
             (&raw mut s.held).cast::<Held<'static>>().add(held),

@@ -17,6 +17,8 @@
 // TLV entry); a `u16_array`'s elements; a `blob`'s or `str_chunked`'s total
 // bytes. A param declaring none takes its type's ceiling ([`type_ceiling`]).
 
+use super::le;
+
 /// The schema's first two bytes.
 pub const MAGIC: [u8; 2] = *b"SP";
 /// Its layout.
@@ -167,9 +169,10 @@ pub const fn encode_into(entries: &[Entry<'_>], b: &mut [u8]) -> usize {
         let e = &entries[i];
         b[at] = e.tag;
         b[at + 1] = e.ptype;
-        at = put_u32(b, at + 2, e.default);
-        at = put_u32(b, at, e.min);
-        at = put_u32(b, at, e.max);
+        le::put_u32(b, at + 2, e.default);
+        le::put_u32(b, at + 6, e.min);
+        le::put_u32(b, at + 10, e.max);
+        at += 14;
         at = put_str(b, at, e.name.as_bytes());
         b[at] = e.enums.len() as u8;
         at += 1;
@@ -182,15 +185,6 @@ pub const fn encode_into(entries: &[Entry<'_>], b: &mut [u8]) -> usize {
         i += 1;
     }
     at
-}
-
-const fn put_u32(b: &mut [u8], at: usize, v: u32) -> usize {
-    let v = v.to_le_bytes();
-    b[at] = v[0];
-    b[at + 1] = v[1];
-    b[at + 2] = v[2];
-    b[at + 3] = v[3];
-    at + 4
 }
 
 const fn put_str(b: &mut [u8], at: usize, s: &[u8]) -> usize {
@@ -234,19 +228,15 @@ impl<'a> Param<'a> {
     }
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
 /// Read the param at `at`: it and the offset past it, or `None` when it is
 /// malformed or runs past `b`.
 fn read_param(b: &[u8], at: usize) -> Option<(Param<'_>, usize)> {
     let fixed = b.get(at..at + PARAM_FIXED)?;
     let (ptype, default, min, max) = (
         fixed[1],
-        u32_at(fixed, 2),
-        u32_at(fixed, 6),
-        u32_at(fixed, 10),
+        le::read_u32(fixed, 2),
+        le::read_u32(fixed, 6),
+        le::read_u32(fixed, 10),
     );
     if ptype > ty::MAX || min > max || max > type_ceiling(ptype) {
         return None;

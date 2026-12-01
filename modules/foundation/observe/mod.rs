@@ -22,14 +22,6 @@
 //!                   ring drain itself runs every step.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -174,7 +166,7 @@ fn render_record(rec: &[u8], out: &mut [u8]) -> usize {
                     emit_decimal(bi as u64, out, &mut pos);
                     emit_bytes(b"=", out, &mut pos);
                     let off = 16 + bi * 8;
-                    emit_decimal(read_u64(rec, off), out, &mut pos);
+                    emit_decimal(le::read_u64(rec, off), out, &mut pos);
                     bi += 1;
                 }
             } else {
@@ -231,19 +223,6 @@ fn render_record(rec: &[u8], out: &mut [u8]) -> usize {
         }
         _ => 0,
     }
-}
-
-fn read_u64(buf: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[at],
-        buf[at + 1],
-        buf[at + 2],
-        buf[at + 3],
-        buf[at + 4],
-        buf[at + 5],
-        buf[at + 6],
-        buf[at + 7],
-    ])
 }
 
 /// Drain the telemetry input port: read whole records (sized from the header)
@@ -322,13 +301,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<ObserveState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut ObserveState);
@@ -373,11 +352,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut ObserveState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // Drain the ring every step and render each record as a MON_ line.

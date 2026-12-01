@@ -5,8 +5,9 @@
 # emulated machine boots the fluxor loader from its EFI system partition, the
 # loader hands the kernel the machine as UEFI and ACPI describe it, and from
 # then on the kernel is the only thing running. The `uefi` runtime names
-# every architecture UEFI runs on, as `linux` does; this file is its aarch64
-# build, on the `aarch64` module ABI bcm2712 and hosted linux share.
+# every architecture UEFI runs on, as a process host's runtime does; this
+# file is its aarch64 build, on the `aarch64` module ABI bcm2712 and the
+# aarch64 process host share.
 #
 # Build: tools/firmware.sh uefi (or a board standing on it, `[board] host = "uefi"`)
 
@@ -15,6 +16,10 @@ id = "uefi"
 family = "uefi"
 description = "UEFI machine (ACPI-described bare metal)"
 runtime = "uefi"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x100
 module_abi = "aarch64"
 
 [build]
@@ -28,6 +33,9 @@ loader_target = "aarch64-unknown-uefi"
 loader_path = "EFI/BOOT/BOOTAA64.EFI"
 
 [kernel]
+# The kernel capacity profile, by shape: bare metal booted by UEFI firmware, its memory map the firmware's
+# (`kernel::config::profile_server`, `cfg(fluxor_profile)`).
+profile = "server"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
@@ -123,7 +131,7 @@ cycles = "system"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 platform = ["metal_device", "pcie_device"]

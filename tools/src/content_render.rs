@@ -237,10 +237,32 @@ pub fn draw_icon(fb: &mut [u16], stride: u16, r: Rect, icon: Icon, c: u16) {
                 c,
             );
         }
-        Icon::Play => draw_play(fb, stride, ox, oy, iw, ih, false, c),
+        Icon::Play => draw_play(
+            fb,
+            stride,
+            Rect {
+                x: ox,
+                y: oy,
+                w: iw,
+                h: ih,
+            },
+            Pointing::Right,
+            c,
+        ),
         Icon::Next => {
             // A play triangle plus a bar on the right edge.
-            draw_play(fb, stride, ox, oy, iw.saturating_sub(2), ih, false, c);
+            draw_play(
+                fb,
+                stride,
+                Rect {
+                    x: ox,
+                    y: oy,
+                    w: iw.saturating_sub(2),
+                    h: ih,
+                },
+                Pointing::Right,
+                c,
+            );
             let bw = 2.min(iw);
             fill_rect(
                 fb,
@@ -268,17 +290,33 @@ pub fn draw_icon(fb: &mut [u16], stride: u16, r: Rect, icon: Icon, c: u16) {
                 },
                 c,
             );
-            draw_play(fb, stride, ox + bw, oy, iw.saturating_sub(bw), ih, true, c);
+            draw_play(
+                fb,
+                stride,
+                Rect {
+                    x: ox + bw,
+                    y: oy,
+                    w: iw.saturating_sub(bw),
+                    h: ih,
+                },
+                Pointing::Left,
+                c,
+            );
         }
     }
 }
 
-/// Draw a filled triangle pointing right (or left if `flip`).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "raster draw primitive: target buffer + geometry + flip + colour"
-)]
-fn draw_play(fb: &mut [u16], stride: u16, ox: u16, oy: u16, w: u16, h: u16, flip: bool, c: u16) {
+/// Which way a play triangle points.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pointing {
+    Right,
+    Left,
+}
+
+/// Draw a filled triangle filling `area`, pointing `way`.
+fn draw_play(fb: &mut [u16], stride: u16, area: Rect, way: Pointing, c: u16) {
+    let Rect { x: ox, y: oy, w, h } = area;
+    let flip = way == Pointing::Left;
     if w == 0 || h == 0 {
         return;
     }

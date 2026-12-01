@@ -56,7 +56,7 @@
 #![allow(
     clippy::print_stdout,
     clippy::print_stderr,
-    reason = "rig backend streams NDJSON on stdout and diagnostics on stderr — both are part of the backend protocol"
+    reason = "handshake and throughput events are NDJSON lines on stdout for the matcher; a refused invocation is reported on stderr"
 )]
 
 use std::io::{self, Read};

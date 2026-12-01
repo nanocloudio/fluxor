@@ -47,7 +47,7 @@
 // can sit under one does report it.
 //
 // A source that cannot queue reports no [`describe::F_ASYNC`] and answers
-// `SUBMIT` with `ENOSYS`.
+// `SUBMIT` with `UNKNOWN_OP`.
 //
 // `tag` is the consumer's request identity. The source echoes it in the
 // completion and never interprets it. Tags need only be unique among a
@@ -114,15 +114,15 @@
 //
 // Op numbers are `registry::storage_block`:
 //
-// - `DESCRIBE`: `arg` out one [`describe`] record. Returns 0, or `EAGAIN`
+// - `DESCRIBE`: `arg` out one [`describe`] record. Returns 0, or `RETRY`
 //   while the device has not attached. The record's `F_*` flags are this
 //   contract's capability bits: they qualify the geometry beside them (the
 //   queue depth is meaningful with `F_ASYNC`, the device id with
 //   `F_FLUSH`) and exist only once the device has attached, so they travel
 //   in the one record a consumer reads after binding, and the contract has
 //   no separate `CAPS`.
-// - `SUBMIT`: `arg` in one [`req`] record. Returns 0 when queued, `EAGAIN`
-//   when the queue is full, or a negative errno when the request is refused
+// - `SUBMIT`: `arg` in one [`req`] record. Returns 0 when queued, `RETRY`
+//   when the queue is full, or a negative answer when the request is refused
 //   before it is queued.
 // - `REAP`: `arg` out one [`cpl`] record. Returns 1 when a completion was
 //   written and 0 when none is ready.
@@ -180,7 +180,7 @@ pub mod cpl {
     pub const LEN: usize = 80;
     /// `u64` LE — the request's tag.
     pub const TAG: usize = 0;
-    /// `i32` LE — 0 or a negative errno.
+    /// `i32` LE — 0 or a negative answer.
     pub const STATUS: usize = 8;
     /// `u16` LE — encoded fence length; 0 for none.
     pub const FENCE_LEN: usize = 12;

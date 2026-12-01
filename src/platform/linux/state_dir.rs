@@ -43,7 +43,7 @@ pub fn lock_state_dir() -> Result<(), String> {
         if rc == 0 {
             break;
         }
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
         return Err(format!(

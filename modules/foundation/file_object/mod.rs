@@ -7,7 +7,7 @@
 //! consumer LISTs through `fs_namespace` and opens through this module by
 //! the same key. It reads the `fs` provider below with `OPEN`, `STAT`,
 //! `SEEK` and `READ`, so it serves `fat32` on a board and the host file
-//! system on Linux alike.
+//! system on a process host alike.
 //!
 //! ## Keys
 //!
@@ -15,11 +15,11 @@
 //! with `root` unset it is the very path `fs` opens, and with `root` set a
 //! leading `/` does not leave it (`/a` and `a` name the same file). A key
 //! holding a component that climbs (`..`) or a NUL byte is refused
-//! `EACCES`; the empty key is `EINVAL`. The confinement is lexical, as the
+//! `DENIED`; the empty key is `INVALID`. The confinement is lexical, as the
 //! `fs` beneath is: a link planted inside `root` is followed.
 //!
-//! A directory is not an object: `GET` answers `ENOENT` for one and `HEAD`
-//! `ENXIO`, as for a key that names nothing.
+//! A directory is not an object: `GET` and `HEAD` answer `NOT_FOUND` for one,
+//! as for a key that names nothing.
 //!
 //! ## Reads
 //!
@@ -28,21 +28,17 @@
 //! count near the end and 0 past it; `CLOSE` lets it go. `HEAD` answers the
 //! file's size and modification time, no content type, and an 8-byte etag
 //! of the path, size and mtime -- the etag `fs_namespace`'s `STAT` gives the
-//! same file. Every read is `Volatile`. The file system's `EAGAIN` (a cold
+//! same file. Every read is `Volatile`. The file system's `RETRY` (a cold
 //! `fat32` cluster) is answered as it is, to be asked again.
 //!
 //! ## What it does not do
 //!
 //! No writes: `PUT`, `DELETE`, `RETAIN` and the streamed puts are refused
-//! `EROFS`, and `CAPS` sets neither `WRITE` nor `LIST`. No listing (`LIST`
-//! is `ENOSYS`: the directory is `fs_namespace`'s to enumerate) and no
-//! grants (`PRESENT` is `ENOSYS`).
+//! `READ_ONLY`, and `CAPS` sets neither `WRITE` nor `LIST`. No listing (`LIST`
+//! is `UNKNOWN_OP`: the directory is `fs_namespace`'s to enumerate) and no
+//! grants (`PRESENT` is `UNKNOWN_OP`).
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    clippy::manual_contains,
-    reason = "`<[u8]>::contains` lowers to core's memchr, which a PIC module cannot link"
-)]
 
 use core::ffi::c_void;
 
@@ -54,7 +50,7 @@ use fluxor_rt::*;
 use abi::contracts::storage::fs as fsop;
 use abi::contracts::storage::object as obj;
 use abi::fence;
-use abi::kernel_abi::errno;
+use abi::kernel_abi::answer;
 
 /// Longest key.
 const KEY_MAX: usize = abi::contracts::storage::handle::STORAGE_KEY_MAX;
@@ -66,8 +62,6 @@ const ROOT_MAX: usize = 96;
 const ROOT_TOO_LONG: u8 = ROOT_MAX as u8 + 1;
 /// `GET` handles open at once.
 const READS: usize = 8;
-const ENOTDIR: i32 = -20;
-const EISDIR: i32 = -21;
 
 #[derive(Clone, Copy)]
 struct Path {
@@ -98,14 +92,14 @@ struct Read {
     /// The opener, as the kernel names it (`CALLER_OWNER`).
     owner: [u8; 8],
     /// The open file beneath.
-    fd: i32,
+    file: i32,
     size: u64,
 }
 
 const READ_EMPTY: Read = Read {
     in_use: false,
     owner: [0; 8],
-    fd: -1,
+    file: -1,
     size: 0,
 };
 
@@ -168,63 +162,65 @@ fn caller(s: &State) -> [u8; 8] {
 /// no object, and a component that climbs or a NUL byte is refused.
 fn resolve(s: &State, key: &[u8]) -> Result<Path, i32> {
     if key.is_empty() || key.len() > KEY_MAX {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     if key
         .split(|&b| b == b'/')
         .any(|c| !c.is_empty() && c.iter().all(|&b| b == b'.') && c.len() > 1)
-        || key.iter().any(|&b| b == 0)
+        || has_byte(key, 0)
     {
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
     let mut p = Path::EMPTY;
     let root = &s.root[..usize::from(s.root_len)];
     p.push(root);
     if !root.is_empty() && !key.starts_with(b"/") && !p.push(b"/") {
-        return Err(errno::E2BIG);
+        return Err(answer::TOO_BIG);
     }
     if !p.push(key) {
-        return Err(errno::E2BIG);
+        return Err(answer::TOO_BIG);
     }
     Ok(p)
 }
 
-/// The file `key` names, open, with its size and mtime: `ENOENT` when it
+/// The file `key` names, open, with its size and mtime: `NOT_FOUND` when it
 /// names nothing or a directory.
 fn open_file(s: &State, key: &[u8]) -> Result<(i32, u64, u64, Path), i32> {
     let path = resolve(s, key)?;
     let mut p = path;
-    let fd = fs_call(s, -1, fsop::OPEN, &mut p.b[..p.n], &mut []);
-    if fd < 0 {
-        return Err(if fd == ENOTDIR || fd == EISDIR {
-            errno::ENOENT
-        } else {
-            fd
-        });
+    let file = fs_call(s, -1, fsop::OPEN, &mut p.b[..p.n], &mut []);
+    if file < 0 {
+        return Err(
+            if file == answer::NOT_DIRECTORY || file == answer::IS_DIRECTORY {
+                answer::NOT_FOUND
+            } else {
+                file
+            },
+        );
     }
     // A directory opens on some file systems; it is not an object.
     let mut p = path;
     let d = fs_call(s, -1, fsop::OPENDIR, &mut p.b[..p.n], &mut []);
     if d >= 0 {
         fs_close(s, d);
-        fs_close(s, fd);
-        return Err(errno::ENOENT);
+        fs_close(s, file);
+        return Err(answer::NOT_FOUND);
     }
-    if d == errno::EAGAIN {
-        fs_close(s, fd);
+    if d == answer::RETRY {
+        fs_close(s, file);
         return Err(d);
     }
     let mut st = [0u8; fsop::stat::LEN];
-    let rc = fs_call(s, fd, fsop::STAT, &mut st, &mut []);
+    let rc = fs_call(s, file, fsop::STAT, &mut st, &mut []);
     if rc < 0 {
-        fs_close(s, fd);
+        fs_close(s, file);
         return Err(rc);
     }
     let Some(st) = fsop::Stat::decode(&st) else {
-        fs_close(s, fd);
-        return Err(errno::EINVAL);
+        fs_close(s, file);
+        return Err(answer::INVALID);
     };
-    Ok((fd, st.size, st.mtime, path))
+    Ok((file, st.size, st.mtime, path))
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -239,19 +235,19 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// `GET`: the file open as a read handle.
 fn op_get(s: &mut State, arg: &[u8]) -> i32 {
     let Some(key) = obj::key::parse(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let Some(slot) = s.reads.iter().position(|r| !r.in_use) else {
-        return errno::EBUSY;
+        return answer::BUSY;
     };
-    let (fd, size, _, _) = match open_file(s, key) {
+    let (file, size, _, _) = match open_file(s, key) {
         Ok(v) => v,
         Err(e) => return e,
     };
     s.reads[slot] = Read {
         in_use: true,
         owner: caller(s),
-        fd,
+        file,
         size,
     };
     slot as i32
@@ -267,10 +263,10 @@ fn owned(s: &State, handle: i32) -> Option<usize> {
 /// `RANGE_GET`: `[offset u64]`, the bytes from there into `out`.
 fn op_range(s: &State, handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
     let Some(i) = owned(s, handle) else {
-        return errno::EBADF;
+        return answer::BAD_HANDLE;
     };
     let Some(offset) = obj::range_get::parse(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let r = s.reads[i];
     if offset >= r.size || out.is_empty() {
@@ -280,7 +276,7 @@ fn op_range(s: &State, handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
     let len = core::cmp::min(out.len() as u64, r.size - offset);
     let len = core::cmp::min(len, i32::MAX as u64) as usize;
     let mut seek = fsop::seek::encode(offset);
-    let rc = fs_call(s, r.fd, fsop::SEEK, &mut seek, &mut []);
+    let rc = fs_call(s, r.file, fsop::SEEK, &mut seek, &mut []);
     if rc < 0 {
         return rc;
     }
@@ -288,8 +284,8 @@ fn op_range(s: &State, handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
     // offset it reaches. Progress already made is never discarded.
     let mut got = 0usize;
     while got < len {
-        let rc = fs_call(s, r.fd, fsop::READ, &mut [], &mut out[got..len]);
-        if rc == errno::EAGAIN && got > 0 {
+        let rc = fs_call(s, r.file, fsop::READ, &mut [], &mut out[got..len]);
+        if rc == answer::RETRY && got > 0 {
             break;
         }
         if rc < 0 {
@@ -299,7 +295,7 @@ fn op_range(s: &State, handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
             break;
         }
         if rc as usize > len - got {
-            return errno::EIO;
+            return answer::IO_FAILED;
         }
         got += rc as usize;
     }
@@ -311,26 +307,25 @@ fn op_head(s: &mut State, arg: &mut [u8]) -> i32 {
     let mut kb = [0u8; KEY_MAX];
     let kl = {
         let Some(k) = obj::head::parse_request(arg) else {
-            return errno::EINVAL;
+            return answer::INVALID;
         };
         if k.len() > KEY_MAX {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         kb[..k.len()].copy_from_slice(k);
         k.len()
     };
-    let (fd, size, mtime, path) = match open_file(s, &kb[..kl]) {
+    let (file, size, mtime, path) = match open_file(s, &kb[..kl]) {
         Ok(v) => v,
-        Err(e) if e == errno::ENOENT => return errno::ENXIO,
         Err(e) => return e,
     };
-    fs_close(s, fd);
+    fs_close(s, file);
     let etag = (fnv1a64(path.bytes()) ^ size ^ mtime.rotate_left(17)).to_le_bytes();
     let Some(out) = obj::head::answer_area(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let Some(n) = obj::range::encode_head(out, size, mtime, &[], &etag, obj::Kept::none()) else {
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     };
     fence::trailer::put(arg, &fence::Fence::Volatile);
     n as i32
@@ -338,9 +333,9 @@ fn op_head(s: &mut State, arg: &mut [u8]) -> i32 {
 
 fn op_close(s: &mut State, handle: i32) -> i32 {
     let Some(i) = owned(s, handle) else {
-        return errno::EBADF;
+        return answer::BAD_HANDLE;
     };
-    fs_close(s, s.reads[i].fd);
+    fs_close(s, s.reads[i].file);
     s.reads[i] = READ_EMPTY;
     0
 }
@@ -348,11 +343,11 @@ fn op_close(s: &mut State, handle: i32) -> i32 {
 fn dispatch(s: &mut State, handle: i32, op: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     if op == fence::QUERY_OP {
         if arg.len() < fence::WIRE_MAX_LEN || owned(s, handle).is_none() {
-            return errno::ENOSYS;
+            return answer::UNKNOWN_OP;
         }
         return match fence::Fence::Volatile.encode(arg) {
             Some(n) => n as i32,
-            None => errno::EINVAL,
+            None => answer::INVALID,
         };
     }
     match op {
@@ -367,9 +362,9 @@ fn dispatch(s: &mut State, handle: i32, op: u32, arg: &mut [u8], data: &mut [u8]
         | obj::PUT_STREAMED_OPEN
         | obj::PUT_STREAMED_WRITE
         | obj::PUT_STREAMED_COMMIT
-        | obj::PUT_STREAMED_ABORT => errno::EROFS,
+        | obj::PUT_STREAMED_ABORT => answer::READ_ONLY,
         obj::CAPS => abi::kernel_abi::caps_word::answer(arg, 0),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -378,7 +373,7 @@ fn owner_released(s: &mut State, rec: &[u8]) {
     let Some(head) = rec.get(..8) else { return };
     for i in 0..READS {
         if s.reads[i].in_use && s.reads[i].owner[..] == *head {
-            fs_close(s, s.reads[i].fd);
+            fs_close(s, s.reads[i].file);
             s.reads[i] = READ_EMPTY;
         }
     }
@@ -440,11 +435,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if syscalls.is_null() {
-        return -2;
+    if syscalls.is_null() || state.is_null() {
+        return answer::INVALID;
     }
-    if state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -3;
+    if state_size < core::mem::size_of::<State>() {
+        return answer::NO_MEMORY;
     }
     // SAFETY: the loader's block, sized for `State`, zeroed before use.
     let s = unsafe {
@@ -467,7 +462,7 @@ pub unsafe extern "C" fn module_new(
         let why = b"[file_object] refusing to construct: `root` is longer than 96 bytes";
         // SAFETY: `why` is live for the call.
         unsafe { dev_log(s.sys(), 1, why.as_ptr(), why.len()) };
-        return -1;
+        return answer::INVALID;
     }
     0
 }
@@ -499,7 +494,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: this module's own state, and the caller's spans, valid and
     // disjoint for the call.
@@ -518,7 +513,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
         (s, a, d)
     };
     if s.syscalls.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if op == abi::internal::reconfigure::OWNER_RELEASED {
         owner_released(s, a);

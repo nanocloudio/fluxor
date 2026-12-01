@@ -20,9 +20,9 @@
 //!     handle polls ready, and a CHANGES read finds the write
 //!   5 DELETE   remove one, LIST again, expect one
 //!
-//! A write the store has not decided (`EINPROGRESS`) is asked again next
+//! A write the store has not decided (`IN_PROGRESS`) is asked again next
 //! step with the same request, and a read or a listing the store answers
-//! "not yet" (`EAGAIN` -- `fs_object` over FAT32 does while it walks a large
+//! "not yet" (`RETRY` -- `fs_object` over FAT32 does while it walks a large
 //! directory) is asked again the same way rather than called a failure.
 //!
 //! `subscribe` (default 1) can be set 0 for a store with no subscriptions,
@@ -50,14 +50,6 @@
 //! last line that arrives names it.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -76,7 +68,7 @@ const OBJ_DELETE: u32 = abi::contracts::storage::object::DELETE;
 const OBJ_CLOSE: u32 = abi::contracts::storage::object::CLOSE;
 use abi::contracts::storage::object::{write_answer, WriteAnswer};
 
-const ENOENT: i32 = abi::kernel_abi::errno::ENOENT;
+const NOT_FOUND: i32 = abi::kernel_abi::answer::NOT_FOUND;
 const NS_LIST: u32 = abi::contracts::storage::namespace::LIST;
 const NS_SUBSCRIBE: u32 = abi::contracts::storage::namespace::SUBSCRIBE;
 const NS_CHANGES: u32 = abi::contracts::storage::namespace::CHANGES;
@@ -222,7 +214,7 @@ unsafe fn put(sys: &SyscallTable, key: &[u8], val: &[u8]) -> WriteAnswer {
         kept: Kept::none(),
     };
     let Some(len) = put::encode(&mut arg, &req) else {
-        return WriteAnswer::Decided(E_INVAL);
+        return WriteAnswer::Decided(answer::INVALID);
     };
     write_answer((sys.provider_call)(
         -1,
@@ -238,7 +230,7 @@ unsafe fn get(sys: &SyscallTable, key: &[u8], dst: &mut [u8]) -> i32 {
     use abi::contracts::storage::object::{key as okey, range_get};
     let mut karg = [0u8; okey::ARG_MAX];
     let Some(klen) = okey::encode(&mut karg, key) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let h = (sys.provider_call)(
         -1,
@@ -280,7 +272,7 @@ unsafe fn delete(sys: &SyscallTable, key: &[u8]) -> WriteAnswer {
         etag: &[],
     };
     let Some(len) = delete::encode_request(&mut arg, &req) else {
-        return WriteAnswer::Decided(E_INVAL);
+        return WriteAnswer::Decided(answer::INVALID);
     };
     write_answer((sys.provider_call)(
         -1,
@@ -293,7 +285,7 @@ unsafe fn delete(sys: &SyscallTable, key: &[u8]) -> WriteAnswer {
 }
 
 /// LIST every page of `prefix`; returns the number of entries counted, or a
-/// negative errno. Each page resumes after the last name the previous one
+/// negative answer. Each page resumes after the last name the previous one
 /// returned.
 unsafe fn list_count(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 {
     use abi::contracts::storage::namespace::list;
@@ -309,7 +301,7 @@ unsafe fn list_count(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 
         };
         let mut arg = [0u8; list::ARG_MAX];
         let Some(len) = list::encode_request(&mut arg, &req) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         let n = (sys.provider_call)(
             -1,
@@ -323,7 +315,7 @@ unsafe fn list_count(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 
             return n;
         }
         let Some(decoded) = list::decode_page(&page[..n as usize]) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         count += decoded.entries().count() as i32;
         if decoded.is_last() {
@@ -333,11 +325,11 @@ unsafe fn list_count(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 
         cursor[..next.len()].copy_from_slice(next);
         cursor_len = next.len();
     }
-    E_INVAL
+    answer::INVALID
 }
 
 /// One LIST page of `prefix`, from its first entry, into `page`: the bytes
-/// written, or a negative errno.
+/// written, or a negative answer.
 unsafe fn list_page(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 {
     use abi::contracts::storage::namespace::list;
     let req = list::Request {
@@ -346,7 +338,7 @@ unsafe fn list_page(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 {
     };
     let mut arg = [0u8; list::ARG_MAX];
     let Some(len) = list::encode_request(&mut arg, &req) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     (sys.provider_call)(
         -1,
@@ -359,9 +351,9 @@ unsafe fn list_page(sys: &SyscallTable, prefix: &[u8], page: &mut [u8]) -> i32 {
 }
 
 /// The key of the first entry LIST returns under `prefix`, copied into
-/// `out`: its length, 0 when the prefix is empty, or a negative errno. An
+/// `out`: its length, 0 when the prefix is empty, or a negative answer. An
 /// entry is named relative to the prefix, so the key is the two joined; a
-/// child that is itself a namespace is not an object and answers `EINVAL`.
+/// child that is itself a namespace is not an object and answers `INVALID`.
 unsafe fn first_key(sys: &SyscallTable, prefix: &[u8], page: &mut [u8], out: &mut [u8]) -> i32 {
     use abi::contracts::storage::namespace::{list, KIND_OBJECT};
     let n = list_page(sys, prefix, page);
@@ -369,7 +361,7 @@ unsafe fn first_key(sys: &SyscallTable, prefix: &[u8], page: &mut [u8], out: &mu
         return n;
     }
     let Some(decoded) = list::decode_page(&page[..n as usize]) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // A directory-shaped store names an entry relative to the prefix; a
     // key-shaped one names the whole key. The contract says which by
@@ -393,7 +385,7 @@ unsafe fn first_key(sys: &SyscallTable, prefix: &[u8], page: &mut [u8], out: &mu
             out[head.len()..head.len() + e.name.len()].copy_from_slice(e.name);
             (head.len() + e.name.len()) as i32
         }
-        Some(_) => E_INVAL,
+        Some(_) => answer::INVALID,
     }
 }
 
@@ -429,7 +421,7 @@ unsafe fn subscribe(sys: &SyscallTable, prefix: &[u8]) -> i32 {
     // No ring at subscribe — we want the ring the WRITE causes.
     let req = subscribe::Request { prefix, flags: 0 };
     let Some(len) = subscribe::encode(&mut arg, &req) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     (sys.provider_call)(
         -1,
@@ -442,9 +434,9 @@ unsafe fn subscribe(sys: &SyscallTable, prefix: &[u8]) -> i32 {
 }
 
 /// Whether subscription `sub` rang since the last poll: 1 rang, 0 not
-/// (yet), or a negative errno. `HANDLE_POLL` takes the ring.
+/// (yet), or a negative answer. `HANDLE_POLL` takes the ring.
 unsafe fn rang(sys: &SyscallTable, sub: i32) -> i32 {
-    let rc = dev_fd_poll(sys, sub, POLL_IN);
+    let rc = dev_handle_poll(sys, sub, POLL_IN);
     if rc < 0 {
         return rc;
     }
@@ -452,7 +444,7 @@ unsafe fn rang(sys: &SyscallTable, sub: i32) -> i32 {
 }
 
 /// Relist `prefix` through CHANGES, every page, and report whether `key`
-/// came back with `val`: 1 found, 0 not, or a negative errno. A watcher
+/// came back with `val`: 1 found, 0 not, or a negative answer. A watcher
 /// reads what it was rung for, through its subscription `sub`; this is that
 /// read.
 unsafe fn changes_has(
@@ -476,7 +468,7 @@ unsafe fn changes_has(
         };
         let mut arg = [0u8; changes::ARG_MAX];
         let Some(len) = changes::encode_request(&mut arg, &req) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         let n = (sys.provider_call)(
             sub,
@@ -490,7 +482,7 @@ unsafe fn changes_has(
             return n;
         }
         let Some(decoded) = changes::decode_page(&page[..n as usize]) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         if decoded.lost {
             // The history moved past the revision the relist pinned: the
@@ -511,7 +503,7 @@ unsafe fn changes_has(
         token[..decoded.token.len()].copy_from_slice(decoded.token);
         token_len = decoded.token.len();
     }
-    E_INVAL
+    answer::INVALID
 }
 
 fn write_dec(p: *mut u8, pos: &mut usize, mut v: u32) {
@@ -590,10 +582,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
@@ -664,7 +656,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 if s.clear_len == 0 {
                     let mut key = [0u8; MAX_WITNESS];
                     let n = first_key(sys, PREFIX, &mut s.scratch, &mut key);
-                    if n == E_AGAIN {
+                    if n == answer::RETRY {
                         return StepReturn::Continue;
                     }
                     if n < 0 {
@@ -686,7 +678,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     // Gone either way: clearing wants the key absent, and a
                     // DELETE whose answer a fault lost finds it so when asked
                     // again.
-                    WriteAnswer::Decided(0 | ENOENT) => s.clear_len = 0,
+                    WriteAnswer::Decided(0 | NOT_FOUND) => s.clear_len = 0,
                     WriteAnswer::Decided(_) => {
                         s.err = -11;
                         s.state = 99;
@@ -717,7 +709,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // length without the bytes passes a shallower check than this.
                 let mut buf = [0u8; 256];
                 let n = get(sys, KEY_A, &mut buf);
-                if n == E_AGAIN {
+                if n == answer::RETRY {
                     return StepReturn::Continue;
                 }
                 if n as usize != VAL_A.len() || &buf[..VAL_A.len()] != VAL_A {
@@ -732,7 +724,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             2 => {
                 // 3. LIST the prefix.
                 let n = list_count(sys, PREFIX, &mut s.scratch);
-                if n == E_AGAIN {
+                if n == answer::RETRY {
                     return StepReturn::Continue;
                 }
                 if n < 0 {
@@ -771,7 +763,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
                 if s.subscribed == 0 {
                     let h = subscribe(sys, PREFIX);
-                    if h == E_AGAIN {
+                    if h == answer::RETRY {
                         return StepReturn::Continue;
                     }
                     if h < 0 {
@@ -808,7 +800,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 if s.subscribed == 2 {
                     match changes_has(sys, PREFIX, s.sub, KEY_C, VAL_C, &mut s.scratch) {
                         1 => s.rung += 1,
-                        E_AGAIN => {}
+                        answer::RETRY => {}
                         _ => s.subscribed = 3, // rang, but the read missed the write
                     }
                 }
@@ -834,7 +826,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     s.del = 1;
                 }
                 let n = list_count(sys, PREFIX, &mut s.scratch);
-                if n == E_AGAIN {
+                if n == answer::RETRY {
                     return StepReturn::Continue;
                 }
                 if n != 2 {

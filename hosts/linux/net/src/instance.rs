@@ -22,7 +22,7 @@
 //! * `live/<tag>` — liveness. The running instance holds an exclusive lock
 //!   on it for its whole life. The OS drops a dead process's lock, so
 //!   liveness is a lock that is either held or free, never a count that
-//!   leaks. A second runtime asking for a live tag gets `EBUSY`.
+//!   leaks. A second runtime asking for a live tag gets `BUSY`.
 //! * `tags/<tag>` — what the tag holds: its claims (segment prefixes, peer
 //!   prefixes, gateways, held addresses; an overlap with another live tag's
 //!   claim is a conflict) and its allocations (routing table id, rule
@@ -44,7 +44,7 @@
 //! writable by no one else: a tunable record names a host setting the
 //! runtime writes back, so a record another user planted would be a write
 //! made on that user's behalf. A directory of its own the runtime makes so;
-//! any other is refused (`EACCES`).
+//! any other is refused (`DENIED`).
 //!
 //! Host-global names come from the tag (`fx<stem>w<slot>` workload links,
 //! `fx<stem>g` the gateway link), where the stem is the tag's first six
@@ -54,7 +54,8 @@
 //! policy tables), so a restarted provider builds its tables beside the
 //! ones its previous start left and swaps them in one transaction.
 
-use fluxor_abi::errno;
+use fluxor_abi::answer;
+use fluxor_abi::wire::hex::{self, Hex};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::io::AsRawFd;
@@ -171,19 +172,14 @@ pub fn guard_table_name(tag: &str, inc: &str) -> String {
 
 /// An incarnation as it names rule tables: its first four bytes in hex.
 pub fn incarnation_name(inc: &[u8; 16]) -> String {
-    hex(&inc[..4])
+    Hex(&inc[..4]).to_string()
 }
 
 /// The default tag of a state directory: the first eight hex digits of the
 /// SHA-256 of its path.
 pub fn state_dir_tag(dir: &Path) -> String {
     let d = fluxor_sdk::crypto::sha256::sha256(dir.as_os_str().as_encoded_bytes());
-    let mut s = String::with_capacity(8);
-    for b in &d[..4] {
-        use core::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    Hex(&d[..4]).to_string()
 }
 
 /// The tag of a runtime given neither an instance nor a state directory.
@@ -293,15 +289,15 @@ pub enum ClaimError {
     /// Another live tag holds an overlapping prefix (`refused(conflict)`).
     Conflict(Conflict),
     /// The registry could not be read or written, or a claim is malformed.
-    Errno(i32),
+    Answer(i32),
 }
 
 impl ClaimError {
-    /// The errno a caller that only speaks errno reports.
-    pub fn errno(&self) -> i32 {
+    /// The answer a caller that only speaks answers reports.
+    pub fn answer(&self) -> i32 {
         match self {
-            ClaimError::Conflict(_) => errno::EEXIST,
-            ClaimError::Errno(e) => *e,
+            ClaimError::Conflict(_) => answer::EXISTS,
+            ClaimError::Answer(e) => *e,
         }
     }
 }
@@ -315,23 +311,10 @@ struct TagRecord {
     priority: Option<u32>,
 }
 
-fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use core::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
+    let mut v = vec![0; s.len() / 2];
+    hex::decode_into(s.as_bytes(), &mut v)?;
+    Some(v)
 }
 
 impl TagRecord {
@@ -376,7 +359,7 @@ impl TagRecord {
                 "claim {} {} {} {}\n",
                 c.kind.word(),
                 c.family,
-                hex(&c.addr),
+                Hex(&c.addr),
                 c.len
             ));
         }
@@ -422,7 +405,7 @@ impl TunableRecord {
     }
 
     fn render(&self) -> String {
-        let mut s = format!("key {}\nprior {}\n", self.key, hex(self.prior.as_bytes()));
+        let mut s = format!("key {}\nprior {}\n", self.key, Hex(self.prior.as_bytes()));
         for d in &self.deps {
             s.push_str(&format!("dep {d}\n"));
         }
@@ -474,7 +457,7 @@ pub struct ReclaimCtx<'a> {
 }
 
 /// One object kind's reclaim: removes every object of the kind that the
-/// tag left on the host. Idempotent; `Err(errno)` keeps the tag's records
+/// tag left on the host. Idempotent; `Err(answer)` keeps the tag's records
 /// so a later collection retries.
 pub struct Reclaimer {
     pub kind: &'static str,
@@ -528,47 +511,43 @@ fn flock(f: &File, op: i32) -> Result<(), i32> {
         if rc == 0 {
             return Ok(());
         }
-        let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        let e = fluxor_host_lane::answer::last_host_errno();
         if e == libc::EINTR {
             continue;
         }
         return Err(if e == libc::EWOULDBLOCK {
-            errno::EBUSY
+            answer::BUSY
         } else {
-            errno::ERROR
+            fluxor_host_lane::answer::answer_of(e)
         });
     }
 }
 
-fn io_errno(e: &std::io::Error) -> i32 {
-    match e.kind() {
-        std::io::ErrorKind::PermissionDenied => errno::EACCES,
-        std::io::ErrorKind::NotFound => errno::ENOENT,
-        _ => errno::ERROR,
-    }
+fn io_answer(e: &std::io::Error) -> i32 {
+    fluxor_host_lane::answer::answer_of_io(e)
 }
 
-/// `EACCES` unless `dir` is a directory owned by this process's user or by
+/// `DENIED` unless `dir` is a directory owned by this process's user or by
 /// root, and writable by neither its group nor others. One this user owns
 /// is made so (a umask may leave it group-writable); one it does not own is
 /// refused.
 fn private_dir(dir: &Path) -> Result<(), i32> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let m = fs::metadata(dir).map_err(|e| io_errno(&e))?;
+    let m = fs::metadata(dir).map_err(|e| io_answer(&e))?;
     // SAFETY: geteuid has no preconditions.
     let me = unsafe { libc::geteuid() };
     let mut mode = m.mode();
     if m.is_dir() && m.uid() == me && mode & 0o022 != 0 {
         mode &= !0o022;
         fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o7777))
-            .map_err(|e| io_errno(&e))?;
+            .map_err(|e| io_answer(&e))?;
     }
     if !m.is_dir() || (m.uid() != me && m.uid() != 0) || mode & 0o022 != 0 {
         log::warn!(
             "[instance] registry directory {} is not private to this runtime",
             dir.display()
         );
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
     Ok(())
 }
@@ -576,10 +555,10 @@ fn private_dir(dir: &Path) -> Result<(), i32> {
 /// Write `text` to `path` whole: a temporary, then a rename over it.
 fn write_whole(path: &Path, text: &str) -> Result<(), i32> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text).map_err(|e| io_errno(&e))?;
+    fs::write(&tmp, text).map_err(|e| io_answer(&e))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
-        io_errno(&e)
+        io_answer(&e)
     })
 }
 
@@ -599,7 +578,7 @@ struct RegistryGuard {
 impl Registry {
     /// The registry at `run_dir`, tunables under `tunable_dir`, reclaiming
     /// with `reclaimers`. Creates the directories it needs (mode 0755), and
-    /// refuses (`EACCES`) any of them that its group or others may write and
+    /// refuses (`DENIED`) any of them that its group or others may write and
     /// that is neither root's nor this runtime's to make private.
     pub fn open(
         run_dir: &Path,
@@ -612,7 +591,7 @@ impl Registry {
                 .recursive(true)
                 .mode(0o755)
                 .create(run_dir.join(sub))
-                .map_err(|e| io_errno(&e))?;
+                .map_err(|e| io_answer(&e))?;
         }
         for dir in [run_dir.to_path_buf()]
             .into_iter()
@@ -650,7 +629,7 @@ impl Registry {
             .truncate(false)
             .write(true)
             .open(self.run.join("registry.lock"))
-            .map_err(|e| io_errno(&e))?;
+            .map_err(|e| io_answer(&e))?;
         flock(&f, libc::LOCK_EX)?;
         Ok(RegistryGuard { _lock: f })
     }
@@ -694,7 +673,9 @@ impl Registry {
     }
 
     fn tunable_path(&self, key: &str) -> PathBuf {
-        self.run.join("tunables").join(hex(key.as_bytes()))
+        self.run
+            .join("tunables")
+            .join(Hex(key.as_bytes()).to_string())
     }
 
     /// Every tag the registry knows of: by liveness file, by record, or as
@@ -742,13 +723,13 @@ impl Registry {
         matches!(self.probe(tag), Probe::Live)
     }
 
-    /// Go live as `tag`: take its liveness lock (`EBUSY` while another
+    /// Go live as `tag`: take its liveness lock (`BUSY` while another
     /// runtime holds it, or while a live tag shares its stem), then collect
     /// every dead tag. What this tag's own previous life left stays, for the
     /// caller to reconcile.
     pub fn go_live(&self, tag: &str) -> Result<Live, i32> {
         if !valid_tag(tag) {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         let _g = self.lock()?;
         let f = OpenOptions::new()
@@ -757,12 +738,12 @@ impl Registry {
             .read(true)
             .write(true)
             .open(self.live_path(tag))
-            .map_err(|e| io_errno(&e))?;
+            .map_err(|e| io_answer(&e))?;
         flock(&f, libc::LOCK_EX | libc::LOCK_NB)?;
         for other in self.known_tags() {
             if other != tag && stem(&other) == stem(tag) && self.is_live(&other) {
                 log::warn!("[instance] tag {tag} shares its name stem with live tag {other}");
-                return Err(errno::EBUSY);
+                return Err(answer::BUSY);
             }
         }
         let _ = f.set_len(0);
@@ -908,9 +889,9 @@ impl Live {
     /// any kind) none.
     pub fn set_claims(&self, kind: ClaimKind, claims: &[Claim]) -> Result<(), ClaimError> {
         if claims.iter().any(|c| c.kind != kind || !c.valid()) {
-            return Err(ClaimError::Errno(errno::EINVAL));
+            return Err(ClaimError::Answer(answer::INVALID));
         }
-        let _g = self.reg.lock().map_err(ClaimError::Errno)?;
+        let _g = self.reg.lock().map_err(ClaimError::Answer)?;
         for other in self.reg.known_tags() {
             if other == self.tag || !self.reg.is_live(&other) {
                 continue;
@@ -930,7 +911,7 @@ impl Live {
         rec.claims.extend_from_slice(claims);
         self.reg
             .write_tag(&self.tag, &rec)
-            .map_err(ClaimError::Errno)
+            .map_err(ClaimError::Answer)
     }
 
     /// This tag's recorded claims of `kind`.
@@ -956,7 +937,7 @@ impl Live {
 
     /// This instance's rule priority: the one recorded, or the lowest from
     /// [`RULE_PRIORITY_FIRST`] below [`RULE_PRIORITY_MAIN`] no other tag
-    /// records (`ENOSPC` when none is left).
+    /// records (`NO_SPACE` when none is left).
     pub fn rule_priority(&self) -> Result<u32, i32> {
         self.allocate(
             |r| r.priority,
@@ -989,7 +970,7 @@ impl Live {
             .collect();
         let v = (first..end)
             .find(|v| !taken.contains(v))
-            .ok_or(errno::ENOSPC)?;
+            .ok_or(answer::NO_SPACE)?;
         set(&mut rec, v);
         self.reg.write_tag(&self.tag, &rec)?;
         Ok(v)
@@ -1000,7 +981,7 @@ impl Live {
     /// it. The first dependent records the value it had before.
     pub fn depend_tunable(&self, key: &str, value: &str) -> Result<(), i32> {
         if !valid_tunable_key(key) {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         let _g = self.reg.lock()?;
         let path = self.reg.tunable_path(key);
@@ -1012,7 +993,7 @@ impl Live {
             Some(r) => r,
             None => TunableRecord {
                 key: key.to_string(),
-                prior: fs::read_to_string(&file).map_err(|e| io_errno(&e))?,
+                prior: fs::read_to_string(&file).map_err(|e| io_answer(&e))?,
                 deps: Vec::new(),
             },
         };
@@ -1024,7 +1005,7 @@ impl Live {
         write_whole(&path, &rec.render())?;
         let now = fs::read_to_string(&file).unwrap_or_default();
         if now.trim() != value.trim() {
-            fs::write(&file, value.as_bytes()).map_err(|e| io_errno(&e))?;
+            fs::write(&file, value.as_bytes()).map_err(|e| io_answer(&e))?;
         }
         Ok(())
     }
@@ -1046,7 +1027,7 @@ impl Live {
     /// is left.
     pub fn release_tunable(&self, key: &str) -> Result<(), i32> {
         if !valid_tunable_key(key) {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         let _g = self.reg.lock()?;
         let path = self.reg.tunable_path(key);
@@ -1141,7 +1122,7 @@ fn go_live(g: &mut Global) -> Result<(), i32> {
     if g.live.is_some() {
         return Ok(());
     }
-    let tag = ensure_tag(g).map_err(|_| errno::EINVAL)?;
+    let tag = ensure_tag(g).map_err(|_| answer::INVALID)?;
     let live = Registry::from_settings()?.go_live(&tag)?;
     log::info!(
         "[instance] live as {tag} in {}",
@@ -1172,7 +1153,7 @@ pub fn start() -> Result<(), String> {
     if g.explicit {
         match go_live(&mut g) {
             Ok(()) => {}
-            Err(e) if e == errno::EBUSY => {
+            Err(e) if e == answer::BUSY => {
                 return Err(format!(
                     "instance {tag} is live in another runtime on this host (or shares its name stem with one)"
                 ))
@@ -1202,7 +1183,7 @@ pub fn incarnation() -> String {
 }
 
 /// This provider's tag, live in the host registry — going live first if it
-/// is not yet. `Err(errno)` when it cannot be: an object created under a
+/// is not yet. `Err(answer)` when it cannot be: an object created under a
 /// tag that is not live would be collected by the next instance to start.
 pub fn live_tag() -> Result<String, i32> {
     let mut g = global();
@@ -1216,8 +1197,18 @@ pub fn with_live<R>(f: impl FnOnce(&Live) -> R) -> Result<R, i32> {
     go_live(&mut g)?;
     match g.live.as_ref() {
         Some(l) => Ok(f(l)),
-        None => Err(errno::ERROR),
+        None => Err(answer::FAILED),
     }
+}
+
+/// End the process now with `status`, leaving the registry's hold and
+/// everything this instance set up on the host as they are, for the next
+/// collection to reclaim: what a provider whose runtime vanished does, as
+/// if it had been killed with it. Not `exit`, whose handlers
+/// ([`shutdown`]) would take the state down.
+pub fn abandon(status: i32) -> ! {
+    // SAFETY: ends the process at once; nothing of it runs after.
+    unsafe { libc::_exit(status) }
 }
 
 /// Provider exit: leave the registry, collecting dead tags, this one
@@ -1249,7 +1240,7 @@ pub enum Reclaimed {
 /// dead tag in the host registry the settings name, without going
 /// live. With the instance named (`instance`, else the `state_dir`
 /// digest), say whether that tag was reclaimed or is
-/// still live. `Err` is a malformed tag (`EINVAL`) or a registry that
+/// still live. `Err` is a malformed tag (`INVALID`) or a registry that
 /// cannot be opened or locked.
 pub fn reclaim_named() -> Result<Reclaimed, i32> {
     let named = match named_tag() {
@@ -1257,7 +1248,7 @@ pub fn reclaim_named() -> Result<Reclaimed, i32> {
         Ok((_, false)) => None,
         Err(e) => {
             log::error!("[instance] {e}");
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
     };
     let reg = Registry::from_settings()?;

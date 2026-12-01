@@ -156,9 +156,9 @@ pub enum FreeError {
 impl FreeError {
     pub fn code(self) -> i32 {
         match self {
-            FreeError::NotWorkload => -1,
-            FreeError::StaleHandle => -2,
-            FreeError::Staged => -3,
+            FreeError::NotWorkload => crate::kernel::sys::answer::DENIED,
+            FreeError::StaleHandle => crate::kernel::sys::answer::BAD_HANDLE,
+            FreeError::Staged => crate::kernel::sys::answer::BUSY,
         }
     }
 }
@@ -179,9 +179,9 @@ pub enum PauseError {
 impl PauseError {
     pub fn code(self) -> i32 {
         match self {
-            PauseError::NotWorkload => -1,
-            PauseError::StaleHandle => -2,
-            PauseError::BadState => -3,
+            PauseError::NotWorkload => crate::kernel::sys::answer::DENIED,
+            PauseError::StaleHandle => crate::kernel::sys::answer::BAD_HANDLE,
+            PauseError::BadState => crate::kernel::sys::answer::BUSY,
         }
     }
 }
@@ -510,7 +510,7 @@ pub fn free_owner_encoded(arg: &[u8]) -> i32 {
             Ok(()) => 0,
             Err(e) => e.code(),
         },
-        None => crate::kernel::sys::errno::EINVAL,
+        None => crate::kernel::sys::answer::INVALID,
     }
 }
 
@@ -522,7 +522,7 @@ pub fn owner_pause_encoded(arg: &[u8]) -> i32 {
             Ok(()) => 0,
             Err(e) => e.code(),
         },
-        None => crate::kernel::sys::errno::EINVAL,
+        None => crate::kernel::sys::answer::INVALID,
     }
 }
 
@@ -534,7 +534,7 @@ pub fn owner_resume_encoded(arg: &[u8]) -> i32 {
             Ok(()) => 0,
             Err(e) => e.code(),
         },
-        None => crate::kernel::sys::errno::EINVAL,
+        None => crate::kernel::sys::answer::INVALID,
     }
 }
 

@@ -12,9 +12,8 @@
 // packer that read it would be three decoders, each easy to get quietly
 // wrong; a wrong state size is worse than an absent one.
 //
-// The statics are left MANGLED (no `#[no_mangle]`): the host test harness
-// links several modules into one binary, where a fixed global symbol would
-// collide. `pack` matches the mangled names by substring, one module's ELF at
+// The statics are left MANGLED (no `#[no_mangle]`): a host build that links
+// several modules into one binary would collide on a fixed global symbol. `pack` matches the mangled names by substring, one module's ELF at
 // a time.
 
 /// State a module's facts, at its crate root:

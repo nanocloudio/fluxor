@@ -2,17 +2,17 @@
 //!
 //! The image is a file reached through the `fs` contract, so the same module
 //! is a loop device over a FAT32 file on bare metal and a disk image on a
-//! Linux host. Blocks map to byte offsets `lba * block_size`.
+//! process host. Blocks map to byte offsets `lba * block_size`.
 //!
 //! The `fs` contract never waits on the device inside a call, so a request
 //! is a resumable job, not a loop. `SUBMIT` queues it and `REAP` hands back
 //! its completion; the queue runs strictly in submission order, advanced
 //! inside `SUBMIT`/`REAP` and by the module's own step, and a job parked on
-//! `EAGAIN` (nothing moved) or `EINPROGRESS` (a taken `FSYNC`, re-asked
+//! `RETRY` (nothing moved) or `IN_PROGRESS` (a taken `FSYNC`, re-asked
 //! byte-identically) resumes exactly where it stopped: short counts advance
 //! by what moved. A queued write's buffer is therefore read when its turn
 //! comes, so it stays lent until reaped (no `F_WRITE_COPIES`). `EXEC` runs
-//! the same job inside the call and answers `EAGAIN` while it is undecided;
+//! the same job inside the call and answers `RETRY` while it is undecided;
 //! re-asking the identical request resumes it.
 //!
 //! Writes reach the file but not necessarily the medium under it: they
@@ -25,7 +25,7 @@
 //! - `blocks`: minimum image size in blocks; a shorter file is extended.
 //! - `volume`: the `fs` provider the image is reached through. Absent, the
 //!   default provider; a keyed volume's name; or `platform`, the platform's
-//!   own provider — the host filesystem on Linux — which stays reachable when
+//!   own provider — the host filesystem on a process host — which stays reachable when
 //!   the graph carries a filesystem of its own (a `fat32` over this very
 //!   source, say) as the default.
 
@@ -68,10 +68,10 @@ struct FileBlockState {
     fs_bound: i32,
     /// Open image handle, or -1. Set as soon as the open call answers; the
     /// source is attached once `ready` is.
-    fd: i32,
+    file: i32,
     /// Logical block size.
     block_size: u32,
-    /// Negative errno the image failed to open with; 0 while opening or open.
+    /// Negative answer the image failed to open with; 0 while opening or open.
     open_err: i32,
     /// Minimum image size in blocks.
     min_blocks: u64,
@@ -96,11 +96,11 @@ struct FileBlockState {
     /// `1` while an `EXEC` job is parked in `job`, undecided; `exec_req` is
     /// the request it runs, so only the identical request resumes it.
     exec_parked: u8,
-    /// `1` when `fd_pos` is the handle's file offset.
-    fd_pos_valid: u8,
+    /// `1` when `file_pos` is the handle's file offset.
+    file_pos_valid: u8,
     _pad2: [u8; 2],
     /// The handle's file offset, as this module last set or advanced it.
-    fd_pos: u64,
+    file_pos: u64,
     job: Job,
     exec_req: Req,
     path: [u8; PATH_CAP],
@@ -266,31 +266,31 @@ const OPEN_STAT: u8 = 1;
 const OPEN_EXTEND: u8 = 2;
 const OPEN_FSYNC: u8 = 3;
 
-/// Whether an `fs` answer is "not decided yet": `EAGAIN` (nothing moved,
-/// ask again) or `EINPROGRESS` (taken; the identical re-ask collects it).
+/// Whether an `fs` answer is "not decided yet": `RETRY` (nothing moved,
+/// ask again) or `IN_PROGRESS` (taken; the identical re-ask collects it).
 fn undecided(rc: i32) -> bool {
-    rc == E_AGAIN || rc == E_INPROGRESS
+    rc == answer::RETRY || rc == answer::IN_PROGRESS
 }
 
-/// Make the handle's offset `off`. `SEEK` answers or `EAGAIN`; the offset
+/// Make the handle's offset `off`. `SEEK` answers or `RETRY`; the offset
 /// is remembered so an uninterrupted run of transfers seeks once.
 unsafe fn position(s: &mut FileBlockState, off: u64) -> i32 {
-    if s.fd_pos_valid != 0 && s.fd_pos == off {
+    if s.file_pos_valid != 0 && s.file_pos == off {
         return 0;
     }
     let mut arg = fs::seek::encode(off);
-    let rc = s.fs(s.fd, fs::SEEK, arg.as_mut_ptr(), arg.len());
+    let rc = s.fs(s.file, fs::SEEK, arg.as_mut_ptr(), arg.len());
     if rc < 0 {
         return rc;
     }
-    s.fd_pos = off;
-    s.fd_pos_valid = 1;
+    s.file_pos = off;
+    s.file_pos_valid = 1;
     0
 }
 
 /// One `READ`/`WRITE` of at most `len` bytes at `off`. Answers the count
-/// moved (never 0 for `len > 0`: an empty transfer is `E_IO`), `EAGAIN`, or
-/// a negative errno.
+/// moved (never 0 for `len > 0`: an empty transfer is `IO_FAILED`), `RETRY`, or
+/// a negative answer.
 unsafe fn transfer_once(
     s: &mut FileBlockState,
     write: bool,
@@ -303,28 +303,28 @@ unsafe fn transfer_once(
         return rc;
     }
     let op = if write { fs::WRITE } else { fs::READ };
-    let n = (s.sys().provider_call)(s.fd, op, core::ptr::null_mut(), 0, buf, len);
-    if n == E_AGAIN {
+    let n = (s.sys().provider_call)(s.file, op, core::ptr::null_mut(), 0, buf, len);
+    if n == answer::RETRY {
         return n;
     }
     if n < 0 {
         // Whatever the failure did to the offset, it is not known now.
-        s.fd_pos_valid = 0;
+        s.file_pos_valid = 0;
         return n;
     }
     if n == 0 || n as usize > len {
-        s.fd_pos_valid = 0;
-        return E_IO;
+        s.file_pos_valid = 0;
+        return answer::IO_FAILED;
     }
-    s.fd_pos = off + n as u64;
+    s.file_pos = off + n as u64;
     n
 }
 
-/// The file's byte-durability fence. 0 once durable; `EAGAIN` /
-/// `EINPROGRESS` while undecided — the re-ask (same handle, no argument) is
+/// The file's byte-durability fence. 0 once durable; `RETRY` /
+/// `IN_PROGRESS` while undecided — the re-ask (same handle, no argument) is
 /// identical by construction.
 unsafe fn fsync(s: &mut FileBlockState) -> i32 {
-    let rc = s.fs(s.fd, fs::FSYNC, core::ptr::null_mut(), 0);
+    let rc = s.fs(s.file, fs::FSYNC, core::ptr::null_mut(), 0);
     if rc < 0 {
         rc
     } else {
@@ -371,7 +371,7 @@ unsafe fn job_advance(
                     r.op,
                     blk::op::READ | blk::op::WRITE | blk::op::DISCARD | blk::op::FLUSH
                 ) {
-                    return Some(E_INVAL);
+                    return Some(answer::INVALID);
                 }
                 job.phase = JOB_XFER;
             }
@@ -399,7 +399,7 @@ unsafe fn job_advance(
                 };
                 *calls -= 1;
                 let n = transfer_once(s, write, off, from, len);
-                if n == E_AGAIN {
+                if n == answer::RETRY {
                     return None;
                 }
                 if n < 0 {
@@ -487,12 +487,12 @@ unsafe fn pump(s: &mut FileBlockState) {
 }
 
 /// `EXEC`: run `r` inside the call over `buf` (the call's data span).
-/// Answers its status, or `EAGAIN` while it is undecided (the job stays
+/// Answers its status, or `RETRY` while it is undecided (the job stays
 /// parked for the identical re-ask) or while queued requests hold the job.
 unsafe fn exec(s: &mut FileBlockState, r: &Req, buf: *mut u8, c: &mut Cpl) -> i32 {
     pump(s);
     if s.ndone < s.count {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     if s.exec_parked == 0 || s.exec_req != *r {
         s.job = Job::new();
@@ -510,17 +510,21 @@ unsafe fn exec(s: &mut FileBlockState, r: &Req, buf: *mut u8, c: &mut Cpl) -> i3
             *c = completion(s, r, status);
             status
         }
-        None => E_AGAIN,
+        None => answer::RETRY,
     }
 }
 
 unsafe fn admitted(s: &FileBlockState, body: &[u8]) -> Result<Req, i32> {
     let Some(caps) = caps_of(s) else {
-        return Err(if s.open_err < 0 { s.open_err } else { E_AGAIN });
+        return Err(if s.open_err < 0 {
+            s.open_err
+        } else {
+            answer::RETRY
+        });
     };
     match Req::decode(body) {
         Some(r) if caps.admits(&r) => Ok(r),
-        _ => Err(E_INVAL),
+        _ => Err(answer::INVALID),
     }
 }
 
@@ -545,20 +549,20 @@ pub unsafe extern "C" fn module_provider_dispatch(
 ) -> i32 {
     use abi::registry::storage_block as SB;
     if state.is_null() || arg.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut FileBlockState);
     let arg = core::slice::from_raw_parts_mut(arg, arg_len);
     match op {
         SB::DESCRIBE => match caps_of(s) {
             Some(c) if c.encode(arg) => 0,
-            Some(_) => E_INVAL,
+            Some(_) => answer::INVALID,
             None if s.open_err < 0 => s.open_err,
-            None => E_AGAIN,
+            None => answer::RETRY,
         },
         SB::EXEC => {
             if arg.len() < blk::exec::ARG_LEN {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let r = match admitted(s, arg) {
                 Ok(r) => r,
@@ -570,9 +574,9 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 0
             };
             if data_len != want || (want != 0 && data.is_null()) {
-                return E_INVAL;
+                return answer::INVALID;
             }
-            let mut c = Cpl::bare(r.tag, E_AGAIN);
+            let mut c = Cpl::bare(r.tag, answer::RETRY);
             let rc = exec(s, &r, data, &mut c);
             c.encode(&mut arg[blk::exec::CPL..]);
             rc
@@ -583,7 +587,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 Err(rc) => return rc,
             };
             if s.count as usize >= QUEUE_DEPTH {
-                return E_AGAIN;
+                return answer::RETRY;
             }
             let buf = if r.has_buffer() {
                 match blk_borrow(s.sys(), handle, &r) {
@@ -613,52 +617,52 @@ pub unsafe extern "C" fn module_provider_dispatch(
             if c.encode(arg) {
                 1
             } else {
-                E_INVAL
+                answer::INVALID
             }
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
 /// Open the image, and extend it to `min_blocks` if it is shorter: a step
-/// machine that resumes at the call it stopped on. `E_AGAIN` means not
-/// decided yet (the provider answered `EAGAIN`, or `EINPROGRESS` for a call
+/// machine that resumes at the call it stopped on. `RETRY` means not
+/// decided yet (the provider answered `RETRY`, or `IN_PROGRESS` for a call
 /// it took and that is re-asked identically next step).
 unsafe fn open_image(s: &mut FileBlockState) -> i32 {
     if s.path_len == 0 || s.path_len as usize > PATH_CAP || s.volume_len as usize > VOLUME_CAP {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let bs = s.block_size;
     if bs < 512 || !bs.is_power_of_two() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut calls = PUMP_CALLS;
     let mut sized = false;
     while !sized {
         if calls == 0 {
             // The step's share ran out mid-open; the next step resumes it.
-            return E_AGAIN;
+            return answer::RETRY;
         }
         calls -= 1;
         match s.open_phase {
             OPEN_OPEN => {
                 let path = s.path.as_mut_ptr();
-                let fd = s.fs(-1, fs::OPEN_CREATE, path, s.path_len as usize);
-                if undecided(fd) {
-                    return E_AGAIN;
+                let file = s.fs(-1, fs::OPEN_CREATE, path, s.path_len as usize);
+                if undecided(file) {
+                    return answer::RETRY;
                 }
-                if fd < 0 {
-                    return fd;
+                if file < 0 {
+                    return file;
                 }
-                s.fd = fd;
-                s.fd_pos_valid = 0;
+                s.file = file;
+                s.file_pos_valid = 0;
                 s.open_phase = OPEN_STAT;
             }
             OPEN_STAT => {
                 let mut st = [0u8; fs::stat::LEN];
-                let rc = s.fs(s.fd, fs::STAT, st.as_mut_ptr(), st.len());
-                if rc == E_AGAIN {
-                    return E_AGAIN;
+                let rc = s.fs(s.file, fs::STAT, st.as_mut_ptr(), st.len());
+                if rc == answer::RETRY {
+                    return answer::RETRY;
                 }
                 if rc < 0 {
                     return rc;
@@ -685,8 +689,8 @@ unsafe fn open_image(s: &mut FileBlockState) -> i32 {
                 let len = left.min(s.zeros.len());
                 let z = s.zeros.as_mut_ptr();
                 let n = transfer_once(s, true, off + s.job.done, z, len);
-                if n == E_AGAIN {
-                    return E_AGAIN;
+                if n == answer::RETRY {
+                    return answer::RETRY;
                 }
                 if n < 0 {
                     return n;
@@ -696,7 +700,7 @@ unsafe fn open_image(s: &mut FileBlockState) -> i32 {
             _ => {
                 let rc = fsync(s);
                 if undecided(rc) {
-                    return E_AGAIN;
+                    return answer::RETRY;
                 }
                 if rc < 0 {
                     return rc;
@@ -736,16 +740,16 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<FileBlockState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         core::ptr::write_bytes(state, 0, core::mem::size_of::<FileBlockState>());
         let s = &mut *(state as *mut FileBlockState);
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
-        s.fd = -1;
+        s.file = -1;
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
         if is_tlv {
@@ -764,7 +768,7 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut FileBlockState);
         if s.ready != 0 {
@@ -780,11 +784,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 dev_log(s.sys(), 3, b"[file_block] ready".as_ptr(), 18);
                 StepReturn::Ready
             }
-            E_AGAIN => StepReturn::Continue,
+            answer::RETRY => StepReturn::Continue,
             rc => {
-                if s.fd >= 0 {
-                    s.fs(s.fd, fs::CLOSE, core::ptr::null_mut(), 0);
-                    s.fd = -1;
+                if s.file >= 0 {
+                    s.fs(s.file, fs::CLOSE, core::ptr::null_mut(), 0);
+                    s.file = -1;
                 }
                 s.open_err = rc;
                 dev_log(s.sys(), 1, b"[file_block] image failed".as_ptr(), 25);

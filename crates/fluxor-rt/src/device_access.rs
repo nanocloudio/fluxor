@@ -136,7 +136,7 @@ pub unsafe fn dev_dma_invalidate(sys: &SyscallTable, handle: i32, offset: u32, l
 /// `selector` is a UTF-8 byte string — either a board-local alias
 /// (e.g. `b"m2_primary"`) or a class match `b"@class=nvme"` that must
 /// resolve to exactly one device. Returns the device handle on
-/// success; on EAGAIN/ENODEV the caller should retry (the PCIe link
+/// success; on RETRY/NO_DEVICE the caller should retry (the PCIe link
 /// may still be training).
 #[inline(always)]
 pub unsafe fn dev_pcie_device_open(sys: &SyscallTable, selector: &[u8]) -> i32 {
@@ -172,7 +172,7 @@ pub unsafe fn dev_pcie_device_cfg_read32(sys: &SyscallTable, handle: i32, offset
 }
 
 /// PCIE_DEVICE contract: write 32-bit config-space word for the bound
-/// handle. Returns 0 on success, negative errno otherwise.
+/// handle. Returns 0 on success, negative answer otherwise.
 #[inline(always)]
 pub unsafe fn dev_pcie_device_cfg_write32(
     sys: &SyscallTable,
@@ -232,7 +232,7 @@ pub unsafe fn dev_pcie_device_bar_map(
 /// PCIE_DEVICE contract: allocate an MSI-X vector on the bound device's
 /// root complex. The kernel brings up the MSI controller lazily on first
 /// call. Returns `Some((vector_handle, vector_idx, target_addr, data))`:
-/// the handle polls `POLL_IN` once per interrupt (`dev_fd_poll`) and the
+/// the handle polls `POLL_IN` once per interrupt (`dev_handle_poll`) and the
 /// interrupt wakes the module.
 #[inline(always)]
 pub unsafe fn dev_pcie_device_msi_alloc(
@@ -296,7 +296,7 @@ pub unsafe fn dev_pcie_cfg_read32(sys: &SyscallTable, dev_idx: u8, offset: u16) 
 }
 
 /// Write a 32-bit value into a discovered device's PCI configuration
-/// space. Returns 0 on success, negative errno on failure.
+/// space. Returns 0 on success, negative answer on failure.
 #[inline(always)]
 pub unsafe fn dev_pcie_cfg_write32(sys: &SyscallTable, dev_idx: u8, offset: u16, val: u32) -> i32 {
     let mut buf = [0u8; 8];
@@ -330,36 +330,18 @@ pub unsafe fn dev_pcie_cfg_write32(sys: &SyscallTable, dev_idx: u8, offset: u16,
 /// `params` must be valid for reads of `len` bytes (or null).
 #[inline(never)]
 pub unsafe fn device_window(params: *const u8, len: usize) -> Option<(u64, u32)> {
-    if params.is_null() || len < 4 || *params != 0xFE {
+    if params.is_null() || len < 4 || *params != crate::TLV_MAGIC {
         return None;
     }
-    let mut pos = 4;
-    while pos + 2 <= len {
-        let tag = *params.add(pos);
-        let n = *params.add(pos + 1) as usize;
-        pos += 2;
-        if tag == 0xFF || pos + n > len {
-            return None;
-        }
-        if tag == 0xFD && n == 12 {
-            let mut base = 0u64;
-            for i in (0..8).rev() {
-                base = (base << 8) | *params.add(pos + i) as u64;
-            }
-            let mut size = 0u32;
-            for i in (0..4).rev() {
-                size = (size << 8) | *params.add(pos + 8 + i) as u32;
-            }
-            return Some((base, size));
-        }
-        pos += n;
-    }
-    None
+    let blob = core::slice::from_raw_parts(params, len);
+    crate::params_tlv::entries(blob)
+        .find(|&(tag, value)| tag == 0xFD && value.len() == 12)
+        .map(|(_, value)| (le::read_u64(value, 0), le::read_u32(value, 8)))
 }
 
 /// Claim instance `instance` of a raw RP peripheral family
 /// (`abi::platform::rp::raw_claim::family`) for this module: the handle every
-/// raw op on that instance takes, or a negative errno (`EBUSY` when another
+/// raw op on that instance takes, or a negative answer (`BUSY` when another
 /// module holds it). Claiming an instance this module already holds returns
 /// the same handle.
 #[inline(always)]

@@ -11,7 +11,6 @@ pub mod debug;
 pub mod host_index;
 
 pub mod bcm2712;
-#[cfg(feature = "host-linux")]
 pub mod linux;
 pub mod rp;
 pub mod uefi;
@@ -31,16 +30,25 @@ pub mod wasm;
 ///   page release alone does not promise that on every host (an advisory
 ///   release may keep the old contents until the host reclaims the page);
 ///   where it does not, the binding writes the zeros itself.
-/// - `MAX_SANDBOXES`, `MAX_TTY_SESSIONS`: the host-process backend's index
-///   ranges, the target TOML's `[kernel] sandbox_range` and
-///   `terminal_session_range`, which the composer reads too.
+/// - `MAX_SANDBOXES`: the sandbox-index range of the host's workload
+///   provider, the target TOML's `[kernel] sandbox_range`, which the
+///   composer reads too.
 #[cfg(feature = "chip-bcm2712")]
 pub use bcm2712::chip;
-#[cfg(feature = "host-linux")]
-pub use linux::{chip, process};
+#[cfg(fluxor_process)]
+pub use linux::{chip, main, process};
 #[cfg(feature = "rp")]
 pub use rp::chip;
 #[cfg(feature = "host-uefi")]
 pub use uefi::chip;
 #[cfg(feature = "host-wasm")]
 pub use wasm::chip;
+
+/// The platform's slow raw noise source, served raw where the target TOML
+/// declares one (`[kernel] raw_noise`, `cfg(fluxor_raw_noise)`):
+/// `raw_noise(out) -> (taken, min_us, max_us)` takes samples one a byte into
+/// `out`, paced with the source's other samples, and never credits or
+/// absorbs them into the random pool. `diag::ENTROPY_RAW` answers `UNKNOWN_OP`
+/// on every other target.
+#[cfg(all(feature = "rp", fluxor_raw_noise))]
+pub use rp::entropy::raw_noise;

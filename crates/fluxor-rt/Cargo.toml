@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 fluxor-abi = { path = "../fluxor-abi" }
+fluxor-contracts = { path = "../fluxor-contracts", default-features = false }
 fluxor-sdk = { path = "../fluxor-sdk" }
 
 # Stated here, not inherited: the tree is also published and staged in
@@ -62,7 +63,7 @@ unimplemented = "warn"
 # `#![deny(clippy::unwrap_used)]` (see `modules/foundation/*/mod.rs`).
 #
 # `print_stdout` / `print_stderr` are denied so library code doesn't
-# print; the `tools` CLI and the `fluxor` host-linux binary relax
+# print; the `tools` CLI and the process-host runtime binary relax
 # both lints at the crate root.
 unwrap_used   = "allow"
 expect_used   = "allow"

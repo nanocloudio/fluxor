@@ -367,7 +367,7 @@ impl<'a> Reader<'a> {
 
 /// Open (or lazily generate) the continuity sealing key. Negative if the
 /// vault refuses, in which case no checkpoint can be produced or imported:
-/// `E_AGAIN` while the master it just made is not yet durable, else -1.
+/// `RETRY` while the master it just made is not yet durable, else -1.
 unsafe fn cont_vault_key(s: &mut QuicState, flow: &[u8; CONT_FLOW_ID_BYTES], epoch: u32) -> i32 {
     // The flow's own sealing key (`custody.rs`): unwrapped by a custody
     // transfer, else derived here from the continuity master.
@@ -1230,7 +1230,7 @@ unsafe fn activate_shadow(
     prior_epoch: u32,
 ) -> i32 {
     if fence_gen == 0 || new_epoch <= prior_epoch {
-        return -1;
+        return abi::answer::FAILED;
     }
     // The new path's challenge, from the CSPRNG or not at all: one an
     // off-path attacker could predict would validate an address it does
@@ -1238,7 +1238,7 @@ unsafe fn activate_shadow(
     let mut challenge = [0u8; 8];
     if dev_csprng_fill(&*s.syscalls, challenge.as_mut_ptr(), 8) < 0 {
         retire_connection(&mut *from);
-        return -1;
+        return abi::answer::FAILED;
     }
     let idx = match alloc_shadow_live_slot(s) {
         Some(i) => i,
@@ -1247,7 +1247,7 @@ unsafe fn activate_shadow(
             // every opened secret; it is retired here rather than left
             // with them still in it.
             retire_connection(&mut *from);
-            return -1;
+            return abi::answer::FAILED;
         }
     };
     core::ptr::copy_nonoverlapping(from, core::ptr::addr_of_mut!(s.conns[idx]), 1);
@@ -1578,7 +1578,7 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
     }
     // The sealing key first: a master the vault has just made is not
     // handed out until it is durable, and the cut waits for it.
-    if cont_vault_key(s, &flow, epoch) == E_AGAIN
+    if cont_vault_key(s, &flow, epoch) == answer::RETRY
         && hold_for_vault(s, sc::CMD_SC_CUT_EXPORT, payload)
     {
         return;
@@ -1605,7 +1605,7 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
     }
     let ckpt_gen = s.conns[idx].cont_delta_no.wrapping_add(1);
     let digest = record_sha256(&s.continuity.scratch[..n]);
-    let crc = handoff_crc32(&s.continuity.scratch[..n]);
+    let crc = crc32(&s.continuity.scratch[..n]);
     emit_checkpoint_stream(s, &flow, epoch, ckpt_gen, n, &digest, crc);
     // The cut manifest names the record and carries the sealed object
     // (the sealed secret set already lives inside the record's tail).
@@ -2472,7 +2472,7 @@ unsafe fn cont_apply_ckpt_commit(s: &mut QuicState, payload: &[u8]) {
             return;
         }
         let tl = sh.import.total_len() as usize;
-        let ecrc = handoff_crc32(&sh.record[..tl]);
+        let ecrc = crc32(&sh.record[..tl]);
         let d = record_sha256(&sh.record[..tl]);
         (tl, ecrc == crc, d == sh.record_digest, d)
     };

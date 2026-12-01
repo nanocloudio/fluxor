@@ -83,6 +83,7 @@
 // tree (an unknown parent at APPLY, a cycle, the node ceiling) is the
 // consumer's check over a batch.
 
+use crate::wire::le;
 use crate::wire::utf8_text;
 
 /// Bytes of a tree record's header (`msg`, `flags`, `len`).
@@ -307,18 +308,6 @@ pub enum Parse<'a> {
     Fault { fault: Fault, skip: usize },
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn i32_at(b: &[u8], at: usize) -> i32 {
-    u32_at(b, at) as i32
-}
-
 fn text(s: &[u8]) -> Result<&str, Fault> {
     utf8_text::text(s).ok_or(Fault::BadText)
 }
@@ -327,20 +316,20 @@ fn parse_node(p: &[u8]) -> Result<Node<'_>, Fault> {
     if p.len() < NODE_FIXED {
         return Err(Fault::BadLen);
     }
-    if u16_at(p, OFF_NODE_RESERVED) != 0 {
+    if le::read_u16(p, OFF_NODE_RESERVED) != 0 {
         return Err(Fault::Reserved);
     }
-    let name_len = u16_at(p, OFF_NAME_LEN) as usize;
-    let value_len = u16_at(p, OFF_VALUE_LEN) as usize;
-    let desc_len = u16_at(p, OFF_DESC_LEN) as usize;
+    let name_len = le::read_u16(p, OFF_NAME_LEN) as usize;
+    let value_len = le::read_u16(p, OFF_VALUE_LEN) as usize;
+    let desc_len = le::read_u16(p, OFF_DESC_LEN) as usize;
     if name_len > NAME_MAX || value_len > VALUE_MAX || desc_len > DESC_MAX {
         return Err(Fault::StringLimit);
     }
     if p.len() != NODE_FIXED + name_len + value_len + desc_len {
         return Err(Fault::BadLen);
     }
-    let id = u32_at(p, OFF_ID);
-    let parent = u32_at(p, OFF_PARENT);
+    let id = le::read_u32(p, OFF_ID);
+    let parent = le::read_u32(p, OFF_PARENT);
     if id == NO_NODE || parent == id {
         return Err(Fault::BadId);
     }
@@ -349,7 +338,7 @@ fn parse_node(p: &[u8]) -> Result<Node<'_>, Fault> {
         return Err(Fault::BadRole);
     }
     let live = p[OFF_LIVE];
-    let states = u32_at(p, OFF_STATES);
+    let states = le::read_u32(p, OFF_STATES);
     if live > LIVE_ASSERTIVE || states & !STATES_KNOWN != 0 {
         return Err(Fault::BadState);
     }
@@ -361,21 +350,21 @@ fn parse_node(p: &[u8]) -> Result<Node<'_>, Fault> {
     Ok(Node {
         id,
         parent,
-        order: u16_at(p, OFF_ORDER),
+        order: le::read_u16(p, OFF_ORDER),
         role,
         live,
         states,
         bounds: Bounds {
-            x: i32_at(p, OFF_BOUNDS),
-            y: i32_at(p, OFF_BOUNDS + 4),
-            w: i32_at(p, OFF_BOUNDS + 8),
-            h: i32_at(p, OFF_BOUNDS + 12),
+            x: le::read_i32(p, OFF_BOUNDS),
+            y: le::read_i32(p, OFF_BOUNDS + 4),
+            w: le::read_i32(p, OFF_BOUNDS + 8),
+            h: le::read_i32(p, OFF_BOUNDS + 12),
         },
-        value_min: i32_at(p, OFF_VALUE_MIN),
-        value_max: i32_at(p, OFF_VALUE_MAX),
-        value_now: i32_at(p, OFF_VALUE_NOW),
-        sel_anchor: u32_at(p, OFF_SEL_ANCHOR),
-        sel_focus: u32_at(p, OFF_SEL_FOCUS),
+        value_min: le::read_i32(p, OFF_VALUE_MIN),
+        value_max: le::read_i32(p, OFF_VALUE_MAX),
+        value_now: le::read_i32(p, OFF_VALUE_NOW),
+        sel_anchor: le::read_u32(p, OFF_SEL_ANCHOR),
+        sel_focus: le::read_u32(p, OFF_SEL_FOCUS),
         name: text(&p[NODE_FIXED..v0])?,
         value: text(&p[v0..d0])?,
         description: text(&p[d0..])?,
@@ -398,7 +387,7 @@ fn parse_payload(msg: u8, p: &[u8]) -> Result<Record<'_>, Fault> {
         MSG_NODE => Record::Node(parse_node(p)?),
         MSG_REMOVE => {
             fixed(4)?;
-            let id = u32_at(p, 0);
+            let id = le::read_u32(p, 0);
             if id == NO_NODE {
                 return Err(Fault::BadId);
             }
@@ -406,7 +395,9 @@ fn parse_payload(msg: u8, p: &[u8]) -> Result<Record<'_>, Fault> {
         }
         MSG_FOCUS => {
             fixed(4)?;
-            Record::Focus { id: u32_at(p, 0) }
+            Record::Focus {
+                id: le::read_u32(p, 0),
+            }
         }
         MSG_ANNOUNCE => {
             if p.len() <= 4 {
@@ -429,7 +420,7 @@ fn parse_payload(msg: u8, p: &[u8]) -> Result<Record<'_>, Fault> {
         MSG_APPLY => {
             fixed(4)?;
             Record::Apply {
-                revision: u32_at(p, 0),
+                revision: le::read_u32(p, 0),
             }
         }
         _ => return Err(Fault::UnknownMsg),
@@ -441,7 +432,7 @@ pub fn parse(buf: &[u8]) -> Parse<'_> {
     if buf.len() < HEADER {
         return Parse::NeedMore;
     }
-    let len = u16_at(buf, 2) as usize;
+    let len = le::read_u16(buf, 2) as usize;
     if len > MAX_LEN {
         return Parse::Fault {
             fault: Fault::Oversize,
@@ -604,11 +595,11 @@ pub enum Action {
 /// SET_VALUE naming `NO_NODE`, a non-zero `arg` on ACTIVATE or FOCUS, or a
 /// RESYNC naming a node.
 pub fn decode_action(b: &[u8; ACTION_SIZE]) -> Option<Action> {
-    if b[OFF_ACTION_RESERVED] != 0 || u16_at(b, OFF_ACTION_LEN) != ACTION_LEN {
+    if b[OFF_ACTION_RESERVED] != 0 || le::read_u16(b, OFF_ACTION_LEN) != ACTION_LEN {
         return None;
     }
-    let id = u32_at(b, OFF_ACTION_ID);
-    let arg = i32_at(b, OFF_ACTION_ARG);
+    let id = le::read_u32(b, OFF_ACTION_ID);
+    let arg = le::read_i32(b, OFF_ACTION_ARG);
     match b[OFF_ACTION_MSG] {
         ACTION_ACTIVATE if id != NO_NODE && arg == 0 => Some(Action::Activate { id }),
         ACTION_FOCUS if arg == 0 => Some(Action::Focus { id }),

@@ -451,7 +451,7 @@ pub struct Continuity {
     pub stats: ContStats,
 }
 
-/// Counters a harness and the heartbeat read.
+/// Counters the heartbeat reads.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct ContStats {
@@ -606,7 +606,7 @@ unsafe fn tomb_put(s: &mut IpState, flow: &[u8; 16], ttl_ms: u32, evict: bool) -
 /// `CMD_TOMBSTONE`: an anchor's tombstone for a flow that may be routed
 /// here without being held here.
 unsafe fn cmd_tombstone(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let ttl = rd_u32(p, sc::FLOW_HEADER_LEN).clamp(1, TOMB_TTL_MAX_MS);
+    let ttl = le::read_u32(p, sc::FLOW_HEADER_LEN).clamp(1, TOMB_TTL_MAX_MS);
     let st = if tomb_put(s, flow, ttl, false) {
         s.cont.stats.tombstones = s.cont.stats.tombstones.wrapping_add(1);
         sc::STATUS_OK
@@ -680,12 +680,6 @@ pub(super) unsafe fn flow_id_of(s: &IpState, idx: usize) -> [u8; 16] {
     f
 }
 
-fn rd_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-fn rd_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
 fn rd_u32_be(b: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
@@ -1116,11 +1110,11 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
     p += 4;
     let remote = rd_u32_be(rec, p);
     p += 4;
-    let lport = rd_u16(rec, p);
+    let lport = le::read_u16(rec, p);
     p += 2;
-    let rport = rd_u16(rec, p);
+    let rport = le::read_u16(rec, p);
     p += 2;
-    if rd_u16(rec, p) != 0 {
+    if le::read_u16(rec, p) != 0 {
         return Err(sc::STATUS_CORRUPT);
     }
     p += 2;
@@ -1166,53 +1160,53 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
     conn.remote_ip = remote;
     conn.local_slot = slot;
     conn.lane = lane;
-    conn.iss = rd_u32(rec, p);
+    conn.iss = le::read_u32(rec, p);
     p += 4;
-    conn.snd_una = rd_u32(rec, p);
+    conn.snd_una = le::read_u32(rec, p);
     p += 4;
-    conn.snd_nxt = rd_u32(rec, p);
+    conn.snd_nxt = le::read_u32(rec, p);
     p += 4;
-    conn.snd_wnd = rd_u16(rec, p);
+    conn.snd_wnd = le::read_u16(rec, p);
     p += 2;
-    conn.snd_wl1 = rd_u32(rec, p);
+    conn.snd_wl1 = le::read_u32(rec, p);
     p += 4;
-    conn.snd_wl2 = rd_u32(rec, p);
+    conn.snd_wl2 = le::read_u32(rec, p);
     p += 4;
-    conn.rcv_nxt = rd_u32(rec, p);
+    conn.rcv_nxt = le::read_u32(rec, p);
     p += 4;
-    conn.rcv_wnd = rd_u16(rec, p);
+    conn.rcv_wnd = le::read_u16(rec, p);
     p += 2;
-    conn.cwnd = rd_u16(rec, p);
+    conn.cwnd = le::read_u16(rec, p);
     p += 2;
-    conn.ssthresh = rd_u16(rec, p);
+    conn.ssthresh = le::read_u16(rec, p);
     p += 2;
     conn.dup_ack_count = rec[p];
     conn.in_recovery = rec[p + 1] != 0;
     p += 2;
-    conn.recover_seq = rd_u32(rec, p);
+    conn.recover_seq = le::read_u32(rec, p);
     p += 4;
-    conn.srtt = rd_u16(rec, p);
+    conn.srtt = le::read_u16(rec, p);
     p += 2;
-    conn.rttvar = rd_u16(rec, p);
+    conn.rttvar = le::read_u16(rec, p);
     p += 2;
-    conn.rto = rd_u16(rec, p);
+    conn.rto = le::read_u16(rec, p);
     p += 2;
-    let retx_rem = rd_u16(rec, p);
+    let retx_rem = le::read_u16(rec, p);
     p += 2;
-    let tw_rem = rd_u16(rec, p);
+    let tw_rem = le::read_u16(rec, p);
     p += 2;
-    let idle_rem = rd_u16(rec, p);
+    let idle_rem = le::read_u16(rec, p);
     p += 2;
-    let cw_rem = rd_u16(rec, p);
+    let cw_rem = le::read_u16(rec, p);
     p += 2;
-    let closing_rem = rd_u16(rec, p);
+    let closing_rem = le::read_u16(rec, p);
     p += 2;
     // The idle period is this host's own configuration; the record's rides
     // for the canonical record.
     p += 2;
-    conn.delivered_bytes = rd_u32(rec, p);
+    conn.delivered_bytes = le::read_u32(rec, p);
     p += 4;
-    conn.consumed_bytes = rd_u32(rec, p);
+    conn.consumed_bytes = le::read_u32(rec, p);
     p += 4;
     conn.trace_id.copy_from_slice(&rec[p..p + 16]);
     p += 16;
@@ -1237,8 +1231,8 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
         if p + 6 > rec.len() {
             return Err(sc::STATUS_CORRUPT);
         }
-        let seq = rd_u32(rec, p);
-        let len = rd_u16(rec, p + 4) as usize;
+        let seq = le::read_u32(rec, p);
+        let len = le::read_u16(rec, p + 4) as usize;
         p += 6;
         if len == 0 || len > tcp::REORDER_SLOT_BYTES || p + len > rec.len() {
             return Err(sc::STATUS_CORRUPT);
@@ -1264,7 +1258,7 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
     if p + 4 > rec.len() {
         return Err(sc::STATUS_CORRUPT);
     }
-    let send_len = rd_u32(rec, p) as usize;
+    let send_len = le::read_u32(rec, p) as usize;
     p += 4;
     // Kept bytes sit between SND.UNA and SND.NXT, whole, and only where
     // this side's consumer does not keep them itself.
@@ -1878,7 +1872,7 @@ pub(super) unsafe fn service(s: &mut IpState) {
         }
         let mut flow = [0u8; 16];
         flow.copy_from_slice(&buf[..16]);
-        let epoch = rd_u32(buf, 16);
+        let epoch = le::read_u32(buf, 16);
         let p = &buf[..plen];
         match msg_type {
             sc::CMD_SC_PAIR_PREPARE if plen >= sc::PAIR_PREPARE_PAYLOAD_LEN => {
@@ -2230,8 +2224,8 @@ unsafe fn discard_shadow(s: &mut IpState, si: usize) {
 }
 
 unsafe fn cmd_checkpoint_begin(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let gen = rd_u32(p, 20);
-    let total = rd_u32(p, 24);
+    let gen = le::read_u32(p, 20);
+    let total = le::read_u32(p, 24);
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&p[28..60]);
     let body_gen = gen.to_le_bytes();
@@ -2369,8 +2363,8 @@ unsafe fn cmd_checkpoint_begin(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: 
 }
 
 unsafe fn cmd_checkpoint_next(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let gen = rd_u32(p, 20);
-    let off = rd_u32(p, 24);
+    let gen = le::read_u32(p, 20);
+    let off = le::read_u32(p, 24);
     let data = &p[sc::CHECKPOINT_NEXT_HEADER_LEN..];
     let bg = gen.to_le_bytes();
     let si = match shadow_for(s, flow, epoch) {
@@ -2449,8 +2443,8 @@ fn discard_shadow_to_prepared(s: &mut IpState, si: usize) {
 }
 
 unsafe fn cmd_checkpoint_commit(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let gen = rd_u32(p, 20);
-    let crc = rd_u32(p, 24);
+    let gen = le::read_u32(p, 20);
+    let crc = le::read_u32(p, 24);
     let bg = gen.to_le_bytes();
     let si = match shadow_for(s, flow, epoch) {
         Ok(si) => si,
@@ -2576,8 +2570,8 @@ unsafe fn cmd_checkpoint_commit(s: &mut IpState, flow: &[u8; 16], epoch: u32, p:
 }
 
 unsafe fn cmd_delta_apply(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let gen = rd_u32(p, 20);
-    let no = rd_u32(p, 24);
+    let gen = le::read_u32(p, 20);
+    let no = le::read_u32(p, 24);
     let mut prev = [0u8; 32];
     prev.copy_from_slice(&p[28..60]);
     let kind = p[60];
@@ -2683,8 +2677,8 @@ unsafe fn apply_delta(
 ) -> bool {
     match kind {
         sc::DELTA_TCP_SEND if body.len() >= SEND_DELTA_HEAD => {
-            let seq = rd_u32(body, 0);
-            let len = u32::from(rd_u16(body, 4));
+            let seq = le::read_u32(body, 0);
+            let len = u32::from(le::read_u16(body, 4));
             let fin = body[6] != 0;
             if seq != c.snd_nxt {
                 return false;
@@ -2710,8 +2704,8 @@ unsafe fn apply_delta(
             true
         }
         sc::DELTA_TCP_RECV if body.len() >= 11 => {
-            let seq = rd_u32(body, 0);
-            let after = rd_u32(body, 6);
+            let seq = le::read_u32(body, 0);
+            let after = le::read_u32(body, 6);
             let fin = body[10] != 0;
             if seq != c.rcv_nxt || !tcp::seq_leq(seq, after) {
                 return false;
@@ -2733,14 +2727,14 @@ unsafe fn apply_delta(
             true
         }
         sc::DELTA_TCP_ACKED if body.len() >= 10 => {
-            let una = rd_u32(body, 0);
+            let una = le::read_u32(body, 0);
             if !tcp::seq_leq(c.snd_una, una) || !tcp::seq_leq(una, c.snd_nxt) {
                 return false;
             }
             c.snd_una = una;
-            c.snd_wnd = rd_u16(body, 4);
-            c.cwnd = rd_u16(body, 6);
-            c.ssthresh = rd_u16(body, 8);
+            c.snd_wnd = le::read_u16(body, 4);
+            c.cwnd = le::read_u16(body, 6);
+            c.ssthresh = le::read_u16(body, 8);
             sb_trim(pool, c);
             true
         }
@@ -2749,14 +2743,14 @@ unsafe fn apply_delta(
                 return false;
             };
             c.state = st;
-            c.rto = rd_u16(body, 1);
-            c.srtt = rd_u16(body, 3);
-            c.rttvar = rd_u16(body, 5);
-            c.cwnd = rd_u16(body, 7);
-            c.ssthresh = rd_u16(body, 9);
+            c.rto = le::read_u16(body, 1);
+            c.srtt = le::read_u16(body, 3);
+            c.rttvar = le::read_u16(body, 5);
+            c.cwnd = le::read_u16(body, 7);
+            c.ssthresh = le::read_u16(body, 9);
             // The remainders, as the record holds them until activation
             // (`decode_record`): the timer the state runs, in ticks.
-            let ms = |k: usize| rd_u32(body, 11 + 4 * k);
+            let ms = |k: usize| le::read_u32(body, 11 + 4 * k);
             let ticks =
                 |v: u32| v.div_ceil(tcp::RTO_GRANULARITY_MS).min(u32::from(u16::MAX)) as u16;
             c.retransmit_timer = if matches!(st, tcp::TcpState::Closing | tcp::TcpState::LastAck) {
@@ -2774,8 +2768,8 @@ unsafe fn apply_delta(
 }
 
 unsafe fn cmd_delta_ack(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let gen = rd_u32(p, 20);
-    let no = rd_u32(p, 24);
+    let gen = le::read_u32(p, 20);
+    let no = le::read_u32(p, 24);
     let Ok(mi) = mirror_for(s, flow, epoch) else {
         return;
     };
@@ -2816,7 +2810,7 @@ unsafe fn cmd_delta_ack(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) 
 }
 
 unsafe fn cmd_quiesce_begin(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let deadline = rd_u32(p, 20);
+    let deadline = le::read_u32(p, 20);
     let mi = match mirror_for(s, flow, epoch) {
         Ok(mi) => mi,
         Err(st) => {
@@ -2980,7 +2974,7 @@ unsafe fn continue_export(s: &mut IpState, mi: usize) {
     }
     if s.cont.mirrors[mi].export_active == 3 {
         let len = s.cont.mirrors[mi].export_len as usize;
-        let crc = handoff_crc32(&s.cont.mirrors[mi].export_buf[..len]);
+        let crc = crc32(&s.cont.mirrors[mi].export_buf[..len]);
         let mut frame = [0u8; sc::CHECKPOINT_COMMIT_PAYLOAD_LEN];
         let mut q = 0usize;
         put(&mut frame, &mut q, &flow);
@@ -3012,7 +3006,7 @@ unsafe fn continue_export(s: &mut IpState, mi: usize) {
 }
 
 unsafe fn cmd_cut_import(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]) {
-    let gen = rd_u32(p, 20);
+    let gen = le::read_u32(p, 20);
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&p[24..56]);
     let si = match shadow_for(s, flow, epoch) {
@@ -3077,7 +3071,7 @@ unsafe fn cmd_emission_arm(s: &mut IpState, flow: &[u8; 16], epoch: u32) {
 }
 
 unsafe fn cmd_activate(s: &mut IpState, flow: &[u8; 16], epoch_new: u32, p: &[u8]) {
-    let fence_gen = rd_u32(p, 20);
+    let fence_gen = le::read_u32(p, 20);
     let Some(si) = find_shadow(s, flow) else {
         reply(
             s,

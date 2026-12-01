@@ -1,9 +1,9 @@
-//! Sys — HAL seam, critical-section guard, errno, log facade and ring,
+//! Sys — HAL seam, critical-section guard, answer, log facade and ring,
 //! resource ledger, the wall clock, cycle and cache counters.
 
+pub mod answer;
 pub mod clock;
 pub mod counters;
-pub mod errno;
 pub mod guard;
 pub mod hal;
 pub mod incarnation;

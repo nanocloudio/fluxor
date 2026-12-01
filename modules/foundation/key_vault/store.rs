@@ -191,7 +191,7 @@ fn store_describe(s: &mut State) {
     // SAFETY: the client and table are this instance's.
     match unsafe { s.store.blk.describe(&*s.syscalls) } {
         0 => {}
-        E_AGAIN => return,
+        answer::RETRY => return,
         _ => return store_stop(s, b"[key_vault] the blocks source answers no DESCRIBE"),
     }
     let bs = s.store.blk.block_size();
@@ -246,7 +246,7 @@ fn store_load_step(s: &mut State) {
         // SAFETY: `buf` lies in the bound region, `bs` bytes long.
         match unsafe { s.store.blk.submit_read(&*s.syscalls, at, 1, buf, READ_TAG) } {
             0 => s.store.reading = 1,
-            E_AGAIN => {}
+            answer::RETRY => {}
             _ => store_back_off(s, phase::DESCRIBE),
         }
         return;
@@ -261,7 +261,7 @@ fn store_load_step(s: &mut State) {
         log_n(
             s,
             2,
-            b"[key_vault] store read failed, loading again errno=",
+            b"[key_vault] store read failed, loading again answer=",
             status.unsigned_abs(),
         );
         store_back_off(s, phase::DESCRIBE);
@@ -370,7 +370,7 @@ fn store_write_step(s: &mut State) {
             s.store.wseq = s.store.blk.last_seq();
             s.store.phase = phase::WRITTEN;
         }
-        E_AGAIN => {}
+        answer::RETRY => {}
         rc => store_fail_write(s, rc),
     }
 }
@@ -380,7 +380,7 @@ fn store_fail_write(s: &mut State, rc: i32) {
         log_n(
             s,
             2,
-            b"[key_vault] store write failed (keys made since wait), errno=",
+            b"[key_vault] store write failed (keys made since wait), answer=",
             rc.unsigned_abs(),
         );
     }

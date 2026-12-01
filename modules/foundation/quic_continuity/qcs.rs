@@ -212,16 +212,6 @@ pub struct QcStack {
     rec: [u8; QCS_REC_MAX],
 }
 
-fn qle32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn qle64(b: &[u8], at: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(a)
-}
-
 /// One `[type][len][payload]` frame from parts, sent on `port`.
 fn qcs_frame<O: QcsOut>(out: &mut O, port: QcsPort, t: u8, parts: &[&[u8]]) -> bool {
     let mut f = [0u8; TC_FRAME_MAX];
@@ -495,9 +485,9 @@ impl QcStack {
                 if body.len() == 8
                     && role == TcRole::Primary
                     && self.flows[i].mirroring
-                    && (1..=self.flows[i].delta_seq).contains(&qle64(body, 0)) =>
+                    && (1..=self.flows[i].delta_seq).contains(&le::read_u64(body, 0)) =>
             {
-                let seq = qle64(body, 0);
+                let seq = le::read_u64(body, 0);
                 let c = &self.flows[i];
                 let gen = c.layer_gen.to_le_bytes();
                 let no = (seq.min(u64::from(u32::MAX)) as u32).to_le_bytes();
@@ -523,7 +513,7 @@ impl QcStack {
             _ if busy => qcs_status(out, op, tc_st::NOT_READY, 0, h, 0, flow),
             tc_op::CHECKPOINT_BEGIN if body.len() == 8 && self.flows[i].role == TcRole::Primary => {
                 let c = &mut self.flows[i];
-                c.ckpt_id = qle64(body, 0);
+                c.ckpt_id = le::read_u64(body, 0);
                 c.layer_len = 0;
                 c.layer_got = 0;
                 self.begin(i, op, QcsStep::Export, now);
@@ -532,7 +522,7 @@ impl QcStack {
             tc_op::CHECKPOINT_COMMIT
                 if body.len() == 8 && self.flows[i].role == TcRole::Standby =>
             {
-                self.commit(i, qle64(body, 0), now, out);
+                self.commit(i, le::read_u64(body, 0), now, out);
             }
             tc_op::QUIESCE_BEGIN | tc_op::QUIESCE_STATUS => {
                 self.begin(i, op, QcsStep::Quiesce, now);
@@ -582,7 +572,7 @@ impl QcStack {
                 }
             }
             tc_op::ACTIVATE if body.len() == 4 + 4 + 16 => {
-                let (ne, fg) = (qle32(body, 0), qle32(body, 4));
+                let (ne, fg) = (le::read_u32(body, 0), le::read_u32(body, 4));
                 let c = &self.flows[i];
                 let why = if !c.armed {
                     Some(tc_act::NOT_ARMED)
@@ -791,7 +781,7 @@ impl QcStack {
         c.layer_len = n;
         c.layer_gen = gen;
         c.layer_digest = sha256(&c.layer[..n]);
-        c.layer_crc = handoff_crc32(&c.layer[..n]);
+        c.layer_crc = crc32(&c.layer[..n]);
         c.ckpt_id = id;
         c.order = MdOrder::after_checkpoint(c.flow, c.epoch, c.mirror_gen, id, chain);
         c.layer_prev = [0; 32];
@@ -860,7 +850,7 @@ impl QcStack {
                     let _ = qcs_evt_h(out, tc_evt::REJECTED, h, &[tc_rej::ORDER]);
                     return;
                 }
-                let no = qle32(payload, 0).to_le_bytes();
+                let no = le::read_u32(payload, 0).to_le_bytes();
                 let data = &payload[4..];
                 let prev = c.layer_prev;
                 let (flow, epoch, g) = (c.flow, c.epoch, c.layer_gen.to_le_bytes());
@@ -990,8 +980,8 @@ impl QcStack {
             sc::CMD_SC_CHECKPOINT_BEGIN if p.len() >= sc::CHECKPOINT_BEGIN_PAYLOAD_LEN => {
                 let c = &mut self.flows[i];
                 if c.step == QcsStep::Export {
-                    c.layer_gen = qle32(p, 20);
-                    c.layer_len = qle32(p, 24) as usize;
+                    c.layer_gen = le::read_u32(p, 20);
+                    c.layer_len = le::read_u32(p, 24) as usize;
                     c.layer_got = 0;
                     c.layer_digest.copy_from_slice(&p[28..60]);
                     if c.layer_len > TC_QUIC_LAYER_MAX {
@@ -1001,7 +991,7 @@ impl QcStack {
             }
             sc::CMD_SC_CHECKPOINT_NEXT if p.len() >= sc::CHECKPOINT_NEXT_HEADER_LEN => {
                 let c = &mut self.flows[i];
-                let off = qle32(p, 24) as usize;
+                let off = le::read_u32(p, 24) as usize;
                 let bytes = &p[sc::CHECKPOINT_NEXT_HEADER_LEN..];
                 if c.step == QcsStep::Export
                     && off == c.layer_got
@@ -1014,7 +1004,7 @@ impl QcStack {
             sc::CMD_SC_CHECKPOINT_COMMIT if p.len() >= sc::CHECKPOINT_COMMIT_PAYLOAD_LEN => {
                 let c = &mut self.flows[i];
                 if c.step == QcsStep::Export {
-                    c.layer_crc = qle32(p, 24);
+                    c.layer_crc = le::read_u32(p, 24);
                 }
             }
             sc::CMD_SC_DELTA_APPLY if p.len() >= sc::DELTA_APPLY_HEADER_LEN => {
@@ -1036,7 +1026,7 @@ impl QcStack {
         let no = &p[24..28];
         let rest = &p[60..];
         let c = &self.flows[i];
-        if u64::from(qle32(no, 0)) != c.delta_seq + 1 {
+        if u64::from(le::read_u32(no, 0)) != c.delta_seq + 1 {
             return self.lose(i, qcs_lost::GAP, out);
         }
         let mut pl = [0u8; MD_PAYLOAD_MAX];
@@ -1155,8 +1145,10 @@ impl QcStack {
             (QcsStep::Quiesce, sc::CR_QUIESCED) => {
                 // `[drained u8][pending_out u32][pending_in u32]` — quiescent
                 // when both are drained.
-                let drained =
-                    body.len() >= 9 && body[0] == 1 && qle32(body, 1) == 0 && qle32(body, 5) == 0;
+                let drained = body.len() >= 9
+                    && body[0] == 1
+                    && le::read_u32(body, 1) == 0
+                    && le::read_u32(body, 5) == 0;
                 let st = if ok { tc_st::OK } else { tc_st::NOT_READY };
                 self.done(i, st, 0, u64::from(drained), out);
             }
@@ -1266,7 +1258,7 @@ impl QcStack {
         let whole = n > 0
             && c.layer_got == n
             && sha256(&c.layer[..n]) == c.layer_digest
-            && handoff_crc32(&c.layer[..n]) == c.layer_crc;
+            && crc32(&c.layer[..n]) == c.layer_crc;
         let view = if whole { qcs_view(&c.layer[..n]) } else { None };
         let Some(mut v) = view else {
             return self.done(i, tc_st::UNSUPPORTED, tc_rej::MALFORMED, 0, out);

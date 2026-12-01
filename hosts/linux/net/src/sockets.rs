@@ -36,6 +36,7 @@ use fluxor_host_lane::ring::View;
 // The stream and datagram surfaces this provider serves
 // (`contracts/net/net_proto.rs`, `contracts/net/datagram.rs`); the contract
 // modules are the only source of their values and layouts.
+use fluxor_abi::answer;
 use fluxor_abi::contracts::net::datagram as dgc;
 use fluxor_abi::contracts::net::net_proto as np;
 use np::{
@@ -160,8 +161,10 @@ const INBOX_BYTES: usize = 192 * 1024;
 /// Lanes attached at once: one per lane key (a byte). The runtime adds no
 /// more than the graph's `lanes`, the node graph's and its workloads'.
 pub const MAX_LANES: usize = 256;
-/// Datagram endpoints take slots below this: an endpoint id is a byte.
-const DG_ENDPOINT_SLOTS: usize = 256;
+/// Datagram endpoints take slots below this: an endpoint id is a byte, and
+/// `0xFF` is `dgc::NO_ENDPOINT`, never an id.
+const DG_ENDPOINT_SLOTS: usize = 255;
+const _: () = assert!(DG_ENDPOINT_SLOTS <= dgc::NO_ENDPOINT as usize);
 /// Control frames held for one destination while it is full. At the
 /// cap the sources that would add to it pause: the lane's commands are left
 /// on its ring and its listeners' pending connections in the host's
@@ -181,7 +184,7 @@ pub const PENDING_CTRL_CAP: usize = 256;
 /// per-connection worst case, not a resident cost.
 pub const WRITE_BUF_DEFAULT: usize = 128 * 1024;
 /// The largest command frame payload acted on (the command scratch). A
-/// larger frame is answered `EMSGSIZE` in the shape its command's requester
+/// larger frame is answered `MESSAGE_TOO_LONG` in the shape its command's requester
 /// waits on.
 pub const CMD_MAX: usize = 49152;
 /// Listen backlog when the graph does not set `listen_backlog`. The
@@ -425,7 +428,7 @@ pub struct Sockets {
     /// One command frame's payload, `CMD_MAX` (48 KiB) bytes: `net_in`'s
     /// `accepts_record` less the frame header, so every record a producer
     /// the composer admitted can write fits. A frame whose payload is
-    /// larger is answered `EMSGSIZE`, never acted on in part.
+    /// larger is answered `MESSAGE_TOO_LONG`, never acted on in part.
     cmd_buf: Box<[u8; CMD_MAX]>,
     msg_buf: Box<[u8; 16384]>,
     recv_buf: Box<[u8; 16384]>,
@@ -523,7 +526,7 @@ const DNS_CACHE_SLOTS: usize = 32;
 /// How long a positive answer is reused. `getaddrinfo` returns no TTL, so
 /// the contract's fallback applies.
 const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-/// A resolving slot older than this is failed `ENOENT`: glibc's own retry
+/// A resolving slot older than this is failed `NOT_FOUND`: glibc's own retry
 /// ladder is shorter, so this only fires if the resolver thread is gone.
 const RESOLVE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -674,7 +677,7 @@ impl Sockets {
     }
 
     /// Hand `name` to the resolver thread. `false` when the thread cannot
-    /// be started or has gone away, which the caller reports as `ENOENT`.
+    /// be started or has gone away, which the caller reports as `NOT_FOUND`.
     fn resolve_async(&mut self, name: &[u8], slot: Option<usize>, v4_only: bool) -> Option<u32> {
         if slot.is_none() && self.warming.iter().any(|n| n.as_bytes() == name) {
             return None; // already looking this one up
@@ -757,8 +760,8 @@ impl Sockets {
             u64: slot as u64,
         };
         if libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) < 0 {
-            let err = *libc::__errno_location();
-            log::warn!("[linux_net] epoll add failed for slot {slot} (errno {err})");
+            let err = fluxor_host_lane::answer::last_host_errno();
+            log::warn!("[linux_net] epoll add failed for slot {slot} (host errno {err})");
         }
     }
 
@@ -972,11 +975,11 @@ impl Sockets {
         }
     }
 
-    /// Attach lane `key` for `owner`: its lane index. `EEXIST` for a key
-    /// attached, `ENOSPC` when every lane is taken.
+    /// Attach lane `key` for `owner`: its lane index. `EXISTS` for a key
+    /// attached, `NO_SPACE` when every lane is taken.
     pub fn attach(&mut self, key: u8, owner: Owner) -> Result<usize, i32> {
         if self.lane_of_key(key).is_some() {
-            return Err(fluxor_abi::errno::EEXIST);
+            return Err(fluxor_abi::answer::EXISTS);
         }
         let j = match self.lanes.iter().position(Option::is_none) {
             Some(j) => j,
@@ -989,7 +992,7 @@ impl Sockets {
                     "[linux_net] owner slot {} lane {key} refused: all {MAX_LANES} lanes taken",
                     owner.slot
                 );
-                return Err(fluxor_abi::errno::ENOSPC);
+                return Err(fluxor_abi::answer::NO_SPACE);
             }
         };
         self.lanes[j] = Some(Lane {
@@ -1310,6 +1313,9 @@ fn alloc_conn(st: &mut Sockets) -> i32 {
 
 /// A free slot below `limit`, round-robin as [`alloc_conn`]: a datagram
 /// endpoint's id is a byte, so it takes a slot below [`DG_ENDPOINT_SLOTS`].
+/// What [`alloc_conn_below`] answers when no slot is free.
+const NO_SLOT: i32 = -1;
+
 fn alloc_conn_below(st: &mut Sockets, limit: usize) -> i32 {
     // Round-robin from `next_alloc`. After allocating slot N, advance
     // `next_alloc` to N+1 so the same slot isn't picked again until the
@@ -1319,7 +1325,7 @@ fn alloc_conn_below(st: &mut Sockets, limit: usize) -> i32 {
     let n = st.conns.len();
     let limit = limit.min(n);
     if limit == 0 {
-        return -1;
+        return NO_SLOT;
     }
     let start = st.next_alloc % limit;
     for off in 0..limit {
@@ -1329,7 +1335,7 @@ fn alloc_conn_below(st: &mut Sockets, limit: usize) -> i32 {
             return i as i32;
         }
     }
-    -1
+    NO_SLOT
 }
 
 /// Emit one control frame, `[type][payload]`, to `lane`'s events:
@@ -1381,13 +1387,14 @@ unsafe fn send_msg<const N: usize>(st: &mut Sockets, lane: usize, data: &[u8; N]
     }
 }
 
-/// `MSG_ERROR [conn_id: u16 LE][errno][requester_tag: u16 LE]`, framed for
-/// `send_msg`: with a tag, the terminal result of a failed dial;
-/// with tag 0, an established connection's or a bind's error.
-fn error_frame(conn_id: u16, errno: u8, tag: np::RequesterTag) -> [u8; 1 + np::ERROR_LEN] {
+/// `MSG_ERROR [conn_id: u16 LE][answer: i8][requester_tag: u16 LE]`, framed
+/// for `send_msg`: with a tag, the terminal result of a failed dial;
+/// with tag 0, an established connection's or a bind's error. `answer` is
+/// the Fluxor answer, carried negative as the contract's `i8` (`np::error`).
+fn error_frame(conn_id: u16, answer: i32, tag: np::RequesterTag) -> [u8; 1 + np::ERROR_LEN] {
     let mut m = [0u8; 1 + np::ERROR_LEN];
     m[0] = MSG_ERROR;
-    m[1..].copy_from_slice(&np::error(conn_id, errno as i8, tag));
+    m[1..].copy_from_slice(&np::error(conn_id, answer as i8, tag));
     m
 }
 
@@ -1476,21 +1483,40 @@ fn bound_frame(conn_id: u16, local_port: u16) -> [u8; 1 + np::BOUND_LEN] {
 
 /// A stream bind failed or was refused: `MSG_ERROR` with no connection and
 /// no tag, so its requester never waits on a `MSG_BOUND` that will not come.
-unsafe fn send_bind_refused(st: &mut Sockets, lane: usize, port: u16, errno: u8) {
-    log::warn!("[linux_net] lane {lane}: stream bind of port {port} refused (errno {errno})");
-    send_msg(st, lane, &error_frame(0, errno, np::REQUESTER_TAG_NONE));
+unsafe fn send_bind_refused(st: &mut Sockets, lane: usize, port: u16, answer: i32) {
+    log::warn!("[linux_net] lane {lane}: stream bind of port {port} refused (answer {answer})");
+    send_msg(st, lane, &error_frame(0, answer, np::REQUESTER_TAG_NONE));
 }
 
-/// Emit the datagram contract's `DG_MSG_ERROR [ep_id][errno]` for a failed
-/// `DG_CMD_BIND`: `ep_id` 0xFF = no endpoint was allocated.
-unsafe fn send_dg_error(st: &mut Sockets, lane: usize, errno: u8) {
-    send_dg_ep_error(st, lane, 0xFF, errno);
+/// A refused `DG_CMD_BIND`: the datagram contract's `DG_MSG_ERROR` on
+/// [`dgc::NO_ENDPOINT`] and the bind's `tag`, which is how its requester
+/// tells its refusal from another's on the lane.
+unsafe fn send_dg_bind_refused(st: &mut Sockets, lane: usize, answer: i32, tag: dgc::RequesterTag) {
+    send_dg_frame(st, lane, dgc::NO_ENDPOINT, answer, tag);
 }
 
-/// `DG_MSG_ERROR [ep_id][errno]` for endpoint `ep` (0xFF: none).
-unsafe fn send_dg_ep_error(st: &mut Sockets, lane: usize, ep: u8, errno: u8) {
-    let msg = [DG_MSG_ERROR, ep, errno];
-    send_msg(st, lane, &msg);
+/// A command on no endpoint the lane holds: `DG_MSG_ERROR` on
+/// [`dgc::NO_ENDPOINT`], untagged.
+unsafe fn send_dg_error(st: &mut Sockets, lane: usize, answer: i32) {
+    send_dg_frame(st, lane, dgc::NO_ENDPOINT, answer, dgc::REQUESTER_TAG_NONE);
+}
+
+/// An established endpoint `ep`'s error: `DG_MSG_ERROR`, untagged.
+unsafe fn send_dg_ep_error(st: &mut Sockets, lane: usize, ep: u8, answer: i32) {
+    send_dg_frame(st, lane, ep, answer, dgc::REQUESTER_TAG_NONE);
+}
+
+/// `DG_MSG_ERROR [ep_id][answer][requester_tag]`, carrying Fluxor answer
+/// `answer` as the contract's negative `i8`, built only by `dgc::error`.
+unsafe fn send_dg_frame(
+    st: &mut Sockets,
+    lane: usize,
+    ep: u8,
+    answer: i32,
+    tag: dgc::RequesterTag,
+) {
+    let [e, a, t0, t1] = dgc::error(ep, answer as i8, tag);
+    send_msg(st, lane, &[DG_MSG_ERROR, e, a, t0, t1]);
 }
 
 /// The bind gate for a NEW bind on `lane`: admission must be open (a
@@ -1501,24 +1527,24 @@ unsafe fn send_dg_ep_error(st: &mut Sockets, lane: usize, ep: u8, errno: u8) {
 /// listens on the node's addresses (this provider gives a lane's owner no
 /// address of its own: `identity` realizes host-process owners only), so an
 /// owner whose grants confine it to addresses of its own (`OWN_ADDRESS`)
-/// listens nowhere here (`EADDRNOTAVAIL`): its endpoints are no lease on
+/// listens nowhere here (`ADDRESS_UNAVAILABLE`): its endpoints are no lease on
 /// the node's addresses. Port 0 (an ephemeral source) claims nothing. The
-/// node owner's lanes are ungated. Returns the refusal errno, or None to
+/// node owner's lanes are ungated. Returns the refusal answer, or None to
 /// proceed.
-fn new_bind_refusal(st: &Sockets, lane: usize, protocol: u8, port: u16) -> Option<u8> {
+fn new_bind_refusal(st: &Sockets, lane: usize, protocol: u8, port: u16) -> Option<i32> {
     let commander = lane_owner(st, lane);
     if commander.is_node() {
         return None;
     }
     let Some(g) = st.lane_gate(lane) else {
-        return Some(1); // EPERM: nothing said yet
+        return Some(answer::DENIED); // nothing said yet
     };
     if g.flags & gate::OPEN == 0 {
         log::warn!(
             "[linux_net] bind port {port} refused: owner slot {} draining/revoked",
             commander.slot
         );
-        return Some(1); // EPERM
+        return Some(answer::DENIED);
     }
     if port == 0 {
         return None; // an ephemeral source port claims nothing
@@ -1528,14 +1554,14 @@ fn new_bind_refusal(st: &Sockets, lane: usize, protocol: u8, port: u16) -> Optio
             "[linux_net] bind port {port} refused: no grant to owner slot {}",
             commander.slot
         );
-        Some(13) // EACCES
+        Some(answer::DENIED)
     } else if np::grant::own_address(&g.grants) {
         log::warn!(
             "[linux_net] bind port {port} refused: owner slot {} listens on addresses of \
              its own only, and holds none here",
             commander.slot
         );
-        Some(99) // EADDRNOTAVAIL
+        Some(answer::ADDRESS_UNAVAILABLE)
     } else {
         None
     }
@@ -1565,33 +1591,33 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
                     c.owner.slot,
                     commander.slot
                 );
-                send_bind_refused(st, lane, port, 98); // EADDRINUSE
+                send_bind_refused(st, lane, port, answer::ADDRESS_IN_USE);
             }
             return;
         }
     }
 
-    if let Some(errno) = new_bind_refusal(
+    if let Some(answer) = new_bind_refusal(
         st,
         lane,
         fluxor_abi::contracts::net::net_proto::grant::PROTO_TCP,
         port,
     ) {
-        send_bind_refused(st, lane, port, errno);
+        send_bind_refused(st, lane, port, answer);
         return;
     }
 
     let slot = alloc_conn(st);
     if slot < 0 {
         log::error!("[linux_net] no free slots for listener");
-        send_bind_refused(st, lane, port, 105); // ENOBUFS
+        send_bind_refused(st, lane, port, answer::NO_BUFFERS);
         return;
     }
 
     let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
     if fd < 0 {
         log::error!("[linux_net] socket() failed");
-        send_bind_refused(st, lane, port, 23); // ENFILE
+        send_bind_refused(st, lane, port, answer::TOO_MANY_OPEN);
         return;
     }
 
@@ -1615,10 +1641,10 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
         core::mem::size_of::<libc::sockaddr_in>() as u32,
     ) < 0
     {
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        log::error!("[linux_net] bind() failed on port {port} (errno {errno})");
+        let host = fluxor_host_lane::answer::last_host_errno();
+        log::error!("[linux_net] bind() failed on port {port} (host errno {host})");
         libc::close(fd);
-        send_bind_refused(st, lane, port, errno.clamp(0, 255) as u8);
+        send_bind_refused(st, lane, port, fluxor_host_lane::answer::answer_of(host));
         return;
     }
 
@@ -1629,7 +1655,7 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
     if libc::listen(fd, st.listen_backlog) < 0 {
         log::error!("[linux_net] listen() failed");
         libc::close(fd);
-        send_bind_refused(st, lane, port, 95); // EOPNOTSUPP
+        send_bind_refused(st, lane, port, answer::WRONG_MODE);
         return;
     }
 
@@ -1659,28 +1685,28 @@ unsafe fn cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
 // Datagram surface — UDP bind / send_to / recvfrom on the same channel
 // ----------------------------------------------------------------------
 
-unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
+unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, tag: dgc::RequesterTag, lane: usize) {
     let commander = lane_owner(st, lane);
-    if let Some(errno) = new_bind_refusal(
+    if let Some(answer) = new_bind_refusal(
         st,
         lane,
         fluxor_abi::contracts::net::net_proto::grant::PROTO_UDP,
         port,
     ) {
-        send_dg_error(st, lane, errno);
+        send_dg_bind_refused(st, lane, answer, tag);
         return;
     }
     let slot = alloc_conn_below(st, DG_ENDPOINT_SLOTS);
     if slot < 0 {
         log::error!("[linux_net] no free endpoint slot for UDP bind");
-        send_dg_error(st, lane, 105);
+        send_dg_bind_refused(st, lane, answer::NO_BUFFERS, tag);
         return;
     }
 
     let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
     if fd < 0 {
         log::error!("[linux_net] UDP socket() failed");
-        send_dg_error(st, lane, 23);
+        send_dg_bind_refused(st, lane, answer::TOO_MANY_OPEN, tag);
         return;
     }
     let opt: i32 = 1;
@@ -1711,10 +1737,10 @@ unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
         core::mem::size_of::<libc::sockaddr_in>() as u32,
     ) < 0
     {
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        log::error!("[linux_net] UDP bind() failed on port {port} (errno {errno})");
+        let host = fluxor_host_lane::answer::last_host_errno();
+        log::error!("[linux_net] UDP bind() failed on port {port} (host errno {host})");
         libc::close(fd);
-        send_dg_error(st, lane, errno.clamp(0, 255) as u8);
+        send_dg_bind_refused(st, lane, fluxor_host_lane::answer::answer_of(host), tag);
         return;
     }
     set_nonblocking(fd);
@@ -1733,14 +1759,9 @@ unsafe fn dg_cmd_bind(st: &mut Sockets, port: u16, lane: usize) {
     st.endpoint_bound(idx);
     log::info!("[linux_net] UDP bound port {port} (slot {idx})");
 
-    // MSG_DG_BOUND payload (datagram contract):
-    //   [ep_id: u8] [local_port: u16 LE].
-    let mut msg = [0u8; 1 + 3];
-    msg[0] = DG_MSG_BOUND;
-    msg[1] = idx as u8;
-    msg[2] = (port & 0xFF) as u8;
-    msg[3] = (port >> 8) as u8;
-    send_msg(st, lane, &msg);
+    // MSG_DG_BOUND (datagram contract): [ep_id][local_port][requester_tag].
+    let [e, p0, p1, t0, t1] = dgc::bound(idx as u8, port, tag);
+    send_msg(st, lane, &[DG_MSG_BOUND, e, p0, p1, t0, t1]);
 }
 
 /// Whether `lane` may send on endpoint `ep`: the slot holds a live bound
@@ -1758,7 +1779,7 @@ unsafe fn dg_endpoint_admits(st: &mut Sockets, lane: usize, ep: i16) -> bool {
         return false;
     }
     if c.owner != lane_owner(st, lane) || c.lane as usize != lane {
-        send_dg_error(st, lane, 1); // EPERM
+        send_dg_error(st, lane, answer::DENIED);
         return false;
     }
     true
@@ -1866,7 +1887,7 @@ unsafe fn dg_cmd_close(st: &mut Sockets, lane: usize, ep: i16) {
     if st.conns[idx].conn_type == CONN_TYPE_UDP_BOUND
         && (st.conns[idx].owner != lane_owner(st, lane) || st.conns[idx].lane as usize != lane)
     {
-        send_dg_error(st, lane, 1); // EPERM
+        send_dg_error(st, lane, answer::DENIED);
         return;
     }
     if st.conns[idx].fd >= 0 && st.conns[idx].conn_type == CONN_TYPE_UDP_BOUND {
@@ -1982,11 +2003,11 @@ unsafe fn cmd_connect_to(
     use fluxor_abi::contracts::net::net_proto::Target;
     // STREAM-only surface (the net_proto stream surface). Datagram traffic uses
     // the datagram surface (CMD_DG_BIND / CMD_DG_SEND_TO), so a non-stream
-    // sock_type is rejected with EINVAL — matching the bare-metal IP module
+    // sock_type is rejected with INVALID — matching the bare-metal IP module
     // and the public contract.
     const SOCK_TYPE_STREAM: u8 = 1;
     if sock_type != SOCK_TYPE_STREAM {
-        let msg = error_frame(0, 22u8, tag); // EINVAL, no slot allocated (conn 0, u16 LE)
+        let msg = error_frame(0, answer::INVALID, tag); // no slot allocated (conn 0, u16 LE)
         send_msg(st, lane, &msg);
         return;
     }
@@ -1998,8 +2019,8 @@ unsafe fn cmd_connect_to(
     let slot = alloc_conn(st);
     if slot < 0 {
         log::error!("[linux_net] no free connection slots");
-        // Tagged terminal result (ENOMEM) so the requester completes.
-        let msg = error_frame(0, 12u8, tag);
+        // Tagged terminal result (NO_MEMORY) so the requester completes.
+        let msg = error_frame(0, answer::NO_MEMORY, tag);
         send_msg(st, lane, &msg);
         return;
     }
@@ -2042,7 +2063,7 @@ unsafe fn cmd_connect_to(
                 }
                 None => {
                     st.conns[idx] = Conn::empty();
-                    let msg = error_frame(0, 2u8, tag); // ENOENT
+                    let msg = error_frame(0, answer::NOT_FOUND, tag);
                     send_msg(st, lane, &msg);
                 }
             }
@@ -2110,12 +2131,12 @@ unsafe fn drain_resolved(st: &mut Sockets) -> bool {
             }
             Ok(_) => {
                 st.conns[idx] = Conn::empty();
-                let msg = error_frame(0, libc::ENOENT as u8, tag);
+                let msg = error_frame(0, answer::NOT_FOUND, tag);
                 send_msg(st, lane as usize, &msg);
             }
             Err(errno) => {
                 st.conns[idx] = Conn::empty();
-                let msg = error_frame(0, errno as u8, tag);
+                let msg = error_frame(0, fluxor_host_lane::answer::answer_of(errno), tag);
                 send_msg(st, lane as usize, &msg);
             }
         }
@@ -2137,7 +2158,7 @@ unsafe fn drain_resolved(st: &mut Sockets) -> bool {
             let lane = st.conns[i].lane as usize;
             st.conns[i] = Conn::empty();
             st.resolving = st.resolving.saturating_sub(1);
-            let msg = error_frame(0, 2u8, tag); // ENOENT
+            let msg = error_frame(0, answer::NOT_FOUND, tag);
             send_msg(st, lane, &msg);
             had_work = true;
         }
@@ -2269,7 +2290,7 @@ unsafe fn start_connect(addr: Resolved, port: u16) -> Option<i32> {
         }
     };
     let ret = libc::connect(fd, sa_ptr, sa_len);
-    if ret < 0 && *libc::__errno_location() != libc::EINPROGRESS {
+    if ret < 0 && fluxor_host_lane::answer::last_host_errno() != libc::EINPROGRESS {
         libc::close(fd);
         return None;
     }
@@ -2290,7 +2311,7 @@ unsafe fn start_dial(st: &mut Sockets, idx: usize, addr: Resolved, dial: Dial) {
     let fd = libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
     if fd < 0 {
         log::error!("[linux_net] socket() failed for connect");
-        let errno = *libc::__errno_location();
+        let errno = fluxor_host_lane::answer::last_host_errno();
         dial_failed(st, idx, dial, errno);
         return;
     }
@@ -2323,7 +2344,7 @@ unsafe fn start_dial(st: &mut Sockets, idx: usize, addr: Resolved, dial: Dial) {
     let ret = libc::connect(fd, sa_ptr, sa_len);
 
     if ret < 0 {
-        let errno = *libc::__errno_location();
+        let errno = fluxor_host_lane::answer::last_host_errno();
         if errno != libc::EINPROGRESS {
             libc::close(fd);
             dial_failed(st, idx, dial, errno);
@@ -2382,7 +2403,11 @@ unsafe fn dial_failed(st: &mut Sockets, idx: usize, mut dial: Dial, errno: i32) 
     }
     log::error!("[linux_net] connect() failed errno={errno}");
     st.conns[idx] = Conn::empty();
-    let msg = error_frame(idx as u16, errno as u8, dial.tag);
+    let msg = error_frame(
+        idx as u16,
+        fluxor_host_lane::answer::answer_of(errno),
+        dial.tag,
+    );
     send_msg(st, dial.lane as usize, &msg);
 }
 
@@ -2420,7 +2445,7 @@ unsafe fn cmd_send(st: &mut Sockets, conn_id: u16, data: &[u8]) {
             // Don't buffer bytes for a dead socket; drop the conn so
             // `drain_writes` doesn't sit on it forever and
             // gate every lane's commands.
-            let err = *libc::__errno_location();
+            let err = fluxor_host_lane::answer::last_host_errno();
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
                 // Said out loud: a connection dropped on a send error is
                 // indistinguishable, from the peer, from a crash or a
@@ -2528,7 +2553,7 @@ unsafe fn drain_writes(st: &mut Sockets) -> bool {
             // EAGAIN / EWOULDBLOCK = "kernel buffer full, retry". Any
             // other errno is a dead socket — drop it now so the slot
             // can be reused and `heavy_pending` clears.
-            let err = *libc::__errno_location();
+            let err = fluxor_host_lane::answer::last_host_errno();
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
                 log::warn!("[linux_net] dropping conn {i} on drain-write error (errno {err})");
                 let fd = c.fd;
@@ -3165,7 +3190,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
             // slot forever and the 24-slot table eventually fills up,
             // after which all new accepts queue and the server appears
             // to "fall over after one connection".
-            let err = *libc::__errno_location();
+            let err = fluxor_host_lane::answer::last_host_errno();
             if err != libc::EAGAIN && err != libc::EWOULDBLOCK && err != libc::EINTR {
                 hold_closed_slot(st, i);
                 had_work = true;
@@ -3179,7 +3204,7 @@ unsafe fn poll_recv(st: &mut Sockets) -> bool {
 /// an endpoint id or a bind's port.
 const OVERSIZED_HEAD: usize = 2;
 
-/// Answer a command frame larger than `CMD_MAX` with `EMSGSIZE`,
+/// Answer a command frame larger than `CMD_MAX` with `MESSAGE_TOO_LONG`,
 /// in the shape its requester waits on: a dial's `MSG_ERROR` on its tag
 /// (`CMD_CONNECT_TO`'s last two bytes), a stream bind's untagged
 /// `MSG_ERROR`, a datagram bind's `DG_MSG_ERROR`, a
@@ -3198,14 +3223,14 @@ unsafe fn refuse_oversized(
     head: &[u8; OVERSIZED_HEAD],
     tail: [u8; 2],
 ) {
-    const EMSGSIZE: u8 = libc::EMSGSIZE as u8;
+    const MESSAGE_TOO_LONG: i32 = answer::MESSAGE_TOO_LONG;
     log::warn!(
         "[linux_net] lane {lane}: command 0x{msg_type:02x} of {payload_len} B is larger than \
-         {CMD_MAX} B; refused EMSGSIZE"
+         {CMD_MAX} B; refused MESSAGE_TOO_LONG"
     );
     match msg_type {
         CMD_CONNECT_TO => {
-            let msg = error_frame(0, EMSGSIZE, u16::from_le_bytes(tail));
+            let msg = error_frame(0, MESSAGE_TOO_LONG, u16::from_le_bytes(tail));
             send_msg(st, lane, &msg);
         }
         CMD_SEND | CMD_CLOSE => {
@@ -3218,17 +3243,23 @@ unsafe fn refuse_oversized(
             send_msg(
                 st,
                 lane,
-                &error_frame(conn_id, EMSGSIZE, np::REQUESTER_TAG_NONE),
+                &error_frame(conn_id, MESSAGE_TOO_LONG, np::REQUESTER_TAG_NONE),
             );
             if msg_type == CMD_SEND && st.conns[idx].state == 2 {
                 hold_closed_slot(st, idx);
             }
         }
         CMD_BIND => {
-            send_bind_refused(st, lane, u16::from_le_bytes([head[0], head[1]]), EMSGSIZE);
+            send_bind_refused(
+                st,
+                lane,
+                u16::from_le_bytes([head[0], head[1]]),
+                MESSAGE_TOO_LONG,
+            );
         }
         DG_CMD_BIND => {
-            send_dg_error(st, lane, EMSGSIZE);
+            // The tag a bind carries last, as a dial's.
+            send_dg_bind_refused(st, lane, MESSAGE_TOO_LONG, u16::from_le_bytes(tail));
         }
         DG_CMD_SEND_TO | DG_CMD_CLOSE => {
             let ep = head[0];
@@ -3237,7 +3268,12 @@ unsafe fn refuse_oversized(
                 .get(ep as usize)
                 .is_some_and(|c| c.state != 0 && c.conn_type == CONN_TYPE_UDP_BOUND)
                 && lane_may_touch(st, lane, ep as usize);
-            send_dg_ep_error(st, lane, if named { ep } else { 0xFF }, EMSGSIZE);
+            send_dg_ep_error(
+                st,
+                lane,
+                if named { ep } else { dgc::NO_ENDPOINT },
+                MESSAGE_TOO_LONG,
+            );
         }
         _ => {}
     }
@@ -3367,7 +3403,8 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                                         "[linux_net] lane {lane}: malformed CMD_BIND \
                                          ({payload_len} B)"
                                     );
-                                    let msg = error_frame(0, 22, np::REQUESTER_TAG_NONE);
+                                    let msg =
+                                        error_frame(0, answer::INVALID, np::REQUESTER_TAG_NONE);
                                     send_msg(st, lane, &msg);
                                 }
                             }
@@ -3391,7 +3428,7 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                                     );
                                 }
                                 _ => {
-                                    // Malformed or an undefined flag: EINVAL goes to
+                                    // Malformed or an undefined flag: INVALID goes to
                                     // the tag the record's last two bytes spell, as
                                     // `read_connect_to` states.
                                     let tag =
@@ -3399,7 +3436,7 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                                     log::warn!(
                                         "[linux_net] malformed CMD_CONNECT_TO ({payload_len} B)"
                                     );
-                                    let msg = error_frame(0, 22u8, tag);
+                                    let msg = error_frame(0, answer::INVALID, tag);
                                     send_msg(st, lane, &msg);
                                 }
                             }
@@ -3456,8 +3493,13 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                         }
                         DG_CMD_BIND => {
                             match dgc::bind_parts(&st.cmd_buf[..payload_len]) {
-                                Some((port, _flags)) => dg_cmd_bind(st, port, lane),
-                                None => send_dg_error(st, lane, 22), // EINVAL
+                                Some((port, _flags, tag)) => dg_cmd_bind(st, port, tag, lane),
+                                None => send_dg_bind_refused(
+                                    st,
+                                    lane,
+                                    answer::INVALID,
+                                    dgc::malformed_bind_tag(&st.cmd_buf[..payload_len]),
+                                ),
                             }
                             had_work = true;
                         }
@@ -3514,7 +3556,7 @@ unsafe fn step_inner(st: &mut Sockets) -> bool {
                                     }
                                 }
                                 _ => {
-                                    send_dg_error(st, lane, 97); // EAFNOSUPPORT
+                                    send_dg_error(st, lane, answer::WRONG_MODE);
                                     had_work = true;
                                     continue;
                                 }

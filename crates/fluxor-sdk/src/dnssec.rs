@@ -303,6 +303,16 @@ pub struct RrsetMember {
     pub rdlen: usize,
 }
 
+/// One RRset as it sits in a packet: the owner name's offset, the type and
+/// class every member shares, and each member's RDATA extent.
+#[derive(Clone, Copy)]
+pub struct Rrset<'a> {
+    pub owner_off: usize,
+    pub rtype: u16,
+    pub rclass: u16,
+    pub members: &'a [RrsetMember],
+}
+
 /// Build the byte string an RRSIG signs (RFC 4035 §5.3.2):
 ///
 /// ```text
@@ -327,21 +337,20 @@ pub struct RrsetMember {
 ///
 /// # Safety
 /// `pkt` is valid for `pkt_len` bytes and every member's extent is inside it.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the signed form is exactly these fields"
-)]
 pub unsafe fn rrsig_signed_data(
     pkt: *const u8,
     pkt_len: usize,
     rrsig_rdata_off: usize,
     sig: &RrsigView,
-    owner_off: usize,
-    rtype: u16,
-    rclass: u16,
-    members: &[RrsetMember],
+    rrset: &Rrset<'_>,
     out: &mut [u8],
 ) -> Option<usize> {
+    let Rrset {
+        owner_off,
+        rtype,
+        rclass,
+        members,
+    } = *rrset;
     let mut at = 0usize;
     // The RRSIG RDATA up to but NOT including the signature.
     let head = sig.signature_off - rrsig_rdata_off;

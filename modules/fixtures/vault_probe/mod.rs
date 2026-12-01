@@ -71,7 +71,7 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-            return -1;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut State);
         core::ptr::write_bytes(
@@ -128,12 +128,11 @@ unsafe fn report(s: &State) {
     n = put(p, 0, b"[vault_probe] key waits=");
     n = put_dec(p, n, u64::from(s.waits));
     n = put(p, n, b" pub=");
-    let hex = b"0123456789abcdef";
     let mut i = 0usize;
     while i < 8 {
         let b = s.pub_key[i];
-        *p.add(n) = hex[(b >> 4) as usize];
-        *p.add(n + 1) = hex[(b & 15) as usize];
+        *p.add(n) = hex::digit(b >> 4);
+        *p.add(n + 1) = hex::digit(b & 15);
         n += 2;
         i += 1;
     }
@@ -183,7 +182,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         pub_out.as_mut_ptr(),
         pub_out.len(),
     );
-    if h == E_AGAIN {
+    if h == answer::RETRY {
         s.waits = s.waits.wrapping_add(1);
         return StepReturn::Continue;
     }

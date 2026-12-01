@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use fluxor_abi::errno;
+use fluxor_abi::answer;
 use fluxor_host_lane::clock::monotonic_us;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
@@ -210,13 +210,13 @@ impl Handler for Sink {
         if call.contract != fluxor_abi::registry::stream_clock::ID
             || call.opcode != fluxor_abi::registry::stream_clock::QUERY
         {
-            return (errno::ENOSYS, 0);
+            return (answer::UNKNOWN_OP, 0);
         }
         if call.handle >= 0 {
-            return (errno::EINVAL, 0);
+            return (answer::INVALID, 0);
         }
         let Some(dst) = out.get_mut(..24) else {
-            return (errno::EINVAL, 0);
+            return (answer::INVALID, 0);
         };
         let queued = self.device.as_ref().map_or(0, |d| {
             (d.queued() / usize::from(self.args.channels.max(1))) as u32
@@ -355,7 +355,7 @@ fn main() {
         requires: 0,
         wants: 0,
     };
-    let mut lane = match Provider::connect(&id, fluxor_host_lane::ABI_SURFACE_DIGEST) {
+    let mut lane = match Provider::connect(&id) {
         Ok(l) => l,
         Err(e) => {
             fluxor_host_lane::error!("{e}");

@@ -14,14 +14,6 @@
 //! **Pipeline:** standalone — no channels required.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -57,21 +49,13 @@ mod params_def {
     }
 }
 
-fn hexdigit(n: u8) -> u8 {
-    if n < 10 {
-        b'0' + n
-    } else {
-        b'a' + (n - 10)
-    }
-}
-
 fn fmt_hex64(v: u64, out: &mut [u8; 18]) {
     out[0] = b'0';
     out[1] = b'x';
     let mut i = 0usize;
     while i < 16 {
         let shift = 60 - i * 4;
-        out[2 + i] = hexdigit(((v >> shift) & 0xF) as u8);
+        out[2 + i] = hex::digit(((v >> shift) & 0xF) as u8);
         i += 1;
     }
 }
@@ -82,7 +66,7 @@ fn fmt_hex32(v: u32, out: &mut [u8; 10]) {
     let mut i = 0usize;
     while i < 8 {
         let shift = 28 - i * 4;
-        out[2 + i] = hexdigit(((v >> shift) & 0xF) as u8);
+        out[2 + i] = hex::digit(((v >> shift) & 0xF) as u8);
         i += 1;
     }
 }
@@ -111,10 +95,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<DmaProbeState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
 
         let s = &mut *(state as *mut DmaProbeState);

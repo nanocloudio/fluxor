@@ -60,14 +60,6 @@
 //!   - `status` : `{ index: u16, count: u16, file_type: u8, flags: u8 }`
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -103,20 +95,20 @@ const OBJ_CLOSE: u32 = abi::registry::storage_object::CLOSE;
 /// auto-advance EOF detection.
 #[inline]
 unsafe fn backend_close(s: &mut BankState) {
-    if s.fs_fd >= 0 {
+    if s.fs_file >= 0 {
         // storage.object consumers free BOTH the provider-side slot
         // (OBJ_CLOSE) and the kernel routing entry (provider_close) —
         // a per-track GET leaks a slot otherwise.
         (s.sys().provider_call)(
-            s.fs_fd,
+            s.fs_file,
             OBJ_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        (s.sys().provider_close)(s.fs_fd);
-        s.fs_fd = -1;
+        (s.sys().provider_close)(s.fs_file);
+        s.fs_file = -1;
     }
     s.obj_offset = 0;
 }
@@ -130,9 +122,9 @@ unsafe fn backend_open_handle(s: &mut BankState, path: *mut u8, len: usize) -> i
     // SAFETY: the bank hands its own path slot, `len` bytes long.
     let path = core::slice::from_raw_parts(path, len);
     let Some(arg_len) = key::encode(&mut arg, path) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
-    let fd = (s.sys().provider_call)(
+    let file = (s.sys().provider_call)(
         -1,
         OBJ_GET,
         arg.as_mut_ptr(),
@@ -140,10 +132,10 @@ unsafe fn backend_open_handle(s: &mut BankState, path: *mut u8, len: usize) -> i
         core::ptr::null_mut(),
         0,
     );
-    if fd >= 0 {
+    if file >= 0 {
         s.obj_offset = 0;
     }
-    fd
+    file
 }
 
 /// One-shot prefix scan via NS_LOOKUP (readiness gate) + NS_LIST
@@ -177,7 +169,7 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
         0,
     );
     if handle < 0 {
-        if handle != -11 {
+        if handle != abi::answer::RETRY {
             log_info(s, b"[object_bank] LOOKUP fail");
             return true;
         }
@@ -289,7 +281,7 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
 }
 
 /// Stream one chunk via OBJ_RANGE_GET at the current cursor into s.buf.
-/// arg = [offset:u64 LE], data = s.buf; the provider returns the byte count (n>0), EAGAIN (-11) while pending, or 0 once
+/// arg = [offset:u64 LE], data = s.buf; the provider returns the byte count (n>0), RETRY (-11) while pending, or 0 once
 /// the window is exhausted at the tail.
 unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
     let poll_out = (s.sys().channel_poll)(s.out_chans[0], POLL_OUT);
@@ -298,7 +290,7 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
     }
     let mut rarg = abi::contracts::storage::object::range_get::encode(s.obj_offset);
     let n = (s.sys().provider_call)(
-        s.fs_fd,
+        s.fs_file,
         OBJ_RANGE_GET,
         rarg.as_mut_ptr(),
         rarg.len(),
@@ -319,10 +311,10 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
         );
         return ReadOutcome::Yield(2); // Burst — keep stepping while there's data.
     }
-    // EAGAIN: provider has no bytes ready but the file isn't finished
+    // RETRY: provider has no bytes ready but the file isn't finished
     // (async provider). Yield and re-read next tick rather than treating
     // "not ready" as EOF.
-    if n == -11 {
+    if n == abi::answer::RETRY {
         return ReadOutcome::Yield(0);
     }
     ReadOutcome::EndOfStream

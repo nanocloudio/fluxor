@@ -17,8 +17,8 @@ Source: `crates/fluxor-abi/src/contracts/net/`.
 
 | File | Surface | Opcodes | Status |
 |------|---------|---------|--------|
-| `net_proto.rs` | stream | `0x01..0x19` | live: `ip`, `tls`, `ota_registry`, `linux_net`, downstream `http` |
-| `datagram.rs` | datagram | `0x20..0x43` | live: `ip`, `linux_net`, `dns`, `log_net`, `quic`, `tls` (DTLS mode) |
+| `net_proto.rs` | stream | `0x01..0x19` | live: `ip`, `tls`, `ota_registry`, the host net provider, downstream `http` |
+| `datagram.rs` | datagram | `0x20..0x43` | live: `ip`, the host net provider, `dns`, `log_net`, `quic`, `tls` (DTLS mode) |
 | `packet.rs` | packet | `0x53..0x54`, `0x64..0x69` | decision seam live: `ip`, `seam_shard`, `fwd_split`, `packet_echo_director` fixture |
 | `identity.rs` | address control | `0xA0..0xA3`, `0xA8..0xAD` | live: net identity self-registration; `ADDR_ADD`/`DEL`/`ARM`/`FENCE` in, `MSG_ADDR_ADDED`/`ARMED`/`FENCED`/`REFUSED` out, the VIP authority's check and verdict |
 | `session_ctrl.rs` | session control | `0x70..0x9F` | live: `echo_anchor` / `echo_worker` fixtures; downstream `http` as a multi-session anchor with `ws_echo_worker` behind it |
@@ -59,7 +59,7 @@ Ordered byte streams: TCP, TLS-over-TCP, HTTP/1.x, MQTT, WebSocket
 after upgrade. Operations: bind/listen, connect, accept/connected,
 send, receive, close, error. The contract is stream-only: only
 `SOCK_TYPE_STREAM` (1) is accepted on `CMD_CONNECT_TO`, and any other
-`sock_type` fails with EINVAL. Every record has one length. The peer
+`sock_type` fails with INVALID. Every record has one length. The peer
 report (`MSG_PEER` 0x07) names the stream's remote end once, before its
 first data.
 
@@ -79,13 +79,13 @@ Details: `network.md` §Sidebands, §Send retention, §Record bounds.
 Who resolves: the provider that receives the `CMD_CONNECT_TO` record.
 A target is an IPv4 or IPv6 literal, or a DNS name (`AF_NAME`), and a
 name is resolved by the network, never by the module that dials —
-`linux_net` through the host's `getaddrinfo` on a resolver thread with a
+the host net provider through the host's `getaddrinfo` on a resolver thread with a
 60 s positive cache, `ip` through its stub resolver against the DHCP
 server's nameserver or the `resolver` param, the wasm host by URL. A
-provider that cannot resolve answers an `AF_NAME` target with EINVAL,
+provider that cannot resolve answers an `AF_NAME` target with INVALID,
 and one with no IPv6 stack answers an `AF_INET6` literal the same way.
 `ip` serves both: a name through its stub resolver, an `AF_INET6` literal
-from an IPv6 address of the dialler's own (`ENETUNREACH` with none, or on a
+from an IPv6 address of the dialler's own (`UNREACHABLE` with none, or on a
 build without IPv6). An IPv4 literal is the only target every provider
 dials.
 
@@ -100,13 +100,13 @@ Addresses are big-endian, ports little-endian.
 
 | Opcode | Name | Payload |
 |--------|------|---------|
-| `0x20` | `CMD_DG_BIND` | `[port: u16 LE][flags: u8]` — `BIND_FLAG_RX_ONLY` (0x01) is advisory |
+| `0x20` | `CMD_DG_BIND` | `[port: u16 LE][flags: u8][requester_tag: u16 LE]` — `BIND_FLAG_RX_ONLY` (0x01) is advisory |
 | `0x21` | `CMD_DG_SEND_TO` | `[ep_id: u8][af: u8][addr: 4\|16 BE][port: u16 LE][data…]` |
 | `0x22` | `CMD_DG_CLOSE` | `[ep_id: u8]` |
-| `0x40` | `MSG_DG_BOUND` | `[ep_id: u8][local_port: u16 LE]` |
+| `0x40` | `MSG_DG_BOUND` | `[ep_id: u8][local_port: u16 LE][requester_tag: u16 LE]` — the bind's tag echoed |
 | `0x41` | `MSG_DG_RX_FROM` | `[ep_id: u8][af: u8][src_addr: 4\|16 BE][src_port: u16 LE][data…]` |
 | `0x42` | `MSG_DG_CLOSED` | `[ep_id: u8]` |
-| `0x43` | `MSG_DG_ERROR` | `[ep_id: u8][errno: i8]` |
+| `0x43` | `MSG_DG_ERROR` | `[ep_id: u8][answer: i8][requester_tag: u16 LE]` — a refused bind: `NO_ENDPOINT` (0xFF) and the bind's tag; any other error: the endpoint and tag 0 |
 
 `af` is 4 (IPv4) or 6 (IPv6) as literal values (not POSIX constants),
 giving address prefixes of 8 (`V4_ADDR_PREFIX`) or 20
@@ -114,11 +114,19 @@ giving address prefixes of 8 (`V4_ADDR_PREFIX`) or 20
 carries an explicit destination; there is no connected-default TX
 form.
 
+A bind's outcome is attributed by its requester tag, the stream
+surface's (`RequesterTag`, the requesting module's index + 1): two
+modules binding on one lane each claim only the `MSG_DG_BOUND` or the
+refusal on their own tag, exactly as a stream dial's `CMD_CONNECT_TO`
+tag is echoed in `MSG_CONNECTED` and a connect-phase `MSG_ERROR`. A
+refused bind allocated no endpoint, so it names `NO_ENDPOINT` (0xFF,
+never 0, which is an endpoint); endpoint ids are 0..=254.
+
 Every command has one shape, and none names an owner. The provider
 records against each endpoint the owner the kernel attests for the
 channel its bind arrived on (`channel::FACTS`, the owner of the module
 writing the channel), and refuses a send or close on it from a channel of
-another owner with `EPERM`.
+another owner with `DENIED`.
 
 ### Packet Surface
 
@@ -418,7 +426,7 @@ non-zero is refused rather than reported as a fence.
 
 These are module roles, not kernel features. The role constants are on
 the wire in the session-control hello; the capability names live in
-the shared vocabulary (`contracts/src/vocabulary.rs`) and are
+the shared vocabulary (`crates/fluxor-contracts/src/vocabulary.rs`) and are
 documented in `capability_surface.md`.
 
 ### Transport Anchor
@@ -538,7 +546,7 @@ Events (worker → anchor/directory):
 | `0x97` | `MSG_SC_RESUMED` | `[new_epoch: u32 LE]` |
 | `0x98` | `MSG_SC_EPOCH_CONFIRMED` | `[new_epoch: u32 LE]` |
 | `0x99` | `MSG_SC_RELOCATED` | `[epoch: u32 LE][status: u8]` |
-| `0x9F` | `MSG_SC_ERROR` | `[epoch: u32 LE][errno: i8]` |
+| `0x9F` | `MSG_SC_ERROR` | `[epoch: u32 LE][answer: i8]` |
 
 Detach reasons: normal (0), drain timeout (1), stale epoch (2), error
 (3), client gone (4). Status codes: OK (0), stale epoch (1), unknown

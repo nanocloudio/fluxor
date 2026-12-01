@@ -7,11 +7,11 @@ use crate::kernel::sys::hal::{Boot, Console, HalOps, Irq, Mem, Seal, Time};
 extern "C" {
     fn host_now_us() -> u64;
     /// Fill `len` bytes at `buf` with cryptographically secure random
-    /// data. Returns 0 on success, negative errno on failure.
+    /// data. Returns 0 on success, negative answer on failure.
     /// Browser implementations should call `crypto.getRandomValues`;
     /// non-browser hosts should use the OS RNG (e.g. `getrandom(2)`
     /// in wasmtime, `crypto/rand` in edge runtimes). Hosts that
-    /// cannot provide a CSPRNG **must** return a negative errno —
+    /// cannot provide a CSPRNG **must** return a negative answer —
     /// downstream consumers (TLS, key generation) treat
     /// `dev_csprng_fill` as cryptographic entropy and will produce
     /// insecure output if seeded with anything weaker.
@@ -78,7 +78,7 @@ fn wasm_handle_slots() -> usize {
 fn wasm_init_providers() {
     crate::kernel::module::provider::register_platform_handle_slots(wasm_handle_slots);
     // Browser-fetch FS provider — wasm analog of `fat32` (bare metal)
-    // and `linux_fs_dispatch` (host). Backs FS_CONTRACT for any
+    // and the host filesystem (process hosts). Backs FS_CONTRACT for any
     // module that opens assets through `provider_call(-1, FS_OPEN, …)`.
     super::fs::register();
     // Browser-fetch object provider — adds bounded `RANGE_GET` / `HEAD`
@@ -93,7 +93,7 @@ fn wasm_init_providers() {
     super::namespace::register();
     // Audio-clock StreamTime authority — answers `provider_query(-1, STREAM_TIME)`
     // from the browser AudioWorklet's played-frame clock, so an app's producer and
-    // presenter pace on ONE audio-master clock (mirrors the Linux/RP2350 audio
+    // presenter pace on ONE audio-master clock (mirrors the process-host and RP2350 audio
     // sinks registering HAL_PIO). See `stream_time.rs`.
     super::stream_time::register();
 }
@@ -121,7 +121,7 @@ fn wasm_csprng_fill(buf: &mut [u8]) -> i32 {
     // Delegate to the host. Browser shim wires this to
     // `crypto.getRandomValues` (a Web Crypto CSPRNG); wasmtime / edge
     // shims use the OS entropy source. The host import returns a
-    // negative errno if no CSPRNG is available — we propagate that
+    // negative answer if no CSPRNG is available — we propagate that
     // rather than fall back to a non-cryptographic generator. TLS,
     // key generation, and any other consumer of `dev_csprng_fill`
     // would silently produce insecure output if seeded with
@@ -139,7 +139,8 @@ fn wasm_irq_bind(
     _line: crate::kernel::sys::hal::IrqLine,
     _target_core: u8,
 ) -> i32 {
-    -38 // ENOSYS — wasm has no hardware IRQs
+    // wasm has no hardware IRQs.
+    crate::kernel::sys::answer::UNKNOWN_OP
 }
 
 pub static WASM_HAL_OPS: HalOps = HalOps {

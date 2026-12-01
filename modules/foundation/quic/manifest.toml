@@ -1,7 +1,7 @@
 version = "1.0.0"
 # timer_class: loss/idle/PTO timers read wall-clock (dev_millis).
 timer_class = "wall_clock"
-hardware_targets = ["bcm2712", "linux", "uefi"]
+hardware_targets = ["bcm2712", "process", "uefi"]
 
 # The QUIC mux transport itself, a stable multiplexed-session anchor over it
 # (`protocol_surfaces.md` §Continuity), and resumable sessions whose tickets
@@ -53,7 +53,7 @@ aead = "on_wire_sequence"
 # |-----|--------------------|------|---------|--------------------------------|
 # | 1   | port               | u16  | 4443    | UDP port to bind.              |
 # | 2   | mode               | u8   | 1       | 0 = client, 1 = server.        |
-# | 3   | cert_file          | str  | —       | Certificate chain (leaf first, ≤1024 B): an absolute path read at runtime, or `${file:<path>}` embedded at build (not on Linux). |
+# | 3   | cert_file          | str  | —       | Certificate chain (leaf first, ≤1024 B): an absolute path read at runtime, or `${file:<path>}` embedded at build (not on a process host). |
 # | 4   | key_file           | str  | —       | P-256 / P-384 private key, as `cert_file`. |
 # | 5   | require_retry      | u8   | 0       | Server: demand a Retry token.  |
 # | 6   | enable_0rtt        | u8   | 0       | 0-RTT resumption + early data. |
@@ -63,7 +63,7 @@ aead = "on_wire_sequence"
 # | 15  | ecdh_bits_per_step | u16  | 256     | P-256 ladder chunk per step.   |
 # | 16  | ticket_rotate_s    | u32  | 3600    | Ticket-sealing key rotation.   |
 # | 17  | key_update_pkts    | u32  | 0       | RFC 9001 §6 key-update knob: initiate a 1-RTT key update after this many packets in the current phase (0 = never), once the handshake is confirmed and any prior update is acknowledged. Reservations are not reset on key update (§8.3). |
-# | 19  | trust              | str  | —       | Trust anchors (one certificate or a bundle): an absolute path read at runtime, or `${file:<path>}` embedded at build (not on Linux). |
+# | 19  | trust              | str  | —       | Trust anchors (one certificate or a bundle): an absolute path read at runtime, or `${file:<path>}` embedded at build (not on a process host). |
 # | 20  | authority          | str  | 127.0.0.1:4443 | Client-mode peer as `host[:port]`: a DNS name the datagram provider resolves, or a dotted-quad v4 literal; port defaults to 4443. The one address-bearing client parameter: where datagrams go, the SNI the ClientHello carries (a name only), the identity the peer's certificate must hold (dNSName for a name, iPAddress for a literal), and the key a session ticket resumes under. A v6 literal is refused at construction (the datagram surface is v4-only). |
 # | 26  | verify_hostname    | str  | —       | The peer's expected name, overriding `authority`: the SNI and the dNSName the leaf must hold (a proxy, or a pinned host reached by address). At most 64 bytes, else refused at construction. |
 # | 27  | alpn               | str  | —       | Comma-separated ALPN tokens (1..=24 printable bytes each, 64 in all, else refused at construction); set, the framed mux surface. |

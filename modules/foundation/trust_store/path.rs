@@ -193,14 +193,7 @@ fn parse_member(der: &[u8]) -> Option<Cert<'_>> {
 
 /// FNV-1a over a subject Name: the anchor table's sort key.
 fn subject_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 0x811C_9DC5;
-    let mut i = 0;
-    while i < name.len() {
-        h ^= u32::from(name[i]);
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    h
+    fluxor_abi::wire::fnv1a32(name)
 }
 
 /// One level of the path: what is left to try above its certificate.

@@ -6,14 +6,14 @@
 // gated to the runtime-store sector bounds inside the kernel.
 
 /// Raw flash erase: erase 4KB sector (restricted to runtime store bounds).
-/// handle=-1, arg=[offset:u32 LE] (4 bytes). Returns 0 or negative errno.
+/// handle=-1, arg=[offset:u32 LE] (4 bytes). Returns 0 or negative answer.
 pub use super::super::registry::flash::RAW_ERASE;
 /// Raw flash program: program 256B page (restricted to runtime store bounds).
-/// handle=-1, arg=[offset:u32 LE, data:256 bytes] (260 bytes). Returns 0 or negative errno.
+/// handle=-1, arg=[offset:u32 LE, data:256 bytes] (260 bytes). Returns 0 or negative answer.
 pub use super::super::registry::flash::RAW_PROGRAM;
 /// Flash sideband operation (internally acquires FLASH_XIP).
 /// handle=-1, arg in = `[op u8]` and the op's fields ([`sideband_op`]).
-/// Returns the op's result or EAGAIN.
+/// Returns the op's result or RETRY.
 pub use super::super::registry::flash::SIDEBAND;
 
 /// Flash sideband operation kinds.

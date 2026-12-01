@@ -12,16 +12,16 @@
 //! starts a decode of `key[offset..offset + length]` and answers the page's
 //! job handle, negative when it cannot start;
 //! `host_image_decode_recv(handle, buf, len)` copies decoded pixels,
-//! answering `> 0` bytes copied, `0` drained, `-1` still decoding, `-2`
-//! failed, `-3` no such job; `host_image_decode_close(handle)` releases a
-//! job (idempotent).
+//! answering `> 0` bytes copied, `0` drained, `RETRY` still decoding,
+//! `IO_FAILED` failed, `BAD_HANDLE` no such job; `host_image_decode_close(handle)`
+//! releases a job (idempotent).
 
 #![no_std]
 
 use core::ffi::c_void;
 
 use abi::contracts::image_decode as img;
-use abi::registry::errno;
+use abi::registry::answer;
 use fluxor_abi as abi;
 use fluxor_rt::*;
 
@@ -60,13 +60,13 @@ impl State {
     /// `DECODE`: start a job and answer its handle.
     fn decode(&mut self, arg: &[u8]) -> i32 {
         let Some(req) = img::decode::parse(arg) else {
-            return errno::EINVAL;
+            return answer::INVALID;
         };
         if req.format != img::format::RGB565 {
-            return errno::ENOTSUP;
+            return answer::WRONG_MODE;
         }
         let Some(slot) = self.jobs.iter().position(|h| *h < 0) else {
-            return errno::ENOMEM;
+            return answer::NO_MEMORY;
         };
         // SAFETY: the key is a live slice for the call; the page copies it
         // before returning.
@@ -81,7 +81,7 @@ impl State {
             )
         };
         if h < 0 {
-            return errno::ENODEV;
+            return answer::NO_DEVICE;
         }
         self.jobs[slot] = h;
         slot as i32
@@ -90,30 +90,30 @@ impl State {
     /// `RECV`: drain the job's pixels into `out`.
     fn recv(&mut self, handle: i32, out: &mut [u8]) -> i32 {
         let Some(slot) = self.job_of(handle) else {
-            return errno::EINVAL;
+            return answer::INVALID;
         };
         if out.is_empty() {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         // SAFETY: `out` is the call's data span, writable for its length;
         // the page writes at most `out.len()` bytes into it.
         let n = unsafe { host_image_decode_recv(self.jobs[slot], out.as_mut_ptr(), out.len()) };
-        match n {
-            n if n >= 0 => n,
-            -1 => errno::EAGAIN,
-            _ => errno::EIO,
+        if n >= 0 || n == answer::RETRY {
+            n
+        } else {
+            answer::IO_FAILED
         }
     }
 
     /// `CLOSE`: release the job.
     fn close(&mut self, handle: i32) -> i32 {
         let Some(slot) = self.job_of(handle) else {
-            return errno::EINVAL;
+            return answer::INVALID;
         };
         // SAFETY: a plain host call on the page's own job handle.
         unsafe { host_image_decode_close(self.jobs[slot]) };
         self.jobs[slot] = -1;
-        errno::OK
+        answer::OK
     }
 }
 
@@ -136,8 +136,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     _syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes.
     unsafe { core::ptr::write(state as *mut State, State { jobs: [-1; JOBS] }) };
@@ -167,7 +170,7 @@ pub unsafe extern "C" fn image_decode_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: the caller's contract.
     let s = unsafe { &mut *(state as *mut State) };
@@ -191,7 +194,7 @@ pub unsafe extern "C" fn image_decode_dispatch(
             s.recv(handle, out)
         }
         img::CLOSE => s.close(handle),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 

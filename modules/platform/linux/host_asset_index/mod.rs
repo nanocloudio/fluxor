@@ -33,7 +33,7 @@ const NONE: u8 = u8::MAX;
 struct State {
     syscalls: *const SyscallTable,
     out_chan: i32,
-    fd: i32,
+    file: i32,
     /// The asset a `SELECT` asked for, until a step opens it.
     selected: u8,
     /// The asset being streamed.
@@ -125,11 +125,11 @@ fn log(sys: &SyscallTable, level: u8, head: &[u8], idx: Option<u8>, t1: &[u8], t
 
 /// Close the asset being streamed, if any.
 fn close(s: &mut State, sys: &SyscallTable) {
-    if s.fd >= 0 {
+    if s.file >= 0 {
         // SAFETY: a handle this module opened; no spans.
         unsafe {
             (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -137,7 +137,7 @@ fn close(s: &mut State, sys: &SyscallTable) {
                 0,
             )
         };
-        s.fd = -1;
+        s.file = -1;
     }
     s.current = NONE;
 }
@@ -172,14 +172,14 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+        return abi::answer::INVALID;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes,
     // zeroed by the loader.
     let s = unsafe { &mut *(state as *mut State) };
     s.syscalls = syscalls as *const SyscallTable;
     s.out_chan = out_chan;
-    s.fd = -1;
+    s.file = -1;
     s.selected = NONE;
     s.current = NONE;
     if !params.is_null() && params_len > 0 {
@@ -188,7 +188,7 @@ pub unsafe extern "C" fn module_new(
     }
     if s.count == 0 {
         log(s.sys(), 1, b"[host_asset_index] no paths", None, b"", b"");
-        return -22;
+        return abi::answer::INVALID;
     }
     0
 }
@@ -225,7 +225,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let (a, n) = (usize::from(a), usize::from(n));
         // SAFETY: `n` bytes of `paths` from `a`; the provider reads them for
         // the call.
-        let fd = unsafe {
+        let file = unsafe {
             (sys.provider_call)(
                 -1,
                 FS_OPEN,
@@ -235,12 +235,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 0,
             )
         };
-        if fd == E_AGAIN {
+        if file == answer::RETRY {
             return StepReturn::Continue;
         }
         s.selected = NONE;
         let path = &s.paths[a..a + n];
-        if fd < 0 {
+        if file < 0 {
             log(
                 sys,
                 2,
@@ -260,7 +260,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             b" path=",
             path,
         );
-        s.fd = fd;
+        s.file = file;
         s.current = idx;
     }
 
@@ -270,7 +270,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: `CHUNK` writable bytes of `pending`.
     let n = unsafe {
         (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -278,7 +278,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             CHUNK,
         )
     };
-    if n == E_AGAIN {
+    if n == answer::RETRY {
         return StepReturn::Continue;
     }
     if n <= 0 {
@@ -302,7 +302,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
 /// `stream_select` on `stream`: `SELECT(idx)` makes asset `idx` the next
 /// one streamed, dropping whatever of the previous one was still to go.
-/// `EINVAL` for an index past the paths.
+/// `INVALID` for an index past the paths.
 ///
 /// # Safety
 /// Kernel provider-dispatch entry point: `state` is the instance block this
@@ -321,7 +321,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
 ) -> i32 {
     use abi::contracts::stream_select;
     if state.is_null() || arg.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     // SAFETY: the caller's contract.
     let (s, arg) = unsafe {
@@ -331,7 +331,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
         )
     };
     if op != stream_select::SELECT {
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     }
     match stream_select::select::parse(arg).and_then(|p| usize::try_from(p).ok()) {
         Some(idx) if idx < usize::from(s.count) => {
@@ -342,7 +342,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
             s.pending_pos = 0;
             0
         }
-        _ => E_INVAL,
+        _ => answer::INVALID,
     }
 }
 

@@ -31,6 +31,8 @@ channels = [{ output = "events", entry = "PointerEvents:bytes:16" }]
 args = ["path", "width", "height", "x_max", "y_max"]
 # Input is delayed by a slow consumer, never lost.
 overload = "block"
+# It reads the host's input devices.
+privileges = ["input"]
 
 [[ports]]
 name = "events"

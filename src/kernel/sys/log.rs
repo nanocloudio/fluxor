@@ -107,10 +107,22 @@ pub fn write(level: Level, target: &str, args: core::fmt::Arguments<'_>) {
 
 /// Emit `msg` as one record from `target`: the `LOG_WRITE` path, with no
 /// formatting of its own.
-pub fn write_str(level: Level, target: &str, msg: &str) {
-    if enabled(level) {
-        write(level, target, format_args!("{msg}"));
+///
+/// On the log ring the record is held to [`log_ring::try_push_record`]'s
+/// room rule, and the answer is how the ring took it; `None` when the record
+/// went nowhere that can say (a level below the filter, an installed sink).
+///
+/// [`log_ring::try_push_record`]: super::log_ring::try_push_record
+pub fn write_str(level: Level, target: &str, msg: &str) -> Option<super::ring::Pushed> {
+    if !enabled(level) {
+        return None;
     }
+    if SINK.load(Ordering::Acquire) == 0 {
+        let line = ring_line(format_args!("{msg}"));
+        return Some(super::log_ring::try_push_record(line.as_bytes()));
+    }
+    write(level, target, format_args!("{msg}"));
+    None
 }
 
 /// A record's text in a fixed buffer, truncated at its end.
@@ -166,6 +178,12 @@ impl<const N: usize> Line<N> {
 /// kernel log ring. Where several AArch64 cores log into the one ring, the
 /// text is prefixed `c<n> `, the core that emitted it.
 fn ring_sink(args: core::fmt::Arguments<'_>) {
+    super::log_ring::push_record(ring_line(args).as_bytes());
+}
+
+/// A record as the ring holds it: the text (after the core, where several
+/// AArch64 cores log), truncated, and `\r\n`.
+fn ring_line(args: core::fmt::Arguments<'_>) -> Line<256> {
     #[cfg(all(feature = "aarch64-metal", feature = "smp"))]
     let mut line = Line::<256>::format(
         format_args!("c{} {}", crate::arch::aarch64::cpu::current_core_id(), args),
@@ -174,7 +192,7 @@ fn ring_sink(args: core::fmt::Arguments<'_>) {
     #[cfg(not(all(feature = "aarch64-metal", feature = "smp")))]
     let mut line = Line::<256>::format(args, 2);
     line.push(b"\r\n");
-    super::log_ring::push_record(line.as_bytes());
+    line
 }
 
 /// Emit a record at a level chosen at run time.

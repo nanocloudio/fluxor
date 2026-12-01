@@ -39,14 +39,14 @@ expansion injects (see §Platform Stack Expansion).
 
 The same substitution property holds in other domains. A module that
 consumes `file.data` can be served by `fat32` over a local block device or
-by the host filesystem on Linux; a module that emits `AudioSample` can feed
+by the host filesystem on a process host; a module that emits `AudioSample` can feed
 an I2S sink or a host audio device. The channel abstraction makes the bytes
 identical either way; the capability vocabulary makes the substitution
 declarable and checkable.
 
 ## Manifest Declarations
 
-Source: `tools/src/manifest.rs`, `contracts/src/vocabulary.rs`.
+Source: `tools/src/manifest.rs`, `crates/fluxor-contracts/src/vocabulary.rs`.
 
 A module's `manifest.toml` declares its surfaces in these fields:
 
@@ -133,7 +133,7 @@ directions of the two ports it connects; a content-type name not in the
 registry fails manifest parsing with a did-you-mean hint.
 
 Content-type identifiers are `UpperCamelCase` and resolve to a positional
-wire byte (`contracts/src/lib.rs::CONTENT_TYPES`). Tooling writes the byte
+wire byte (`crates/fluxor-contracts/src/lib.rs::CONTENT_TYPES`). Tooling writes the byte
 index into the compiled manifest; the kernel routes by byte, never by name.
 The table is append-only: reordering or removing an entry is a wire-format
 break for every existing compiled config.
@@ -145,7 +145,7 @@ byte streams ride `OctetStream` on the wire.
 
 ### Content Type Registry
 
-Source: `contracts/src/lib.rs`.
+Source: `crates/fluxor-contracts/src/lib.rs`.
 
 | Byte | Content type | Carries |
 |-----:|--------------|---------|
@@ -207,7 +207,7 @@ inventing a project-local string.
 
 ### Rate classes
 
-Source: `contracts/src/lib.rs` (`RateClass`, `CONTENT_RATE_CLASS`).
+Source: `crates/fluxor-contracts/src/lib.rs` (`RateClass`, `CONTENT_RATE_CLASS`).
 
 Every content type carries a default rate class — `control`, `audio`,
 `video`, `bulk`, or `transaction` — describing the sustained-throughput
@@ -218,7 +218,7 @@ per-step consumption budget from the class.
 
 ## Capability Registry
 
-Source: `contracts/src/vocabulary.rs` (`CAPABILITY_NAMES`).
+Source: `crates/fluxor-contracts/src/vocabulary.rs` (`CAPABILITY_NAMES`).
 
 The registry accepted in a manifest's `capabilities = [...]` list has two
 kinds of name sharing one namespace: hardware-facing roles (the role a module plays)
@@ -268,7 +268,7 @@ Input and MIDI:
 | `input.remote` | Remote input source |
 | `input.text` | The surface a `TextEvents` port carries. It has no facts; one input takes one producer, since two would interleave their records |
 | `accessibility.tree` | The surface an `AccessibilityTree` port carries, declared on the port (`[ports.facts]`). Fact `max_nodes`: the largest tree the producer publishes must not exceed what the consumer holds. One input takes one producer: two trees would collide on node ids |
-| `midi.input` | MIDI input (Web MIDI on wasm, ALSA seq on Linux, USB-MIDI host on rp2350 / bcm2712) |
+| `midi.input` | MIDI input (Web MIDI on wasm, the host's MIDI sequencer on a process host, USB-MIDI host on rp2350 / bcm2712) |
 | `midi.output` | MIDI output |
 
 Transport surfaces:
@@ -335,7 +335,7 @@ Target-provided:
 | `time.wall` | Calendar time (seconds since the Unix epoch) the platform can vouch for, as `timer::TRUSTED_UNIX` reports it. Fact `source`: `rtc`, `network_sync` or `signed_authority` — the strongest class the HAL reports `TRUSTED` for |
 | `counter.cycles` | A cycle counter a granted module reads through the `counters` contract (`crates/fluxor-abi/src/contracts/counters.rs`). Fact `clock`: `core`, the calling core's own clock, or `system`, a fixed-rate timer |
 | `counter.icache` | Instruction-cache hit and access counts read through the same contract. Fact `scope`: whose fetches the counts cover, the calling `core`'s or the whole `node`'s |
-| `trust.system` | Whether a graph on this target can have a certificate chain verified against the host's public root store — the `trust` contract (class `0x0014`), served by the `trust_store` module the composer adds. Carries no facts: a verifier either answers or it does not. True of the TARGET, not of the machine — a linux host whose root bundle is missing still answers, by refusing every chain |
+| `trust.system` | Whether a graph on this target can have a certificate chain verified against the host's public root store — the `trust` contract (class `0x0014`), served by the `trust_store` module the composer adds. Carries no facts: a verifier either answers or it does not. True of the TARGET, not of the machine — a process host whose root bundle is missing still answers, by refusing every chain |
 
 Replication and streaming:
 
@@ -360,7 +360,7 @@ rides. Profile differences between providers are capability FACTS, never
 name forks — `stream.publish` with `broadcast = "fanout"` is Kafka's genuine
 multi-partition ack, and with `broadcast = "degenerate"` is MQTT's single
 ordering unit. The admitted facts and their values are
-`CAPABILITY_FACTS` in `contracts/src/vocabulary.rs`; unknown names and
+`CAPABILITY_FACTS` in `crates/fluxor-contracts/src/vocabulary.rs`; unknown names and
 unadmitted values are rejected at manifest parse.
 
 A fact whose value depends on the module ABI takes the same per-target
@@ -422,7 +422,7 @@ alongside `audio.sample`.
 
 ### Target-Provided Capabilities
 
-Source: `contracts/src/vocabulary.rs` (`TARGET_CAPABILITIES`),
+Source: `crates/fluxor-contracts/src/vocabulary.rs` (`TARGET_CAPABILITIES`),
 `tools/src/target_facts.rs`.
 
 A few capabilities are properties of the platform rather than of any
@@ -467,8 +467,8 @@ when = { mode = "profile" }
 fact = { clock = "core" }
 ```
 
-Which targets provide `time.wall` follows the HAL: a hosted Linux runtime
-queries `adjtimex(2)` and reports `network_sync`; bcm2712, uefi and
+Which targets provide `time.wall` follows the HAL: a process host's runtime
+asks the host whether its clock is synchronised and reports `network_sync`; bcm2712, uefi and
 rp2350, which have no RTC, report `network_sync` once an in-graph time
 client (the `sntp` foundation module) anchors their clock through
 `timer::DISCIPLINE`, and stop reporting it an hour after the last anchor;
@@ -505,7 +505,7 @@ two profiles and they are not interchangeable:
   honour a bound claim.
 - `measured_envelope` — the numbers are observed maxima under a stated
   workload on a stated host, with a safety factor over the observation. A
-  percentile, not a guarantee. Linux and wasm publish this profile only:
+  percentile, not a guarantee. The process host and wasm publish this profile only:
   a hosted runtime's latency tail belongs to the host scheduler.
 
 The manifest parser checks that both facts are present and positive, that
@@ -538,7 +538,7 @@ number.
 
 ## Provider Contracts and Surfaces
 
-Source: `crates/fluxor-abi/registry/registry.toml`, `contracts/src/vocabulary.rs`, `tools/src/config/generate.rs`,
+Source: `crates/fluxor-abi/registry/registry.toml`, `crates/fluxor-contracts/src/vocabulary.rs`, `tools/src/config/generate.rs`,
 `tools/src/config/validate.rs`.
 
 The ABI registry's contracts marked `manifest = true` name the privileged
@@ -549,7 +549,7 @@ service providers, in `provides`:
 channel  timer  stream_select  event  key_vault  gpio  spi  i2c  pio
 uart  adc  pwm  fs  storage.namespace  storage.object  trust  net_policy
 net_route  workload  host_mount  usb_host  pcie_device
-platform_nic_ring  platform_dma  platform_dma_fd  metal_device
+platform_nic_ring  platform_dma  platform_dma_handle  metal_device
 storage.custody  storage.block  net_tx_drain  image_decode  key_custody
 ```
 
@@ -597,7 +597,7 @@ storage.block       — raw block I/O. Drivers (sd, nvme, flash_rp)
                       provide; filesystems consume.
 file.data           — byte-stream file access (open, read, seek, stat,
                       write, fsync). fat32 and the mount router provide;
-                      the Linux host serves it as a platform provider.
+                      a process host serves it as a platform provider.
 storage.namespace   — name-keyed directory surface (lookup, stat, list,
                       rename, delete, bind, subscribe). The hosts serve
                       it as platform providers; fs_object provides it
@@ -660,7 +660,7 @@ as graph structure:
   `session.reservation`, `security.key_wrap`, `fence.enforceable`, and
   `durable.rpo_zero`. A stream or mux anchor is admitted only on a target
   where Fluxor owns the transport (`TargetFacts::owns_transport`: the
-  bare-metal silicons, never `linux` or `wasm`). The fence is checked in
+  bare-metal silicons, never a process host or `wasm`). The fence is checked in
   two halves: the ip module's `fence.enforceable` must reach
   `cutoff = "wire"` on the target (`TargetFacts::nic_tx_drain`), and an
   out-of-band `fence.enforceable` provider must declare
@@ -739,7 +739,7 @@ by platform stack expansion, and application wiring is explicit.
   modules and wiring before the kernel sees the graph; injected modules
   are indistinguishable from user-declared ones at runtime.
 
-`contracts/vocabulary_map.toml`, generated from `RENAME_MAP` in
-`contracts/src/vocabulary.rs`, maps every non-canonical spelling of a
+`crates/fluxor-contracts/vocabulary_map.toml`, generated from `RENAME_MAP` in
+`crates/fluxor-contracts/src/vocabulary.rs`, maps every non-canonical spelling of a
 vocabulary name to its one canonical spelling; projects that build against
 this vocabulary read that file rather than copying constant lists.

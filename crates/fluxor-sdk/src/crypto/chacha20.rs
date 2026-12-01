@@ -247,9 +247,8 @@ pub unsafe fn xor_64_neon(keystream: *const u8, data: *mut u8) {
 
 /// ChaCha20 encrypt/decrypt (XOR keystream). On aarch64 both halves
 /// — keystream generation and XOR-into-buffer — run vectorised; on
-/// other targets the scalar path is used. The KAT suite in
-/// `tests/harness/tests/tls_*` exercises both paths to guarantee
-/// byte-equivalence with the spec.
+/// other targets the scalar path is used. Both paths produce the RFC 8439
+/// keystream byte for byte.
 pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     let mut ctr = counter;
     let mut offset = 0;

@@ -18,7 +18,7 @@ overload = "block"
 # It administers links, addresses, routes and the node's packet filter, sends
 # link-layer frames of its own (the forwarding probe, a held address's
 # announcement) and binds the host ports its graph's sockets ask for, those
-# below 1024 included. It enters no namespace itself: the runtime hands it a
+# below 1024 included. It enters no namespace itself: the workload provider hands it a
 # handle into each owner's network.
 privileges = ["network_admin", "raw_frames", "low_ports"]
 

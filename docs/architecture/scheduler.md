@@ -20,7 +20,7 @@ else the graph's `default_trust_class`, else `platform`): an interrupt-mode
 module runs privileged. Such a module holds none of the grants whose calls
 run on the primary core (`flash`, the `reconfigure` contract and its
 `reconfigure.*` grants, `key_vault`): from an interrupt handler they answer
-`ENOTSUP`, so the build refuses the module there, naming the grant.
+`WRONG_MODE`, so the build refuses the module there, naming the grant.
 
 | Mode (domain `exec:`, wire byte) | Family | Execution context | Cycle budget | Budget enforcement | Allowed syscalls | Use cases |
 |------|--------|-------------------|--------------|--------------------|------------------|-----------|
@@ -56,7 +56,7 @@ One pass engine steps every cooperative domain on every target:
 `pass::run(domain, kind)` runs either a tick pass (`PassKind::Tick`) or a
 wake pass over latched wake bits (`PassKind::Wake(&mask)`), and returns
 `PassResult { result, deadline_us, burst }`. A loop that passes over every
-domain of its core (RP core 0, Linux, WASM) runs them in index order through
+domain of its core (RP core 0, the process host, WASM) runs them in index order through
 `pass::tick_all()` and `pass::wake_all()`; a domain loop with one domain
 (bcm2712, uefi, RP2350 core 1) calls `pass::run` for it and takes only its
 own wakes (`pass::take_domain_wakes`).
@@ -124,7 +124,7 @@ same alarm on RP and by a lower-EL interrupt on BCM2712 (see
 |--------|-----------------|------------------|
 | RP2350, RP2040 | One-shot hardware alarm (TIMER1 alarm 0, TIMER alarm 3) whose ISR sets a per-core timeout flag | At the deadline, while the step is still running |
 | BCM2712 (AArch64) | Advisory elapsed-time comparison against `CNTPCT_EL0`, evaluated in the post-step check | After the step returns |
-| Linux host | None; the guard entry points are no-ops | Never observed |
+| Process host | None; the guard entry points are no-ops | Never observed |
 | WASM host | None; the guard entry points are no-ops | Never observed |
 
 On the RP family the alarm ISR records the overrun and disables the
@@ -161,8 +161,8 @@ downstream fault to an upstream one (`caused_by`), and the drain ceiling
 (`MAX_DRAIN_MS`) on a reconfigure.
 
 The practical consequence for timing claims: a deadline that produces
-a prompt fault record on RP silicon is inert on the Linux and WASM
-hosts, where the guard never fires. Deadline behaviour observed on a
+a prompt fault record on RP silicon is inert on the process host and
+WASM, where the guard never fires. Deadline behaviour observed on a
 host does not carry over to the embedded targets, and on no target
 does the deadline bound the duration of a single step.
 
@@ -201,11 +201,11 @@ All fields are little-endian. A deadline of `0` is the node's default
 (`DEFAULT_STEP_DEADLINE_US`), a burst of `0` is `step_deadline_us ×
 BURST_MULTIPLIER`, and the policy byte is `FaultPolicy`'s (0 skip,
 1 restart, 2 tolerate). A policy byte outside that set fails the decode
-with `EINVAL`. `fault_policy: restart_graph` names no policy, and the build
+with `INVALID`. `fault_policy: restart_graph` names no policy, and the build
 refuses it: a module's fault is its own.
 
 The kernel admits a workload's budgets against its own node policy before
-it allocates anything, and refuses the whole add with `ERANGE` rather than
+it allocates anything, and refuses the whole add with `SHORT_BUFFER` rather than
 clamping, as the build refuses an over-ceiling node graph:
 
 - `fault_policy` must be `skip`, the one policy whose effect stays on the
@@ -232,7 +232,7 @@ the same domain ticks will admit.
 
 The node graph's builder adds tags to a module's params TLV that grant the
 module something of the node's. A module in a workload belongs to its
-workload's owner, not the node owner, so the add refuses its params with `EACCES`, before anything is allocated, if the
+workload's owner, not the node owner, so the add refuses its params with `DENIED`, before anything is allocated, if the
 TLV carries any of these node tags (`scheduler::is_node_param_tag`):
 
 | Tag | Setting | Why a workload cannot set it |
@@ -268,7 +268,7 @@ packed params bytes with the same walk the kernel uses.
 A workload's edges reach the node's modules only over ends made for it: a
 `Net(key)` lane to the node's network provider, a `Caller(key)` lane to the
 module that placed the workload, or a `Tap` of a running module's output.
-An `Existing` end naming a module of the node's graph is refused `EACCES`
+An `Existing` end naming a module of the node's graph is refused `DENIED`
 before anything is allocated: such an edge would rebuild that module's port
 table from the edge list, so a workload could write into a node module's
 input (ip's `addr_ctl` or `net_in`) or take one of its ports away. Every
@@ -277,14 +277,14 @@ A graph placed with the node's authority may name the node's modules.
 
 Every ring a workload's add opens, lane rings included, is charged to its
 owner's `buffer_cap` (the CREATE's memory limit clamps it, as it clamps
-`state_cap`). An add whose rings do not fit is refused `ENOSPC` with
+`state_cap`). An add whose rings do not fit is refused `NO_SPACE` with
 nothing left behind. A ring's charge goes back when the ring closes, with
 whichever owner's teardown closes it.
 
 An owner's lanes are its one graph's `Net` keys, declared and fixed at
 CREATE. The network provider holds a stated number of lanes for every
 workload together; a CREATE whose lanes it cannot all take is refused
-`EBUSY` and rolled back whole. Sharing that capacity among workloads is the
+`BUSY` and rolled back whole. Sharing that capacity among workloads is the
 node agent's capacity planning, not an admission rule.
 
 ### A workload's environment
@@ -333,13 +333,13 @@ names the workload's own, explicitly.
 The graph backend copies the subgraph into its own memory through
 `bind_env` before anything is staged, writing each record out as the
 param's entries: an integer (decimal, `0x` hex, `true`/`false`) in its
-width, out of range `EINVAL`; a `str` as one entry (more than 255 bytes is
-`EINVAL`); a `str_chunked` as 255-byte chunks; an empty string as no entry.
+width, out of range `INVALID`; a `str` as one entry (more than 255 bytes is
+`INVALID`); a `str_chunked` as 255-byte chunks; an empty string as no entry.
 A name no entry gives takes the default, leaves an optional param out, and
-refuses the `CREATE` with `EINVAL` when it is required. A subgraph the
+refuses the `CREATE` with `INVALID` when it is required. A subgraph the
 values make too large (a module's params past 64 KiB, the subgraph past
-the graph source's 64 KiB) is `E2BIG`. Every other add refuses params that
-still carry a record (`EINVAL`), so a module never sees one. The spec
+the graph source's 64 KiB) is `TOO_BIG`. Every other add refuses params that
+still carry a record (`INVALID`), so a module never sees one. The spec
 digest a staged `CREATE` is continued by covers the options, so every
 continuation carries the same environment.
 
@@ -368,7 +368,7 @@ served from that volume (see
 Nothing in a volume is charged to the owner; the owner's release leaves its
 directory as it was. The graph backend does not list the entry in
 `OPTIONS`, and a required entry it does not list fails the `CREATE` with
-`ENOSYS`, so an orchestrator marks every volume required.
+`UNKNOWN_OP`, so an orchestrator marks every volume required.
 
 ### A workload's own vault
 
@@ -390,7 +390,7 @@ After `CREATE` and before `START` the agent takes the lane
 the module that staged the add writes that end. The vault takes the first
 32-byte frame, derives its record key from it and zeroes it; a later frame
 is drained with no effect and a frame of another length is refused, and
-every labelled op answers `EAGAIN` until the key has arrived. A workload
+every labelled op answers `RETRY` until the key has arrived. A workload
 add with two edges into one input port is refused, so no edge of the
 workload's own takes `seal_in` ahead of the lane, and a channel's buffer is
 zeroed when it is closed. The keys follow the storage and that key, not the
@@ -440,7 +440,7 @@ A graph declares at most `MAX_DOMAINS` (4) domains, indexed 0..3 in
 declaration order. A domain runs on the core its target maps its index to
 (`[smp] domain_cores` in the target's TOML): on bcm2712 and uefi domain d
 runs on core d; on RP2350 domain 1 runs on core 1 and domains 0, 2 and 3 on
-core 0; on RP2040, Linux and wasm every domain runs on the one thread, in
+core 0; on RP2040, the process host and wasm every domain runs on the one thread, in
 index order. The core follows from the index and is never declared: a domain entry takes `name`, `exec`, its
 cadence and its adaptive settings, and the builder refuses `cores:`,
 `tier:` and `exec_mode:` on one.
@@ -533,9 +533,9 @@ Source: `src/kernel/module/syscalls.rs`,
    or `irq`; its dispatcher handles it instead). Pre-pass modules are
    partitioned into the domain's pre-pass order at graph-prepare time
    and run from the pre-pass, not from `domain_exec_order`.
-3. **Runtime EACCES gate.** `deny_interrupt_mode_syscall` rejects every
+3. **Runtime DENIED gate.** `deny_interrupt_mode_syscall` rejects every
    cooperative-only syscall from interrupt-mode modules
-   (`module_is_interrupt_mode`) with `errno::EACCES`, emitting
+   (`module_is_interrupt_mode`) with `answer::DENIED`, emitting
    `MON_PERM_DENIED domain=N mod=M op=<syscall>`. The deny surface:
    - **Channels:** `channel_open`, `channel_read`, `channel_write`,
      `channel_peek`, `channel_discard`, `channel_poll`.
@@ -543,7 +543,7 @@ Source: `src/kernel/module/syscalls.rs`,
      `provider_query`, `provider_close`, with
      the bridge ops exempted as described above. The gate
      fires at the syscall wrapper (before permission/contract
-     checks) so the EACCES path is reached before any other
+     checks) so the DENIED path is reached before any other
      diagnostic.
    - **Heap:** `heap_alloc`, `heap_free`, `heap_realloc`. Gated at
      the wrapper so kernel-internal heap callers (which never set
@@ -564,7 +564,7 @@ Source: `src/kernel/exec/interrupt.rs`, `src/kernel/exec/timer.rs`,
 gate, the fault latches, the bridge slots and the per-slot metrics
 (`InterruptMetrics`, read through the `monitor` op `INTERRUPT_METRICS`,
 whose argument byte 0 is the `ExecMode` byte, 2 for `timer` or 3 for
-`irq`, and byte 1 the slot; any other mode is `EINVAL`). `timer.rs`
+`irq`, and byte 1 the slot; any other mode is `INVALID`). `timer.rs`
 holds the `timer` slots (up to `MAX_TIMER_MODULES`), `irq.rs` the `irq`
 slots (up to `MAX_IRQ_MODULES`).
 

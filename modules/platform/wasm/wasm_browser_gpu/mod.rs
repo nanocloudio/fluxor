@@ -110,10 +110,6 @@
 //! `host_gpu_raster_*` functions below, on the page's one shared WebGPU
 //! device. Every pointer they take is read during the call.
 
-#![allow(
-    clippy::doc_overindented_list_items,
-    reason = "the command-stream reference above uses intentional field-alignment indentation"
-)]
 #![no_std]
 
 use core::ffi::c_void;
@@ -144,21 +140,12 @@ const GPU_INIT_READY: i32 = 0;
 const GPU_INIT_PENDING: i32 = 1;
 const GPU_INIT_NOT_STARTED: i32 = 2;
 
-// resize / get_size are part of the host surface the JS driver implements; this
-// module does not call them.
-#[allow(
-    dead_code,
-    reason = "resize/get_size are part of the host surface this module does not drive"
-)]
 extern "C" {
     /// Initialize the GPU backend. Returns 0=ready, 1=pending, <0=error
     fn host_gpu_raster_init() -> i32;
 
     /// Poll init status
     fn host_gpu_raster_poll_init() -> i32;
-
-    /// Resize the output surface
-    fn host_gpu_raster_resize(width: u32, height: u32) -> i32;
 
     /// Create/replace render pipeline `id` from an app-supplied descriptor
     /// (see module docs for the wire layout). Returns 0 or <0 on error.
@@ -209,9 +196,6 @@ extern "C" {
 
     /// End frame and present
     fn host_gpu_raster_end_frame() -> i32;
-
-    /// Get surface size
-    fn host_gpu_raster_get_size(out_ptr: *mut u32) -> i32;
 }
 
 #[repr(C)]
@@ -302,8 +286,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -328,7 +315,7 @@ pub unsafe extern "C" fn module_new(
         }
         s.cmd_buf = ((*s.syscalls).heap_alloc)(CMD_BUF_SIZE);
         if s.cmd_buf.is_null() {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
         s.cmd_cap = CMD_BUF_SIZE;
     }
@@ -502,10 +489,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     if !st.skip_frame {
                         let rc = host_gpu_raster_begin_pass(render_target, r, g, b, flags);
-                        // -2 = vsync gate on the frame opener → skip the whole
-                        // frame. Any other error (e.g. unknown target) is left
+                        // RETRY = vsync gate on the frame opener → skip the
+                        // whole frame. Any other error (e.g. unknown target) is left
                         // for FRAME_END to still submit/clean the encoder.
-                        if rc == -2 {
+                        if rc == abi::answer::RETRY {
                             st.skip_frame = true;
                             continue;
                         }
@@ -674,8 +661,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     let mut dbg = *b"[gpu] BAD op=00 at 00000";
                     let hi = (cmd >> 4) & 0xF;
                     let lo = cmd & 0xF;
-                    dbg[14] = if hi < 10 { b'0' + hi } else { b'a' + hi - 10 };
-                    dbg[15] = if lo < 10 { b'0' + lo } else { b'a' + lo - 10 };
+                    dbg[14] = hex::digit(hi);
+                    dbg[15] = hex::digit(lo);
                     let off = st.cmd_offset - 1;
                     for i in 0..5 {
                         dbg[23 - i] = b'0' + ((off / 10u32.pow(i as u32)) % 10) as u8;

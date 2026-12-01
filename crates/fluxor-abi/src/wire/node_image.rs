@@ -4,7 +4,7 @@
 // the module table (with the graph's program section after it) and the static
 // config. The same header opens an RP flash A/B slot, an image staged in RAM
 // for OTA, the payload a combined firmware image carries after the kernel
-// (RP, bcm2712, uefi) and the graph file a Linux runtime is given. The tools
+// (RP, bcm2712, uefi) and the graph file a process host's runtime is given. The tools
 // write it (`fluxor build`), the kernel admits it, and `graph_slot` and
 // `ota_ingest` read it, all through this codec.
 //

@@ -65,11 +65,11 @@ stay claimed until the completion lands.
 | Stream read (`ReadLba0`, then `READ_STREAM`) | `0x0005` | one at a time |
 | Channel writes | `0x0100 + (queue << CID_SLOT_BITS) + slot` | ring slot, freed in order |
 | v1 request | `0x0500 + slot` (16 slots) | slot freed when its completion is reaped (or abandoned and then landed) |
-| v1 preflush Flush | `0x0510 + slot` (4 slots) | rotating allocation; a slot is free only after its completion; `EAGAIN` when all are outstanding |
+| v1 preflush Flush | `0x0510 + slot` (4 slots) | rotating allocation; a slot is free only after its completion; `RETRY` when all are outstanding |
 
 `SUBMIT` never waits on a preflush. It puts the Flush on the queue under a
 preflush CID of its own, parks the request in its slot, and returns; the CQE
-loop that retires the Flush issues the request, or completes it `EIO` when
+loop that retires the Flush issues the request, or completes it `IO_FAILED` when
 the Flush failed. Only `EXEC` waits, for the Flush and the request together,
 within its budget; an `EXEC` that gives up on a request still parked frees
 the slot (nothing of it reached the controller) and leaves the Flush to free

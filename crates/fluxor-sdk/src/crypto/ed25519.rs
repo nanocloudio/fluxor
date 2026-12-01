@@ -2,19 +2,8 @@
 // X25519 (RFC 7748) key agreement over the same field.
 // Pure Rust, no_std, no heap
 //
-// REQUIRED INCLUDE SET — this file is written for the flat `include!()`
-// consumption pattern (see crates/fluxor-sdk/src/lib.rs `sdk_flat`) and
-// references items defined in sibling SDK files by bare name. A consumer
-// that `include!()`s or `#[path]`-mounts ed25519.rs MUST also mount:
-//
-//   - sha384.rs — `Sha512` / `sha512` (the SHA-512 core lives there,
-//     sharing `compress512`/`K512` with SHA-384)
-//   - p256.rs  — `pic_u64`/`pic_u256` PIC constant loaders, the `U256`
-//     type + `ZERO` const and limb helpers (`u256_add`, `u256_sub`,
-//     `u256_gte`, `u256_mul_wide`), `ct_eq_u64`, and the
-//     `zeroize`/`zeroize_u256` volatile-write helpers
-//
-// (aes_gcm.rs documents the same dependency on p256.rs for `zeroize`.)
+// It takes the SHA-512 core from `sha384` and the 256-bit limb helpers and
+// volatile zeroisation from `p256`.
 //
 // Curve: twisted Edwards -x² + y² = 1 + d·x²y² over p = 2^255 - 19,
 // d = -121665/121666. Field arithmetic uses 5 × 51-bit limbs (u64 limbs,
@@ -47,16 +36,13 @@
 // the trivial-forgery corner (A = identity accepts every message).
 // Intermediate secrets (seed hash, clamped scalar, prefix, nonce) are
 // zeroised via the volatile-write helpers before returning.
-//
-// Curve constants are loaded via `pic_u64` (u32 immediates assembled on
-// the stack) for the same PIC-aarch64 reason documented in p256.rs.
 
 /// Field element mod p = 2^255 - 19, radix 2^51: value = Σ limb[i]·2^(51·i).
 /// Invariant maintained between operations: every limb < 2^52 (each op
 /// ends with a carry pass; `fe_mul` inputs tolerate limbs < 2^54).
 use crate::crypto::p256::{
-    ct_eq_u64, ct_select_u256, pic_u256, pic_u64, u256_add, u256_gte, u256_mul_wide, u256_sub,
-    zeroize, zeroize_u256, U256, ZERO,
+    ct_eq_u64, ct_select_u256, u256_add, u256_gte, u256_mul_wide, u256_sub, zeroize, zeroize_u256,
+    U256, ZERO,
 };
 use crate::crypto::sha384::{sha512, Sha512};
 
@@ -70,11 +56,11 @@ pub const MASK51: u64 = (1u64 << 51) - 1;
 #[inline(never)]
 pub fn ed_load_d2() -> Fe {
     [
-        pic_u64(0x26B2F159, 0x00069B94),
-        pic_u64(0x762ADD7A, 0x00035050),
-        pic_u64(0xC0038052, 0x0003CF44),
-        pic_u64(0xC7407977, 0x0006738C),
-        pic_u64(0x9DC56DFF, 0x0002406D),
+        0x00069B94_26B2F159,
+        0x00035050_762ADD7A,
+        0x0003CF44_C0038052,
+        0x0006738C_C7407977,
+        0x0002406D_9DC56DFF,
     ]
 }
 
@@ -82,11 +68,11 @@ pub fn ed_load_d2() -> Fe {
 #[inline(never)]
 pub fn ed_load_d() -> Fe {
     [
-        pic_u64(0x135978A3, 0x00034DCA),
-        pic_u64(0x3B156EBD, 0x0001A828),
-        pic_u64(0x6001C029, 0x0005E7A2),
-        pic_u64(0x63A03CBB, 0x000739C6),
-        pic_u64(0xCEE2B6FF, 0x00052036),
+        0x00034DCA_135978A3,
+        0x0001A828_3B156EBD,
+        0x0005E7A2_6001C029,
+        0x000739C6_63A03CBB,
+        0x00052036_CEE2B6FF,
     ]
 }
 
@@ -94,11 +80,11 @@ pub fn ed_load_d() -> Fe {
 #[inline(never)]
 pub fn ed_load_sqrtm1() -> Fe {
     [
-        pic_u64(0x4A0EA0B0, 0x00061B27),
-        pic_u64(0xFC8F189D, 0x0000D5A5),
-        pic_u64(0x9CBD0C60, 0x0007EF5E),
-        pic_u64(0xA6804C9E, 0x00078595),
-        pic_u64(0x4804FC1D, 0x0002B832),
+        0x00061B27_4A0EA0B0,
+        0x0000D5A5_FC8F189D,
+        0x0007EF5E_9CBD0C60,
+        0x00078595_A6804C9E,
+        0x0002B832_4804FC1D,
     ]
 }
 
@@ -106,11 +92,11 @@ pub fn ed_load_sqrtm1() -> Fe {
 #[inline(never)]
 pub fn ed_load_bx() -> Fe {
     [
-        pic_u64(0x8F25D51A, 0x00062D60),
-        pic_u64(0xB4F6592A, 0x000412A4),
-        pic_u64(0x71A4B31D, 0x00075B71),
-        pic_u64(0x527118FE, 0x0001FF60),
-        pic_u64(0x6D3CD6E5, 0x00021693),
+        0x00062D60_8F25D51A,
+        0x000412A4_B4F6592A,
+        0x00075B71_71A4B31D,
+        0x0001FF60_527118FE,
+        0x00021693_6D3CD6E5,
     ]
 }
 
@@ -118,11 +104,11 @@ pub fn ed_load_bx() -> Fe {
 #[inline(never)]
 pub fn ed_load_by() -> Fe {
     [
-        pic_u64(0x66666658, 0x00066666),
-        pic_u64(0xCCCCCCCC, 0x0004CCCC),
-        pic_u64(0x99999999, 0x00019999),
-        pic_u64(0x33333333, 0x00033333),
-        pic_u64(0x66666666, 0x00066666),
+        0x00066666_66666658,
+        0x0004CCCC_CCCCCCCC,
+        0x00019999_99999999,
+        0x00033333_33333333,
+        0x00066666_66666666,
     ]
 }
 
@@ -130,29 +116,35 @@ pub fn ed_load_by() -> Fe {
 /// as a `U256` (p256.rs limb layout: little-endian u64 limbs).
 #[inline(never)]
 pub fn ed_load_l() -> U256 {
-    pic_u256(
-        0x5CF5D3ED, 0x5812631A, 0xA2F79CD6, 0x14DEF9DE, 0x00000000, 0x00000000, 0x00000000,
-        0x10000000,
-    )
+    [
+        0x5812631A_5CF5D3ED,
+        0x14DEF9DE_A2F79CD6,
+        0x00000000_00000000,
+        0x10000000_00000000,
+    ]
 }
 
 /// Load p = 2^255 - 19 as a `U256` (canonical-encoding check in decode).
 #[inline(never)]
 pub fn ed_load_p() -> U256 {
-    pic_u256(
-        0xFFFFFFED, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
-        0x7FFFFFFF,
-    )
+    [
+        0xFFFFFFFF_FFFFFFED,
+        0xFFFFFFFF_FFFFFFFF,
+        0xFFFFFFFF_FFFFFFFF,
+        0x7FFFFFFF_FFFFFFFF,
+    ]
 }
 
 /// Load (p - 5) / 8 = 2^252 - 3 as exponent limbs for the decompression
 /// square-root candidate x = u·v³·(u·v⁷)^((p-5)/8).
 #[inline(never)]
 pub fn ed_load_p58() -> U256 {
-    pic_u256(
-        0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
-        0x0FFFFFFF,
-    )
+    [
+        0xFFFFFFFF_FFFFFFFD,
+        0xFFFFFFFF_FFFFFFFF,
+        0xFFFFFFFF_FFFFFFFF,
+        0x0FFFFFFF_FFFFFFFF,
+    ]
 }
 
 // ============================================================================

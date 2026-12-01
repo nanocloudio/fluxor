@@ -4,7 +4,6 @@
 
 use crate::kernel::sys::hal::{Boot, Console, HalOps, Irq, Mem, Seal, Time};
 use crate::platform::linux::param_store;
-use crate::platform::linux::providers::linux_fs_dispatch;
 use crate::platform::linux::workload::linux_workload_dispatch;
 use std::sync::OnceLock;
 use std::thread;
@@ -93,25 +92,29 @@ fn linux_seal_provenance() -> crate::kernel::sys::seal_provenance::SealProvenanc
     }
 }
 
+/// The sealing key, taken from the environment once ([`take_seal_key`]).
+static SEAL_KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+
+/// The environment variable the sealing key comes in.
+pub(super) const SEAL_KEY_ENV: &str = "FLUXOR_SEAL_KEY";
+
+/// Take the sealing key from `FLUXOR_SEAL_KEY` (64 hex characters) and
+/// hold it for the run, before the runtime gives up its privilege and
+/// clears its environment (`service::drop_privilege`). The first call wins.
+pub(super) fn take_seal_key() {
+    let _ = SEAL_KEY.set(
+        std::env::var(SEAL_KEY_ENV)
+            .ok()
+            .and_then(|text| crate::abi::wire::hex::decode_fixed::<32>(text.as_bytes())),
+    );
+}
+
 /// The sealing key, or `None` when this deployment configured none.
-///
-/// From `FLUXOR_SEAL_KEY` (64 hex characters). Absent rather than
-/// defaulted: a built-in constant would make every fluxor install share one
-/// sealing key, which is indistinguishable from not sealing while looking
-/// like it seals.
+/// Absent rather than defaulted: a built-in constant would make every
+/// fluxor install share one sealing key, which is indistinguishable from
+/// not sealing while looking like it seals.
 fn linux_seal_key() -> Option<[u8; 32]> {
-    let hex = std::env::var("FLUXOR_SEAL_KEY").ok()?;
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut key = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
-        let hi = (pair[0] as char).to_digit(16)?;
-        let lo = (pair[1] as char).to_digit(16)?;
-        key[i] = ((hi << 4) | lo) as u8;
-    }
-    Some(key)
+    *SEAL_KEY.get_or_init(|| None)
 }
 
 pub(super) fn linux_now_micros() -> u64 {
@@ -193,17 +196,13 @@ fn linux_handle_slots() -> usize {
     crate::platform::linux::providers::handle_slots()
 }
 
-#[allow(
-    clippy::print_stderr,
-    reason = "a runtime that cannot lock its state directory says so on stderr and exits"
-)]
 fn linux_init_providers() {
     // `--state-dir` first: this instance's own state directory, locked
     // for the runtime's life. One another live runtime holds stops the
     // runtime here, before it touches anything host-global. (The instance
     // tag and the host registry are the network provider's.)
     if let Err(e) = crate::platform::linux::state_dir::lock_state_dir() {
-        eprintln!("error: {e}");
+        crate::error!("{e}");
         std::process::exit(1);
     }
     // The host filesystem, for the node alone: a workload reaches node
@@ -213,27 +212,29 @@ fn linux_init_providers() {
     // fence through `provider_query(handle, query_key::LAST_FENCE, …)`.
     use crate::kernel::module::provider;
     use crate::kernel::module::provider::contract as dev_class;
-    provider::register_node_only(dev_class::FS, linux_fs_dispatch);
+    // Beneath the mount root and the volume roots it refuses: those files
+    // are the volume provider's (`volume_paths`).
+    provider::register_node_only(
+        dev_class::FS,
+        crate::platform::linux::volume_paths::node_fs_dispatch,
+    );
     provider::register_platform_handle_slots(linux_handle_slots);
-    // Platform-neutral isolated-workload surface: parses the spec header, binds
-    // to a plan-allocated owner + lease, enforces the options envelope
-    // fail-closed, and delegates to the owner-bound host-process backend.
-    // Host-linux; gated by the `workload.create` and `host_process.exec` grants.
+    // The isolated-workload surface's platform default: the kernel's graph
+    // backend, as on every target. Workloads as host processes are the
+    // workload provider's (`linux_workload`, a host provider of the graph),
+    // bound by the name `host`. Gated by the `workload.create` grant.
     provider::register(dev_class::WORKLOAD, linux_workload_dispatch);
-    // What an owner holds of the host (network endpoints, host processes,
-    // terminals) goes with the owner: the workload provider hears every
+    // What an owner holds of the host through this library's providers
+    // (files, node commands) goes with the owner: this provider hears every
     // release.
     provider::observe_owner_release(dev_class::WORKLOAD);
+    // The commands the node runs itself, confined (`host_process.exec`).
     provider::register(
         dev_class::HOST_PROCESS,
         crate::platform::linux::workload::host_process_dispatch,
     );
-    // Host mounts of block devices under the operator's mount root. Gated by
-    // the `host_mount.mount` grant.
-    provider::register(
-        dev_class::HOST_MOUNT,
-        crate::platform::linux::host_mount::host_mount_dispatch,
-    );
+    // Host mounts and the volumes' files are the volume provider's
+    // (`linux_volume`, a host provider of the graph), never this process's.
 }
 /// Platform-specific per-module cleanup for Linux host.
 ///
@@ -247,10 +248,8 @@ fn linux_init_providers() {
 ///     each reconfigure, which strips any provider handles a
 ///     finalised module might have leaked.
 ///
-/// Per-module unload of mmap'd memory before process exit would
-/// require the runtime to track each `.fmod` → mmap mapping by
-/// module index; v1 leaves the process model as the outer cleanup
-/// boundary.
+/// A module's mapped code stays mapped until the process exits: the runtime
+/// keeps no per-module mapping to unmap sooner.
 fn linux_release_module_handles(_module_idx: crate::kernel::exec::scheduler::ModuleId) {
     // Generic kernel cleanup in `syscalls::release_module_handles`
     // covers event/timer/provider resources; Linux mmap mappings
@@ -272,7 +271,7 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
         disable: linux_disable_interrupts,
         restore: linux_restore_interrupts,
         wake_scheduler: linux_wake_scheduler,
-        bind: |_, _, _, _| crate::kernel::sys::errno::ENOSYS,
+        bind: |_, _, _, _| crate::kernel::sys::answer::UNKNOWN_OP,
         unbind: |_| 0,
         mask: |_, _| {},
     },
@@ -325,27 +324,11 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
 };
 
 fn linux_csprng_fill(buf: &mut [u8]) -> i32 {
-    // `libc::SYS_getrandom` is the canonical per-arch syscall selector
-    // and `libc::syscall` handles the platform-specific calling
-    // convention, so this compiles correctly (or fails loudly) on any
-    // architecture libc supports — no hand-rolled `svc`/asm or
-    // hardcoded syscall numbers.
-    let len = buf.len();
-    // SAFETY: `libc::syscall` invoked with the per-arch SYS_getrandom
-    // selector and `(buf, len, flags=0)` matches `getrandom(2)`; `buf` is
-    // a live exclusive slice, writable for its whole length.
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_getrandom,
-            buf.as_mut_ptr() as *mut libc::c_void,
-            len,
-            0u32,
-        )
-    };
-    if ret < 0 || ret as usize != len {
-        return -1;
+    if fluxor_host_lane::fill_random(buf) {
+        crate::kernel::sys::answer::OK
+    } else {
+        crate::kernel::sys::answer::IO_FAILED
     }
-    0
 }
 
 // ============================================================================

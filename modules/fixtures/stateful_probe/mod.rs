@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! [stateful_probe] epoch=<n>
-//! [stateful_probe] FAIL <phase> rc=-<errno>
+//! [stateful_probe] FAIL <phase> rc=-<answer>
 //! ```
 //!
 //! Staged as a workload's subgraph over a volume — a block source that
@@ -17,14 +17,6 @@
 //! subgraphs rather than processes.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -128,10 +120,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<ProbeState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut ProbeState);
         core::ptr::write_bytes(
@@ -170,7 +162,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         return StepReturn::Continue;
     }
     let rc = s.blk.describe(sys);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return StepReturn::Continue;
     }
     if rc != 0 {
@@ -179,13 +171,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
     let bs = s.blk.block_size() as usize;
     if bs == 0 || bs > BLOCK_MAX || s.blk.block_count() == 0 {
-        fail(s, E_INVAL);
+        fail(s, answer::INVALID);
         return StepReturn::Continue;
     }
     match s.phase {
         PH_READ => {
             let rc = s.blk.read(sys, 0, 1, s.block.as_mut_ptr());
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -217,7 +209,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         PH_WRITE => {
             let rc = s.blk.write(sys, 0, 1, s.block.as_ptr(), false);
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -229,7 +221,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         PH_FLUSH => {
             let rc = s.blk.flush(sys);
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -241,7 +233,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
         PH_VERIFY => {
             let rc = s.blk.read(sys, 0, 1, s.block.as_mut_ptr());
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -251,7 +243,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             let magic = u32::from_le_bytes([s.block[0], s.block[1], s.block[2], s.block[3]]);
             let epoch = u32::from_le_bytes([s.block[4], s.block[5], s.block[6], s.block[7]]);
             if magic != MAGIC || epoch != s.epoch {
-                fail(s, E_IO);
+                fail(s, answer::IO_FAILED);
                 return StepReturn::Continue;
             }
             s.phase = PH_DONE;

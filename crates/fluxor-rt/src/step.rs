@@ -25,10 +25,10 @@ impl StepReturn {
     /// Initialisation complete, outputs now meaningful: downstream may start.
     pub const Ready: Self = Self(step_return::READY);
 
-    /// A failed step, reporting `errno` (negative); the kernel faults the
+    /// A failed step, reporting `answer` (negative); the kernel faults the
     /// module.
-    pub const fn error(errno: i32) -> Self {
-        Self(errno)
+    pub const fn error(answer: i32) -> Self {
+        Self(answer)
     }
 
     /// Whether this answer is an error rather than an outcome.

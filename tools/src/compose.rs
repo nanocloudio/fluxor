@@ -101,8 +101,11 @@ pub struct NodeCapacity {
 /// extracts the same constants textually and fails if the two readings
 /// disagree.
 ///
-/// `linux` and `pi5`/`bcm2712` share one arm but not their figures: each is
-/// read from its own kernel profile (`profile_process`, `profile_bcm2712`).
+/// Which row a target takes is a fact of its catalog TOML, never its name:
+/// the kernel profile it compiles (`capacity::resolve`). A process host and
+/// `pi5`/`bcm2712` share one arm but not their figures: each is read from
+/// its own kernel profile (`profile_process`, `profile_soc`); an RP
+/// target takes its die's row by its runtime.
 /// `max_owners` is the kernel's owner-slot range, one on every kernel; the
 /// table a node actually holds is its boot plan's
 /// `owners` ceiling (the node owner's slot, its resident workloads and the owner
@@ -110,8 +113,10 @@ pub struct NodeCapacity {
 /// owners }`. `max_endpoints` is agent-level admission policy: the kernel has
 /// no endpoint table.
 pub fn capacity_for_profile(profile: &str) -> Option<NodeCapacity> {
-    match profile {
-        "linux" | "pi5" | "bcm2712" => Some(NodeCapacity {
+    let kernel = crate::capacity::resolve(profile).ok()?.name;
+    let runtime = crate::target::catalog_target(profile).and_then(|t| t.runtime());
+    match (kernel, runtime) {
+        ("profile_process" | "profile_soc", _) => Some(NodeCapacity {
             max_owners: crate::capacity::kernel_max_owners(profile) as u16,
             // Taken from `capacity::kernel_max_modules`, not restated: two
             // copies of one kernel constant is how the composer comes to
@@ -140,7 +145,7 @@ pub fn capacity_for_profile(profile: &str) -> Option<NodeCapacity> {
         // `max_owners` is the kernel's owner-slot range; an RP plan keeps
         // no owner reserve by default, so it seats only what its graph
         // carries. The module and edge figures are the RP profile's domains.
-        "rp2040" | "pico" | "picow" => Some(NodeCapacity {
+        ("profile_mcu", Some("rp2040")) => Some(NodeCapacity {
             max_owners: crate::capacity::kernel_max_owners(profile) as u16,
             max_modules: crate::capacity::kernel_max_modules(profile) as u16,
             max_edges: crate::capacity::kernel_max_edges(profile) as u16,
@@ -149,7 +154,7 @@ pub fn capacity_for_profile(profile: &str) -> Option<NodeCapacity> {
             max_endpoints: 4,
             max_domains: 4,
         }),
-        "rp2350" | "pico2w" | "waveshare-lcd4" => Some(NodeCapacity {
+        ("profile_mcu", Some("rp2350")) => Some(NodeCapacity {
             max_owners: crate::capacity::kernel_max_owners(profile) as u16,
             max_modules: crate::capacity::kernel_max_modules(profile) as u16,
             max_edges: crate::capacity::kernel_max_edges(profile) as u16,
@@ -160,6 +165,15 @@ pub fn capacity_for_profile(profile: &str) -> Option<NodeCapacity> {
         }),
         _ => None,
     }
+}
+
+/// Every catalog target [`capacity_for_profile`] has a row for.
+pub fn capacity_profiles() -> Vec<&'static str> {
+    crate::target::catalog()
+        .iter()
+        .map(|t| t.name)
+        .filter(|n| capacity_for_profile(n).is_some())
+        .collect()
 }
 
 /// State of one owner slot in the prior owner table (an input to composition).
@@ -452,7 +466,7 @@ pub fn compose(
     let mut module_occ: Vec<Interval> = Vec::new();
     let mut edge_occ: Vec<Interval> = Vec::new();
     // The node substrate's platform prefix:
-    // platform stacks PREPEND their modules (linux_net et al. at the low
+    // platform stacks PREPEND their modules (the net provider et al. at the low
     // indices), so the ownable range starts past them. Occupied, never
     // charged — system modules belong to no workload.
     if system_modules > 0 {
@@ -1549,13 +1563,14 @@ mod tests {
         assert!(decode_plan(&extra).is_err());
     }
 
-    /// A Linux node's plan is bounded by its profile's owner domain, not a
-    /// fixed 256: 300 workloads compose against the `linux` capacity row,
+    /// A process host node's plan is bounded by its profile's owner domain, not a
+    /// fixed 256: 300 workloads compose against the process host's capacity row,
     /// each with an owner slot of its own (60 with an endpoint lease), and the
     /// plan round-trips through the binary codec intact.
     #[test]
-    fn three_hundred_workloads_compose_and_round_trip_on_linux() {
-        let cap = capacity_for_profile("linux").expect("linux capacity row");
+    fn three_hundred_workloads_compose_and_round_trip_on_a_process_host() {
+        let cap =
+            capacity_for_profile(crate::test_host::host()).expect("the process host capacity row");
         let workloads: Vec<WorkloadDesired> = (0..300u32)
             .map(|i| {
                 let mut p = profile(1, 0);
@@ -1625,9 +1640,9 @@ mod tests {
 
     /// Resolve `konst` out of a kernel profile body for `silicon`.
     ///
-    /// Honours the `fluxor_abi` cfg arms profile_rp uses: an unconditional
+    /// Honours the `fluxor_abi` cfg arms profile_mcu uses: an unconditional
     /// declaration answers for every die, a guarded one only for the die it
-    /// names. A right-hand side that is not an integer product (profile_rp's
+    /// names. A right-hand side that is not an integer product (profile_mcu's
     /// `crate::platform::chip::…` re-exports) answers `None`, as does an absent
     /// constant, which the caller reports rather than treating as agreement.
     fn kernel_value(body: &str, konst: &str, silicon: &str) -> Option<u64> {
@@ -1672,7 +1687,7 @@ mod tests {
     }
 
     /// The RP kernels' per-silicon sizes come from the silicon TOML, through
-    /// `platform::chip`, and nowhere else: profile_rp re-exports them rather
+    /// `platform::chip`, and nowhere else: profile_mcu re-exports them rather
     /// than restating a number that could drift from the die it describes.
     /// Every profile takes its arena sizes the same way, from its target
     /// TOML's `[kernel]` section, and states no arena size of its own.
@@ -1683,7 +1698,7 @@ mod tests {
             .expect("src/kernel/config.rs");
         let chip =
             |konst: &str| format!("pub const {konst}: usize = crate::platform::chip::{konst};");
-        let body = kernel_profile(&src, "profile_rp");
+        let body = kernel_profile(&src, "profile_mcu");
         for konst in [
             "MAX_MODULE_CONFIG_SIZE",
             "LOG_RING_CAPACITY",
@@ -1691,16 +1706,16 @@ mod tests {
         ] {
             assert!(
                 body.contains(&chip(konst)),
-                "profile_rp must take {konst} from the silicon TOML (`{}`)",
+                "profile_mcu must take {konst} from the silicon TOML (`{}`)",
                 chip(konst)
             );
         }
         for profile in [
             "profile_process",
-            "profile_bcm2712",
-            "profile_uefi",
-            "profile_wasm",
-            "profile_rp",
+            "profile_soc",
+            "profile_server",
+            "profile_static",
+            "profile_mcu",
         ] {
             let body = kernel_profile(&src, profile);
             for konst in [
@@ -1783,6 +1798,7 @@ mod tests {
         }
 
         let owner = read("src/kernel/workload/owner.rs");
+        let host_toml = crate::test_host::sub("targets/host/$HOST.toml");
         let kernel = read("src/kernel/config.rs");
         let kcfg = read("src/kernel/boot/config.rs");
         let sched = read("src/kernel/exec/scheduler/mod.rs");
@@ -1797,23 +1813,23 @@ mod tests {
 
         // Module slots, per kernel profile, for every target that names it.
         assert_eq!(
-            kernel_max_modules("linux") as u64,
-            k("profile_process", "MAX_MODULES", "linux")
+            kernel_max_modules(crate::test_host::host()) as u64,
+            k("profile_process", "MAX_MODULES", crate::test_host::host())
         );
         for t in ["pi5", "bcm2712"] {
             assert_eq!(
                 kernel_max_modules(t) as u64,
-                k("profile_bcm2712", "MAX_MODULES", t)
+                k("profile_soc", "MAX_MODULES", t)
             );
         }
         assert_eq!(
             kernel_max_modules("wasm") as u64,
-            k("profile_wasm", "MAX_MODULES", "wasm")
+            k("profile_static", "MAX_MODULES", "wasm")
         );
         for t in ["rp2040", "rp2350", "pico", "pico2w"] {
             assert_eq!(
                 kernel_max_modules(t) as u64,
-                k("profile_rp", "MAX_MODULES", t)
+                k("profile_mcu", "MAX_MODULES", t)
             );
         }
 
@@ -1834,7 +1850,7 @@ mod tests {
                 * 1024
         };
         for (target, toml) in [
-            ("linux", "targets/host/linux.toml"),
+            (crate::test_host::host(), host_toml.as_str()),
             ("bcm2712", "targets/silicon/bcm2712.toml"),
             ("uefi", "targets/host/uefi.toml"),
             ("wasm", "targets/host/wasm.toml"),
@@ -1859,7 +1875,13 @@ mod tests {
             }
         }
         // No profile compiles a config arena: params are borrowed in place.
-        for t in ["linux", "bcm2712", "wasm", "rp2040", "rp2350"] {
+        for t in [
+            crate::test_host::host(),
+            "bcm2712",
+            "wasm",
+            "rp2040",
+            "rp2350",
+        ] {
             assert_eq!(pool(t, "config_arena"), None, "{t} config_arena");
         }
         // bcm2712 carves its tables at boot from the device tree's DRAM: the
@@ -1877,15 +1899,15 @@ mod tests {
 
         // The composer's node capacity rows.
         for (target, profile) in [
-            ("linux", "profile_process"),
-            ("pi5", "profile_bcm2712"),
-            ("bcm2712", "profile_bcm2712"),
+            (crate::test_host::host(), "profile_process"),
+            ("pi5", "profile_soc"),
+            ("bcm2712", "profile_soc"),
         ] {
             let cap = capacity_for_profile(target).expect(target);
             assert_eq!(cap.max_owners as u64, extract(&owner, "MAX_OWNERS"));
             assert_eq!(cap.max_modules as u64, k(profile, "MAX_MODULES", target));
             let toml = if profile == "profile_process" {
-                "targets/host/linux.toml"
+                host_toml.as_str()
             } else {
                 "targets/silicon/bcm2712.toml"
             };
@@ -1915,15 +1937,15 @@ mod tests {
         // The MCU rows carry the same owner-slot range as every kernel.
         // Their arena figures are pinned against the silicon TOMLs by
         // `capacity_mirrors_silicon_tomls`; what belongs here is the half
-        // that mirrors a kernel source — the owner domain and profile_rp's
+        // that mirrors a kernel source — the owner domain and profile_mcu's
         // module ceiling.
         for mcu in ["rp2040", "rp2350"] {
             let c = capacity_for_profile(mcu).unwrap_or_else(|| panic!("{mcu}: no capacity row"));
             assert_eq!(c.max_owners as u64, extract(&owner, "MAX_OWNERS"));
             assert_eq!(
                 c.max_modules as u64,
-                k("profile_rp", "MAX_MODULES", mcu),
-                "{mcu} uses profile_rp's module ceiling"
+                k("profile_mcu", "MAX_MODULES", mcu),
+                "{mcu} uses profile_mcu's module ceiling"
             );
         }
     }

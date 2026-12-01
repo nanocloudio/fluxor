@@ -649,13 +649,13 @@ impl GpuClient<'_> {
     pub fn apply<'o>(&mut self, rec: &Outcome<'o>, out: &mut [u8]) -> (ClientEvent<'o>, usize) {
         match *rec {
             Outcome::Caps { caps, .. } => {
-                self.min_align = get_u32(caps, CAPS_MIN_ALIGN).unwrap_or(0);
-                self.max_bindings = get_u32(caps, CAPS_MAX_BINDINGS).unwrap_or(0);
-                self.features = get_u32(caps, CAPS_FEATURES).unwrap_or(0);
+                self.min_align = le::u32_at(caps, CAPS_MIN_ALIGN).unwrap_or(0);
+                self.max_bindings = le::u32_at(caps, CAPS_MAX_BINDINGS).unwrap_or(0);
+                self.features = le::u32_at(caps, CAPS_FEATURES).unwrap_or(0);
                 self.max_workgroup = [
-                    get_u32(caps, CAPS_MAX_WORKGROUP_X).unwrap_or(0),
-                    get_u32(caps, CAPS_MAX_WORKGROUP_Y).unwrap_or(0),
-                    get_u32(caps, CAPS_MAX_WORKGROUP_Z).unwrap_or(0),
+                    le::u32_at(caps, CAPS_MAX_WORKGROUP_X).unwrap_or(0),
+                    le::u32_at(caps, CAPS_MAX_WORKGROUP_Y).unwrap_or(0),
+                    le::u32_at(caps, CAPS_MAX_WORKGROUP_Z).unwrap_or(0),
                 ];
                 (ClientEvent::Capabilities, 0)
             }

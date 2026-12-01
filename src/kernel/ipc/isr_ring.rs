@@ -245,34 +245,34 @@ pub fn dispatch(
     mut data: crate::kernel::module::user_span::UserSpan<'_>,
 ) -> i32 {
     use crate::abi::internal::bridge;
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     let Some(ring) = get(slot) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     match opcode {
         bridge::WRITE => {
             if data.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             if ring.push(data.as_slice()) {
                 0
             } else {
-                errno::EAGAIN
+                answer::RETRY
             }
         }
         bridge::READ => {
             if data.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             match ring.pop(data.as_mut()) {
-                0 => errno::EAGAIN,
+                0 => answer::RETRY,
                 n => n as i32,
             }
         }
         bridge::POLL => i32::from(!ring.is_empty()),
         bridge::INFO => {
             let Some(out) = arg.get_mut(..bridge::INFO_LEN) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             out.fill(0);
             out[2..4].copy_from_slice(&ring.from_module().to_le_bytes());
@@ -280,6 +280,6 @@ pub fn dispatch(
             out[8..12].copy_from_slice(&ring.drops().to_le_bytes());
             bridge::INFO_LEN as i32
         }
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }

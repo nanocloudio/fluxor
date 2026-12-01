@@ -44,6 +44,7 @@ pub static FLUXOR_ABI_SURFACE: [u8; 32] = abi::abi_surface::ABI_SURFACE_DIGEST;
 mod bank_stream;
 mod block;
 mod bridge;
+mod bytes;
 mod consts;
 mod device_access;
 mod exchange;
@@ -65,6 +66,7 @@ mod wasm_entry;
 
 pub use block::*;
 pub use bridge::*;
+pub use bytes::*;
 pub use consts::*;
 pub use device_access::*;
 pub use exchange::*;

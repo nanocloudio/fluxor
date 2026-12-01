@@ -15,7 +15,7 @@
 //! guaranteed `dg_flow_floor` entries, and construction requires
 //! `max_dg_flows ≥ lanes × floor`, so a lane
 //! under its floor always finds room; past it a lane draws on the shared
-//! part, and when that is spent the send is refused `ENOBUFS`. Before a
+//! part, and when that is spent the send is refused `NO_BUFFERS`. Before a
 //! refusal, expired flows are reclaimed and then an inbound-only flow of
 //! the lane nobody answered is given up; an egress flow is never evicted
 //! while it is live.
@@ -263,11 +263,11 @@ unsafe fn evict_inbound(s: &mut IpState, lane: u8) -> bool {
     false
 }
 
-/// Make a flow for endpoint `ep` of `lane`: `Err(ENOBUFS)` when the lane
+/// Make a flow for endpoint `ep` of `lane`: `Err(NO_BUFFERS)` when the lane
 /// is at its floor and the shared part is spent.
 pub(crate) unsafe fn make(s: &mut IpState, mut f: DgFlow) -> Result<usize, i8> {
     if s.flows.is_null() {
-        return Err(-105);
+        return Err(answer::NO_BUFFERS as i8);
     }
     if !may_take(s, f.lane) {
         // Expired flows the sweep has not reached yet still count against
@@ -275,7 +275,7 @@ pub(crate) unsafe fn make(s: &mut IpState, mut f: DgFlow) -> Result<usize, i8> {
         sweep(s, s.max_dg_flows as usize);
         if !may_take(s, f.lane) && !evict_inbound(s, f.lane) {
             s.flow_refused = s.flow_refused.wrapping_add(1);
-            return Err(-105); // ENOBUFS
+            return Err(answer::NO_BUFFERS as i8);
         }
     }
     if s.flow_free_top == 0 {
@@ -283,7 +283,7 @@ pub(crate) unsafe fn make(s: &mut IpState, mut f: DgFlow) -> Result<usize, i8> {
         // counted against its lane, and `may_take` keeps the count below
         // the table.
         s.flow_refused = s.flow_refused.wrapping_add(1);
-        return Err(-105);
+        return Err(answer::NO_BUFFERS as i8);
     }
     s.flow_free_top -= 1;
     let i = *s.flow_free.add(s.flow_free_top as usize) as usize;

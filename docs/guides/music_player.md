@@ -24,8 +24,8 @@ sd --blocks--> fat32        (bank opens files through the fs contract)
 - `bank` (`type: fs_bank`) opens its configured `path_N` files through
   that contract; there is no wired data edge from `fat32` to the bank.
 - `i2s_pio` consumes the audio stream and drives the I2S output on
-  RP2350. On other targets the sink differs: `linux_audio` on the
-  Linux host, `wasm_browser_audio` in the browser.
+  RP2350. On other targets the sink differs: the host's audio provider on
+  a process host, `wasm_browser_audio` in the browser.
 - `button` emits raw press events; `gesture` turns clicks, double
   clicks, and long presses into FMP commands.
 

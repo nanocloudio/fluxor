@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Walk a directory into sorted `(rel_path, bytes)` pairs, skipping
 /// VCS/build residue. The optional `prefix` maps the tree under a path
-/// prefix in the artifact (e.g. `contracts/src/**` shipped as `src/**`).
+/// prefix in the artifact (e.g. `crates/fluxor-contracts/src/**` shipped as `src/**`).
 /// The walked trees are real
 /// directories — no symlink dereference is needed. The result
 /// satisfies `canonical_tar`'s ordering contract and reproduces the
@@ -143,8 +143,11 @@ fn source_candidates(pr: &Path, project_name: &str) -> Vec<(String, SourceParts)
             (
                 "fluxor-contracts".to_string(),
                 vec![
-                    (pr.join("contracts/Cargo.toml"), Some("Cargo.toml")),
-                    (pr.join("contracts/src"), Some("src")),
+                    (
+                        pr.join("crates/fluxor-contracts/Cargo.toml"),
+                        Some("Cargo.toml"),
+                    ),
+                    (pr.join("crates/fluxor-contracts/src"), Some("src")),
                 ],
             ),
             (
@@ -1829,26 +1832,34 @@ mod tests {
             std::fs::create_dir_all(pr.join("crates").join(c).join("src")).unwrap();
             std::fs::write(pr.join("crates").join(c).join("src/lib.rs"), "#![no_std]\n").unwrap();
         }
-        std::fs::create_dir_all(pr.join("contracts/src")).unwrap();
+        std::fs::create_dir_all(pr.join("crates/fluxor-contracts/src")).unwrap();
         std::fs::write(
             pr.join("fluxor.toml"),
             "[project]\nname = \"fluxor\"\nversion = \"0.0.1\"\n",
         )
         .unwrap();
-        std::fs::write(pr.join("contracts/src/lib.rs"), "pub mod contracts {}\n").unwrap();
         std::fs::write(
-            pr.join("contracts/Cargo.toml"),
+            pr.join("crates/fluxor-contracts/src/lib.rs"),
+            "pub mod contracts {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pr.join("crates/fluxor-contracts/Cargo.toml"),
             "[package]\nname = \"fluxor-contracts\"\n",
         )
         .unwrap();
         // The crate's own tests stay in the checkout.
-        std::fs::create_dir_all(pr.join("contracts/tests")).unwrap();
-        std::fs::write(pr.join("contracts/tests/t.rs"), "#[test]\nfn t() {}\n").unwrap();
+        std::fs::create_dir_all(pr.join("crates/fluxor-contracts/tests")).unwrap();
+        std::fs::write(
+            pr.join("crates/fluxor-contracts/tests/t.rs"),
+            "#[test]\nfn t() {}\n",
+        )
+        .unwrap();
         std::fs::create_dir_all(pr.join("stacks")).unwrap();
         std::fs::write(pr.join("stacks/audio.toml"), "name = \"audio\"\n").unwrap();
         std::fs::create_dir_all(pr.join("targets/boards")).unwrap();
         std::fs::write(pr.join("targets/boards/b.toml"), "[board]\n").unwrap();
-        let native = pr.join("modules/platform/linux/linux_net");
+        let native = pr.join(crate::test_host::sub("modules/platform/$HOST/$NET"));
         std::fs::create_dir_all(&native).unwrap();
         std::fs::write(native.join("manifest.toml"), "version = \"0.1.0\"\n").unwrap();
 
@@ -1905,14 +1916,14 @@ mod tests {
         assert_eq!(
             catalog.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
             [
-                "modules/platform/linux/linux_net/manifest.toml",
+                crate::test_host::sub("modules/platform/$HOST/$NET/manifest.toml").as_str(),
                 "stacks/audio.toml",
                 "targets/boards/b.toml"
             ]
         );
         assert_eq!(
             first_entry_name("fluxor/src/fluxor-catalog:latest"),
-            "modules/platform/linux/linux_net/manifest.toml"
+            crate::test_host::sub("modules/platform/$HOST/$NET/manifest.toml")
         );
     }
 
@@ -1932,14 +1943,18 @@ mod tests {
         std::fs::create_dir_all(pr.join("stacks")).unwrap();
         std::fs::write(
             pr.join("stacks/net.toml"),
-            "[stack]\nname = \"net\"\n\n[[variant]]\nmatch = { family = \"linux\" }\n\
-             modules = [{ name = \"net\", type = \"linux_net\" }, { name = \"http\" }]\n",
+            crate::test_host::sub(
+                "[stack]\nname = \"net\"\n\n[[variant]]\nmatch = { family = \"$HOST\" }\n\
+             modules = [{ name = \"net\", type = \"$NET\" }, { name = \"http\" }]\n",
+            ),
         )
         .unwrap();
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let native = repo.join("modules/platform/linux/linux_net/manifest.toml");
+        let native = repo.join(crate::test_host::sub(
+            "modules/platform/$HOST/$NET/manifest.toml",
+        ));
         let place = |layer: &str| {
-            let dir = pr.join(layer).join("linux_net");
+            let dir = pr.join(layer).join(crate::test_host::host_net());
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::copy(&native, dir.join("manifest.toml")).unwrap();
             dir
@@ -1950,13 +1965,13 @@ mod tests {
         assert_eq!(refusals.len(), 1, "{refusals:?}");
         assert!(
             refusals[0].contains("stacks/net.toml")
-                && refusals[0].contains("'linux_net'")
+                && refusals[0].contains(&crate::test_host::sub("'$NET'"))
                 && refusals[0].contains("outside modules/platform/"),
             "{refusals:?}"
         );
 
         std::fs::remove_dir_all(misplaced).unwrap();
-        place("modules/platform/linux");
+        place(&crate::test_host::sub("modules/platform/$HOST"));
         assert_eq!(
             super::catalog_stack_refusals(pr).unwrap(),
             Vec::<String>::new()
@@ -2016,10 +2031,10 @@ mod tests {
     /// is refused.
     #[test]
     fn runtime_entries_name_a_triple_or_the_host() {
-        let host = "aarch64-unknown-linux-gnu";
+        let host = &crate::test_host::sub("$TRIPLE");
         assert_eq!(
-            super::runtime_entry("fluxor-linux", host).unwrap(),
-            (host.to_string(), "fluxor-linux".to_string())
+            super::runtime_entry(&crate::test_host::sub("$BIN"), host).unwrap(),
+            (host.to_string(), crate::test_host::sub("$BIN"))
         );
         assert_eq!(
             super::runtime_entry("wasm32-unknown-unknown/fluxor.wasm", host).unwrap(),

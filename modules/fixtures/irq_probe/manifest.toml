@@ -9,7 +9,7 @@ grants = ["bridge"]
 # never calls a forbidden syscall from interrupt context — no heap
 # allocation, no provider_call, no channel_read/channel_write, and
 # bounded execution. Required for admission to an `exec: irq` domain; the
-# author owns the claim and the runtime backstops it by returning EACCES
+# author owns the claim and the runtime backstops it by returning DENIED
 # on any barred syscall.
 # `module_isr_entry` (exported in mod.rs) is what the IRQ dispatches into; the
 # packer sets the isr_module header bit when it sees that symbol.

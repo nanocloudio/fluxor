@@ -1,9 +1,9 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 
 # NBD frontend: publishes the `storage.block` source wired to `blocks` to a
-# Linux NBD client over a `net_proto` stream transport (`linux_net` on a
-# Linux host, `ip` on bare metal). One client at a time.
+# an NBD client over a `net_proto` stream transport (the host net provider
+# on a process host, `ip` on bare metal). One client at a time.
 
 # The block source to publish.
 [[ports]]

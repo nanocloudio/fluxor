@@ -42,13 +42,13 @@
 //     `provider_query(handle, query_key::LAST_FENCE, …)`, and `STAT`
 //     answers against that same handle and view.
 //   - A `SUBSCRIBE` handle names a doorbell, not a view, and carries no
-//     fence: `LAST_FENCE` on it is `ENOSYS`. The `CHANGES` read it asks
+//     fence: `LAST_FENCE` on it is `UNKNOWN_OP`. The `CHANGES` read it asks
 //     for carries its own.
 //   - One-shot ops (`LIST`, `RENAME`, `DELETE`, `BIND`, `CHANGES`) end
 //     their `arg` with the fence trailer (`fence::trailer`): the last
 //     `fence::trailer::LEN` bytes, which the provider writes as
 //     `[fence_len u16][Fence::encode bytes]` atomically with the op return.
-//     An `arg` too short to hold its record and the trailer is `EINVAL`,
+//     An `arg` too short to hold its record and the trailer is `INVALID`,
 //     refused before the op acts.
 //
 // Typical advertisements: `ViewConsistent { source, revision }` for
@@ -99,6 +99,8 @@
 // "Subscriptions" of `docs/architecture/storage_capability_surface.md`
 // describes the protocol end to end.
 
+use crate::wire::le;
+
 /// A write's answer here is classified as `storage.object`'s is.
 pub use super::object::{write_answer, WriteAnswer};
 
@@ -109,7 +111,7 @@ pub use super::object::{write_answer, WriteAnswer};
 /// namespace's root. On success returns a
 /// non-negative handle into the namespace's resolved-entry table
 /// (passed to `STAT` and `CLOSE`); on failure returns a negative
-/// errno (`-2 ENOENT`, `-22 EINVAL`, …).
+/// answer (`-2 NOT_FOUND`, `-22 INVALID`, …).
 ///
 /// Resolution is snapshot-relative: the provider records the
 /// revision it observed and any subsequent `STAT` against this
@@ -132,7 +134,7 @@ pub use super::super::super::registry::storage_namespace::LOOKUP;
 ///   [etag: etag_len bytes]        — opaque provider tag
 /// ```
 ///
-/// Returns the number of bytes written, or negative errno: `EINVAL` when
+/// Returns the number of bytes written, or negative answer: `INVALID` when
 /// `arg` cannot hold the fixed fields ([`stat::ARG_LEN`] holds the whole
 /// record; a shorter one gets the etag only when it fits).
 pub use super::super::super::registry::storage_namespace::STAT;
@@ -199,7 +201,7 @@ pub use super::super::super::registry::storage_namespace::STAT;
 /// own fence, so a listing is a sequence of views, not a snapshot.
 ///
 /// A cursor is a name of this provider's shape or it was not issued here:
-/// `EINVAL` when it is not UTF-8, and, by shape, when it does not start with
+/// `INVALID` when it is not UTF-8, and, by shape, when it does not start with
 /// the prefix (key-shaped) or contains `/` (directory-shaped).
 ///
 /// The empty cursor means "first page" in a request and "end of listing"
@@ -229,26 +231,26 @@ pub use super::super::super::registry::storage_namespace::STAT;
 /// ([`is_trailer`]).
 ///
 /// A provider that meets a name longer than `STORAGE_KEY_MAX` MUST refuse the listing
-/// with `EOVERFLOW` rather than skip the entry: a short page a caller
+/// with `OVERFLOW` rather than skip the entry: a short page a caller
 /// believes is complete is a silent loss.
 ///
 /// ## Paging
 ///
 /// A provider MUST page rather than refuse: fill whole entries while keeping
 /// room for the trailing record, emit a cursor, and let the caller ask
-/// again. Answering ENOMEM because a whole listing does not fit turns the
+/// again. Answering NO_MEMORY because a whole listing does not fit turns the
 /// caller's `data` into a ceiling on how many entries a prefix may hold. A
 /// page MUST make progress: when not even one entry plus the trailer fits,
-/// the provider refuses with `ENOMEM` rather than return an empty page that
+/// the provider refuses with `NO_MEMORY` rather than return an empty page that
 /// is not the last ([`list::min_out_cap`] is what one entry needs).
 ///
 /// ## Errors
 ///
-///   - `EINVAL` — malformed request (one with no room for the fence trailer
+///   - `INVALID` — malformed request (one with no room for the fence trailer
 ///     included), a prefix longer than [`PATH_MAX`], or a cursor this
 ///     provider did not issue for this prefix.
-///   - `ENOMEM` — `data` cannot hold one entry plus the page trailer.
-///   - `EOVERFLOW` — a name in range exceeds `STORAGE_KEY_MAX`.
+///   - `NO_MEMORY` — `data` cannot hold one entry plus the page trailer.
+///   - `OVERFLOW` — a name in range exceeds `STORAGE_KEY_MAX`.
 pub use super::super::super::registry::storage_namespace::LIST;
 
 /// Rename or move an entry. Atomic within a single namespace
@@ -265,13 +267,13 @@ pub use super::super::super::registry::storage_namespace::LIST;
 ///   [fence trailer: fence::trailer::LEN]   — written by the provider
 /// ```
 ///
-/// Returns 0 or negative errno. The provider writes the achieved
+/// Returns 0 or negative answer. The provider writes the achieved
 /// fence — `LocalDurable { device_id }` for local providers,
 /// `ReplicatedDurable { source, .. }` once a quorum acks,
 /// `Volatile` for in-memory namespaces — into the trailer
 /// atomically with returning success.
 ///
-/// `RENAME`, `DELETE` and `BIND` MAY answer `EINPROGRESS` when the
+/// `RENAME`, `DELETE` and `BIND` MAY answer `IN_PROGRESS` when the
 /// provider cannot decide the write inside the call (a replicated
 /// provider decides it at its log position). The caller asks again later
 /// with byte-identical arguments; the answer to a later ask is the
@@ -292,7 +294,7 @@ pub use super::super::super::registry::storage_namespace::RENAME;
 ///   [fence trailer: fence::trailer::LEN]   — written by the provider
 /// ```
 ///
-/// Returns 0 or negative errno, or `EINPROGRESS` as for `RENAME`. Same
+/// Returns 0 or negative answer, or `IN_PROGRESS` as for `RENAME`. Same
 /// fence-advertisement rules as `RENAME` — the encoded fence is written
 /// into the trailer atomically with the op return.
 pub use super::super::super::registry::storage_namespace::DELETE;
@@ -312,7 +314,7 @@ pub use super::super::super::registry::storage_namespace::DELETE;
 ///
 /// The provider answers its own index for the subscription; the kernel
 /// returns a subscription handle (passed to `CLOSE`, and the handle of the
-/// [`CHANGES`] reads it asks for) or a negative errno. The handle carries no
+/// [`CHANGES`] reads it asks for) or a negative answer. The handle carries no
 /// fence.
 ///
 /// ## Delivery
@@ -341,13 +343,13 @@ pub use super::super::super::registry::storage_namespace::DELETE;
 ///
 /// ## Errors
 ///
-///   - `EINVAL` — malformed request, a prefix longer than this provider can
+///   - `INVALID` — malformed request, a prefix longer than this provider can
 ///     hold, or a call from outside any module.
-///   - `ENOMEM` — the provider's subscription table is full, or the calling
+///   - `NO_MEMORY` — the provider's subscription table is full, or the calling
 ///     owner holds the provider's per-owner quota where it keeps one. A
 ///     provider whose table is a resource-ledger pool counts the refusal
 ///     against that pool.
-///   - `ENOSPC` — the kernel's handle or event pool is spent; the provider's
+///   - `NO_SPACE` — the kernel's handle or event pool is spent; the provider's
 ///     index is closed again.
 pub use super::super::super::registry::storage_namespace::SUBSCRIBE;
 
@@ -370,7 +372,7 @@ pub use super::super::super::registry::storage_namespace::CLOSE;
 ///   [fence trailer: fence::trailer::LEN]   — written by the provider
 /// ```
 ///
-/// A handle that is not one of the caller's subscriptions is `EBADF`.
+/// A handle that is not one of the caller's subscriptions is `BAD_HANDLE`.
 ///
 /// ## Tokens
 ///
@@ -380,7 +382,7 @@ pub use super::super::super::registry::storage_namespace::CLOSE;
 ///     it. Any consumer may build one ([`changes::revision_token`]);
 ///   - anything else: a provider-issued continuation, echoed back verbatim.
 ///     A provider never issues one of exactly 8 bytes. A continuation it did
-///     not issue, or no longer recognises (it restarted), is `EINVAL` or
+///     not issue, or no longer recognises (it restarted), is `INVALID` or
 ///     `LOST`, and the consumer relists on either.
 ///
 /// A page whose `more` is clear carries an 8-byte token: the revision the
@@ -426,15 +428,15 @@ pub use super::super::super::registry::storage_namespace::CLOSE;
 /// ## Bounds and waits
 ///
 /// A provider pages rather than refuses, within a per-call budget it states;
-/// `ENOMEM` only when `data` cannot hold the header, the next record and
-/// the trailer ([`changes::min_out_cap`]). `EAGAIN` means "not now" (a busy
+/// `NO_MEMORY` only when `data` cannot hold the header, the next record and
+/// the trailer ([`changes::min_out_cap`]). `RETRY` means "not now" (a busy
 /// device, a spent walk budget); when the read came through one of the
 /// caller's subscriptions the provider rings it again once the cause clears,
 /// so a consumer woken only by its event never stalls on a wait.
 pub use super::super::super::registry::storage_namespace::CHANGES;
 
 /// Create a binding: `path → {kind, target}` — the one op that mints
-/// a name. Fails with `-17 EEXIST` when the path is already bound and
+/// a name. Fails with `-17 EXISTS` when the path is already bound and
 /// the replace flag is clear; RENAME covers moves, so BIND never
 /// implies one.
 ///
@@ -453,7 +455,7 @@ pub use super::super::super::registry::storage_namespace::CHANGES;
 ///   [fence trailer: fence::trailer::LEN]   — written by the provider
 /// ```
 ///
-/// Returns 0 or negative errno, or `EINPROGRESS` as for `RENAME`. Same
+/// Returns 0 or negative answer, or `IN_PROGRESS` as for `RENAME`. Same
 /// fence-advertisement rules as `RENAME`/`DELETE`: the achieved fence —
 /// `Volatile` for in-memory namespaces, `LocalDurable { device_id }` once
 /// locally committed, `ReplicatedDurable { source, .. }` once a quorum acks —
@@ -473,12 +475,12 @@ pub use super::super::super::registry::storage_namespace::BIND;
 ///
 /// `handle = -1` (or a bound handle); `arg` out is exactly 4 bytes, the
 /// `u32` LE [`caps`] word; no `data`. Returns 0. Every provider implements
-/// it; `ENOSYS` from `CAPS` means there is no provider.
+/// it; `UNKNOWN_OP` from `CAPS` means there is no provider.
 pub use super::super::super::registry::storage_namespace::CAPS;
 
 /// Capability bits returned by [`CAPS`]. A provider sets bit B iff
 /// calling the corresponding opcode would succeed for valid input
-/// (rather than returning `ENOSYS`). Mirrors `fs::caps`: a bit names an
+/// (rather than returning `UNKNOWN_OP`). Mirrors `fs::caps`: a bit names an
 /// opcode, and a provider that does not implement the opcode reads it 0.
 /// [`caps::CHILD_NAMES`] is the one bit that names no opcode: it states the
 /// shape of the provider's `LIST` names.
@@ -579,24 +581,19 @@ pub mod list {
         pub cursor: &'a [u8],
     }
 
-    fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-        let s = b.get(at..at.checked_add(2)?)?;
-        Some(u16::from_le_bytes([s[0], s[1]]))
-    }
-
     /// Parse and validate the request in `arg` (trailer included). `None` —
-    /// the provider answers `EINVAL` — when the bytes before the trailer are
+    /// the provider answers `INVALID` — when the bytes before the trailer are
     /// not exactly one request, or the prefix is longer than `PATH_MAX` or
     /// the cursor longer than `STORAGE_KEY_MAX`.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let arg = trailer::record(arg)?;
-        let prefix_len = u16_at(arg, 0)? as usize;
+        let prefix_len = crate::wire::le::u16_at(arg, 0)? as usize;
         if prefix_len > PATH_MAX {
             return None;
         }
         let prefix = arg.get(2..2 + prefix_len)?;
         let p = 2 + prefix_len;
-        let cursor_len = u16_at(arg, p)? as usize;
+        let cursor_len = crate::wire::le::u16_at(arg, p)? as usize;
         if cursor_len > STORAGE_KEY_MAX {
             return None;
         }
@@ -674,7 +671,7 @@ pub mod list {
 
         /// Write the trailing record (empty cursor = end of listing).
         /// Returns the page length, or `None` when the buffer cannot hold
-        /// it — the provider answers `ENOMEM`.
+        /// it — the provider answers `NO_MEMORY`.
         pub fn finish(self, cursor: &[u8]) -> Option<usize> {
             if cursor.len() > STORAGE_KEY_MAX {
                 return None;
@@ -774,23 +771,6 @@ pub mod list {
 // `std`, no allocation, so kernel providers, bare-metal providers and PIC
 // modules share it.
 
-fn le_u16(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn le_u32(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn le_u64(b: &[u8], at: usize) -> Option<u64> {
-    let s = b.get(at..at.checked_add(8)?)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
-}
-
 /// Appends fields to a bounded buffer; `None` once one does not fit.
 struct Put<'a> {
     out: &'a mut [u8],
@@ -808,7 +788,7 @@ impl Put<'_> {
 
 /// The [`STAT`] answer: `[size u64][mtime u64][kind u8][etag_len u8][etag]`.
 pub mod stat {
-    use super::le_u64;
+    use crate::wire::le;
 
     /// Longest etag a provider reports.
     pub const ETAG_MAX: usize = 32;
@@ -848,8 +828,8 @@ pub mod stat {
     pub fn decode(ans: &[u8]) -> Option<Stat<'_>> {
         let etag_len = *ans.get(17)? as usize;
         Some(Stat {
-            size: le_u64(ans, 0)?,
-            mtime: le_u64(ans, 8)?,
+            size: le::u64_at(ans, 0)?,
+            mtime: le::u64_at(ans, 8)?,
             kind: *ans.get(16)?,
             etag: ans.get(FIXED_LEN..FIXED_LEN + etag_len)?,
         })
@@ -858,7 +838,7 @@ pub mod stat {
 
 /// The `[len: u16 LE][bytes]` field every path in a request is.
 fn path_at(b: &[u8], at: usize) -> Option<(&[u8], usize)> {
-    let n = le_u16(b, at)? as usize;
+    let n = le::u16_at(b, at)? as usize;
     if n > PATH_MAX {
         return None;
     }
@@ -889,7 +869,7 @@ pub mod rename {
         pub flags: u8,
     }
 
-    /// Parse the request in `arg` (trailer included); `None` — `EINVAL` —
+    /// Parse the request in `arg` (trailer included); `None` — `INVALID` —
     /// unless the bytes before the trailer are exactly one request.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let rec = trailer::record(arg)?;
@@ -938,7 +918,7 @@ pub mod delete {
         pub flags: u8,
     }
 
-    /// Parse the request in `arg` (trailer included); `None` — `EINVAL` —
+    /// Parse the request in `arg` (trailer included); `None` — `INVALID` —
     /// unless the bytes before the trailer are exactly one request.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let rec = trailer::record(arg)?;
@@ -987,7 +967,7 @@ pub mod bind {
         pub target: &'a [u8],
     }
 
-    /// Parse the request in `arg` (trailer included); `None` — `EINVAL` —
+    /// Parse the request in `arg` (trailer included); `None` — `INVALID` —
     /// unless the bytes before the trailer are exactly one request.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let rec = trailer::record(arg)?;
@@ -1021,7 +1001,8 @@ pub mod bind {
 
 /// The [`SUBSCRIBE`] request.
 pub mod subscribe {
-    use super::{le_u16, Put, PATH_MAX};
+    use super::{Put, PATH_MAX};
+    use crate::wire::le;
 
     /// `flags` bit 0: ring once now.
     pub const FLAG_RING_NOW: u8 = 1 << 0;
@@ -1044,9 +1025,9 @@ pub mod subscribe {
         pub flags: u8,
     }
 
-    /// Parse exactly one request; `None` — `EINVAL` — otherwise.
+    /// Parse exactly one request; `None` — `INVALID` — otherwise.
     pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
-        let plen = le_u16(arg, 0)? as usize;
+        let plen = le::u16_at(arg, 0)? as usize;
         if plen > PATH_MAX || arg.len() != arg_len(plen) {
             return None;
         }
@@ -1073,7 +1054,8 @@ pub mod subscribe {
 pub mod changes {
     use super::super::super::super::fence::trailer;
     use super::super::handle::STORAGE_KEY_MAX;
-    use super::{le_u16, le_u32, le_u64, Put, PATH_MAX};
+    use super::{Put, PATH_MAX};
+    use crate::wire::le;
 
     /// The longest token: a provider's continuation (a kind byte, revisions
     /// and a key cursor) fits in it.
@@ -1113,7 +1095,7 @@ pub mod changes {
     /// The revision a bare revision token names; `None` for any other token.
     pub fn token_revision(token: &[u8]) -> Option<u64> {
         (token.len() == REVISION_TOKEN_LEN)
-            .then(|| le_u64(token, 0))
+            .then(|| le::u64_at(token, 0))
             .flatten()
     }
 
@@ -1129,18 +1111,18 @@ pub mod changes {
         pub token: &'a [u8],
     }
 
-    /// Parse the request in `arg` (trailer included); `None` — `EINVAL` —
+    /// Parse the request in `arg` (trailer included); `None` — `INVALID` —
     /// when the bytes before the trailer are not one request or a field
     /// exceeds its bound.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let arg = trailer::record(arg)?;
-        let plen = le_u16(arg, 0)? as usize;
+        let plen = le::u16_at(arg, 0)? as usize;
         if plen > PATH_MAX {
             return None;
         }
         let prefix = arg.get(2..2 + plen)?;
         let p = 2 + plen;
-        let tlen = le_u16(arg, p)? as usize;
+        let tlen = le::u16_at(arg, p)? as usize;
         if tlen > TOKEN_MAX || arg.len() != p + 2 + tlen {
             return None;
         }
@@ -1262,10 +1244,10 @@ pub mod changes {
     }
 
     fn record_at(b: &[u8], at: usize) -> Option<(Record<'_>, usize)> {
-        let mod_rev = le_u64(b, at)?;
+        let mod_rev = le::u64_at(b, at)?;
         let kind = *b.get(at + 8)?;
-        let kl = le_u16(b, at + 9)? as usize;
-        let vl = le_u32(b, at + 11)? as usize;
+        let kl = le::u16_at(b, at + 9)? as usize;
+        let vl = le::u32_at(b, at + 11)? as usize;
         let key = b.get(at + 15..at + 15 + kl)?;
         let val = b.get(at + 15 + kl..at + 15 + kl + vl)?;
         Some((
@@ -1283,13 +1265,13 @@ pub mod changes {
     pub fn decode_page(page: &[u8]) -> Option<Page<'_>> {
         let status = *page.first()?;
         let more = *page.get(1)? != 0;
-        let safe_rev = le_u64(page, 2)?;
-        let count = le_u32(page, 10)?;
+        let safe_rev = le::u64_at(page, 2)?;
+        let count = le::u32_at(page, 10)?;
         let mut p = HEAD_LEN;
         for _ in 0..count {
             p = record_at(page, p)?.1;
         }
-        let tlen = le_u16(page, p)? as usize;
+        let tlen = le::u16_at(page, p)? as usize;
         let token = page.get(p + 2..p + 2 + tlen)?;
         if page.len() != p + 2 + tlen || tlen > TOKEN_MAX {
             return None;

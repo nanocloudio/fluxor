@@ -1274,7 +1274,7 @@
     // and lets pointer events flow through `installPointerListeners`
     // → `__fluxor_pointer_queue` → `host_pointer_pop`. No more JS-
     // driven kernel reboots; bank's cursor + commands input handle
-    // the cycle natively, identical across pure-wasm / linux-split /
+    // the cycle natively, identical across pure-wasm / process-host-split /
     // pi5-split.
     function wireDisplayNavigation(el, scenario, surfacesByRole, _playlist) {
       if (!el) return;

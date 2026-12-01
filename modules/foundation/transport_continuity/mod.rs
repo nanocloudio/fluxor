@@ -49,6 +49,7 @@ use fluxor_rt::*;
 pub use fluxor_sdk::cores::transport_continuity_record::*;
 pub use fluxor_sdk::crypto::sha256::*;
 include!("heap_table.rs");
+use fluxor_abi::wire::crc32;
 pub use fluxor_sdk::cores::session_handoff::*;
 pub use fluxor_sdk::cores::transport_continuity::*;
 include!("stack.rs");
@@ -291,15 +292,6 @@ unsafe fn pump(s: &mut State, k: usize, now: u64) {
     }
 }
 
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
 mod params_def {
     use super::*;
     fluxor_rt::define_params! {
@@ -310,7 +302,7 @@ mod params_def {
                 let mut ok = true;
                 let mut i = 0usize;
                 while i < 8 {
-                    match (hex_nibble(*d.add(2 * i)), hex_nibble(*d.add(2 * i + 1))) {
+                    match (hex::nibble(*d.add(2 * i)), hex::nibble(*d.add(2 * i + 1))) {
                         (Some(a), Some(b)) => id[i] = (a << 4) | b,
                         _ => ok = false,
                     }
@@ -354,10 +346,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -6;
+        return abi::answer::NO_MEMORY;
     }
     // In place: the state is far larger than any stack frame here, and
     // all-zero memory is the empty provider (`TcStack::new`).
@@ -383,7 +375,7 @@ pub unsafe extern "C" fn module_new(
     if s.flows == 0 {
         let msg = b"[tc] refusing to construct: flows = 0 leaves no flow to move";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     match TcsFlows::take(sys.heap_alloc, usize::from(s.flows)) {
         Some(table) => s.core.flows = table,
@@ -391,7 +383,7 @@ pub unsafe extern "C" fn module_new(
             let msg = b"[tc] refusing to construct: the heap cannot hold `flows` flows \
                         (heap.arena_bytes below what heap_per_param sizes)";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
-            return abi::errno::ENOMEM;
+            return abi::answer::NO_MEMORY;
         }
     }
     0
@@ -447,11 +439,9 @@ unsafe fn log_refusal(s: &mut State) {
         n += k;
     };
     put(b"[tc] refused why=0x");
-    let mut hex = [0u8; 2];
-    let digits = b"0123456789abcdef";
-    hex[0] = digits[usize::from(c.last_refusal >> 4)];
-    hex[1] = digits[usize::from(c.last_refusal & 0xF)];
-    put(&hex);
+    let mut why = [0u8; 2];
+    hex::encode(&[c.last_refusal], &mut why);
+    put(&why);
     let mut num = |label: &[u8], v: u32| {
         put(label);
         let mut d = [0u8; 10];

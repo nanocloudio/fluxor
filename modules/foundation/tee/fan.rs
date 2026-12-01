@@ -62,9 +62,9 @@ fluxor_rt::module_facts! { state: FanState, arena: ARENA_BASE }
 ///
 /// The record is larger than the scratch: a topology the composer should not
 /// have built.
-const E_RECORD_TOO_LARGE: i32 = abi::errno::EOVERFLOW;
+const E_RECORD_TOO_LARGE: i32 = abi::answer::OVERFLOW;
 /// A transfer the checks before it said would land did not.
-const E_SHORT: i32 = abi::errno::EIO;
+const E_SHORT: i32 = abi::answer::IO_FAILED;
 
 /// The length of the record at the head of `chan`; 0 when none is waiting
 /// (or a mailbox's record is lent out).
@@ -147,10 +147,10 @@ unsafe fn construct(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<FanState>() {
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<FanState>());
     let s = &mut *(state as *mut FanState);
@@ -189,14 +189,14 @@ unsafe fn construct(
     };
     if let Some(m) = refuse {
         dev_log(sys, 1, m.as_ptr(), m.len());
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     s.scratch = (sys.heap_alloc)(s.scratch_len);
     if s.scratch.is_null() {
         let m = b"refusing to construct: the heap cannot hold scratch_bytes \
                   (heap.arena_bytes below what heap_per_param sizes)";
         dev_log(sys, 1, m.as_ptr(), m.len());
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     0
 }

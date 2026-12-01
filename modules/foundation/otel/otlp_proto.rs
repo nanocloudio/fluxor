@@ -173,7 +173,7 @@ fn build_module_attr(module: u16, out: &mut [u8]) -> usize {
     let mut av = [0u8; 16];
     let avlen = build_any_value_int(module as u64, &mut av);
     let mut p = ProtoBuf::new(out);
-    // Canonical semconv key (contracts/src/observability.rs FLUXOR_MODULE_INDEX).
+    // Canonical semconv key (crates/fluxor-contracts/src/observability.rs FLUXOR_MODULE_INDEX).
     p.put_len_field(1, b"fluxor.module.index");
     p.put_len_field(2, av.get(..avlen).unwrap_or(&[]));
     p.len_or_zero()
@@ -341,16 +341,8 @@ impl<'a> MetricProtoDoc<'a> {
         self.metric_count += 1;
     }
 
-    /// Append a scalar metric as an OTLP `Sum` (`Metric { name; sum }`).
-    pub fn sum(&mut self, name: &[u8], module: u16, t_nanos: u64, value: u64, monotonic: bool) {
-        self.sum_dim(name, module, 0, t_nanos, value, monotonic)
-    }
-
-    /// [`Self::sum`] with a composite dimension index (`0` = undimensioned).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "an OTLP datapoint is a flat record; a struct would just move the arg list"
-    )]
+    /// Append a scalar metric as an OTLP `Sum` (`Metric { name; sum }`), with
+    /// a composite dimension index (`0` = undimensioned).
     pub fn sum_dim(
         &mut self,
         name: &[u8],
@@ -368,12 +360,6 @@ impl<'a> MetricProtoDoc<'a> {
         mp.put_len_field(7, sum.get(..slen).unwrap_or(&[])); // Metric.sum
         let mlen = mp.len_or_zero();
         self.append_metric(metric.get(..mlen).unwrap_or(&[]));
-    }
-
-    /// Append a histogram metric as an OTLP `Histogram` with the fixed
-    /// 8-bucket ladder ([`HIST_BOUNDS_BITS`]).
-    pub fn histogram(&mut self, name: &[u8], module: u16, t_nanos: u64, buckets: &[u64]) {
-        self.histogram_bounded(name, module, 0, t_nanos, buckets, &HIST_BOUNDS_BITS)
     }
 
     /// Append a histogram with caller-supplied explicit-bound bit patterns and

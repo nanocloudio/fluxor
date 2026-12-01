@@ -41,17 +41,9 @@
 //! - `kind=0x01` ERASED    rc=0
 //! - `kind=0x02` WRITTEN   rc=bytes_written_so_far >> 10 (KB)
 //! - `kind=0x03` ACTIVATED rc=0
-//! - `kind=0xFF` FAILED    rc=negative errno
+//! - `kind=0xFF` FAILED    rc=negative answer
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -160,13 +152,6 @@ fn write_u16_le(dst: &mut [u8], offset: usize, value: u16) {
     dst[offset + 1] = b[1];
 }
 
-unsafe fn read_u32_le(p: *const u8) -> u32 {
-    (core::ptr::read(p) as u32)
-        | ((core::ptr::read(p.add(1)) as u32) << 8)
-        | ((core::ptr::read(p.add(2)) as u32) << 16)
-        | ((core::ptr::read(p.add(3)) as u32) << 24)
-}
-
 unsafe fn emit_status(s: &State, sys: &SyscallTable, kind: u8, rc: i32) {
     log_status(sys, kind, rc);
     if s.status_chan < 0 {
@@ -268,15 +253,15 @@ unsafe fn poll_response(s: &mut State, sys: &SyscallTable) -> Option<(u32, i32)>
         return None;
     }
     // Validate the frame.
-    let ty = read_u32_le(s.resp_buf.as_ptr());
+    let ty = le::read_u32(&s.resp_buf, 0);
     let len = u16::from_le_bytes([s.resp_buf[4], s.resp_buf[5]]) as usize;
     if ty != RESP_RESULT || len != RESP_PAYLOAD {
         // Malformed — drop and resync.
         s.resp_fill = 0;
         return None;
     }
-    let echoed = read_u32_le(s.resp_buf.as_ptr().add(FRAME_HDR));
-    let value = read_u32_le(s.resp_buf.as_ptr().add(FRAME_HDR + 4)) as i32;
+    let echoed = le::read_u32(&s.resp_buf, FRAME_HDR);
+    let value = le::read_u32(&s.resp_buf, FRAME_HDR + 4) as i32;
     s.resp_fill = 0;
     Some((echoed, value))
 }
@@ -352,12 +337,20 @@ unsafe fn pump(s: &mut State, sys: &SyscallTable) -> StepReturn {
             match declared_end(&s.page, s.slot_size) {
                 Some(end) => s.image_end = end,
                 None => {
-                    fail(s, sys, if s.slot_size == 0 { E_NOSYS } else { E_INVAL });
+                    fail(
+                        s,
+                        sys,
+                        if s.slot_size == 0 {
+                            answer::UNKNOWN_OP
+                        } else {
+                            answer::INVALID
+                        },
+                    );
                     return StepReturn::Continue;
                 }
             }
             if !send_bare_request(s, sys, REQ_ERASE) {
-                fail(s, sys, E_AGAIN);
+                fail(s, sys, answer::RETRY);
                 return StepReturn::Continue;
             }
             s.state = ST_AWAIT_ERASE;
@@ -399,7 +392,7 @@ unsafe fn pump(s: &mut State, sys: &SyscallTable) -> StepReturn {
             }
             if s.page_fill as usize == PAGE_SIZE {
                 if !send_write_request(s, sys, s.write_offset) {
-                    fail(s, sys, E_AGAIN);
+                    fail(s, sys, answer::RETRY);
                     return StepReturn::Continue;
                 }
                 s.state = ST_AWAIT_WRITE;
@@ -422,7 +415,7 @@ unsafe fn pump(s: &mut State, sys: &SyscallTable) -> StepReturn {
                 }
                 if s.image_end != 0 && s.write_offset >= s.image_end {
                     if !send_bare_request(s, sys, REQ_ACTIVATE) {
-                        fail(s, sys, E_AGAIN);
+                        fail(s, sys, answer::RETRY);
                         return StepReturn::Continue;
                     }
                     s.state = ST_AWAIT_ACTIVATE;
@@ -482,10 +475,10 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
@@ -523,11 +516,11 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let sys = &*s.syscalls;
 

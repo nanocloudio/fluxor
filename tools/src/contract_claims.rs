@@ -2,7 +2,7 @@
 //!
 //! The composer refuses a graph whose exercised claim has no provider, so a
 //! claim is what makes "no vault" a compose-time refusal rather than an
-//! `ENOSYS` at the first call. That only holds if every caller carries the
+//! `UNKNOWN_OP` at the first call. That only holds if every caller carries the
 //! claim: this lint reads each module's sources for an import of a claimed
 //! contract's op surface and fails a module whose manifest has no
 //! `[[resources]] requires_contract` for it.

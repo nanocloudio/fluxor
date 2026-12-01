@@ -1,7 +1,7 @@
 //! FS Asset Bank PIC Module — FS_CONTRACT-backed asset bank.
 //!
 //! Selects + streams files from any FS_CONTRACT provider (`fat32` on
-//! bare-metal, `linux_fs_dispatch` on the host). Receives FMP commands
+//! bare-metal, the host filesystem on a process host). Receives FMP commands
 //! for navigation; emits audio bytes downstream.
 //!
 //! # Architecture
@@ -13,12 +13,12 @@
 //!                    FS_CONTRACT (provider_call)
 //!                       |
 //!                       v
-//!                    fat32 / linux_fs_dispatch
+//!                    fat32 / host filesystem
 //! ```
 //!
 //! Each path opens via `provider_call(-1, FS_OPEN, path, len)` and the
 //! body streams out via `FS_READ`. Files are walked one at a time —
-//! the next path opens only after the current FD reaches EOF (or the
+//! the next path opens only after the current file reaches EOF (or the
 //! user issues a navigation command).
 //!
 //! The navigation, FMP-command, param and streaming machinery lives in
@@ -56,14 +56,6 @@
 //!   - `status` : `{ index: u16, count: u16, file_type: u8, flags: u8 }`
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -92,20 +84,20 @@ const FS_CLOSE: u32 = abi::registry::fs::CLOSE;
 const FS_OPENDIR: u32 = abi::registry::fs::OPENDIR;
 const FS_READDIR: u32 = abi::registry::fs::READDIR;
 
-/// Close any currently open FD. Used between selections + on
+/// Close any currently open file. Used between selections + on
 /// auto-advance EOF detection.
 #[inline]
 unsafe fn backend_close(s: &mut BankState) {
-    if s.fs_fd >= 0 {
+    if s.fs_file >= 0 {
         (s.sys().provider_call)(
-            s.fs_fd,
+            s.fs_file,
             FS_CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.fs_fd = -1;
+        s.fs_file = -1;
     }
 }
 
@@ -122,10 +114,10 @@ const SCAN_BATCHES_PER_STEP: usize = 16;
 /// FS_CLOSE. Populates `paths[]` with files under `dir_path` whose names
 /// match `formats`; subdirectories are skipped.
 ///
-/// Resumable: `OPENDIR` or `READDIR` answering `EAGAIN` ("not yet":
+/// Resumable: `OPENDIR` or `READDIR` answering `RETRY` ("not yet":
 /// nothing was consumed, the cursor did not move) parks the scan with its
 /// directory handle in `scan_handle`, and the core re-invokes it next step
-/// to continue from the same cursor. `EAGAIN` is never end-of-directory.
+/// to continue from the same cursor. `RETRY` is never end-of-directory.
 /// Answers true once decided: drained, the path table full, or a real
 /// failure (logged; whatever was listed before it stays).
 unsafe fn backend_scan(s: &mut BankState) -> bool {
@@ -138,7 +130,7 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
     let mut dir_path = [0u8; MAX_PATH_LEN];
     dir_path[..dlen].copy_from_slice(&s.dir_path[..dlen]);
     if s.scan_handle < 0 {
-        let dir_fd = (s.sys().provider_call)(
+        let dir_file = (s.sys().provider_call)(
             -1,
             FS_OPENDIR,
             dir_path.as_mut_ptr(),
@@ -146,16 +138,16 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
             core::ptr::null_mut(),
             0,
         );
-        if dir_fd == E_AGAIN {
+        if dir_file == answer::RETRY {
             // The provider is not up yet, or the directory's sectors are
             // being fetched: ask again next step.
             return false;
         }
-        if dir_fd < 0 {
+        if dir_file < 0 {
             log_info(s, b"[fs_bank] OPENDIR fail");
             return true;
         }
-        s.scan_handle = dir_fd;
+        s.scan_handle = dir_file;
         // Reset path table — the scan owns it.
         s.path_count = 0;
         let mut i = 0;
@@ -164,7 +156,7 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
             i += 1;
         }
     }
-    let dir_fd = s.scan_handle;
+    let dir_file = s.scan_handle;
     let mut drained = false;
     let mut batches = 0usize;
     while !drained {
@@ -175,14 +167,14 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
         // Use `s.buf` as the readdir output buffer; nothing streams
         // while the path table is being built.
         let n = (s.sys().provider_call)(
-            dir_fd,
+            dir_file,
             FS_READDIR,
             core::ptr::null_mut(),
             0,
             s.buf.as_mut_ptr(),
             BUF_SIZE,
         );
-        if n == E_AGAIN {
+        if n == answer::RETRY {
             return false;
         }
         if n < 0 {
@@ -225,7 +217,7 @@ unsafe fn backend_scan(s: &mut BankState) -> bool {
         }
     }
     (s.sys().provider_call)(
-        dir_fd,
+        dir_file,
         FS_CLOSE,
         core::ptr::null_mut(),
         0,
@@ -260,7 +252,7 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
             return ReadOutcome::Yield(if moved_any { 2 } else { 0 });
         }
         n = (s.sys().provider_call)(
-            s.fs_fd,
+            s.fs_file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -292,10 +284,10 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
     if !hit_eof_or_err {
         return ReadOutcome::Yield(2); // Budget exhausted with data still flowing.
     }
-    // EAGAIN: provider has no bytes ready but the file isn't finished
+    // RETRY: provider has no bytes ready but the file isn't finished
     // (async FS provider). Yield and re-read next tick rather than
     // treating "not ready" as EOF.
-    if n == -11 {
+    if n == abi::answer::RETRY {
         return ReadOutcome::Yield(if moved_any { 2 } else { 0 });
     }
     ReadOutcome::EndOfStream
@@ -306,7 +298,7 @@ unsafe fn backend_stream(s: &mut BankState) -> ReadOutcome {
 unsafe fn hb_extra(s: &mut BankState, p: *mut u8, q: usize) -> usize {
     let start = q;
     let mut q = q;
-    if s.fs_fd >= 0 && s.total_bytes_emitted == s.hb_last_bytes {
+    if s.fs_file >= 0 && s.total_bytes_emitted == s.hb_last_bytes {
         s.hb_stall = s.hb_stall.saturating_add(1);
     } else {
         s.hb_stall = 0;

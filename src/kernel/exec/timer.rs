@@ -89,7 +89,7 @@ static TICK_COUNT: AtomicU32 = AtomicU32::new(0);
 /// fault stopped its dispatch. The module's fault policy is read here:
 /// under `Tolerate` a budget overrun is telemetry only.
 ///
-/// Returns the slot index on success, or -1 if full.
+/// Returns the slot index on success, or `NO_SPACE` when every slot is held.
 ///
 /// Called on the scheduler thread. A slot is written only while the handler
 /// does not dispatch it (inactive), and dispatch starts with the release of
@@ -114,7 +114,7 @@ pub fn register_module(
         let held_by = |s: &TimerSlot| (!s.latch.is_active()).then_some(s.module_index);
         let Some(idx) = claim_slot(slots, count, held_by, module_index) else {
             crate::error!("[timer] full ({MAX_TIMER_MODULES} slots)");
-            return -1;
+            return crate::kernel::sys::answer::NO_SPACE;
         };
         let slot = &mut slots[idx];
         if slot.module_index != module_index {
@@ -162,7 +162,7 @@ pub(super) unsafe fn clear_slots() {
 /// step's answer and budget check go to the slot's latch.
 ///
 /// Sets `scheduler::current_module_index` to the slot's module index for
-/// the duration of each step so the runtime EACCES gate
+/// the duration of each step so the runtime DENIED gate
 /// (`scheduler::deny_interrupt_mode_syscall`) fires correctly if the step
 /// body inadvertently calls `provider_call` / `channel_read` /
 /// `channel_write`. The original current-module pointer is restored after
@@ -226,12 +226,6 @@ pub(super) fn slot_metrics(idx: usize) -> Option<InterruptMetrics> {
         let slots = &*slots_ptr;
         (idx < COUNT as usize && slots[idx].latch.is_active()).then(|| slots[idx].metrics)
     }
-}
-
-/// The number of claimed `timer` slots.
-pub(super) fn count() -> u8 {
-    // SAFETY: a u8 static; aligned read.
-    unsafe { COUNT }
 }
 
 /// The bridges of `module_index`'s dispatching slot.

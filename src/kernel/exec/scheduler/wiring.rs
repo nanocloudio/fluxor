@@ -49,7 +49,7 @@ fn collect_channels(
                 Side::Out => edge.from_port_index as usize,
                 Side::In => edge.to_port_index as usize,
             };
-            if port_idx < out.len() && out[port_idx] == -1 {
+            if port_idx < out.len() && out[port_idx] == NO_CHANNEL {
                 out[port_idx] = chan_for_side;
                 if port_idx >= count {
                     count = port_idx + 1;
@@ -96,9 +96,9 @@ pub fn populate_module_ports_from_edges(module_idx: usize, instantiated: usize) 
         let p = &raw mut SCHED;
         &mut *p
     };
-    let mut in_chans = [-1i32; MAX_PORTS + 1];
-    let mut out_chans = [-1i32; MAX_PORTS + 1];
-    let mut ctrl_chans = [-1i32; MAX_PORTS + 1];
+    let mut in_chans = [NO_CHANNEL; MAX_PORTS + 1];
+    let mut out_chans = [NO_CHANNEL; MAX_PORTS + 1];
+    let mut ctrl_chans = [NO_CHANNEL; MAX_PORTS + 1];
     let in_count = collect_input_channels(&sched.edges, module_idx, &mut in_chans);
     let out_count = collect_output_channels(&sched.edges, module_idx, &mut out_chans);
     let ctrl_count = collect_ctrl_channels(&sched.edges, module_idx, &mut ctrl_chans);
@@ -167,8 +167,7 @@ pub enum InstantiateResult {
     Error(i32),
 }
 
-/// Synchronous per-module instantiation — all large locals live on the
-/// regular call stack rather than in the async future state machine.
+/// Instantiate one module; its large locals live in this frame alone.
 #[inline(never)]
 pub fn instantiate_one_module(
     loader: &ModuleLoader,
@@ -180,15 +179,27 @@ pub fn instantiate_one_module(
     module_ports: &mut [ModulePorts],
 ) -> InstantiateResult {
     // Channel collection — large arrays stay on sync stack
-    let mut in_chans = [-1i32; MAX_PORTS + 1];
-    let mut out_chans = [-1i32; MAX_PORTS + 1];
-    let mut ctrl_chans = [-1i32; MAX_PORTS + 1];
+    let mut in_chans = [NO_CHANNEL; MAX_PORTS + 1];
+    let mut out_chans = [NO_CHANNEL; MAX_PORTS + 1];
+    let mut ctrl_chans = [NO_CHANNEL; MAX_PORTS + 1];
     let in_count = collect_input_channels(edges, module_idx, &mut in_chans);
     let out_count = collect_output_channels(edges, module_idx, &mut out_chans);
     let ctrl_count = collect_ctrl_channels(edges, module_idx, &mut ctrl_chans);
-    let in_chan = if in_count > 0 { in_chans[0] } else { -1 };
-    let out_chan = if out_count > 0 { out_chans[0] } else { -1 };
-    let ctrl_chan = if ctrl_count > 0 { ctrl_chans[0] } else { -1 };
+    let in_chan = if in_count > 0 {
+        in_chans[0]
+    } else {
+        NO_CHANNEL
+    };
+    let out_chan = if out_count > 0 {
+        out_chans[0]
+    } else {
+        NO_CHANNEL
+    };
+    let ctrl_chan = if ctrl_count > 0 {
+        ctrl_chans[0]
+    } else {
+        NO_CHANNEL
+    };
 
     let ports = &mut module_ports[instantiated];
     if !populate_ports(
@@ -357,8 +368,6 @@ pub fn instantiate_one_module(
     InstantiateResult::Done
 }
 
-// Platform-specific graph setup and domain loop functions have been moved
-// to their respective platform files (rp.rs, bcm2712.rs).
-// They use the pub(crate) accessors: prepare_graph(), instantiate_one_module(),
-// sched_mut(), validate_buffer_groups(), compute_downstream_latency(),
-// pass::run().
+// Each platform's graph setup and domain loop use these accessors:
+// prepare_graph(), instantiate_one_module(), sched_mut(),
+// validate_buffer_groups(), compute_downstream_latency(), pass::run().

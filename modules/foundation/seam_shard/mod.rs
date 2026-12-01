@@ -344,10 +344,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<ShardState>() {
-        return -6;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<ShardState>());
     let s = &mut *(state as *mut ShardState);
@@ -370,7 +370,7 @@ pub unsafe extern "C" fn module_new(
     if n == 0 {
         let m = b"[seam_shard] refusing to construct: no shard output wired (decide_1)";
         dev_log(sys, 1, m.as_ptr(), m.len());
-        return -22;
+        return abi::answer::INVALID;
     }
     s.shards = n;
     0

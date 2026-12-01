@@ -19,14 +19,6 @@
 //! **Pipeline:** standalone (no input/output channels needed)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -106,10 +98,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<TestFaultState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
 
         let s = &mut *(state as *mut TestFaultState);
@@ -141,7 +133,7 @@ pub unsafe extern "C" fn module_new(
             }
         }
         if s.mode == 5 {
-            return -22;
+            return abi::answer::INVALID;
         }
 
         0 // Ready
@@ -171,7 +163,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // Mode 1: Return error code
                 if s.faulted == 0 {
                     s.faulted = 1;
-                    return StepReturn::error(-1); // Error
+                    return StepReturn::error(abi::answer::FAILED); // Error
                 }
                 // After restart, will error again when step_count >= delay_steps
                 StepReturn::Continue

@@ -148,7 +148,7 @@ pub struct HandshakeDriver {
     /// rather than walked against this instance's anchors.
     pub chain_by_platform: bool,
     /// The platform has not answered for the held Certificate message yet
-    /// (`trust` VERIFY answered `EAGAIN`): it is asked again each step.
+    /// (`trust` VERIFY answered `RETRY`): it is asked again each step.
     pub platform_pending: bool,
     /// The CertificateVerify scheme, signature span and content hash the
     /// job verifies.

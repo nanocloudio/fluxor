@@ -62,7 +62,7 @@ extern "C" {
     /// bytes accepted, or negative when the socket refused them.
     fn host_ws_link_send(handle: i32, opcode: u32, data: *const u8, len: usize) -> i32;
 
-    /// Describe the oldest message still to be taken: `-1` when there is
+    /// Describe the oldest message still to be taken: `RETRY` when there is
     /// none, otherwise `(opcode << 24) | bytes_remaining`.
     fn host_ws_link_next(handle: i32) -> i32;
 
@@ -434,8 +434,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<WsState>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<WsState>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null. The

@@ -2,7 +2,7 @@
 //!
 //! No real silicon; the kernel runs as a wasm32 module instantiated
 //! by a host (browser, wasmtime, edge runtime). Kernel capacity is
-//! stated per kernel platform in `kernel::config` (`profile_wasm`).
+//! stated per kernel profile in `kernel::config` (`profile_static`).
 //!
 //! See `docs/architecture/wasm_platform.md` for the platform model
 //! and the per-host docs (`wasm_browser_host.md`,

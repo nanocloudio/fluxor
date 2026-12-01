@@ -7,6 +7,10 @@ id = "rp2350"
 family = "rp2"
 description = "RP2350 (dual Cortex-M33)"
 runtime = "rp2350"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x01
 module_abi = "thumbv8m"
 
 [build]
@@ -232,6 +236,9 @@ ram_size = "0x82000"
 rom_size = "0x8000"
 
 [kernel]
+# The kernel capacity profile, by shape: one static pool, split per graph between tables and arenas
+# (`kernel::config::profile_mcu`, `cfg(fluxor_profile)`).
+profile = "mcu"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
@@ -466,9 +473,9 @@ icache = "node"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 # `pio` is not the platform's: the `pio_rp` module answers it (cyw43's
 # gSPI commands and PIO program streams alike).
-platform = ["gpio", "platform_dma", "platform_dma_fd"]
+platform = ["gpio", "platform_dma", "platform_dma_handle"]

@@ -85,6 +85,10 @@ pub struct TestArgs {
     /// Skip the build step (use the artifacts already on disk).
     #[arg(long)]
     pub skip_build: bool,
+    /// Skip the deploy step: run whatever image the board already holds
+    /// (one flash, then many runs). The record's stage says so.
+    #[arg(long)]
+    pub skip_deploy: bool,
     /// Take over the rig lock even when its owner is alive. The displaced
     /// owner is named on stderr.
     #[arg(long)]
@@ -388,6 +392,7 @@ fn cmd_test(args: TestArgs) -> Result<()> {
     install_signal_handlers();
     let options = RunOptions {
         skip_build: args.skip_build,
+        skip_deploy: args.skip_deploy,
         force_lock: args.force,
         hold: args.hold.map(|m| Duration::from_secs(m * 60)),
         diagnose_on_abort: args.diagnose,
@@ -985,7 +990,7 @@ mod tests {
     #[test]
     fn every_embedded_board_declares_power_off() {
         let mut checked = 0;
-        for (id, src) in crate::rig::board::EMBEDDED_BOARDS {
+        for (id, src) in crate::rig::board::embedded_boards() {
             let Some(rig) = parse_board_rig_str(src, id).unwrap() else {
                 continue;
             };

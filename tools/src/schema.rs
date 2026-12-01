@@ -13,10 +13,7 @@ use serde_json::Value;
 /// checkable rather than merely intended to agree.
 use fluxor_abi::config::route_handler as handler_id;
 
-/// TLV header: magic + version
-const TLV_MAGIC: u8 = 0xFE;
-const TLV_VERSION: u8 = 0x01;
-const TLV_END: u8 = 0xFF;
+use fluxor_contracts::params_tlv::{TLV_END, TLV_MAGIC, TLV_VERSION};
 
 // ============================================================================
 // Env binds
@@ -245,8 +242,8 @@ fn pack_env_bind(
 /// One param of a schema as a test writes it by hand, bounded by its type's
 /// ceiling, with no enum values; nothing checked, so a test can state a
 /// schema `define_params!` would refuse.
-#[cfg(test)]
-pub(crate) fn raw_param(tag: u8, ptype: u8, default: u32, name: &str) -> Vec<u8> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn raw_param(tag: u8, ptype: u8, default: u32, name: &str) -> Vec<u8> {
     let mut b = vec![tag, ptype];
     b.extend_from_slice(&default.to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
@@ -295,19 +292,6 @@ impl ParamType {
     /// Whether the param is an integer, whose bounds are its value's.
     pub fn is_integer(self) -> bool {
         matches!(self, Self::U8 | Self::U16 | Self::U32)
-    }
-
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
-    fn wire_size(&self) -> Option<usize> {
-        match self {
-            Self::U8 => Some(1),
-            Self::U16 => Some(2),
-            Self::U32 => Some(4),
-            _ => None, // variable length
-        }
     }
 }
 
@@ -362,8 +346,8 @@ impl ParamSchema {
     }
 
     /// A schema of `params`, as a test states one.
-    #[cfg(test)]
-    pub(crate) fn from_params(params: Vec<SchemaParam>) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_params(params: Vec<SchemaParam>) -> Self {
         let name_map = params
             .iter()
             .enumerate()
@@ -483,7 +467,7 @@ impl ParamSchema {
 /// Module-specific keys (pin, data_pin, etc.) are NOT listed here —
 /// the schema itself determines which YAML keys are valid params.
 /// Unknown keys are silently skipped by pack_param().
-pub(crate) const SKIP_KEYS: &[&str] = &[
+pub const SKIP_KEYS: &[&str] = &[
     "name",
     "type",
     // `[[variant]]` selection — resolution input, never a wire param.
@@ -512,7 +496,7 @@ pub(crate) const SKIP_KEYS: &[&str] = &[
 /// ends with one of these, a stripped form is also inserted into the
 /// key/value map so that e.g. `filter_envelope.attack_ms` matches
 /// schema param `filter_attack_ms`.
-pub(crate) const GROUPING_SUFFIXES: &[&str] = &["_envelope", "_config", "_settings", "_params"];
+pub const GROUPING_SUFFIXES: &[&str] = &["_envelope", "_config", "_settings", "_params"];
 
 /// Pack YAML module config into TLV format using schema.
 ///
@@ -872,14 +856,7 @@ pub fn tlv_basic_end(params: &[u8]) -> Option<usize> {
     if params.len() < 4 || params[0] != TLV_MAGIC {
         return None;
     }
-    let mut pos = 4usize;
-    while pos + 2 <= params.len() {
-        if params[pos] == TLV_END {
-            return Some(pos + 2);
-        }
-        pos += 2 + params[pos + 1] as usize;
-    }
-    None
+    fluxor_contracts::params_tlv::terminator_at(params, params.len()).map(|t| t + 2)
 }
 
 /// Refuse a packed params TLV (`params`) whose values the schema bounds
@@ -890,17 +867,13 @@ pub fn tlv_basic_end(params: &[u8]) -> Option<usize> {
 /// held to the same bounds. A param the instance does not set takes the
 /// module's default and is not checked.
 pub fn check_bounds(schema: &ParamSchema, params: &[u8], module_name: &str) -> Result<(), String> {
-    let Some(end) = tlv_basic_end(params) else {
+    if tlv_basic_end(params).is_none() {
         return Ok(());
-    };
+    }
     let mut totals: HashMap<u8, u64> = HashMap::new();
     // A blob's bytes still to come in its later chunks, per tag.
     let mut blob_left: HashMap<u8, u64> = HashMap::new();
-    let mut pos = 4usize;
-    while pos + 2 <= end && params[pos] != TLV_END {
-        let (tag, len) = (params[pos], params[pos + 1] as usize);
-        let value = &params[pos + 2..(pos + 2 + len).min(end)];
-        pos += 2 + len;
+    for (tag, value) in fluxor_contracts::params_tlv::entries(params) {
         let Some(p) = schema.params.iter().find(|p| p.tag == tag) else {
             continue;
         };
@@ -1542,18 +1515,7 @@ fn blob_entry_bytes(entry: &Value, what: &str) -> Result<Vec<u8>, String> {
 /// Decode a hex string (with optional spaces) into bytes.
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
     let hex: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    if !hex.len().is_multiple_of(2) {
-        return Err("hex string must have even number of characters".into());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    let mut i = 0;
-    while i < hex.len() {
-        let byte = u8::from_str_radix(&hex[i..i + 2], 16)
-            .map_err(|_| format!("invalid hex at position {i}"))?;
-        bytes.push(byte);
-        i += 2;
-    }
-    Ok(bytes)
+    crate::hash::unhex(&hex).ok_or_else(|| "not an even number of hex digits".to_string())
 }
 
 /// Resolve voice params from a data section reference.
@@ -1723,9 +1685,9 @@ pub fn entry_schema(
 ///   - `body` without → static (0)
 ///   - `source: files` → file (2)
 ///   - `proxy:` → proxy (3)
-pub(crate) fn expand_routes(
+pub fn expand_routes<S: std::hash::BuildHasher>(
     routes: &[Value],
-    kv: &mut HashMap<String, Value>,
+    kv: &mut HashMap<String, Value, S>,
     data_section: Option<&Value>,
 ) -> Result<(), String> {
     // The http module's TLV table (`define_params!`, host profile
@@ -1847,7 +1809,7 @@ pub(crate) fn expand_routes(
             // FS_CONTRACT-served file: `fs_path: "/web/INDEX.HTM"`.
             // The http module opens the file via `provider_call(-1,
             // FS_OPEN, ...)` against whichever module registered as
-            // the FS provider (`fat32` on bare-metal, `linux_fs_dispatch`
+            // the FS provider (`fat32` on bare-metal, the host filesystem
             // on the host).
             handler = handler_id::FS_FILE;
             kv.insert(format!("route_{i}_fs_path"), fs_path_val.clone());

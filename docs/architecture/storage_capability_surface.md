@@ -20,7 +20,7 @@ This document is the storage peer of `av_capability_surface.md` (AV),
 
 ## 1. Canonical surface family
 
-Source: `crates/fluxor-abi/src/contracts/storage/`, `contracts/src/vocabulary.rs`.
+Source: `crates/fluxor-abi/src/contracts/storage/`, `crates/fluxor-contracts/src/vocabulary.rs`.
 
 Storage pipelines move data on channels typed by `content_type` and
 exchange leased handles through the mesh Handle primitive. Four surfaces
@@ -80,7 +80,7 @@ Loadable modules carrying `provides = [...]` in their `manifest.toml`:
 | `storage.namespace` | `modules/foundation/fs_object`, `modules/foundation/fs_namespace`, `modules/fixtures/mem_ns` (a RAM test fixture) |
 | `storage.object`    | `modules/foundation/fs_object`, `modules/foundation/file_object` (read only) |
 
-The hosts carry no `provides` rows: on Linux and wasm these surfaces are
+The hosts carry no `provides` rows: on a process host and wasm these surfaces are
 served by platform dispatchers inside the runtime (§5) rather than by
 modules with manifests, so they register directly and never advertise a
 surface.
@@ -122,16 +122,16 @@ layer by binding to it once:
   `handle = -1` to the provider), and a handle an op through it mints is
   routed to the same provider. `provider_close` drops the binding without
   asking the provider anything. A bind to a name no layer carries is
-  `ENODEV`. The bound handle is a route, so it carries a generation: once
-  its layer goes (a live removal), the handle names nothing (`EBADF`) and a
+  `NO_DEVICE`. The bound handle is a route, so it carries a generation: once
+  its layer goes (a live removal), the handle names nothing (`BAD_HANDLE`) and a
   freed-then-reused module index never aliases it.
 
 The selector name `platform` is reserved: a bind to `platform` reaches
 the platform's own (kernel-registered) provider of the contract, beneath
 every module layer — the host filesystem on
-Linux, even when the graph carries a `fat32` of its own as the default.
+a process host, even when the graph carries a `fat32` of its own as the default.
 No module may register it: the loader's registration is refused
-(`EACCES`) and `validate_single_provider` rejects `volume: platform` on
+(`DENIED`) and `validate_single_provider` rejects `volume: platform` on
 a provider first. `file_block`'s `volume: platform` is how an image file
 on the host sits under a graph-local filesystem built on it.
 
@@ -140,7 +140,7 @@ Every handle an `fs` provider answers is wrapped by the kernel in a route
 given a handle naming the route, and every later op on the handle reaches
 that provider with its index, whatever the default layer is. A value no
 route names — a descriptor field never opened (0), a bare slot number, a
-handle kept past its close — is refused `EBADF` before it reaches a
+handle kept past its close — is refused `BAD_HANDLE` before it reaches a
 provider, rather than landing on whichever file holds that slot now. A
 route answers only its minter's owner; it dies with its provider's layer, a
 departing consumer's routes are closed at their providers, and a graph reset
@@ -201,10 +201,10 @@ the binary manifest; a binary manifest's claims are always counted.
 params, and `active_when_params = []`, an empty name or a repeated one.
 With none of the selector keys, the claim reaches
 the contract's default: the top-most
-unkeyed module provider, else the platform's own provider, else `ENOSYS`.
-The platform's own `fs` provider is the host's filesystem on Linux and
-wasm; on bcm2712 it serves workloads only, each inside a root of its own
-on the node's volume, and answers the node's own modules `ENOSYS`; the RP
+unkeyed module provider, else the platform's own provider, else `UNKNOWN_OP`.
+The platform's own `fs` provider is the host's filesystem on a process host
+and wasm; on bcm2712 it serves workloads only, each inside a root of its own
+on the node's volume, and answers the node's own modules `UNKNOWN_OP`; the RP
 targets have none.
 
 The composer checks every claim the instance exercises against the
@@ -232,7 +232,7 @@ the module, its claim and the fix:
   dependency. `gates_readiness` is tools-side only, never serialised, and
   refused on an output port;
 - a claim that names a volume no provider in the graph declares: at
-  runtime it would answer `ENODEV`;
+  runtime it would answer `NO_DEVICE`;
 - a claim that names `platform` where the target's platform does not
   answer the contract for that graph's modules;
 - a `selector_table` entry that is not `prefix=volume`, which the module
@@ -249,8 +249,8 @@ that claims a contract until the contract's default module provider is
 Ready, when that provider is deferred-ready; a module that is
 deferred-ready itself is not held. A keyed provider is never waited for.
 The loader registers a provider when its `module_new` returns, so a keyed
-`fat32` is reachable before its volume is mounted and answers `EAGAIN`
-until it is; a bind answers `ENODEV` for a name no layer carries, and the
+`fat32` is reachable before its volume is mounted and answers `RETRY`
+until it is; a bind answers `NO_DEVICE` for a name no layer carries, and the
 caller retries. `file_block` is deferred-ready and
 reports Ready only once its open has succeeded, which is how a
 filesystem built on it waits.
@@ -266,7 +266,7 @@ control channel (`ctl`, in[0]) mirroring the IP `addr_ctl` port: the
 platform backend that detects an insert or remove writes one command per
 record (`[cmd][prefix_len][prefix][volume_len][volume]`), and
 `module_step` drains and applies them. A remove revokes every open handle
-on that volume: the next op fails `ENODEV` and frees the slot, the
+on that volume: the next op fails `NO_DEVICE` and frees the slot, the
 storage handle lease / revocation contract enforced at the handle
 authority (this module, which owns every consumer-facing FS handle). An
 add installs a mount; like every mount, its volume is reached by name on
@@ -331,8 +331,8 @@ ref on the edge as the handle. Every request is one fixed record:
 
 | Op | Argument | Result |
 | --- | --- | --- |
-| `DESCRIBE` `0x2A00` | description record (40 B, written) | 0, or `EAGAIN` before attach |
-| `SUBMIT` `0x2A01` | request (40 B) | 0, `EAGAIN` when full, or a refusal |
+| `DESCRIBE` `0x2A00` | description record (40 B, written) | 0, or `RETRY` before attach |
+| `SUBMIT` `0x2A01` | request (40 B) | 0, `RETRY` when full, or a refusal |
 | `REAP` `0x2A02` | completion (80 B, written) | 1 when one was written, 0 when none |
 | `EXEC` `0x2A03` | request + completion (written) | the completion's status |
 | `READ_STREAM` `0x2A04` | request, op `READ` | data streamed on the channel |
@@ -383,19 +383,19 @@ attached, so they travel in that one record and the contract has no separate
 | Source | Serves |
 | --- | --- |
 | `nvme` | everything; 8 requests in flight on I/O queue 0 |
-| `sd` | one-block `SUBMIT`/`REAP` reads and writes (queue depth 1, writes copied at submit and on the card when they complete, `EXEC` answers `ENOSYS`), and `READ_STREAM` to restart the sector stream beside them at an LBA |
-| `flash_rp` (`store`) | the RP flash's 16 KiB data store in 4 KiB erase-sector blocks: reads, and writes that complete `LocalDurable` (queue depth 1, `EXEC` answers `ENOSYS`) |
+| `sd` | one-block `SUBMIT`/`REAP` reads and writes (queue depth 1, writes copied at submit and on the card when they complete, `EXEC` answers `UNKNOWN_OP`), and `READ_STREAM` to restart the sector stream beside them at an LBA |
+| `flash_rp` (`store`) | the RP flash's 16 KiB data store in 4 KiB erase-sector blocks: reads, and writes that complete `LocalDurable` (queue depth 1, `EXEC` answers `UNKNOWN_OP`) |
 | `file_block` | everything over one file reached through `fs` |
 | `crypt_block` | everything, as authenticated encryption over the source wired to its `lower` input |
 
 Every source that runs on a host is checked against one conformance corpus
 of these rules.
 
-#### Publishing a source to Linux
+#### Publishing a source over NBD
 
 `nbd_serve` consumes the source on its `blocks` input and serves it over NBD
-(fixed newstyle, simple replies) on a `net_proto` stream transport, so
-`nbd-client` attaches it as `/dev/nbdN`. It drives the source with
+(fixed newstyle, simple replies) on a `net_proto` stream transport, so a
+host's NBD client attaches it as a block device of its own. It drives the source with
 `SUBMIT`/`REAP` when the source reports `F_ASYNC` and `EXEC` otherwise,
 answers `FLUSH` only after the source's `FLUSH` completes, and honours `FUA`
 natively or as write-then-flush. Transmission flags, size and block size come
@@ -419,7 +419,7 @@ what `PUT` means:
 - A content-addressed put returns "ok" with the digest of the bytes it
   stored — durability is the hash itself.
 
-"Ok / errno" cannot express any of that. The fence does. Every storage op
+"Ok / answer" cannot express any of that. The fence does. Every storage op
 that completes successfully returns the strongest `Fence` it actually
 achieved.
 
@@ -543,10 +543,10 @@ the unknown tag to `Volatile` would silently weaken substitution.
 
 ### Provider behaviour
 
-The Linux host (`src/platform/linux/providers.rs::linux_fs_dispatch`)
-records a per-handle `Fence` on every successful op: durability-achieving
-ops (`FSYNC`, durable `PREALLOCATE`) record
-`Fence::LocalDurable { device_id: LINUX_FS_DEVICE_ID }`; every other op
+The process host's filesystem provider records a per-handle `Fence` on
+every successful op: durability-achieving ops (`FSYNC`, durable
+`PREALLOCATE`) record `Fence::LocalDurable` with the host filesystem's
+device id; every other op
 (`READ` / `WRITE` / `SEEK` / `STAT` / `OPEN` / `OPENDIR` / `READDIR`)
 records `Fence::Volatile`. Volatile-recording overwrites any prior
 `LocalDurable` so a slot's fence never reports stale durability. The
@@ -626,11 +626,12 @@ two remain equivalent operations achieving the same fence.
 
 ### Provider semantics in that vocabulary
 
-**Linux.** Byte durability is `fsync(2)` on the file descriptor. Name
-durability is `fsync(2)` on the parent directory (`FSYNC_NAME`) or, for
-`RENAME`, `rename(2)` followed by an fsync of the destination parent and,
-when it differs, the source parent. `RENAME` replaces an existing
-destination atomically. Achieved fence: `LocalDurable`.
+**Process host.** Byte durability is the host's sync of the open file.
+Name durability is a sync of the parent directory (`FSYNC_NAME`) or, for
+`RENAME`, the host's rename followed by a sync of the destination parent
+and, when it differs, the source parent. `RENAME` replaces an existing
+destination atomically. Achieved fence: `LocalDurable`. The host docs
+([host docs](../hosts/)) name the calls each host makes.
 
 **FAT32.** Byte durability is the block source's Flush after the data
 sectors and the file's own directory-entry size. The async surface
@@ -697,7 +698,7 @@ pub struct StorageHandle {
     pub object: ObjectId,        // mesh primitive #1
     pub kind: HandleKind,        // Object | Namespace | Stream
     pub permissions: u16,        // mesh permission bits of the grant (mesh primitive #2)
-    pub slot: u16,               // provider-local FD; crosses the syscall boundary
+    pub slot: u16,               // provider-local file; crosses the syscall boundary
     pub not_after: u64,          // mesh primitive #8 (Lease)
     pub hint: LocationHintBlob,  // mesh LocationHint, opaque blob
     pub revoked: bool,           // revoked by issuer or provider on unmount, reconfigure
@@ -711,11 +712,11 @@ Lifecycle rules:
   provider or host-side caller that keeps the slot's authority and lease.
 - The kernel gateway refuses a gated module any provider handle it was not
   minted, and releases the handle on `CLOSE` (`module_isolation.md`).
-- The Linux key store, configured with mesh roots, binds every op to a
+- The process host's key store, configured with mesh roots, binds every op to a
   verified grant (§3.1). Without roots it, the bcm2712 store and the HTTP and
   wasm object providers issue plain slot indices: a slot carries no
   capability, lease or revocation state, and their only handle limit is the
-  slot table (a full table answers `ENOMEM`).
+  slot table (a full table answers `NO_MEMORY`).
 - A provider that binds a handle to a verified mesh grant
   (`crates/fluxor-abi/src/contracts/mesh/capability.rs`, [`mesh.md`](mesh.md#authority)) uses
   the vocabulary in `handle.rs`. Storage has no permission vocabulary of
@@ -731,7 +732,7 @@ Lifecycle rules:
   (`lease_bound_ns`), so the handle never outlives its authority.
 - Revocation by such a provider (an unmount, a replicated store
   reconfiguration, an explicit revoke from the issuer) flips `revoked` and
-  frees the slot; the next op against it fails with `EACCES` or `ENODEV`.
+  frees the slot; the next op against it fails with `DENIED` or `NO_DEVICE`.
 
 ### 3.1 Presenting a grant to a store
 
@@ -749,7 +750,7 @@ its own presentation op:
    scope, truncated to an `ObjectId`. `fluxor modules cap mint --scope
    photos/` issues one.
 2. The store verifies the chain against its roots and its trusted clock
-   and answers a grant handle. A refused chain answers `EACCES`, with its
+   and answers a grant handle. A refused chain answers `DENIED`, with its
    `Refusal` written into the request's first byte. The chain rides the
    `data` span, so a chain of any length is presented without growing the
    record.
@@ -763,7 +764,7 @@ its own presentation op:
 4. A read handle opened under a grant dies with it, and `CLOSE` on the grant
    ends both.
 
-Anything else is `EACCES`:
+Anything else is `DENIED`:
 
 - an op on `-1`;
 - a key outside the scope, or a missing permission;
@@ -780,7 +781,7 @@ that do not parse fail the instance, rather than open it unguarded, and a
 guarded instance requires `time.wall` (its trusted clock, `[[requires_when]]
 active_when_params = ["roots"]`), so a target without one refuses the graph.
 Without `roots` the store is an unguarded local
-store: `PRESENT` answers `ENOSYS` and an op with `handle = -1` is served
+store: `PRESENT` answers `UNKNOWN_OP` and an op with `handle = -1` is served
 without a grant. The chain is verified in the module, with the SDK's
 SHA-256 and Ed25519; the kernel holds no roots.
 
@@ -871,14 +872,14 @@ record reports, one block (`object::Kept`):
 bytes; the store keeps and returns it and never interprets it.
 `retain_until_ms`, 0 for none, is judged on the store's clock. While an object
 is retained or held, a `DELETE` of it and a `PUT` or `PUT_STREAMED_COMMIT` over
-it are refused `ERETAINED`, decided at the write's linearization point.
+it are refused `RETAINED`, decided at the write's linearization point.
 
 `object::RETAIN` (`0x0F2C`) changes a live object's retention and hold in the
 same log order as writes: retention only extends, and a hold can be set and
 cleared. A grant authorizes it with the write permission.
 
 A provider that cannot keep these refuses a non-empty `key_ref`, a non-zero
-`retain_until_ms`, a `legal_hold` and `RETAIN` with `ENOSYS`, never ignoring
+`retain_until_ms`, a `legal_hold` and `RETAIN` with `UNKNOWN_OP`, never ignoring
 one, and reports none in `HEAD`. Every provider in this tree refuses them. A
 store that keeps them is one whose writes are durable and logged.
 
@@ -889,15 +890,15 @@ store that keeps them is one whose writes are durable and logged.
 The host platforms serve the storage surfaces the node itself reaches
 through dispatchers built into the runtime:
 
-- **Linux `file.data`** — `src/platform/linux/providers.rs`
-  (`linux_fs_dispatch`), libc-backed random-access file I/O with the
+- **Process-host `file.data`** — the host filesystem provider in the
+  host's platform, random-access file I/O on the host's files with the
   per-handle fence recording described in §2. It is registered node-only
   (`provider::register_node_only`): a caller acting with an authority of
-  its own is answered `EACCES` however it reaches it — by class byte or
+  its own is answered `DENIED` however it reaches it — by class byte or
   a `platform` bind.
 - **wasm peers** — `src/platform/wasm/fs.rs`, `namespace.rs`, and
   `object.rs` serve the same three contracts in the browser host. The
-  wasm `storage.object` answers `LIST` with `ENOSYS`: its reads fall
+  wasm `storage.object` answers `LIST` with `UNKNOWN_OP`: its reads fall
   through to `fetch()` against the page origin, which cannot be
   enumerated, and a listing of the written layer alone would omit objects
   `GET` serves.
@@ -905,13 +906,13 @@ through dispatchers built into the runtime:
 Every other storage surface is a module a graph composes: the versioned
 store (`modules/foundation/store`), a directory listing over `fs`
 (`modules/foundation/fs_namespace`, LIST/STAT under a `root` param, over
-`fat32` or the Linux host fs alike), the files under such a directory read
+`fat32` or the host filesystem alike), the files under such a directory read
 as objects (`modules/foundation/file_object`, HEAD/GET/RANGE_GET under the
 same `root`, composed beside `fs_namespace`), a store over a filesystem
 (`fs_object`), and a workload's rooted `fs` (`modules/foundation/owner_fs`).
 No target answers `storage.object` or `storage.namespace` as a platform
 fact: a graph that requires one without composing a provider is refused at
-compose, not answered `ENOSYS` at its first call.
+compose, not answered `UNKNOWN_OP` at its first call.
 
 ### What a workload reaches
 
@@ -925,38 +926,38 @@ owner-scoped or workload-scoped (`provider_scope`):
   workload alone;
 - a **workload-scoped** layer serves every caller acting with an authority
   of its own, and no caller acting with the node's. Only a node-owned
-  module registers one (`EACCES` otherwise), and only for a contract the
+  module registers one (`DENIED` otherwise), and only for a contract the
   registry marks `workload_served` (`fs`). It is how a workload reaches what
   the node holds: rooted, and charged to its own owner.
 
 An owner admitted to act with the node's authority (`ADD_FLAG_CREATOR_AUTHORITY`,
 see [reconfigure.md](reconfigure.md#adding-a-subgraph-with-the-nodes-authority))
 is not a workload here. It reaches the node's layers and the node-only
-platform providers as the node does (host paths on Linux), holds no storage
+platform providers as the node does (host paths on a process host), holds no storage
 line and is never rooted. Its own layers still serve it alone. Every handle a
 provider hands it is stamped with its own owner, answers that owner alone and
 is closed when it is released.
 
 **The workload layer.** A node graph that admits workloads with storage
-composes `owner_fs` above its own `fs` (`fat32`, or the Linux host fs):
+composes `owner_fs` above its own `fs` (`fat32`, or the host filesystem):
 
 ```yaml
   - name: owner_fs
-    root: /owners          # Linux: a host directory such as /var/lib/nanocloud.io/owners
+    root: /owners          # on a process host, a host directory
 ```
 
 `owner_fs` resolves a workload's paths beneath `<root>/<owner uid hex>/files/`,
 refusing `..`, a backslash or a NUL; a leading `/` is the root. It reaches
 the layer beneath with an ordinary call in its own frame: its own layer is
 invisible to the node, so the call lands on the node's `fs`. Every handle is
-a slot of its own table, stamped with its opener (`EBADF` to anyone else),
+a slot of its own table, stamped with its opener (`BAD_HANDLE` to anyone else),
 at most `max_open_per_owner` (32) per owner. `LINK`, `SYMLINK` and
-`READLINK` are `ENOSYS` and absent from its caps, so nothing inside a root
+`READLINK` are `UNKNOWN_OP` and absent from its caps, so nothing inside a root
 is ever a link it made; a symlink the host plants is not followed out by
 any path `owner_fs` builds, and lexical confinement plus the absence of link
 ops is the whole confinement on every target. Nothing in the layer waits:
 making, charging and removing a root are bounded jobs across steps, and a
-call that finds its root not ready is `EAGAIN`.
+call that finds its root not ready is `RETRY`.
 
 **Storage lines.** The kernel knows a cap and a count per owner, nothing
 about what a byte of storage is. A `CREATE` installs the owner's storage
@@ -971,7 +972,7 @@ refused its first charge, so it never gets a root. The costs are the
 layer's, one rule on every file system: a file costs its size plus 4096
 bytes, a directory or any other name 4096. A `WRITE` that would grow a
 file, a `PREALLOCATE`, an `OPEN_CREATE` or `MKDIR` of a new name past the
-cap is `ENOSPC`; an unlink, a truncate or a rmdir gives the bytes back. What
+cap is `NO_SPACE`; an unlink, a truncate or a rmdir gives the bytes back. What
 an existing root already holds is charged when the owner first reaches it,
 past its cap if need be (`LEDGER_HELD`): over its cap it can shrink but not
 grow.
@@ -988,14 +989,14 @@ volume.
 
 **Volumes.** A graph workload's volumes are the workload layer's to lend, not
 its `CREATE`'s (the graph backend answers a required `workload::volume`
-entry `ENOSYS`). The node agent writes records to `owner_fs`'s `ctl` input
+entry `UNKNOWN_OP`). The node agent writes records to `owner_fs`'s `ctl` input
 before the workload is created: `ADD{uid, dst, volume, path, ro}` /
 `REMOVE`, an `ADD` idempotent per `(uid, dst)`. `volume` names a keyed `fs`
-backend (bound by name) or `platform` (the Linux host path `path`); a
+backend (bound by name) or `platform` (the host path `path` on a process host); a
 workload path at or under `dst` (longest match) is served there, uncharged.
-A read-only volume refuses every change `EROFS`; the volume's own name is
-`EBUSY` to `UNLINK`, `RMDIR` and `RENAME`; a `RENAME` between a volume and
-anything else is `EXDEV`; a `REMOVE` revokes the handles open on it.
+A read-only volume refuses every change `READ_ONLY`; the volume's own name is
+`BUSY` to `UNLINK`, `RMDIR` and `RENAME`; a `RENAME` between a volume and
+anything else is `CROSS_DEVICE`; a `REMOVE` revokes the handles open on it.
 `owner_fs` drains its `ctl` at the top of every call and step, so a record
 written before the `CREATE` is applied before the workload's first call.
 
@@ -1006,7 +1007,7 @@ and goes with it.
 
 **Admission.** A workload whose modules claim a contract that nothing
 serves it — not its own subgraph, not a workload layer, not a platform
-provider that serves workloads — is refused at `CREATE` (`ENOSYS`), not
+provider that serves workloads — is refused at `CREATE` (`UNKNOWN_OP`), not
 answered at its first call. The composer leaves a workload's claim of a
 `workload_served` contract to that check: what serves it is the node's, not
 the workload's graph.
@@ -1016,7 +1017,7 @@ the workload's graph.
 Some consumers do not want a filesystem or a byte range; they want keys they
 can watch. The `store` module (`modules/foundation/store`) serves
 `storage.object` and `storage.namespace` over one keyspace with one revision
-clock, on Linux, bcm2712, UEFI and RP2350 alike, and a graph selects it by
+clock, on a process host, bcm2712, UEFI and RP2350 alike, and a graph selects it by
 composing it:
 
 ```yaml
@@ -1034,9 +1035,9 @@ it.
 - **Durable** (`durable: on`, `requires_contract = "fs"`): an append log
   `<dir>/store.log` of records `[rev u64][op u8][key_len u16][val_len u32][key][val]`,
   written through `fs` and fenced (`FSYNC`) before the write is acknowledged;
-  a `PUT` answers `EINPROGRESS` until its record is fenced, and the same
+  a `PUT` answers `IN_PROGRESS` until its record is fenced, and the same
   request asked again collects the outcome. One write is in flight at a
-  time; another is `EBUSY`. The log is never reopened for appending: the
+  time; another is `BUSY`. The log is never reopened for appending: the
   store replays it, copies its valid records to `store.cpy`, publishes that
   as `store.bak`, rewrites `store.log` from it and removes the backup, so a
   crash at any point leaves the old log or a complete backup, and a torn
@@ -1047,18 +1048,18 @@ it.
   `LocalDurable`, because under-reporting durability is the safe direction
   and a caller must not conclude a write outlived a power cut.
 
-A full object table is `ENOMEM`, an exhausted value arena `ENOSPC`; neither
+A full object table is `NO_MEMORY`, an exhausted value arena `NO_SPACE`; neither
 evicts a live key, since a consumer reads a missing key as a deletion and
 would tear down whatever that key named.
 
-The store refuses (`EINVAL`) a `PUT` of the empty key, which is the
+The store refuses (`INVALID`) a `PUT` of the empty key, which is the
 end-of-listing cursor on `LIST`, of
 a key that is not UTF-8, and of a key longer than `STORAGE_KEY_MAX` (255
 bytes, `handle.rs`), the longest name either listing carries. A
 precondition kind it does not know, or an `ETAG` without a whole revision,
-is `EINVAL` rather than an unconditional write. `HEAD` into a buffer too
-small for its record answers `ENOMEM`. A `PUT`, `HEAD` or `DELETE` whose
-`arg` cannot hold its fence trailer is `EINVAL`, refused before the op acts,
+is `INVALID` rather than an unconditional write. `HEAD` into a buffer too
+small for its record answers `NO_MEMORY`. A `PUT`, `HEAD` or `DELETE` whose
+`arg` cannot hold its fence trailer is `INVALID`, refused before the op acts,
 as the contract states for every op that carries a fence trailer.
 
 It keeps a monotone revision clock, uses a key's revision as the CAS
@@ -1066,7 +1067,7 @@ token, pages `namespace::LIST` and `object::LIST` with a cursor, and serve
 `CHANGES` from a bounded change history (`history`) — a read from before that window
 is answered `LOST` and the watcher relists, rather than being handed a gap
 (see Subscriptions below). A page that cannot
-hold one entry is `ENOMEM` on both listings, never an empty page that
+hold one entry is `NO_MEMORY` on both listings, never an empty page that
 returns the cursor it was given. Both cursors are the last name the page
 returned, so a write behind the cursor never shifts the page after it.
 
@@ -1085,7 +1086,7 @@ under its prefix changed, and reads what it needs, in bounded pages.
 - **A signalling handle.** `SUBSCRIBE` (`[prefix][flags]`) mints a
   subscription handle that signals (`abi_layers.md`, Handles): the store
   answers its own index, and the kernel hands it the subscription's doorbell
-  (`kernel::BIND_DOORBELL`). A refusal is `ENOMEM`, and the `store`
+  (`kernel::BIND_DOORBELL`). A refusal is `NO_MEMORY`, and the `store`
   module counts it against the `store_subs` pool (`LEDGER_DENY`) and names
   it in the log; `mem_ns` also holds each owner to
   a quota of its table. Each `SUBSCRIBE` is its own subscription.
@@ -1093,7 +1094,7 @@ under its prefix changed, and reads what it needs, in bounded pages.
   doorbell — the `store` module and `mem_ns` alike, with
   `kernel::DOORBELL_RING` — and a burst of rings before the consumer polls
   costs one wake. The handle is its minter's alone: the kernel refuses it to
-  any other owner, and its `LAST_FENCE` is `ENOSYS` — a subscription is a
+  any other owner, and its `LAST_FENCE` is `UNKNOWN_OP` — a subscription is a
   doorbell, not a view, and each read carries its own fence. A subscription
   ends with its handle: closing it, or releasing its minter, closes the
   store's index and frees the doorbell, so a ring after it rings nothing.
@@ -1117,7 +1118,7 @@ under its prefix changed, and reads what it needs, in bounded pages.
   changes after it.
 - **anything else** — the provider's continuation (up to
   `changes::TOKEN_MAX` bytes, never exactly 8), echoed back verbatim. One the
-  provider did not issue or no longer recognises is `EINVAL` or `LOST`, and
+  provider did not issue or no longer recognises is `INVALID` or `LOST`, and
   the consumer relists.
 
 A page whose `more` is clear always carries an 8-byte revision token; that is
@@ -1137,16 +1138,16 @@ from `mem_ns`.
 
 A `since` older than the store can answer is `LOST` — the 410 of a watch —
 and the consumer relists; so is a `since` past anything the store has issued
-(a store that restarted empty). `EAGAIN` means "not now" (a busy device, a
+(a store that restarted empty). `RETRY` means "not now" (a busy device, a
 spent walk budget); a read through its subscription is rung again when the
 store can answer, so a consumer woken only by its subscriptions never stalls
 on a wait. The key stores and `mem_ns` answer every read inside the call and
-never answer `EAGAIN`.
+never answer `RETRY`.
 
 | Provider | Change history | Walk per call |
 | --- | --- | --- |
-| Linux node store | 65536 revisions (`NODE_STORE_HISTORY`) | 4096 entries or keys (`CHANGES_SCAN_BUDGET`) |
-| Linux workload store | 4096 revisions (`OWNER_STORE_HISTORY`) | as the node store |
+| Process-host node store | 65536 revisions (`NODE_STORE_HISTORY`) | 4096 entries or keys (`CHANGES_SCAN_BUDGET`) |
+| Process-host workload store | 4096 revisions (`OWNER_STORE_HISTORY`) | as the node store |
 | bcm2712 store | 128 revisions (`HISTORY`) | the retained history; a relist page, one pass of the object table per record |
 | `mem_ns` | 32 entries (`LOG_CAP`) | 16 entries or bindings (`SCAN_BUDGET`) |
 
@@ -1154,7 +1155,7 @@ never answer `EAGAIN`.
 from the token and apply them by key, and on a cold start or `LOST` relist
 into a shadow table that is swapped in only when the last page lands — a
 table swapped in place is a torn table for any reader mid-scan. A module with
-several tables steps each; each polls its own subscription. A refused `SUBSCRIBE` other than `EAGAIN` is asked again after
+several tables steps each; each polls its own subscription. A refused `SUBSCRIBE` other than `RETRY` is asked again after
 a backoff, so a full table is not asked, and refused, on every step. Every
 store op goes to the store the consumer is given: the contract's default, or
 by selector a keyed volume or `platform`; a module names it by a `str` param
@@ -1179,7 +1180,7 @@ etag `HEAD` would report, and ends with a cursor; an empty cursor ends the
 listing. `namespace::LIST` pages the same way, each entry carrying a name
 and a kind. The provider fills whole entries while keeping room for the
 trailer that resumes after the last one (the cursor is that entry's key),
-and refuses with `ENOMEM` when not even one entry fits, so every page but
+and refuses with `NO_MEMORY` when not even one entry fits, so every page but
 the last makes progress (`list::min_out_cap`).
 
 The cursor is the last name the page returned, and the next page resumes
@@ -1190,7 +1191,7 @@ entry, and a key present for the whole listing is seen exactly once. Each
 page carries its own fence: `ViewConsistent` from the key stores,
 `Volatile` from the filesystem, wasm and `mem_ns` namespaces. A key longer
 than `STORAGE_KEY_MAX` cannot be carried by a cursor, so a provider that
-meets one in range refuses with `EOVERFLOW` rather than skip it.
+meets one in range refuses with `OVERFLOW` rather than skip it.
 
 `namespace::LIST` names come in two shapes, and a provider states its
 shape in `CAPS` with `caps::CHILD_NAMES`. A key-shaped provider (the key
@@ -1200,22 +1201,22 @@ directory-shaped provider (the filesystem and wasm namespaces; the bit set)
 lists the prefix's immediate children by name, so its cursor is a child
 name and never holds `/`, and a consumer joins prefix and name with one `/`
 to make the entry's key. A cursor of the wrong shape, or not UTF-8, was not
-issued by the provider: `EINVAL`. An `object::LIST` entry's key is the key `GET`,
+issued by the provider: `INVALID`. An `object::LIST` entry's key is the key `GET`,
 `HEAD` and `DELETE` take, and listing returns no handle. The request, page
 and cursor codec is `object::list` and `namespace::list`; providers and
 consumers share it.
 
 | Provider | `object::LIST` | `namespace::LIST` |
 | --- | --- | --- |
-| Linux key store (`store.rs`) | served, over its ordered map | served, same map |
+| Process-host key store (`store.rs`) | served, over its ordered map | served, same map |
 | bcm2712 key store (`store.rs`) | served, by ordered selection over its fixed table | served, same selection |
-| Linux HTTP range provider (`object.rs`) | `ENOSYS` | — |
-| Linux filesystem provider (`namespace.rs`) | — | served, immediate children of a directory in name order; a name that is not UTF-8 is not listed |
-| wasm (`object.rs`, `namespace.rs`) | `ENOSYS` | served by the host index, in UTF-8 byte order |
+| Process-host HTTP range provider (`object.rs`) | `UNKNOWN_OP` | — |
+| Process-host filesystem provider (`namespace.rs`) | — | served, immediate children of a directory in name order; a name that is not UTF-8 is not listed |
+| wasm (`object.rs`, `namespace.rs`) | `UNKNOWN_OP` | served by the host index, in UTF-8 byte order |
 | `mem_ns` fixture | — | served, over its binding table |
 | `fs_object` | served, by a scan of its directory | served, same scan |
 | `fs_namespace` | — | served, immediate children of a directory in name order; a name that is not UTF-8 is not listed |
-| `file_object` | `ENOSYS`: its directory is `fs_namespace`'s to list | — |
+| `file_object` | `UNKNOWN_OP`: its directory is `fs_namespace`'s to list | — |
 
 On bare metal, `modules/foundation/fat32` provides `file.data` over a
 `storage.block` channel: random-access reads through the FS contract,
@@ -1225,7 +1226,7 @@ through the FS contract's `OPENDIR` / `READDIR`. It does not implement
 the `storage.namespace` contract. Every directory or FAT walk is bounded
 per call, by sectors read (`DIR_SCAN_BUDGET_SECTORS`,
 `FAT_SCAN_BUDGET_SECTORS`) and by time (`CALL_BUDGET_US`), and answers
-`EAGAIN` with its position saved, so a caller asks again with the same
+`RETRY` with its position saved, so a caller asks again with the same
 arguments; the directories a path passes through are remembered between
 calls, so one operation's paths under a long directory resolve together.
 Once mounted, it settles the volume a step at a time — the free-cluster
@@ -1237,23 +1238,23 @@ arrives first settles the rest before it runs.
 `modules/foundation/fs_object` gives a board a store without a storage cluster:
 it provides `storage.object` and a key-shaped `storage.namespace` (`LIST`
 and `CAPS` only) over whatever serves the `fs` contract — `fat32` on bare
-metal, the host directory on Linux. Each object is one file under its
+metal, the host directory on a process host. Each object is one file under its
 `root` directory (default `/objects`), named by an 8.3 name drawn from 50
 bits of SHA-256 of the key, with the key, content type and etag (SHA-256
 of the body) in a header in front of the body. The name only finds the
 file; the header says whose it is, so two keys that collide are told apart
-and the second is refused `EEXIST`.
+and the second is refused `EXISTS`.
 
 | Property | Behaviour |
 | --- | --- |
-| Keys | 1..=255 bytes of UTF-8 (`STORAGE_KEY_MAX`); any other key is `EINVAL` |
-| Writes | `PUT` writes a temporary, fsyncs it and renames it over the object, answering `LocalDurable`; it needs `OPEN_CREATE`, `WRITE`, `FSYNC`, `UNLINK` and `RENAME` from the filesystem and is `ENOSYS` without them. `DELETE` unlinks and, with `FSYNC_NAME`, fences the removal |
-| Preconditions | `ANY` and `ABSENT`; `ETAG` is `ENOSYS` |
+| Keys | 1..=255 bytes of UTF-8 (`STORAGE_KEY_MAX`); any other key is `INVALID` |
+| Writes | `PUT` writes a temporary, fsyncs it and renames it over the object, answering `LocalDurable`; it needs `OPEN_CREATE`, `WRITE`, `FSYNC`, `UNLINK` and `RENAME` from the filesystem and is `UNKNOWN_OP` without them. `DELETE` unlinks and, with `FSYNC_NAME`, fences the removal |
+| Preconditions | `ANY` and `ABSENT`; `ETAG` is `UNKNOWN_OP` |
 | Crash | the old object or the new one, never a torn one; at worst a leftover temporary, which nothing reads and the next `PUT` of that key removes |
-| Pacing | a write answers `EINPROGRESS` and is asked again with the same bytes; each ask does at most one filesystem operation that walks or writes. Reads and listings answer `EAGAIN` while the filesystem does |
-| Concurrency | one write in flight (another is refused `EBUSY`) and one listing scan (another is answered `EAGAIN`); a request whose caller stops asking is superseded after `SUPERSEDE_AFTER` refusals |
+| Pacing | a write answers `IN_PROGRESS` and is asked again with the same bytes; each ask does at most one filesystem operation that walks or writes. Reads and listings answer `RETRY` while the filesystem does |
+| Concurrency | one write in flight (another is refused `BUSY`) and one listing scan (another is answered `RETRY`); a request whose caller stops asking is superseded after `SUPERSEDE_AFTER` refusals |
 | Listing | a page of at most `PAGE_KEYS` keys in key order, resumed after a cursor, each page a `Volatile` fence; a page opens every object in the store, so it suits tens or hundreds of keys |
-| Not offered | grants (`PRESENT` is `ENOSYS`), streamed puts, change subscription, namespace `LOOKUP` / `STAT` |
+| Not offered | grants (`PRESENT` is `UNKNOWN_OP`), streamed puts, change subscription, namespace `LOOKUP` / `STAT` |
 
 ### Files read as objects: `file_object` beside `fs_namespace`
 
@@ -1266,11 +1267,11 @@ other by that key.
 
 | Property | Behaviour |
 | --- | --- |
-| Keys | the path beneath `root`, joined as `fs_namespace` joins a prefix: unset, `root` is `/` and the key is the path `fs` opens; set, a leading `/` stays beneath it. A component that climbs (`..`) or a NUL byte is `EACCES`; the confinement is lexical, as `fs` itself is |
+| Keys | the path beneath `root`, joined as `fs_namespace` joins a prefix: unset, `root` is `/` and the key is the path `fs` opens; set, a leading `/` stays beneath it. A component that climbs (`..`) or a NUL byte is `DENIED`; the confinement is lexical, as `fs` itself is |
 | `root` | at most 96 bytes; a longer one fails `module_new` with a log line, in both modules, rather than being cut or ignored (which would serve `/`) |
-| Reads | `GET` holds the file open as the handle (8 at once, `EBUSY` past them), `RANGE_GET` reads from any offset (a short count at the tail, 0 past it), `HEAD` answers size, mtime, no content type and the 8-byte etag `fs_namespace`'s `STAT` gives the same file; every read is `Volatile`, and the file system's `EAGAIN` is passed on |
-| Absent | a key naming nothing, or a directory, is `ENOENT` from `GET` and `ENXIO` from `HEAD` |
-| Writes | none: `PUT`, `DELETE`, `RETAIN` and the streamed puts are `EROFS`, and `CAPS` sets neither `WRITE` nor `LIST`. A consumer that also caches what it computes (a scan) composes a store for that |
+| Reads | `GET` holds the file open as the handle (8 at once, `BUSY` past them), `RANGE_GET` reads from any offset (a short count at the tail, 0 past it), `HEAD` answers size, mtime, no content type and the 8-byte etag `fs_namespace`'s `STAT` gives the same file; every read is `Volatile`, and the file system's `RETRY` is passed on |
+| Absent | a key naming nothing, or a directory, is `NOT_FOUND` from `GET` and `HEAD` |
+| Writes | none: `PUT`, `DELETE`, `RETAIN` and the streamed puts are `READ_ONLY`, and `CAPS` sets neither `WRITE` nor `LIST`. A consumer that also caches what it computes (a scan) composes a store for that |
 | Owners | node-owned and owner-scoped, like `fs_namespace`: a handle answers its opener alone and goes with it on `OWNER_RELEASED` |
 
 These are one adapter family; content-addressed, replicated, and

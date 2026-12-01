@@ -20,7 +20,7 @@ digest = sha256( "semantic_epoch"\0 SEMANTIC_EPOCH
                + CONTRACTS_PLATFORM_SRC_HASH )
 ```
 
-Every ABI number — contract ids, opcodes, permission bits, errno, poll bits,
+Every ABI number — contract ids, opcodes, permission bits, answer, poll bits,
 channel message types, the handle word's bit split — is declared once, in
 `crates/fluxor-abi/registry/registry.toml`. `fluxor abi-regen` generates
 `crates/fluxor-abi/src/registry.rs` from it, and that generated file is one of
@@ -64,7 +64,7 @@ artefacts that attest a surface nobody has.
 ## Where the digest ends up
 
 ```
-          crates/fluxor-abi/src/** + contracts/src/**
+          crates/fluxor-abi/src/** + crates/fluxor-contracts/src/**
           (token-hashed with SEMANTIC_EPOCH)
                               │
                       fluxor abi-regen
@@ -140,7 +140,7 @@ different questions. Confusing two of them is the usual source of surprise:
 | Digest | Question it answers | Moves when |
 |---|---|---|
 | ABI surface digest (`io.fluxor.abi-surface`, "the epoch") | Can these bytes interoperate? | the module↔kernel interface changes |
-| `CONTRACTS_PLATFORM_SRC_HASH` | — (an input to the epoch, never consulted alone) | any token under `crates/fluxor-abi/src/` or `contracts/src/` (`fluxor-sdk` and `fluxor-rt` are library code and are not hashed) |
+| `CONTRACTS_PLATFORM_SRC_HASH` | — (an input to the epoch, never consulted alone) | any token under `crates/fluxor-abi/src/` or `crates/fluxor-contracts/src/` (`fluxor-sdk` and `fluxor-rt` are library code and are not hashed) |
 | input digest (`io.fluxor.input-digest`) | Are these bytes current? | any source the artefact is built from changes |
 | content address (lock `content` field) | Do two manifests deliver the same artefact? | the layer bytes change |
 | provenance record (store `provenance/` table) | Where did these bytes come from? | never — it is appended to, and lives BESIDE the manifest so re-stamping it cannot move the digest |
@@ -165,7 +165,7 @@ changed.
 ## How a change propagates
 
 ```
-edit crates/fluxor-abi/** or contracts/src/**
+edit crates/fluxor-abi/** or crates/fluxor-contracts/src/**
   → fluxor abi-regen            (rewrites the two pin sites)
   → cargo build                 (tools pick up the new constant)
   → fluxor publish              (artefacts stamped at the new epoch)

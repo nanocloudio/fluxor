@@ -17,11 +17,6 @@
 //! The entry points the HAL wires are at the end of this file; the
 //! mechanism is the `el0` module.
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 use crate::arch::atomic::{AtomicUsize, Ordering};
 
 /// EL0 stack usable size per isolated module (grows down toward the guard
@@ -73,8 +68,6 @@ use crate::kernel::exec::scheduler::MAX_MODULES;
 // AArch64 translation table constants (4KB granule)
 // ========================================================================
 
-/// Page/block size (4KB granule)
-const PAGE_SIZE: usize = 4096;
 /// Number of entries per page table level
 const TABLE_ENTRIES: usize = 512;
 /// L2 block size: 2MB (512 * 4KB)
@@ -89,7 +82,6 @@ const DESC_BLOCK: u64 = 0 << 1; // L1/L2: block descriptor (with VALID)
 
 // Lower attributes (block/page descriptors)
 const ATTR_IDX_SHIFT: u64 = 2; // AttrIndx[2:0] at bits [4:2]
-const ATTR_NS: u64 = 1 << 5; // Non-secure
 const AP_SHIFT: u64 = 6; // AP[2:1] at bits [7:6]
 const SH_SHIFT: u64 = 8; // SH[1:0] at bits [9:8]
 const AF: u64 = 1 << 10; // Access Flag
@@ -100,8 +92,6 @@ const _NG: u64 = 1 << 11; // Not Global (use ASID)
 const AP_EL1_RW: u64 = 0b00;
 /// EL1 RW, EL0 RW
 const AP_EL0_RW: u64 = 0b01;
-/// EL1 RO, EL0 no access
-const AP_EL1_RO: u64 = 0b10;
 /// EL1 RO, EL0 RO
 const AP_EL0_RO: u64 = 0b11;
 
@@ -115,7 +105,6 @@ const UXN: u64 = 1 << 54; // Unprivileged Execute-Never (EL0 XN)
 // MAIR attribute indices (must match MAIR_EL1 setup)
 const ATTR_IDX_NORMAL: u64 = 0;
 const ATTR_IDX_DEVICE: u64 = 1;
-const ATTR_IDX_NORMAL_NC: u64 = 2;
 
 /// The ASID a module's translations are tagged with: its index + 1, so
 /// ASID 0 stays the kernel's and no two modules share one. 16-bit ASIDs
@@ -152,19 +141,6 @@ fn max_asid() -> u64 {
 struct PageTable([u64; TABLE_ENTRIES]);
 
 /// L2 page table (covers 1GB).
-#[repr(C, align(4096))]
-struct L2PageTable([u64; TABLE_ENTRIES]);
-
-/// Per-module L2 page tables (one per module).
-/// Each module gets a custom L2 table that maps only its allowed regions.
-static mut MODULE_L2: [L2PageTable; MAX_MODULES] = {
-    const EMPTY: L2PageTable = L2PageTable([0; TABLE_ENTRIES]);
-    [EMPTY; MAX_MODULES]
-};
-
-/// Whether MMU isolation is enabled.
-static mut ISOLATION_ENABLED: bool = false;
-
 /// Per-module region info.
 #[derive(Clone, Copy)]
 struct ModuleRegions {
@@ -195,30 +171,6 @@ static mut MODULE_REGION_INFO: [ModuleRegions; MAX_MODULES] = [ModuleRegions::em
 // Helper functions
 // ========================================================================
 
-/// Align down to 2MB block boundary.
-#[inline]
-const fn align_down_2mb(addr: u64) -> u64 {
-    addr & !(L2_BLOCK_SIZE - 1)
-}
-
-/// Align up to 2MB block boundary.
-#[inline]
-const fn align_up_2mb(addr: u64) -> u64 {
-    (addr + L2_BLOCK_SIZE - 1) & !(L2_BLOCK_SIZE - 1)
-}
-
-/// L2 index for a given address.
-#[inline]
-const fn l2_index(addr: u64) -> usize {
-    ((addr >> 21) & 0x1FF) as usize // bits [29:21]
-}
-
-/// L1 index for a given address.
-#[inline]
-const fn l1_index(addr: u64) -> usize {
-    ((addr >> 30) & 0x1FF) as usize // bits [38:30]
-}
-
 /// Make a 2MB block descriptor.
 fn make_block_desc(phys: u64, attr_idx: u64, ap: u64, xn_el0: bool, xn_el1: bool) -> u64 {
     let pxn = if xn_el1 { PXN } else { 0 };
@@ -233,11 +185,6 @@ fn make_block_desc(phys: u64, attr_idx: u64, ap: u64, xn_el0: bool, xn_el1: bool
         | _NG // Use ASID for TLB matching
         | pxn
         | uxn
-}
-
-/// Make an L1 table descriptor pointing to an L2 table.
-fn make_table_desc(l2_addr: u64) -> u64 {
-    (l2_addr & !0xFFF) | DESC_VALID | DESC_TABLE
 }
 
 /// Register module regions (called during module instantiation).
@@ -274,30 +221,14 @@ pub fn register_module_regions(
     }
 }
 
-/// Check if MMU isolation is enabled.
-#[inline]
-pub fn is_enabled() -> bool {
-    // SAFETY: ISOLATION_ENABLED is a bool static; aligned read.
-    unsafe { ISOLATION_ENABLED }
-}
-
-/// Enable or disable MMU isolation.
-pub fn set_enabled(enabled: bool) {
-    // SAFETY: ISOLATION_ENABLED is a bool static; sole writer is the
-    // scheduler-thread `set_enabled` call.
-    unsafe {
-        ISOLATION_ENABLED = enabled;
-    }
-}
-
 // ========================================================================
 // EL1/EL0 transitions
 // ========================================================================
 
-/// The result of a protected call that could not be made (`-EFAULT`): a
+/// The result of a protected call that could not be made (`BAD_ADDRESS`): a
 /// fault, so the scheduler applies the module's policy. The module never
 /// runs at EL1.
-const EL0_FAIL_CLOSED: i32 = -14;
+const EL0_FAIL_CLOSED: i32 = crate::kernel::sys::answer::BAD_ADDRESS;
 
 // ========================================================================
 // L3 page tables
@@ -1777,7 +1708,7 @@ pub mod el0 {
         "lsr   x15, x14, #26", // EC
         "cmp   x15, #0x15",    // SVC from AArch64
         "b.eq  fluxor_el0_svc",
-        // ---- abort: record ESR/FAR/ELR, resume with EFAULT (-14) ----
+        // ---- abort: record ESR/FAR/ELR, resume with BAD_ADDRESS (-14) ----
         "str   x14, [x11, #120]", // fault_esr
         "mrs   x16, far_el1",
         "str   x16, [x11, #128]", // fault_far
@@ -1786,7 +1717,7 @@ pub mod el0 {
         "mov   w16, #1",
         "str   w16, [x11, #148]", // fault_pending = 1 (abort)
         "mov   x0, x11",
-        "movn  w1, #13", // outcome = -14 (EFAULT)
+        "movn  w1, #13", // outcome = -14 (BAD_ADDRESS)
         "b     fluxor_el0_resume",
         // An SVC is honoured only from its own veneer: ELR must be the
         // instruction after `svc #imm` in the trampoline page, and imm a
@@ -1913,7 +1844,7 @@ pub mod el0 {
         "mrs   x16, elr_el1",
         "str   x16, [x11, #136]", // fault_elr
         "mov   x0, x11",
-        "movn  w1, #21", // outcome = -22 (EINVAL)
+        "movn  w1, #21", // outcome = -22 (INVALID)
         "b     fluxor_el0_resume",
         // Past its deadline during a gateway op: record where it was and
         // resume the kernel as if the entry had faulted; the kernel's
@@ -1924,7 +1855,7 @@ pub mod el0 {
         "mov   w16, #3",
         "str   w16, [x11, #148]", // fault_pending = 3 (deadline)
         "mov   x0, x11",
-        "movn  w1, #109", // outcome = -110 (ETIMEDOUT)
+        "movn  w1, #109", // outcome = -110 (TIMED_OUT)
         "b     fluxor_el0_resume",
         // A lower-EL synchronous exception with no isolated call active on
         // this core: nothing legitimate runs at EL0 then. Fail stop.
@@ -2022,7 +1953,7 @@ pub mod el0 {
         "mov   w16, #3",
         "str   w16, [x11, #148]", // fault_pending = 3 (deadline)
         "mov   x0, x11",
-        "movn  w1, #109", // outcome = -110 (ETIMEDOUT)
+        "movn  w1, #109", // outcome = -110 (TIMED_OUT)
         "b     fluxor_el0_resume",
         // ---- fluxor_el1_catch (vector slot in w17) ----
         // The fail-stop path for every exception the kernel does not

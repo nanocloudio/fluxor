@@ -40,14 +40,6 @@
 //! Output: 24-byte MSG_TRAITS record (content type `SurfaceTraits`).
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -128,7 +120,6 @@ pub extern "C" fn module_init(_syscalls: *const c_void) {}
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
 #[no_mangle]
 #[link_section = ".text.module_new"]
-#[allow(clippy::too_many_arguments, reason = "fixed module_new ABI signature")]
 pub unsafe extern "C" fn module_new(
     _in_chan: i32,
     out_chan: i32,
@@ -141,10 +132,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<PanelState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut PanelState);
         s.syscalls = syscalls as *const SyscallTable;
@@ -170,11 +161,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut PanelState);
         if s.syscalls.is_null() || s.out_chan < 0 {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         if s.emitted {
             return StepReturn::Continue;

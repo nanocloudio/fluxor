@@ -4,12 +4,6 @@
     reason = "kernel + driver platform: MMIO, raw pointers, FFI, and bare-metal boot paths pervade the crate"
 )]
 
-#[cfg(any(
-    feature = "rp",
-    feature = "aarch64-metal",
-    feature = "host-linux",
-    feature = "host-wasm"
-))]
 pub use fluxor_abi as abi;
 
 /// Architecture primitives: the Cortex-M ones (barriers, interrupt masks,
@@ -19,19 +13,7 @@ pub use fluxor_abi as abi;
 /// Unconditional so that `arch::nvic`'s arithmetic is compiled — and its
 /// tests run — on host builds too. The asm-bearing half is ARM-gated inside.
 pub mod arch;
-#[cfg(any(
-    feature = "rp",
-    feature = "aarch64-metal",
-    feature = "host-linux",
-    feature = "host-wasm"
-))]
 pub mod kernel;
-#[cfg(any(
-    feature = "rp",
-    feature = "aarch64-metal",
-    feature = "host-linux",
-    feature = "host-wasm"
-))]
 pub mod platform;
 
 /// The loader's handoff, for the `uefi` platform.
@@ -40,10 +22,4 @@ pub use fluxor_contracts::boot;
 
 // Top-level re-export so kernel call sites can reach the canonical
 // FNV-1a hash as `crate::fnv1a32`. Implementation lives in `abi::wire`.
-#[cfg(any(
-    feature = "rp",
-    feature = "aarch64-metal",
-    feature = "host-linux",
-    feature = "host-wasm"
-))]
 pub use abi::wire::fnv1a32;

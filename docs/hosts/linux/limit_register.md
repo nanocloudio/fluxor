@@ -1,0 +1,115 @@
+# Limit register on a Linux host
+
+This page is the Linux host's half of the [limit register](../../architecture/limit_register.md):
+the deliberate ceilings of the Linux platform, its host providers and its
+target file, in the same form, under the same rules and checked by the same
+`limit-register` phase as the project register. The profile labels a row may
+name are the project register's.
+
+## Deliberate caps
+
+| Cap | Symbol | Source | Value | Reason |
+|---|---|---|---|---|
+| Linux instance tag | `TAG_MAX` | hosts/linux/net/src/instance.rs | 32 | Policy: the longest tag naming a node in the host registry. It rides whole in a link alias and in every rule-table name (`fx_<tag>_<inc>_<name>`, `fxr_<tag>_<inc>`), all far longer, and is a file name in `/run/fluxor/`; 32 leaves room for a readable operator name or a digest |
+| Linux link-name stem | `STEM_MAX` | hosts/linux/net/src/instance.rs | 6 | Host fact: a link name has 15 characters (IFNAMSIZ less its NUL), and `fx` + stem + `w` + any owner slot (five digits at most) must fit. Two live tags may not share a stem (`BUSY` at go-live), so the stem is what keeps their link names apart |
+| Linux instance rule priorities | `RULE_PRIORITY_MAIN` | hosts/linux/net/src/instance.rs | 32766 | Host fact: the host's `main` rule sits at 32766 and an instance's rule must come before it, so priorities are handed out from `RULE_PRIORITY_FIRST` (20000) up to it: 12766 live-or-uncollected instances on one host, then `NO_SPACE` |
+
+## Tables, arenas and budgets
+
+The Value column is the constant's first definition in its Source file, as a
+bare integer; a row whose value cannot be evaluated from its own file reads
+`—` and says why.
+
+| Cap | Symbol | Source | Value | Reason |
+|---|---|---|---|---|
+| Host-process sandboxes | `sandbox_range` | targets/host/linux.toml | 4096 | The sandbox-index range (`MAX_SANDBOXES`, generated from the host's `[kernel] sandbox_range`, which the composer reads too): the most owners the kernel admits for host-process workloads at once (`workload::admission`, the `sandboxes` pool), whose derived part is the owner table's workload slots and whose reserve (by default 64, `DEFAULT_RESERVES`) takes by default only what this range leaves; an explicit `capacity: { sandboxes }` past the range is refused at boot, and the composer's boot plan names it. An admission past the ceiling is `NO_MEMORY`, counted against `sandboxes`. The workload provider seats as many as its policy's ids hold, one slice each |
+| Workload slots | `SLOTS_MAX` | hosts/linux/workload/src/serve.rs | 4096 | The most sandbox slots a workload provider's handle names: a handle is its slot in the low 12 bits and the slot's generation above them, so one outliving its workload names nothing. The provider seats `min(SLOTS_MAX, ids / SLICE)` |
+| Workload id slice | `SLICE` | hosts/linux/workload/src/plan.rs | 65536 | The ids one workload has: an isolated workload's identity domain maps its `0..65536` to its slot's slice of the policy's range; a uid, gid or group of 65536 or more is refused (`DENIED`) |
+| Sessions held | `SESSIONS_MAX` | hosts/linux/workload/src/serve.rs | 256 | Policy: sessions (a command, a terminal, a workload's own output) open at once across a workload provider's lanes, each a process and descriptors pumped every pass; an open past it is refused `NO_MEMORY` |
+| Workload user database read | `USER_DB_MAX` | hosts/linux/workload/src/plan.rs | 4194304 | Policy: the largest user or group database in a workload's root that the workload provider parses when it resolves an OCI user. A larger one is never read in part: resolution fails `TOO_BIG` with a `[host_process] … larger than 4194304 bytes` warning, for every user including `root`. A database that cannot be read to its end fails with the read's answer and a warning. The database is parsed as bytes, line by line: a line that is not UTF-8 is skipped, the count logged, and the rest of the database resolves |
+| Workload `/dev` size | `DEV_SIZE` | hosts/linux/workload/src/plan.rs | 65536 | Policy: the bytes the memory filesystem at an isolated host-process workload's `/dev` may hold. It holds only mount points and links, which take no block, so this bounds what the workload writes there itself; a write past it is `NO_SPACE` in the workload |
+| Workload `/dev` files | `DEV_INODES` | hosts/linux/workload/src/plan.rs | 1024 | Policy: the files and directories the memory filesystem at a workload's `/dev` may hold, the device nodes and links included, so a workload cannot spend kernel memory there one empty file at a time |
+| Workload `/dev/shm` default | `DEV_SHM_DEFAULT` | hosts/linux/workload/src/plan.rs | 67108864 | Policy: the bytes a workload's `/dev/shm` may hold — the OCI default of 64 MiB, or the workload's memory quota when that is smaller. Pages written there are charged to the workload's own memory, so they count against the quota as well |
+| Host-mount jobs | `MAX_JOBS` | hosts/linux/volume/src/mount.rs | 16 | Policy: mounts, unmounts, projections and tree walks running or answered and not yet collected, across every caller of the volume provider's `host_mount`. A request past it is answered `RETRY` while the jobs holding the room still run (back-pressure); a caller's own oldest finished answer is dropped to make room |
+| Host-mount jobs per caller | `MAX_JOBS_PER_CALLER` | hosts/linux/volume/src/mount.rs | 4 | Policy: the share of `MAX_JOBS` one calling module (under one owner generation) may hold, so one caller's abandoned answers never cost another its room beyond their time to live |
+| Host-mount device stack depth | `STACK_DEPTH` | hosts/linux/volume/src/mount.rs | 8 | Sanity bound: layers of stacked block devices followed beneath a mount source looking for a network block device. A stack deeper than it counts as network-backed, so its mount is refused rather than admitted unattributed |
+| Memory projection default | `PROJECTION_MEMORY_DEFAULT` | hosts/linux/volume/src/mount.rs | 67108864 | Policy: the bytes a memory-backed `PROJECT` filesystem may hold when the request states no size (`P_SIZE`), or what its entries need when that is more. An orchestrator that bounds one by a workload's memory quota states the quota as the size |
+| Memory projection ceiling | `PROJECTION_MEMORY_MAX` | hosts/linux/volume/src/mount.rs | 1073741824 | Sanity bound: the most a memory-backed projection's filesystem may hold, stated or needed; a larger one is `TOO_BIG`, never a memory filesystem as large as the host's memory |
+| Datagram reply-from addresses | `DG_REPLY_FROM_MAX` | hosts/linux/net/src/sockets.rs | 64 | Policy: peers a Linux datagram endpoint remembers the local arrival address of, so a reply to that peer leaves from the address it asked at rather than the one the route prefers (which the asker, and connection tracking for a translated service, would not take for the answer). Past it the longest-unheard peer is replaced, and a forgotten peer is answered from the route's preferred source |
+| Linux host open files | `MAX_OPEN_FILES` | src/platform/linux/providers.rs | 256 | Policy: files and directory streams the Linux `fs` provider holds open at once for the whole node, sized for a replicated-state consumer's three handles a group beside everything else a node opens. An `OPEN`, `OPEN_CREATE` or `OPENDIR` past it is refused `NO_MEMORY` and the descriptor it opened is closed. The provider serves the node's authority alone; workloads open through the workload layer, which holds them to its own `max_open_per_owner`. Each open file is a route in the `handles` pool, which the table's size counts toward |
+| Linux host path argument | `LINUX_FS_PATH_MAX` | src/platform/linux/providers.rs | 255 | Policy: the longest path the Linux `fs` provider accepts, one byte short of its 256-byte scratch so the path is passed to libc NUL-terminated. A longer path is refused `TOO_BIG` on a single-path op, host or workload, and a `LINK` or `RENAME` with either path longer is refused `INVALID`; a path is never truncated |
+| Linux host child processes | `MAX_PROCS` | src/platform/linux/providers.rs | 8 | Policy: commands the node runs itself (`host_process::PROC_SPAWN`) at once across the node; a spawn past it is refused `NO_MEMORY` before anything is started |
+| Linux net connection-table ceiling | `MAX_CONNS_CAP` | hosts/linux/net/src/sockets.rs | 65535 | Policy: the largest `max_conns` the Linux network provider's sockets take (`MAX_CONNS_DEFAULT`, 128, when the graph sets none), because `net_proto` carries the slot index as a `u16`; the smallest is 2 (`MAX_CONNS_MIN`). `fluxor build` refuses a value outside `[2, 65535]` from `linux_net`'s manifest `range`, numeric strings and values past `u32` included. A value outside it that reaches the provider is refused: the provider says `UNABLE` with `max_conns …`, the instance is refused with that reason, and nothing is adjusted. With every slot in use a listen or UDP bind is refused `NO_BUFFERS`, a dial `NO_MEMORY`, and an accepted connection is closed at once with a `[linux_net] connection table full` warning |
+| Linux net command frame | `CMD_MAX` | hosts/linux/net/src/sockets.rs | 49152 | Policy: the largest command payload the Linux network provider's sockets act on (its command scratch; `linux_net`'s `net_in` declares `accepts_record` = 3 + this), and the headroom its write backlog keeps: no command is acted on while a connection's backlog could not take one more frame of this size within `write_buf_kib`. A larger frame (a socket lane carries any `tlv16` record whole) is logged and answered `MESSAGE_TOO_LONG` in its requester's shape: `MSG_ERROR` on the tag of a `CMD_CONNECT_TO` (its last two bytes); `MSG_ERROR` with tag 0 for a bind, `DG_MSG_ERROR` (endpoint 0xFF) for a datagram bind; `DG_MSG_ERROR` on the endpoint of a datagram send or close; `MSG_ERROR` on the connection of a `CMD_SEND` or `CMD_CLOSE`, and an oversized `CMD_SEND` then closes its connection (`MSG_CLOSED`), since the stream has lost bytes. A connection or endpoint the lane may not act on is left untouched and unnamed |
+| Linux net queued control frames | `PENDING_CTRL_CAP` | hosts/linux/net/src/sockets.rs | 256 | Policy: control frames (`MSG_CONNECTED`, `MSG_CLOSED`, `MSG_ERROR`, `MSG_BOUND`, `MSG_ACCEPTED`, `MSG_PEER`, `MSG_BIND_REFUSED`, `DG_MSG_*` other than arrivals) held for one destination while its ring is full, flushed in order before each step. No queued frame is evicted. At the cap the destination's lanes pause: their commands stay on their lanes' rings and their listeners' connections in the host's accept queue until the consumer reads, so a wedged consumer back-pressures its producer. Past the cap a queue grows only by what the lane's existing slots still owe (at most a connect result, a peer report and a close each) and so stays within `PENDING_CTRL_CAP + 2 + 3 × max_conns`; a frame refused there is counted (`ctrl_refused`) and logged at error |
+| Linux net queued control frame | `CTRL_FRAME_MAX` | hosts/linux/net/src/sockets.rs | — | Derived: the largest frame a control-queue slot holds, the peer report (`MSG_PEER`: the 3-byte header and `net_proto::PEER_LEN`). Every control frame is checked against it at compile time, so none is too large to build or queue. Data is never queued: a datagram arrival that its lane's ring cannot take, that would overtake a queued control frame, or that is larger than one frame carries (16373 bytes of data; a larger one is received cut and never delivered) is not delivered and is counted on its endpoint and per instance, with a warning at each power-of-two count |
+| Linux net resolver cache | `DNS_CACHE_SLOTS` | hosts/linux/net/src/sockets.rs | 32 | Policy: names one Linux network provider keeps a resolved answer for, each for `DNS_CACHE_TTL` (60 s). A name past it evicts the entry soonest to expire, an expired one first, and the evicted name is resolved again on its next dial: past it a dial costs a lookup, never a failure |
+| Linux net dial candidates | `MAX_DIAL_CANDIDATES` | hosts/linux/net/src/sockets.rs | 4 | Policy: addresses one name is dialled at. Every address `getaddrinfo` returns is taken, interleaved by family, then cut to four, so a host that answers several addresses of one family ahead of the other is dialled over both; the cache holds the same four. An address past them is never tried: when all four fail the dial ends in one `MSG_ERROR` carrying the last connect answer |
+| Linux net accepts per step | `PER_TICK_ACCEPT_BUDGET` | hosts/linux/net/src/sockets.rs | 32 | Policy: connections accepted from one listener in one step, so a 32-client connect burst clears in one pass while no burst owns the step. A connection past it waits in the host's listen backlog and is accepted on a later step, the epoll set being level triggered |
+| Linux net lanes | `MAX_LANES` | hosts/linux/net/src/sockets.rs | 256 | Format: lanes one provider serves at once — the node graph's, one per `to: linux_net.net_in` edge (one for every edge marked `edge_class: merge` together), and its workloads' — one per dynamic-lane key (a byte), each with its own events, pending control queue and commanding owner, drained in attach order; the runtime adds no more than the instance's `lanes` (the workloads' 32 by default plus the node graph's), and an add past either is refused `NO_SPACE`, which the runtime reports by closing the lane's events |
+| Linux net datagram endpoint slots | `DG_ENDPOINT_SLOTS` | hosts/linux/net/src/sockets.rs | 255 | Format: the connection slots a datagram endpoint takes, below 255 because its id is a byte and `0xFF` is `datagram::NO_ENDPOINT`, a refused bind's; a datagram bind with every such slot in use is refused `NO_BUFFERS` |
+| Linux net lane inbox | `INBOX_RECORDS` | hosts/linux/net/src/sockets.rs | 32 | Policy: command records one lane holds taken off its ring and not yet acted on (with `INBOX_BYTES`, 192 KiB); past it the provider takes no more from that ring, which backs up to the runtime and the producer |
+| Linux host lane workload grants | `GRANTS_MAX` | src/platform/linux/host_lane.rs | 512 | Policy: grant bytes a host lane tells its provider for one workload lane's owner; an owner whose grants under the committed plan are longer is gated as granted nothing (every new bind of a gated endpoint refused `DENIED`) |
+| Host lane port record | `PORT_RECORD_MAX` | src/platform/linux/host_lane.rs | 16777216 | Policy: the largest record a host-provider module's lane channel may declare (16 MiB); a `channels` entry declaring more is refused when the instance is built |
+| Host lane records per pass | `RECORD_BURST` | hosts/linux/lane/src/provider.rs | 64 | Policy: records a provider's serve loop takes off one port or lane ring in one pass before going round the others, so one busy ring cannot hold up the rest |
+| `net.policy` tables (Linux host provider) | `POLICY_TABLES` | hosts/linux/net/src/tables.rs | 8 | Policy: the tables the Linux host net provider's store holds; a controller owns one; a REPLACE past them is `NO_SPACE`. The enforcer bindings (ATTACH) are as many. On bare metal the store is `ip`'s, sized from its params (`policy_store`) |
+| `net.route` segments (Linux host provider) | `SEGMENTS` | hosts/linux/net/src/tables.rs | 16 | Policy: one per node is the common shape. A SEGMENTS replace past it is `NO_SPACE`. On bare metal the store is `ip`'s, sized from its params |
+| `net.route` peer routes (Linux host provider) | `PEERS` | hosts/linux/net/src/tables.rs | 256 | Policy: one per other node. A ROUTES replace past it is `NO_SPACE` |
+| `net.route` held addresses (Linux host provider) | `HELD` | hosts/linux/net/src/tables.rs | 256 | Policy: service addresses. A HOLD replace past it is `NO_SPACE` |
+| `net.policy` table rules (Linux host provider) | `POLICY_TABLE_BYTES` | hosts/linux/net/src/tables.rs | 8192 | Policy: ~500 filter rules, or ~40 fully loaded services' DNAT with their backends. A REPLACE of more is `NO_SPACE` |
+
+## Machine-checked block
+
+The rows above restated in the form the gate reads,
+`NAME | source path | right-hand side | profile`, as in the project register.
+
+```limit-register
+TAG_MAX | hosts/linux/net/src/instance.rs | 32 | *
+STEM_MAX | hosts/linux/net/src/instance.rs | 6 | *
+RULE_PRIORITY_MAIN | hosts/linux/net/src/instance.rs | 32766 | *
+POLICY_TABLES | hosts/linux/net/src/tables.rs | 8 | *
+POLICY_TABLE_BYTES | hosts/linux/net/src/tables.rs | 8192 | *
+SEGMENTS | hosts/linux/net/src/tables.rs | 16 | *
+PEERS | hosts/linux/net/src/tables.rs | 256 | *
+HELD | hosts/linux/net/src/tables.rs | 256 | *
+DG_REPLY_FROM_MAX | hosts/linux/net/src/sockets.rs | 64 | *
+MAX_OPEN_FILES | src/platform/linux/providers.rs | 256 | *
+LINUX_FS_PATH_MAX | src/platform/linux/providers.rs | 255 | *
+MAX_PROCS | src/platform/linux/providers.rs | 8 | *
+MAX_CONNS_CAP | hosts/linux/net/src/sockets.rs | 65535 | *
+MAX_CONNS_MIN | hosts/linux/net/src/sockets.rs | 2 | *
+MAX_CONNS_DEFAULT | hosts/linux/net/src/sockets.rs | 128 | *
+CMD_MAX | hosts/linux/net/src/sockets.rs | 49152 | *
+PENDING_CTRL_CAP | hosts/linux/net/src/sockets.rs | 256 | *
+CTRL_FRAME_MAX | hosts/linux/net/src/sockets.rs | 3 + fluxor_abi::contracts::net::net_proto::PEER_LEN | *
+DNS_CACHE_SLOTS | hosts/linux/net/src/sockets.rs | 32 | *
+MAX_DIAL_CANDIDATES | hosts/linux/net/src/sockets.rs | 4 | *
+PER_TICK_ACCEPT_BUDGET | hosts/linux/net/src/sockets.rs | 32 | *
+MAX_LANES | hosts/linux/net/src/sockets.rs | 256 | *
+DG_ENDPOINT_SLOTS | hosts/linux/net/src/sockets.rs | 255 | *
+INBOX_RECORDS | hosts/linux/net/src/sockets.rs | 32 | *
+GRANTS_MAX | src/platform/linux/host_lane.rs | 512 | *
+PORT_RECORD_MAX | src/platform/linux/host_lane.rs | 16 << 20 | *
+RECORD_BURST | hosts/linux/lane/src/provider.rs | 64 | *
+sandbox_range | targets/host/linux.toml | 4096 | *
+USER_DB_MAX | hosts/linux/workload/src/plan.rs | 4 << 20 | *
+DEV_SIZE | hosts/linux/workload/src/plan.rs | 64 << 10 | *
+DEV_INODES | hosts/linux/workload/src/plan.rs | 1024 | *
+DEV_SHM_DEFAULT | hosts/linux/workload/src/plan.rs | 64 << 20 | *
+SLICE | hosts/linux/workload/src/plan.rs | 65536 | *
+SLOTS_MAX | hosts/linux/workload/src/serve.rs | 1 << SLOT_BITS | *
+SESSIONS_MAX | hosts/linux/workload/src/serve.rs | 256 | *
+MAX_JOBS | hosts/linux/volume/src/mount.rs | 16 | *
+MAX_JOBS_PER_CALLER | hosts/linux/volume/src/mount.rs | 4 | *
+STACK_DEPTH | hosts/linux/volume/src/mount.rs | 8 | *
+PROJECTION_MEMORY_DEFAULT | hosts/linux/volume/src/mount.rs | 64 << 20 | *
+PROJECTION_MEMORY_MAX | hosts/linux/volume/src/mount.rs | 1 << 30 | *
+```
+
+Constants in these files shaped like ceilings that are not resource
+decisions, each with the reason it is not a row:
+
+```limit-register-exempt
+OUT_MAX_RECORD | hosts/linux/net/src/sockets.rs | mirror of the linux_net manifest's `net_out` `max_record`: one MSS of `MSG_DATA`, an IPv4 `MSG_DG_RX_FROM` of 1472
+IN_ACCEPTS_RECORD | hosts/linux/net/src/sockets.rs | derived: the command scratch `CMD_MAX` plus the frame header, the linux_net manifest's `net_in` `accepts_record`
+```

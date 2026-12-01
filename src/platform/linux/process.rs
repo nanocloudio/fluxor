@@ -5,11 +5,10 @@
 
 use crate::arch::atomic::{AtomicUsize, Ordering};
 
-/// The host-process backend's index ranges, the target TOML's `[kernel]
-/// sandbox_range` and `terminal_session_range`: the sandbox and
-/// terminal-session pools' tables are held within them
+/// The sandbox-index range, the target TOML's `[kernel] sandbox_range`:
+/// the `sandboxes` pool's admissions are held within it
 /// (`resource_ledger::pool_domain`).
-pub use super::chip::{MAX_SANDBOXES, MAX_TTY_SESSIONS};
+pub use super::chip::MAX_SANDBOXES;
 
 /// Map `bytes` of fresh private memory for the kernel's zone at a multiple
 /// of `align` (a power of two), backed by the host only as it is written,

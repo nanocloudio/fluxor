@@ -23,8 +23,6 @@ pub const BOOTREPLY: u8 = 2;
 
 /// DHCP header length (fixed portion before options)
 pub const DHCP_HEADER_LEN: usize = 236;
-/// DHCP magic cookie
-pub const DHCP_MAGIC: [u8; 4] = [99, 130, 83, 99];
 
 /// DHCP client state (RFC 2131 §4.4).
 ///

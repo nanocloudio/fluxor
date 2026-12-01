@@ -45,7 +45,7 @@
 //!     │     (len == 0)            │ acquire_inplace       │ └──── cancel_read ─────┤
 //!     │                           └─ (READY && !processed)┘     (bit untouched)    │
 //!     │◄────────────────────────── release_read ──────────────────────────────────┘
-//!     │◄── flush (READY only; processed = 0)       flush on WRITING/READING = EBUSY
+//!     │◄── flush (READY only; processed = 0)       flush on WRITING/READING = BUSY
 //! ```
 //!
 //! - A lend (WRITING or READING) names its `holder`; only the holder ends it,
@@ -64,7 +64,7 @@ use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::mem::arena::{Owner, BUFFER};
 
 use crate::kernel::ipc::channel::MAX_CHANNELS;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 // ============================================================================
 // Constants
@@ -181,11 +181,11 @@ pub const STATE_IDLE: u8 = 4;
 const STATE_CLOSING: u8 = 6;
 
 /// Success
-pub const BUF_OK: i32 = errno::OK;
+pub const BUF_OK: i32 = answer::OK;
 /// Invalid argument
-pub const BUF_EINVAL: i32 = errno::EINVAL;
+pub const BUF_EINVAL: i32 = answer::INVALID;
 /// Record in the wrong state, or lent to someone else.
-pub const BUF_EBUSY: i32 = errno::EBUSY;
+pub const BUF_EBUSY: i32 = answer::BUSY;
 
 // ============================================================================
 // Buffer Registry Slot
@@ -338,7 +338,8 @@ fn valid_slot(slot: i32) -> bool {
 /// IDLE.
 ///
 /// `capacity` specifies the buffer size in bytes (e.g. 2048 for audio, 256 for events).
-/// Returns buffer slot index, or -1 if no slot or arena space available.
+/// Returns buffer slot index, `NO_SPACE` when no slot is free, or `NO_MEMORY` when
+/// the arena has no room.
 /// `channel` is the channel the buffer is for, named in the warning a full
 /// registry logs: the registry keeps no back-reference to it.
 pub fn alloc_streaming(channel: i16, capacity: usize) -> i32 {
@@ -355,13 +356,13 @@ pub fn alloc_streaming(channel: i16, capacity: usize) -> i32 {
                     // smaller capacity.
                     slot.state.store(STATE_FREE, Ordering::Release);
                     crate::warn!("[buf] arena exhausted size={capacity}");
-                    return -1;
+                    return answer::NO_MEMORY;
                 }
             }
         }
     }
     crate::warn!("[buf] no free slots ch={channel}");
-    -1
+    answer::NO_SPACE
 }
 
 /// Free a buffer slot and return its arena memory for reuse.
@@ -451,7 +452,7 @@ pub fn mailbox_ready_len(slot: i32) -> Option<u32> {
 }
 
 /// Drop a published record: READY → IDLE (`processed` cleared), IDLE stays.
-/// `EBUSY` while the record is lent (WRITING or READING): a flush never ends
+/// `BUSY` while the record is lent (WRITING or READING): a flush never ends
 /// a lend. A slot with no buffer (FREE, CLOSING) answers 0.
 pub fn flush(slot: i32) -> i32 {
     if !valid_slot(slot) {
@@ -516,7 +517,7 @@ pub fn acquire_inplace(slot: i32, holder: ModuleId) -> Option<(*mut u8, u32)> {
     Some((buf.data_ptr(), buf.len.load(Ordering::Acquire)))
 }
 
-/// The record `caller` holds for writing: `(data, capacity)`, or `EBUSY`
+/// The record `caller` holds for writing: `(data, capacity)`, or `BUSY`
 /// when the record is not WRITING or is lent to someone else.
 pub fn writing(slot: i32, caller: ModuleId) -> Result<(*mut u8, u32), i32> {
     if !valid_slot(slot) {
@@ -645,50 +646,6 @@ pub fn get_capacity(slot: i32) -> u32 {
         return 0;
     }
     BUFFER_REGISTRY[slot as usize].get_capacity()
-}
-
-/// Snapshot of buffer-pool slot occupancy. Counters are `usize` so a
-/// fully-occupied pool fits without overflow; the `capacity` field is the
-/// registry's live slot count and lets callers sanity-check the sum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BufferPoolStats {
-    /// Slots in `STATE_FREE` — available for `alloc_streaming`.
-    pub free: usize,
-    /// Records WRITING — lent to their writer.
-    pub writing: usize,
-    /// Records READY — published, waiting for their reader.
-    pub ready: usize,
-    /// Records READING — lent to their reader.
-    pub reading: usize,
-    /// Records IDLE — ring buffers and empty mailboxes.
-    pub idle: usize,
-    /// Total slots in the registry.
-    pub capacity: usize,
-}
-
-/// Get pool statistics for diagnostics.
-pub fn stats() -> BufferPoolStats {
-    let mut s = BufferPoolStats {
-        free: 0,
-        writing: 0,
-        ready: 0,
-        reading: 0,
-        idle: 0,
-        capacity: BUFFER_REGISTRY.len(),
-    };
-
-    for slot in BUFFER_REGISTRY.iter() {
-        match slot.state() {
-            STATE_FREE => s.free += 1,
-            STATE_WRITING => s.writing += 1,
-            STATE_READY => s.ready += 1,
-            STATE_READING => s.reading += 1,
-            STATE_IDLE => s.idle += 1,
-            _ => {}
-        }
-    }
-
-    s
 }
 
 /// Reset every buffer slot at a graph rebuild. The arena memory is reclaimed

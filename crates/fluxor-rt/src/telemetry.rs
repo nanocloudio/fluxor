@@ -6,7 +6,7 @@ use crate::*;
 
 /// Query the calling module's own scheduler index.
 /// See `kernel_abi::SELF_INDEX` (`kernel::SELF_INDEX`). Returns 0..MAX_MODULES-1 on
-/// success, negative errno on failure (e.g. called outside step). Used
+/// success, negative answer on failure (e.g. called outside step). Used
 /// by anchors / workers / directories to render the `mod=` field of
 /// `MON_SESSION` telemetry lines.
 #[inline(always)]
@@ -84,31 +84,43 @@ pub unsafe fn dev_telemetry_metric(
     }
 }
 
+/// One dimensioned scalar reading: the instrument, its composite dimension
+/// index, and the value.
+#[derive(Clone, Copy)]
+pub struct DimSample {
+    /// `METRIC_*` scalar kind (counter / up-down).
+    pub kind: u8,
+    /// Instrument id.
+    pub id: u16,
+    /// Row-major index over the instrument's declared dimension ranges.
+    pub dim: u16,
+    pub value: u64,
+}
+
 /// Emit a scalar metric carrying a composite dimension index: the
 /// row-major index over the instrument's declared dimension ranges.
 /// `DIM_OTHER` folds an out-of-range tuple; the undimensioned path is
 /// [`dev_telemetry_metric`]. Gated like every other emit helper.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat args keep the emit path allocation-free and one shape across signals"
-)]
 #[inline]
 pub unsafe fn dev_telemetry_metric_dim(
     sys: &SyscallTable,
     _chan: i32,
     module_idx: u16,
     t_micros: u64,
-    kind: u8,
-    id: u16,
-    dim: u16,
-    value: u64,
+    sample: DimSample,
 ) {
     if !dev_telemetry_enabled(sys) {
         return;
     }
     let mut buf = [0u8; abi::contracts::telemetry::METRIC_SCALAR_SIZE];
     if let Some(n) = abi::contracts::telemetry::write_metric_scalar_dim(
-        &mut buf, module_idx, t_micros, kind, id, dim, value,
+        &mut buf,
+        module_idx,
+        t_micros,
+        sample.kind,
+        sample.id,
+        sample.dim,
+        sample.value,
     ) {
         let _ = (sys.provider_call)(
             -1,
@@ -184,40 +196,24 @@ pub unsafe fn dev_telemetry_histogram16(
 
 /// Emit a span to the kernel telemetry ring. Gated by [`dev_telemetry_enabled`],
 /// so a graph nobody is collecting from costs nothing. `ctx` carries the W3C
-/// trace context (trace/span/parent ids); `start_micros`/`end_micros` come from
-/// [`dev_micros`]. The header stamp is the span end. See
+/// trace context (trace/span/parent ids); the span's `start_micros` /
+/// `end_micros` come from [`dev_micros`]. The header stamp is the span end. See
 /// `crates/fluxor-abi/src/contracts/telemetry.rs` and `standards/observability.md`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a span carries the full W3C context plus timing as flat args to stay allocation-free on the emit path"
-)]
 #[inline]
 pub unsafe fn dev_telemetry_span(
     sys: &SyscallTable,
     _chan: i32,
     module_idx: u16,
-    name_id: u16,
-    span_kind: u8,
-    status: u8,
+    span: &abi::contracts::telemetry::Span,
     ctx: &abi::contracts::telemetry::SpanContext,
-    start_micros: u64,
-    end_micros: u64,
 ) {
     if !dev_telemetry_enabled(sys) {
         return;
     }
     let mut buf = [0u8; abi::contracts::telemetry::SPAN_SIZE];
-    if let Some(n) = abi::contracts::telemetry::write_span(
-        &mut buf,
-        module_idx,
-        end_micros,
-        name_id,
-        span_kind,
-        status,
-        ctx,
-        start_micros,
-        end_micros,
-    ) {
+    if let Some(n) =
+        abi::contracts::telemetry::write_span(&mut buf, module_idx, span.end_micros, span, ctx)
+    {
         let _ = (sys.provider_call)(
             -1,
             abi::contracts::telemetry::TLM_EMIT,
@@ -233,14 +229,9 @@ pub unsafe fn dev_telemetry_span(
 /// `out.len() >= bytes.len() * 2`.
 #[inline(always)]
 pub unsafe fn hex_render(bytes: *const u8, n: usize, out: *mut u8) {
-    let h = b"0123456789abcdef";
-    let mut i = 0;
-    while i < n {
-        let b = *bytes.add(i);
-        *out.add(i * 2) = h[(b >> 4) as usize];
-        *out.add(i * 2 + 1) = h[(b & 0xF) as usize];
-        i += 1;
-    }
+    let src = core::slice::from_raw_parts(bytes, n);
+    let dst = core::slice::from_raw_parts_mut(out, n * 2);
+    let _ = fluxor_abi::wire::hex::encode(src, dst);
 }
 
 /// Render a `mod=<n>` decimal field. `n` is the module's own scheduler
@@ -360,13 +351,38 @@ pub fn mon_class_name(cc: u8) -> &'static [u8] {
     }
 }
 
+/// The session a `MON_SESSION` line is about: the reporting module's own
+/// scheduler index, the session id, and its epoch.
+#[derive(Clone, Copy)]
+pub struct MonSession {
+    /// The reporting module's scheduler index (from `dev_self_index`).
+    pub self_idx: u8,
+    /// 16 big-endian bytes.
+    pub session_id: *const u8,
+    pub epoch: u32,
+}
+
+/// What happened to a session, as one `MON_SESSION` line reports it. Every
+/// field after `event` is optional: a null id or an empty name is omitted.
+#[derive(Clone, Copy)]
+pub struct MonSessionEvent<'a> {
+    /// `MON_EV_*` code.
+    pub event: u8,
+    /// 8 big-endian bytes, or null to omit.
+    pub anchor_id: *const u8,
+    /// 8 big-endian bytes, or null to omit.
+    pub worker_id: *const u8,
+    /// Named `DETACH_*` reason, or empty to omit.
+    pub reason: &'a [u8],
+    /// Named `STATUS_*` code, or empty to omit.
+    pub status: &'a [u8],
+}
+
 /// Emit a `MON_SESSION` line via `dev_log`. Fields: `mod=<idx>
 /// event=<name> session=<32hex> epoch=<n>` plus any optional
-/// `anchor=<16hex>` / `worker=<16hex>` (pass null pointers to omit).
-/// `reason` is the named DETACH_* reason (or empty `b""` to omit);
-/// `status` is the named STATUS_* code (or empty to omit). The line
-/// is written via the kernel log path so it reaches every active
-/// debug transport (UART, log_net, etc.).
+/// `anchor=<16hex>` / `worker=<16hex>` / `reason=<name>` / `status=<name>`
+/// carried by `ev`. The line is written via the kernel log path so it
+/// reaches every active debug transport (UART, log_net, etc.).
 ///
 /// Caller-allocated `scratch` buffer must be at least
 /// `MON_SESSION_BUF_SIZE` bytes — typical state structs have a small
@@ -375,20 +391,10 @@ pub fn mon_class_name(cc: u8) -> &'static [u8] {
 ///
 /// See `docs/architecture/monitor-protocol.md` §`MON_SESSION` for the
 /// authoritative line-format spec.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "MON_SESSION line-format: signature mirrors the documented monitor-protocol fields"
-)]
 pub unsafe fn dev_mon_session(
     sys: &SyscallTable,
-    self_idx: u8,
-    event: u8,
-    session_id: *const u8, // 16 BE bytes
-    epoch: u32,
-    anchor_id: *const u8, // 8 BE bytes, or null to omit
-    worker_id: *const u8, // 8 BE bytes, or null to omit
-    reason: &[u8],        // empty to omit
-    status: &[u8],        // empty to omit
+    session: &MonSession,
+    ev: &MonSessionEvent<'_>,
     scratch: *mut u8,
     scratch_max: usize,
 ) -> usize {
@@ -406,41 +412,41 @@ pub unsafe fn dev_mon_session(
     };
 
     emit(b"MON_SESSION mod=", &mut pos);
-    pos += fmt_u32_dec(self_idx as u32, scratch.add(pos));
+    pos += fmt_u32_dec(session.self_idx as u32, scratch.add(pos));
 
     emit(b" event=", &mut pos);
-    emit(mon_event_name(event), &mut pos);
+    emit(mon_event_name(ev.event), &mut pos);
 
     emit(b" session=", &mut pos);
     if pos + 32 <= scratch_max {
-        hex_render(session_id, 16, scratch.add(pos));
+        hex_render(session.session_id, 16, scratch.add(pos));
         pos += 32;
     }
 
     emit(b" epoch=", &mut pos);
-    pos += fmt_u32_dec(epoch, scratch.add(pos));
+    pos += fmt_u32_dec(session.epoch, scratch.add(pos));
 
-    if !anchor_id.is_null() {
+    if !ev.anchor_id.is_null() {
         emit(b" anchor=", &mut pos);
         if pos + 16 <= scratch_max {
-            hex_render(anchor_id, 8, scratch.add(pos));
+            hex_render(ev.anchor_id, 8, scratch.add(pos));
             pos += 16;
         }
     }
-    if !worker_id.is_null() {
+    if !ev.worker_id.is_null() {
         emit(b" worker=", &mut pos);
         if pos + 16 <= scratch_max {
-            hex_render(worker_id, 8, scratch.add(pos));
+            hex_render(ev.worker_id, 8, scratch.add(pos));
             pos += 16;
         }
     }
-    if !reason.is_empty() {
+    if !ev.reason.is_empty() {
         emit(b" reason=", &mut pos);
-        emit(reason, &mut pos);
+        emit(ev.reason, &mut pos);
     }
-    if !status.is_empty() {
+    if !ev.status.is_empty() {
         emit(b" status=", &mut pos);
-        emit(status, &mut pos);
+        emit(ev.status, &mut pos);
     }
 
     // Severity 3 = info; same as other [echo_anc]/[echo_wkr] lines.
@@ -458,15 +464,9 @@ pub unsafe fn dev_mon_session(
 ///
 /// `declared_cc` / `achieved_cc` are `CC_*` wire constants from
 /// `contracts/net/session_ctrl.rs`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "MON_SESSION_CLASS line-format: signature mirrors the documented monitor-protocol fields"
-)]
 pub unsafe fn dev_mon_session_class(
     sys: &SyscallTable,
-    self_idx: u8,
-    session_id: *const u8, // 16 BE bytes
-    epoch: u32,
+    session: &MonSession,
     declared_cc: u8,
     achieved_cc: u8,
     scratch: *mut u8,
@@ -486,14 +486,14 @@ pub unsafe fn dev_mon_session_class(
     };
 
     emit(b"MON_SESSION mod=", &mut pos);
-    pos += fmt_u32_dec(self_idx as u32, scratch.add(pos));
+    pos += fmt_u32_dec(session.self_idx as u32, scratch.add(pos));
     emit(b" event=class_report session=", &mut pos);
     if pos + 32 <= scratch_max {
-        hex_render(session_id, 16, scratch.add(pos));
+        hex_render(session.session_id, 16, scratch.add(pos));
         pos += 32;
     }
     emit(b" epoch=", &mut pos);
-    pos += fmt_u32_dec(epoch, scratch.add(pos));
+    pos += fmt_u32_dec(session.epoch, scratch.add(pos));
     emit(b" declared_class=", &mut pos);
     emit(mon_class_name(declared_cc), &mut pos);
     emit(b" achieved_class=", &mut pos);

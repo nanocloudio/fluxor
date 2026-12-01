@@ -545,15 +545,6 @@ fn parse_v4(s: &[u8]) -> Option<[u8; 4]> {
     (part == 4).then_some(out)
 }
 
-fn hex_value(c: u8) -> Option<u16> {
-    match c {
-        b'0'..=b'9' => Some(u16::from(c - b'0')),
-        b'a'..=b'f' => Some(u16::from(c - b'a' + 10)),
-        b'A'..=b'F' => Some(u16::from(c - b'A' + 10)),
-        _ => None,
-    }
-}
-
 /// An IPv6 literal (RFC 4291 §2.2): eight groups, one `::` run of zeros,
 /// and an IPv4 tail in the last 32 bits.
 fn parse_v6(s: &[u8]) -> Option<[u8; 16]> {
@@ -596,7 +587,7 @@ fn parse_v6(s: &[u8]) -> Option<[u8; 16]> {
         let mut v: u16 = 0;
         let mut digits = 0usize;
         while i < s.len() && s[i] != b':' {
-            let d = hex_value(s[i])?;
+            let d = u16::from(hex::nibble(s[i])?);
             digits += 1;
             if digits > 4 {
                 return None;

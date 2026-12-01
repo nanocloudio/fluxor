@@ -191,26 +191,37 @@ fn parse_toolchain(spec: &str) -> Result<[u8; 16]> {
     Ok(id)
 }
 
+/// A pack's manifest as the command line describes it, before it is parsed
+/// into a [`PackSpec`]: the entry point, the target and its revision, the
+/// toolchain, the workgroup shape, the alignment, the bindings, and the
+/// budgets.
+#[derive(Clone, Copy)]
+pub struct PackManifest<'a> {
+    pub entry: &'a str,
+    pub target: &'a str,
+    pub target_rev: u32,
+    pub toolchain: Option<&'a str>,
+    pub workgroup: &'a str,
+    pub min_align: u32,
+    pub bindings: &'a [String],
+    pub budget_resident: u64,
+    pub budget_scratch: u64,
+}
+
 /// `fluxor gpu pack` — build a program pack from an artifact and a manifest
 /// described on the command line.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "these are the manifest's fields; a struct here would exist only \
-              to be destructured at the one call site"
-)]
-pub fn cmd_pack(
-    artifact_path: &Path,
-    output: &Path,
-    entry: &str,
-    target: &str,
-    target_rev: u32,
-    toolchain: Option<&str>,
-    workgroup: &str,
-    min_align: u32,
-    bindings: &[String],
-    budget_resident: u64,
-    budget_scratch: u64,
-) -> Result<()> {
+pub fn cmd_pack(artifact_path: &Path, output: &Path, manifest: &PackManifest<'_>) -> Result<()> {
+    let PackManifest {
+        entry,
+        target,
+        target_rev,
+        toolchain,
+        workgroup,
+        min_align,
+        bindings,
+        budget_resident,
+        budget_scratch,
+    } = *manifest;
     let artifact = std::fs::read(artifact_path)?;
     if artifact.is_empty() {
         return Err(Error::Config(format!(
@@ -623,23 +634,22 @@ mod tests {
         let artifact = dir.join("kernel.bin");
         std::fs::write(&artifact, b"replay-fixture-artifact").unwrap();
         let out = dir.join("kernel.fxgp");
-        cmd_pack(
-            &artifact,
-            &out,
-            "main",
-            "replay",
-            0,
-            Some("test-toolchain"),
-            "64x1x1",
-            64,
-            &[
-                "0:storage:r:64:64".to_string(),
-                "1:storage:w:64:64".to_string(),
-            ],
-            4096,
-            0,
-        )
-        .expect("packs");
+        let bindings = [
+            "0:storage:r:64:64".to_string(),
+            "1:storage:w:64:64".to_string(),
+        ];
+        let replay = PackManifest {
+            entry: "main",
+            target: "replay",
+            target_rev: 0,
+            toolchain: Some("test-toolchain"),
+            workgroup: "64x1x1",
+            min_align: 64,
+            bindings: &bindings,
+            budget_resident: 4096,
+            budget_scratch: 0,
+        };
+        cmd_pack(&artifact, &out, &replay).expect("packs");
 
         let caps_path = dir.join("replay.caps");
         cmd_caps("replay", &caps_path).expect("caps");
@@ -648,20 +658,18 @@ mod tests {
         // …and the same artifact declared for a target the device does not
         // accept is refused, naming both sides.
         let wgsl = dir.join("wgsl.fxgp");
-        cmd_pack(
-            &artifact,
-            &wgsl,
-            "main",
-            "wgsl",
-            0,
-            None,
-            "64x1x1",
-            64,
-            &[],
-            0,
-            0,
-        )
-        .expect("packs");
+        let wgsl_manifest = PackManifest {
+            entry: "main",
+            target: "wgsl",
+            target_rev: 0,
+            toolchain: None,
+            workgroup: "64x1x1",
+            min_align: 64,
+            bindings: &[],
+            budget_resident: 0,
+            budget_scratch: 0,
+        };
+        cmd_pack(&artifact, &wgsl, &wgsl_manifest).expect("packs");
         let err = cmd_validate(&wgsl, &caps_path).unwrap_err().to_string();
         assert!(err.contains("pack targets wgsl"), "{err}");
         assert!(err.contains("device accepts [replay]"), "{err}");

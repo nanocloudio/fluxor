@@ -31,7 +31,7 @@ pub struct NativeInit<'a> {
 }
 
 /// A native module's construction: `0` once the instance is built in
-/// `state`, or the negative errno that refuses it (nothing to drop then).
+/// `state`, or the negative answer that refuses it (nothing to drop then).
 ///
 /// # Safety
 /// `state` is `NativeVtable::state_size` zeroed bytes of the state arena,
@@ -127,13 +127,13 @@ pub struct NativeModule {
 
 impl NativeModule {
     /// Build an instance of `vt`: its state drawn from the state arena and
-    /// handed to its constructor. The negative errno when the arena cannot
+    /// handed to its constructor. The negative answer when the arena cannot
     /// seat it or the constructor refuses (the state is then freed).
     pub fn new(vt: &'static NativeVtable, init: &NativeInit<'_>) -> Result<Self, i32> {
         let size = vt.state_size as usize;
         let state = crate::kernel::mem::arena::STATE
             .alloc_guarded(size, crate::kernel::mem::arena::STATE_ALIGN)
-            .ok_or(crate::kernel::sys::errno::ENOMEM)?;
+            .ok_or(crate::kernel::sys::answer::NO_MEMORY)?;
         // SAFETY: the state arena returned `size` zeroed bytes for this
         // instance alone.
         let rc = unsafe { (vt.new)(state, init) };

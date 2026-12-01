@@ -27,7 +27,7 @@ pub const CLASS: u16 = super::super::registry::trust::ID;
 // Presence is a composition fact: a graph that asks for platform
 // verification on a target with no provider is refused through the
 // `trust.system` target capability, so a running consumer never asks. Where
-// no provider is registered `VERIFY` answers `ENOSYS`.
+// no provider is registered `VERIFY` answers `UNKNOWN_OP`.
 
 /// Verify a certificate chain against the platform's trust policy.
 /// handle=-1.
@@ -56,7 +56,7 @@ pub const CLASS: u16 = super::super::registry::trust::ID;
 /// passing 0 is saying it has no trusted time, which a provider may refuse
 /// with [`reason::NO_TIME`] rather than silently skipping expiry.
 ///
-/// The call is malformed — answered with `-EINVAL`, and no verdict written
+/// The call is malformed — answered with `-INVALID`, and no verdict written
 /// — when `cert_count` is 0 or above [`MAX_CHAIN`], `name_len` is above
 /// [`MAX_NAME`], a certificate length is 0 or above [`MAX_CERT`], the
 /// request does not carry every declared byte, or `arg` is shorter than
@@ -65,7 +65,7 @@ pub const CLASS: u16 = super::super::registry::trust::ID;
 /// way round: a verdict of [`result::REFUSED`] with [`reason::MALFORMED`].
 ///
 /// Returns 0 when a verdict was formed (read `result` for it) or a
-/// negative errno when none was. The two are different: a negative return
+/// negative answer when none was. The two are different: a negative return
 /// says the platform did not answer, so a consumer must fail closed
 /// WITHOUT recording that the platform refused the chain — and must never
 /// read it as a pass.
@@ -97,8 +97,8 @@ pub mod result {
 /// `checks`: a bitmask of what the provider ACTUALLY applied, so a
 /// consumer's log says what was checked rather than what it hoped was.
 ///
-/// A provider sets only the bits its policy really applies. A Linux
-/// provider over the system store sets PATH | NAME | TIME | EKU |
+/// A provider sets only the bits its policy really applies. A process
+/// host's provider over the system store sets PATH | NAME | TIME | EKU |
 /// CONSTRAINTS and leaves REVOCATION clear, because no revocation is
 /// consulted there; saying so is the point of the field.
 ///

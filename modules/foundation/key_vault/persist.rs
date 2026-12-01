@@ -79,7 +79,7 @@ enum Persist {
     /// The store could not take it: the key is not handed out.
     Failed,
     /// In the image at this sequence, not on the medium yet: the key is not
-    /// handed out until it is (the caller asks again, `EAGAIN`).
+    /// handed out until it is (the caller asks again, `RETRY`).
     Pending(u64),
 }
 
@@ -113,8 +113,8 @@ fn settled(s: &State, pending: u64) -> Result<(), i32> {
     }
     match store_durability(s, pending) {
         Durability::Durable => Ok(()),
-        Durability::Pending(_) => Err(EAGAIN),
-        Durability::Failed => Err(ERROR),
+        Durability::Pending(_) => Err(RETRY),
+        Durability::Failed => Err(FAILED),
     }
 }
 
@@ -131,7 +131,7 @@ fn free_persisted(s: &mut State) -> Option<usize> {
 }
 
 /// Find a persisted key by scope and label: `Ok(None)` when no such key
-/// exists, `Err(ENOMEM)` when one does and the table has no entry to hold
+/// exists, `Err(NO_MEMORY)` when one does and the table has no entry to hold
 /// it — never confused, or a caller would generate a key over one that
 /// exists.
 fn find_persisted(s: &mut State, scope: Scope, label: &[u8]) -> Result<Option<usize>, i32> {
@@ -146,7 +146,7 @@ fn find_persisted(s: &mut State, scope: Scope, label: &[u8]) -> Result<Option<us
 
 /// Pull a record back from the image into the table. A record whose header
 /// does not match, or that does not open under its own header, is absent,
-/// not guessed at; one that proves out with no entry free is `ENOMEM`.
+/// not guessed at; one that proves out with no entry free is `NO_MEMORY`.
 fn rehydrate(s: &mut State, scope: Scope, label: &[u8]) -> Result<Option<usize>, i32> {
     if label.is_empty() || label.len() > MAX_LABEL || s.image_len == 0 {
         return Ok(None);
@@ -155,7 +155,7 @@ fn rehydrate(s: &mut State, scope: Scope, label: &[u8]) -> Result<Option<usize>,
     // one that is there and does not open is refused, never read as absent
     // (an open would write a fresh key over it).
     let unreadable = if s.seal == seal_mode::OWNER {
-        Err(EACCES)
+        Err(DENIED)
     } else {
         Ok(None)
     };
@@ -202,7 +202,7 @@ fn rehydrate(s: &mut State, scope: Scope, label: &[u8]) -> Result<Option<usize>,
     }
     let Some(idx) = free_persisted(s) else {
         zeroize(&mut blob);
-        return Err(ENOMEM);
+        return Err(NO_MEMORY);
     };
     // Read from an image the medium may not hold yet: only as durable as it.
     let pending = match store_durability(s, store_live_seq(s)) {
@@ -305,8 +305,8 @@ fn persist_key(
     outcome
 }
 
-/// Load a slot from persisted entry `pi`: the slot index, `ENOMEM` with no
-/// slot free, `ERROR` when the entry does not open.
+/// Load a slot from persisted entry `pi`: the slot index, `NO_MEMORY` with no
+/// slot free, `FAILED` when the entry does not open.
 fn open_persisted(s: &mut State, pi: usize) -> Result<usize, i32> {
     let entry = persisted(s)[pi];
     let scope = entry.scope();
@@ -314,7 +314,7 @@ fn open_persisted(s: &mut State, pi: usize) -> Result<usize, i32> {
     let n = if entry.clear {
         let n = usize::from(entry.sealed_len);
         if n > MAX_KEY_BYTES {
-            return Err(ERROR);
+            return Err(FAILED);
         }
         key[..n].copy_from_slice(&entry.sealed[..n]);
         n
@@ -322,7 +322,7 @@ fn open_persisted(s: &mut State, pi: usize) -> Result<usize, i32> {
         let f = filing(s, &scope, entry.label_bytes());
         let mut header = [0u8; record::MAX_HEADER];
         let Some(h) = record::header(&f, entry.suite, entry.usage, false, &mut header) else {
-            return Err(ERROR);
+            return Err(FAILED);
         };
         let Some(n) = record::open(
             &s.record_key,
@@ -330,17 +330,17 @@ fn open_persisted(s: &mut State, pi: usize) -> Result<usize, i32> {
             &entry.sealed[..usize::from(entry.sealed_len)],
             &mut key,
         ) else {
-            return Err(ERROR);
+            return Err(FAILED);
         };
         n
     };
     if n == 0 || n > MAX_KEY_BYTES {
         zeroize(&mut key);
-        return Err(ERROR);
+        return Err(FAILED);
     }
     let Some(slot) = alloc_slot(s) else {
         zeroize(&mut key);
-        return Err(ENOMEM);
+        return Err(NO_MEMORY);
     };
     label_slot(s, slot, entry.label_bytes());
     let flags = FLAG_IN_USE | FLAG_PERSISTED | if entry.clear { FLAG_CLEAR } else { 0 };

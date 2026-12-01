@@ -1,12 +1,12 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 
 # Fixture for heap zeroing off the step path: grows its elastic heap on its
 # steps, 16 KiB a step, holding every chunk, until the heap's cap refuses
 # (it declares one chunk; its graph grants the cap, `heap.arena_bytes`);
 # then frees them all and grows again. Each growth past what the heap has
 # committed carves a new segment from the state arena on the step, which is
-# what `heap_zero_step_bytes` counts when the arena has to zero it; the heap
+# what `heap_zero_step_bytes_total` counts when the arena has to zero it; the heap
 # keeps its segments, so only the first cycle carves. Logs its progress on a slow cadence:
 #
 #   [heap_growth] cycle=<n> held=<bytes> peak=<bytes> fails=<n>

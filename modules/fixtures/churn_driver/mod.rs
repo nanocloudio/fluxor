@@ -6,14 +6,6 @@
 //! kernel's `[live]` line reports the arenas beside them.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -110,7 +102,7 @@ mod params_def {
             => |s, d, len| {
                 let mut i = 0usize;
                 while i < len {
-                    let Some(v) = super::hexv(*d.add(i)) else { return; };
+                    let Some(v) = fluxor_abi::wire::hex::nibble(*d.add(i)) else { return; };
                     i += 1;
                     if s.half == 0 {
                         s.half = v + 1;
@@ -130,7 +122,7 @@ mod params_def {
                 if len != 64 { return; }
                 let mut i = 0usize;
                 while i < 32 {
-                    let (Some(hi), Some(lo)) = (super::hexv(*d.add(2 * i)), super::hexv(*d.add(2 * i + 1))) else { return; };
+                    let (Some(hi), Some(lo)) = (fluxor_abi::wire::hex::nibble(*d.add(2 * i)), fluxor_abi::wire::hex::nibble(*d.add(2 * i + 1))) else { return; };
                     *s.pin.as_mut_ptr().add(i) = (hi << 4) | lo;
                     i += 1;
                 }
@@ -162,10 +154,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     unsafe {
         core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
@@ -304,16 +296,6 @@ fn build(s: &mut State, id: u32, fault_mode: Option<u8>) -> usize {
     wl::CREATE_HEADER_SIZE + src_len
 }
 
-/// A hex digit's value.
-fn hexv(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Append `v` as decimal at `msg[len..]`; returns the new length.
 fn put_dec(msg: &mut [u8], mut len: usize, v: i64) -> usize {
     let mut x = if v < 0 {
@@ -391,7 +373,7 @@ unsafe fn progress(sys: &SyscallTable, s: &State) {
     );
 }
 
-/// CREATE + START the workload laid in `s.arg`; the handle, or a negative errno.
+/// CREATE + START the workload laid in `s.arg`; the handle, or a negative answer.
 unsafe fn admit(sys: &SyscallTable, s: &mut State, len: usize) -> i32 {
     let t0 = dev_micros(sys);
     // A large subgraph is staged a batch of modules per call; ask again with
@@ -402,7 +384,7 @@ unsafe fn admit(sys: &SyscallTable, s: &mut State, len: usize) -> i32 {
         (core::ptr::null_mut(), 0)
     };
     let mut h = (sys.provider_call)(-1, wl::CREATE, s.arg.as_mut_ptr(), len, data, data_len);
-    while h == abi::kernel_abi::errno::EINPROGRESS {
+    while h == abi::kernel_abi::answer::IN_PROGRESS {
         h = (sys.provider_call)(-1, wl::CREATE, s.arg.as_mut_ptr(), len, data, data_len);
     }
     let dt = dev_micros(sys).saturating_sub(t0).min(u32::MAX as u64) as u32;
@@ -439,7 +421,10 @@ unsafe fn reap(sys: &SyscallTable, s: &mut State, h: i32) {
     s.dmax_us = s.dmax_us.max(dt);
 }
 
-/// The channel the workload writes this module's lane 0 on, or -1.
+/// No lane channel: the workload gave none.
+const NO_LANE: i32 = -1;
+
+/// The channel the workload writes this module's lane 0 on, or `NO_LANE`.
 unsafe fn lane0(sys: &SyscallTable, h: i32) -> i32 {
     let mut arg = [0u8, wl::lane::TO_CALLER];
     let ch = (sys.provider_call)(
@@ -451,7 +436,7 @@ unsafe fn lane0(sys: &SyscallTable, h: i32) -> i32 {
         0,
     );
     if ch < 0 {
-        -1
+        NO_LANE
     } else {
         ch
     }
@@ -462,7 +447,7 @@ unsafe fn lane0(sys: &SyscallTable, h: i32) -> i32 {
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() {
@@ -519,7 +504,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     return StepReturn::Continue;
                 }
                 let len = build(s, s.n, None);
-                let h = if len == 0 { -22 } else { admit(sys, s, len) };
+                let h = if len == 0 {
+                    abi::answer::INVALID
+                } else {
+                    admit(sys, s, len)
+                };
                 if h < 0 {
                     s.cf += 1;
                     s.consecutive_cf += 1;
@@ -580,7 +569,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let mode: u8 = if s.fault_idx == 0 { 1 } else { 0 };
                 if s.since_ms == 0 {
                     let len = build(s, 0x8000_0000 | s.fault_idx as u32, Some(mode));
-                    let h = if len == 0 { -22 } else { admit(sys, s, len) };
+                    let h = if len == 0 {
+                        abi::answer::INVALID
+                    } else {
+                        admit(sys, s, len)
+                    };
                     if h < 0 {
                         report(
                             sys,

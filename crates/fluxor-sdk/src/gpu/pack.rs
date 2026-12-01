@@ -327,19 +327,11 @@ pub fn decode(pack: &[u8]) -> Result<Pack<'_>, u16> {
     if pack.len() < PACK_HEADER_LEN || pack.len() > MAX_PACK_BYTES {
         return Err(PACK_MALFORMED);
     }
-    let u32_at = |off: usize| -> u32 {
-        u32::from_le_bytes([pack[off], pack[off + 1], pack[off + 2], pack[off + 3]])
-    };
-    let u64_at = |off: usize| -> u64 {
-        let mut v = [0u8; 8];
-        v.copy_from_slice(&pack[off..off + 8]);
-        u64::from_le_bytes(v)
-    };
 
-    if u32_at(PACK_MAGIC_OFF) != PACK_MAGIC {
+    if le::read_u32(pack, PACK_MAGIC_OFF) != PACK_MAGIC {
         return Err(PACK_MALFORMED);
     }
-    if u32_at(PACK_RESERVED_HEAD_OFF) != 0 {
+    if le::read_u32(pack, PACK_RESERVED_HEAD_OFF) != 0 {
         return Err(PACK_MALFORMED);
     }
     // Reserved bytes must be zero: a future field written by a newer producer
@@ -351,12 +343,12 @@ pub fn decode(pack: &[u8]) -> Result<Pack<'_>, u16> {
         return Err(PACK_MALFORMED);
     }
 
-    let entry_off = u32_at(PACK_ENTRY_OFF) as usize;
-    let entry_len = u32_at(PACK_ENTRY_LEN_OFF) as usize;
-    let artifact_off = u32_at(PACK_ARTIFACT_OFF) as usize;
-    let artifact_len = u32_at(PACK_ARTIFACT_LEN_OFF) as usize;
-    let binding_off = u32_at(PACK_BINDING_OFF) as usize;
-    let binding_count = u32_at(PACK_BINDING_COUNT_OFF) as usize;
+    let entry_off = le::read_u32(pack, PACK_ENTRY_OFF) as usize;
+    let entry_len = le::read_u32(pack, PACK_ENTRY_LEN_OFF) as usize;
+    let artifact_off = le::read_u32(pack, PACK_ARTIFACT_OFF) as usize;
+    let artifact_len = le::read_u32(pack, PACK_ARTIFACT_LEN_OFF) as usize;
+    let binding_off = le::read_u32(pack, PACK_BINDING_OFF) as usize;
+    let binding_count = le::read_u32(pack, PACK_BINDING_COUNT_OFF) as usize;
 
     if entry_len == 0 || entry_len > MAX_ENTRY_LEN || binding_count > MAX_BINDINGS {
         return Err(PACK_MALFORMED);
@@ -401,26 +393,26 @@ pub fn decode(pack: &[u8]) -> Result<Pack<'_>, u16> {
 
     let decoded = Pack {
         bytes: pack,
-        target_isa: u32_at(PACK_TARGET_ISA_OFF),
-        target_rev: u32_at(PACK_TARGET_REV_OFF),
+        target_isa: le::read_u32(pack, PACK_TARGET_ISA_OFF),
+        target_rev: le::read_u32(pack, PACK_TARGET_REV_OFF),
         entry_off,
         entry_len,
         artifact_off,
         artifact_len,
         binding_off,
         binding_count,
-        feature_req: u32_at(PACK_FEATURE_REQ_OFF),
-        arith_ops_req: u32_at(PACK_ARITH_OPS_REQ_OFF),
-        arith_types_req: u32_at(PACK_ARITH_TYPES_REQ_OFF),
-        arith_native_req: u32_at(PACK_ARITH_NATIVE_REQ_OFF),
+        feature_req: le::read_u32(pack, PACK_FEATURE_REQ_OFF),
+        arith_ops_req: le::read_u32(pack, PACK_ARITH_OPS_REQ_OFF),
+        arith_types_req: le::read_u32(pack, PACK_ARITH_TYPES_REQ_OFF),
+        arith_native_req: le::read_u32(pack, PACK_ARITH_NATIVE_REQ_OFF),
         workgroup: [
-            u32_at(PACK_WORKGROUP_X_OFF),
-            u32_at(PACK_WORKGROUP_Y_OFF),
-            u32_at(PACK_WORKGROUP_Z_OFF),
+            le::read_u32(pack, PACK_WORKGROUP_X_OFF),
+            le::read_u32(pack, PACK_WORKGROUP_Y_OFF),
+            le::read_u32(pack, PACK_WORKGROUP_Z_OFF),
         ],
-        min_align: u32_at(PACK_MIN_ALIGN_OFF),
-        budget_resident: u64_at(PACK_BUDGET_RESIDENT_OFF),
-        budget_scratch: u64_at(PACK_BUDGET_SCRATCH_OFF),
+        min_align: le::read_u32(pack, PACK_MIN_ALIGN_OFF),
+        budget_resident: le::read_u64(pack, PACK_BUDGET_RESIDENT_OFF),
+        budget_scratch: le::read_u64(pack, PACK_BUDGET_SCRATCH_OFF),
         artifact_digest,
         toolchain,
     };
@@ -568,7 +560,7 @@ pub fn pack_limits_from_caps(caps: &[u8]) -> Option<PackLimits> {
     }
     let mut targets = [TARGET_NONE; CAPS_TARGET_SLOTS];
     for (i, t) in targets.iter_mut().enumerate() {
-        *t = get_u32(caps, CAPS_TARGETS + i * 4)?;
+        *t = le::u32_at(caps, CAPS_TARGETS + i * 4)?;
     }
     let mut arith_types = [0u8; ARITH_TYPE_COUNT];
     arith_types.copy_from_slice(&caps[CAPS_ARITH_TABLE..CAPS_ARITH_TABLE + ARITH_TYPE_COUNT]);
@@ -579,19 +571,19 @@ pub fn pack_limits_from_caps(caps: &[u8]) -> Option<PackLimits> {
         // pre-check, and claiming to enforce a fact the record does not carry
         // would make it look like more of one than it is.
         target_min_rev: [0; CAPS_TARGET_SLOTS],
-        features: get_u32(caps, CAPS_FEATURES)?,
-        arith_ops: get_u32(caps, CAPS_ARITH_OPS)?,
+        features: le::u32_at(caps, CAPS_FEATURES)?,
+        arith_ops: le::u32_at(caps, CAPS_ARITH_OPS)?,
         arith_types,
-        max_bindings: get_u32(caps, CAPS_MAX_BINDINGS)?,
-        min_align: get_u32(caps, CAPS_MIN_ALIGN)?,
+        max_bindings: le::u32_at(caps, CAPS_MAX_BINDINGS)?,
+        min_align: le::u32_at(caps, CAPS_MIN_ALIGN)?,
         max_workgroup: [
-            get_u32(caps, CAPS_MAX_WORKGROUP_X)?,
-            get_u32(caps, CAPS_MAX_WORKGROUP_Y)?,
-            get_u32(caps, CAPS_MAX_WORKGROUP_Z)?,
+            le::u32_at(caps, CAPS_MAX_WORKGROUP_X)?,
+            le::u32_at(caps, CAPS_MAX_WORKGROUP_Y)?,
+            le::u32_at(caps, CAPS_MAX_WORKGROUP_Z)?,
         ],
-        max_workgroup_invocations: get_u32(caps, CAPS_MAX_WORKGROUP_INVOCATIONS)?,
-        max_resident_bytes: get_u64(caps, CAPS_MAX_RESIDENT_BYTES)?,
-        max_scratch_bytes: get_u64(caps, CAPS_MAX_SCRATCH_BYTES)?,
+        max_workgroup_invocations: le::u32_at(caps, CAPS_MAX_WORKGROUP_INVOCATIONS)?,
+        max_resident_bytes: le::u64_at(caps, CAPS_MAX_RESIDENT_BYTES)?,
+        max_scratch_bytes: le::u64_at(caps, CAPS_MAX_SCRATCH_BYTES)?,
     })
 }
 

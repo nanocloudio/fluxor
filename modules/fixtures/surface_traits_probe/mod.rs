@@ -87,7 +87,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+        return abi::answer::INVALID;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes.
     unsafe {

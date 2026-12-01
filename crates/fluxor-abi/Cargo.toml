@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 # The ABI and nothing else: no dependencies, no library code. The kernel,
 # the tools and every module link it; `ABI_SURFACE_DIGEST` hashes its
-# source, `contracts/src` and `registry/registry.toml`.
+# source, `crates/fluxor-contracts/src` and `registry/registry.toml`.
 
 # Stated here, not inherited: the tree is also published and staged in
 # other projects, where there is no fluxor workspace to inherit from. Kept
@@ -58,7 +58,7 @@ unimplemented = "warn"
 # `#![deny(clippy::unwrap_used)]` (see `modules/foundation/*/mod.rs`).
 #
 # `print_stdout` / `print_stderr` are denied so library code doesn't
-# print; the `tools` CLI and the `fluxor` host-linux binary relax
+# print; the `tools` CLI and the process-host runtime binary relax
 # both lints at the crate root.
 unwrap_used   = "allow"
 expect_used   = "allow"

@@ -59,10 +59,10 @@ pub struct Irq {
     /// Bind `event_handle` to line `irq`. `ack` says how the interrupt path
     /// quiets the device behind the line before it signals; `target_core`
     /// is the core of the owning domain, which takes the line. Returns 0 or
-    /// a negative errno.
+    /// a negative answer.
     pub bind: fn(irq: u32, event_handle: i32, line: IrqLine, target_core: u8) -> i32,
     /// Undo `bind`: mask the line and drop its binding. Returns 0 or a
-    /// negative errno.
+    /// negative answer.
     pub unbind: fn(irq: u32) -> i32,
     /// Mask (`true`) or unmask (`false`) line `irq` at the controller and
     /// nothing else; callable from interrupt context, so the dispatcher can
@@ -114,8 +114,8 @@ pub struct Mem {
     pub pic_barrier: fn(),
     /// Fill `buf` with random bytes: on metal from the kernel's random pool,
     /// which the platform's entropy sources seed (`kernel::security::rng`),
-    /// on a host from its OS. 0; `EAGAIN` while a source is still seeding the
-    /// pool; another negative errno when the source failed. A refused draw
+    /// on a host from its OS. 0; `RETRY` while a source is still seeding the
+    /// pool; another negative answer when the source failed. A refused draw
     /// leaves no usable bytes in `buf`.
     pub csprng_fill: fn(buf: &mut [u8]) -> i32,
 }
@@ -214,25 +214,27 @@ pub struct Smp {
     ),
 }
 
+/// The memory a gated module's protection region covers: its code, its
+/// state, and its heap.
+#[derive(Clone, Copy)]
+pub struct ModuleRegions {
+    pub code_base: usize,
+    pub code_size: usize,
+    pub state_ptr: *mut u8,
+    pub state_size: usize,
+    pub heap_ptr: *mut u8,
+    pub heap_size: usize,
+}
+
 /// Module protection: the MPU on Cortex-M, EL0 page tables on AArch64.
 #[derive(Clone, Copy)]
 pub struct Protection {
-    /// Turn protection on once the first gated module is admitted.
-    pub set_enabled: fn(bool),
     /// Drop every module's protection state for a graph rebuild.
     pub reset: fn(),
     /// Build a gated module's region from its code, state and heap before
     /// any of its code runs. `false` fails the load closed: the module never
     /// runs privileged instead.
-    pub register_module: fn(
-        module_idx: usize,
-        code_base: usize,
-        code_size: usize,
-        state_ptr: *mut u8,
-        state_size: usize,
-        heap_ptr: *mut u8,
-        heap_size: usize,
-    ) -> bool,
+    pub register_module: fn(module_idx: usize, regions: &ModuleRegions) -> bool,
     /// Release a gated module's region (its slot, tables and stack).
     pub release_module: fn(module_idx: usize),
     /// The `SyscallTable` a gated module is handed: every entry a veneer
@@ -295,7 +297,7 @@ pub struct Boot {
 
 /// The result of a protected call that could not be made: a fault, so the
 /// scheduler applies the module's fault policy. The module never runs.
-pub const PROTECTED_CALL_REFUSED: i32 = -14;
+pub const PROTECTED_CALL_REFUSED: i32 = crate::kernel::sys::answer::BAD_ADDRESS;
 
 /// The installed table. Set once at boot by [`init`].
 static mut HAL_OPS: Option<&'static HalOps> = None;
@@ -599,13 +601,6 @@ pub fn core_id() -> usize {
 // ── Module protection ─────────────────────────────────────────────────
 
 #[inline]
-pub fn protection_set_enabled(enabled: bool) {
-    if let Some(p) = ops().protection {
-        (p.set_enabled)(enabled)
-    }
-}
-
-#[inline]
 pub fn protection_reset() {
     if let Some(p) = ops().protection {
         (p.reset)()
@@ -614,24 +609,10 @@ pub fn protection_reset() {
 
 /// See [`Protection::register_module`]; `false` where there is no backend.
 #[inline]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors the Protection::register_module field signature"
-)]
-pub fn protection_register_module(
-    module_idx: usize,
-    code_base: usize,
-    code_size: usize,
-    state_ptr: *mut u8,
-    state_size: usize,
-    heap_ptr: *mut u8,
-    heap_size: usize,
-) -> bool {
-    ops().protection.is_some_and(|p| {
-        (p.register_module)(
-            module_idx, code_base, code_size, state_ptr, state_size, heap_ptr, heap_size,
-        )
-    })
+pub fn protection_register_module(module_idx: usize, regions: &ModuleRegions) -> bool {
+    ops()
+        .protection
+        .is_some_and(|p| (p.register_module)(module_idx, regions))
 }
 
 #[inline]

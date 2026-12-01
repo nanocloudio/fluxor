@@ -36,14 +36,6 @@
 //! position names the one synthetic item.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -166,10 +158,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<SynthState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
 
         let s = &mut *(state as *mut SynthState);
@@ -196,11 +188,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut SynthState);
         if s.syscalls.is_null() || s.out_chan < 0 {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         s.step_count = s.step_count.wrapping_add(1);
@@ -271,12 +263,12 @@ unsafe fn step_inner(s: &mut SynthState) -> StepReturn {
     // want)` here.
     let buf_ptr = s.chunk_buf.as_mut_ptr();
     let written = (sys.channel_write)(s.out_chan, buf_ptr, want);
-    if written == E_AGAIN || written == 0 {
+    if written == answer::RETRY || written == 0 {
         s.tlm.bp_steps = s.tlm.bp_steps.wrapping_add(1);
         return StepReturn::Continue;
     }
     if written < 0 {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     s.sent = s.sent.wrapping_add(written as u32);
     s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add(written as u32);
@@ -316,21 +308,21 @@ pub unsafe extern "C" fn module_provider_dispatch(
 ) -> i32 {
     use abi::contracts::stream_select;
     if state.is_null() || arg.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut SynthState);
     let arg = core::slice::from_raw_parts(arg, arg_len);
     match op {
         stream_select::SELECT => {
             if stream_select::select::parse(arg).is_none() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             s.sent = 0;
             s.hup_emitted = 0;
             s.streaming = 1;
             0
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 

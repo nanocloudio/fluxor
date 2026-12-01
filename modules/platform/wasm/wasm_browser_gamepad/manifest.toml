@@ -10,7 +10,7 @@ hardware_targets = ["wasm"]
 # Used by the `gamepad` platform stack (stacks/gamepad.toml) to
 # resolve `platform.gamepad: {}` on wasm targets. Consumers (games,
 # emulators) wire to this port and receive the same wire shape they
-# would from a USB-HID gamepad on pico2w or libinput on linux — the
+# would from a USB-HID gamepad on pico2w or the host's input devices on a process host — the
 # capability surface is target-portable.
 
 [[ports]]

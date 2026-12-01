@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "rp2040", "bcm2712", "uefi", "linux"]
+hardware_targets = ["rp2350", "rp2040", "bcm2712", "uefi", "process"]
 
 # Fixture that reads `MeasurementStream` records whose block is 32-bit
 # little-endian samples and logs each one decoded:

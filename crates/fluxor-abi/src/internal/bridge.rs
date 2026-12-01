@@ -11,18 +11,18 @@ pub const INFO_LEN: usize = 16;
 /// Poll bridge readiness. handle=the bridge. Returns 1 if readable, 0 if not.
 pub use super::super::registry::bridge::POLL;
 /// Read data from a bridge channel.
-/// handle=the bridge, `data` = the output buffer. Returns bytes read, -EAGAIN if empty/no new.
+/// handle=the bridge, `data` = the output buffer. Returns bytes read, -RETRY if empty/no new.
 pub use super::super::registry::bridge::READ;
 /// Write data to a bridge channel.
-/// handle=the bridge, `data` = the bytes to write. Returns 0 on success, -EAGAIN if ring full.
+/// handle=the bridge, `data` = the bytes to write. Returns 0 on success, -RETRY if ring full.
 pub use super::super::registry::bridge::WRITE;
 
 /// One of the *calling* module's own bridge endpoints, as a handle.
 /// `handle = -1`, `arg` = `[dir u8][index u8]` ([`SELF_BRIDGE_ARG_LEN`]):
 /// `dir` [`DIR_IN`] or [`DIR_OUT`], `index` the endpoint's position among the
 /// module's bridges of that direction. Returns the bridge's handle, usable
-/// with `WRITE` / `READ` / `POLL` / `INFO` and `HANDLE_POLL`; `ENOENT` past
-/// the module's last bridge of `dir`, `ENODEV` when the caller is not an
+/// with `WRITE` / `READ` / `POLL` / `INFO` and `HANDLE_POLL`; `NOT_FOUND` past
+/// the module's last bridge of `dir`, `NO_DEVICE` when the caller is not an
 /// interrupt-mode module with wired bridges.
 ///
 /// This is the module-facing half of the interrupt-mode I/O contract: an interrupt-mode

@@ -23,6 +23,8 @@
 
 /// Total event size in bytes including header. Fixed-width so
 /// consumers can stride channel reads without parsing.
+use crate::wire::le;
+
 pub const EVENT_SIZE: usize = 16;
 
 /// Byte offsets shared by every record: the message type, and the slot the
@@ -157,14 +159,6 @@ pub enum Event {
     },
 }
 
-const fn u16_at(b: &[u8; EVENT_SIZE], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-const fn i16_at(b: &[u8; EVENT_SIZE], at: usize) -> i16 {
-    i16::from_le_bytes([b[at], b[at + 1]])
-}
-
 /// Read a record. `None` for a message type this contract does not
 /// allocate, or a slot at or past `MAX_GAMEPADS`.
 pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Event> {
@@ -176,23 +170,23 @@ pub const fn decode(b: &[u8; EVENT_SIZE]) -> Option<Event> {
         MSG_STATE => Some(Event::State {
             gamepad_id,
             connected: b[OFF_CONNECTED] != 0,
-            button_bits: u16_at(b, OFF_BUTTON_BITS),
-            axis_lx: i16_at(b, OFF_AXIS_LX),
-            axis_ly: i16_at(b, OFF_AXIS_LY),
-            axis_rx: i16_at(b, OFF_AXIS_RX),
-            axis_ry: i16_at(b, OFF_AXIS_RY),
+            button_bits: le::read_u16(b, OFF_BUTTON_BITS),
+            axis_lx: le::read_i16(b, OFF_AXIS_LX),
+            axis_ly: le::read_i16(b, OFF_AXIS_LY),
+            axis_rx: le::read_i16(b, OFF_AXIS_RX),
+            axis_ry: le::read_i16(b, OFF_AXIS_RY),
         }),
         MSG_CONNECTION => Some(Event::Connection {
             gamepad_id,
             connected: b[OFF_CONNECTED] != 0,
             mapping: b[OFF_MAPPING],
-            vendor_id: u16_at(b, OFF_VENDOR_ID),
-            product_id: u16_at(b, OFF_PRODUCT_ID),
+            vendor_id: le::read_u16(b, OFF_VENDOR_ID),
+            product_id: le::read_u16(b, OFF_PRODUCT_ID),
         }),
         CMD_RUMBLE => Some(Event::Rumble {
             gamepad_id,
             effect_kind: b[OFF_EFFECT_KIND],
-            duration_ms: u16_at(b, OFF_DURATION_MS),
+            duration_ms: le::read_u16(b, OFF_DURATION_MS),
             strong: b[OFF_STRONG],
             weak: b[OFF_WEAK],
         }),

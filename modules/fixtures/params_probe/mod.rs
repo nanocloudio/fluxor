@@ -78,10 +78,9 @@ fn put_dec(line: &mut [u8], n: &mut usize, mut v: u32) {
 }
 
 fn put_hex32(line: &mut [u8], n: &mut usize, v: u32) {
-    const H: [u8; 16] = *b"0123456789abcdef";
     let mut i = 0;
     while i < 8 {
-        put(line, n, &[H[((v >> (28 - 4 * i)) & 15) as usize]]);
+        put(line, n, &[hex::digit(((v >> (28 - 4 * i)) & 15) as u8)]);
         i += 1;
     }
 }
@@ -109,7 +108,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return abi::answer::INVALID;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);

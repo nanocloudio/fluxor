@@ -25,14 +25,6 @@
 //!   ERROR: [0x82, err_code, 0, 0]
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -97,15 +89,9 @@ struct State {
 // ============================================================================
 
 fn hash_key(key: *const u8, key_len: usize) -> u32 {
-    let mut h: u32 = 0x811c9dc5;
-    let mut i = 0;
-    while i < key_len {
-        let b = unsafe { *key.add(i) };
-        h ^= b as u32;
-        h = h.wrapping_mul(0x01000193);
-        i += 1;
-    }
-    h
+    // SAFETY: the caller's key span, `key_len` bytes, as every op that
+    // reaches here checked it.
+    abi::wire::fnv1a32(unsafe { core::slice::from_raw_parts(key, key_len) })
 }
 
 // ============================================================================
@@ -357,7 +343,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state_size < core::mem::size_of::<State>() {
-        return -1;
+        return abi::answer::NO_MEMORY;
     }
 
     let sys = syscalls as *const SyscallTable;
@@ -426,7 +412,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
     let key_len = *bp.add(1) as usize;
 
     if key_len == 0 || key_len > ENTRY_KEY_MAX {
-        let resp = [RESP_ERROR, 22, 0, 0]; // EINVAL
+        let resp = [RESP_ERROR, 22, 0, 0]; // INVALID
         (sys.channel_write)((*s).out_ch, resp.as_ptr(), 4);
         return StepReturn::Continue;
     }
@@ -450,7 +436,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 let resp = [RESP_OK, 0, 0, 0];
                 (sys.channel_write)((*s).out_ch, resp.as_ptr(), 4);
             } else {
-                let resp = [RESP_ERROR, 12, 0, 0]; // ENOMEM
+                let resp = [RESP_ERROR, 12, 0, 0]; // NO_MEMORY
                 (sys.channel_write)((*s).out_ch, resp.as_ptr(), 4);
             }
         }
@@ -465,7 +451,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         _ => {
-            let resp = [RESP_ERROR, 38, 0, 0]; // ENOSYS
+            let resp = [RESP_ERROR, 38, 0, 0]; // UNKNOWN_OP
             (sys.channel_write)((*s).out_ch, resp.as_ptr(), 4);
         }
     }

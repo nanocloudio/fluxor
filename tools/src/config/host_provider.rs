@@ -73,6 +73,15 @@ fn packed_word(tlv: &[u8], manifest: &Manifest, name: &str) -> Result<String> {
     })
 }
 
+/// The graph's wired edges, `(from, to, to_port, from_port_index,
+/// to_port_index)` by node index, and for each whether it is one of the
+/// node's lanes.
+#[derive(Clone, Copy)]
+struct Wiring<'a> {
+    edges: &'a [(u16, u16, u8, u8, u8)],
+    is_lane: &'a [bool],
+}
+
 /// Realise every instance of a module a host provider realises
 /// (`[host_provider]`): the instance keeps its own name hash, ports and edge
 /// indices; its entry is flagged [`ModuleEntry::host_provider`] and its params
@@ -92,20 +101,16 @@ fn packed_word(tlv: &[u8], manifest: &Manifest, name: &str) -> Result<String> {
 /// its `[lanes]` param says. The graph's validators have already run against
 /// the module's own manifest. A target whose platform runs no host provider
 /// (`[target] host_providers`) refuses the instance.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the composition's per-module tables, threaded through as they stand"
-)]
 fn realize_host_providers(
     entries: &mut [ModuleEntry],
     names: &[String],
     types: &[String],
     manifests: &HashMap<String, Manifest>,
-    edges: &[(u16, u16, u8, u8, u8)],
-    is_lane: &[bool],
+    wiring: &Wiring<'_>,
     target: (&str, bool),
     r: &ModuleResolver,
 ) -> Result<()> {
+    let Wiring { edges, is_lane } = *wiring;
     use fluxor_contracts::host_provider::{self as record, NO_PORT};
     for m in 0..entries.len() {
         let Some(manifest) = names.get(m).and_then(|n| manifests.get(n)) else {
@@ -262,7 +267,8 @@ fn realize_host_providers(
         let privileges = hp.privilege_bits().map_err(|p| {
             Error::Config(format!(
                 "module '{name}': its host provider names the privilege `{p}`, which is none a \
-                 host grants (`network_admin`, `raw_frames`, `low_ports`)"
+                 host grants (`network_admin`, `raw_frames`, `low_ports`, `input`, `display`, \
+                 `audio`, `isolate`, `identity`)"
             ))
         })?;
         let pin = provider_pin(&hp.runtime, r.project_root())?;
@@ -283,13 +289,13 @@ fn realize_host_providers(
         })?;
         let params = record_params(tlv, &bytes);
         let len = graph::MODULE_HEAD_LEN + params.len();
-        if len > usize::from(u16::MAX) {
+        if u32::try_from(len).is_err() {
             return Err(Error::Config(format!(
                 "module '{name}': its module record would be {len} bytes (its host provider's \
                  argument is {} bytes), past the {} a record carries; state fewer or shorter \
                  params",
                 args.len(),
-                u16::MAX
+                u32::MAX
             )));
         }
         entries[m].params = params;
@@ -353,18 +359,25 @@ thread_local! {
     /// target's `rust_target` ([`for_target`]); `None` when the graph names
     /// no target.
     static TRIPLE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The runtime binary that target's graphs run on, as this project
+    /// builds it (`project::process_runtime`); `None` for a target with none.
+    static TARGET_RUNTIME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f`, whose compositions are for a node of `target` (the graph's, as
 /// the composer resolved it): the host providers its image pins are the ones
 /// built for that target's triple.
 pub(crate) fn for_target<R>(target: Option<&str>, project_root: &Path, f: impl FnOnce() -> R) -> R {
-    let triple = target
-        .and_then(|t| crate::target::load_target(t, project_root).ok())
-        .and_then(|d| d.build.map(|b| b.rust_target));
+    let desc = target.and_then(|t| crate::target::load_target(t, project_root).ok());
+    let runtime = desc
+        .as_ref()
+        .and_then(|d| crate::project::process_runtime(project_root, d).ok());
+    let triple = desc.and_then(|d| d.build.map(|b| b.rust_target));
     let outer = TRIPLE.with(|t| t.replace(triple));
+    let outer_runtime = TARGET_RUNTIME.with(|t| t.replace(runtime));
     let r = f();
     TRIPLE.with(|t| t.replace(outer));
+    TARGET_RUNTIME.with(|t| t.replace(outer_runtime));
     r
 }
 
@@ -383,7 +396,7 @@ pub(crate) fn compose_to_run<R>(f: impl FnOnce() -> R) -> R {
     composing(false, None, f)
 }
 
-/// Run `f`, whose compositions are images the Linux runtime at `runtime`
+/// Run `f`, whose compositions are images the process host runtime at `runtime`
 /// runs: each pins the providers beside that binary, the one a launch is
 /// about to run, whatever project the graph resolves to.
 pub(crate) fn compose_on_runtime<R>(runtime: &Path, f: impl FnOnce() -> R) -> R {
@@ -404,7 +417,8 @@ fn composing<R>(check: bool, runtime: Option<std::path::PathBuf>, f: impl FnOnce
 /// The pin a node image carries for host provider `runtime`: the SHA-256 of
 /// the binary beside the runtime the image runs on, the one the composition
 /// names ([`compose_on_runtime`]), else the one this project runs graphs with
-/// (`project::linux_runtime`). The host refuses any other binary.
+/// (`project::process_runtime` of the node's target). The host refuses any
+/// other binary.
 ///
 /// Which binary that may be is the project's lock's to say. Fluxor, which
 /// builds the providers (its `[project].runtimes` names them), pins what it
@@ -435,7 +449,7 @@ fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<[u8; 32]>> 
     let triple = TRIPLE.with(|t| t.borrow().clone()).ok_or_else(|| {
         Error::Config(format!(
             "the graph names no target with a host triple, so which `{runtime}` its image pins \
-             cannot be told: name the node's target (`target: linux`)"
+             cannot be told: name the node's target (`target:`)"
         ))
     })?;
     let locked = if owned {
@@ -462,7 +476,13 @@ fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<[u8; 32]>> 
     };
     let path = RUNTIME
         .with(|r| r.borrow().clone())
-        .unwrap_or_else(|| crate::project::linux_runtime(project_root))
+        .or_else(|| TARGET_RUNTIME.with(|r| r.borrow().clone()))
+        .ok_or_else(|| {
+            Error::Config(format!(
+                "the host provider `{runtime}` runs beside a process host's runtime, and the \
+                 graph's target names none (`[kernel] process` and `[build] runtime_bin`)"
+            ))
+        })?
         .with_file_name(runtime);
     let bytes = std::fs::read(&path).map_err(|e| {
         Error::Config(format!(
@@ -476,6 +496,25 @@ fn provider_pin(runtime: &str, project_root: &Path) -> Result<Option<[u8; 32]>> 
             }
         ))
     })?;
+    // The records and calls a provider carries are the ABI's: its binary
+    // keeps the surface it was built against whole (the lane crate's
+    // `ABI_SURFACE_ATTESTATION`), and one built against another is refused
+    // here, where the image pins it. A byte scan, as for a wasm module: a
+    // given sha256 does not occur by chance, and it reads the same in every
+    // executable format.
+    let surface = crate::hash::abi_surface_digest();
+    if !bytes.windows(32).any(|w| w == surface.as_slice()) {
+        return Err(Error::Config(format!(
+            "the host provider at {} was not built against this ABI surface ({}): {}",
+            path.display(),
+            &crate::hash::hex(&surface)[..12],
+            if owned {
+                "rebuild it with the runtime (`make build`)"
+            } else {
+                "put the one this project pins there (`fluxor sync`)"
+            }
+        )));
+    }
     let pin = crate::crypto::sha256(&bytes);
     let digest = crate::hash::hex(&pin);
     if let Some(entry) = locked {

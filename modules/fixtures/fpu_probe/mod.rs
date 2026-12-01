@@ -9,14 +9,6 @@
 //! function so nothing of it can be scheduled ahead of the first log line.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -50,10 +42,10 @@ pub extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: `state` is at least `size_of::<State>()` bytes, checked above.
     unsafe {
@@ -100,7 +92,7 @@ fn add_f32() -> u32 {
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     // SAFETY: the scheduler passes the state `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };

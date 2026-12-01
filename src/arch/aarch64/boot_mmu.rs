@@ -20,11 +20,6 @@
 //! 2 Normal Non-cacheable (DMA arenas: hardware and CPU see the same
 //! bytes with no cache maintenance on the fast path).
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 /// What a block of the identity map is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -276,7 +271,7 @@ pub unsafe fn invalidate_dcache_poc(start: usize, end: usize) {
 /// tables from the walker, which reads through the cache) once caching is
 /// on, so each range is invalidated before `SCTLR_EL1.C` is set. The
 /// architecture does not promise the caches are empty at handoff: the
-/// Linux boot protocol, which the Pi 5's firmware and QEMU follow, asks
+/// arm64 boot protocol, which the Pi 5's firmware and QEMU follow, asks
 /// only that the loaded image be cleaned to the point of coherency.
 ///
 /// # Safety

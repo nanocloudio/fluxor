@@ -19,14 +19,6 @@
 //! contained `MON_FAULT` — the observable fail marker.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -84,10 +76,10 @@ pub extern "C" fn module_new(
     // Runs gated like `module_step`: `dev_log` below is a gateway call.
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<IsoHeapState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut IsoHeapState);
         s.syscalls = syscalls as *const SyscallTable;
@@ -116,7 +108,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // 1. Allocate from our own heap through the gateway.
         let p = (sys.heap_alloc)(CHUNK as u32);
         if p.is_null() {
-            return StepReturn::error(-100); // heap exhausted / no arena → fault
+            return StepReturn::error(abi::answer::NO_MEMORY); // heap exhausted / no arena → fault
         }
         // 2. Write a pattern across it and read it back.
         for i in 0..CHUNK {
@@ -125,7 +117,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
         for i in 0..CHUNK {
             if core::ptr::read_volatile(p.add(i)) != ((i as u8) ^ 0xA5) {
                 (sys.heap_free)(p);
-                return StepReturn::error(-101);
+                return StepReturn::error(abi::answer::IO_FAILED);
             }
         }
         // 3. A free of memory we do not own: refused by the gateway.
@@ -138,7 +130,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             if !q.is_null() {
                 (sys.heap_free)(q);
             }
-            return StepReturn::error(-102);
+            return StepReturn::error(abi::answer::FAILED);
         }
         (sys.heap_free)(q);
 
@@ -152,7 +144,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let mut shift = 60i32;
             while shift >= 0 {
                 let d = ((addr >> shift) & 0xF) as u8;
-                line[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+                line[n] = hex::digit(d);
                 n += 1;
                 shift -= 4;
             }

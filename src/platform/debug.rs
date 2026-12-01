@@ -30,8 +30,9 @@
 //!    cleared it), drain at most one fresh chunk from `log_ring` and
 //!    call `write()` once on it. Any short-write is staged as the new
 //!    pending tail. When the ring dropped records for this consumer since
-//!    the last chunk, that chunk is a gap marker instead
-//!    (`[log] dropped <n> bytes`), so a reader sees where its log has a hole.
+//!    the last chunk, the chunk opens with a gap marker
+//!    (`[log] dropped <n> bytes`), so a reader sees where its log has a hole,
+//!    and carries the ring's next bytes after it.
 //!
 //! There is no inner retry loop, no wall-time spin budget, and the
 //! producer is never blocked. If the sink stays stalled, the drain's
@@ -110,12 +111,17 @@ impl<const N: usize> DebugDrain<N> {
             self.pending_len = 0;
             self.pending_off = 0;
         }
+        // The gap marker heads the chunk rather than replacing it: a ring
+        // that drops on every poll (a writer retrying a refused record)
+        // would otherwise get markers and never a byte of its log, and the
+        // refusals would never end.
         let dropped = log_ring::take_dropped_local();
-        let n = if dropped > 0 {
+        let mark = if dropped > 0 {
             gap_marker(&mut self.staging, dropped)
         } else {
-            log_ring::drain_local(&mut self.staging)
+            0
         };
+        let n = mark + log_ring::drain_local(&mut self.staging[mark..]);
         if n == 0 {
             return;
         }

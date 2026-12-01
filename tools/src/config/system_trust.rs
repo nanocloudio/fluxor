@@ -133,29 +133,29 @@ mod system_trust_tests {
     /// none gets nothing, and one declaring its own keeps it alone.
     #[test]
     fn a_host_graph_naming_system_trust_gets_a_trust_store() {
-        let linux = target("linux");
+        let host = target(crate::test_host::host());
         let mut g = json!({ "modules": [
             { "name": "tls", "trust": "system" },
             { "name": "tls_probe" },
         ] });
-        resolve_system_trust(&mut g, &linux).expect("resolves");
+        resolve_system_trust(&mut g, &host).expect("resolves");
         assert_eq!(types(&g), ["tls", "tls_probe", "trust_store"]);
-        resolve_system_trust(&mut g, &linux).expect("idempotent");
+        resolve_system_trust(&mut g, &host).expect("idempotent");
         assert_eq!(types(&g).iter().filter(|t| *t == "trust_store").count(), 1);
 
         let mut under_params = json!({ "modules": [ { "name": "q", "type": "quic", "params": { "trust": "system" } } ] });
-        resolve_system_trust(&mut under_params, &linux).expect("resolves");
+        resolve_system_trust(&mut under_params, &host).expect("resolves");
         assert_eq!(types(&under_params), ["quic", "trust_store"]);
 
         let mut none = json!({ "modules": [ { "name": "tls", "trust": "/etc/ca.pem" } ] });
-        resolve_system_trust(&mut none, &linux).expect("resolves");
+        resolve_system_trust(&mut none, &host).expect("resolves");
         assert_eq!(types(&none), ["tls"]);
 
         let mut own = json!({ "modules": [
             { "name": "tls", "trust": "system" },
             { "name": "roots", "type": "trust_store", "bundle": "/srv/ca.pem" },
         ] });
-        resolve_system_trust(&mut own, &linux).expect("resolves");
+        resolve_system_trust(&mut own, &host).expect("resolves");
         assert_eq!(types(&own), ["tls", "trust_store"]);
         assert_eq!(own["modules"][1]["bundle"], "/srv/ca.pem");
     }
@@ -173,11 +173,11 @@ mod system_trust_tests {
     /// `trust_store` is not taken from another type.
     #[test]
     fn a_workload_declares_its_own_and_the_name_is_not_taken() {
-        let linux = target("linux");
+        let host = target(crate::test_host::host());
         let mut w = json!({ "modules": [], "workloads": [
             { "name": "web", "modules": [ { "name": "tls", "trust": "system" } ] },
         ] });
-        let e = resolve_system_trust(&mut w, &linux)
+        let e = resolve_system_trust(&mut w, &host)
             .expect_err("refused")
             .to_string();
         assert!(
@@ -190,13 +190,13 @@ mod system_trust_tests {
                 { "name": "trust_store", "bundle": "/data/ca.pem" },
             ] },
         ] });
-        resolve_system_trust(&mut ok, &linux).expect("declared");
+        resolve_system_trust(&mut ok, &host).expect("declared");
 
         let mut taken = json!({ "modules": [
             { "name": "tls", "trust": "system" },
             { "name": "trust_store", "type": "tee" },
         ] });
-        let e = resolve_system_trust(&mut taken, &linux)
+        let e = resolve_system_trust(&mut taken, &host)
             .expect_err("refused")
             .to_string();
         assert!(e.contains("of type 'tee'"), "{e}");

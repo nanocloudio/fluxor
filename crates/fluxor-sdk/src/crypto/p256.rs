@@ -75,40 +75,44 @@
 // signatures to low-s form. Intermediate secrets are zeroised via
 // volatile writes before returning from each primitive.
 //
-// The Montgomery-form constants (`FP_*`) are plain `const`s and the
-// base-point comb `G_COMB` a scalar table, which position-independent
-// code reads relative to the PC; the other curve constants are assembled
-// on the stack from u32 immediates by `pic_u256`, one `load_*` call per
-// use.
+// Every curve constant is a plain scalar (`FP_*`, the `load_*` values,
+// the base-point comb `G_COMB`), which position-independent code reads
+// relative to the PC.
 
 use crate::crypto::hmac::{hmac, HashAlg};
-/// Load P-256 prime.
 pub use crate::crypto::zeroize::zeroize;
 
+/// Load P-256 prime.
 #[inline(never)]
 pub fn load_p() -> U256 {
-    pic_u256(
-        0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
-        0xFFFFFFFF,
-    )
+    [
+        0xFFFFFFFF_FFFFFFFF,
+        0x00000000_FFFFFFFF,
+        0x00000000_00000000,
+        0xFFFFFFFF_00000001,
+    ]
 }
 
 /// Load P-256 order n.
 #[inline(never)]
 pub fn load_n() -> U256 {
-    pic_u256(
-        0xFC632551, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
-        0xFFFFFFFF,
-    )
+    [
+        0xF3B9CAC2_FC632551,
+        0xBCE6FAAD_A7179E84,
+        0xFFFFFFFF_FFFFFFFF,
+        0xFFFFFFFF_00000000,
+    ]
 }
 
 /// Load N/2 for low-s normalisation.
 #[inline(never)]
 pub fn load_n_half() -> U256 {
-    pic_u256(
-        0x7E3192A8, 0x79DCE561, 0xD38BCF42, 0xDE737556, 0xFFFFFFFF, 0xFFFFFFFF, 0x80000000,
-        0x7FFFFFFF,
-    )
+    [
+        0x79DCE561_7E3192A8,
+        0xDE737556_D38BCF42,
+        0xFFFFFFFF_FFFFFFFF,
+        0x7FFFFFFF_80000000,
+    ]
 }
 
 // ============================================================================
@@ -151,45 +155,6 @@ pub const FP_B_MONT: U256 = [
     0xe5a220abf7212ed6,
     0xdc30061d04874834,
 ];
-
-/// Assemble a u64 from two u32 halves via volatile writes. Forces MOV/MOVK
-/// code generation instead of an ADRP-based literal pool load.
-#[inline(always)]
-pub fn pic_u64(lo: u32, hi: u32) -> u64 {
-    let mut v = 0u64;
-    // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-    // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-    unsafe {
-        let p = &mut v as *mut u64 as *mut u32;
-        core::ptr::write_volatile(p, lo);
-        core::ptr::write_volatile(p.add(1), hi);
-    }
-    v
-}
-
-/// Build a U256 from 8 u32 halves.
-#[inline(never)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "U256 construction wire-shape: 4 limbs × {lo, hi} u32 halves, mirroring the ABI emitted by the PIC build for unaligned 64-bit literals"
-)]
-pub fn pic_u256(
-    lo0: u32,
-    hi0: u32,
-    lo1: u32,
-    hi1: u32,
-    lo2: u32,
-    hi2: u32,
-    lo3: u32,
-    hi3: u32,
-) -> U256 {
-    [
-        pic_u64(lo0, hi0),
-        pic_u64(lo1, hi1),
-        pic_u64(lo2, hi2),
-        pic_u64(lo3, hi3),
-    ]
-}
 
 /// a + b, returns (result, carry)
 #[inline]
@@ -425,10 +390,12 @@ pub fn fp_inv(a: &U256) -> U256 {
     let mut base = *a;
 
     // Simple right-to-left binary method on p-2
-    let p_minus_2 = pic_u256(
-        0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
-        0xFFFFFFFF,
-    );
+    let p_minus_2: U256 = [
+        0xFFFFFFFF_FFFFFFFD,
+        0x00000000_FFFFFFFF,
+        0x00000000_00000000,
+        0xFFFFFFFF_00000001,
+    ];
 
     let mut i = 0;
     while i < 4 {
@@ -498,10 +465,12 @@ pub fn fn_mul(a: &U256, b: &U256) -> U256 {
 pub fn fn_reduce_wide(t: &[u64; 8]) -> U256 {
     // Reduce 512-bit value t mod n using iterative: t_hi * R + t_lo
     // R = 2^256 - n (small, ~128 bits)
-    let r_mod = pic_u256(
-        0x039CDAAF, 0x0C46353D, 0x58E8617B, 0x43190552, 0x00000000, 0x00000000, 0xFFFFFFFF,
-        0x00000000,
-    );
+    let r_mod: U256 = [
+        0x0C46353D_039CDAAF,
+        0x43190552_58E8617B,
+        0x00000000_00000000,
+        0x00000000_FFFFFFFF,
+    ];
 
     let mut acc = [0u64; 8];
     // SAFETY: pointer arithmetic over fixed-size P-256 field elements
@@ -598,7 +567,7 @@ pub fn mont_mul(a: &U256, b: &U256, m: &U256, m0inv: u64) -> U256 {
 /// leaves through a multiplication by one.
 pub fn fn_inv(a: &U256) -> U256 {
     let n = load_n();
-    let n0inv = pic_u64(0xEE00BC4F, 0xCCD1C8AA);
+    let n0inv = 0xCCD1C8AA_EE00BC4F;
     // R mod n = 2^256 - n, which is also 1 in the Montgomery form.
     let (r_mod_n, _) = u256_sub(&ZERO, &n);
     let mut base = fn_reduce_wide(&u256_mul_wide(a, &r_mod_n));
@@ -1379,10 +1348,6 @@ impl ScalarMulState {
     }
 
     /// Initialise for `k * G`.
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
     pub fn new_base(k: &U256, bits_per_step: u8) -> Self {
         let mut s = Self::empty();
         s.r0 = JacobianPoint::identity();
@@ -1465,10 +1430,12 @@ impl ScalarMulState {
         } else {
             (self.bits_per_step as u16).saturating_mul(FERMAT_BITS_PER_LADDER_BIT)
         };
-        let p_minus_2 = pic_u256(
-            0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
-            0xFFFFFFFF,
-        );
+        let p_minus_2: U256 = [
+            0xFFFFFFFF_FFFFFFFD,
+            0x00000000_FFFFFFFF,
+            0x00000000_00000000,
+            0xFFFFFFFF_00000001,
+        ];
         while remaining > 0 && self.inv_bit < INV_DONE {
             let j = self.inv_bit as usize;
             if (p_minus_2[j >> 6] >> (j & 63)) & 1 == 1 {
@@ -1492,10 +1459,6 @@ impl ScalarMulState {
     /// Extract the result. Caller must ensure `complete()` is true.
     /// `JacobianPoint` is private to this module; the only caller is
     /// `ecdh_shared_secret_finalise` further down the same file.
-    #[allow(
-        private_interfaces,
-        reason = "p256.rs is path-mounted into PIC modules; private JacobianPoint matches the file's internal-only consumers"
-    )]
     pub fn result(&self) -> JacobianPoint {
         JacobianPoint {
             x: self.r0.x,
@@ -1641,10 +1604,6 @@ pub fn ecdsa_sign_init(
 /// this. Returns the 64-byte signature `r || s` in big-endian, with
 /// `s` normalised to low-s. Zeroises the in-state private key + nonce
 /// before returning.
-#[allow(
-    private_interfaces,
-    reason = "p256.rs is path-mounted into PIC modules; the private JacobianPoint type is internal"
-)]
 pub fn ecdsa_sign_finalise(mut state: EcdsaSignState) -> [u8; 64] {
     // r = (k * G).x mod n. `scalar_mul` already produced the point.
     let (rx, _) = state.scalar_mul.affine();
@@ -2056,14 +2015,13 @@ pub fn rfc6979_nonce(private_key: &[u8; 32], hash: &[u8]) -> U256 {
 }
 
 /// ECDSA sign over a message hash. The nonce is derived deterministically
-/// from the private key and the hash (RFC 6979); the `_random_k` parameter
-/// is retained for API compatibility and ignored. Returns the 64-byte
+/// from the private key and the hash (RFC 6979). Returns the 64-byte
 /// signature `r || s` in big-endian form, normalised to low-s.
 ///
 /// Returns None when `private_key` is not a valid scalar in [1, n-1];
 /// signing with `d == 0` produces a signature that verifies under the
 /// identity, and `d >= n` silently signs under `d mod n`.
-pub fn ecdsa_sign(private_key: &[u8; 32], hash: &[u8], _random_k: &[u8; 32]) -> Option<[u8; 64]> {
+pub fn ecdsa_sign(private_key: &[u8; 32], hash: &[u8]) -> Option<[u8; 64]> {
     let d = decode_private_scalar(private_key)?;
     let mut k = rfc6979_nonce(private_key, hash);
 

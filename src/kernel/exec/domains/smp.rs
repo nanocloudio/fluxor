@@ -93,7 +93,7 @@ pub enum InstantiateError {
     /// The staged owner plan is invalid: running the graph would run it with
     /// ownership isolation off.
     OwnerPlan(crate::kernel::workload::owner_plan::PlanError),
-    /// The graph was refused with this errno: a module did not instantiate,
+    /// The graph was refused with this answer: a module did not instantiate,
     /// so the graph would run with unwired ports.
     Refused(i32),
 }
@@ -372,6 +372,11 @@ pub fn delegate(run: &mut dyn FnMut() -> i32) -> i32 {
 /// long as the primary is.
 pub fn waiting_on_primary(core: usize) -> bool {
     PRIMARY_CALLS.waiting(core)
+}
+
+/// Where core `core`'s primary-core call is ([`PrimaryCalls::state`]).
+pub fn primary_call_state(core: usize) -> u32 {
+    PRIMARY_CALLS.state(core)
 }
 
 /// On the primary: run every call another core posted, each as its caller.

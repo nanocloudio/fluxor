@@ -5,14 +5,6 @@
 //! Single-shot conversions via register polling.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -134,11 +126,11 @@ pub unsafe extern "C" fn adc_dispatch(
         ADC_OPEN => {
             // arg=[channel:u8] (1 byte). Channel 0-3=GPIO26-29, 4=temp sensor.
             if arg.is_null() || arg_len < 1 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let ch = *arg;
             if ch > 4 {
-                return -22;
+                return abi::answer::INVALID;
             }
 
             // Init ADC hardware on first open
@@ -172,7 +164,7 @@ pub unsafe extern "C" fn adc_dispatch(
                 }
                 i += 1;
             }
-            -16
+            abi::answer::BUSY
         }
         ADC_CLOSE => {
             let idx = if handle < 0 {
@@ -181,7 +173,7 @@ pub unsafe extern "C" fn adc_dispatch(
                 handle as usize
             };
             if idx >= MAX_HANDLES {
-                return -22;
+                return abi::answer::INVALID;
             }
             (*s.handles.as_mut_ptr().add(idx)).in_use = 0;
             0
@@ -194,11 +186,11 @@ pub unsafe extern "C" fn adc_dispatch(
                 handle as usize
             };
             if idx >= MAX_HANDLES {
-                return -22;
+                return abi::answer::INVALID;
             }
             let tp = s.transfers.as_mut_ptr().add(idx);
             if (*tp).active != 0 {
-                return -16;
+                return abi::answer::BUSY;
             }
 
             let ch = (*s.handles.as_ptr().add(idx)).channel;
@@ -216,7 +208,7 @@ pub unsafe extern "C" fn adc_dispatch(
                 handle as usize
             };
             if idx >= MAX_HANDLES {
-                return -22;
+                return abi::answer::INVALID;
             }
             let tp = s.transfers.as_mut_ptr().add(idx);
             if (*tp).active == 0 {
@@ -233,7 +225,7 @@ pub unsafe extern "C" fn adc_dispatch(
                 0 // still converting
             }
         }
-        _ => -38,
+        _ => abi::answer::UNKNOWN_OP,
     }
 }
 
@@ -267,10 +259,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<AdcState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut AdcState);
         s.syscalls = syscalls as *const SyscallTable;

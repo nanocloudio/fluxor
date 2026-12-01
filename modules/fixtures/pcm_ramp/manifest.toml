@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 # Writes one second of interleaved stereo signed 16-bit PCM at 48 kHz to
 # `audio`, as fast as the channel takes it: frame n is the sample

@@ -5,9 +5,8 @@
 // A dedicated, hardware-independent capability for "what time is it on the
 // media stream?" — the query behind the `STREAM_TIME` (`kernel::STREAM_TIME`) syscall used for
 // A/V sync. A hosted runtime registers a provider for this class backed by
-// their audio sink's clock, so they no longer impersonate a PIO provider just
-// to answer it. On bare-metal RP no provider registers here and the syscall
-// falls back to the active PIO stream's own time (`platform::rp::pio`).
+// its audio sink's clock. On bare-metal RP no provider registers here and the
+// syscall answers the active PIO stream's own time (`platform::rp::pio`).
 
 /// Provider class id (opcode class 0x1Cxx). Mirrors
 /// `kernel::module::provider::contract::STREAM_CLOCK`.

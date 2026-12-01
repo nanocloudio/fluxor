@@ -107,7 +107,8 @@ pub const MODALITY_PHYSICAL_BUTTONS: u16 = 0x0020;
 // ── Authority provenance (record.authority) ──────────────────────────
 
 pub const AUTHORITY_BROWSER: u8 = 0;
-pub const AUTHORITY_LINUX: u8 = 1;
+/// A process host's own devices and window system.
+pub const AUTHORITY_HOST: u8 = 1;
 pub const AUTHORITY_PANEL: u8 = 2;
 
 // ── Display presence (record.display_count) ──────────────────────────

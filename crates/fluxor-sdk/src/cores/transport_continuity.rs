@@ -866,21 +866,29 @@ pub fn tc_delta(
     true
 }
 
+/// What every segment of one transmit pass exposes: the ACK, the window,
+/// and the flow epoch.
+#[derive(Clone, Copy)]
+pub struct TcExposed {
+    pub ack: u32,
+    pub wnd: u32,
+    pub flow_epoch: u32,
+}
+
 /// One segment of `c`'s send buffer, `[from, to)`, on the wire.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a segment is its range, flags and the exposed ack/window/epoch; a struct would only rename them"
-)]
 pub fn tc_seg(
     c: &TcFlow,
     from: u32,
     to: u32,
     fin: bool,
-    ack: u32,
-    wnd: u32,
-    flow_epoch: u32,
+    exposed: &TcExposed,
     emit: &mut dyn FnMut(&TcSegOut<'_>),
 ) {
+    let TcExposed {
+        ack,
+        wnd,
+        flow_epoch,
+    } = *exposed;
     let off = from.wrapping_sub(c.st.snd_una) as usize;
     let len = to.wrapping_sub(from) as usize;
     emit(&TcSegOut {
@@ -1624,7 +1632,11 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
         } else {
             data_end
         };
-        let epoch = c.st.flow_epoch;
+        let exposed = TcExposed {
+            ack,
+            wnd,
+            flow_epoch: c.st.flow_epoch,
+        };
         let mut any = false;
         let rto = u64::from(c.st.rto_ms.max(TC_RTO_MIN_MS));
         if c.rto_at != 0 && now_ms >= c.rto_at && c.tx_next != c.st.snd_una {
@@ -1641,7 +1653,7 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
                 } else {
                     to
                 };
-                tc_seg(c, at, e, false, ack, wnd, epoch, emit);
+                tc_seg(c, at, e, false, &exposed, emit);
                 any = true;
                 at = e;
             }
@@ -1656,7 +1668,7 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
             } else {
                 limit
             };
-            tc_seg(c, c.tx_next, e, false, ack, wnd, epoch, emit);
+            tc_seg(c, c.tx_next, e, false, &exposed, emit);
             any = true;
             c.tx_next = e;
             if c.rto_at == 0 {
@@ -1667,14 +1679,14 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
             && c.tx_next == data_end
             && (!c.strict || ts_seq_le(c.st.send_end(), c.gate.limits.tx_upto))
         {
-            tc_seg(c, data_end, data_end, true, ack, wnd, epoch, emit);
+            tc_seg(c, data_end, data_end, true, &exposed, emit);
             any = true;
         }
         if c.st.snd_una == c.st.send_end() {
             c.rto_at = 0;
         }
         if !any && ack != c.last_ack_sent {
-            tc_seg(c, c.tx_next, c.tx_next, false, ack, wnd, epoch, emit);
+            tc_seg(c, c.tx_next, c.tx_next, false, &exposed, emit);
             any = true;
         }
         if any {

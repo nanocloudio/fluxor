@@ -8,7 +8,7 @@ use crate::arch::atomic::{compiler_fence, AtomicU16, Ordering};
 
 use crate::kernel::module::syscalls::{register_dev_query_extension, register_system_extension};
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::platform::chip::PWM_BASE;
 use crate::platform::rp::dma;
 use crate::platform::rp::gpio_regs;
@@ -18,9 +18,8 @@ use crate::platform::rp::pio_regs::addr::SmReg;
 use crate::platform::rp::regs::{read32, write32};
 
 use crate::abi::platform::rp::raw_claim::family;
+use crate::abi::wire::le;
 use crate::platform::chip;
-
-const E_INVAL: i32 = errno::EINVAL;
 
 /// IO_BANK0 function selects of the bus peripherals, the same on both dies.
 const FUNCSEL_SPI: u32 = 1;
@@ -42,8 +41,6 @@ const PL011_CR_RXE: u32 = 1 << 9;
 /// DW_apb_i2c data/command and enable registers.
 const DW_I2C_DATA_CMD: usize = 0x10;
 const DW_I2C_ENABLE: usize = 0x6C;
-const E_NOSYS: i32 = errno::ENOSYS;
-const E_NOMEM: i32 = errno::ENOMEM;
 
 // ============================================================================
 // DMA channel allocation
@@ -76,11 +73,9 @@ fn release_channels_owned_by(module: ModuleId) {
 
 /// Channels this silicon actually implements, as a mask.
 ///
-/// RP2350 has 16 DMA channels and RP2040 has 12, so the allocatable set is
-/// not the same on both. The previous literal `0xFF00` offered channels 8-15
-/// unconditionally, which on RP2040 hands out 12-15 — registers that die does
-/// not implement. Deriving the mask from the generated count makes the
-/// difference a declared fact rather than something the allocator assumes.
+/// RP2350 has 16 DMA channels and RP2040 has 12, so the allocatable set
+/// differs: the mask comes from the generated channel count, a declared
+/// fact of the silicon.
 const fn implemented_channel_mask() -> u16 {
     let n = crate::platform::chip::DMA_CHANNELS as u32;
     if n >= 16 {
@@ -98,7 +93,7 @@ pub(crate) fn dma_alloc_channel() -> i32 {
         // channel this die lacks.
         let free_mask = !used & implemented_channel_mask() & 0xFF00;
         if free_mask == 0 {
-            return E_NOMEM;
+            return answer::NO_MEMORY;
         }
         let ch = free_mask.trailing_zeros() as u16;
         let bit = 1u16 << ch;
@@ -122,7 +117,7 @@ pub(crate) fn dma_alloc_channel() -> i32 {
 
 pub(crate) fn dma_free_channel(ch: u8) -> i32 {
     if !(8..=15).contains(&ch) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     DMA_CHANNEL_OWNER[ch as usize].store(NO_MODULE, Ordering::Release);
     let bit = 1u16 << ch;
@@ -152,21 +147,21 @@ struct Fifo {
 }
 
 /// The FIFO `dreq` paces, on a PIO block, SPI, UART or I2C instance the
-/// caller holds a raw claim on. `EBADF` for an instance it does not hold,
-/// `EINVAL` for a DREQ no FIFO of this die answers to.
+/// caller holds a raw claim on. `BAD_HANDLE` for an instance it does not hold,
+/// `INVALID` for a DREQ no FIFO of this die answers to.
 fn fifo_of(dreq: u8) -> Result<Fifo, i32> {
     let held = |f: u8, instance: u8| -> Result<(), i32> {
         let me = crate::kernel::exec::scheduler::current_module_id();
         match raw_slot(f, instance).map(|s| RAW_OWNER[s].load(Ordering::Acquire)) {
             Some(owner) if owner == me => Ok(()),
-            _ => Err(errno::EBADF),
+            _ => Err(answer::BAD_HANDLE),
         }
     };
     // PIO block n paces TX of state machine sm at 8n + sm, RX at 8n + 4 + sm.
     let pio_num = dreq >> 3;
     if (pio_num as usize) < chip::PIO_COUNT as usize {
         held(family::PIO, pio_num)?;
-        let base = pio_regs::instance(pio_num).ok_or(E_INVAL)?;
+        let base = pio_regs::instance(pio_num).ok_or(answer::INVALID)?;
         let sm = (dreq & 3) as usize;
         let rx = dreq & 4 != 0;
         let addr = if rx {
@@ -218,14 +213,14 @@ fn fifo_of(dreq: u8) -> Result<Fifo, i32> {
                 continue;
             }
             held(f, instance)?;
-            let base = base_of(instance).ok_or(E_INVAL)?;
+            let base = base_of(instance).ok_or(answer::INVALID)?;
             return Ok(Fifo {
                 addr: (base + fifo) as u32,
                 to_peripheral: dreq == tx,
             });
         }
     }
-    Err(E_INVAL)
+    Err(answer::INVALID)
 }
 
 /// The transfer unit `flags` names and its width in bytes.
@@ -251,20 +246,22 @@ fn lent_at(
 ) -> Result<u32, i32> {
     use crate::kernel::ipc::lend;
     let me = crate::kernel::exec::scheduler::current_module_id();
-    let (addr, len, dir) = lend::resolve_kernel(handle, cookie, me).ok_or(errno::ENOENT)?;
+    let (addr, len, dir) = lend::resolve_kernel(handle, cookie, me).ok_or(answer::NOT_FOUND)?;
     let need = if to_peripheral {
         lend::dir::IN
     } else {
         lend::dir::OUT
     };
     if dir & need == 0 {
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
-    let end = (offset as usize).checked_add(bytes).ok_or(E_INVAL)?;
+    let end = (offset as usize)
+        .checked_add(bytes)
+        .ok_or(answer::INVALID)?;
     if end > len {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
-    u32::try_from(addr + offset as usize).map_err(|_| E_INVAL)
+    u32::try_from(addr + offset as usize).map_err(|_| answer::INVALID)
 }
 
 /// A decoded transfer: `[cookie u32][offset u32][count u32][dreq u8]
@@ -277,25 +274,21 @@ struct Transfer {
     ctrl: dma::CtrlTrig,
 }
 
-fn le32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
 fn transfer_of(handle: i32, ch: u8, arg: &[u8]) -> Result<Transfer, i32> {
     let (Some(cookie), Some(offset), Some(count), Some(&dreq), Some(&flags)) = (
-        le32(arg, 0),
-        le32(arg, 4),
-        le32(arg, 8),
+        le::u32_at(arg, 0),
+        le::u32_at(arg, 4),
+        le::u32_at(arg, 8),
         arg.get(12),
         arg.get(13),
     ) else {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     };
-    let (size, width) = unit_of(flags).ok_or(E_INVAL)?;
+    let (size, width) = unit_of(flags).ok_or(answer::INVALID)?;
     let fifo = fifo_of(dreq)?;
     let incr = flags & FLAG_INCR != 0;
     let bytes = if incr {
-        (count as usize).checked_mul(width).ok_or(E_INVAL)?
+        (count as usize).checked_mul(width).ok_or(answer::INVALID)?
     } else {
         width
     };
@@ -328,7 +321,7 @@ fn transfer_of(handle: i32, ch: u8, arg: &[u8]) -> Result<Transfer, i32> {
 /// inside a span lent for this transfer.
 unsafe fn dma_start_raw(ch: u8, t: &Transfer) -> i32 {
     if !dma::is_implemented(ch) || DMA_CHANNELS_USED.load(Ordering::Acquire) & (1u16 << ch) == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let c = ch as usize;
     // SAFETY: `ch` is an implemented, allocated channel, so every address
@@ -354,7 +347,7 @@ fn chan(ch: usize, reg: usize) -> usize {
 
 fn dma_busy(ch: u8) -> i32 {
     if !dma::is_implemented(ch) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     i32::from(channel_is_busy(ch))
 }
@@ -368,14 +361,14 @@ fn channel_is_busy(ch: u8) -> bool {
 
 pub(crate) fn dma_abort(ch: u8) -> i32 {
     if !dma::is_implemented(ch) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     // Bounded: a channel that does not acknowledge the abort fails the call
     // rather than hanging whoever asked.
     if dma::abort(ch, DMA_ABORT_LIMIT) {
         0
     } else {
-        crate::kernel::sys::errno::ERROR
+        crate::kernel::sys::answer::FAILED
     }
 }
 
@@ -390,7 +383,7 @@ const DMA_ABORT_LIMIT: u32 = 100_000;
 /// to a FIFO, and `read` starts a span lent for `count` units.
 unsafe fn dma_restart_raw(ch: u8, read: u32, count: u32) -> i32 {
     if !dma::is_implemented(ch) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let c = ch as usize;
     compiler_fence(Ordering::SeqCst);
@@ -405,7 +398,7 @@ unsafe fn dma_restart_raw(ch: u8, read: u32, count: u32) -> i32 {
 }
 
 // ============================================================================
-// DMA fds: a ping-pong channel pair
+// DMA handles: a ping-pong channel pair
 // ============================================================================
 
 use crate::arch::atomic::AtomicBool;
@@ -413,9 +406,9 @@ use crate::arch::atomic::AtomicU8;
 
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 
-const MAX_DMA_FDS: usize = 8;
+const MAX_DMA_HANDLES: usize = 8;
 
-struct DmaFdSlot {
+struct DmaHandleSlot {
     allocated: AtomicBool,
     owner: AtomicU16,
     channel_a: AtomicU8,
@@ -431,7 +424,7 @@ struct DmaFdSlot {
     incr: AtomicBool,
 }
 
-impl DmaFdSlot {
+impl DmaHandleSlot {
     const fn new() -> Self {
         Self {
             allocated: AtomicBool::new(false),
@@ -473,21 +466,22 @@ impl DmaFdSlot {
     }
 }
 
-static DMA_FD_SLOTS: [DmaFdSlot; MAX_DMA_FDS] = [const { DmaFdSlot::new() }; MAX_DMA_FDS];
+static DMA_HANDLE_SLOTS: [DmaHandleSlot; MAX_DMA_HANDLES] =
+    [const { DmaHandleSlot::new() }; MAX_DMA_HANDLES];
 
-/// The index a DMA fd answers: [`DMA_FD_BASE`] plus its slot, a band no DMA
+/// The index a DMA handle answers: [`DMA_HANDLE_BASE`] plus its slot, a band no DMA
 /// channel number shares, so a lend opened on one never resolves through the
 /// other.
-const DMA_FD_BASE: i32 = 0x100;
+const DMA_HANDLE_BASE: i32 = 0x100;
 
-/// The fd slot a DMA fd index names, if it is one.
-fn fd_slot(index: i32) -> Option<&'static DmaFdSlot> {
-    usize::try_from(index.checked_sub(DMA_FD_BASE)?)
+/// The handle slot a DMA handle index names, if it is one.
+fn handle_slot(index: i32) -> Option<&'static DmaHandleSlot> {
+    usize::try_from(index.checked_sub(DMA_HANDLE_BASE)?)
         .ok()
-        .and_then(|i| DMA_FD_SLOTS.get(i))
+        .and_then(|i| DMA_HANDLE_SLOTS.get(i))
 }
 
-fn dma_fd_create() -> i32 {
+fn dma_handle_create() -> i32 {
     let ch_a = dma_alloc_channel();
     if ch_a < 0 {
         return ch_a;
@@ -498,7 +492,7 @@ fn dma_fd_create() -> i32 {
         return ch_b;
     }
     let owner = crate::kernel::exec::scheduler::current_module_id();
-    for (i, dma) in DMA_FD_SLOTS.iter().enumerate() {
+    for (i, dma) in DMA_HANDLE_SLOTS.iter().enumerate() {
         if dma
             .allocated
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -509,35 +503,35 @@ fn dma_fd_create() -> i32 {
             dma.channel_b.store(ch_b as u8, Ordering::Release);
             dma.active_is_b.store(false, Ordering::Release);
             dma.pending.store(false, Ordering::Release);
-            return DMA_FD_BASE + i as i32;
+            return DMA_HANDLE_BASE + i as i32;
         }
     }
     dma_free_channel(ch_a as u8);
     dma_free_channel(ch_b as u8);
-    errno::ENOMEM
+    answer::NO_MEMORY
 }
 
-/// The fd slot `fd_handle` names, when the module being stepped created it.
-fn owned_fd(fd_handle: i32) -> Result<&'static DmaFdSlot, i32> {
-    let dma = fd_slot(fd_handle).ok_or(errno::EBADF)?;
+/// The handle slot `dma_handle` names, when the module being stepped created it.
+fn owned_handle(dma_handle: i32) -> Result<&'static DmaHandleSlot, i32> {
+    let dma = handle_slot(dma_handle).ok_or(answer::BAD_HANDLE)?;
     if !dma.allocated.load(Ordering::Acquire)
         || dma.owner.load(Ordering::Acquire) != crate::kernel::exec::scheduler::current_module_id()
     {
-        return Err(errno::EBADF);
+        return Err(answer::BAD_HANDLE);
     }
     Ok(dma)
 }
 
-fn dma_fd_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
-    let dma = owned_fd(fd_handle)?;
-    if list_running(fd_index(fd_handle)) {
-        return Err(errno::EBUSY);
+fn dma_handle_start(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
+    let dma = owned_handle(dma_handle)?;
+    if list_running(handle_index(dma_handle)) {
+        return Err(answer::BUSY);
     }
     let ch_a = dma.channel_a.load(Ordering::Acquire);
     let ch_b = dma.channel_b.load(Ordering::Acquire);
-    let t = transfer_of(fd_handle, ch_a, arg)?;
+    let t = transfer_of(dma_handle, ch_a, arg)?;
     let width = unit_of(arg[13]).map_or(0, |(_, w)| w as u8);
-    // SAFETY: `ch_a` is allocated to this fd, and `t`'s memory side was
+    // SAFETY: `ch_a` is allocated to this handle, and `t`'s memory side was
     // checked against the caller's lend.
     let rc = unsafe { dma_start_raw(ch_a, &t) };
     if rc < 0 {
@@ -547,7 +541,7 @@ fn dma_fd_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     // but not started: `QUEUE` chains into it. AL1_CTRL, not CTRL_TRIG, so
     // configuring it does not start it.
     let b = ch_b as usize;
-    // SAFETY: `ch_b` is allocated to this fd and idle until chained to.
+    // SAFETY: `ch_b` is allocated to this handle and idle until chained to.
     unsafe {
         write32(chan(b, dma::addr::WRITE_ADDR), t.write);
         write32(chan(b, dma::addr::READ_ADDR), t.read);
@@ -563,34 +557,35 @@ fn dma_fd_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
 }
 
 /// `[cookie u32][offset u32][count u32]` of a `QUEUE` or `RESTART`: the read
-/// side and count, for an fd whose `START` moved memory to a FIFO.
-fn reload_of(fd_handle: i32, dma: &DmaFdSlot, arg: &[u8]) -> Result<(u32, u32), i32> {
-    let (Some(cookie), Some(offset), Some(count)) = (le32(arg, 0), le32(arg, 4), le32(arg, 8))
+/// side and count, for a handle whose `START` moved memory to a FIFO.
+fn reload_of(dma_handle: i32, dma: &DmaHandleSlot, arg: &[u8]) -> Result<(u32, u32), i32> {
+    let (Some(cookie), Some(offset), Some(count)) =
+        (le::u32_at(arg, 0), le::u32_at(arg, 4), le::u32_at(arg, 8))
     else {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     };
     if !dma.to_peripheral.load(Ordering::Acquire) {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let width = usize::from(dma.width.load(Ordering::Acquire));
     let bytes = if dma.incr.load(Ordering::Acquire) {
-        (count as usize).checked_mul(width).ok_or(E_INVAL)?
+        (count as usize).checked_mul(width).ok_or(answer::INVALID)?
     } else {
         width
     };
-    Ok((lent_at(fd_handle, cookie, offset, bytes, true)?, count))
+    Ok((lent_at(dma_handle, cookie, offset, bytes, true)?, count))
 }
 
-fn dma_fd_queue(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
-    let dma = owned_fd(fd_handle)?;
-    if list_running(fd_index(fd_handle)) {
-        return Err(errno::EBUSY);
+fn dma_handle_queue(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
+    let dma = owned_handle(dma_handle)?;
+    if list_running(handle_index(dma_handle)) {
+        return Err(answer::BUSY);
     }
-    let (read, count) = reload_of(fd_handle, dma, arg)?;
+    let (read, count) = reload_of(dma_handle, dma, arg)?;
     let active = dma.active_ch();
     let inactive = dma.inactive_ch();
     let (a, i) = (active as usize, inactive as usize);
-    // SAFETY: both channels belong to this fd's allocated ping-pong pair, so
+    // SAFETY: both channels belong to this handle's allocated ping-pong pair, so
     // both are implemented and owned here; `read` lies in the caller's lend.
     unsafe {
         write32(chan(i, dma::addr::READ_ADDR), read);
@@ -615,23 +610,23 @@ fn dma_fd_queue(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     Ok(0)
 }
 
-fn dma_fd_restart(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
-    let dma = owned_fd(fd_handle)?;
-    if list_running(fd_index(fd_handle)) {
-        return Err(errno::EBUSY);
+fn dma_handle_restart(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
+    let dma = owned_handle(dma_handle)?;
+    if list_running(handle_index(dma_handle)) {
+        return Err(answer::BUSY);
     }
-    let (read, count) = reload_of(fd_handle, dma, arg)?;
-    // SAFETY: the fd's active channel, moving memory to a FIFO; `read` lies
+    let (read, count) = reload_of(dma_handle, dma, arg)?;
+    // SAFETY: the handle's active channel, moving memory to a FIFO; `read` lies
     // in the caller's lend.
     Ok(unsafe { dma_restart_raw(dma.active_ch(), read, count) })
 }
 
-fn dma_fd_free(fd_handle: i32) -> i32 {
-    let dma = match owned_fd(fd_handle) {
+fn dma_handle_free(dma_handle: i32) -> i32 {
+    let dma = match owned_handle(dma_handle) {
         Ok(d) => d,
         Err(e) => return e,
     };
-    dma_list_stop(fd_index(fd_handle));
+    dma_list_stop(handle_index(dma_handle));
     let ch_a = dma.channel_a.load(Ordering::Acquire);
     let ch_b = dma.channel_b.load(Ordering::Acquire);
     dma_abort(ch_a);
@@ -642,20 +637,20 @@ fn dma_fd_free(fd_handle: i32) -> i32 {
     0
 }
 
-fn dma_fd_poll_ready(index: i32) -> bool {
-    let Some(dma) = fd_slot(index) else {
+fn dma_handle_poll_ready(index: i32) -> bool {
+    let Some(dma) = handle_slot(index) else {
         return false;
     };
     if !dma.allocated.load(Ordering::Acquire) {
         return false;
     }
-    // An fd running a list is readable when entries have been sent since
+    // A handle running a list is readable when entries have been sent since
     // its owner last read the status.
     let listed = crate::arch::cortex_m::interrupt_free(|| {
         // SAFETY: interrupts masked on the owner's core.
         unsafe { lists() }
             .running
-            .get(fd_index(index))
+            .get(handle_index(index))
             .and_then(|r| r.as_ref().map(|r| r.list.ready()))
     });
     if let Some(ready) = listed {
@@ -667,7 +662,7 @@ fn dma_fd_poll_ready(index: i32) -> bool {
     }
     if dma.pending.load(Ordering::Acquire) {
         let a = active as usize;
-        // SAFETY: `active` is this fd's allocated channel.
+        // SAFETY: `active` is this handle's allocated channel.
         unsafe {
             let ctrl = dma::CtrlTrig(read32(chan(a, dma::addr::AL1_CTRL)));
             write32(chan(a, dma::addr::AL1_CTRL), ctrl.chain_to(active).0);
@@ -679,8 +674,8 @@ fn dma_fd_poll_ready(index: i32) -> bool {
     true
 }
 
-fn release_dma_fds_owned_by(module_idx: ModuleId) {
-    for (index, dma) in DMA_FD_SLOTS.iter().enumerate() {
+fn release_dma_handles_owned_by(module_idx: ModuleId) {
+    for (index, dma) in DMA_HANDLE_SLOTS.iter().enumerate() {
         if !dma.allocated.load(Ordering::Acquire) || dma.owner.load(Ordering::Acquire) != module_idx
         {
             continue;
@@ -703,8 +698,8 @@ fn release_dma_fds_owned_by(module_idx: ModuleId) {
 // DMA scan lists
 // ============================================================================
 //
-// A list runs on a DMA fd's two channels and a third claimed for it: the
-// fd's first channel moves the data, its second loads the first from the
+// A list runs on a DMA handle's two channels and a third claimed for it: the
+// handle's first channel moves the data, its second loads the first from the
 // list's control blocks, the third rewinds the list (`platform::rp::dma_list`
 // holds the rules; this is the registers). The data channel's completion
 // raises `DMA_IRQ_0` on core 0 or `DMA_IRQ_1` on a second core, whichever
@@ -729,14 +724,14 @@ unsafe impl Sync for BlockTable {}
 static LIST_BLOCKS: BlockTable =
     BlockTable(core::cell::UnsafeCell::new([[0; 4]; dma_list::POOL_BLOCKS]));
 
-/// Each fd's fill word, which a fill entry sends over and over, and the
+/// Each handle's fill word, which a fill entry sends over and over, and the
 /// word its rewind channel writes: the address of its first block.
-static LIST_FILL: [crate::arch::atomic::AtomicU32; MAX_DMA_FDS] =
-    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DMA_FDS];
-static LIST_REWIND: [crate::arch::atomic::AtomicU32; MAX_DMA_FDS] =
-    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DMA_FDS];
+static LIST_FILL: [crate::arch::atomic::AtomicU32; MAX_DMA_HANDLES] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DMA_HANDLES];
+static LIST_REWIND: [crate::arch::atomic::AtomicU32; MAX_DMA_HANDLES] =
+    [const { crate::arch::atomic::AtomicU32::new(0) }; MAX_DMA_HANDLES];
 
-/// A list running on an fd.
+/// A list running on a handle.
 #[derive(Clone, Copy)]
 struct RunningList {
     list: List,
@@ -752,7 +747,7 @@ struct RunningList {
 }
 
 struct ListState {
-    running: [Option<RunningList>; MAX_DMA_FDS],
+    running: [Option<RunningList>; MAX_DMA_HANDLES],
     pool: Pool,
 }
 
@@ -761,7 +756,7 @@ struct ListCell(core::cell::UnsafeCell<ListState>);
 unsafe impl Sync for ListCell {}
 
 static LISTS: ListCell = ListCell(core::cell::UnsafeCell::new(ListState {
-    running: [None; MAX_DMA_FDS],
+    running: [None; MAX_DMA_HANDLES],
     pool: Pool::new(),
 }));
 
@@ -794,18 +789,18 @@ impl dma_list::Bus for ListBus {
     }
 
     fn control_offset(&mut self) -> u32 {
-        // SAFETY: the list's control channel, allocated to its fd.
+        // SAFETY: the list's control channel, allocated to its handle.
         unsafe { read32(chan(self.control as usize, dma::addr::READ_ADDR)) }
             .wrapping_sub(LIST_BLOCKS.0.get() as u32)
     }
 }
 
-/// The fd slot index of `fd_handle`.
-fn fd_index(fd_handle: i32) -> usize {
-    (fd_handle - DMA_FD_BASE) as usize
+/// The handle slot index of `dma_handle`.
+fn handle_index(dma_handle: i32) -> usize {
+    (dma_handle - DMA_HANDLE_BASE) as usize
 }
 
-/// Whether a list runs on fd slot `index`.
+/// Whether a list runs on handle slot `index`.
 fn list_running(index: usize) -> bool {
     crate::arch::cortex_m::interrupt_free(|| {
         // SAFETY: interrupts masked on the calling core.
@@ -816,33 +811,33 @@ fn list_running(index: usize) -> bool {
     })
 }
 
-fn dma_list_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
+fn dma_list_start(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     use crate::abi::platform::rp::dma_raw::list_start;
-    let dma = owned_fd(fd_handle)?;
-    let index = fd_index(fd_handle);
-    let args = list_start::decode(arg).ok_or(E_INVAL)?;
+    let dma = owned_handle(dma_handle)?;
+    let index = handle_index(dma_handle);
+    let args = list_start::decode(arg).ok_or(answer::INVALID)?;
     let data = dma.channel_a.load(Ordering::Acquire);
     let control = dma.channel_b.load(Ordering::Acquire);
     if list_running(index) || channel_is_busy(data) || channel_is_busy(control) {
-        return Err(errno::EBUSY);
+        return Err(answer::BUSY);
     }
-    let (size, width) = unit_of(args.flags).ok_or(E_INVAL)?;
+    let (size, width) = unit_of(args.flags).ok_or(answer::INVALID)?;
     let fifo = fifo_of(args.dreq)?;
     if !fifo.to_peripheral {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     let span_bytes = (args.count as usize)
         .checked_mul(width)
         .and_then(|b| u32::try_from(b).ok())
-        .ok_or(E_INVAL)?;
+        .ok_or(answer::INVALID)?;
     // One entry's span must lie inside the lend at all.
-    lent_at(fd_handle, args.lend, 0, span_bytes as usize, true)?;
+    lent_at(dma_handle, args.lend, 0, span_bytes as usize, true)?;
     if !List::fits(args.entries) {
-        return Err(E_NOMEM);
+        return Err(answer::NO_MEMORY);
     }
     let rewind = dma_alloc_channel();
     if rewind < 0 {
-        return Err(E_NOMEM);
+        return Err(answer::NO_MEMORY);
     }
     let rewind = rewind as u8;
     let table = LIST_BLOCKS.0.get() as u32;
@@ -858,11 +853,11 @@ fn dma_list_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
             .0
     };
     crate::arch::cortex_m::interrupt_free(|| {
-        // SAFETY: interrupts masked; no list runs on this fd yet.
+        // SAFETY: interrupts masked; no list runs on this handle yet.
         let state = unsafe { lists() };
         let Some(first) = state.pool.take(args.entries) else {
             dma_free_channel(rewind);
-            return Err(E_NOMEM);
+            return Err(answer::NO_MEMORY);
         };
         LIST_FILL[index].store(args.fill, Ordering::Release);
         LIST_REWIND[index].store(
@@ -897,7 +892,7 @@ fn dma_list_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
             .irq_quiet(true);
         let (d, c, r) = (data as usize, control as usize, rewind as usize);
         let base = chip::DMA_BASE as usize;
-        // SAFETY: the fd's two channels and the one just allocated, all
+        // SAFETY: the handle's two channels and the one just allocated, all
         // idle; the interrupt registers of this silicon's DMA block.
         unsafe {
             // The data channel's completion reaches this core's line.
@@ -944,21 +939,21 @@ fn dma_list_start(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     })
 }
 
-fn dma_list_arm(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
+fn dma_list_arm(dma_handle: i32, arg: &[u8]) -> Result<i32, i32> {
     use crate::abi::platform::rp::dma_raw::list_arm;
-    owned_fd(fd_handle)?;
-    let index = fd_index(fd_handle);
-    let (entry, offset) = list_arm::decode(arg).ok_or(E_INVAL)?;
+    owned_handle(dma_handle)?;
+    let index = handle_index(dma_handle);
+    let (entry, offset) = list_arm::decode(arg).ok_or(answer::INVALID)?;
     crate::arch::cortex_m::interrupt_free(|| {
         // SAFETY: interrupts masked on the owner's core.
         let Some(running) = unsafe { lists() }.running[index].as_mut() else {
-            return Err(E_INVAL);
+            return Err(answer::INVALID);
         };
         if entry >= running.list.shape().entries {
-            return Err(E_INVAL);
+            return Err(answer::INVALID);
         }
         let read = lent_at(
-            fd_handle,
+            dma_handle,
             running.lend,
             offset,
             running.span_bytes as usize,
@@ -969,20 +964,22 @@ fn dma_list_arm(fd_handle: i32, arg: &[u8]) -> Result<i32, i32> {
         };
         match running.list.arm(&mut bus, entry, read) {
             Ok(()) => Ok(0),
-            Err(dma_list::ArmError::NoEntry) => Err(E_INVAL),
-            Err(dma_list::ArmError::Busy) => Err(errno::EBUSY),
+            Err(dma_list::ArmError::NoEntry) => Err(answer::INVALID),
+            Err(dma_list::ArmError::Busy) => Err(answer::BUSY),
         }
     })
 }
 
-fn dma_list_status(fd_handle: i32, arg: &mut [u8]) -> Result<i32, i32> {
+fn dma_list_status(dma_handle: i32, arg: &mut [u8]) -> Result<i32, i32> {
     use crate::abi::platform::rp::dma_raw::list_status;
-    owned_fd(fd_handle)?;
-    let index = fd_index(fd_handle);
-    let out = arg.get_mut(..list_status::LEN).ok_or(E_INVAL)?;
+    owned_handle(dma_handle)?;
+    let index = handle_index(dma_handle);
+    let out = arg.get_mut(..list_status::LEN).ok_or(answer::INVALID)?;
     let (position, underruns) = crate::arch::cortex_m::interrupt_free(|| {
         // SAFETY: interrupts masked on the owner's core.
-        let running = unsafe { lists() }.running[index].as_mut().ok_or(E_INVAL)?;
+        let running = unsafe { lists() }.running[index]
+            .as_mut()
+            .ok_or(answer::INVALID)?;
         let mut bus = ListBus {
             control: running.control,
         };
@@ -992,7 +989,7 @@ fn dma_list_status(fd_handle: i32, arg: &mut [u8]) -> Result<i32, i32> {
     Ok(0)
 }
 
-/// Stop the list on fd slot `index`, if one runs: its three channels idle
+/// Stop the list on handle slot `index`, if one runs: its three channels idle
 /// and disabled, its interrupt off, its blocks and its third channel free.
 fn dma_list_stop(index: usize) {
     crate::arch::cortex_m::interrupt_free(|| {
@@ -1112,20 +1109,14 @@ pub fn init() {
 
 pub fn release_handles(module_idx: ModuleId) {
     release_rp_handles(module_idx);
-    release_dma_fds_owned_by(module_idx);
+    release_dma_handles_owned_by(module_idx);
 }
 
 // RP-family hardware providers for the syscall system.
 //
-// This file is compiled as `src/platform/rp/providers.rs`
-// under `#[cfg(feature = "rp")]`.
-// All symbols share the `syscalls` module namespace — they can reference E_NOSYS,
-// channel::*, gpio::*, etc. directly.
-//
-// SPI, I2C, UART, and ADC providers live in PIC modules; the loader
-// auto-registers them after module_new() via the
-// manifest's `provider_contracts`. The raw register bridges they
-// call into remain in `rp_system_extension_dispatch` below.
+// SPI, I2C, UART and ADC providers are PIC modules, registered from their
+// manifests' `provider_contracts`; the raw register bridges they call are
+// `rp_system_extension_dispatch` below.
 
 use crate::platform::rp::io::pio as pio_util;
 
@@ -1135,7 +1126,7 @@ pub fn is_gpio_registered(pin_num: u8) -> bool {
 }
 
 /// Claim `pin_num` for the module being stepped and drive it as an output.
-/// Returns its handle, or a negative errno.
+/// Returns its handle, or a negative answer.
 fn gpio_request_output(pin_num: u8) -> i32 {
     let handle = gpio::gpio_claim(pin_num);
     if handle < 0 {
@@ -1153,7 +1144,7 @@ fn gpio_request_output(pin_num: u8) -> i32 {
 }
 
 /// Claim `pin_num` for the module being stepped as an input with pull
-/// `pull` (0 none, 1 up, 2 down). Returns its handle, or a negative errno.
+/// `pull` (0 none, 1 up, 2 down). Returns its handle, or a negative answer.
 ///
 /// BOOTSEL is a separate capability — the `flash_rp` driver — not a
 /// synthetic GPIO pin.
@@ -1213,14 +1204,14 @@ fn gpio_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSp
 fn gpio_level(handle: i32, opcode: u32, arg: &[u8]) -> i32 {
     use crate::abi::contracts::hal::gpio as dev_gpio;
     if !gpio::gpio_check_owner(handle) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if opcode == dev_gpio::GET_LEVEL {
         return gpio::gpio_get_level(handle);
     }
     match arg.first() {
         Some(&level) => gpio::gpio_set_level(handle, level != 0),
-        None => E_INVAL,
+        None => answer::INVALID,
     }
 }
 
@@ -1236,7 +1227,7 @@ fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i3
     match opcode {
         dev_gpio::CLAIM => {
             let Some(&pin) = arg.first() else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             // SAFETY: a pointer-free syscall entry point.
             let result = unsafe { gpio::syscall_gpio_claim(pin) };
@@ -1247,15 +1238,15 @@ fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i3
         }
         dev_gpio::SET_OUTPUT => match arg.first() {
             Some(&pin) => gpio_request_output(pin),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         dev_gpio::SET_INPUT => match arg {
             [pin, pull, ..] => gpio_request_input(*pin, *pull),
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
         dev_gpio::RELEASE => {
             if !owned() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             // SAFETY: a pointer-free syscall entry point.
             unsafe { gpio::syscall_gpio_release(handle) }
@@ -1265,14 +1256,14 @@ fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i3
                 // SAFETY: a pointer-free syscall entry point.
                 unsafe { gpio::syscall_gpio_set_mode(handle, *mode, *level) }
             }
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
         dev_gpio::SET_PULL => match arg {
             [pull, ..] if owned() => {
                 // SAFETY: a pointer-free syscall entry point.
                 unsafe { gpio::syscall_gpio_set_pull(handle, *pull) }
             }
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
         // `[edge u8]`: the watch's index, which the kernel wraps in a
         // signalling handle and hands the doorbell its edges ring.
@@ -1281,9 +1272,9 @@ fn gpio_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i3
                 0 => WATCH_BASE + handle,
                 e => e,
             },
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1303,19 +1294,17 @@ fn watched_pin(index: i32) -> Option<u8> {
 fn watch_dispatch(pin: u8, opcode: u32, arg: &[u8]) -> i32 {
     use crate::abi::kernel_abi::doorbell;
     if !gpio::gpio_check_owner(i32::from(pin)) {
-        return errno::EBADF;
+        return answer::BAD_HANDLE;
     }
     match opcode {
         doorbell::BIND_DOORBELL => match doorbell::parse_bind(arg) {
             Some((d, _)) => gpio::gpio_bind_doorbell(pin, d as i32),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         crate::abi::contracts::hal::gpio::RELEASE => gpio::gpio_unwatch(pin),
-        _ => errno::EBADF,
+        _ => answer::BAD_HANDLE,
     }
 }
-
-// PIO provider dispatch removed — PIC pio_stream module handles PIO via register bridges.
 
 /// `FUNCSEL` for the PWM peripheral.
 const PWM_FUNCSEL: u32 = 4;
@@ -1344,14 +1333,14 @@ unsafe fn set_bits_rmw(addr: usize, bits: u32) {
 /// The channel a `PLATFORM_DMA` index names, when the module being stepped
 /// allocated it.
 fn owned_channel(handle: i32) -> Result<u8, i32> {
-    let ch = u8::try_from(handle).map_err(|_| errno::EBADF)?;
+    let ch = u8::try_from(handle).map_err(|_| answer::BAD_HANDLE)?;
     if !owns_channel(ch) {
-        return Err(errno::EBADF);
+        return Err(answer::BAD_HANDLE);
     }
     Ok(ch)
 }
 
-/// The `i32` result of a call that answers either a value or an errno.
+/// The `i32` result of a call that answers either a value or an answer.
 fn rc(r: Result<i32, i32>) -> i32 {
     r.unwrap_or_else(|e| e)
 }
@@ -1387,7 +1376,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         // ── Raw instance claims ─────────────────────────────────────
         raw_claim::CLAIM => {
             if arg.len() < 2 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             raw_claim_instance(arg[0], arg[1])
         }
@@ -1395,7 +1384,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         // ── Raw PWM register bridge ─────────────────────────────────
         pwm_raw::PIN_ENABLE => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let pin = arg[0] as usize;
             if let Err(e) = own_pins(&[arg[0]]) {
@@ -1410,7 +1399,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pwm_raw::PIN_DISABLE => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let pin = arg[0] as usize;
             if let Err(e) = own_pins(&[arg[0]]) {
@@ -1422,7 +1411,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pwm_raw::SLICE_WRITE => {
             if arg.len() < 6 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let slice = match owned_named(handle, family::PWM, arg[0]) {
                 Ok(i) => i as usize,
@@ -1431,7 +1420,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             let reg = arg[1];
             let value = u32::from_le_bytes([arg[2], arg[3], arg[4], arg[5]]);
             let Some(addr) = gpio_regs::pwm::reg(PWM_BASE as usize, slice, reg) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             // SAFETY: `slice` is a slice of this die the caller has claimed,
             // and `reg` one of the five the block defines.
@@ -1440,7 +1429,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pwm_raw::SLICE_READ => {
             if arg.len() < 2 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let slice = match owned_named(handle, family::PWM, arg[0]) {
                 Ok(i) => i as usize,
@@ -1448,7 +1437,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             };
             let reg = arg[1];
             let Some(addr) = gpio_regs::pwm::reg(PWM_BASE as usize, slice, reg) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             // SAFETY: as SLICE_WRITE.
             unsafe { read32(addr) as i32 }
@@ -1456,7 +1445,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         // ── Raw PIO register bridge ───────────────────────────────────
         pio_raw::SM_EXEC => {
             if arg.len() < 4 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let sm = arg[1];
             let base = match owned_pio(handle, arg[0]) {
@@ -1464,7 +1453,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 Err(e) => return e,
             };
             if !pio_regs::is_state_machine(sm) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let instr = u16::from_le_bytes([arg[2], arg[3]]);
             // SAFETY: `base` is an implemented instance and `sm` a real
@@ -1474,7 +1463,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::SM_WRITE_REG => {
             if arg.len() < 7 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let sm_idx = arg[1];
             let base = match owned_pio(handle, arg[0]) {
@@ -1482,12 +1471,12 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 Err(e) => return e,
             };
             if !pio_regs::is_state_machine(sm_idx) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             // ADDR is read-only, so it is not writable even though
             // SM_READ_REG names it.
             let reg = match SmReg::from_syscall(arg[2]) {
-                Some(SmReg::Addr) | None => return E_INVAL,
+                Some(SmReg::Addr) | None => return answer::INVALID,
                 Some(r) => r,
             };
             let value = u32::from_le_bytes([arg[3], arg[4], arg[5], arg[6]]);
@@ -1497,7 +1486,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::SM_READ_REG => {
             if arg.len() < 3 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let sm_idx = arg[1];
             let base = match owned_pio(handle, arg[0]) {
@@ -1505,17 +1494,17 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 Err(e) => return e,
             };
             if !pio_regs::is_state_machine(sm_idx) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let Some(reg) = SmReg::from_syscall(arg[2]) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             // SAFETY: checked instance and state machine, as SM_EXEC.
             unsafe { pio_regs::read_sm_reg(base, sm_idx, reg) as i32 }
         }
         pio_raw::SM_ENABLE => {
             if arg.len() < 3 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let mask = arg[1] & 0x0F;
             let enable = arg[2];
@@ -1529,7 +1518,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::INSTR_ALLOC => {
             if arg.len() < 2 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let pio_num = arg[0];
             let count = arg[1];
@@ -1537,7 +1526,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 return e;
             }
             if count == 0 || count > 32 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             match pio_util::alloc_instruction_slots(pio_num, count as usize) {
                 Some((origin, mask)) => {
@@ -1548,12 +1537,12 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                     }
                     origin as i32
                 }
-                None => E_NOMEM,
+                None => answer::NO_MEMORY,
             }
         }
         pio_raw::INSTR_WRITE => {
             if arg.len() < 4 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let slot = arg[1];
             let base = match owned_pio(handle, arg[0]) {
@@ -1561,7 +1550,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 Err(e) => return e,
             };
             if !pio_regs::is_instr_slot(slot) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let instr = u16::from_le_bytes([arg[2], arg[3]]);
             // SAFETY: checked instance and instruction slot.
@@ -1570,7 +1559,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::INSTR_FREE => {
             if arg.len() < 5 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let pio_num = arg[0];
             if let Err(e) = owned_pio(handle, pio_num) {
@@ -1582,7 +1571,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::PIN_SETUP => {
             if arg.len() < 3 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let pin = arg[0];
             let pio_num = arg[1];
@@ -1597,14 +1586,14 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 0 => pio_util::PioPull::None,
                 1 => pio_util::PioPull::PullDown,
                 2 => pio_util::PioPull::PullUp,
-                _ => return E_INVAL,
+                _ => return answer::INVALID,
             };
             pio_util::setup_pio_pin(pin, pio_num, pio_pull);
             0
         }
         pio_raw::PIN_LEVEL => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let pin = arg[0];
             if let Err(e) = own_pins(&[pin]) {
@@ -1619,7 +1608,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             #[cfg(not(feature = "chip-rp2040"))]
             {
                 if arg.len() < 2 {
-                    return E_INVAL;
+                    return answer::INVALID;
                 }
                 let base16 = arg[1];
                 let base = match owned_pio(handle, arg[0]) {
@@ -1633,12 +1622,12 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             }
             #[cfg(feature = "chip-rp2040")]
             {
-                E_NOSYS
+                answer::UNKNOWN_OP
             }
         }
         pio_raw::TXF_WRITE => {
             if arg.len() < 6 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let sm = arg[1];
             let base = match owned_pio(handle, arg[0]) {
@@ -1646,7 +1635,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 Err(e) => return e,
             };
             if !pio_regs::is_state_machine(sm) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let value = u32::from_le_bytes([arg[2], arg[3], arg[4], arg[5]]);
             // SAFETY: checked instance and state machine.
@@ -1655,7 +1644,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::FSTAT_READ => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match owned_pio(handle, arg[0]) {
                 Ok(b) => b,
@@ -1666,7 +1655,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::SM_RESTART => {
             if arg.len() < 2 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let mask = arg[1] & 0x0F;
             let base = match owned_pio(handle, arg[0]) {
@@ -1679,7 +1668,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         pio_raw::INPUT_SYNC_BYPASS => {
             if arg.len() < 5 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match owned_pio(handle, arg[0]) {
                 Ok(b) => b,
@@ -1720,7 +1709,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         // register offset is word-aligned and stays inside the block.
         spi_raw::REG_WRITE | i2c_raw::REG_WRITE | uart_raw::REG_WRITE | adc_raw::REG_WRITE => {
             if arg.len() < 5 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match bus_block(handle, opcode) {
                 Ok(b) => b,
@@ -1735,7 +1724,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         spi_raw::REG_READ | i2c_raw::REG_READ | uart_raw::REG_READ | adc_raw::REG_READ => {
             if arg.len() < 5 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match bus_block(handle, opcode) {
                 Ok(b) => b,
@@ -1753,7 +1742,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         spi_raw::BUS_INFO => {
             // returns [tx_dreq u8][rx_dreq u8][0 u16][max_freq u32]
             if arg.len() < 8 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let bus = match owned_instance(handle, family::SPI) {
                 Ok(b) => b,
@@ -1761,7 +1750,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             };
             let (Some(base), Some((tx_dreq, rx_dreq))) = (chip::spi_base(bus), chip::spi_dreq(bus))
             else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let _ = base;
             // SPI's ceiling is Fsys/2, so it moves with the system clock.
@@ -1772,7 +1761,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         i2c_raw::BUS_INFO => {
             // returns [tx_dreq u8][rx_dreq u8][0 u16]
             if arg.len() < 4 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let bus = match owned_instance(handle, family::I2C) {
                 Ok(b) => b,
@@ -1780,7 +1769,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             };
             let (Some(base), Some((tx_dreq, rx_dreq))) = (chip::i2c_base(bus), chip::i2c_dreq(bus))
             else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let _ = base;
             arg[..4].copy_from_slice(&[tx_dreq, rx_dreq, 0, 0]);
@@ -1789,7 +1778,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         spi_raw::PIN_INIT => {
             // arg=[clk:u8, mosi:u8, miso:u8]; 0xFF leaves a line unused.
             if arg.len() < 3 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if let Err(e) = owned_instance(handle, family::SPI) {
                 return e;
@@ -1802,7 +1791,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         i2c_raw::PIN_INIT => {
             // arg=[sda:u8, scl:u8]: open-drain lines, pulled up.
             if arg.len() < 2 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if let Err(e) = owned_instance(handle, family::I2C) {
                 return e;
@@ -1817,7 +1806,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         uart_raw::PIN_INIT => {
             // arg=[tx:u8, rx:u8]
             if arg.len() < 2 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if let Err(e) = owned_instance(handle, family::UART) {
                 return e;
@@ -1830,14 +1819,14 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         adc_raw::PIN_INIT => {
             // arg=[pin:u8]: one of this die's ADC inputs, made analog.
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if let Err(e) = owned_instance(handle, family::ADC) {
                 return e;
             }
             let pin = arg[0];
             if !adc_pins().contains(&pin) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             // Analog: no digital input, never driven, no pulls.
             let pad = gpio_regs::PadConfig::default().output_disable(true);
@@ -1845,7 +1834,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         i2c_raw::SET_ENABLE => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match bus_block(handle, opcode) {
                 Ok(b) => b,
@@ -1857,7 +1846,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         uart_raw::SET_ENABLE => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match bus_block(handle, opcode) {
                 Ok(b) => b,
@@ -1877,7 +1866,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         }
         spi_raw::SET_ENABLE => {
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let base = match bus_block(handle, opcode) {
                 Ok(b) => b,
@@ -1898,7 +1887,7 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         flash::SIDEBAND => {
             use crate::abi::internal::flash::sideband_op as flash_sideband_op;
             if arg.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             match arg[0] {
                 flash_sideband_op::READ_CS => {
@@ -1907,12 +1896,12 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                 flash_sideband_op::XIP_READ => {
                     // [op u8][offset u32] in; the bytes read go to `data`.
                     const FLASH_SIZE: u32 = crate::platform::chip::FLASH_SIZE;
-                    let Some(offset) = le32(arg, 1) else {
-                        return E_INVAL;
+                    let Some(offset) = le::u32_at(arg, 1) else {
+                        return answer::INVALID;
                     };
                     let out = data.as_mut();
                     if out.is_empty() || offset >= FLASH_SIZE {
-                        return E_INVAL;
+                        return answer::INVALID;
                     }
                     let n = out.len().min((FLASH_SIZE - offset) as usize);
                     // SAFETY: XIP maps the whole flash read-only at
@@ -1923,45 +1912,45 @@ fn system_extension_ops(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
                     out[..n].copy_from_slice(src);
                     n as i32
                 }
-                _ => E_NOSYS,
+                _ => answer::UNKNOWN_OP,
             }
         }
         flash::RAW_ERASE => {
             if arg.len() < 4 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let offset = u32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]);
             crate::platform::rp::flash::store::raw_erase(offset)
         }
         flash::RAW_PROGRAM => {
             // [offset u32][page; 256]
-            let (Some(offset), Some(page)) = (le32(arg, 0), arg.get(4..4 + 256)) else {
-                return E_INVAL;
+            let (Some(offset), Some(page)) = (le::u32_at(arg, 0), arg.get(4..4 + 256)) else {
+                return answer::INVALID;
             };
             crate::platform::rp::flash::store::raw_program(offset, page)
         }
-        // ── PLATFORM_DMA: fd family ──────────────────────────────────
+        // ── PLATFORM_DMA: handle family ──────────────────────────────────
         //
-        // `fd::CREATE` answers the fd's index (`DMA_FD_BASE` plus its slot),
+        // `handle::CREATE` answers the handle's index (`DMA_HANDLE_BASE` plus its slot),
         // which the kernel wraps in a handle; every follow-up op is handed
         // it back.
-        dma_raw::fd::CREATE => dma_fd_create(),
-        dma_raw::fd::START => rc(dma_fd_start(handle, arg)),
-        dma_raw::fd::RESTART => rc(dma_fd_restart(handle, arg)),
-        dma_raw::fd::QUEUE => rc(dma_fd_queue(handle, arg)),
-        dma_raw::fd::LIST_START => rc(dma_list_start(handle, arg)),
-        dma_raw::fd::LIST_ARM => rc(dma_list_arm(handle, arg)),
-        dma_raw::fd::LIST_STATUS => rc(dma_list_status(handle, arg)),
-        dma_raw::fd::FREE => dma_fd_free(handle),
+        dma_raw::handle::CREATE => dma_handle_create(),
+        dma_raw::handle::START => rc(dma_handle_start(handle, arg)),
+        dma_raw::handle::RESTART => rc(dma_handle_restart(handle, arg)),
+        dma_raw::handle::QUEUE => rc(dma_handle_queue(handle, arg)),
+        dma_raw::handle::LIST_START => rc(dma_list_start(handle, arg)),
+        dma_raw::handle::LIST_ARM => rc(dma_list_arm(handle, arg)),
+        dma_raw::handle::LIST_STATUS => rc(dma_list_status(handle, arg)),
+        dma_raw::handle::FREE => dma_handle_free(handle),
         // ── SYS_CLOCK_HZ ──
         SYS_CLOCK_HZ => match arg.get_mut(..4) {
             Some(out) => {
                 out.copy_from_slice(&crate::platform::rp::clocks::measured_sys_hz().to_le_bytes());
                 0
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         },
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1975,8 +1964,8 @@ fn gpio_query(handle: i32, key: u32, _out: &mut [u8]) -> i32 {
         crate::abi::contracts::hal::gpio::GET_LEVEL if gpio::gpio_check_owner(handle) => {
             gpio::gpio_get_level(handle)
         }
-        crate::abi::contracts::hal::gpio::GET_LEVEL => E_INVAL,
-        _ => E_NOSYS,
+        crate::abi::contracts::hal::gpio::GET_LEVEL => answer::INVALID,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1993,11 +1982,11 @@ fn rp_dev_query_extension(_handle: i32, key: u32, out: &mut [u8]) -> i32 {
                     );
                     0
                 }
-                None => E_INVAL,
+                None => answer::INVALID,
             },
-            _ => E_NOSYS,
+            _ => answer::UNKNOWN_OP,
         },
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -2009,11 +1998,11 @@ fn rp_dev_query_extension(_handle: i32, key: u32, out: &mut [u8]) -> i32 {
 fn init_rp_providers() {
     use crate::kernel::module::provider::{self, contract as dev_class};
     provider::register(dev_class::HAL_GPIO, gpio_provider_dispatch);
-    // The vtables give each platform handle its close (and a DMA fd its
+    // The vtables give each platform handle its close (and a DMA handle its
     // poll); the dispatch is the class registration's.
     provider::register_vtable(&GPIO_VTABLE);
     provider::register_vtable(&DMA_VTABLE);
-    provider::register_vtable(&DMA_FD_VTABLE);
+    provider::register_vtable(&DMA_HANDLE_VTABLE);
     provider::register_vtable(&RAW_VTABLE);
     provider::register_platform_handle_slots(platform_handle_slots);
     // PIO, SPI, I2C, UART, ADC, PWM providers are registered by the
@@ -2034,7 +2023,7 @@ static GPIO_VTABLE: crate::kernel::module::provider::ProviderVTable =
     };
 
 /// The class-routed platform contracts reach the kernel bucket; their vtables
-/// give their handles a close and, for a DMA fd, a poll.
+/// give their handles a close and, for a DMA handle, a poll.
 fn class_routed_call(handle: i32, op: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     crate::kernel::module::provider::dispatch(
         crate::kernel::module::provider::contract::INTERNAL_DISPATCH_BUCKET,
@@ -2054,22 +2043,22 @@ static DMA_VTABLE: crate::kernel::module::provider::ProviderVTable =
         poll: None,
     };
 
-/// `HANDLE_POLL` on a DMA fd: readable when its active channel is idle.
-fn dma_fd_poll(index: i32, events: u32) -> i32 {
-    if events & crate::abi::kernel_abi::poll::IN != 0 && dma_fd_poll_ready(index) {
+/// `HANDLE_POLL` on a DMA handle: readable when its active channel is idle.
+fn dma_handle_poll(index: i32, events: u32) -> i32 {
+    if events & crate::abi::kernel_abi::poll::IN != 0 && dma_handle_poll_ready(index) {
         crate::abi::kernel_abi::poll::IN as i32
     } else {
         0
     }
 }
 
-static DMA_FD_VTABLE: crate::kernel::module::provider::ProviderVTable =
+static DMA_HANDLE_VTABLE: crate::kernel::module::provider::ProviderVTable =
     crate::kernel::module::provider::ProviderVTable {
-        contract: crate::abi::registry::platform_dma_fd::ID,
+        contract: crate::abi::registry::platform_dma_handle::ID,
         call: class_routed_call,
         query: None,
-        default_close_op: crate::abi::platform::rp::dma_raw::fd::FREE,
-        poll: Some(dma_fd_poll),
+        default_close_op: crate::abi::platform::rp::dma_raw::handle::FREE,
+        poll: Some(dma_handle_poll),
     };
 
 static RAW_VTABLE: crate::kernel::module::provider::ProviderVTable =
@@ -2082,12 +2071,12 @@ static RAW_VTABLE: crate::kernel::module::provider::ProviderVTable =
     };
 
 /// Handles the RP platform's own provider tables can hand out at once: a
-/// claim and a watch per pin, an allocatable DMA channel each, the DMA fds, a
+/// claim and a watch per pin, an allocatable DMA channel each, the DMA handles, a
 /// claim per raw peripheral instance.
 fn platform_handle_slots() -> usize {
     let pins = gpio::runtime_max_gpio() as usize;
     let channels = (implemented_channel_mask() & 0xFF00).count_ones() as usize;
-    2 * pins + channels + MAX_DMA_FDS + RAW_SLOTS
+    2 * pins + channels + MAX_DMA_HANDLES + RAW_SLOTS
 }
 
 /// Release all RP-specific hardware handles owned by a module.
@@ -2145,33 +2134,33 @@ fn raw_slot(f: u8, instance: u8) -> Option<usize> {
 
 /// Claim instance `instance` of `f` for the module being stepped: its index
 /// (`[family u8][instance u8]`, which the kernel wraps in a handle),
-/// `EBUSY` when another module holds it, `EINVAL` for one the die lacks.
+/// `BUSY` when another module holds it, `INVALID` for one the die lacks.
 fn raw_claim_instance(f: u8, instance: u8) -> i32 {
     let Some(slot) = raw_slot(f, instance) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let me = crate::kernel::exec::scheduler::current_module_id();
     match RAW_OWNER[slot].compare_exchange(NO_MODULE, me, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {}
         Err(owner) if owner == me => {}
-        Err(_) => return errno::EBUSY,
+        Err(_) => return answer::BUSY,
     }
     (i32::from(f) << 8) | i32::from(instance)
 }
 
 /// The instance of `f` that `handle` claims for the module being stepped;
-/// `EBADF` for any handle that is not that.
+/// `BAD_HANDLE` for any handle that is not that.
 fn owned_instance(handle: i32, f: u8) -> Result<u8, i32> {
     if handle < 0 {
-        return Err(errno::EBADF);
+        return Err(answer::BAD_HANDLE);
     }
     let (hf, instance) = ((handle >> 8) as u8, (handle & 0xFF) as u8);
     if handle >> 16 != 0 || hf != f {
-        return Err(errno::EBADF);
+        return Err(answer::BAD_HANDLE);
     }
     let owner = raw_slot(f, instance).map(|s| RAW_OWNER[s].load(Ordering::Acquire));
     if owner != Some(crate::kernel::exec::scheduler::current_module_id()) {
-        return Err(errno::EBADF);
+        return Err(answer::BAD_HANDLE);
     }
     Ok(instance)
 }
@@ -2181,7 +2170,7 @@ fn owned_instance(handle: i32, f: u8) -> Result<u8, i32> {
 fn owned_named(handle: i32, f: u8, named: u8) -> Result<u8, i32> {
     let instance = owned_instance(handle, f)?;
     if instance != named {
-        return Err(E_INVAL);
+        return Err(answer::INVALID);
     }
     Ok(instance)
 }
@@ -2189,7 +2178,7 @@ fn owned_named(handle: i32, f: u8, named: u8) -> Result<u8, i32> {
 /// The register block of the PIO instance `pio_num` the caller has claimed.
 fn owned_pio(handle: i32, pio_num: u8) -> Result<usize, i32> {
     owned_named(handle, family::PIO, pio_num)?;
-    pio_regs::instance(pio_num).ok_or(E_INVAL)
+    pio_regs::instance(pio_num).ok_or(answer::INVALID)
 }
 
 /// Release the claim `handle` names.
@@ -2214,21 +2203,21 @@ fn release_raw_claims_owned_by(module: ModuleId) {
 }
 
 /// Make each pin the caller's: one it holds, or a free one it now takes.
-/// `EBUSY` when another module holds one, `EINVAL` past the die's pins.
+/// `BUSY` when another module holds one, `INVALID` past the die's pins.
 fn own_pins(pins: &[u8]) -> Result<(), i32> {
     let me = crate::kernel::exec::scheduler::current_module_id();
     for &pin in pins {
         if pin >= gpio::runtime_max_gpio() {
-            return Err(E_INVAL);
+            return Err(answer::INVALID);
         }
         if gpio::gpio_is_claimed(pin) {
             if gpio::gpio_owner(pin) != me {
-                return Err(errno::EBUSY);
+                return Err(answer::BUSY);
             }
             continue;
         }
         if gpio::gpio_claim(pin) < 0 {
-            return Err(errno::EBUSY);
+            return Err(answer::BUSY);
         }
         gpio::gpio_set_owner(pin, me);
     }
@@ -2243,7 +2232,7 @@ fn bus_block(handle: i32, opcode: u32) -> Result<usize, i32> {
         i2c_raw::REG_WRITE | i2c_raw::REG_READ | i2c_raw::SET_ENABLE => family::I2C,
         uart_raw::REG_WRITE | uart_raw::REG_READ | uart_raw::SET_ENABLE => family::UART,
         adc_raw::REG_WRITE | adc_raw::REG_READ => family::ADC,
-        _ => return Err(E_INVAL),
+        _ => return Err(answer::INVALID),
     };
     let instance = owned_instance(handle, f)?;
     let base = match f {
@@ -2252,7 +2241,7 @@ fn bus_block(handle: i32, opcode: u32) -> Result<usize, i32> {
         family::UART => chip::uart_base(instance),
         _ => Some(chip::ADC_BASE as usize),
     };
-    base.ok_or(E_INVAL)
+    base.ok_or(answer::INVALID)
 }
 
 /// Route `pins` (0xFF: an unused line) to function `funcsel` with pad

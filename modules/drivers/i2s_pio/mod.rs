@@ -27,14 +27,6 @@
 //! - No 64-bit division
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -183,13 +175,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<I2sState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut I2sState);
@@ -220,11 +212,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut I2sState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         match s.phase {
@@ -239,8 +231,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 step_running(s)
             }
             I2sPhase::Running => step_running(s),
-            I2sPhase::Error => StepReturn::error(-1),
-            _ => StepReturn::error(-1),
+            I2sPhase::Error => StepReturn::error(abi::answer::FAILED),
         }
     }
 }
@@ -265,7 +256,7 @@ unsafe fn step_init(s: &mut I2sState) -> StepReturn {
     if handle < 0 {
         dev_log(sys, 1, b"[i2s] alloc fail".as_ptr(), 16);
         s.phase = I2sPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     // Load PIO program
@@ -302,7 +293,7 @@ unsafe fn step_init(s: &mut I2sState) -> StepReturn {
             0,
         );
         s.phase = I2sPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     // Configure stream (pins, clock divider, shift width)
@@ -334,7 +325,7 @@ unsafe fn step_init(s: &mut I2sState) -> StepReturn {
             0,
         );
         s.phase = I2sPhase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
 
     // Set stream consumption rate for stream_time (Q16.16: sample_rate << 16)
@@ -488,14 +479,14 @@ unsafe fn step_running(s: &mut I2sState) -> StepReturn {
         // Interleaved i16 LE stereo is the packed I2S word ((right << 16) |
         // left, u32 LE) byte for byte: the words go out as they came in.
         let result = pio_push(provider_call, stream_handle, s.in_buf.as_ptr(), used_bytes);
-        if result == E_BUSY {
+        if result == answer::BUSY {
             // The last buffer still waits for the DMA — keep these for next tick.
             break;
         }
         if result < 0 {
             dev_log(syscalls, 1, b"[i2s] push err".as_ptr(), 14);
             s.phase = I2sPhase::Error;
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         buffers_filled += 1;

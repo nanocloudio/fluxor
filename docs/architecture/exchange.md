@@ -61,7 +61,7 @@ records then carry the session's own stream, accepted by an answer with
 outcome `OK`. `verb` is the binding's, and 0 outside one. Every decoder and
 encoder holds the rules: a PUBLISH carries verb 0, an OPEN carries one of its
 binding's opening verbs and a CALL never does, and a verb the binding does
-not name is refused (`EINVAL`). The decoders take the binding as a type
+not name is refused (`INVALID`). The decoders take the binding as a type
 parameter: `Http`, `Plain` for a party that speaks none (verb 0 only), or
 `Relayed` for a party that carries records it does not read.
 
@@ -248,7 +248,7 @@ store's fence as `fence: <hex of Fence::encode>`, and the statuses map the
 store's refusals precisely: absent `404`, a condition that did not hold `412`,
 a body the store will not take `413`, an object its retention or hold protects
 `423`, a store that cannot keep what was asked `501`, a busy store `503`. A
-store's "not yet" (`EAGAIN` on a read, `EINPROGRESS` on a write) is asked again
+store's "not yet" (`RETRY` on a read, `IN_PROGRESS` on a write) is asked again
 with the same request and is never an answer. A header that would change what
 the request means and that the method does not honour — a conditional on a
 read, a vendor's object-lock or encryption header — is refused `400`, never

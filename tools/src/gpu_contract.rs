@@ -5,11 +5,6 @@
 //! `genstore_wire.rs` are: the offline packer, the device that loads a pack
 //! and the consumer that built it must agree byte for byte, and the only way
 //! to guarantee that is one source.
-#![allow(
-    dead_code,
-    reason = "the contract surface is shared by producers, providers and \
-              tooling; the CLI uses the pack half"
-)]
 
 pub use fluxor_sdk::gpu::*;
 

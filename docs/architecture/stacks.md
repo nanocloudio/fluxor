@@ -198,9 +198,10 @@ so a list mixes no directions.
 
 Privacy holds against platform stacks too. A member of an included stack
 never satisfies a platform stack's module of the same type, so a stack
-carrying its own `linux_pointer` leaves `platform: { pointer: {} }` adding
-the one the graph names as `pointer`. (`linux_net` is one per graph: it
-serves the node's `net_route` and `net_policy`, so a second is refused.) A module the graph declares itself does
+carrying its own pointer driver leaves `platform: { pointer: {} }` adding
+the one the graph names as `pointer`. (The host net provider is one per
+graph: it serves the node's `net_route` and `net_policy`, so a second is
+refused.) A module the graph declares itself does
 satisfy it, and the platform's is then skipped. A platform module whose name
 an included member already has is refused, which `as:` resolves.
 
@@ -213,15 +214,13 @@ module may not carry `node:`: where a stack runs is the includer's
 decision.
 
 Wiring is the graph's edge form, `{ from, to, … }`, and names only the
-stack's own modules. A port outside the stack, such as the platform's
-`linux_net.net_out`, is reached by exporting the internal port and letting
+stack's own modules. A port outside the stack, such as the platform net
+module's `net_out`, is reached by exporting the internal port and letting
 the includer wire it.
 
 ## Including a stack
 
 ```yaml
-target: linux
-
 include:
   - stack: sealed_volume.yaml      # a file path, relative to this graph
     as: data                       # the instance name
@@ -338,7 +337,7 @@ tracked graph whose asset names an unbound name, naming the file.
 A build step's `params` are a map of strings, numbers and booleans that
 pass to its stack beside `input` (which they cannot set). A
 `${asset:<name>}` in them names an asset declared **earlier** in the list,
-and resolves to that asset's file, since the step runs on Linux. Assets
+and resolves to that asset's file, since the step runs on the build's process host. Assets
 build in the order they are declared, so a document compiler can read the
 glyph packs built before it:
 
@@ -368,11 +367,11 @@ It resolves by the graph's target family, on the parsed graph, after
 | Family | `${asset:<name>}` is |
 |---|---|
 | `wasm` | `asset://<name>`, served from the wasm bundle's `fluxor.assets` section through the FS contract |
-| `linux` | the absolute path of the asset's file: a path entry's file, or a built asset's `target/assets/<inputs>/<name>` under the graph's project |
+| a process host's | the absolute path of the asset's file: a path entry's file, or a built asset's `target/assets/<inputs>/<name>` under the graph's project |
 | `rp2`, `bcm`, `uefi` | `program:<slot>`: the asset is a program of the module instance, carried in the node image and read in place |
 | any other | refused, naming the families that give a module an asset |
 
-On `wasm` and `linux` the placeholder may also sit inside a longer value
+On `wasm` and a process host the placeholder may also sit inside a longer value
 and anywhere in the graph. On a family whose node image carries programs
 the asset becomes a **program of the instance whose param names it**
 ([module_architecture.md](module_architecture.md), "Programs"): the build
@@ -427,11 +426,11 @@ RP2350 board).
 
 **Building.** `fluxor build`, and with it `fluxor run` and a scenario's
 component builds, builds every `build:` entry first, for any target. For
-each, it composes a Linux graph in the graph's own project, under
-`target/assets/.build/<inputs>/<name>/`:
+each, it composes a graph for the process host the build runs on, in the
+graph's own project, under `target/assets/.build/<inputs>/<name>/`:
 
 ```yaml
-target: linux
+target: <the build host's target>
 platform: { cli: {} }
 include:
   - stack: "@document_compiler"
@@ -444,14 +443,15 @@ wiring:
 ```
 
 It builds that graph and runs it on the project's host runtime (the
-`fluxor-linux` `fluxor sync` installs under
+host's runtime binary `fluxor sync` installs under
 `target/<host triple>/release/`), keeping stdout as the asset's file,
 `target/assets/<inputs>/<name>`. `<inputs>` is a digest of what builds
 the asset — the bound name, `from:`, and its params with each
 `${asset:}` resolved — so two graphs of one project that build one name
-from different params each keep their own file, and a Linux run reads the
-bytes its own graph built. From there a built asset is a file like any
-other: a wasm bundle bakes it, a Linux module reads it by path. The build
+from different params each keep their own file, and a run on a process
+host reads the bytes its own graph built. From there a built asset is a
+file like any other: a wasm bundle bakes it, a module on a process host
+reads it by path. The build
 fails, naming the graph, the asset, the bound name and the stack, when the
 runtime exits non-zero or writes nothing; it prints the step's diagnostics,
 its stderr without the runtime's own log records (`fluxor build -v` shows
@@ -579,8 +579,10 @@ the outside are checked by the graphs that include it.
 ### In a workload
 
 A `workloads:` entry is a graph of its own: its module names are its own,
-and its wiring names its own modules and the node's network (`linux_net`,
-or `ip` on metal), never the node graph's. It takes an `include:` of its
+and its wiring names its own modules and the node's network (the role
+`node_net`, which the composer binds to the net module the node's target
+names: the host net provider on a process host, `ip` on metal), never the
+node graph's. It takes an `include:` of its
 own, which expands into the workload's `modules:` and `wiring:` by the
 rules above, scoped to the workload:
 
@@ -594,10 +596,10 @@ workloads:
     modules:
       - name: app
     wiring:
-      - from: linux_net.net_out       # the node's network: the stack's lane
+      - from: node_net.net_out        # the node's network: the stack's lane
         to: sd.net_in
       - from: sd.net_out
-        to: linux_net.net_in
+        to: node_net.net_in
       - from: app.request_out
         to: sd.requests
       - from: sd.replies
@@ -613,8 +615,9 @@ workloads:
   An end naming the node's network passes through for the workload's lane
   rule (one lane per module, one edge each way).
 - An include in a workload takes no `node:` — a workload's modules run
-  together, where the workload runs — and its `as` is never `linux_net` or
-  `ip`, the network a workload's wiring names.
+  together, where the workload runs — and its `as` is never `node_net`,
+  the network a workload's wiring names, nor the name of the net module it
+  binds to.
 - Errors name the workload (`workload 0: include 'sd' …`). An include by
   name is a reference `fluxor update` pins ([References](#references)),
   whether the graph or one of its workloads makes it, and a workload image

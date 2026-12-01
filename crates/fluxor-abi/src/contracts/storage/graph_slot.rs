@@ -31,9 +31,9 @@
 ///
 /// | Request | `value` meaning                                         |
 /// |---------|---------------------------------------------------------|
-/// | ERASE   | 0 on success, negative errno on failure                 |
-/// | WRITE   | 0 on success, negative errno on failure                 |
-/// | ACTIVATE| 0 on success, negative errno on failure                 |
+/// | ERASE   | 0 on success, negative answer on failure                 |
+/// | WRITE   | 0 on success, negative answer on failure                 |
+/// | ACTIVATE| 0 on success, negative answer on failure                 |
 /// | ACTIVE  | slot the next boot selects (0 or 1), -1 if neither valid|
 /// | CFG     | XIP address of the RUNNING slot's config, -1 if none    |
 ///
@@ -48,24 +48,24 @@
 /// rebuild, and asks again after a reset.
 pub mod channel {
     /// Erase the non-running slot's 128 sectors in one pass. Payload: empty.
-    pub const REQ_ERASE: u32 = super::fnv1a_const(b"gs.erase");
+    pub const REQ_ERASE: u32 = crate::wire::fnv1a32(b"gs.erase");
     /// Program one 256-byte page into the non-running slot. The header page
     /// (offset 0) is held in RAM and programmed only by ACTIVATE, so a slot
     /// that was not activated has no magic and is never selected.
     /// Payload: `[offset_in_slot: u32 LE][page: 256 bytes]` (260 bytes).
-    pub const REQ_WRITE: u32 = super::fnv1a_const(b"gs.write");
+    pub const REQ_WRITE: u32 = crate::wire::fnv1a32(b"gs.write");
     /// Check the non-running slot (epoch above the running slot's, ABI pin,
     /// SHA-256 over its bytes, and — on a kernel image with a signing root —
     /// the header's signature by that root) and, if valid, program its header
     /// so the next boot selects it. Payload: empty.
-    pub const REQ_ACTIVATE: u32 = super::fnv1a_const(b"gs.activate");
+    pub const REQ_ACTIVATE: u32 = crate::wire::fnv1a32(b"gs.activate");
     /// Query which slot the next boot selects. Payload: empty.
-    pub const REQ_ACTIVE: u32 = super::fnv1a_const(b"gs.query_active");
+    pub const REQ_ACTIVE: u32 = crate::wire::fnv1a32(b"gs.query_active");
     /// Query the XIP address of the running slot's config blob. Payload:
     /// empty.
-    pub const REQ_CFG: u32 = super::fnv1a_const(b"gs.query_cfg");
+    pub const REQ_CFG: u32 = crate::wire::fnv1a32(b"gs.query_cfg");
     /// Response frame type. Payload: `[req_type: u32 LE][value: i32 LE]`.
-    pub const RESP_RESULT: u32 = super::fnv1a_const(b"gs.result");
+    pub const RESP_RESULT: u32 = crate::wire::fnv1a32(b"gs.result");
 
     /// Frame header size (type + len fields).
     pub const FRAME_HDR: usize = 6;
@@ -75,19 +75,4 @@ pub mod channel {
     pub const RESP_PAYLOAD: usize = 8;
     /// Response frame total size.
     pub const RESP_FRAME_LEN: usize = FRAME_HDR + RESP_PAYLOAD;
-}
-
-/// Compile-time FNV-1a 32-bit hash (matches `fluxor::fnv1a32`).
-/// Lives here so contract consts can be `pub const` without a proc
-/// macro. Don't call at runtime — the SDK runtime already provides
-/// `fnv1a` for that.
-const fn fnv1a_const(data: &[u8]) -> u32 {
-    let mut hash: u32 = 0x811C9DC5;
-    let mut i = 0usize;
-    while i < data.len() {
-        hash ^= data[i] as u32;
-        hash = hash.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    hash
 }

@@ -30,7 +30,7 @@ Both banks share the `bank_stream` core, so navigation, commands, and
 status behave identically; only the storage backend differs.
 
 - `fs_bank` reads files through the `fs` contract (`fat32` on bare
-  metal, the host filesystem dispatch on Linux). Entries come either
+  metal, the host filesystem dispatch on a process host). Entries come either
   from explicit `path_N` parameters or from a directory scan.
 - `object_bank` enumerates a key prefix via `storage.namespace` LIST
   and streams entries via `storage.object` GET/RANGE_GET. It works

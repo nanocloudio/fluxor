@@ -10,7 +10,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
         kv::DESCRIBE_SUITE => return describe_suite(s, arg),
         kv::CUSTODY => {
             let Some(t) = arg.first_mut() else {
-                return EINVAL;
+                return INVALID;
             };
             // The custody of the backend that holds the identity keys a node
             // attests with; each key's own custody is its `DESCRIBE`.
@@ -57,7 +57,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &mut 
         kv::AEAD_SEAL_UNITS => seal_unit(s, idx, arg, data),
         kv::AEAD_OPEN_UNITS => open_unit(s, idx, arg, data),
         kv::SHARE_SPLIT => share_split(s, idx, arg, data),
-        _ => ENOSYS,
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -81,7 +81,7 @@ fn describe(s: &mut State, idx: usize, arg: &mut [u8]) -> i32 {
         },
     };
     let Some(out) = arg.get_mut(..kv::describe::ARG_LEN) else {
-        return EINVAL;
+        return INVALID;
     };
     out.copy_from_slice(&kv::describe::encode(&d));
     kv::describe::ARG_LEN as i32
@@ -90,7 +90,7 @@ fn describe(s: &mut State, idx: usize, arg: &mut [u8]) -> i32 {
 /// `STORE`.
 fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
     let Some((suite, usage)) = kv::store::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let key_len = key.len();
     let want = suite_private_len(suite);
@@ -100,10 +100,10 @@ fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
         key_len == want
     };
     if want == 0 || !fits {
-        return EINVAL;
+        return INVALID;
     }
     if usage == 0 || usage & !suite_usage(suite) != 0 {
-        return EINVAL;
+        return INVALID;
     }
     if suite == kv::suite::P256 {
         let mut scalar = [0u8; 32];
@@ -111,14 +111,14 @@ fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
         let in_range = p256_scalar_in_range(&scalar);
         zeroize(&mut scalar);
         if !in_range {
-            return EINVAL;
+            return INVALID;
         }
     }
     let Some((c, scope)) = caller_scope(s) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(idx) = alloc_slot(s) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     #[cfg(feature = "rsa")]
     if is_rsa_suite(suite) {
@@ -127,12 +127,12 @@ fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
         // refused.
         let r = rsa_scratch(s);
         let Some(entry) = r.keys.iter().position(|k| !k.is_loaded()) else {
-            return ENOMEM;
+            return NO_MEMORY;
         };
         let k = &mut r.keys[entry];
         if !k.load_pkcs1_der(key) || rsa_suite_for_bits(k.n.bits()) != suite {
             k.zeroize();
-            return EINVAL;
+            return INVALID;
         }
         fill_slot(s, idx, suite, usage, &[entry as u8], FLAG_IN_USE);
         return mint(s, idx, c, scope);
@@ -144,21 +144,21 @@ fn store_op(s: &mut State, arg: &[u8], key: &[u8]) -> i32 {
 /// `ECDH`.
 fn ecdh(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some(peer_len) = kv::ecdh::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let sl = slots(s)[idx];
     if sl.suite != kv::suite::P256 || sl.key_len != 32 {
-        return EINVAL;
+        return INVALID;
     }
     if !sl.permits(kv::usage::AGREE) {
-        return EACCES;
+        return DENIED;
     }
     if peer_len == 0 || peer_len > buf.len() {
-        return EINVAL;
+        return INVALID;
     }
     if buf.len() < 32 {
         kv::ecdh::set_len(arg, 32);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let mut priv_key = [0u8; 32];
     priv_key.copy_from_slice(&sl.data[..32]);
@@ -170,7 +170,7 @@ fn ecdh(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
             zeroize(&mut shared);
             32
         }
-        None => EINVAL,
+        None => INVALID,
     }
 }
 
@@ -178,10 +178,10 @@ fn ecdh(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
 /// ECDSA P-256 under the caller's public key.
 fn verify(s: &mut State, handle: i32, arg: &[u8], data: &[u8]) -> i32 {
     let Some(lens) = kv::verify::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some((msg, sig, pk)) = kv::verify::split(data, lens) else {
-        return EINVAL;
+        return INVALID;
     };
     if handle >= 0 {
         let i = match resolve(s, handle) {
@@ -190,13 +190,13 @@ fn verify(s: &mut State, handle: i32, arg: &[u8], data: &[u8]) -> i32 {
         };
         let sl = slots(s)[i];
         if sl.suite != kv::suite::HMAC_SHA256 || sl.flags & FLAG_TOKEN != 0 {
-            return EINVAL;
+            return INVALID;
         }
         if !sl.permits(kv::usage::VERIFY) {
-            return EACCES;
+            return DENIED;
         }
         if msg.is_empty() || sig.len() != 32 || !pk.is_empty() {
-            return EINVAL;
+            return INVALID;
         }
         let mut expect = hmac_sha256(&sl.data[..32], &[msg]);
         let mut diff: u8 = 0;
@@ -207,7 +207,7 @@ fn verify(s: &mut State, handle: i32, arg: &[u8], data: &[u8]) -> i32 {
         return i32::from(diff == 0);
     }
     if msg.is_empty() || sig.len() != 64 || pk.len() < 64 {
-        return EINVAL;
+        return INVALID;
     }
     i32::from(p256::ecdsa_verify(pk, msg, sig))
 }
@@ -215,7 +215,7 @@ fn verify(s: &mut State, handle: i32, arg: &[u8], data: &[u8]) -> i32 {
 /// `GENERATE`: an unnamed key; P-256 on the token when `custody = token`.
 fn generate(s: &mut State, handle: i32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some((suite, usage, flags)) = kv::generate::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     #[cfg(not(target_arch = "arm"))]
     if suite == kv::suite::P256 && s.custody == custody_mode::TOKEN {
@@ -227,35 +227,35 @@ fn generate(s: &mut State, handle: i32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let pub_len = suite_public_len(suite);
     // RSA keys are imported, never minted here.
     if priv_len == 0 || is_rsa_suite(suite) {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     if usage == 0 || usage & !suite_usage(suite) != 0 {
-        return EINVAL;
+        return INVALID;
     }
     // Non-extractability is a guarantee a key in this heap cannot have.
     if flags & kv::generate::flags::NON_EXTRACTABLE != 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     if buf.len() < pub_len {
         kv::generate::set_len(arg, pub_len);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let Some((c, scope)) = caller_scope(s) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(idx) = alloc_slot(s) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let mut key = [0u8; MAX_KEY_BYTES];
     if !generate_into(s, suite, &mut key[..priv_len]) {
         zeroize(&mut key);
-        return ERROR;
+        return FAILED;
     }
     fill_slot(s, idx, suite, usage, &key[..priv_len], FLAG_IN_USE);
     zeroize(&mut key);
     if !write_public(s, idx, &mut buf[..pub_len]) {
         zeroise_slot(s, idx);
-        return ERROR;
+        return FAILED;
     }
     kv::generate::set_len(arg, pub_len);
     mint(s, idx, c, scope)
@@ -265,35 +265,35 @@ fn generate(s: &mut State, handle: i32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
 fn public(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let sl = slots(s)[idx];
     if !sl.permits(kv::usage::EXPORT_PUBLIC) {
-        return EACCES;
+        return DENIED;
     }
     let pub_len = suite_public_len(sl.suite);
     if pub_len == 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     #[cfg(feature = "rsa")]
     if is_rsa_suite(sl.suite) {
         let entry = usize::from(sl.data[0]);
         if sl.key_len != 1 || entry >= RSA_ENTRIES {
-            return EINVAL;
+            return INVALID;
         }
         let mut der = [0u8; 526];
         let Some(n) = rsa_scratch(s).keys[entry].public_key_der(&mut der) else {
-            return ERROR;
+            return FAILED;
         };
         if buf.len() < n {
             kv::public::set_len(arg, n);
-            return ERANGE;
+            return SHORT_BUFFER;
         }
         buf[..n].copy_from_slice(&der[..n]);
         return n as i32;
     }
     if buf.len() < pub_len {
         kv::public::set_len(arg, pub_len);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     if !write_public(s, idx, &mut buf[..pub_len]) {
-        return ERROR;
+        return FAILED;
     }
     pub_len as i32
 }
@@ -303,26 +303,26 @@ fn aead_seal(s: &mut State, idx: usize, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     use kv::aead as a;
     let sl = slots(s)[idx];
     if sl.suite != kv::suite::AEAD_KEY {
-        return EINVAL;
+        return INVALID;
     }
     if !sl.permits(kv::usage::SEAL) {
-        return EACCES;
+        return DENIED;
     }
     let Some(req) = a::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let pt_len = req.len;
     if pt_len > a::MAX_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let need = pt_len + a::TAG_LEN;
     if buf.len() < need {
         a::set_len(arg, need);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     let mut nonce = [0u8; a::NONCE_LEN];
     if !random(s, &mut nonce) {
-        return ERROR;
+        return FAILED;
     }
     let mut key = [0u8; 32];
     key.copy_from_slice(&sl.data[..32]);
@@ -338,17 +338,17 @@ fn aead_open(s: &mut State, idx: usize, arg: &[u8], buf: &mut [u8]) -> i32 {
     use kv::aead as a;
     let sl = slots(s)[idx];
     if sl.suite != kv::suite::AEAD_KEY {
-        return EINVAL;
+        return INVALID;
     }
     if !sl.permits(kv::usage::OPEN) {
-        return EACCES;
+        return DENIED;
     }
     let Some(req) = a::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let len = req.len;
     if len < a::TAG_LEN || len - a::TAG_LEN > a::MAX_LEN || len > buf.len() {
-        return EINVAL;
+        return INVALID;
     }
     let pt_len = len - a::TAG_LEN;
     let mut key = [0u8; 32];
@@ -359,7 +359,7 @@ fn aead_open(s: &mut State, idx: usize, arg: &[u8], buf: &mut [u8]) -> i32 {
     zeroize(&mut key);
     if !ok {
         zeroize(&mut buf[..len]);
-        return EINVAL;
+        return INVALID;
     }
     pt_len as i32
 }
@@ -377,13 +377,13 @@ fn derive_key(master: &[u8], label: &[u8], context: &[u8], out: &mut [u8; 32]) {
 fn derive(s: &mut State, idx: usize, arg: &[u8]) -> i32 {
     let master = slots(s)[idx];
     if master.suite != kv::suite::KDF_KEY {
-        return EINVAL;
+        return INVALID;
     }
     if !master.permits(kv::usage::DERIVE) {
-        return EACCES;
+        return DENIED;
     }
     let Some(req) = kv::derive::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let (suite, usage) = (req.suite, req.usage);
     // A derived key is the same 32 bytes whenever it is derived, so it is
@@ -396,10 +396,10 @@ fn derive(s: &mut State, idx: usize, arg: &[u8]) -> i32 {
             | kv::suite::KDF_KEY
     );
     if !derivable || suite_private_len(suite) != 32 {
-        return if derivable { ENOSYS } else { EINVAL };
+        return if derivable { UNKNOWN_OP } else { INVALID };
     }
     if usage == 0 || usage & !suite_usage(suite) != 0 || usage & kv::usage::PERSIST != 0 {
-        return EINVAL;
+        return INVALID;
     }
     let mut key = [0u8; 32];
     derive_key(
@@ -410,11 +410,11 @@ fn derive(s: &mut State, idx: usize, arg: &[u8]) -> i32 {
     );
     let Some((c, scope)) = caller_scope(s) else {
         zeroize(&mut key);
-        return EINVAL;
+        return INVALID;
     };
     let Some(new) = alloc_slot(s) else {
         zeroize(&mut key);
-        return ENOMEM;
+        return NO_MEMORY;
     };
     fill_slot(s, new, suite, usage, &key, FLAG_IN_USE);
     zeroize(&mut key);
@@ -428,10 +428,10 @@ fn unit_key(s: &mut State, idx: usize, want: u32, key: &mut [u8; 32]) -> Result<
     let aes = match sl.suite {
         kv::suite::AEAD_KEY => false,
         kv::suite::AEAD_AES256_GCM => true,
-        _ => return Err(EINVAL),
+        _ => return Err(INVALID),
     };
     if !sl.permits(want) {
-        return Err(EACCES);
+        return Err(DENIED);
     }
     key.copy_from_slice(&sl.data[..32]);
     Ok(aes)
@@ -441,10 +441,10 @@ fn unit_key(s: &mut State, idx: usize, want: u32, key: &mut [u8; 32]) -> Result<
 fn seal_unit(s: &mut State, idx: usize, arg: &mut [u8], unit: &mut [u8]) -> i32 {
     use kv::units as u;
     let Some(req) = u::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     if unit.len() > u::MAX_UNIT {
-        return EINVAL;
+        return INVALID;
     }
     let mut key = [0u8; 32];
     let aes = match unit_key(s, idx, kv::usage::SEAL, &mut key) {
@@ -468,10 +468,10 @@ fn seal_unit(s: &mut State, idx: usize, arg: &mut [u8], unit: &mut [u8]) -> i32 
 fn open_unit(s: &mut State, idx: usize, arg: &[u8], unit: &mut [u8]) -> i32 {
     use kv::units as u;
     let Some(req) = u::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     if unit.len() > u::MAX_UNIT {
-        return EINVAL;
+        return INVALID;
     }
     let mut key = [0u8; 32];
     let aes = match unit_key(s, idx, kv::usage::OPEN, &mut key) {
@@ -489,7 +489,7 @@ fn open_unit(s: &mut State, idx: usize, arg: &[u8], unit: &mut [u8]) -> i32 {
         0
     } else {
         zeroize(unit);
-        EINVAL
+        INVALID
     }
 }
 
@@ -502,7 +502,7 @@ fn open_unit(s: &mut State, idx: usize, arg: &[u8], unit: &mut [u8]) -> i32 {
 /// is never made again somewhere else.
 fn open_by_label(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some(req) = kv::open::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let (suite, usage) = (req.suite, req.usage);
     let label_len = req.label.len();
@@ -510,7 +510,7 @@ fn open_by_label(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], buf: &
     lbuf[..label_len].copy_from_slice(req.label);
     let label = &lbuf[..label_len];
     let Some((who, scope)) = caller_scope(s) else {
-        return EINVAL;
+        return INVALID;
     };
     let token = cfg!(not(target_arch = "arm"))
         && s.custody == custody_mode::TOKEN
@@ -518,55 +518,73 @@ fn open_by_label(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], buf: &
         && scope.is_node();
     let pub_len = if token { 65 } else { suite_public_len(suite) };
     if !token && suite_private_len(suite) == 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     // Sized before anything is opened or made.
     if buf.len() < pub_len {
         kv::open::set_len(arg, pub_len);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     // A vault kept under its owner's key answers no label before the key.
     if s.key_state == record_key::AWAITING {
-        return EAGAIN;
+        return RETRY;
     }
     reap_orphans(s);
     let existing = slots(s).iter().position(|sl| sl.filed_as(scope, label));
     if let Some(i) = existing {
         let sl = slots(s)[i];
         if sl.occupancy != who.occupancy {
-            return EBUSY;
+            return BUSY;
         }
         if sl.suite != suite || usage & !sl.usage != 0 {
-            return EACCES;
+            return DENIED;
         }
         #[cfg(not(target_arch = "arm"))]
         if sl.flags & FLAG_TOKEN != 0 {
             return token_open_existing(s, i, handle, opcode, arg, buf);
         }
         if !write_public(s, i, &mut buf[..pub_len]) {
-            return ERROR;
+            return FAILED;
         }
         kv::open::set_len(arg, pub_len);
         return i as i32;
     }
+    let req = LabelOpen {
+        who,
+        scope,
+        label,
+        suite,
+        usage,
+    };
     if !token {
-        return open_software(s, opcode, arg, buf, who, scope, label, suite, usage);
+        return open_software(s, opcode, arg, buf, &req);
     }
     // Software first: a key persisted here before the token was configured
     // keeps its identity.
-    let rc = open_software(s, kv::OPEN, arg, buf, who, scope, label, suite, usage);
-    if rc != ENOENT {
+    let rc = open_software(s, kv::OPEN, arg, buf, &req);
+    if rc != NOT_FOUND {
         return rc;
     }
     #[cfg(not(target_arch = "arm"))]
     {
-        token_open(s, handle, opcode, arg, buf, who, scope, label, usage)
+        token_open(s, handle, opcode, arg, buf, &req)
     }
     #[cfg(target_arch = "arm")]
     {
         let _ = handle;
-        ENODEV
+        NO_DEVICE
     }
+}
+
+/// One labelled open, as the caller asked it: who asks, the scope the label
+/// lives in, the label, and the suite and uses wanted.
+#[derive(Clone, Copy)]
+struct LabelOpen<'a> {
+    who: Caller,
+    scope: Scope,
+    label: &'a [u8],
+    suite: u16,
+    usage: u32,
 }
 
 /// `OPEN` / `OPEN_OR_GENERATE` against this vault's own keys.
@@ -575,20 +593,23 @@ fn open_software(
     opcode: u32,
     arg: &mut [u8],
     buf: &mut [u8],
-    who: Caller,
-    scope: Scope,
-    label: &[u8],
-    suite: u16,
-    usage: u32,
+    req: &LabelOpen<'_>,
 ) -> i32 {
+    let LabelOpen {
+        who,
+        scope,
+        label,
+        suite,
+        usage,
+    } = *req;
     let priv_len = suite_private_len(suite);
     let pub_len = suite_public_len(suite);
     if priv_len == 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     // A store that cannot be read yet is not an empty one.
     if store_not_ready(s) {
-        return EAGAIN;
+        return RETRY;
     }
     let idx = match find_persisted(s, scope, label) {
         Err(e) => return e,
@@ -597,7 +618,7 @@ fn open_software(
             // The suite must be the one the key was born with, and the mask
             // is CHECKED against its uses, never applied.
             if e.suite != suite || usage & !e.usage != 0 {
-                return EACCES;
+                return DENIED;
             }
             if let Err(e) = settle(s, pi) {
                 return e;
@@ -616,19 +637,19 @@ fn open_software(
         }
         Ok(None) => {
             if opcode == kv::OPEN {
-                return ENOENT;
+                return NOT_FOUND;
             }
             if usage == 0 || usage & !suite_usage(suite) != 0 {
-                return EINVAL;
+                return INVALID;
             }
             let Some(i) = alloc_slot(s) else {
                 log(s, 2, b"[key_vault] open refused: no free slot");
-                return ENOMEM;
+                return NO_MEMORY;
             };
             let mut key = [0u8; MAX_KEY_BYTES];
             if !generate_into(s, suite, &mut key[..priv_len]) {
                 zeroize(&mut key);
-                return ERROR;
+                return FAILED;
             }
             label_slot(s, i, label);
             fill_slot(s, i, suite, usage, &key[..priv_len], 0);
@@ -644,13 +665,13 @@ fn open_software(
                 // come back.
                 Persist::Failed => {
                     zeroise_slot(s, i);
-                    return ERROR;
+                    return FAILED;
                 }
                 // In the image, not yet on the medium: asked again, the
                 // same key is answered once it is there.
                 Persist::Pending(_) => {
                     zeroise_slot(s, i);
-                    return EAGAIN;
+                    return RETRY;
                 }
                 Persist::Durable => {
                     slots(s)[i].flags =
@@ -663,7 +684,7 @@ fn open_software(
     };
     if !write_public(s, idx, &mut buf[..pub_len]) {
         zeroise_slot(s, idx);
-        return ERROR;
+        return FAILED;
     }
     kv::open::set_len(arg, pub_len);
     mint(s, idx, who, scope)
@@ -673,16 +694,16 @@ fn open_software(
 /// object), so a revocation that used it revokes.
 fn destroy_by_label(s: &mut State, handle: i32, arg: &mut [u8]) -> i32 {
     let Some(l) = kv::destroy_by_label::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let mut lbuf = [0u8; MAX_LABEL];
     lbuf[..l.len()].copy_from_slice(l);
     let label = &lbuf[..l.len()];
     let Some((_, scope)) = caller_scope(s) else {
-        return EINVAL;
+        return INVALID;
     };
     if store_not_ready(s) {
-        return EAGAIN;
+        return RETRY;
     }
     // The token's object first: it takes calls, and the local half is
     // answered once, after it.
@@ -727,7 +748,7 @@ fn destroy_by_label(s: &mut State, handle: i32, arg: &mut [u8]) -> i32 {
         // medium lacks it too.
         Durability::Pending(seq) => {
             s.removing = Removal::of(scope, label, seq);
-            return EAGAIN;
+            return RETRY;
         }
         Durability::Failed => {
             log(
@@ -735,13 +756,13 @@ fn destroy_by_label(s: &mut State, handle: i32, arg: &mut [u8]) -> i32 {
                 2,
                 b"[key_vault] destroy: the record could not be removed",
             );
-            return ERROR;
+            return FAILED;
         }
     }
     if found || had || hw {
         0
     } else {
-        ENOENT
+        NOT_FOUND
     }
 }
 

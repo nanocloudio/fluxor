@@ -23,18 +23,18 @@
 //! # Return Value Convention
 //!
 //! All syscalls follow a consistent return value pattern:
-//! - `< 0`: Error (negative errno values)
+//! - `< 0`: Error (negative answer values)
 //! - `= 0`: Success or pending (context-dependent)
 //! - `> 0`: Success with data (bytes transferred, handle, etc.)
 //!
 //! # Error Codes
 //!
-//! Uses POSIX errno values:
-//! - `E_INVAL` (-22): Invalid argument
-//! - `E_AGAIN` (-11): Resource temporarily unavailable / try again
-//! - `E_NODEV` (-19): No such device
-//! - `E_BUSY` (-16): Device or resource busy
-//! - `E_NOSYS` (-38): Function not implemented
+//! Answers by registry name (`answer::…`):
+//! - `INVALID` (-22): Invalid argument
+//! - `RETRY` (-11): Resource temporarily unavailable / try again
+//! - `NO_DEVICE` (-19): No such device
+//! - `BUSY` (-16): Device or resource busy
+//! - `UNKNOWN_OP` (-38): Function not implemented
 
 use core::ptr::null_mut;
 
@@ -42,14 +42,11 @@ use crate::abi::{SyscallTable, ABI_VERSION};
 use crate::kernel::exec::scheduler::ModuleId;
 use crate::kernel::ipc::channel;
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::sys::hal;
 // ============================================================================
-// Error Codes (POSIX errno values)
+// Answers (`answer::…`)
 // ============================================================================
-
-const E_INVAL: i32 = errno::EINVAL;
-const E_NOSYS: i32 = errno::ENOSYS;
 
 // ============================================================================
 // Syscall Table
@@ -88,7 +85,7 @@ pub fn init_syscall_table() {
 //
 // Every `syscall_provider_*` wrapper fires the interrupt-mode gate as its
 // FIRST check, before the grant check and the dispatch, so an interrupt-mode
-// module calling an op it holds no grant for is told `EACCES` by the
+// module calling an op it holds no grant for is told `DENIED` by the
 // interrupt-mode gate, not by the grant check. The inner `provider::*`
 // functions also gate as defense in depth.
 
@@ -119,26 +116,26 @@ unsafe extern "C" fn syscall_provider_open(
     config_len: usize,
 ) -> i32 {
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_open") {
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     // INTERNAL_DISPATCH_BUCKET (the `kernel` contract) is kernel-internal only — module
     // code must use the public platform contracts (PLATFORM_NIC_RING,
-    // PLATFORM_DMA, PLATFORM_DMA_FD) for handle-returning platform ops.
+    // PLATFORM_DMA, PLATFORM_DMA_HANDLE) for handle-returning platform ops.
     if contract as u16 == crate::kernel::module::provider::contract::INTERNAL_DISPATCH_BUCKET {
         crate::warn!(
             "[grant] module called provider_open on the kernel contract; \
-             use PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_FD instead"
+             use PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_HANDLE instead"
         );
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     }
     let Ok(contract) = u16::try_from(contract) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     if open_op == crate::abi::registry::kernel::BIND {
         // A bind names which provider of `contract` answers, never what the
         // caller may ask of it: the caller holds the contract itself.
         let Some(need) = crate::abi::registry::contract_grant(contract) else {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         };
         if let Some(rc) = refuse(u32::from(contract), need) {
             return rc;
@@ -147,7 +144,7 @@ unsafe extern "C" fn syscall_provider_open(
         // An open names the contract it opens and an op of that contract; the
         // provider is chosen by the first, so the second must agree with it.
         if (open_op >> 8) & 0xFF != u32::from(contract) {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         if let Some(rc) = check_grant(open_op) {
             return rc;
@@ -155,11 +152,11 @@ unsafe extern "C" fn syscall_provider_open(
     }
     // Every provider_open mints a new held resource, so it is admission-gated.
     if admission_closed("provider_open") {
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     // SAFETY: the caller's contract; an open only reads its config.
     let Some(config) = (unsafe { caller_slice(config as *mut u8, config_len) }) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     crate::kernel::module::provider::provider_open(contract, open_op, config)
 }
@@ -195,7 +192,7 @@ unsafe extern "C" fn syscall_provider_call(
     // LOG_WRITE carries a log level there. Any other op is answered by the
     // handle's provider, so the caller must hold that contract as well.
     let Some(word) = crate::kernel::module::op_table::word(op) else {
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     };
     if let Some(rc) = refuse_held(
         caller.grants,
@@ -213,17 +210,17 @@ unsafe extern "C" fn syscall_provider_call(
     // use-style ops on established handles stay state-blind so a
     // draining owner can flush in-flight work.
     if word & crate::abi::registry::op_word::ADMITS != 0 && admission_closed("provider_call") {
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     // The provider holds `arg` and `data` at once.
     if crate::kernel::module::user_span::overlaps(arg, arg_len, data, data_len) {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: the caller's contract, and the two spans are disjoint.
     let (Some(arg), Some(data)) = (unsafe { caller_slice(arg, arg_len) }, unsafe {
         crate::kernel::module::user_span::UserSpan::from_checked(data, data_len)
     }) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // The gates `provider_call` applies have run: route the call.
     crate::kernel::module::provider::route_call(handle, op, Some(word), arg, data)
@@ -238,7 +235,7 @@ unsafe extern "C" fn syscall_provider_query(
     out_len: usize,
 ) -> i32 {
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_query") {
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     if let Some(rc) = check_grant(key) {
         return rc;
@@ -248,12 +245,12 @@ unsafe extern "C" fn syscall_provider_query(
     }
     // SAFETY: the caller's contract.
     let Some(out) = (unsafe { caller_slice(out, out_len) }) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // Try the handle's vtable first; if no contract query is registered,
     // fall back to the built-in cross-class query dispatcher.
     let vt_rc = crate::kernel::module::provider::provider_query(handle, key, out);
-    if vt_rc != E_NOSYS {
+    if vt_rc != answer::UNKNOWN_OP {
         return vt_rc;
     }
     kernel_query_dispatch(handle, key, out)
@@ -261,7 +258,7 @@ unsafe extern "C" fn syscall_provider_query(
 
 unsafe extern "C" fn syscall_provider_close(handle: i32) -> i32 {
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_close") {
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     if let Some(rc) = check_handle_grant(handle) {
         return rc;
@@ -290,10 +287,9 @@ pub fn get_syscall_table() -> &'static SyscallTable {
 
 /// Admission gate: true when the calling module's owner may NOT admit new
 /// work. Admission closes the moment a drain begins; existing-handle use
-/// stays state-blind (`authorize_use` semantics), which is what lets
-/// in-flight work run dry. It is open while the owner is being added, for
-/// its modules' `module_new` (`authorize_own_admit`). Node-owned modules
-/// always pass. Every module-facing create/open/accept/allocate/arm path
+/// stays state-blind, which is what lets in-flight work run dry. It is open
+/// while the owner is being added, for its modules' `module_new`
+/// (`authorize_own_admit`). Node-owned modules always pass. Every module-facing create/open/accept/allocate/arm path
 /// consults this: provider open/bind, `channel_open`, open-style
 /// `provider_call` ops (those the registry marks `admission`:
 /// `op_word::ADMITS`; use-style ops on established handles are not, so a
@@ -317,7 +313,7 @@ fn admission_closed(surface: &'static str) -> bool {
 /// the caller both its ends.
 pub fn channel_open(config: &[u8]) -> i32 {
     if admission_closed("channel_open") {
-        return -1;
+        return answer::DENIED;
     }
     channel::channel_open_for_module(config, crate::kernel::exec::scheduler::current_module_id())
 }
@@ -390,19 +386,19 @@ pub fn init_providers() {
         dev_class::INTERNAL_DISPATCH_BUCKET,
         system_provider_dispatch,
     );
-    // PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_FD expose disjoint
+    // PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_HANDLE expose disjoint
     // handle types to drivers (NIC ring, raw DMA channel number, tagged
-    // DMA fd). They share `system_provider_dispatch` because dispatch is
+    // DMA handle). They share `system_provider_dispatch` because dispatch is
     // by opcode, but each contract id gets its own vtable slot so
     // declaration and gating stay independent.
     provider::register(dev_class::PLATFORM_NIC_RING, system_provider_dispatch);
     provider::register(dev_class::PLATFORM_DMA, system_provider_dispatch);
-    provider::register(dev_class::PLATFORM_DMA_FD, system_provider_dispatch);
+    provider::register(dev_class::PLATFORM_DMA_HANDLE, system_provider_dispatch);
     provider::register(dev_class::PCIE_DEVICE, system_provider_dispatch);
     // FS has no kernel-side provider — a PIC filesystem module (fat32,
     // …) or a host platform's fs dispatcher registers
     // itself. If nothing is registered, `provider::dispatch(FS, …)`
-    // returns ENOSYS naturally; no stub needed.
+    // returns UNKNOWN_OP naturally; no stub needed.
     provider::register(
         crate::abi::registry::metal_device::ID,
         crate::kernel::module::metal_device::dispatch,
@@ -519,7 +515,7 @@ static BRIDGE_VTABLE: crate::kernel::module::provider::ProviderVTable =
     };
 
 // PCIE_DEVICE shares `system_provider_dispatch` (same call path as
-// PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_FD) but needs its
+// PLATFORM_NIC_RING / PLATFORM_DMA / PLATFORM_DMA_HANDLE) but needs its
 // own vtable so `provider_close(handle)` dispatches the CLOSE opcode
 // to release per-handle bookkeeping.
 static PCIE_DEVICE_VTABLE: crate::kernel::module::provider::ProviderVTable =
@@ -761,7 +757,7 @@ fn refuse_held(held: [u64; 2], what: u32, need: crate::abi::registry::OpGrant) -
     Some(refused(what, need))
 }
 
-/// The refusal's log line and errno: out of the syscall path.
+/// The refusal's log line and answer: out of the syscall path.
 #[cold]
 #[inline(never)]
 fn refused(what: u32, need: crate::abi::registry::OpGrant) -> i32 {
@@ -771,20 +767,20 @@ fn refused(what: u32, need: crate::abi::registry::OpGrant) -> i32 {
         what,
         grant_name(need),
     );
-    errno::EACCES
+    answer::DENIED
 }
 
 /// The one authority check: whether the module being stepped may call `op`.
 ///
 /// `None` when it may. An op the registry does not list does not exist
-/// (`ENOSYS`); one it lists but the module does not hold the grant for is
-/// refused (`EACCES`). Every way into a provider applies it — by handle, by
+/// (`UNKNOWN_OP`); one it lists but the module does not hold the grant for is
+/// refused (`DENIED`). Every way into a provider applies it — by handle, by
 /// opcode class, by selector and by query key — and the gateway funnels a
 /// gated module's calls into the same table, so a gated and an ungated
 /// module meet the same rule.
 fn check_grant(op: u32) -> Option<i32> {
     let Some(word) = crate::kernel::module::op_table::word(op) else {
-        return Some(E_NOSYS);
+        return Some(answer::UNKNOWN_OP);
     };
     refuse(op, crate::abi::registry::op_word::grant(word))
 }
@@ -804,7 +800,7 @@ fn check_handle_grant(handle: i32) -> Option<i32> {
 fn check_handle_grant_held(held: [u64; 2], handle: i32) -> Option<i32> {
     let contract = crate::kernel::module::provider::contract_of(handle)?;
     let Some(need) = crate::kernel::module::op_table::contract_grant(contract) else {
-        return Some(E_NOSYS);
+        return Some(answer::UNKNOWN_OP);
     };
     refuse_held(held, contract as u32, need)
 }
@@ -825,14 +821,14 @@ fn arg_u64(arg: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b))
 }
 
-/// Write `answer` at the head of `arg`; `EINVAL` when it does not fit.
+/// Write `answer` at the head of `arg`; `INVALID` when it does not fit.
 fn answer(arg: &mut [u8], answer: &[u8]) -> Result<(), i32> {
     match arg.get_mut(..answer.len()) {
         Some(out) => {
             out.copy_from_slice(answer);
             Ok(())
         }
-        None => Err(E_INVAL),
+        None => Err(answer::INVALID),
     }
 }
 
@@ -847,14 +843,14 @@ fn channel_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: Us
             [port_type, index, ..] => {
                 crate::kernel::exec::scheduler::channel_port_lookup(port_type, index)
             }
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
         // `arg` out `[producer_owner u16][flags u8][0]` about a channel the
         // caller is an end of.
         dev_channel::FACTS => {
             use crate::abi::kernel_abi::channel::facts;
             let Some(out) = arg.get_mut(..facts::LEN) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let me = crate::kernel::exec::scheduler::current_module_index();
             match crate::kernel::exec::scheduler::channel_facts(handle, me) {
@@ -865,14 +861,14 @@ fn channel_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: Us
                     out[facts::FLAGS + 1] = 0;
                     0
                 }
-                None => errno::EBADF,
+                None => answer::BAD_HANDLE,
             }
         }
         dev_channel::FLUSH => channel::flush_as(handle, me),
         dev_channel::SET_HUP => channel::set_hup_as(handle, me),
         dev_channel::WRITABLE => {
             let Some(out) = arg.get_mut(..4) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             match channel::writable_as(handle, me) {
                 Ok(n) => {
@@ -889,7 +885,7 @@ fn channel_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: Us
         // The length is the record: without it nothing is published.
         dev_channel::RELEASE_WRITE => match arg_u32(arg) {
             Some(len) => channel::buffer_release_write(handle, me, len),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         dev_channel::ACQUIRE_READ => {
             acquire_reply(arg, || channel::buffer_acquire_read(handle, me))
@@ -898,7 +894,7 @@ fn channel_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: Us
         dev_channel::ACQUIRE_INPLACE => {
             acquire_reply(arg, || channel::buffer_acquire_inplace(handle, me))
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -910,7 +906,7 @@ fn channel_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: Us
 fn acquire_reply(arg: &mut [u8], acquire: impl FnOnce() -> channel::Acquired) -> i32 {
     use crate::abi::kernel_abi::channel::acquired as rec;
     let Some(out) = arg.get_mut(..rec::SIZE) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let acquired = acquire();
     out.fill(0);
@@ -937,14 +933,14 @@ fn timer_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserS
             out.copy_from_slice(&now.to_le_bytes());
             0
         }
-        None => E_INVAL,
+        None => answer::INVALID,
     }
 }
 
 #[inline(never)]
 fn timer_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i32 {
     use crate::abi::kernel_abi::timer as dev_timer;
-    use crate::kernel::ipc::timer as fd;
+    use crate::kernel::ipc::timer;
     let reply = |arg: &mut [u8], v: &[u8]| match answer(arg, v) {
         Ok(()) => 0,
         Err(e) => e,
@@ -957,7 +953,7 @@ fn timer_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i
         dev_timer::TRUSTED_UNIX => {
             use crate::abi::kernel_abi::trusted_time as tt;
             if arg.len() < tt::LEN {
-                return E_INVAL;
+                return answer::INVALID;
             }
             reply(arg, &crate::kernel::sys::clock::trusted_unix_record())
         }
@@ -967,18 +963,18 @@ fn timer_ops(handle: i32, opcode: u32, arg: &mut [u8], _data: UserSpan<'_>) -> i
                 arg_u64(arg, 8),
                 arg.get(16..).and_then(arg_u32),
             ) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             crate::kernel::sys::clock::discipline_now(unix_us, mono_us, u64::from(err_us))
         }
-        dev_timer::CREATE => fd::timer_create(),
+        dev_timer::CREATE => timer::timer_create(),
         dev_timer::SET => match arg_u32(arg) {
-            Some(ms) => fd::timer_set(handle, ms),
-            None => E_INVAL,
+            Some(ms) => timer::timer_set(handle, ms),
+            None => answer::INVALID,
         },
-        dev_timer::CANCEL => fd::timer_cancel(handle),
-        dev_timer::DESTROY => fd::timer_destroy(handle),
-        _ => E_NOSYS,
+        dev_timer::CANCEL => timer::timer_cancel(handle),
+        dev_timer::DESTROY => timer::timer_destroy(handle),
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1000,7 +996,7 @@ fn event_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: User
         dev_event::POLL => event::event_poll(handle),
         dev_event::DESTROY => event::event_destroy(handle),
         dev_event::BIND_IRQ => bind_irq(handle, arg),
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1012,15 +1008,15 @@ fn event_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], _data: User
 fn bind_irq(handle: i32, arg: &[u8]) -> i32 {
     use crate::abi::kernel_abi::event::line;
     let (Some(irq), Some(&how)) = (arg_u32(arg), arg.get(4)) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let how = match how {
         line::EDGE => hal::IrqLine::Edge,
         line::LEVEL => hal::IrqLine::Level,
-        _ => return E_INVAL,
+        _ => return answer::INVALID,
     };
     if !crate::kernel::ipc::event::owned_by_caller(handle) {
-        return errno::EBADF;
+        return answer::BAD_HANDLE;
     }
     // Event-bound IRQs are serviced on core 0.
     hal::irq_bind(irq, handle, how, 0)
@@ -1086,7 +1082,7 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
             #[cfg(feature = "rp")]
             return i32::from(crate::platform::rp::config::admitted_slots());
             #[cfg(not(feature = "rp"))]
-            return errno::ENOSYS;
+            return answer::UNKNOWN_OP;
         }
         FLASH_LAYOUT => {
             #[cfg(feature = "rp")]
@@ -1100,16 +1096,16 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
             #[cfg(not(feature = "rp"))]
             {
                 let _ = arg;
-                errno::ENOSYS
+                answer::UNKNOWN_OP
             }
         }
         PROGRAM_INFO => {
             let Some(out) = arg.get_mut(..pg::INFO_LEN) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let Some(p) = scheduler::module_program(scheduler::current_module_index(), out[0])
             else {
-                return errno::ENOENT;
+                return answer::NOT_FOUND;
             };
             // An address answer: where the module may read the bytes in
             // place, and how many; `0, 0` where it cannot dereference kernel
@@ -1135,10 +1131,10 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
         PROGRAM_READ => {
             // `[slot u8][0; 3][offset u32 LE]`; the bytes go to `data`.
             let (Some(&slot), Some(offset)) = (arg.first(), arg.get(4..).and_then(arg_u32)) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let Some(p) = scheduler::module_program(scheduler::current_module_index(), slot) else {
-                return errno::ENOENT;
+                return answer::NOT_FOUND;
             };
             let offset = offset as usize;
             if offset >= p.size {
@@ -1153,7 +1149,7 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
             out[..n].copy_from_slice(src);
             n as i32
         }
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1161,7 +1157,7 @@ fn handle_program_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32
 /// charges (or refunds) the owner it is serving. The owner is the frame's
 /// caller, never an argument: outside a provider frame, from a module that
 /// holds no workload layer, for a caller acting with the node's authority, or
-/// on any line but storage, the call is refused `EACCES`.
+/// on any line but storage, the call is refused `DENIED`.
 fn owner_ledger_op(opcode: u32, arg: &[u8]) -> i32 {
     use crate::abi::contracts::resource;
     use crate::kernel::exec::scheduler;
@@ -1172,7 +1168,7 @@ fn owner_ledger_op(opcode: u32, arg: &[u8]) -> i32 {
         resource::LEDGER_CHARGE_ARG_LEN
     };
     let Some(a) = arg.get(..need) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let line = u16::from_le_bytes([a[0], a[1]]);
     let mut b = [0u8; 8];
@@ -1183,12 +1179,12 @@ fn owner_ledger_op(opcode: u32, arg: &[u8]) -> i32 {
         || line != resource::OWNER_LINE_STORAGE
         || !crate::kernel::module::provider::holds_workload_layer(scheduler::current_module_index())
     {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     let owner = scheduler::module_owner(caller);
     let owners = scheduler::owners_mut();
     if owners.authority_of(owner).is_node() {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     if release {
         owners.release(owner, line, bytes);
@@ -1197,8 +1193,8 @@ fn owner_ledger_op(opcode: u32, arg: &[u8]) -> i32 {
     let held = a[10] & resource::LEDGER_HELD != 0;
     match owners.charge(owner, line, bytes, held) {
         Ok(()) => 0,
-        Err(crate::kernel::workload::owner::ChargeRefused::NoLine) => errno::EACCES,
-        Err(crate::kernel::workload::owner::ChargeRefused::Cap) => errno::ENOSPC,
+        Err(crate::kernel::workload::owner::ChargeRefused::NoLine) => answer::DENIED,
+        Err(crate::kernel::workload::owner::ChargeRefused::Cap) => answer::NO_SPACE,
     }
 }
 
@@ -1206,12 +1202,12 @@ fn owner_ledger_op(opcode: u32, arg: &[u8]) -> i32 {
 fn signal_core(arg: &[u8]) -> i32 {
     let (core, sgi) = match *arg {
         [core, sgi, ..] => (core, sgi),
-        _ => return E_INVAL,
+        _ => return answer::INVALID,
     };
     #[cfg(feature = "aarch64-metal")]
     {
         if usize::from(core) >= crate::arch::aarch64::exception::MAX_CORES || sgi > 15 {
-            return E_INVAL;
+            return answer::INVALID;
         }
         // SAFETY: the GIC is configured and initialised on every core before
         // any module runs; `core` and `sgi` are in range.
@@ -1221,7 +1217,7 @@ fn signal_core(arg: &[u8]) -> i32 {
     #[cfg(not(feature = "aarch64-metal"))]
     {
         let _ = (core, sgi);
-        E_NOSYS
+        answer::UNKNOWN_OP
     }
 }
 
@@ -1245,21 +1241,21 @@ fn primary_op(opcode: u32) -> bool {
 /// and this core waits for the answer (`domains::delegate`), which is the
 /// function's first act: the firmware build's bound on a secondary core's
 /// stack counts this frame and no deeper. An interrupt handler calling one
-/// is refused `ENOTSUP`: it would wait on a pass.
+/// is refused `WRONG_MODE`: it would wait on a pass.
 #[inline(never)]
 fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     use crate::abi::internal::reconfigure;
     use crate::kernel::exec::scheduler;
     #[cfg(target_arch = "arm")]
     if crate::arch::cortex_m::in_handler_mode() {
-        return errno::ENOTSUP;
+        return answer::WRONG_MODE;
     }
     #[cfg(all(feature = "smp", not(fluxor_process)))]
     if crate::kernel::sys::hal::core_id() != 0 {
         let mut call = Some((arg, data));
         return crate::kernel::exec::domains::delegate(&mut || match call.take() {
             Some((arg, data)) => primary_dispatch(opcode, arg, data),
-            None => errno::EBUSY,
+            None => answer::BUSY,
         });
     }
     match opcode {
@@ -1267,7 +1263,7 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         crate::abi::kernel_abi::SEAL_KEY_DERIVE => {
             let idx = scheduler::current_module_index();
             if idx >= scheduler::module_slots() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             crate::kernel::security::seal::derive_for(scheduler::module_type_hash(idx), arg)
         }
@@ -1281,7 +1277,7 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
                     Ok(()) => 32,
                     Err(e) => e,
                 },
-                None => errno::ENOENT,
+                None => answer::NOT_FOUND,
             }
         }
         // ── Live reconfigure primitives ──
@@ -1298,7 +1294,7 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         // every platform, so a supplied one has nowhere to go.
         reconfigure::TRIGGER_REBUILD => {
             if !data.is_empty() {
-                return E_NOSYS;
+                return answer::UNKNOWN_OP;
             }
             scheduler::request_rebuild();
             0
@@ -1310,10 +1306,10 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         reconfigure::APPLY_ADD => {
             // A node whose plan seats no workload owner stages no add.
             if scheduler::splice::add_capacity() == 0 {
-                return crate::kernel::sys::errno::ENOSPC;
+                return crate::kernel::sys::answer::NO_SPACE;
             }
             if arg.len() < 6 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             // SAFETY: `data` is the caller's span for this call and the add
             // completes within it. The calling module is the add's creator.
@@ -1334,21 +1330,21 @@ fn primary_dispatch(opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
         reconfigure::OWNER_PAUSE => scheduler::live::owner_pause_encoded(arg),
         reconfigure::OWNER_RESUME => scheduler::live::owner_resume_encoded(arg),
 
-        // ── OTA RAM staging (where the kernel takes update images; ENOSYS elsewhere) ──
+        // ── OTA RAM staging (where the kernel takes update images; UNKNOWN_OP elsewhere) ──
         // `arg = [offset u32]`, `data` = the bytes to stage there.
         #[cfg(fluxor_update_images)]
         reconfigure::OTA_STAGE_WRITE => match arg_u32(arg) {
             Some(offset) => {
                 crate::kernel::module::code_region::stage_write(offset as usize, data.as_slice())
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         #[cfg(fluxor_update_images)]
         reconfigure::OTA_STAGE_CTRL => match arg.first() {
             Some(&cmd) => crate::kernel::module::code_region::stage_ctrl(cmd),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1391,7 +1387,7 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
                 d as i32,
                 scheduler::current_module_id(),
             ),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         crate::abi::kernel_abi::PROGRAM_INFO
         | crate::abi::kernel_abi::PROGRAM_READ
@@ -1416,7 +1412,7 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
                 u16::from_le_bytes([a, b]),
                 scheduler::current_module_index(),
             ),
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
         resource::LEDGER_CHARGE | resource::LEDGER_RELEASE => owner_ledger_op(opcode, arg),
         telemetry::TLM_EMIT
@@ -1428,12 +1424,14 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
             crate::kernel::sys::counters::dispatch(opcode, arg)
         }
         // ── Diagnostics / log transport ──
-        diag::LOG_RING_DRAIN => handle_diag_op(opcode, data),
+        diag::LOG_RING_DRAIN | crate::abi::registry::diag::ENTROPY_RAW => {
+            handle_diag_op(opcode, arg, data)
+        }
         // ── Bridge channel operations ──
         bridge::WRITE | bridge::READ | bridge::POLL | bridge::INFO => {
             // `handle` = the bridge's slot (its route's inner index).
             if handle < 0 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             crate::kernel::ipc::isr_ring::dispatch(handle as usize, opcode, arg, data)
         }
@@ -1451,7 +1449,7 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
         _ => match system_extension() {
             // Platform extension for hardware-specific opcodes.
             Some(ext) => ext(handle, opcode, arg, data),
-            None => E_NOSYS,
+            None => answer::UNKNOWN_OP,
         },
     }
 }
@@ -1466,19 +1464,19 @@ fn system_provider_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
 /// `ELASTIC_ALLOC` (`resource` contract): grant the calling module a chunk of
 /// the state arena, zeroed, released when the module is torn down. `arg` in
 /// `[bytes u32 LE]`, out `[addr u64 LE][len u32 LE]` (an address answer, `len`
-/// the bytes rounded up to the grant quantum); returns 0, `EINVAL` for 0
-/// bytes, or an accounted `ENOSPC`.
+/// the bytes rounded up to the grant quantum); returns 0, `INVALID` for 0
+/// bytes, or an accounted `NO_SPACE`.
 fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     let Some(bytes) = arg_u32(arg) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if arg.len() < 12 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let bytes = bytes as usize;
     let idx = crate::kernel::exec::scheduler::current_module_index();
     if idx >= crate::kernel::exec::scheduler::module_slots() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     // Grants are whole quanta. Two refusals, each counted: the bytes live
     // grants would then hold against the plan's `elastic_region` ceiling,
@@ -1489,18 +1487,18 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
     // A target whose elastic ceiling is 0 grants nothing.
     if crate::kernel::config::ELASTIC_REGION_SIZE == 0 {
         crate::kernel::sys::resource_ledger::deny(pool);
-        return crate::kernel::sys::errno::ENOSPC;
+        return crate::kernel::sys::answer::NO_SPACE;
     }
     let Some(len) = bytes
         .checked_next_multiple_of(ELASTIC_QUANTUM.max(1))
         .filter(|&n| n > 0)
     else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let (live, _) = STATE.granted_to_modules();
     if !crate::kernel::sys::resource_ledger::enforced_allows(pool, (live + len) as u64) {
         crate::kernel::sys::resource_ledger::deny(pool);
-        return crate::kernel::sys::errno::ENOSPC;
+        return crate::kernel::sys::answer::NO_SPACE;
     }
     match STATE.alloc(len, PAGE, Owner::Module(idx as ModuleId)) {
         Some(ptr) => {
@@ -1508,7 +1506,7 @@ fn handle_elastic_alloc(arg: &mut [u8]) -> i32 {
             arg[8..12].copy_from_slice(&(len as u32).to_le_bytes());
             0
         }
-        None => crate::kernel::sys::errno::ENOSPC,
+        None => crate::kernel::sys::answer::NO_SPACE,
     }
 }
 
@@ -1530,7 +1528,7 @@ fn handle_telemetry_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserS
         // `arg` = one whole record, header first.
         tlm::TLM_EMIT => {
             if arg.len() < tlm::HEADER_SIZE || arg.len() > tlm::MAX_RECORD_SIZE {
-                return E_INVAL;
+                return answer::INVALID;
             }
             telemetry_ring::emit(caller, arg);
             0
@@ -1550,13 +1548,13 @@ fn handle_telemetry_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserS
             // `handle` carries the slot id from TLM_SUBSCRIBE; whole records
             // go to `data`.
             if handle < 0 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             // A drain advances the tail, so draining a slot you do not own
             // destroys its owner's records. `observe` grants the surface, not
             // another consumer's stream.
             if !telemetry_ring::owns(handle as usize, caller) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             telemetry_ring::drain(handle as usize, data.as_mut()) as i32
         }
@@ -1564,7 +1562,7 @@ fn handle_telemetry_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserS
             // Layout: `[head u32][dropped u32 × CONSUMERS]`.
             let need = 4 + telemetry_ring::CONSUMERS * 4;
             let Some(out) = arg.get_mut(..need) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let (head, slots) = telemetry_ring::stats();
             out[0..4].copy_from_slice(&head.to_le_bytes());
@@ -1574,19 +1572,26 @@ fn handle_telemetry_op(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserS
             }
             need as i32
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
 /// `LOG_WRITE`: one message at a log level. Bytes that are not UTF-8 are
-/// dropped whole.
-fn log_write(level: u8, msg: &[u8]) {
-    if let Ok(s) = core::str::from_utf8(msg) {
-        crate::kernel::sys::log::write_str(
-            crate::kernel::sys::log::Level::from_number(level),
-            module_path!(),
-            s,
-        );
+/// dropped whole. `RETRY` when the log ring refused the record for room,
+/// `NOT_CONNECTED` when it holds it with nothing reading yet, else 0.
+fn log_write(level: u8, msg: &[u8]) -> i32 {
+    use crate::kernel::sys::ring::Pushed;
+    let Ok(s) = core::str::from_utf8(msg) else {
+        return 0;
+    };
+    match crate::kernel::sys::log::write_str(
+        crate::kernel::sys::log::Level::from_number(level),
+        module_path!(),
+        s,
+    ) {
+        Some(Pushed::Dropped) => answer::RETRY,
+        Some(Pushed::Unread | Pushed::NoConsumer) => answer::NOT_CONNECTED,
+        Some(Pushed::Written) | None => 0,
     }
 }
 
@@ -1600,7 +1605,7 @@ fn handle_lane_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
         crate::abi::kernel_abi::LANE_TAKE => lanes::take(me, arg),
         crate::abi::kernel_abi::OWNER_GRANTS => {
             let Some(rec) = arg.get(..8) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let owner = crate::kernel::workload::owner::OwnerHandle {
                 slot: u16::from_le_bytes([rec[0], rec[1]]),
@@ -1608,7 +1613,7 @@ fn handle_lane_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
             };
             // An owner's grants are for the module serving its lanes.
             if !lanes::holds_lane(me, owner) {
-                return errno::EACCES;
+                return answer::DENIED;
             }
             crate::kernel::workload::endpoints::owner_grants(
                 owner.slot,
@@ -1645,7 +1650,7 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
             if v == [0u8; 16] {
                 // The entropy source has not answered: no incarnation yet,
                 // and a consumer must not mint against zeros.
-                return errno::EAGAIN;
+                return answer::RETRY;
             }
             0
         }
@@ -1653,25 +1658,25 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
         // u8]`. Answers the bridge's slot, which the kernel wraps in a handle.
         bridge::SELF_BRIDGE => {
             let (Some(&dir), Some(&index)) = (arg.first(), arg.get(1)) else {
-                return crate::kernel::sys::errno::EINVAL;
+                return crate::kernel::sys::answer::INVALID;
             };
             let idx = scheduler::current_module_index();
             if idx >= scheduler::MAX_MODULES {
-                return crate::kernel::sys::errno::ENODEV;
+                return crate::kernel::sys::answer::NO_DEVICE;
             }
             let Some((in_b, out_b)) =
                 crate::kernel::exec::interrupt::module_bridge_slots(idx as ModuleId)
             else {
-                return crate::kernel::sys::errno::ENODEV;
+                return crate::kernel::sys::answer::NO_DEVICE;
             };
             let side = match dir {
                 bridge::DIR_IN => in_b,
                 bridge::DIR_OUT => out_b,
-                _ => return crate::kernel::sys::errno::EINVAL,
+                _ => return crate::kernel::sys::answer::INVALID,
             };
             match side.iter().filter(|s| **s >= 0).nth(usize::from(index)) {
                 Some(&s) => i32::from(s),
-                None => crate::kernel::sys::errno::ENOENT,
+                None => crate::kernel::sys::answer::NOT_FOUND,
             }
         }
         // `arg = [port u8][dir u8]` (`0` output, `1` input). An input port's
@@ -1680,7 +1685,7 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
         MODULE_FLOW_BUDGET => match *arg {
             [port, 1, ..] => scheduler::syscall_input_flow_budget(port),
             [port, 0, ..] => scheduler::syscall_flow_budget(port),
-            _ => E_INVAL,
+            _ => answer::INVALID,
         },
         // The instance's params into `data`; an empty `data` asks only their
         // length. Answers the bytes written (or the length).
@@ -1697,7 +1702,7 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
         ARENA_GET => {
             let (ptr, size) = scheduler::arena_get();
             let Some(out) = arg.get_mut(..12) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             out[0..8].copy_from_slice(&(ptr as usize as u64).to_le_bytes());
             out[8..12].copy_from_slice(&size.to_le_bytes());
@@ -1708,7 +1713,7 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
                 scheduler::report_module_latency(scheduler::current_module_index(), frames);
                 0
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         // Work signal: one byte of StepEffect. Heats the adaptive pacer
         // for WorkDone/RunnableBacklog/Burst; never authorises re-step.
@@ -1717,13 +1722,10 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
                 scheduler::report_step_effect(scheduler::current_module_index(), effect);
                 0
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         // `handle` = the level, `data` = the message.
-        LOG_WRITE => {
-            log_write(handle as u8, data.as_slice());
-            0
-        }
+        LOG_WRITE => log_write(handle as u8, data.as_slice()),
         // Binary-safe raw write of `data` to the debug serial sink (the
         // transport_buffer telemetry path). Returns bytes accepted.
         SERIAL_WRITE => {
@@ -1734,7 +1736,7 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
         }
         BOARD_FACT => {
             let Some(&fact) = arg.first() else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             match fact {
                 crate::abi::kernel_abi::board_fact::ETHERNET_MAC => {
@@ -1745,31 +1747,31 @@ fn handle_core_primitive(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
                                 Ok(()) => 6,
                                 Err(e) => e,
                             },
-                            None => errno::ENODEV,
+                            None => answer::NO_DEVICE,
                         }
                     }
                     #[cfg(not(feature = "dtb"))]
                     {
-                        errno::ENODEV
+                        answer::NO_DEVICE
                     }
                 }
-                _ => E_INVAL,
+                _ => answer::INVALID,
             }
         }
         HANDLE_POLL => {
             let events = arg.first().copied().unwrap_or(0xFF);
-            crate::kernel::ipc::handle::fd_poll(handle, events)
+            crate::kernel::ipc::handle::handle_poll(handle, events)
         }
         // `data` = the bytes to fill, all of them or none.
         RANDOM_FILL => {
             let out = data.as_mut();
             if out.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             hal::csprng_fill(out)
         }
         INTERRUPT_METRICS => crate::kernel::exec::interrupt::interrupt_metrics_dispatch(arg),
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1790,26 +1792,26 @@ fn handle_reconfigure_op(opcode: u32, arg: &mut [u8]) -> i32 {
             let phase = match arg.first() {
                 Some(0) => scheduler::ReconfigurePhase::Running,
                 Some(1) => scheduler::ReconfigurePhase::Draining,
-                _ => return E_INVAL,
+                _ => return answer::INVALID,
             };
             scheduler::set_reconfigure_phase(phase);
             0
         }
         reconfigure::CALL_DRAIN => match module_arg(arg) {
             Some(idx) => scheduler::call_module_drain(idx),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         reconfigure::MARK_FINISHED => match module_arg(arg) {
             Some(idx) => {
                 scheduler::mark_module_finished(idx);
                 0
             }
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         reconfigure::MODULE_COUNT => scheduler::active_module_count() as i32,
         reconfigure::MODULE_INFO => match module_arg(arg) {
             Some(idx) => scheduler::module_info_flags(idx) as i32,
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         reconfigure::MODULE_UPSTREAM => {
             // Arg layout: in `[module_idx:u16 LE][first_word:u16 LE]`, out
@@ -1821,10 +1823,10 @@ fn handle_reconfigure_op(opcode: u32, arg: &mut [u8]) -> i32 {
             // kernel's slot count compiled in. `arg_len >= 12` (index, first
             // word, one word).
             if arg.len() < 12 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let Some(idx) = module_arg(arg) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let first = usize::from(u16::from_le_bytes([arg[2], arg[3]]));
             let mut words = [0u64; crate::kernel::workload::bitmask::MODULE_MASK_WORDS];
@@ -1837,7 +1839,7 @@ fn handle_reconfigure_op(opcode: u32, arg: &mut [u8]) -> i32 {
         }
         reconfigure::MODULE_DONE => match module_arg(arg) {
             Some(idx) => i32::from(scheduler::module_is_finished(idx)),
-            None => E_INVAL,
+            None => answer::INVALID,
         },
         // The boot plan's module-slot ceiling (derived + live-add reserve): a
         // fixed figure for the graph's life, where the committed slot count
@@ -1847,7 +1849,7 @@ fn handle_reconfigure_op(opcode: u32, arg: &mut [u8]) -> i32 {
         ) as usize)
             .min(crate::kernel::exec::scheduler::MAX_MODULES)
             as i32,
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1859,14 +1861,14 @@ fn handle_fault_monitor_op(handle: i32, opcode: u32, arg: &mut [u8]) -> i32 {
             // `handle` = an event the caller owns, signalled on each fault,
             // or -1 to poll.
             if handle >= 0 && !crate::kernel::ipc::event::owned_by_caller(handle) {
-                return errno::EBADF;
+                return answer::BAD_HANDLE;
             }
             crate::kernel::exec::step_guard::subscribe(handle)
         }
         monitor::FAULT_MONITOR_POP => {
             use crate::kernel::exec::step_guard::FaultRecord;
             let Some(out) = arg.get_mut(..FaultRecord::SIZE) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let mut rec = FaultRecord::default();
             let got = crate::kernel::exec::step_guard::pop_fault(&mut rec);
@@ -1879,7 +1881,7 @@ fn handle_fault_monitor_op(handle: i32, opcode: u32, arg: &mut [u8]) -> i32 {
         monitor::FAULT_STATS_QUERY => {
             use crate::kernel::exec::step_guard::FaultStats;
             if handle < 0 || handle as usize >= scheduler::module_slots() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let stats: [u8; FaultStats::SIZE] =
                 scheduler::get_fault_stats(handle as usize).to_bytes();
@@ -1890,7 +1892,7 @@ fn handle_fault_monitor_op(handle: i32, opcode: u32, arg: &mut [u8]) -> i32 {
         }
         monitor::FAULT_RAISE => {
             let (Some(idx), Some(&kind)) = (module_arg(arg), arg.get(2)) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             scheduler::raise_module_fault(idx, kind);
             0
@@ -1906,21 +1908,21 @@ fn handle_fault_monitor_op(handle: i32, opcode: u32, arg: &mut [u8]) -> i32 {
         }
         monitor::MODULE_STATE_QUERY => {
             if handle < 0 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             scheduler::query_module_state(handle as usize, arg)
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
-fn handle_diag_op(opcode: u32, mut data: UserSpan<'_>) -> i32 {
-    use crate::abi::internal::diag;
+fn handle_diag_op(opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>) -> i32 {
+    use crate::abi::registry::diag;
     match opcode {
         diag::LOG_RING_DRAIN => {
             let out = data.as_mut();
             if out.is_empty() {
-                return E_INVAL;
+                return answer::INVALID;
             }
             // Low 16 bits = payload length, next 15 bits = dropped count
             // (saturating). Top bit is kept clear so the return is always
@@ -1930,8 +1932,33 @@ fn handle_diag_op(opcode: u32, mut data: UserSpan<'_>) -> i32 {
             let dropped_sat = if dropped > 0x7FFF { 0x7FFF } else { dropped };
             ((dropped_sat << 16) | (n as u32 & 0xFFFF)) as i32
         }
-        _ => E_NOSYS,
+        // `arg` = `[count u32]` in, `[min_us u32][max_us u32]` out; the
+        // samples into `data`, one a byte. Never credited to the pool.
+        diag::ENTROPY_RAW => entropy_raw(arg, data.as_mut()),
+        _ => answer::UNKNOWN_OP,
     }
+}
+
+/// `diag::ENTROPY_RAW` where the target declares a slow raw noise source.
+#[cfg(fluxor_raw_noise)]
+fn entropy_raw(arg: &mut [u8], out: &mut [u8]) -> i32 {
+    let Some(count) = arg_u32(arg) else {
+        return answer::INVALID;
+    };
+    if count == 0 || out.is_empty() || arg.len() < 8 {
+        return answer::INVALID;
+    }
+    let want = out.len().min(count as usize);
+    let (taken, min_us, max_us) = crate::platform::raw_noise(&mut out[..want]);
+    arg[..4].copy_from_slice(&min_us.to_le_bytes());
+    arg[4..8].copy_from_slice(&max_us.to_le_bytes());
+    taken as i32
+}
+
+/// `diag::ENTROPY_RAW` where the target declares no slow raw noise source.
+#[cfg(not(fluxor_raw_noise))]
+fn entropy_raw(_arg: &mut [u8], _out: &mut [u8]) -> i32 {
+    answer::UNKNOWN_OP
 }
 
 // ============================================================================
@@ -1942,19 +1969,19 @@ fn handle_diag_op(opcode: u32, mut data: UserSpan<'_>) -> i32 {
 /// implements `contracts::fence::QUERY_OP` in its dispatch.
 ///
 /// Routes through `provider::provider_call` so the contract's
-/// vtable resolves from the handle's FD tag and strips the tag
+/// vtable resolves from the handle's tag and strips the tag
 /// before the provider sees the slot. Handle=-1 and untracked
-/// handles return `E_NOSYS`; one-shot ops without a handle (object
+/// handles return `UNKNOWN_OP`; one-shot ops without a handle (object
 /// `PUT`, namespace `RENAME`, …) carry their fence in the `arg`
 /// trailer instead — see the storage contract files.
 fn last_fence_query(handle: i32, out: &mut [u8]) -> i32 {
     use crate::abi::fence::{QUERY_OP, WIRE_MAX_LEN};
 
     if out.len() < WIRE_MAX_LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if crate::kernel::module::provider::contract_of(handle).is_none() {
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     }
     crate::kernel::module::provider::provider_call(handle, QUERY_OP, out, UserSpan::empty())
 }
@@ -1987,7 +2014,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
     match key {
         dev_query_key::CLASS => {
             let Some(class) = crate::kernel::module::provider::contract_of(handle) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             match answer(out, &[class as u8]) {
                 Ok(()) => 0,
@@ -1999,7 +2026,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
             // buffer of any other is a caller reading another layout.
             use crate::abi::heap_stats::LEN;
             if out.len() != LEN {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let idx = scheduler::current_module_index();
             query_record(out, &crate::kernel::mem::heap::heap_stats(idx).encode())
@@ -2009,7 +2036,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
             // A buffer that cannot hold the record is a malformed call,
             // whatever the provider stack holds.
             if out.len() < 8 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let caller = scheduler::caller_module_index();
             // Nothing on the provider stack means this module is stepping
@@ -2017,7 +2044,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
             // owner here would let a provider charge background work to
             // whoever called it last, which is worse than no answer.
             if caller >= scheduler::module_slots() {
-                return errno::ESRCH;
+                return answer::NO_SUBJECT;
             }
             // The same encoder the `OWNER_RELEASED` notification uses, so
             // a provider can compare the two records directly.
@@ -2031,13 +2058,13 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
             // A buffer that cannot hold the record is a malformed call,
             // whatever the provider stack holds.
             if out.len() < 12 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let caller = scheduler::caller_module_index();
             // As CALLER_OWNER: nobody is calling when nothing is on the
             // provider stack.
             if caller >= scheduler::module_slots() {
-                return errno::ESRCH;
+                return answer::NO_SUBJECT;
             }
             let gen = scheduler::module_slot_generation(caller);
             let mut r = [0u8; 12];
@@ -2047,11 +2074,11 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
         }
         dev_query_key::CALLER_OWNER_UID => {
             if out.len() < 16 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let caller = scheduler::caller_module_index();
             if caller >= scheduler::module_slots() {
-                return errno::ESRCH;
+                return answer::NO_SUBJECT;
             }
             let owner = scheduler::module_owner(caller);
             let uid = if owner.is_node() {
@@ -2065,11 +2092,11 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
         }
         dev_query_key::CALLER_AUTHORITY => {
             if out.len() < 8 {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let caller = scheduler::caller_module_index();
             if caller >= scheduler::module_slots() {
-                return errno::ESRCH;
+                return answer::NO_SUBJECT;
             }
             let authority = scheduler::owners().authority_of(scheduler::module_owner(caller));
             query_record(
@@ -2080,7 +2107,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
         // `out` holds the occupancy to test on entry.
         dev_query_key::MODULE_LIVE => {
             let Some(rec) = out.get(..8) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let idx = u16::from_le_bytes([rec[0], rec[1]]) as usize;
             let gen = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
@@ -2093,7 +2120,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
                 if !scheduler::owners().authority_of(own).is_node()
                     && (idx >= scheduler::module_slots() || scheduler::module_owner(idx) != own)
                 {
-                    return errno::EACCES;
+                    return answer::DENIED;
                 }
             }
             let live = idx < scheduler::module_slots()
@@ -2119,7 +2146,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
                 out,
                 UserSpan::empty(),
             );
-            if rc == E_NOSYS {
+            if rc == answer::UNKNOWN_OP {
                 provider::dispatch(
                     provider::contract::HAL_PIO,
                     handle,
@@ -2142,7 +2169,7 @@ fn kernel_query_dispatch(handle: i32, key: u32, out: &mut [u8]) -> i32 {
         }
         _ => match dev_query_extension() {
             Some(ext) => ext(handle, key, out),
-            None => E_NOSYS,
+            None => answer::UNKNOWN_OP,
         },
     }
 }
@@ -2172,11 +2199,11 @@ pub const fn empty_syscall_table() -> SyscallTable {
 }
 
 unsafe extern "C" fn stub_channel_peek(_handle: i32, _buf: *mut u8, _len: usize) -> i32 {
-    -1
+    answer::UNKNOWN_OP
 }
 
 unsafe extern "C" fn stub_channel_discard(_handle: i32, _len: usize) -> i32 {
-    -1
+    answer::UNKNOWN_OP
 }
 
 // ============================================================================
@@ -2186,14 +2213,16 @@ unsafe extern "C" fn stub_channel_discard(_handle: i32, _len: usize) -> i32 {
 /// Release all hardware handles owned by a module.
 /// Called when a module finishes (done or error) to prevent resource leaks.
 pub fn release_module_handles(module_idx: ModuleId) {
-    // Release platform-specific handles (GPIO, DMA FDs, etc.)
+    // Release platform-specific handles (GPIO, DMA handles, etc.)
     hal::release_platform_handles(module_idx);
     // Release events
     crate::kernel::ipc::event::release_owned_by(module_idx);
-    // Release fd-based timers
+    // Release handle-based timers
     crate::kernel::ipc::timer::release_timers_owned_by(module_idx);
     // Release module provider registrations
     crate::kernel::module::provider::release_module_providers(module_idx);
+    // Release its telemetry drain slots
+    crate::kernel::sys::telemetry_ring::release_owned_by(module_idx);
     // End what it borrowed (its DMA went with its platform handles above),
     // and close what it lent: a span still borrowed waits for its return,
     // and `free_module_state` quarantines the memory under it.
@@ -2204,13 +2233,13 @@ pub fn release_module_handles(module_idx: ModuleId) {
 }
 
 unsafe extern "C" fn stub_channel_read(_handle: i32, _buf: *mut u8, _len: usize) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 unsafe extern "C" fn stub_channel_write(_handle: i32, _data: *const u8, _len: usize) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 unsafe extern "C" fn stub_channel_poll(_handle: i32, _events: u32) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 unsafe extern "C" fn stub_heap_alloc(_size: u32) -> *mut u8 {
     null_mut()
@@ -2225,7 +2254,7 @@ unsafe extern "C" fn stub_provider_open(
     _config: *const u8,
     _config_len: usize,
 ) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 unsafe extern "C" fn stub_provider_call(
     _handle: i32,
@@ -2235,7 +2264,7 @@ unsafe extern "C" fn stub_provider_call(
     _data: *mut u8,
     _data_len: usize,
 ) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 unsafe extern "C" fn stub_provider_query(
     _handle: i32,
@@ -2243,10 +2272,10 @@ unsafe extern "C" fn stub_provider_query(
     _out: *mut u8,
     _out_len: usize,
 ) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 unsafe extern "C" fn stub_provider_close(_handle: i32) -> i32 {
-    E_NOSYS
+    answer::UNKNOWN_OP
 }
 
 // ============================================================================

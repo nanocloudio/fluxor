@@ -1,0 +1,45 @@
+version = "1.0.0"
+hardware_targets = ["linux"]
+
+# The node's volumes on a Linux host: the `host_mount` contract (mounting a
+# block device under the mount root and unmounting it, projections, tree
+# removal, group ownership, exact directory modes; attaching this node's
+# own export to a network block device and detaching it, flushing, probing
+# a device for a filesystem, making one and checking one) and the files of the
+# volumes the node graph reads and writes, as `fs`, and workload roots built
+# from image layers with their owners and modes under the tree root
+# (`fluxor-linux --tree-root`), as `host_tree`. A host provider serves
+# it, out of the runtime's process: the build realises an instance as
+# `fluxor-provider-volume`.
+#
+# Its policy is the spawner's, never the runtime's: the mount root
+# (`fluxor-linux --mount-root`) and the volume roots (`--volume-root`, the
+# mount root when none is named). Its `fs` serves absolute paths beneath a
+# volume root alone, resolved without following any symbolic link, and is
+# reached by binding the name `volumes` (`kernel::BIND`), beside the
+# platform's own file system, which stays the node's default.
+[host_provider]
+runtime = "fluxor-provider-volume"
+serves = ["host_mount", "fs", "host_tree"]
+args = ["node_volumes"]
+# A call is never dropped: a full lane holds its caller.
+overload = "block"
+# It mounts and unmounts under the mount root (`mount`), and reads, writes,
+# owns and gives modes to the files beneath the volume roots and the tree
+# root whoever owns them (`file_authority`).
+privileges = ["mount", "file_authority"]
+
+# The block devices this node serves itself (an NBD export of one of its
+# own volumes) that may be attached to its exports (`NBD_ATTACH`), detached,
+# and mounted, made and checked all the same: absolute device paths,
+# comma-separated. A network block device, or a device stacked on one, that
+# is not named here is refused (`DENIED`): its contents are written by this
+# node's runtime, and mounting it hands that to the host's kernel.
+[[params]]
+name = "node_volumes"
+tag = 10
+type = "str"
+default = ""
+
+[observability]
+exempt = "host volume provider — every mount, projection and file operation is answered to the module that asked, which records it"

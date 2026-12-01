@@ -28,7 +28,11 @@ use crate::arch::atomic::AtomicU64;
 use crate::arch::atomic::{AtomicBool, Ordering};
 
 use crate::kernel::exec::scheduler::MAX_MODULES;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
+
+/// The handle word of an op that names no handle (`handle = -1` in the
+/// ABI's op descriptions): a sentinel, not a status.
+const NO_HANDLE: i32 = -1;
 
 /// Operations, one per function slot of `SyscallTable`, numbered in the
 /// table's order (the `telemetry_enabled` data slot has no op). A gated
@@ -285,7 +289,7 @@ pub fn minted_in_use() -> usize {
 pub use crate::abi::registry::gate::{Bound, Dir, HandleUse, OpRule as Rule, ARG_MAX};
 
 /// The shape of `op`, if the registry declares one. Default deny: an opcode
-/// without a shape is refused with `EACCES`, whatever the caller's grants.
+/// without a shape is refused with `DENIED`, whatever the caller's grants.
 pub fn rule_for(op: u32) -> Option<Rule> {
     crate::abi::registry::gate::op_rule(op)
 }
@@ -304,11 +308,11 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    fn errno(self) -> i32 {
+    fn answer(self) -> i32 {
         match self {
-            Refusal::Pointer => errno::EFAULT,
-            Refusal::UnknownOp => errno::ENOSYS,
-            _ => errno::EACCES,
+            Refusal::Pointer => answer::BAD_ADDRESS,
+            Refusal::UnknownOp => answer::UNKNOWN_OP,
+            _ => answer::DENIED,
         }
     }
 }
@@ -344,14 +348,13 @@ fn data_max(b: Bound) -> usize {
 
 fn check_handle(module: usize, rule: &Rule, handle: i32) -> Result<(), Refusal> {
     let ok = match rule.handle {
-        HandleUse::Global | HandleUse::Mints => handle == -1,
-        HandleUse::Scoped | HandleUse::ScopedMints => handle == -1 || handles::owns(module, handle),
+        HandleUse::Global | HandleUse::Mints => handle == NO_HANDLE,
+        HandleUse::Scoped | HandleUse::ScopedMints => {
+            handle == NO_HANDLE || handles::owns(module, handle)
+        }
         HandleUse::Value => true,
         HandleUse::Channel => is_channel(handle),
-        HandleUse::Minted
-        | HandleUse::MintedMints
-        | HandleUse::Accepted
-        | HandleUse::AcceptedMints => handles::owns(module, handle),
+        HandleUse::Minted | HandleUse::MintedMints => handles::owns(module, handle),
     };
     if ok {
         Ok(())
@@ -363,10 +366,7 @@ fn check_handle(module: usize, rule: &Rule, handle: i32) -> Result<(), Refusal> 
 fn mints(rule: &Rule) -> bool {
     matches!(
         rule.handle,
-        HandleUse::Mints
-            | HandleUse::ScopedMints
-            | HandleUse::MintedMints
-            | HandleUse::AcceptedMints
+        HandleUse::Mints | HandleUse::ScopedMints | HandleUse::MintedMints
     )
 }
 
@@ -431,7 +431,7 @@ pub fn authorise(module: usize, op: u32, a: &[usize; 6]) -> Result<(), Refusal> 
         op::PROVIDER_QUERY => {
             let key = a[1] as u32;
             let max = crate::abi::registry::gate::query_max(key).ok_or(Refusal::Opcode)?;
-            if h != -1 {
+            if h != NO_HANDLE {
                 return Err(Refusal::Handle);
             }
             check_span(&g, Dir::Out, max, a[2], a[3])
@@ -449,7 +449,7 @@ pub fn authorise(module: usize, op: u32, a: &[usize; 6]) -> Result<(), Refusal> 
 
 /// Serve one call from gated `module`. `a` holds the call's arguments in
 /// order (unused trailing ones are zero). Returns the value the module's
-/// veneer returns: the operation's result, or a negative errno.
+/// veneer returns: the operation's result, or a negative answer.
 ///
 /// # Safety
 /// Called from the platform's trap path, with the caller's memory mapped for
@@ -457,7 +457,7 @@ pub fn authorise(module: usize, op: u32, a: &[usize; 6]) -> Result<(), Refusal> 
 pub unsafe fn dispatch(module: usize, op: u32, a: [usize; 6]) -> isize {
     if let Err(why) = authorise(module, op, &a) {
         note_refusal(module, op, &a, why);
-        return why.errno() as isize;
+        return why.answer() as isize;
     }
     let sys = crate::kernel::module::syscalls::get_syscall_table();
     let h = a[0] as i32;
@@ -500,7 +500,7 @@ pub unsafe fn dispatch(module: usize, op: u32, a: [usize; 6]) -> isize {
                 handles::forget(module, h);
                 rc as isize
             }
-            _ => errno::ENOSYS as isize,
+            _ => answer::UNKNOWN_OP as isize,
         }
     }
 }
@@ -518,7 +518,7 @@ unsafe fn call(
     a: [usize; 6],
 ) -> isize {
     let Some(rule) = rule_for(a[1] as u32) else {
-        return errno::EACCES as isize;
+        return answer::DENIED as isize;
     };
     let n = a[3];
     let mut copy = [0u8; ARG_MAX];
@@ -545,7 +545,7 @@ unsafe fn call(
     if rule.addr_answer && rc >= 0 && !answer_in_mapping(module, &copy[..n]) {
         // The kernel granted something the caller's mapping cannot reach:
         // the answer would name memory it does not hold.
-        return errno::EFAULT as isize;
+        return answer::BAD_ADDRESS as isize;
     }
     if matches!(rule.arg, Dir::Out | Dir::InOut) {
         // SAFETY: `authorise` checked `[a[2], a[2] + n)` writable.
@@ -612,7 +612,7 @@ fn mint_result(module: usize, rc: i32) -> isize {
         // The caller will never hold it, so nothing else would close it.
         let _ = crate::kernel::module::provider::provider_close(rc);
         crate::warn!("[gate] module {module}: handle table full, handle {rc} closed unminted");
-        return errno::ENOSPC as isize;
+        return answer::NO_SPACE as isize;
     }
     rc as isize
 }

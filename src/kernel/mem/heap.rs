@@ -499,39 +499,26 @@ pub struct ModuleHeap {
     /// RP2350's tight `STATE_ARENA`. Modules with many small chunks
     /// weigh the diagnostic value against the overhead.
     canary_enabled: bool,
-    /// Bytes the state arena zeroed for this module while its step was on
-    /// the stack (`heap_zero_step_bytes`): a heap segment carved, or an arena
-    /// committed, from memory the arena could not vouch was zero.
-    zero_step_bytes: u64,
 }
 
-/// Bytes zeroed on any module's step, all modules together.
+/// Bytes the state arena zeroed while a module's step was on the stack, all
+/// modules together: a heap segment carved, or an arena committed, from
+/// memory the arena could not vouch was zero.
 static ZERO_STEP_TOTAL: crate::arch::atomic::AtomicU64 = crate::arch::atomic::AtomicU64::new(0);
 
-/// Account `bytes` the state arena just zeroed: against the stepping module
-/// when a module's step is on the stack, and nowhere when the zeroing runs at
-/// instantiation or teardown, where it belongs.
+/// Account `bytes` the state arena just zeroed: counted when a module's step
+/// is on the stack, and not when the zeroing runs at instantiation or
+/// teardown, where it belongs.
 pub fn note_zeroed(bytes: usize) {
     if !crate::kernel::exec::scheduler::in_module_step() {
         return;
     }
     ZERO_STEP_TOTAL.fetch_add(bytes as u64, crate::arch::atomic::Ordering::Relaxed);
-    let idx = crate::kernel::exec::scheduler::current_module_index();
-    if let Some(h) = heap_at(idx) {
-        // SAFETY: the stepping module's own heap, on its core.
-        unsafe { (*h).zero_step_bytes = (*h).zero_step_bytes.saturating_add(bytes as u64) };
-    }
 }
 
-/// `heap_zero_step_bytes` for one module: bytes the state arena zeroed while
-/// its step ran. Zero on a process host, where freed memory is returned to zero when it
-/// is freed and nothing is zeroed on allocation.
-pub fn heap_zero_step_bytes(module_idx: usize) -> u64 {
-    // SAFETY: a word read of the module's heap record.
-    heap_at(module_idx).map_or(0, |h| unsafe { (*h).zero_step_bytes })
-}
-
-/// `heap_zero_step_bytes` summed over every module since boot.
+/// Bytes the state arena zeroed on any module's step since boot. Zero on a
+/// process host, where freed memory is returned to zero when it is freed and
+/// nothing is zeroed on allocation.
 pub fn heap_zero_step_bytes_total() -> u64 {
     ZERO_STEP_TOTAL.load(crate::arch::atomic::Ordering::Relaxed)
 }
@@ -558,7 +545,6 @@ impl ModuleHeap {
             zero_on_free: false,
             fault_on_alloc_failure: false,
             canary_enabled: false,
-            zero_step_bytes: 0,
         }
     }
 
@@ -600,11 +586,6 @@ impl ModuleHeap {
     #[inline(always)]
     pub fn is_active(&self) -> bool {
         self.cap > 0
-    }
-
-    /// Bytes committed so far, and the cap.
-    pub fn footprint(&self) -> (usize, usize) {
-        (self.committed as usize, self.cap as usize)
     }
 
     /// The size of the next segment an elastic heap carves to serve a
@@ -1001,7 +982,6 @@ impl ModuleHeap {
     /// in segments as the module allocates. `false` when the state arena
     /// cannot seat it; `true` with nothing carved for a heap that is not
     /// elastic, has a segment already, or declares too little to hold a block.
-    #[cfg(not(any(feature = "rp", feature = "host-wasm")))]
     fn commit_declared(&mut self, declared: usize) -> bool {
         if !self.elastic || self.seg_count != 0 {
             return true;
@@ -1196,8 +1176,8 @@ pub fn commit_whole(module_idx: usize) -> Option<(*mut u8, usize)> {
 
 /// Commit module `module_idx`'s elastic heap's declared size whole at its
 /// instantiation (`ModuleHeap::commit_declared`). `false` when the state arena
-/// cannot seat it; `true` for a heap that is not elastic.
-#[cfg(not(any(feature = "rp", feature = "host-wasm")))]
+/// cannot seat it; `true` for a heap that is not elastic (every heap on a
+/// profile with one segment, `HEAP_SEGMENTS == 1`).
 pub fn commit_declared(module_idx: usize, declared: usize) -> bool {
     let Some(h) = heap_at(module_idx) else {
         return true;
@@ -1206,22 +1186,10 @@ pub fn commit_declared(module_idx: usize, declared: usize) -> bool {
     unsafe { (*h).commit_declared(declared) }
 }
 
-/// A one-segment profile (RP, wasm) has no elastic heap: nothing to commit.
-#[cfg(any(feature = "rp", feature = "host-wasm"))]
-pub fn commit_declared(_module_idx: usize, _declared: usize) -> bool {
-    true
-}
-
 /// Whether module `module_idx` has an elastic heap.
 pub fn is_elastic(module_idx: usize) -> bool {
     // SAFETY: per-module heap; read-only.
     heap_at(module_idx).is_some_and(|h| unsafe { (*h).elastic })
-}
-
-/// `(committed, cap)` of module `module_idx`'s heap, in bytes.
-pub fn heap_footprint(module_idx: usize) -> (usize, usize) {
-    // SAFETY: per-module heap; a word-sized read of each field.
-    heap_at(module_idx).map_or((0, 0), |h| unsafe { (*h).footprint() })
 }
 
 /// Across every module: `(heaps, committed bytes, cap bytes, grow denials)`.
@@ -1311,12 +1279,6 @@ pub fn heap_stats(module_idx: usize) -> HeapStats {
     heap_at(module_idx).map_or(HeapStats::default(), |h| unsafe { (*h).stats() })
 }
 
-/// Check if a module has an active heap.
-pub fn has_heap(module_idx: usize) -> bool {
-    // SAFETY: per-module heap; read-only.
-    heap_at(module_idx).is_some_and(|h| unsafe { (*h).is_active() })
-}
-
 /// Opt the module's heap into zero-on-free. Must be called before
 /// any allocation. When `true`, every `heap_free` memsets the chunk's
 /// data region to 0 before re-linking it into the free list, closing
@@ -1327,12 +1289,6 @@ pub fn set_zero_on_free(module_idx: usize, enabled: bool) {
         // SAFETY: per-module heap; configured during instantiation.
         unsafe { (*h).zero_on_free = enabled };
     }
-}
-
-/// Query whether the module's heap zeroes on free.
-pub fn zero_on_free_enabled(module_idx: usize) -> bool {
-    // SAFETY: per-module heap; read-only.
-    heap_at(module_idx).is_some_and(|h| unsafe { (*h).zero_on_free })
 }
 
 /// Opt the module into kernel-managed fault on heap exhaustion.
@@ -1346,12 +1302,6 @@ pub fn set_fault_on_alloc_failure(module_idx: usize, enabled: bool) {
         // SAFETY: per-module heap; configured during instantiation.
         unsafe { (*h).fault_on_alloc_failure = enabled };
     }
-}
-
-/// Query whether the module's heap raises a fault on exhaustion.
-pub fn fault_on_alloc_failure_enabled(module_idx: usize) -> bool {
-    // SAFETY: per-module heap; read-only.
-    heap_at(module_idx).is_some_and(|h| unsafe { (*h).fault_on_alloc_failure })
 }
 
 /// Enable the trailing canary on this module's heap. Must be called

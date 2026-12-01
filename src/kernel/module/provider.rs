@@ -21,7 +21,7 @@
 //! (its own index, `inner`). A provider — kernel, platform or module — answers
 //! an op that mints (the registry's handle use `mints`, `scoped_mints`,
 //! `minted_mints`) with its own index, and the kernel wraps it in a route. A
-//! handle whose generation is not its slot's names nothing (`EBADF`).
+//! handle whose generation is not its slot's names nothing (`BAD_HANDLE`).
 //!
 //! A `handle = -1` op goes by its opcode's class byte to the contract's
 //! default provider: the top-most unkeyed module layer, else the platform's.
@@ -74,7 +74,7 @@ use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::mem::handles::{HandleTable, Slot};
 use crate::kernel::module::op_table;
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 /// Stable contract identifier. The vtable registry is indexed by this id;
 /// the same value appears in the opcode's high byte so class-byte routing
@@ -105,13 +105,12 @@ pub mod contract {
     pub const STORAGE_OBJECT: u16 = crate::abi::registry::storage_object::ID;
     pub const PLATFORM_NIC_RING: u16 = crate::abi::registry::platform_nic_ring::ID;
     pub const PLATFORM_DMA: u16 = crate::abi::registry::platform_dma::ID;
-    pub const PLATFORM_DMA_FD: u16 = crate::abi::registry::platform_dma_fd::ID;
+    pub const PLATFORM_DMA_HANDLE: u16 = crate::abi::registry::platform_dma_handle::ID;
     pub const PCIE_DEVICE: u16 = crate::abi::registry::pcie_device::ID;
     pub const STREAM_CLOCK: u16 = crate::abi::registry::stream_clock::ID;
     pub const TRUST: u16 = crate::abi::registry::trust::ID;
     pub const WORKLOAD: u16 = crate::abi::registry::workload::ID;
     pub const HOST_PROCESS: u16 = crate::abi::registry::host_process::ID;
-    pub const HOST_MOUNT: u16 = crate::abi::registry::host_mount::ID;
 
     // Short names the kernel-side dispatchers use.
     pub const GPIO: u16 = HAL_GPIO;
@@ -138,7 +137,7 @@ pub mod contract {
 pub type VTableCallFn = fn(handle: i32, op: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32;
 pub type VTableQueryFn = fn(handle: i32, key: u32, out: &mut [u8]) -> i32;
 /// Readiness of one of a contract's handles (`HANDLE_POLL`): the ready bits of
-/// `events`, or a negative errno. `inner` is the provider's own index; for a
+/// `events`, or a negative answer. `inner` is the provider's own index; for a
 /// native contract, the handle itself.
 pub type VTablePollFn = fn(inner: i32, events: u32) -> i32;
 
@@ -151,7 +150,7 @@ pub struct ProviderVTable {
     /// Opcode used by `provider_close` to release a handle. 0 = none.
     pub default_close_op: u32,
     /// `HANDLE_POLL` on the contract's handles; `None`: they do not poll
-    /// (`EINVAL`). A signalling handle polls its doorbell instead.
+    /// (`INVALID`). A signalling handle polls its doorbell instead.
     pub poll: Option<VTablePollFn>,
 }
 
@@ -204,7 +203,7 @@ pub fn is_native(contract: ContractId) -> bool {
     ) || contract == crate::abi::registry::lend::ID
 }
 
-/// The contract a handle names: `None` for a negative value (an errno, or
+/// The contract a handle names: `None` for a negative value (an answer, or
 /// `-1`) and for a contract field past [`MAX_CONTRACTS`].
 #[inline(always)]
 pub fn contract_of(h: i32) -> Option<ContractId> {
@@ -221,12 +220,7 @@ fn op_mints(op: u32, word: Option<u16>) -> bool {
         && class != contract::INTERNAL_DISPATCH_BUCKET
         && matches!(
             op_table::handle_use(word),
-            Some(
-                HandleUse::Mints
-                    | HandleUse::ScopedMints
-                    | HandleUse::MintedMints
-                    | HandleUse::AcceptedMints
-            )
+            Some(HandleUse::Mints | HandleUse::ScopedMints | HandleUse::MintedMints)
         )
 }
 
@@ -268,7 +262,7 @@ fn route_owner_check(r: &Route, h: i32, syscall: &str) -> bool {
 /// Open a handle on the named contract. The caller chooses the
 /// open-style opcode (e.g. `gpio::CLAIM`, `spi::OPEN`, `timer::CREATE`) —
 /// `arg` is the operation's record, which the kernel holds its own copy of for
-/// the call. Returns a handle (>= 0) on success, negative errno on failure.
+/// the call. Returns a handle (>= 0) on success, negative answer on failure.
 ///
 /// `kernel::BIND` is answered here: it opens a handle bound to one provider
 /// of `contract` (see [`bind`]).
@@ -276,11 +270,11 @@ pub fn provider_open(contract: ContractId, open_op: u32, config: &[u8]) -> i32 {
     // interrupt-mode modules must not touch the provider table.
     // Bridge channels are the only legal conduit between execution modes.
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_open") {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     // Admission gate: opening a provider handle admits new work, which is
-    // refused for a Draining owner. Handles it already holds keep working (`authorize_use`
-    // semantics) so in-flight work can run dry, and an owner being added
+    // refused for a Draining owner. Handles it already holds keep working (their
+    // use is state-blind) so in-flight work can run dry, and an owner being added
     // opens for its modules' `module_new` (`authorize_own_admit`).
     // Node-owned modules are unaffected.
     let owner = crate::kernel::exec::scheduler::caller_owner();
@@ -290,19 +284,19 @@ pub fn provider_open(contract: ContractId, open_op: u32, config: &[u8]) -> i32 {
             "[provider] open refused: owner slot {} draining/revoked",
             owner.slot
         );
-        return errno::EACCES;
+        return answer::DENIED;
     }
     if open_op == crate::abi::registry::kernel::BIND {
         return bind(contract, config);
     }
     if ((open_op >> 8) & 0xFF) as ContractId != contract {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // The provider writes into an open's record as into any other: it is
     // the kernel's copy, so a caller's read-only config stays untouched.
     let mut copy = [0u8; crate::abi::registry::gate::ARG_MAX];
     let Some(arg) = copy.get_mut(..config.len()) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     arg.copy_from_slice(config);
     call_by_class(-1, open_op, op_table::word(open_op), arg, UserSpan::empty())
@@ -317,10 +311,7 @@ pub fn provider_open(contract: ContractId, open_op: u32, config: &[u8]) -> i32 {
 ///      inner index.
 ///   1. A native contract's op goes to its vtable with the handle as is.
 ///   2. A handle: its route's provider, with the provider's own index.
-///   3. A handle of a contract the op's contract accepts (`accepts` in the
-///      registry): resolved as that contract's, then delivered to the op's
-///      contract's provider when one provider serves both.
-///   4. `handle == -1`: the contract's default provider.
+///   3. `handle == -1`: the contract's default provider.
 pub fn provider_call(handle: i32, op: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     // Defense in depth: interrupt-mode (`timer`/`irq`) modules must not reach
     // `provider_call` — the contract is "bridge-only I/O, no syscalls".
@@ -330,7 +321,7 @@ pub fn provider_call(handle: i32, op: u32, arg: &mut [u8], data: UserSpan<'_>) -
     if !crate::abi::internal::bridge::is_isr_safe(op)
         && crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_call")
     {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     route_call(handle, op, op_table::word(op), arg, data)
 }
@@ -350,13 +341,9 @@ pub fn route_call(
     // The doorbell a provider is handed is the kernel's to hand: a module
     // naming one would bind its own provider to another module's wake.
     if op == crate::abi::kernel_abi::doorbell::BIND_DOORBELL {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     let rule = op_table::handle_use(word);
-    if handle < 0 && matches!(rule, Some(HandleUse::Accepted | HandleUse::AcceptedMints)) {
-        // The op acts on what the handle names: there is no default.
-        return EBADF;
-    }
     if handle >= 0 && rule != Some(HandleUse::Value) {
         return call_by_handle(handle, op, word, arg, data);
     }
@@ -377,7 +364,7 @@ pub fn route_call(
 fn call_by_handle(h: i32, op: u32, word: Option<u16>, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
     let class = ((op >> 8) & 0xFF) as ContractId;
     let Some(c) = contract_of(h) else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     if crate::abi::registry::op_routes_to_kernel(op) {
         // The kernel's own ops and the native contracts' resolve the handle
@@ -392,34 +379,21 @@ fn call_by_handle(h: i32, op: u32, word: Option<u16>, arg: &mut [u8], data: User
             return call_by_class(h, op, word, arg, data);
         }
         if c != class {
-            return EBADF;
+            return BAD_HANDLE;
         }
         let (idx, generation, r) = match route_of(h) {
             Ok(v) => v,
             Err(e) => return e,
         };
         if !route_owner_ok(&r, h, "provider_call") {
-            return errno::EACCES;
+            return answer::DENIED;
         }
         return call_route(idx, generation, r, op, word, arg, data);
     }
     if is_native(class) {
         return match vtable_for(class) {
             Some(vt) => (vt.call)(h, op, arg, data),
-            None => errno::ENOSYS,
-        };
-    }
-    // An op that takes another contract's handle (`accepts`) takes that
-    // and nothing else; every other op takes its own contract's.
-    let accepted = matches!(
-        op_table::handle_use(word),
-        Some(HandleUse::Accepted | HandleUse::AcceptedMints)
-    );
-    if accepted {
-        return if c != class && crate::abi::registry::handle_accepted(class, c) {
-            call_accepted(h, class, op, word, arg, data)
-        } else {
-            EBADF
+            None => answer::UNKNOWN_OP,
         };
     }
     // A handle names one contract: an op of another through it names
@@ -433,7 +407,7 @@ fn call_by_handle(h: i32, op: u32, word: Option<u16>, arg: &mut [u8], data: User
         Err(e) => return e,
     };
     if !route_owner_ok(&r, h, "provider_call") {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     call_route(idx, generation, r, op, word, arg, data)
 }
@@ -444,50 +418,7 @@ fn call_by_handle(h: i32, op: u32, word: Option<u16>, arg: &mut [u8], data: User
 #[inline(never)]
 fn foreign_handle_op(op: u32, c: ContractId) -> i32 {
     crate::warn!("[provider] op {op:#06x} through a handle of contract {c:#06x}; refusing");
-    EBADF
-}
-
-/// An op of contract `class` through `h`, a handle of a contract `class`
-/// accepts: the handle resolves as its own contract's, for its owner, and
-/// the op reaches `class`'s provider with what that provider calls the
-/// handle — so only a provider serving both contracts is reached. A handle
-/// the op mints is `class`'s.
-fn call_accepted(
-    h: i32,
-    class: ContractId,
-    op: u32,
-    word: Option<u16>,
-    arg: &mut [u8],
-    data: UserSpan<'_>,
-) -> i32 {
-    let (_, _, r) = match route_of(h) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    if !route_owner_ok(&r, h, "provider_call") {
-        return errno::EACCES;
-    }
-    if r.bound || r.class_routed || default_target(class) != Some(r.target()) {
-        return EBADF;
-    }
-    let target = r.target();
-    let rc = call_target(class, target, r.inner, op, arg, data);
-    if rc >= 0 && op_mints(op, word) {
-        let selector = match target {
-            Target::Platform => PLATFORM_SELECTOR,
-            Target::Module(_) => 0,
-        };
-        return mint(Mint {
-            contract: class,
-            selector,
-            target,
-            inner: rc,
-            bound: false,
-            class_routed: false,
-            signals: op_signals(word),
-        });
-    }
-    rc
+    BAD_HANDLE
 }
 
 /// An op by its opcode's class: `handle` is `-1`, a value the op takes in
@@ -525,7 +456,7 @@ fn call_by_class(
     // An edge contract is reached through a bound handle alone: a
     // `handle == -1` op has no edge to travel.
     if crate::abi::registry::contract_is_edge(class) {
-        return EBADF;
+        return BAD_HANDLE;
     }
     let Some(target) = default_target(class) else {
         return dispatch(class, handle, op, arg, data);
@@ -552,10 +483,10 @@ fn call_by_class(
 /// Query handle state by key into `out`.
 pub fn provider_query(handle: i32, key: u32, out: &mut [u8]) -> i32 {
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_query") {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     let Some(c) = contract_of(handle) else {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     };
     let (vt_contract, inner) = if is_native(c) {
         (c, handle)
@@ -563,42 +494,42 @@ pub fn provider_query(handle: i32, key: u32, out: &mut [u8]) -> i32 {
         match route_of(handle) {
             Ok((_, _, r)) => {
                 if !route_owner_ok(&r, handle, "provider_query") {
-                    return errno::EACCES;
+                    return answer::DENIED;
                 }
                 (r.contract, r.inner)
             }
-            Err(_) => return errno::ENOSYS,
+            Err(_) => return answer::UNKNOWN_OP,
         }
     };
     match vtable_for(vt_contract).and_then(|v| v.query) {
         Some(f) => f(inner, key, out),
-        None => errno::ENOSYS,
+        None => answer::UNKNOWN_OP,
     }
 }
 
-/// `HANDLE_POLL`: the ready bits of `events` on `h`, or a negative errno.
+/// `HANDLE_POLL`: the ready bits of `events` on `h`, or a negative answer.
 /// A native handle polls through its contract's vtable; a routed one polls
 /// its doorbell when it signals (taking the ring, so it reads ready once per
 /// ring), else its contract's vtable with the provider's own index.
 pub fn poll(h: i32, events: u32) -> i32 {
     if h < 0 {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let Some(c) = contract_of(h) else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     if is_native(c) {
         return match vtable_for(c).and_then(|v| v.poll) {
             Some(f) => f(h, events),
-            None => errno::EINVAL,
+            None => answer::INVALID,
         };
     }
     let (_, _, r) = match route_of(h) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    if !route_owner_ok(&r, h, "handle_poll") {
-        return errno::EACCES;
+    if !route_owner_ok(&r, h, "handle_poll_route") {
+        return answer::DENIED;
     }
     if r.event >= 0 {
         let rang = events & crate::abi::kernel_abi::poll::IN != 0
@@ -611,7 +542,7 @@ pub fn poll(h: i32, events: u32) -> i32 {
     }
     match vtable_for(r.contract).and_then(|v| v.poll) {
         Some(f) => f(r.inner, events),
-        None => errno::EINVAL,
+        None => answer::INVALID,
     }
 }
 
@@ -625,10 +556,10 @@ pub fn poll(h: i32, events: u32) -> i32 {
 /// through for the caller to see, never as a reason to keep the handle.
 pub fn provider_close(handle: i32) -> i32 {
     if crate::kernel::exec::scheduler::deny_interrupt_mode_syscall("provider_close") {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     let Some(c) = contract_of(handle) else {
-        return EBADF;
+        return BAD_HANDLE;
     };
     if is_native(c) {
         return match vtable_for(c) {
@@ -636,7 +567,7 @@ pub fn provider_close(handle: i32) -> i32 {
                 (vt.call)(handle, vt.default_close_op, &mut [], UserSpan::empty())
             }
             Some(_) => 0,
-            None => errno::ENOSYS,
+            None => answer::UNKNOWN_OP,
         };
     }
     let (idx, generation, r) = match route_of(handle) {
@@ -644,7 +575,7 @@ pub fn provider_close(handle: i32) -> i32 {
         Err(e) => return e,
     };
     if !route_owner_ok(&r, handle, "provider_close") {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     close_route(idx, generation, &r)
 }
@@ -656,24 +587,6 @@ pub fn reset_handle_tracking() {
     // SAFETY: called from scheduler::reset between graph rebuilds; no
     // module observes ROUTES at this point.
     unsafe { (*core::ptr::addr_of_mut!(ROUTES)).clear() };
-}
-
-/// Snapshot of the route table, for diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HandleTrackingStats {
-    /// Routes live now.
-    pub in_use: usize,
-    /// Routes the table holds (the `handles` pool's ceiling).
-    pub capacity: usize,
-}
-
-/// Return the route table's usage.
-pub fn handle_tracking_stats() -> HandleTrackingStats {
-    let routes = routes();
-    HandleTrackingStats {
-        in_use: routes.in_use(),
-        capacity: routes.capacity(),
-    }
 }
 
 /// Function signature for a kernel-internal contract provider: the vtable
@@ -836,7 +749,7 @@ pub fn register(contract: ContractId, dispatch: ProviderDispatch) {
 }
 
 /// Register a kernel-internal provider that serves callers acting with the
-/// node's authority alone: every other caller is answered `EACCES`, by
+/// node's authority alone: every other caller is answered `DENIED`, by
 /// class byte or a `platform` bind alike. The host
 /// filesystem is one: a workload reaches node storage only through a
 /// workload-scoped layer that roots it.
@@ -863,7 +776,7 @@ pub fn observe_owner_release(contract: ContractId) {
 }
 
 /// Call the kernel provider `handler` of `entry` for the calling module:
-/// `EACCES` when it is node-only and the caller acts with an authority of
+/// `DENIED` when it is node-only and the caller acts with an authority of
 /// its own.
 #[inline(always)]
 fn call_kernel(
@@ -875,7 +788,7 @@ fn call_kernel(
     data: UserSpan<'_>,
 ) -> i32 {
     if node_only && !crate::kernel::exec::scheduler::caller_authority().is_node() {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     handler(handle, opcode, arg, data)
 }
@@ -979,7 +892,7 @@ fn register_edge_server(
         .find(|e| e.module_idx == module_idx)
     {
         if e.contracts & bit != 0 {
-            return errno::EBUSY;
+            return answer::BUSY;
         }
         e.contracts |= bit;
         return 0;
@@ -1000,7 +913,7 @@ fn register_edge_server(
                 "[provider] module {module_idx}: {MAX_EDGE_SERVERS} modules already serve edge \
                  contracts (the per-target `MAX_EDGE_SERVERS`)"
             );
-            errno::EBUSY
+            answer::BUSY
         }
     }
 }
@@ -1033,10 +946,10 @@ fn release_edge_server(module_idx: ModuleId) {
 ///
 /// Pushes the module onto the top of the chain, or for an edge contract
 /// records it as that contract's server on its edges. Returns 0 on success;
-/// EINVAL if `contract` is out of range or the dispatch pointer is outside
-/// the module's code region; EACCES if `contract` is not module-providable,
+/// INVALID if `contract` is out of range or the dispatch pointer is outside
+/// the module's code region; DENIED if `contract` is not module-providable,
 /// `selector` is the reserved `platform` name, or a module the node does not
-/// own registers a workload-scoped layer; EBUSY if the module already holds a
+/// own registers a workload-scoped layer; BUSY if the module already holds a
 /// layer of this contract, the selector is already taken, or the chain is
 /// full.
 pub fn register_module_provider(
@@ -1049,16 +962,16 @@ pub fn register_module_provider(
 ) -> i32 {
     let idx = contract as usize;
     if idx >= MAX_PROVIDERS {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if !is_module_providable(contract) {
         crate::error!(
             "[provider] module {module_idx} tried to register for non-providable contract 0x{contract:04x}",
         );
-        return errno::EACCES;
+        return answer::DENIED;
     }
     if !dispatch_in_code(module_idx, dispatch) {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let owner = crate::kernel::exec::scheduler::module_owner(module_idx as usize);
     // A workload layer serves every workload with what the node holds: only
@@ -1069,7 +982,7 @@ pub fn register_module_provider(
             "[provider] module {module_idx} registers a workload-scoped layer for contract \
              0x{contract:04x}, which no workload layer serves"
         );
-        return errno::EACCES;
+        return answer::DENIED;
     }
     if scope == LayerScope::Workloads && !owner.is_node() {
         crate::error!(
@@ -1077,7 +990,7 @@ pub fn register_module_provider(
              for contract 0x{contract:04x}; only a node-owned module serves workloads",
             owner.slot
         );
-        return errno::EACCES;
+        return answer::DENIED;
     }
     // An edge contract is served per edge, addressed by module: it has no
     // chain, no default and no selector.
@@ -1092,7 +1005,7 @@ pub fn register_module_provider(
             "[provider] module {module_idx} registers the reserved selector `platform` for \
              contract 0x{contract:04x}; that name reaches the platform's own provider"
         );
-        return errno::EACCES;
+        return answer::DENIED;
     }
 
     // SAFETY: `idx < MAX_PROVIDERS` (bounds-checked above); registration
@@ -1104,7 +1017,7 @@ pub fn register_module_provider(
         for i in 0..entry.depth as usize {
             if let Some(ref layer) = entry.chain[i] {
                 if layer.module_idx == module_idx {
-                    return errno::EBUSY;
+                    return answer::BUSY;
                 }
             }
         }
@@ -1114,7 +1027,7 @@ pub fn register_module_provider(
             crate::error!(
                 "[provider] module {module_idx}: contract 0x{contract:04x} already has {MAX_CHAIN_DEPTH} layers (the per-target `MAX_CHAIN_DEPTH`); one is the default provider and the rest are instance-keyed backends, so this graph names more volumes than this target can register"
             );
-            return errno::EBUSY;
+            return answer::BUSY;
         }
 
         // Reject a duplicate selector, keyed or not — either shadows silently.
@@ -1145,7 +1058,7 @@ pub fn register_module_provider(
                         "[provider] module {module_idx} registers {which} (0x{selector:08x}) for contract 0x{contract:04x}; it would shadow module {} — give each backend a distinct `volume:`",
                         layer.module_idx
                     );
-                    return errno::EBUSY;
+                    return answer::BUSY;
                 }
             }
         }
@@ -1178,7 +1091,7 @@ pub fn register_module_provider(
 /// are gone, their state arena is reset and reused, and the rebuild never
 /// runs their finish path. A layer left in place would stay the default
 /// provider — old code called against reused state — and the new instance
-/// landing in the same slot would be refused `EBUSY` when it registers.
+/// landing in the same slot would be refused `BUSY` when it registers.
 /// Routed handles minted through those layers are dropped by
 /// `reset_handle_tracking`, which the rebuild runs first.
 pub fn reset_module_layers() {
@@ -1277,14 +1190,14 @@ static mut OWNER_RELEASE_OBSERVERS: crate::kernel::workload::bitmask::ModuleMask
 pub fn register_owner_release_observer(module_idx: ModuleId) -> i32 {
     let idx = module_idx as usize;
     if idx >= crate::kernel::exec::scheduler::module_slots() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if !module_has_provider_layer(module_idx) {
         crate::warn!(
             "[provider] module {module_idx} observes owner release but \
              provides no contract; nothing to notify"
         );
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: scheduler-thread-only, same access class as the provider table.
     unsafe {
@@ -1333,14 +1246,14 @@ static mut POOL_SAMPLERS: crate::kernel::workload::bitmask::ModuleMask =
 pub fn register_pool_sampler(module_idx: ModuleId) -> i32 {
     let idx = module_idx as usize;
     if idx >= crate::kernel::exec::scheduler::module_slots() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if !module_has_provider_layer(module_idx) {
         crate::warn!(
             "[provider] module {module_idx} samples a pool but provides no \
              contract; nothing to ask"
         );
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: scheduler-thread-only, same access class as the provider table.
     unsafe {
@@ -1423,7 +1336,7 @@ unsafe extern "C" fn noop_dispatch(
     _data: *mut u8,
     _data_len: usize,
 ) -> i32 {
-    errno::ENOSYS
+    answer::UNKNOWN_OP
 }
 
 /// Ask every node-owned module serving `pool` that asked to be sampled how
@@ -1490,7 +1403,7 @@ pub(crate) fn encode_owner_record(owner: crate::kernel::workload::owner::OwnerHa
 /// Called from `free_owner` before it touches anything, and from the
 /// admission-rollback path. Each observer is notified once even when it
 /// provides several contracts. Return values are ignored: a provider with
-/// nothing to release answers `-ENOSYS`, which is not an error here.
+/// nothing to release answers `-UNKNOWN_OP`, which is not an error here.
 ///
 /// The handler runs inline on the scheduler thread inside teardown, in a
 /// provider frame, so `caller_module_index` reports whoever is tearing down
@@ -1498,6 +1411,7 @@ pub(crate) fn encode_owner_record(owner: crate::kernel::workload::owner::OwnerHa
 pub fn notify_owner_released(owner: crate::kernel::workload::owner::OwnerHandle) {
     notify_module_observers(owner);
     notify_kernel_observers(owner);
+    crate::kernel::workload::admission::owner_released(owner);
 }
 
 /// The `OWNER_RELEASED` record for `owner`: its handle as `CALLER_OWNER`
@@ -1657,7 +1571,7 @@ pub(crate) fn in_provider_frame<R>(module_idx: usize, f: impl FnOnce() -> R) -> 
 /// Dispatch an operation to the registered provider for `contract`.
 ///
 /// The top-most unkeyed module layer takes priority; the kernel provider
-/// answers when none is registered. Returns ENOSYS if no provider is
+/// answers when none is registered. Returns UNKNOWN_OP if no provider is
 /// registered for this contract.
 #[cfg_attr(feature = "rp", link_section = ".data.ram_func.dispatch")]
 pub fn dispatch(
@@ -1669,7 +1583,7 @@ pub fn dispatch(
 ) -> i32 {
     let idx = contract as usize;
     if idx >= MAX_PROVIDERS {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     // Dispatch to the default (unkeyed) module provider if one is
     // registered: the top-most selector-0 layer — identical to
@@ -1687,13 +1601,11 @@ pub fn dispatch(
         }
     };
     match target {
-        Ok((midx, f, state)) => in_provider_frame(midx as usize, || {
-            call_module(f, state, handle, opcode, arg, data)
-        }),
+        Ok((midx, f, state)) => call_module_admitting(midx, f, state, handle, opcode, arg, data),
         Err((depth, None, _)) if depth > 0 => no_router(contract, opcode, depth),
         Err((_, Some(handler), node_only)) => {
             let rc = call_kernel(handler, node_only, handle, opcode, arg, data);
-            if rc == errno::ENOSYS {
+            if rc == answer::UNKNOWN_OP {
                 kernel_handler_nosys(contract, opcode);
             }
             rc
@@ -1711,14 +1623,14 @@ fn no_router(contract: ContractId, opcode: u32, depth: u8) -> i32 {
     crate::error!(
         "[provider] contract 0x{contract:04x} op 0x{opcode:04x}: {depth} instance-keyed provider(s) registered but no default (unkeyed) one — a `handle == -1` op has no router. Add a policy module (e.g. `mount`) that registers unkeyed and routes to the keyed backends.",
     );
-    errno::ENOSYS
+    answer::UNKNOWN_OP
 }
 
 #[cold]
 #[inline(never)]
 fn kernel_handler_nosys(contract: ContractId, opcode: u32) {
     crate::debug!(
-        "[provider] contract 0x{contract:04x} op 0x{opcode:04x}: kernel handler returned ENOSYS"
+        "[provider] contract 0x{contract:04x} op 0x{opcode:04x}: kernel handler returned UNKNOWN_OP"
     );
 }
 
@@ -1726,7 +1638,7 @@ fn kernel_handler_nosys(contract: ContractId, opcode: u32) {
 #[inline(never)]
 fn no_provider(contract: ContractId, opcode: u32) -> i32 {
     crate::warn!("[provider] contract 0x{contract:04x} op 0x{opcode:04x}: no provider");
-    errno::ENOSYS
+    answer::UNKNOWN_OP
 }
 
 /// Index of the layer that serves the class-byte (`handle == -1`) dispatch
@@ -1738,7 +1650,7 @@ fn no_provider(contract: ContractId, opcode: u32) -> i32 {
 /// this keying exists to remove: a consumer calling `provider_call(-1, …)`
 /// against a multi-volume graph with no `mount` would silently reach an
 /// arbitrary volume. Returning `None` sends it to the kernel provider, or to
-/// `ENOSYS` — a caller that reaches an unrouted class-byte op here has a
+/// `UNKNOWN_OP` — a caller that reaches an unrouted class-byte op here has a
 /// wiring bug, and the diagnostic is worth more than reaching a volume that
 /// is right only by luck.
 #[inline(always)]
@@ -1834,53 +1746,53 @@ pub fn default_module_provider(contract: usize) -> Option<usize> {
 ///
 /// Every op on the bound handle reaches that provider; a handle such an op
 /// mints comes back routed to the same one. Returns the bound handle, or
-/// `EINVAL` (a malformed bind), `ENODEV` (nothing carries the name, or no
-/// module is at the other end of the port), `ENOSYS` (the provider there
+/// `INVALID` (a malformed bind), `NO_DEVICE` (nothing carries the name, or no
+/// module is at the other end of the port), `UNKNOWN_OP` (the provider there
 /// does not serve `contract`).
 pub fn bind(contract: ContractId, arg: &[u8]) -> i32 {
     use crate::abi::kernel_abi::bind as b;
     // Only a contract a module may serve has providers to choose between.
     if contract as usize >= MAX_PROVIDERS || !is_module_providable(contract) {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     match arg.first() {
         Some(&b::NAME) => {
             let Some(&len) = arg.get(1) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let len = usize::from(len);
             let Some(name) = arg.get(2..2 + len) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if name.is_empty() || name.len() > b::NAME_MAX || arg.len() != 2 + len {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             if crate::abi::registry::contract_is_edge(contract) {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             // Never 0: `hash` nudges a zero result to 1 precisely so a real
             // name can never alias the "unkeyed default" sentinel.
             let selector = crate::abi::kernel_abi::provider_selector::hash(name);
             match target_of(contract, selector) {
                 Some(target) => mint_binding(contract, selector, target, -1),
-                None => errno::ENODEV,
+                None => answer::NO_DEVICE,
             }
         }
         Some(&b::PORT) => {
             let (Some(&port_type), Some(&index), 3) = (arg.get(1), arg.get(2), arg.len()) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if !crate::abi::registry::contract_is_edge(contract) {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let me = crate::kernel::exec::scheduler::current_module_index();
             let Some((peer, peer_type, peer_index)) =
                 crate::kernel::exec::scheduler::edge_peer(me, port_type, index)
             else {
-                return errno::ENODEV;
+                return answer::NO_DEVICE;
             };
             if edge_server(peer as ModuleId, contract).is_none() {
-                return errno::ENOSYS;
+                return answer::UNKNOWN_OP;
             }
             mint_binding(
                 contract,
@@ -1889,7 +1801,7 @@ pub fn bind(contract: ContractId, arg: &[u8]) -> i32 {
                 b::port_ref(peer_type, peer_index),
             )
         }
-        _ => errno::EINVAL,
+        _ => answer::INVALID,
     }
 }
 
@@ -1918,9 +1830,9 @@ pub fn session_server(handle: i32) -> Option<(ModuleId, i32)> {
 // provider with its own index. A bound handle (`BIND`) is a route that names a
 // provider and no resource of it.
 
-/// `EBADF`: a handle this call cannot use — of another contract, closed, or
+/// `BAD_HANDLE`: a handle this call cannot use — of another contract, closed, or
 /// never minted.
-const EBADF: i32 = errno::EBADF;
+const BAD_HANDLE: i32 = answer::BAD_HANDLE;
 
 /// Selector name reserved for the platform's own provider of a contract. A
 /// module may not register it (refused in `register_module_provider`, and by
@@ -2037,15 +1949,15 @@ pub fn platform_handle_slots() -> usize {
     unsafe { *core::ptr::addr_of!(PLATFORM_HANDLE_SLOTS) }.map_or(0, |f| f())
 }
 
-/// The live route `h` names: `(index, generation, route)`, or `EBADF`.
+/// The live route `h` names: `(index, generation, route)`, or `BAD_HANDLE`.
 #[inline(always)]
 fn route_of(h: i32) -> Result<(u32, u16, Route), i32> {
     let Some((c, generation, idx)) = handle::decode(h) else {
-        return Err(EBADF);
+        return Err(BAD_HANDLE);
     };
     match routes().get(idx, generation) {
         Some(r) if r.contract == c => Ok((idx, generation, *r)),
-        _ => Err(EBADF),
+        _ => Err(BAD_HANDLE),
     }
 }
 
@@ -2087,7 +1999,7 @@ fn default_target(contract: ContractId) -> Option<Target> {
     }
 }
 
-/// Deliver one op to `target`. `ENODEV` when the target has gone.
+/// Deliver one op to `target`. `NO_DEVICE` when the target has gone.
 #[cfg_attr(feature = "rp", link_section = ".data.ram_func.call_target")]
 fn call_target(
     contract: ContractId,
@@ -2106,7 +2018,7 @@ fn call_target(
             };
             return match k {
                 Some(handler) => call_kernel(handler, node_only, handle, opcode, arg, data),
-                None => errno::ENODEV,
+                None => answer::NO_DEVICE,
             };
         }
         Target::Module(midx) if crate::abi::registry::contract_is_edge(contract) => {
@@ -2124,11 +2036,38 @@ fn call_target(
         }
     };
     match found {
-        Some((midx, f, state)) => in_provider_frame(midx as usize, || {
-            call_module(f, state, handle, opcode, arg, data)
-        }),
-        None => errno::ENODEV,
+        Some((midx, f, state)) => call_module_admitting(midx, f, state, handle, opcode, arg, data),
+        None => answer::NO_DEVICE,
     }
+}
+
+/// Call module provider `midx` in its provider frame. An op that admits an
+/// owner (`op_word::ADMITS_OWNER`) is admitted by the kernel first
+/// (`workload::admission`), its owner named to the provider for the call.
+fn call_module_admitting(
+    midx: ModuleId,
+    f: ModuleProviderDispatchFn,
+    state: *mut u8,
+    handle: i32,
+    opcode: u32,
+    arg: &mut [u8],
+    data: UserSpan<'_>,
+) -> i32 {
+    if !crate::abi::registry::op_admits_owner(opcode) {
+        return in_provider_frame(midx as usize, || {
+            call_module(f, state, handle, opcode, arg, data)
+        });
+    }
+    // The identity the record begins with, copied before the provider may
+    // answer over it.
+    let mut identity = [0u8; 16];
+    let n = arg.len().min(16);
+    identity[..n].copy_from_slice(&arg[..n]);
+    crate::kernel::workload::admission::deliver(&identity[..n], midx as usize, || {
+        in_provider_frame(midx as usize, || {
+            call_module(f, state, handle, opcode, arg, data)
+        })
+    })
 }
 
 /// Deliver `op` to route `r`'s provider with `handle` (its inner index, or
@@ -2156,7 +2095,7 @@ struct Mint {
 /// Wrap a provider's index in a route and return the handle naming it. A
 /// signalling handle gets a doorbell, handed to its provider
 /// (`BIND_DOORBELL`). On any refusal the index is closed at its provider and
-/// the error returned: `ENOSPC` when the route table (the `handles` pool) or,
+/// the error returned: `NO_SPACE` when the route table (the `handles` pool) or,
 /// for a doorbell, the event pool is spent.
 fn mint(m: Mint) -> i32 {
     use crate::abi::contracts::resource::POOL_HANDLES;
@@ -2202,7 +2141,7 @@ fn mint(m: Mint) -> i32 {
         if !m.bound {
             close_inner(&route);
         }
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     };
     if route.event >= 0 {
         let mut arg =
@@ -2312,6 +2251,31 @@ pub fn retire_routes_naming(contract: ContractId, inner: i32) {
                     && !r.bound
                     && r.inner == inner
             })
+            .map(|(idx, generation, _)| (idx, generation));
+        let Some((idx, generation)) = next else {
+            break;
+        };
+        retire_route(idx, generation);
+        i = idx as usize + 1;
+    }
+}
+
+/// Retire every handle `module_idx` minted as a provider, keeping its
+/// registrations and the handles bound to them: for a provider whose
+/// instance starts afresh (a host provider whose process ended and was
+/// started again), every index it handed out named state of the instance
+/// that ended, and none may name what the new instance hands that index
+/// to. A handle through such a route answers `BAD_HANDLE`; a handle bound to
+/// the provider by name stays, and reaches the new instance.
+pub fn retire_served_routes(module_idx: ModuleId) {
+    if module_idx == ROUTE_PLATFORM {
+        return;
+    }
+    let mut i = 0usize;
+    loop {
+        let next = routes()
+            .live()
+            .find(|(idx, _, r)| *idx as usize >= i && r.module_idx == module_idx && !r.bound)
             .map(|(idx, generation, _)| (idx, generation));
         let Some((idx, generation)) = next else {
             break;

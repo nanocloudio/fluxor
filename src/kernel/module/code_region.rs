@@ -11,7 +11,7 @@
 //! maintenance on bare metal, an RW → RX `mprotect` on a hosted kernel)
 //! before anything in it runs. Where the code region's ceiling is 0 (RP,
 //! whose updates are its flash graph slots, and wasm) every stage is refused
-//! with `ENOSYS`.
+//! with `UNKNOWN_OP`.
 //!
 //! **Packs.** A workload CREATE'd from `SOURCE_FMOD_PACK` carries its own
 //! modules — a module table (FXMT) of `.fmod`s the node's firmware image does
@@ -48,7 +48,7 @@ use crate::kernel::mem::arena::{Owner, CODE};
 use crate::kernel::mem::table::Table;
 use crate::kernel::mem::zone::CODE_GRAIN;
 use crate::kernel::module::loader::{self, ModuleLoader};
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::sys::hal;
 
 /// Update images the code region holds at once where the kernel takes them
@@ -60,7 +60,7 @@ pub const UPDATE_IMAGES: usize = if cfg!(fluxor_update_images) { 2 } else { 0 };
 
 /// The largest update image: the loader's bound on a module table
 /// (`MAX_MODULES_BLOB_SIZE`), header and config included. A stream whose
-/// header states more is refused `ENOSPC`.
+/// header states more is refused `NO_SPACE`.
 pub const IMAGE_BYTES: usize = loader::MAX_MODULES_BLOB_SIZE;
 
 /// Whether this kernel has a code region to stage code into.
@@ -92,18 +92,18 @@ impl Region {
         unsafe { core::slice::from_raw_parts_mut(self.base as *mut u8, self.len) }
     }
 
-    /// A fresh region of at least `bytes`, writable and zeroed. `ENOSYS`
+    /// A fresh region of at least `bytes`, writable and zeroed. `UNKNOWN_OP`
     /// where there is no code region or it cannot be made writable,
-    /// `ENOSPC` when it holds no such region.
+    /// `NO_SPACE` when it holds no such region.
     fn take(bytes: usize) -> Result<Region, i32> {
         if !available() {
-            return Err(errno::ENOSYS);
+            return Err(answer::UNKNOWN_OP);
         }
         let Some(len) = crate::kernel::mem::arena::footprint(bytes, CODE_GRAIN) else {
-            return Err(errno::ENOSPC);
+            return Err(answer::NO_SPACE);
         };
         let Some(ptr) = CODE.alloc(bytes, CODE_GRAIN, Owner::Kernel) else {
-            return Err(errno::ENOSPC);
+            return Err(answer::NO_SPACE);
         };
         let r = Region {
             base: ptr as usize,
@@ -112,7 +112,7 @@ impl Region {
         if !hal::code_region_protect(r.bytes(), false) {
             // SAFETY: the allocation just made, referenced by nothing.
             unsafe { CODE.free(ptr, bytes) };
-            return Err(errno::ENOSYS);
+            return Err(answer::UNKNOWN_OP);
         }
         r.bytes().fill(0);
         Ok(r)
@@ -207,31 +207,31 @@ fn packs() -> &'static mut Packs {
 pub struct Staged(usize);
 
 /// Copy `pack` (an FXMT module table) into a fresh region and validate its
-/// table. Writable until [`seal`]. `ENOSYS` where there is no code region or
-/// the region cannot be made writable, `EINVAL` for an empty pack or a table
-/// the loader refuses, `ENOMEM` when no pack slot is free, `ENOSPC` when the
+/// table. Writable until [`seal`]. `UNKNOWN_OP` where there is no code region or
+/// the region cannot be made writable, `INVALID` for an empty pack or a table
+/// the loader refuses, `NO_MEMORY` when no pack slot is free, `NO_SPACE` when the
 /// code region holds no region that size.
 pub fn stage(pack: &[u8]) -> Result<Staged, i32> {
     if !available() {
-        return Err(errno::ENOSYS);
+        return Err(answer::UNKNOWN_OP);
     }
     if pack.is_empty() {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     let st = packs();
     let Some(id) = st.packs.iter().position(|p| p.region.is_none()) else {
-        return Err(errno::ENOMEM);
+        return Err(answer::NO_MEMORY);
     };
     let region = Region::take(pack.len())?;
     region.bytes()[..pack.len()].copy_from_slice(pack);
     let mut ldr = ModuleLoader::new();
     // SAFETY: the copy above lives in the region for as long as the pack does.
     if let Err(e) = unsafe { ldr.init_from_blob_with_len(region.base as *const u8, pack.len()) } {
-        // The CREATE answers only EINVAL; this names which part of the
+        // The CREATE answers only INVALID; this names which part of the
         // module table the loader refused.
         crate::warn!("[live] code pack refused: {e:?}");
         region.release();
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     st.loaders[id] = ldr;
     st.packs[id] = Pack {
@@ -337,7 +337,7 @@ pub fn reset() {
 
 /// `MODULE_DIGESTS`: `[count:u16][0:u16]` then `[name_hash:u32][sha256:32]`
 /// per module of the node's own image, hashed straight into `out`; the
-/// length written, or `ERANGE` when `out` cannot hold every record. Every
+/// length written, or `SHORT_BUFFER` when `out` cannot hold every record. Every
 /// module the image carries is listed, not only those its graph runs: each
 /// one is pinnable.
 pub fn node_digests(node: &ModuleLoader, out: &mut [u8]) -> i32 {
@@ -345,7 +345,7 @@ pub fn node_digests(node: &ModuleLoader, out: &mut [u8]) -> i32 {
     let count = node.module_count();
     let len = 4 + count * rec;
     let Some(out) = out.get_mut(..len) else {
-        return errno::ERANGE;
+        return answer::SHORT_BUFFER;
     };
     out[0..2].copy_from_slice(&(count as u16).to_le_bytes());
     out[2..4].copy_from_slice(&[0, 0]);
@@ -459,10 +459,10 @@ pub fn stage_write(offset: usize, data: &[u8]) -> i32 {
     }
     let staged = stream.1;
     let Some(end) = offset.checked_add(data.len()) else {
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     };
     if offset < staged {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let (mut offset, mut data) = (offset, data);
     if stream.0.is_none() {
@@ -477,11 +477,11 @@ pub fn stage_write(offset: usize, data: &[u8]) -> i32 {
             return 0;
         }
         let Ok(h) = crate::abi::wire::node_image::Header::decode(header, u64::MAX) else {
-            return errno::EINVAL;
+            return answer::INVALID;
         };
         let len = match usize::try_from(h.end()) {
             Ok(n) if n <= IMAGE_BYTES => n,
-            _ => return errno::ENOSPC,
+            _ => return answer::NO_SPACE,
         };
         let region = match Region::take(len) {
             Ok(r) => r,
@@ -492,7 +492,7 @@ pub fn stage_write(offset: usize, data: &[u8]) -> i32 {
     }
     let region = stream.0;
     if end > region.len {
-        return errno::ENOSPC;
+        return answer::NO_SPACE;
     }
     region.bytes()[offset..end].copy_from_slice(data);
     stream.1 = stream.1.max(end);
@@ -526,7 +526,7 @@ pub fn stage_ctrl(cmd: u8) -> i32 {
             let e = unsafe { LIVE_EPOCH };
             e.min(i32::MAX as u64) as i32
         }
-        _ => errno::EINVAL,
+        _ => answer::INVALID,
     }
 }
 
@@ -535,7 +535,7 @@ fn commit() -> i32 {
     // this thread wrote.
     let (region, staged) = unsafe { *core::ptr::addr_of!(STREAM) };
     if region.is_none() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let image = &region.bytes()[..staged];
     let own = crate::kernel::boot::node_image::own_abi_pin();
@@ -545,8 +545,8 @@ fn commit() -> i32 {
             use crate::kernel::boot::node_image::Refusal;
             crate::error!("[ota] commit: image refused: {}", why.reason());
             return match why {
-                Refusal::Pin | Refusal::Signature(_) => errno::EACCES,
-                Refusal::Malformed(_) | Refusal::Digest => errno::EINVAL,
+                Refusal::Pin | Refusal::Signature(_) => answer::DENIED,
+                Refusal::Malformed(_) | Refusal::Digest => answer::INVALID,
             };
         }
     };
@@ -556,12 +556,12 @@ fn commit() -> i32 {
     let live_epoch = unsafe { LIVE_EPOCH };
     if epoch <= live_epoch {
         crate::warn!("[ota] commit: epoch {epoch} <= live {live_epoch}; refused");
-        return errno::EBUSY;
+        return answer::BUSY;
     }
     // Make the region executable (cache maintenance / RX flip).
     if !hal::code_region_protect(region.bytes(), true) {
         crate::error!("[ota] commit: region protect failed");
-        return errno::ERROR;
+        return answer::FAILED;
     }
     // Re-point loader + config at the region — the exact population boot
     // performs — then fire the rebuild bridge. From here failure leaves the
@@ -579,7 +579,7 @@ fn commit() -> i32 {
     };
     if let Err(e) = populated {
         crate::error!("[ota] commit: populate failed: {e}");
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // The rebuild reloads STATIC_CONFIG, which populate just swapped to the
     // committed config.

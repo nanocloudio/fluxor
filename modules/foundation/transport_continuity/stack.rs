@@ -475,20 +475,6 @@ fn be32(b: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-fn le16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn le32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn le64(b: &[u8], at: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(a)
-}
-
 /// Parse an FXTC record into `h` (strict: every slot whole, nothing after).
 pub fn fxtc_decode(b: &[u8], h: &mut TcpHalf) -> Result<(), CkptError> {
     if b.len() < FXTC_FIXED {
@@ -519,36 +505,36 @@ pub fn fxtc_decode(b: &[u8], h: &mut TcpHalf) -> Result<(), CkptError> {
     h.state = b[5];
     h.local_ip = be32(b, 6);
     h.remote_ip = be32(b, 10);
-    h.local_port = le16(b, 14);
-    h.remote_port = le16(b, 16);
-    if le16(b, 18) != 0 {
+    h.local_port = le::read_u16(b, 14);
+    h.remote_port = le::read_u16(b, 16);
+    if le::read_u16(b, 18) != 0 {
         return Err(CkptError::Reserved);
     }
     h.prefix_len = b[20];
-    h.iss = le32(b, 22);
-    h.snd_una = le32(b, 26);
-    h.snd_nxt = le32(b, 30);
-    h.snd_wnd = le16(b, 34);
-    h.snd_wl1 = le32(b, 36);
-    h.snd_wl2 = le32(b, 40);
-    h.rcv_nxt = le32(b, 44);
-    h.rcv_wnd = le16(b, 48);
-    h.cwnd = le16(b, 50);
-    h.ssthresh = le16(b, 52);
+    h.iss = le::read_u32(b, 22);
+    h.snd_una = le::read_u32(b, 26);
+    h.snd_nxt = le::read_u32(b, 30);
+    h.snd_wnd = le::read_u16(b, 34);
+    h.snd_wl1 = le::read_u32(b, 36);
+    h.snd_wl2 = le::read_u32(b, 40);
+    h.rcv_nxt = le::read_u32(b, 44);
+    h.rcv_wnd = le::read_u16(b, 48);
+    h.cwnd = le::read_u16(b, 50);
+    h.ssthresh = le::read_u16(b, 52);
     h.dup_acks = b[54];
     h.in_recovery = b[55];
-    h.recover_seq = le32(b, 56);
-    h.srtt = le16(b, 60);
-    h.rttvar = le16(b, 62);
-    h.rto = le16(b, 64);
-    h.retx_rem = le16(b, 66);
-    h.tw_rem = le16(b, 68);
-    h.idle_rem = le16(b, 70);
-    h.cw_rem = le16(b, 72);
-    h.closing_rem = le16(b, 74);
-    h.idle_period = le16(b, 76);
-    h.delivered = le32(b, 78);
-    h.consumed = le32(b, 82);
+    h.recover_seq = le::read_u32(b, 56);
+    h.srtt = le::read_u16(b, 60);
+    h.rttvar = le::read_u16(b, 62);
+    h.rto = le::read_u16(b, 64);
+    h.retx_rem = le::read_u16(b, 66);
+    h.tw_rem = le::read_u16(b, 68);
+    h.idle_rem = le::read_u16(b, 70);
+    h.cw_rem = le::read_u16(b, 72);
+    h.closing_rem = le::read_u16(b, 74);
+    h.idle_period = le::read_u16(b, 76);
+    h.delivered = le::read_u32(b, 78);
+    h.consumed = le::read_u32(b, 82);
     // trace_id[16] span_id[8] sampled[1] are the old anchor's observability
     // and do not move.
     let n = usize::from(b[111]);
@@ -560,8 +546,8 @@ pub fn fxtc_decode(b: &[u8], h: &mut TcpHalf) -> Result<(), CkptError> {
         if p + 6 > b.len() {
             return Err(CkptError::Truncated);
         }
-        let seq = le32(b, p);
-        let len = usize::from(le16(b, p + 4));
+        let seq = le::read_u32(b, p);
+        let len = usize::from(le::read_u16(b, p + 4));
         p += 6;
         if len == 0 || len > TS_OOO_SEG || p + len > b.len() {
             return Err(CkptError::Bounds);
@@ -579,7 +565,7 @@ pub fn fxtc_decode(b: &[u8], h: &mut TcpHalf) -> Result<(), CkptError> {
     if p + FXTC_SEND_LEN > b.len() {
         return Err(CkptError::Truncated);
     }
-    if le32(b, p) != 0 {
+    if le::read_u32(b, p) != 0 {
         return Err(CkptError::Bounds);
     }
     p += FXTC_SEND_LEN;
@@ -864,7 +850,7 @@ pub fn ct_tls_decode(b: &[u8]) -> Result<TlsHalf, CkptError> {
         if at + 2 > dv.len() || n == h.deliv_count {
             return Err(RangeMissing);
         }
-        let l = usize::from(le16(dv, at));
+        let l = usize::from(le::read_u16(dv, at));
         if at + 2 + l > dv.len() {
             return Err(RangeMissing);
         }
@@ -1369,7 +1355,7 @@ pub fn tcs_compose(
     let mut at = 0usize;
     let mut n = 0usize;
     while at < dv.len() {
-        let l = usize::from(le16(dv, at));
+        let l = usize::from(le::read_u16(dv, at));
         if l > TS_DELIV_BYTES {
             return Err(TcsRefuse::Unsupported);
         }
@@ -1607,6 +1593,17 @@ pub enum TcsPort {
     Tls,
     Key,
     Auth,
+}
+
+/// One layer's continuity reply (`MSG_SC_CONTINUITY`): the port it came in
+/// on, the layer epoch it answers, the record and status, and its body.
+#[derive(Clone, Copy)]
+pub struct LayerReply<'a> {
+    pub port: TcsPort,
+    pub epoch: u32,
+    pub record: u8,
+    pub status: u8,
+    pub body: &'a [u8],
 }
 
 /// The module's side of the ports: queue one whole frame, or refuse it now
@@ -2159,7 +2156,7 @@ fn tcs_send_record<O: TcsOut>(
         }
         off += n;
     }
-    let crc = handoff_crc32(rec);
+    let crc = crc32(rec);
     let ok = tcs_layer(
         out,
         port,
@@ -2482,7 +2479,7 @@ impl TcStack {
             && p.len() >= sc::DELTA_APPLY_HEADER_LEN + 14
             && p[60] == sc::DELTA_TLS_RECORD_OUT
         {
-            let ct = usize::from(le16(p, sc::DELTA_APPLY_HEADER_LEN + 12));
+            let ct = usize::from(le::read_u16(p, sc::DELTA_APPLY_HEADER_LEN + 12));
             room = usize::from(c.st.tx_count) < TS_TXREC_MAX
                 && usize::from(c.st.send_len) + ct <= TS_SEND_MAX;
         }
@@ -2501,7 +2498,7 @@ impl TcStack {
         let p = &frame[TCS_HDR..];
         let mut f = [0u8; 16];
         f.copy_from_slice(&p[..16]);
-        let epoch = le32(p, 16);
+        let epoch = le::read_u32(p, 16);
         let on_ip = port == TcsPort::Ip;
         let reply = msg == sc::MSG_SC_CONTINUITY && p.len() >= sc::CONTINUITY_HEADER_LEN;
         if on_ip
@@ -2560,8 +2557,14 @@ impl TcStack {
             | sc::CMD_SC_CHECKPOINT_NEXT
             | sc::CMD_SC_CHECKPOINT_COMMIT => self.export_frame(i, port, msg, p, now_ms, out),
             sc::MSG_SC_CONTINUITY if p.len() >= sc::CONTINUITY_HEADER_LEN => {
-                let (record, status) = (p[20], p[21]);
-                self.reply(i, port, epoch, record, status, &p[22..], now_ms, out);
+                let reply = LayerReply {
+                    port,
+                    epoch,
+                    record: p[20],
+                    status: p[21],
+                    body: &p[22..],
+                };
+                self.reply(i, &reply, now_ms, out);
             }
             _ => {}
         }
@@ -2648,7 +2651,7 @@ impl TcStack {
                     tcs_status(out, op, tc_st::NOT_READY, 0, h, 0, flow);
                     return;
                 }
-                let (epoch, ttl) = (le32(body, 16), le32(body, 20));
+                let (epoch, ttl) = (le::read_u32(body, 16), le::read_u32(body, 20));
                 if !tcs_layer(
                     out,
                     TcsPort::Ip,
@@ -2752,7 +2755,7 @@ impl TcStack {
                 tcs_status(out, op, tc_st::OK, 0, h, 0, flow);
             }
             (tc_op::DELTA_ACK, TcRole::Primary) if self.flows[i].mirroring => {
-                let Some(seq) = body.get(0..8).map(|b| le64(b, 0)) else {
+                let Some(seq) = body.get(0..8).map(|b| le::read_u64(b, 0)) else {
                     tcs_status(out, op, tc_st::INVALID, 0, h, 0, flow);
                     return;
                 };
@@ -2765,7 +2768,7 @@ impl TcStack {
                 self.flows[i].mirroring = false;
                 let id = if op == tc_op::CHECKPOINT_BEGIN {
                     match body.get(0..8) {
-                        Some(b) => le64(b, 0),
+                        Some(b) => le::read_u64(b, 0),
                         None => {
                             tcs_status(out, op, tc_st::INVALID, 0, h, 0, flow);
                             return;
@@ -3168,7 +3171,7 @@ impl TcStack {
     }
 
     fn commit<O: TcsOut>(&mut self, i: usize, h: TcHandle, body: &[u8], now_ms: u64, out: &mut O) {
-        let Some(id) = body.get(0..8).map(|b| le64(b, 0)) else {
+        let Some(id) = body.get(0..8).map(|b| le::read_u64(b, 0)) else {
             tcs_status(
                 out,
                 tc_op::CHECKPOINT_COMMIT,
@@ -3386,8 +3389,8 @@ impl TcStack {
         let op = tc_op::ACTIVATE;
         let flow = self.flows[i].flow_id();
         let (Some(new_epoch), Some(fence_gen), Some(cap)) = (
-            body.get(0..4).map(|b| le32(b, 0)),
-            body.get(4..8).map(|b| le32(b, 0)),
+            body.get(0..4).map(|b| le::read_u32(b, 0)),
+            body.get(4..8).map(|b| le::read_u32(b, 0)),
             body.get(8..24).and_then(|b| <[u8; 16]>::try_from(b).ok()),
         ) else {
             tcs_status(out, op, tc_st::INVALID, 0, h, 0, flow);
@@ -3443,7 +3446,12 @@ impl TcStack {
         if p.len() < sc::DELTA_APPLY_HEADER_LEN {
             return;
         }
-        let (epoch, gen, no, kind) = (le32(p, 16), le32(p, 20), le32(p, 24), p[60]);
+        let (epoch, gen, no, kind) = (
+            le::read_u32(p, 16),
+            le::read_u32(p, 20),
+            le::read_u32(p, 24),
+            p[60],
+        );
         let body = &p[sc::DELTA_APPLY_HEADER_LEN..];
         if epoch != self.flows[i].layer_epoch {
             // A delta of another epoch of the flow.
@@ -3568,7 +3576,7 @@ impl TcStack {
             // the receive horizon reaching `after` (the bytes come as
             // `tls`'s RECV_BYTES).
             sc::DELTA_TCP_RECV if b.len() == 11 => {
-                let after = le32(b, 6);
+                let after = le::read_u32(b, 6);
                 if b[10] != 0 {
                     // The peer's FIN, one sequence number past its last
                     // byte. Those bytes come as `tls`'s RECV_BYTES, maybe
@@ -3588,7 +3596,7 @@ impl TcStack {
             // `[seq 4][len 2][fin 1]`: the bytes are in the record's send buffer
             // since `tls`'s RECORD_OUT; the segment waits for its horizon.
             sc::DELTA_TCP_SEND if b.len() == 7 => {
-                let end = le32(b, 0).wrapping_add(u32::from(le16(b, 4)));
+                let end = le::read_u32(b, 0).wrapping_add(u32::from(le::read_u16(b, 4)));
                 if b[6] != 0 {
                     // Our FIN, one sequence number past the bytes before it:
                     // a `Fin` out (once; after our close_notify, or `ip`'s
@@ -3609,7 +3617,8 @@ impl TcStack {
             }
             // `[snd_una 4][snd_wnd 2][cwnd 2][ssthresh 2]`.
             sc::DELTA_TCP_ACKED if b.len() == 10 => {
-                let n = md_peer_ack(&mut pl, le32(b, 0), u32::from(le16(b, 4))).ok_or(DIVERGED)?;
+                let n = md_peer_ack(&mut pl, le::read_u32(b, 0), u32::from(le::read_u16(b, 4)))
+                    .ok_or(DIVERGED)?;
                 self.md_emit(i, MdKind::PeerAck, &pl[..n], out)
             }
             // `[state 1][rto 2][srtt 2][rttvar 2][cwnd 2][ssthresh 2]` and
@@ -3627,10 +3636,10 @@ impl TcStack {
                     FXTC_TIME_WAIT => TsTcp::TimeWait,
                     _ => return Err(UNREPRESENTABLE),
                 };
-                let ss = le16(b, 9);
-                let rem = |k: usize| le32(b, 11 + 4 * k).min(TS_TIMER_MAX_MS);
+                let ss = le::read_u16(b, 9);
+                let rem = |k: usize| le::read_u32(b, 11 + 4 * k).min(TS_TIMER_MAX_MS);
                 let t = MdTimers {
-                    rto_ms: u32::from(le16(b, 1)).min(TS_TIMER_MAX_MS),
+                    rto_ms: u32::from(le::read_u16(b, 1)).min(TS_TIMER_MAX_MS),
                     retx_rem_ms: rem(0),
                     idle_ms: rem(1),
                     idle_rem_ms: rem(2),
@@ -3638,9 +3647,9 @@ impl TcStack {
                     closewait_rem_ms: rem(3),
                     closing_rem_ms: rem(4),
                     timewait_rem_ms: rem(5),
-                    srtt_us: u32::from(le16(b, 3)) * TCS_SRTT_UNIT_US,
-                    rttvar_us: u32::from(le16(b, 5)) * TCS_RTTVAR_UNIT_US,
-                    cwnd: u32::from(le16(b, 7)).max(1),
+                    srtt_us: u32::from(le::read_u16(b, 3)) * TCS_SRTT_UNIT_US,
+                    rttvar_us: u32::from(le::read_u16(b, 5)) * TCS_RTTVAR_UNIT_US,
+                    cwnd: u32::from(le::read_u16(b, 7)).max(1),
                     ssthresh: if ss == u16::MAX {
                         u32::MAX
                     } else {
@@ -3668,7 +3677,8 @@ impl TcStack {
                 if dir != MD_DIR_IN && dir != MD_DIR_OUT {
                     return Err(DIVERGED);
                 }
-                let n = md_reset(&mut pl, dir, le32(b, 1), le32(b, 5)).ok_or(DIVERGED)?;
+                let n = md_reset(&mut pl, dir, le::read_u32(b, 1), le::read_u32(b, 5))
+                    .ok_or(DIVERGED)?;
                 let cond = self.md_emit(i, MdKind::Reset, &pl[..n], out)?;
                 let c = &mut self.flows[i];
                 c.end_pending = true;
@@ -3723,7 +3733,7 @@ impl TcStack {
             // `[recv_len 4][bytes]`: the partial record as it now stands;
             // what it holds past the record's receive buffer is new from `ip`.
             sc::DELTA_TLS_RECV_BYTES if b.len() >= 4 => {
-                let n = le32(b, 0) as usize;
+                let n = le::read_u32(b, 0) as usize;
                 let bytes = b.get(4..).filter(|x| x.len() == n).ok_or(DIVERGED)?;
                 let (have, held) = {
                     let st = &self.flows[i].st;
@@ -3748,13 +3758,17 @@ impl TcStack {
             //  [partial][type 1][plain_len 2][plain]`: one record consumed,
             // its sequence already past it, and what it opened to.
             sc::DELTA_TLS_RECORD_IN if b.len() >= 20 => {
-                let (ep, next_seq, part) = (le32(b, 0), le64(b, 4), le32(b, 16) as usize);
+                let (ep, next_seq, part) = (
+                    le::read_u32(b, 0),
+                    le::read_u64(b, 4),
+                    le::read_u32(b, 16) as usize,
+                );
                 let partial = b.get(20..20 + part).ok_or(DIVERGED)?;
                 let t = b
                     .get(20 + part..)
                     .filter(|t| t.len() >= 3)
                     .ok_or(UNREPRESENTABLE)?;
-                let (ctype, plen) = (t[0], usize::from(le16(t, 1)));
+                let (ctype, plen) = (t[0], usize::from(le::read_u16(t, 1)));
                 let plain = t.get(3..).filter(|x| x.len() == plen).ok_or(DIVERGED)?;
                 if ctype == TCS_NOT_CARRIED || plen > TS_DELIV_BYTES {
                     return Err(UNREPRESENTABLE);
@@ -3791,12 +3805,16 @@ impl TcStack {
             // record about to be written, the next production, and the
             // consumer's clear bytes through it.
             sc::DELTA_TLS_RECORD_OUT if b.len() >= 14 + 8 => {
-                let (ep, seq, n) = (le32(b, 0), le64(b, 4), usize::from(le16(b, 12)));
+                let (ep, seq, n) = (
+                    le::read_u32(b, 0),
+                    le::read_u64(b, 4),
+                    usize::from(le::read_u16(b, 12)),
+                );
                 let ct = b.get(14..14 + n).ok_or(DIVERGED)?;
                 if b.len() != 14 + n + 8 {
                     return Err(DIVERGED);
                 }
-                let out_bytes = le64(b, 14 + n);
+                let out_bytes = le::read_u64(b, 14 + n);
                 let prod = self.flows[i].st.next_production;
                 let m = md_tx_record(
                     &mut pl,
@@ -3825,7 +3843,7 @@ impl TcStack {
             // acknowledgement carried. A count behind the record's is of
             // deliveries consumed before it; the cursor still moves.
             TCS_TLS_DELIVERED if b.len() == 24 => {
-                let (n, cc, at) = (le64(b, 0), le64(b, 8), le64(b, 16));
+                let (n, cc, at) = (le::read_u64(b, 0), le::read_u64(b, 8), le::read_u64(b, 16));
                 let st = &self.flows[i].st;
                 let n = n.max(st.delivery_acked);
                 if at < st.cursor_at
@@ -3846,7 +3864,7 @@ impl TcStack {
             // sealed set at import. A write rotation is `tls`'s barrier —
             // nothing goes out under it until this delta is covered.
             sc::DELTA_TLS_KEY_UPDATE if b.len() >= 7 => {
-                let (dir, ep) = (b[0], le32(b, 1));
+                let (dir, ep) = (b[0], le::read_u32(b, 1));
                 let st = &self.flows[i].st;
                 let wr = &self.flows[i].wrapped;
                 let (md_dir, purpose, sealed, at) = match dir {
@@ -3881,7 +3899,7 @@ impl TcStack {
                 let wd = st.wrapped_digest;
                 // `[dir][epoch][sealed_len][sealed]`, and after an inbound
                 // rotation `[owed]`: the peer asked for ours.
-                let sealed_len = usize::from(le16(b, 5));
+                let sealed_len = usize::from(le::read_u16(b, 5));
                 let owed = match (dir, b.get(7 + sealed_len..)) {
                     (0, Some([])) => false,
                     (1, Some([o @ (0 | 1)])) => *o == 1,
@@ -4043,15 +4061,15 @@ impl TcStack {
         };
         let bad = match msg {
             sc::CMD_SC_CHECKPOINT_BEGIN if p.len() == sc::CHECKPOINT_BEGIN_PAYLOAD_LEN => {
-                let total = le32(p, 24) as usize;
+                let total = le::read_u32(p, 24) as usize;
                 *rx = TcsLayerRx::new();
                 rx.total = total;
-                rx.gen = le32(p, 20);
+                rx.gen = le::read_u32(p, 20);
                 rx.digest.copy_from_slice(&p[28..60]);
                 total > buf.len()
             }
             sc::CMD_SC_CHECKPOINT_NEXT if p.len() >= sc::CHECKPOINT_NEXT_HEADER_LEN => {
-                let off = le32(p, 24) as usize;
+                let off = le::read_u32(p, 24) as usize;
                 let data = &p[sc::CHECKPOINT_NEXT_HEADER_LEN..];
                 if off != rx.got || off + data.len() > rx.total.min(buf.len()) {
                     true
@@ -4062,9 +4080,9 @@ impl TcStack {
                 }
             }
             sc::CMD_SC_CHECKPOINT_COMMIT if p.len() == sc::CHECKPOINT_COMMIT_PAYLOAD_LEN => {
-                let crc = le32(p, 24);
+                let crc = le::read_u32(p, 24);
                 let whole = rx.got == rx.total
-                    && handoff_crc32(&buf[..rx.total]) == crc
+                    && crc32(&buf[..rx.total]) == crc
                     && sha256(&buf[..rx.total]) == rx.digest;
                 rx.committed = whole;
                 !whole
@@ -4259,21 +4277,15 @@ impl TcStack {
 
     // ── per-layer replies ────────────────────────────────────────────────
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "a reply is its flow slot, layer, epoch, record, status and body"
-    )]
-    fn reply<O: TcsOut>(
-        &mut self,
-        i: usize,
-        port: TcsPort,
-        epoch: u32,
-        record: u8,
-        status: u8,
-        body: &[u8],
-        now_ms: u64,
-        out: &mut O,
-    ) {
+    /// Advance flow `i` on one layer's continuity reply.
+    fn reply<O: TcsOut>(&mut self, i: usize, reply: &LayerReply<'_>, now_ms: u64, out: &mut O) {
+        let LayerReply {
+            port,
+            epoch,
+            record,
+            status,
+            body,
+        } = *reply;
         let step = self.flows[i].step;
         let flow = self.flows[i].flow_id();
         let tls_flow = self.flows[i].tls_flow;
@@ -4304,7 +4316,7 @@ impl TcStack {
                     let _ = tcs_abort(out, TcsPort::Ip, &flow, e);
                     return self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
                 }
-                let conn = le16(body, 4);
+                let conn = le::read_u16(body, 4);
                 let c = &mut self.flows[i];
                 c.conn_id = conn;
                 if c.tls_flow == [0; 16] {
@@ -4593,7 +4605,7 @@ impl TcStack {
                 if body.len() < 6 {
                     return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
                 }
-                let conn = le16(body, 4);
+                let conn = le::read_u16(body, 4);
                 let c = &mut self.flows[i];
                 c.conn_id = conn;
                 let (ne, fg) = (c.new_epoch, c.fence_gen);

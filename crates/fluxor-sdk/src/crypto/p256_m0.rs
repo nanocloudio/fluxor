@@ -61,64 +61,73 @@
 //! ECDSA signing uses RFC 6979 deterministic nonces and normalises
 //! signatures to low-s form. Intermediate secrets are zeroised via
 //! volatile writes before returning from each primitive.
-//!
-//! The `pic_u256` / `pic_u64` helpers assemble curve constants from u32
-//! immediates, so a PIC module needs no literal-pool relocation.
 
 use crate::crypto::hmac::{hmac, HashAlg};
 
 /// Load P-256 prime.
 #[inline(never)]
 fn load_p() -> U256 {
-    pic_u256([
-        0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
-        0xFFFFFFFF,
-    ])
+    [
+        0xFFFFFFFF_FFFFFFFF,
+        0x00000000_FFFFFFFF,
+        0x00000000_00000000,
+        0xFFFFFFFF_00000001,
+    ]
 }
 
 /// Load P-256 curve coefficient b.
 #[inline(never)]
 fn load_b() -> U256 {
-    pic_u256([
-        0x27D2604B, 0x3BCE3C3E, 0xCC53B0F6, 0x651D06B0, 0x769886BC, 0xB3EBBD55, 0xAA3A93E7,
-        0x5AC635D8,
-    ])
+    [
+        0x3BCE3C3E_27D2604B,
+        0x651D06B0_CC53B0F6,
+        0xB3EBBD55_769886BC,
+        0x5AC635D8_AA3A93E7,
+    ]
 }
 
 /// Load P-256 order n.
 #[inline(never)]
 fn load_n() -> U256 {
-    pic_u256([
-        0xFC632551, 0xF3B9CAC2, 0xA7179E84, 0xBCE6FAAD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000,
-        0xFFFFFFFF,
-    ])
+    [
+        0xF3B9CAC2_FC632551,
+        0xBCE6FAAD_A7179E84,
+        0xFFFFFFFF_FFFFFFFF,
+        0xFFFFFFFF_00000000,
+    ]
 }
 
 /// Load generator point Gx.
 #[inline(never)]
 fn load_gx() -> U256 {
-    pic_u256([
-        0xD898C296, 0xF4A13945, 0x2DEB33A0, 0x77037D81, 0x63A440F2, 0xF8BCE6E5, 0xE12C4247,
-        0x6B17D1F2,
-    ])
+    [
+        0xF4A13945_D898C296,
+        0x77037D81_2DEB33A0,
+        0xF8BCE6E5_63A440F2,
+        0x6B17D1F2_E12C4247,
+    ]
 }
 
 /// Load generator point Gy.
 #[inline(never)]
 fn load_gy() -> U256 {
-    pic_u256([
-        0x37BF51F5, 0xCBB64068, 0x6B315ECE, 0x2BCE3357, 0x7C0F9E16, 0x8EE7EB4A, 0xFE1A7F9B,
-        0x4FE342E2,
-    ])
+    [
+        0xCBB64068_37BF51F5,
+        0x2BCE3357_6B315ECE,
+        0x8EE7EB4A_7C0F9E16,
+        0x4FE342E2_FE1A7F9B,
+    ]
 }
 
 /// Load N/2 for low-s normalisation.
 #[inline(never)]
 fn load_n_half() -> U256 {
-    pic_u256([
-        0x7E3192A8, 0x79DCE561, 0xD38BCF42, 0xDE737D56, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000,
-        0x7FFFFFFF,
-    ])
+    [
+        0x79DCE561_7E3192A8,
+        0xDE737D56_D38BCF42,
+        0x7FFFFFFF_FFFFFFFF,
+        0x7FFFFFFF_80000000,
+    ]
 }
 
 // ============================================================================
@@ -129,33 +138,6 @@ type U256 = [u64; 4];
 
 const ZERO: U256 = [0, 0, 0, 0];
 const ONE: U256 = [1, 0, 0, 0];
-
-/// Assemble a u64 from two u32 halves via volatile writes. Forces MOV/MOVK
-/// code generation instead of an ADRP-based literal pool load.
-#[inline(always)]
-fn pic_u64(lo: u32, hi: u32) -> u64 {
-    let mut v = 0u64;
-    // SAFETY: `&mut v` cast to `*mut u32` yields a properly-aligned
-    // pointer (u64 is 8-byte aligned, so u32-aligned too); writes of
-    // 4 + 4 = 8 bytes fit inside the u64 stack local.
-    unsafe {
-        let p = &mut v as *mut u64 as *mut u32;
-        core::ptr::write_volatile(p, lo);
-        core::ptr::write_volatile(p.add(1), hi);
-    }
-    v
-}
-
-/// Build a U256 from 8 u32 halves: `[lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3]`.
-#[inline(never)]
-fn pic_u256(words: [u32; 8]) -> U256 {
-    [
-        pic_u64(words[0], words[1]),
-        pic_u64(words[2], words[3]),
-        pic_u64(words[4], words[5]),
-        pic_u64(words[6], words[7]),
-    ]
-}
 
 /// a + b, returns (result, carry)
 #[inline]
@@ -453,10 +435,12 @@ fn fp_inv(a: &U256) -> U256 {
     let mut base = *a;
 
     // Simple right-to-left binary method on p-2
-    let p_minus_2 = pic_u256([
-        0xFFFFFFFD, 0xFFFFFFFF, 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
-        0xFFFFFFFF,
-    ]);
+    let p_minus_2: U256 = [
+        0xFFFFFFFF_FFFFFFFD,
+        0x00000000_FFFFFFFF,
+        0x00000000_00000000,
+        0xFFFFFFFF_00000001,
+    ];
 
     let mut i = 0;
     while i < 4 {
@@ -515,10 +499,12 @@ fn fn_mul(a: &U256, b: &U256) -> U256 {
 fn fn_reduce_wide(t: &[u64; 8]) -> U256 {
     // Reduce 512-bit value t mod n using iterative: t_hi * R + t_lo
     // R = 2^256 - n (small, ~128 bits)
-    let r_mod = pic_u256([
-        0x039CDAAF, 0x0C46353D, 0x58E8617B, 0x43190552, 0x00000000, 0x00000000, 0xFFFFFFFF,
-        0x00000000,
-    ]);
+    let r_mod: U256 = [
+        0x0C46353D_039CDAAF,
+        0x43190552_58E8617B,
+        0x00000000_00000000,
+        0x00000000_FFFFFFFF,
+    ];
 
     let mut acc = [0u64; 8];
     // SAFETY: both `t` and `acc` are `[u64; 8]`; 8 u64 elements = 64 bytes,
@@ -1339,11 +1325,11 @@ pub fn ecdsa_sign_finalise(mut state: EcdsaSignState) -> [u8; 64] {
 }
 
 /// ECDSA sign over a message hash, in one call. The nonce is derived
-/// deterministically from the private key and the hash (RFC 6979); the
-/// `_random_k` parameter is ignored. Returns the 64-byte signature
+/// deterministically from the private key and the hash (RFC 6979).
+/// Returns the 64-byte signature
 /// `r || s` in big-endian form, normalised to low-s, or `None` for a
 /// private scalar outside [1, n-1].
-pub fn ecdsa_sign(private_key: &[u8; 32], hash: &[u8], _random_k: &[u8; 32]) -> Option<[u8; 64]> {
+pub fn ecdsa_sign(private_key: &[u8; 32], hash: &[u8]) -> Option<[u8; 64]> {
     let mut state = ecdsa_sign_init(private_key, hash, 0)?;
     state.scalar_mul.step();
     Some(ecdsa_sign_finalise(state))

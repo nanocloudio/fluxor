@@ -1,0 +1,32 @@
+[package]
+name              = "fluxor-provider-volume"
+version.workspace = true
+edition           = "2021"
+license           = "Apache-2.0"
+repository        = "https://github.com/nanocloudio/fluxor"
+description       = "Host provider of the node's volumes on Linux: host_mount, and fs over the volume roots"
+
+# The library holds the realization (the mount jobs and their policy, the
+# confined file server and its Landlock ruleset); the binary serves it
+# through a host lane. The harness drives the binary through
+# `fluxor-host-lane` and pins the mount rules through the library.
+[lib]
+name = "fluxor_provider_volume"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fluxor-provider-volume"
+path = "src/main.rs"
+
+[dependencies]
+# The contracts it serves (`host_mount`, `fs`) and the ABI surface digest its
+# HELLO states.
+fluxor-abi = { path = "../../../crates/fluxor-abi" }
+fluxor-host-lane = { path = "../lane", features = ["log"] }
+# Its argument's and its policy's words.
+fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
+libc = "0.2.186"
+log = "0.4.29"
+
+[lints]
+workspace = true

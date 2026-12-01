@@ -1,9 +1,9 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "rp2040", "bcm2712", "linux"]
+hardware_targets = ["rp2350", "rp2040", "bcm2712", "process"]
 
 # Fixture whose steps answer a script: its `script` param is one letter per
 # step, read in order, and the last letter answers every step after it.
-#   C  Continue    D  Done    B  Burst    R  Ready    E  an error (EIO)
+#   C  Continue    D  Done    B  Burst    R  Ready    E  an error (IO_FAILED)
 # An empty script answers Continue. The outcomes are the observable: what the
 # scheduler does with each one, read from its module snapshot.
 timer_class = "tick_counted"

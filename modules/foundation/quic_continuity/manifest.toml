@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 # Per-layer replies that never come fail their operation after a wall-clock
 # deadline; nothing else here measures time.
 timer_class = "wall_clock"

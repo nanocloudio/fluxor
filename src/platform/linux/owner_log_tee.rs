@@ -18,11 +18,7 @@
 // imports (`OnceLock`, `thread`, `std::io::Write`). Other paths are fully
 // qualified to avoid colliding with them.
 
-#![allow(
-    clippy::print_stderr,
-    reason = "the Linux log sink writes each record to the process's stderr"
-)]
-
+use crate::abi::wire::hex::Hex;
 use crate::platform::linux::state_cell::StateCell;
 use std::io::Write;
 
@@ -71,9 +67,9 @@ impl LogFilter {
             match part.split_once('=') {
                 Some((target, l)) => match level(l.trim()) {
                     Some(l) => named(&mut filter, target.trim(), l),
-                    None => {
-                        eprintln!("FLUXOR_LOG: {l:?} is not a level; directive {part:?} ignored")
-                    }
+                    None => to_stderr(format_args!(
+                        "FLUXOR_LOG: {l:?} is not a level; directive {part:?} ignored"
+                    )),
                 },
                 None => match level(part) {
                     Some(l) => filter.default = l,
@@ -142,6 +138,12 @@ static SCHED_TID: OnceLock<std::thread::ThreadId> = OnceLock::new();
 static ATTRIBUTION_READY: crate::arch::atomic::AtomicBool =
     crate::arch::atomic::AtomicBool::new(false);
 
+/// Write one line to the process's stderr, the sink's stream. A stderr that
+/// cannot take it drops the line: the log never stops the runtime.
+fn to_stderr(line: core::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 /// The facade's sink on Linux: filter, stderr or the run's file, and the
 /// owner ring for a record on the scheduler thread.
 fn tee_sink(level: Level, target: &str, args: core::fmt::Arguments<'_>) {
@@ -160,10 +162,10 @@ fn tee_sink(level: Level, target: &str, args: core::fmt::Arguments<'_>) {
                 let _ = writeln!(file, "{line}");
             }
             if level <= Level::Error || EXEC_MIRROR.load(crate::arch::atomic::Ordering::Relaxed) {
-                eprintln!("{line}");
+                to_stderr(format_args!("{line}"));
             }
         }
-        None => eprintln!("{line}"),
+        None => to_stderr(format_args!("{line}")),
     }
     // Ring routing is scheduler-thread-only (single writer). Off-thread
     // records are on stderr only; they are not ringed.
@@ -422,11 +424,7 @@ fn ring_path(
     slot: usize,
     generation: u32,
 ) -> std::path::PathBuf {
-    let mut name = String::with_capacity(32);
-    for byte in uid {
-        name.push_str(&format!("{byte:02x}"));
-    }
-    logs_dir.join(format!("{name}.{slot}.{generation}.ring"))
+    logs_dir.join(format!("{}.{slot}.{generation}.ring", Hex(uid)))
 }
 
 /// Write a ring file in place: `[header][ring bytes]`. Not tmp+rename — that is

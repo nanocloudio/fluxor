@@ -20,9 +20,6 @@ mod hal;
 /// the zone the kernel's tables and the state arena share.
 #[cfg(feature = "chip-bcm2712")]
 pub mod memmap;
-/// The DMA40 and RP1 DMA engines.
-#[cfg(feature = "chip-bcm2712")]
-pub mod multicore;
 /// The RP1 GEM NIC ring and its DMA descriptors.
 #[cfg(feature = "chip-bcm2712")]
 pub mod nic_ring;

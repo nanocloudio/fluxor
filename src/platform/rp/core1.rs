@@ -561,7 +561,11 @@ fn wait() {
         SECONDARY.set_target_from_now(idx, IDLE_BOUND_US);
         SECONDARY.set_enabled(idx, true);
     }
-    trail::mark_on(1, Point::Wait, 0);
+    trail::mark_on(
+        1,
+        Point::Wait,
+        u32::from(crate::arch::cortex_m::interrupts_masked()),
+    );
     crate::arch::cortex_m::wfe();
     trail::mark_on(1, Point::Woke, 0);
 }
@@ -746,6 +750,31 @@ extern "C" fn fluxor_rp_core1_fault_stop(pc: u32, lr: u32, cfsr: u32, bfar: u32)
 
 /// The heartbeat core 0 last fed the watchdog on. Core 0 only.
 static FED_AT: AtomicU32 = AtomicU32::new(0);
+/// The clock when core 0 first found core 1 waiting on a call, at the
+/// heartbeat in [`UNSERVED_BEAT`]; 0 when it is not waiting. Core 0 only.
+static UNSERVED_SINCE: AtomicU32 = AtomicU32::new(0);
+static UNSERVED_BEAT: AtomicU32 = AtomicU32::new(0);
+/// Whether the wait in [`UNSERVED_SINCE`] has been reported. Core 0 only.
+static UNSERVED_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Core 0: core 1 waits on a call to core 0. One wait that lasts
+/// [`trail::STALL_REPORT_US`] with core 1's heartbeat still is logged once.
+fn note_waiting_on_primary() {
+    let now = crate::platform::rp::timer::alarm::now_raw_lo() | 1;
+    let beat = heartbeat();
+    let since = UNSERVED_SINCE.load(Ordering::Relaxed);
+    if since == 0 || UNSERVED_BEAT.load(Ordering::Relaxed) != beat {
+        UNSERVED_SINCE.store(now, Ordering::Relaxed);
+        UNSERVED_BEAT.store(beat, Ordering::Relaxed);
+        UNSERVED_REPORTED.store(false, Ordering::Relaxed);
+        return;
+    }
+    if now.wrapping_sub(since) >= trail::STALL_REPORT_US
+        && !UNSERVED_REPORTED.swap(true, Ordering::Relaxed)
+    {
+        trail::report_unserved();
+    }
+}
 
 /// Whether core 0 may feed the watchdog: core 1 runs no domain, is parked
 /// for core 0, or its heartbeat has moved since the last feed. A core 1
@@ -757,7 +786,12 @@ pub fn alive() -> bool {
     }
     // Parked for core 0, or waiting for core 0 to answer a call: core 1 is
     // as live as this core is.
-    if quiesce::STRUCTURAL.parked(1) || quiesce::STEP.parked(1) || domains::waiting_on_primary(1) {
+    if domains::waiting_on_primary(1) {
+        note_waiting_on_primary();
+        return true;
+    }
+    UNSERVED_SINCE.store(0, Ordering::Relaxed);
+    if quiesce::STRUCTURAL.parked(1) || quiesce::STEP.parked(1) {
         return true;
     }
     let beat = heartbeat();

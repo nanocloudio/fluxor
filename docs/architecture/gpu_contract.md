@@ -5,14 +5,14 @@ presentation capabilities, shared resource ownership and asynchronous
 completion. There is one contract and it is this one: no version field, no
 negotiation, no compatibility layer. A graph wired to it runs unchanged against a
 provider with no hardware, against WebGPU in a browser, and against
-Vulkan on a Linux host — including a Raspberry Pi 5's V3D, headless.
+Vulkan on a process host — including a Raspberry Pi 5's V3D, headless.
 
 This document is the GPU peer of `av_capability_surface.md` (presentation)
 and `protocol_surfaces.md` (net).
 
 Sources: `crates/fluxor-abi/src/contracts/gpu.rs` (the contract),
 `crates/fluxor-sdk/src/gpu/` (the portable
-half), `contracts/src/vocabulary.rs` (capability facts).
+half), `crates/fluxor-contracts/src/vocabulary.rs` (capability facts).
 
 ---
 
@@ -62,14 +62,14 @@ debug with one.
 | Provider | Where | Backend | Advertises |
 |---|---|---|---|
 | `gpu_replay` | `modules/foundation/gpu_replay` | Byte arena, fixture transformation | compute, readback, device reset |
-| `linux_gpu` | `hosts/linux/gpu/` (`fluxor-provider-gpu`, a host provider) | wgpu on Vulkan, headless | compute, raster, compute→raster, readback, device reset |
+| the host's GPU provider | `fluxor-provider-gpu`, a host provider of a process host | wgpu on Vulkan, headless | compute, raster, compute→raster, readback, device reset |
 | `wasm_browser_compute` | `modules/platform/wasm/wasm_browser_compute/mod.rs` | WebGPU, shared page device | compute, raster, compute→raster, readback, device reset |
 
 None of them advertises shared surfaces or preemption, because none implements
 them. A capability record is worth nothing if it reports the union of what some
 backend could manage.
 
-`linux_gpu` advertises raster because it executes it: pipelines built from the
+The host's GPU provider advertises raster because it executes it: pipelines built from the
 raster state descriptor below, passes with a colour and an optional depth
 attachment, indexed and non-indexed draws, and texture readback in the packed
 layout the resource accounting describes. It advertises `COMPUTE_TO_RASTER`
@@ -238,7 +238,7 @@ target's extent instead of the handle table carrying it. A provider that
 cannot refuses the flag rather than drawing with the depth test quietly
 absent.
 
-WGSL is the portable browser/Linux source path. SPIR-V is not accepted by any
+WGSL is the portable browser and process-host source path. SPIR-V is not accepted by any
 provider here — it needs an exact-version validation story none of them has,
 so it is refused rather than half-supported. A direct V3D provider would
 accept only precompiled kernel packs and never shader text.
@@ -320,8 +320,8 @@ terminates every outstanding request with `DEVICE_LOST`, bumps the device
 epoch, invalidates every handle, fence, surface and pipeline-cache reference,
 and only then reclaims memory — a timeout alone frees nothing. Reset is
 advertised only where reclamation follows quiescence by construction:
-`gpu_replay` clears a byte arena, which has nothing in flight; `linux_gpu`
-polls the device to completion before destroying anything and reports a
+`gpu_replay` clears a byte arena, which has nothing in flight; the host's GPU
+provider polls the device to completion before destroying anything and reports a
 failed poll as a failed reset; `wasm_browser_compute` destroys the device,
 which WebGPU defines as safe against work still queued. Requests after a reset
 belong to the new epoch and are admitted only once the provider holds the

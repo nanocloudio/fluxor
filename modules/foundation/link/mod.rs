@@ -26,14 +26,6 @@
 //!   - ctrl[0]: control input (forwarded to peer)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -480,10 +472,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<LinkState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut LinkState);
@@ -529,18 +521,18 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut LinkState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         match s.phase {
             Phase::Init => step_init(s),
             Phase::Filling => step_filling(s),
             Phase::Running => step_running(s),
-            Phase::Error => StepReturn::error(-1),
+            Phase::Error => StepReturn::error(abi::answer::FAILED),
         }
     }
 }
@@ -563,7 +555,7 @@ unsafe fn step_init(s: &mut LinkState) -> StepReturn {
     if tx_h < 0 {
         dev_log(&*s.syscalls, 1, b"[link] uart tx fail".as_ptr(), 19);
         s.phase = Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     s.uart_tx_handle = tx_h;
 
@@ -571,7 +563,7 @@ unsafe fn step_init(s: &mut LinkState) -> StepReturn {
     if rx_h < 0 {
         dev_log(&*s.syscalls, 1, b"[link] uart rx fail".as_ptr(), 19);
         s.phase = Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     s.uart_rx_handle = rx_h;
 

@@ -1,9 +1,9 @@
-//! nbd_serve — publishes a `storage.block` source as a Linux block device
-//! over NBD.
+//! nbd_serve — publishes a `storage.block` source as a client's block
+//! device over NBD.
 //!
 //! The source is the channel wired to the `blocks` input. The module listens
-//! on a `net_proto` stream transport (`linux_net` on a Linux host, `ip` on
-//! bare metal) and serves one NBD client at a time with the fixed-newstyle
+//! on a `net_proto` stream transport (the host net provider on a process host, `ip`
+//! on bare metal) and serves one NBD client at a time with the fixed-newstyle
 //! handshake and simple replies; `nbd-client` attaches the export as
 //! `/dev/nbdN`.
 //!
@@ -138,11 +138,6 @@ const NBD_ENOSPC: u32 = 28;
 const NBD_EOVERFLOW: u32 = 75;
 const NBD_ENOTSUP: u32 = 95;
 
-// Module-side errno values a request is refused with before the source sees
-// it; mapped to NBD codes by `nbd_errno` like the source's own.
-const E_PERM: i32 = -1;
-const E_NOSPC: i32 = -28;
-
 // ── State ────────────────────────────────────────────────────────────────
 
 // Connection phase.
@@ -215,7 +210,7 @@ struct Request {
     done: u32,
     /// Read chunks whose data has been sent.
     sent_chunks: u32,
-    /// First failure, as a negative errno; 0 while none.
+    /// First failure, as a negative answer; 0 while none.
     err: i32,
     /// Arrival order.
     seq: u64,
@@ -358,16 +353,16 @@ fn be64(b: &[u8], at: usize) -> u64 {
     }
 }
 
-/// The NBD error for a negative errno from the source or the module.
+/// The NBD error for a negative answer from the source or the module.
 fn nbd_errno(e: i32) -> u32 {
     match e {
         0 => 0,
-        -1 | -13 | -30 => NBD_EPERM,
-        -12 => NBD_ENOMEM,
-        -22 => NBD_EINVAL,
-        -28 => NBD_ENOSPC,
-        -27 | -75 => NBD_EOVERFLOW,
-        -38 | -95 => NBD_ENOTSUP,
+        abi::answer::DENIED | abi::answer::READ_ONLY => NBD_EPERM,
+        abi::answer::NO_MEMORY => NBD_ENOMEM,
+        abi::answer::INVALID => NBD_EINVAL,
+        abi::answer::NO_SPACE => NBD_ENOSPC,
+        abi::answer::OVERFLOW => NBD_EOVERFLOW,
+        abi::answer::UNKNOWN_OP | abi::answer::WRONG_MODE => NBD_ENOTSUP,
         _ => NBD_EIO,
     }
 }
@@ -722,7 +717,7 @@ unsafe fn issue(s: &mut NbdState) {
         let sys = &*s.syscalls;
         if s.async_src != 0 {
             let Some(offset) = s.blocks.offset_of(buf, len) else {
-                complete_slot(s, i, E_INVAL);
+                complete_slot(s, i, answer::INVALID);
                 i += 1;
                 continue;
             };
@@ -730,7 +725,7 @@ unsafe fn issue(s: &mut NbdState) {
             let rc = s.blocks.submit(sys, &r);
             if rc == 0 {
                 s.slots[i].state = SL_INFLIGHT;
-            } else if rc == E_AGAIN {
+            } else if rc == answer::RETRY {
                 return;
             } else {
                 complete_slot(s, i, rc);
@@ -741,7 +736,7 @@ unsafe fn issue(s: &mut NbdState) {
             let rc = s
                 .blocks
                 .exec(sys, &r, if data { buf } else { core::ptr::null_mut() });
-            if rc == E_AGAIN {
+            if rc == answer::RETRY {
                 return;
             }
             complete_slot(s, i, rc);
@@ -1152,35 +1147,35 @@ fn handle_request(s: &mut NbdState) -> bool {
     let err = match cmd {
         CMD_READ => {
             if !aligned || length > s.max_request || !in_range {
-                E_INVAL
+                answer::INVALID
             } else {
                 0
             }
         }
         CMD_WRITE => {
             if s.ro != 0 {
-                E_PERM
+                abi::answer::READ_ONLY
             } else if !aligned || length > s.max_request {
-                E_INVAL
+                answer::INVALID
             } else if !in_range {
-                E_NOSPC
+                abi::answer::NO_SPACE
             } else {
                 0
             }
         }
         CMD_TRIM => {
             if s.ro != 0 {
-                E_PERM
+                abi::answer::READ_ONLY
             } else if !has(blk::describe::F_DISCARD) || !aligned {
-                E_INVAL
+                answer::INVALID
             } else if !in_range {
-                E_NOSPC
+                abi::answer::NO_SPACE
             } else {
                 0
             }
         }
         CMD_FLUSH => 0,
-        _ => E_INVAL,
+        _ => answer::INVALID,
     };
     let r = &mut s.reqs[ri as usize];
     if err != 0 {
@@ -1555,10 +1550,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<NbdState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         core::ptr::write_bytes(state, 0, core::mem::size_of::<NbdState>());
         let s = &mut *(state as *mut NbdState);
@@ -1580,7 +1575,7 @@ pub unsafe extern "C" fn module_new(
             params_def::set_defaults(s);
         }
         if in_chan < 0 || s.net_in < 0 || out_chan < 0 {
-            return -22;
+            return abi::answer::INVALID;
         }
         0
     }
@@ -1591,7 +1586,7 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut NbdState);
         if s.ready != 1 {

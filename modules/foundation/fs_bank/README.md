@@ -15,7 +15,7 @@ FS-backed Asset Bank PIC Module (Seekable Version)
 | `notify` | output | `FmpMessage` |  |
 | `commands` | ctrl_input | `FmpMessage` |  |
 
-Builds for: `rp2350`, `bcm2712`, `wasm`, `linux`. [manifest.toml](manifest.toml) is the declaration.
+Builds for: `rp2350`, `bcm2712`, `wasm`, `process`. [manifest.toml](manifest.toml) is the declaration.
 
 ## Parameters
 

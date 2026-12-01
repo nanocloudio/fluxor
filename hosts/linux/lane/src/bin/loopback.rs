@@ -9,15 +9,18 @@
 //! without; `no-lanes` takes no dynamic lanes; `ends` takes ends: an
 //! input's end is echoed as the end of that port's output (after its
 //! records), a record `settle` asks to settle and a record `exit:<n>` ends
-//! the run with status `n`.
+//! the run with status `n`. Given a provider-to-provider link, it takes the
+//! owner facts its peer sends on it.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
+use fluxor_abi::wire::hex::Hex;
 use fluxor_host_lane::control::{lane, wants, OwnerFact};
-use fluxor_host_lane::privilege::named;
+use fluxor_host_lane::link;
+use fluxor_host_lane::privilege::{self, named};
 use fluxor_host_lane::provider::{args, Call, Handler, Identity, Outbox, Poll, Provider, Reply};
 use fluxor_host_lane::served::loopback;
 
@@ -41,14 +44,15 @@ struct Loopback {
 
 /// `CapEff`, `CapBnd`, `CapAmb` and `NoNewPrivs` of this process.
 fn status_facts(out: &mut String) {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    for line in status.lines() {
-        for key in ["CapEff", "CapBnd", "CapAmb", "NoNewPrivs"] {
-            if let Some(v) = line.strip_prefix(key).and_then(|r| r.strip_prefix(':')) {
-                let _ = write!(out, "{key}={};", v.trim());
-            }
-        }
-    }
+    let sets = privilege::sets();
+    let _ = write!(
+        out,
+        "CapEff={:016x};CapBnd={:016x};CapAmb={:016x};NoNewPrivs={};",
+        sets.effective,
+        sets.bounding,
+        sets.ambient,
+        u8::from(privilege::no_new_privs())
+    );
 }
 
 impl Handler for Loopback {
@@ -89,18 +93,13 @@ impl Handler for Loopback {
                 for &(k, d) in &self.lanes {
                     let _ = write!(f, "lane={k}{};", if d { ":drain" } else { "" });
                 }
-                let inc: String = self
-                    .incarnation
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                let _ = write!(f, "inc={inc};");
+                let _ = write!(f, "inc={};", Hex(&self.incarnation));
                 status_facts(&mut f);
                 let n = f.len().min(out.len());
                 out[..n].copy_from_slice(&f.as_bytes()[..n]);
                 (n as i32, n)
             }
-            _ => (fluxor_abi::errno::ENOSYS, 0),
+            _ => (fluxor_abi::answer::UNKNOWN_OP, 0),
         }
     }
 
@@ -132,7 +131,7 @@ impl Handler for Loopback {
                     *b = seed.wrapping_add(i as u8);
                 }
                 let rc = if want > data.len() {
-                    fluxor_abi::errno::ERANGE
+                    fluxor_abi::answer::SHORT_BUFFER
                 } else {
                     want as i32
                 };
@@ -263,7 +262,7 @@ impl Handler for Loopback {
 fn main() {
     let a = args();
     let words: Vec<&str> = a.split(';').map(str::trim).collect();
-    let mut digest = fluxor_host_lane::ABI_SURFACE_DIGEST;
+    let mut digest = fluxor_host_lane::PROTOCOL_DIGEST;
     if words.contains(&"lie-digest") {
         digest[0] ^= 0xFF;
     }
@@ -273,9 +272,9 @@ fn main() {
         0
     };
     let mut takes = if words.contains(&"no-lanes") {
-        wants::OWNERS
+        0
     } else {
-        wants::OWNERS | wants::LANES
+        wants::LANES
     };
     if words.contains(&"ends") {
         takes |= wants::ENDS;
@@ -286,13 +285,16 @@ fn main() {
         requires,
         wants: takes,
     };
-    let mut p = match Provider::connect(&id, digest) {
+    let mut p = match Provider::connect_speaking(&id, digest) {
         Ok(p) => p,
         Err(e) => {
             fluxor_host_lane::error!("{e}");
             std::process::exit(2);
         }
     };
+    if let Some(l) = link::Link::given() {
+        p.receive_link(l);
+    }
     let mut h = Loopback {
         incarnation: p.incarnation(),
         ..Loopback::default()

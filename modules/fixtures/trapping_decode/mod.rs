@@ -4,6 +4,7 @@
 #![no_std]
 
 use core::ffi::c_void;
+use fluxor_abi::kernel_abi::answer;
 
 use fluxor_rt::*;
 
@@ -34,7 +35,7 @@ pub unsafe extern "C" fn module_new(
     _syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+        return answer::INVALID;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes.
     unsafe { core::ptr::write(state as *mut State, State { steps: 0 }) };

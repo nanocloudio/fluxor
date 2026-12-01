@@ -19,14 +19,14 @@ name = "fluxor-provider-window"
 path = "src/main.rs"
 
 [dependencies]
-# The record contracts it consumes and produces, errno values and the ABI
+# The record contracts it consumes and produces, answer values and the ABI
 # surface digest its HELLO states.
 fluxor-abi = { path = "../../../crates/fluxor-abi" }
 # The accessibility tree's batch rules.
 fluxor-sdk = { path = "../../../crates/fluxor-sdk" }
 fluxor-host-lane = { path = "../lane" }
 # Its argument's words.
-fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
 # The window's wake descriptor.
 libc = "0.2.186"
 # The window stack this provider exists to hold: winit owns the OS surface,

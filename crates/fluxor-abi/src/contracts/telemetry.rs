@@ -26,6 +26,9 @@
 //
 // `flags` is the W3C trace-flags byte (low bit = `sampled`).
 
+use crate::wire::hex;
+use crate::wire::le;
+
 // ── Signal discriminator (header[0]) ────────────────────────────────
 pub const SIGNAL_LOG: u8 = 1; // reserved — logs ride log_ring
 pub const SIGNAL_METRIC: u8 = 2;
@@ -323,7 +326,7 @@ pub fn module(buf: &[u8]) -> u16 {
 }
 
 pub fn t_micros(buf: &[u8]) -> u64 {
-    read_u64(buf, 4)
+    le::read_u64(buf, 4)
 }
 
 // ── Metric ──────────────────────────────────────────────────────────
@@ -431,7 +434,7 @@ pub fn hist_bucket_count(kind: u8) -> usize {
 }
 
 pub fn metric_scalar_value(buf: &[u8]) -> u64 {
-    read_u64(buf, 16)
+    le::read_u64(buf, 16)
 }
 
 // ── Span ────────────────────────────────────────────────────────────
@@ -445,35 +448,41 @@ pub struct SpanContext {
     pub flags: u8,
 }
 
+/// What a span records besides its trace context: which operation, how it
+/// ended, and when it ran.
+#[derive(Clone, Copy)]
+pub struct Span {
+    /// Index into the emitter's declared span-name table.
+    pub name_id: u16,
+    /// `SPAN_*` kind (server, client, internal, ...).
+    pub kind: u8,
+    /// `STATUS_*` outcome.
+    pub status: u8,
+    pub start_micros: u64,
+    pub end_micros: u64,
+}
+
 /// Encode a span record. Returns the total record length, or `None` if `buf` is
 /// too small.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a span record carries the full W3C context (trace/span/parent ids) plus timing as flat args to stay allocation-free on the emit path"
-)]
 pub fn write_span(
     buf: &mut [u8],
     module: u16,
     t_micros: u64,
-    name_id: u16,
-    span_kind: u8,
-    status: u8,
+    span: &Span,
     ctx: &SpanContext,
-    start_micros: u64,
-    end_micros: u64,
 ) -> Option<usize> {
     if buf.len() < SPAN_SIZE {
         return None;
     }
-    write_header(buf, SIGNAL_SPAN, span_kind, module, t_micros)?;
-    buf[12..14].copy_from_slice(&name_id.to_le_bytes());
-    buf[14] = status;
+    write_header(buf, SIGNAL_SPAN, span.kind, module, t_micros)?;
+    buf[12..14].copy_from_slice(&span.name_id.to_le_bytes());
+    buf[14] = span.status;
     buf[15] = ctx.flags;
     buf[16..32].copy_from_slice(&ctx.trace_id);
     buf[32..40].copy_from_slice(&ctx.span_id);
     buf[40..48].copy_from_slice(&ctx.parent_id);
-    buf[48..56].copy_from_slice(&start_micros.to_le_bytes());
-    buf[56..64].copy_from_slice(&end_micros.to_le_bytes());
+    buf[48..56].copy_from_slice(&span.start_micros.to_le_bytes());
+    buf[56..64].copy_from_slice(&span.end_micros.to_le_bytes());
     Some(SPAN_SIZE)
 }
 
@@ -491,11 +500,11 @@ pub fn span_flags(buf: &[u8]) -> u8 {
 }
 
 pub fn span_start_micros(buf: &[u8]) -> u64 {
-    read_u64(buf, 48)
+    le::read_u64(buf, 48)
 }
 
 pub fn span_end_micros(buf: &[u8]) -> u64 {
-    read_u64(buf, 56)
+    le::read_u64(buf, 56)
 }
 
 /// Copy the span's 16-byte trace id out of a record.
@@ -571,61 +580,69 @@ pub fn write_pstatus_res(
 
 /// PSTATUS `STEP`: total step count.
 pub fn pstatus_step_count(buf: &[u8]) -> u64 {
-    read_u64(buf, 12)
+    le::read_u64(buf, 12)
 }
 
 /// PSTATUS `STEP`: histogram bucket `i` (0..`HIST_BUCKETS`).
 pub fn pstatus_step_bucket(buf: &[u8], i: usize) -> u32 {
-    read_u32(buf, 20 + i * 4)
+    le::read_u32(buf, 20 + i * 4)
 }
 
 /// PSTATUS `RES`: arena bytes in use.
 pub fn pstatus_res_arena_used(buf: &[u8]) -> u32 {
-    read_u32(buf, 12)
+    le::read_u32(buf, 12)
 }
 
 /// PSTATUS `RES`: arena capacity in bytes.
 pub fn pstatus_res_arena_cap(buf: &[u8]) -> u32 {
-    read_u32(buf, 16)
+    le::read_u32(buf, 16)
 }
 
 /// PSTATUS `RES`: cumulative fault count.
 pub fn pstatus_res_faults(buf: &[u8]) -> u32 {
-    read_u32(buf, 20)
+    le::read_u32(buf, 20)
 }
 
 /// PSTATUS `RES`: status flags word.
 pub fn pstatus_res_flags(buf: &[u8]) -> u32 {
-    read_u32(buf, 24)
+    le::read_u32(buf, 24)
+}
+
+/// One resource-ledger pool's state, as a PSTATUS `POOL` record carries it.
+#[derive(Clone, Copy)]
+pub struct PoolStatus {
+    /// Pool id (the `resource` contract's registry).
+    pub pool: u16,
+    /// Resource class (`resource::CLASS_*`).
+    pub class: u8,
+    /// Capacity in the pool's own units.
+    pub cap: u64,
+    /// Units currently in use.
+    pub cur: u64,
+    /// High-water mark of `cur`.
+    pub peak: u64,
+    /// Cumulative denied requests.
+    pub denials: u32,
 }
 
 /// Encode a PSTATUS `POOL` record: one resource-ledger pool's state.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "wire-record encoder; the argument list mirrors the record's field layout"
-)]
 pub fn write_pstatus_pool(
     buf: &mut [u8],
     module: u16,
     t_micros: u64,
-    pool: u16,
-    class: u8,
-    cap: u64,
-    cur: u64,
-    peak: u64,
-    denials: u32,
+    status: &PoolStatus,
 ) -> Option<usize> {
     if buf.len() < PSTATUS_POOL_SIZE {
         return None;
     }
     write_header(buf, SIGNAL_PSTATUS, PSTATUS_POOL, module, t_micros)?;
-    buf[12..14].copy_from_slice(&pool.to_le_bytes());
-    buf[14] = class;
+    buf[12..14].copy_from_slice(&status.pool.to_le_bytes());
+    buf[14] = status.class;
     buf[15] = 0;
-    buf[16..24].copy_from_slice(&cap.to_le_bytes());
-    buf[24..32].copy_from_slice(&cur.to_le_bytes());
-    buf[32..40].copy_from_slice(&peak.to_le_bytes());
-    buf[40..44].copy_from_slice(&denials.to_le_bytes());
+    buf[16..24].copy_from_slice(&status.cap.to_le_bytes());
+    buf[24..32].copy_from_slice(&status.cur.to_le_bytes());
+    buf[32..40].copy_from_slice(&status.peak.to_le_bytes());
+    buf[40..44].copy_from_slice(&status.denials.to_le_bytes());
     Some(PSTATUS_POOL_SIZE)
 }
 
@@ -641,22 +658,22 @@ pub fn pstatus_pool_class(buf: &[u8]) -> u8 {
 
 /// PSTATUS `POOL`: capacity in the pool's own units.
 pub fn pstatus_pool_cap(buf: &[u8]) -> u64 {
-    read_u64(buf, 16)
+    le::read_u64(buf, 16)
 }
 
 /// PSTATUS `POOL`: units currently in use.
 pub fn pstatus_pool_cur(buf: &[u8]) -> u64 {
-    read_u64(buf, 24)
+    le::read_u64(buf, 24)
 }
 
 /// PSTATUS `POOL`: high-water mark of `cur`.
 pub fn pstatus_pool_peak(buf: &[u8]) -> u64 {
-    read_u64(buf, 32)
+    le::read_u64(buf, 32)
 }
 
 /// PSTATUS `POOL`: cumulative denied requests.
 pub fn pstatus_pool_denials(buf: &[u8]) -> u32 {
-    read_u32(buf, 40)
+    le::read_u32(buf, 40)
 }
 
 // ── W3C Trace Context ───────────────────────────────────────────────
@@ -675,69 +692,27 @@ pub const TRACE_FLAG_SAMPLED: u8 = 0x01;
 /// version, or an all-zero trace/span id (both forbidden by the spec).
 ///
 /// Strict to W3C version `00`: the value must be EXACTLY 55 bytes and all hex
-/// digits LOWERCASE (`decode_hex` / `hex_byte` reject uppercase). Trailing bytes
-/// — which a later version might append — are rejected here because no later
-/// version is defined.
+/// digits LOWERCASE (an uppercase digit is a malformed header, not an
+/// alternate spelling). Trailing bytes — which a later version might append —
+/// are rejected here because no later version is defined.
 pub fn parse_traceparent(s: &[u8]) -> Option<([u8; TRACE_ID_LEN], [u8; SPAN_ID_LEN], u8)> {
     if s.len() != 55 || s[2] != b'-' || s[35] != b'-' || s[52] != b'-' {
         return None;
     }
-    if hex_byte(s[0], s[1])? != 0 {
+    if s.iter().any(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let [version] = hex::decode_fixed::<1>(&s[0..2])?;
+    if version != 0 {
         return None; // only version 00 is defined.
     }
-    let mut trace_id = [0u8; TRACE_ID_LEN];
-    decode_hex(&s[3..35], &mut trace_id)?;
-    let mut span_id = [0u8; SPAN_ID_LEN];
-    decode_hex(&s[36..52], &mut span_id)?;
-    let flags = hex_byte(s[53], s[54])?;
+    let trace_id = hex::decode_fixed::<TRACE_ID_LEN>(&s[3..35])?;
+    let span_id = hex::decode_fixed::<SPAN_ID_LEN>(&s[36..52])?;
+    let [flags] = hex::decode_fixed::<1>(&s[53..55])?;
     if trace_id.iter().all(|b| *b == 0) || span_id.iter().all(|b| *b == 0) {
         return None;
     }
     Some((trace_id, span_id, flags))
 }
 
-/// Lowercase-only hex digit decode. W3C `traceparent` mandates lowercase, so an
-/// uppercase digit is a malformed header (rejected), not an alternate spelling.
-fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
-    Some((hex_val(hi)? << 4) | hex_val(lo)?)
-}
-
-/// Decode `src` (must be exactly `2 * dst.len()` hex digits) into `dst`.
-fn decode_hex(src: &[u8], dst: &mut [u8]) -> Option<()> {
-    if src.len() != dst.len() * 2 {
-        return None;
-    }
-    let mut i = 0;
-    while i < dst.len() {
-        dst[i] = hex_byte(src[i * 2], src[i * 2 + 1])?;
-        i += 1;
-    }
-    Some(())
-}
-
 // ── helpers ─────────────────────────────────────────────────────────
-
-fn read_u32(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
-}
-
-fn read_u64(buf: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[at],
-        buf[at + 1],
-        buf[at + 2],
-        buf[at + 3],
-        buf[at + 4],
-        buf[at + 5],
-        buf[at + 6],
-        buf[at + 7],
-    ])
-}

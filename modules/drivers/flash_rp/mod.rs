@@ -40,14 +40,6 @@
 //!   - out[2]: `storage.block` over the data store
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -311,10 +303,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<FlashState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut FlashState);
@@ -427,11 +419,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut FlashState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let sys = &*s.syscalls;
@@ -609,14 +601,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 // ============================================================================
 
 /// `stream_select` `SELECT` on `stream` (out[1]): restart the blob stream at
-/// the blob the position indexes. `EINVAL` for a blob the presets do not
+/// the blob the position indexes. `INVALID` for a blob the presets do not
 /// hold. The consumer has flushed its input, so the blob starts at once.
 fn select_blob(s: &mut FlashState, arg: &[u8]) -> i32 {
     let Some(pos) = abi::contracts::stream_select::select::parse(arg) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if pos >= u64::from(s.blob_count) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     s.current_blob = pos as u8;
     s.blob_write_pos = 0;
@@ -650,21 +642,21 @@ pub unsafe extern "C" fn flash_store_dispatch(
     _data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return -22; // EINVAL
+        return abi::answer::INVALID; // INVALID
     }
     let s = &mut *(state as *mut FlashState);
     if s.syscalls.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     if opcode == abi::contracts::stream_select::SELECT {
         if arg.is_null() {
-            return E_INVAL;
+            return answer::INVALID;
         }
         return select_blob(s, core::slice::from_raw_parts(arg, arg_len));
     }
     if (opcode >> 8) as u16 == abi::registry::storage_block::ID {
         if arg.is_null() {
-            return E_INVAL;
+            return answer::INVALID;
         }
         return store_op(
             s,
@@ -676,7 +668,7 @@ pub unsafe extern "C" fn flash_store_dispatch(
     let sys = &*s.syscalls;
     if s.store_offset == 0 {
         // The kernel did not say where the store is.
-        return -38;
+        return abi::answer::UNKNOWN_OP;
     }
     // The caller's module index: the store keys its overrides by it.
     let mut caller = [0u8; 12];
@@ -687,30 +679,30 @@ pub unsafe extern "C" fn flash_store_dispatch(
         caller.len(),
     );
     if rc != 12 {
-        return if rc < 0 { rc } else { -22 };
+        return if rc < 0 { rc } else { abi::answer::INVALID };
     }
     let module_id = match u8::try_from(u16::from_le_bytes([caller[0], caller[1]])) {
         Ok(id) if id != 0xFF => id,
-        _ => return -22,
+        _ => return abi::answer::INVALID,
     };
 
     match opcode {
         PARAM_STORE_OP => {
             // arg = [tag:u8, value_bytes...]
             if arg.is_null() || arg_len < 1 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let tag = *arg;
             let value_len = arg_len - 1;
             if value_len > MAX_VALUE_LEN {
-                return -22;
+                return abi::answer::INVALID;
             }
             store_param(s, sys, module_id, tag, arg.add(1), value_len)
         }
         PARAM_DELETE_OP => {
             // arg = [tag:u8]
             if arg.is_null() || arg_len < 1 {
-                return -22;
+                return abi::answer::INVALID;
             }
             delete_param(s, sys, module_id, *arg)
         }
@@ -723,7 +715,7 @@ pub unsafe extern "C" fn flash_store_dispatch(
                 clear_all(s, sys, module_id)
             }
         }
-        _ => -38, // ENOSYS
+        _ => abi::answer::UNKNOWN_OP, // UNKNOWN_OP
     }
 }
 
@@ -745,7 +737,7 @@ unsafe fn store_param(
     // If sector is virgin (never written), initialize it
     if s.free_offset == 0 {
         if write_header_and_entry(s, sys, module_id, tag, 0, value, value_len) < 0 {
-            return -12; // ENOMEM
+            return abi::answer::NO_MEMORY; // NO_MEMORY
         }
         s.free_offset = (HEADER_SIZE + entry_size) as u16;
         return 0;
@@ -754,16 +746,16 @@ unsafe fn store_param(
     // Check if there's room
     if (s.free_offset as usize) + entry_size > SECTOR_SIZE {
         if compact(s, sys) < 0 {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
         if (s.free_offset as usize) + entry_size > SECTOR_SIZE {
-            return -12; // still no room
+            return abi::answer::NO_MEMORY; // still no room
         }
     }
 
     // Append entry
     if append_entry(s, sys, module_id, tag, 0, value, value_len) < 0 {
-        return -1; // ERROR
+        return abi::answer::FAILED;
     }
     s.free_offset += entry_size as u16;
     0
@@ -776,10 +768,10 @@ unsafe fn delete_param(s: &mut FlashState, sys: &SyscallTable, module_id: u8, ta
         return 0; // nothing to delete in virgin sector
     }
     if (s.free_offset as usize) + entry_size > SECTOR_SIZE && compact(s, sys) < 0 {
-        return -12;
+        return abi::answer::NO_MEMORY;
     }
     if append_entry(s, sys, module_id, tag, FLAG_TOMBSTONE, core::ptr::null(), 0) < 0 {
-        return -1;
+        return abi::answer::FAILED;
     }
     s.free_offset += entry_size as u16;
     0
@@ -792,10 +784,10 @@ unsafe fn clear_all(s: &mut FlashState, sys: &SyscallTable, module_id: u8) -> i3
         return 0;
     }
     if (s.free_offset as usize) + entry_size > SECTOR_SIZE && compact(s, sys) < 0 {
-        return -12;
+        return abi::answer::NO_MEMORY;
     }
     if append_entry(s, sys, module_id, 0, FLAG_CLEAR_ALL, core::ptr::null(), 0) < 0 {
-        return -1;
+        return abi::answer::FAILED;
     }
     s.free_offset += entry_size as u16;
     0
@@ -827,7 +819,7 @@ unsafe fn write_header_and_entry(
 ) -> i32 {
     let total = HEADER_SIZE + ENTRY_HEADER_SIZE + value_len;
     if total > SECTOR_SIZE {
-        return -12;
+        return abi::answer::NO_MEMORY;
     }
 
     // Build in page buffer (on stack)
@@ -902,7 +894,7 @@ unsafe fn append_entry(
     let entry_size = ENTRY_HEADER_SIZE + value_len;
 
     if start + entry_size > SECTOR_SIZE {
-        return -12;
+        return abi::answer::NO_MEMORY;
     }
 
     // Determine which page(s) this entry spans
@@ -1273,7 +1265,7 @@ unsafe fn store_op(s: &mut FlashState, handle: i32, op: u32, arg: &mut [u8]) -> 
     use abi::registry::storage_block as SB;
     if s.data_offset == 0 {
         // The partition is read on the first step.
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let caps = store_caps();
     match op {
@@ -1281,18 +1273,18 @@ unsafe fn store_op(s: &mut FlashState, handle: i32, op: u32, arg: &mut [u8]) -> 
             if caps.encode(arg) {
                 0
             } else {
-                E_INVAL
+                answer::INVALID
             }
         }
         SB::SUBMIT => {
             let Some(r) = Req::decode(arg) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             if !caps.admits(&r) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if s.store_busy != 0 || s.store_done != 0 {
-                return E_AGAIN;
+                return answer::RETRY;
             }
             let buf = if r.has_buffer() {
                 match blk_borrow(&*s.syscalls, handle, &r) {
@@ -1330,10 +1322,10 @@ unsafe fn store_op(s: &mut FlashState, handle: i32, op: u32, arg: &mut [u8]) -> 
             if s.store_cpl.encode(arg) {
                 1
             } else {
-                E_INVAL
+                answer::INVALID
             }
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 

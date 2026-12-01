@@ -335,25 +335,25 @@ impl RsaMul {
         out: &mut [RsaLimb],
         units: usize,
     ) -> (usize, bool) {
-        self.step_raw(&m.n, m.n0, m.len, a, b, out, units)
+        let mont = RsaMont {
+            n: &m.n,
+            n0: m.n0,
+            len: m.len,
+        };
+        self.step_raw(mont, a, b, out, units)
     }
 
     /// `step` over a modulus given as its parts, for the modulus's own
     /// preparation.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the modulus, its inverse, the two operands and the accumulator are the row's whole input; a struct for them would be built and torn down per row"
-    )]
     pub fn step_raw(
         &mut self,
-        n: &[RsaLimb],
-        n0: RsaLimb,
-        len: usize,
+        m: RsaMont<'_>,
         a: &[RsaLimb],
         b: &[RsaLimb],
         out: &mut [RsaLimb],
         units: usize,
     ) -> (usize, bool) {
+        let RsaMont { n, n0, len } = m;
         let mut used = 0;
         while used < units && self.row < len {
             rsa_cios_row(&mut self.t, a, b[self.row], n, n0, len);
@@ -375,6 +375,15 @@ impl RsaMul {
         rsa_select(out, &d[..len], keep, len);
         (used, true)
     }
+}
+
+/// The parts of a modulus a Montgomery product reads: its limbs, the
+/// constant `-n[0]^{-1} mod 2^LIMB_BITS`, and its width in limbs.
+#[derive(Clone, Copy)]
+pub struct RsaMont<'a> {
+    pub n: &'a [RsaLimb],
+    pub n0: RsaLimb,
+    pub len: usize,
 }
 
 // ── A prepared modulus ────────────────────────────────────────────────────
@@ -466,10 +475,14 @@ impl RsaModulus {
         }
         while left > 0 && self.sq_left > 0 {
             let len = self.len;
-            let n0 = self.n0;
-            let (used, done) =
-                self.mul
-                    .step_raw(&self.n, n0, len, &self.r2, &self.r2, &mut self.tmp, left);
+            let mont = RsaMont {
+                n: &self.n,
+                n0: self.n0,
+                len,
+            };
+            let (used, done) = self
+                .mul
+                .step_raw(mont, &self.r2, &self.r2, &mut self.tmp, left);
             left -= used;
             if done {
                 self.r2[..len].copy_from_slice(&self.tmp[..len]);

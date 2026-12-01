@@ -11,21 +11,7 @@
 //! `Generation`); devices read fields in place and use the in-place mutators
 //! for the two fields a booting node updates (`state`, `boot_attempts`).
 
-// ── CRC32 (IEEE) — pointer-record integrity ───────────────────────────
-
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in data {
-        crc ^= b as u32;
-        let mut i = 0;
-        while i < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            i += 1;
-        }
-    }
-    !crc
-}
+use super::crc32;
 
 // ── Generation pointer records (A/B, epoch-selected) ─────────────────
 

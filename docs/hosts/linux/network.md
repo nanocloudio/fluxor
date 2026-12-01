@@ -1,0 +1,59 @@
+# The network on a Linux host
+
+The hosted runtime ordinarily uses `linux_net` (host sockets) and no `ip`.
+A graph that needs a stack owning its connections — the transport-continuity
+surfaces checkpoint them — runs `ip` over the `linux_eth` native frame
+driver instead.
+
+[`ip`](../../../modules/foundation/ip/README.md) states what the stack does on
+every target.
+
+## linux_net
+
+Source: `modules/platform/linux/linux_net/`. It is the host net provider of
+[network.md](../../architecture/network.md#the-host-net-provider).
+
+On the Linux target there is ordinarily no IP module in the graph. The
+`linux_net` platform module presents the same lanes over the net_proto
+surface and bridges them to host sockets, so the same consumer modules run
+unchanged. The Linux variant of `stacks/net.toml` instantiates it. A host
+provider serves it out of the runtime's process: the build realises the
+instance as `fluxor-provider-net`, which also serves
+`net_route` and `net_policy` and takes address control on the lane's one
+static channel (`addr_ctl` / `addr_evt`). A static channel carries fixed-role
+channels alone: socket traffic on one is refused at build. Every lane —
+the node graph's, attached first, and each workload's — is one of the
+provider's dynamic lanes, drained in attach order; records cross whole on
+shared rings, and the runtime tells the provider each lane's owner and what
+that owner may claim (see the module's README). A lane the provider cannot
+carry is closed, its events ending in error.
+
+## linux_eth
+
+A graph that needs the stack itself — the transport-continuity surfaces
+checkpoint connections `ip` owns, which a host socket is not — runs `ip`
+over `linux_eth` instead: an Ethernet frame driver on a Linux interface,
+either an `AF_PACKET` socket bound to an existing one (with no address of its
+own, in a network namespace the runtime owns) or a TAP. It is the host
+provider `fluxor-provider-eth`, the one process that
+keeps `CAP_NET_RAW` for it; frames cross the lane as `[len:u16 LE][frame]`
+records.
+
+## Wiring linux_net in a node graph
+
+A node graph on the Linux target names the provider by its module name: its
+consumers' net commands go to `linux_net.net_in` and its events come from
+`linux_net.net_out`, one pair of edges per consumer, each a lane of the node
+owner. A workload's wiring does not name it: it names the role `node_net`,
+which the composer binds to `linux_net` on this target.
+
+```yaml
+wiring:
+  - from: linux_net.net_out
+    to: front.cipher_in
+  - from: front.cipher_out
+    to: linux_net.net_in
+```
+
+`platform: { net: {} }` brings `linux_net` on the Linux target; `stacks/net.toml`
+names it as the Linux variant.

@@ -30,7 +30,7 @@ use super::super::key_vault::share;
 /// ```
 ///
 /// `data` must leave room for [`SEAL_OVERHEAD`] more than `len`. Answers the
-/// sealed length, or `EINVAL` when `len` exceeds what `data` or the provider
+/// sealed length, or `INVALID` when `len` exceeds what `data` or the provider
 /// takes. [`seal_arg`] encodes the record.
 pub use super::super::super::registry::storage_custody::SEAL;
 
@@ -70,7 +70,7 @@ pub use super::super::super::registry::storage_custody::SPLIT;
 /// Each envelope is `share::P256_LEN` bytes, opened by the named custodian's
 /// key. Answers [`DRILL_REBUILDS`] when the two shares rebuild this
 /// volume's key, [`DRILL_OTHER_KEY`] when they rebuild another key, and an
-/// errno when they do not combine.
+/// answer when they do not combine.
 pub use super::super::super::registry::storage_custody::DRILL;
 
 /// What sealing adds to a payload: the AEAD nonce and tag.

@@ -4,8 +4,9 @@
 //!
 //! An entry is a path (`- some/file.png`, or `{ path: …, name: … }`), or a
 //! build step: `{ name: <n>, build: "@<bound>", from: <path>, params: {…} }`.
-//! A build step composes a Linux graph around the stack the project binds to
-//! `<bound>` ([`build_step_graph`]), runs it on the project's host runtime
+//! A build step composes a graph for the build host (the process host the
+//! tools run on) around the stack the project binds to `<bound>`
+//! ([`build_step_graph`]), runs it on the project's runtime for that host
 //! with `input` set to the absolute path of `from` and its `params` beside
 //! it (a `${asset:<name>}` there names an asset declared earlier, and
 //! resolves to its file), and keeps what it writes
@@ -14,7 +15,7 @@
 //! into its `fluxor.assets` section.
 //!
 //! `${asset:<name>}` resolves by the graph's target family: `asset://<name>`
-//! on wasm, the asset file's absolute path on linux, and on a family whose
+//! on wasm, the asset file's absolute path on a process host, and on a family whose
 //! node image carries programs (rp2, bcm, uefi) a program of the module
 //! instance whose param names it, `program:<slot>`. Resolving it never runs
 //! a build step, so a check renders the path a build would write.
@@ -416,8 +417,8 @@ enum Mechanism {
 fn mechanism(family: &str) -> Option<Mechanism> {
     match family {
         "wasm" => Some(Mechanism::BundleUrl),
-        "linux" => Some(Mechanism::File),
         "rp2" | "bcm" | "uefi" => Some(Mechanism::Program),
+        f if crate::target::is_process_family(f) => Some(Mechanism::File),
         _ => None,
     }
 }
@@ -522,8 +523,8 @@ fn program_count(entry: &Value) -> usize {
 /// target `family`, and record on each module entry the params that named
 /// one ([`ASSET_PARAMS_KEY`]).
 ///
-/// On `wasm` a placeholder becomes `asset://<name>` and on `linux` the asset
-/// file's absolute path, as a whole value or inside a longer one. On a
+/// On `wasm` a placeholder becomes `asset://<name>` and on a process host's
+/// family the asset file's absolute path, as a whole value or inside a longer one. On a
 /// family whose node image carries programs (`rp2`, `bcm`, `uefi`) a module
 /// param whose whole value is the placeholder makes the asset a program of
 /// that instance: an entry `{ file, kind: <name> }` appended to the entry's
@@ -578,8 +579,8 @@ pub fn resolve_placeholders(
     let Some(mechanism) = mechanism(family) else {
         return Err(fail(format!(
             "`{PLACEHOLDER}{}}}`: target family '{family}' gives a module no asset — \
-             `${{asset:}}` resolves on wasm (to `asset://<name>`), on linux (to the asset \
-             file's absolute path) and on rp2, bcm and uefi (to a program of the module \
+             `${{asset:}}` resolves on wasm (to `asset://<name>`), on a process host (to the \
+             asset file's absolute path) and on rp2, bcm and uefi (to a program of the module \
              instance, `program:<slot>`)",
             first()
         )));
@@ -837,11 +838,13 @@ pub fn anchor(config: &mut Value, base: &Path) {
 // Build steps
 // ============================================================================
 
-/// The Linux graph that builds one asset: the stack bound to `binding`,
+/// The graph that builds one asset, for the build host (`host`, the process
+/// host the tools run on): the stack bound to `binding`,
 /// given `input`, writing its `output` to stdout and, where the stack
 /// exports them, its `diagnostics` to stderr and its `exit` code to the
 /// process's.
 pub fn build_step_graph(
+    host: &str,
     binding: &str,
     input: &Path,
     params: &BTreeMap<String, Value>,
@@ -861,7 +864,7 @@ pub fn build_step_graph(
         wiring.push(json!({ "from": format!("{STEP_ALIAS}.exit"), "to": "cli_out.exit_in" }));
     }
     json!({
-        "target": "linux",
+        "target": host,
         "platform": { "cli": {} },
         "include": [{
             "stack": format!("@{binding}"),
@@ -1015,7 +1018,13 @@ fn build_one_asset(
         )));
     }
 
-    let step = build_step_graph(binding, from, params, &exports);
+    let step = build_step_graph(
+        crate::target::build_host()?.name,
+        binding,
+        from,
+        params,
+        &exports,
+    );
     let yaml = serde_yaml::to_string(&step)
         .map_err(|e| Error::Config(format!("{what}: serialise build-step graph: {e}")))?;
     let step_path = dir.join("build.yaml");
@@ -1034,7 +1043,11 @@ fn build_one_asset(
     })
     .map_err(|e| Error::Config(format!("{what}: building its build-step graph: {e}")))?;
 
-    let runtime = crate::project::linux_runtime(project_root);
+    let runtime = built.runtime.clone().ok_or_else(|| {
+        Error::Config(format!(
+            "{what}: the build-step graph's target is no process host with a runtime binary"
+        ))
+    })?;
     if !runtime.is_file() {
         return Err(Error::Config(format!(
             "{what}: no host runtime at {} to run the build step — run `fluxor sync`",
@@ -1091,11 +1104,12 @@ fn build_one_asset(
 mod tests {
     use super::*;
 
+    /// A graph from YAML naming the fixture process host as `$HOST`.
     fn graph(yaml: &str) -> Value {
-        serde_yaml::from_str(yaml).unwrap()
+        serde_yaml::from_str(&crate::test_host::sub(yaml)).unwrap()
     }
 
-    const DECLARED: &str = "target: linux\nassets:\n  - { name: page.doc, build: \"@compiler\", \
+    const DECLARED: &str = "target: $HOST\nassets:\n  - { name: page.doc, build: \"@compiler\", \
                             from: ../docs/page.html }\n  - { path: art/logo.png, name: logo }\n  \
                             - art/font.bin\nmodules:\n  - name: m\n    document: \
                             ${asset:page.doc}\n    logo: \"logo at ${asset:logo}\"\n    font: \
@@ -1222,12 +1236,12 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_is_the_file_on_linux_built_or_not() {
+    fn a_placeholder_is_the_file_on_a_process_host_built_or_not() {
         let mut g = graph(DECLARED);
         resolve_placeholders(
             &mut g,
             Path::new("/p/examples/probe/g.yaml"),
-            "linux",
+            crate::test_host::family(),
             Path::new("/p"),
         )
         .unwrap();
@@ -1251,7 +1265,7 @@ mod tests {
         assert!(
             e.contains("graph `/p/examples/g.yaml`: `${asset:page.doc}`: target family 'esp32' gives a module no asset")
                 && e.contains("wasm")
-                && e.contains("linux")
+                && e.contains("process host")
                 && e.contains("rp2, bcm and uefi"),
             "{e}"
         );
@@ -1266,7 +1280,7 @@ mod tests {
             "{e}"
         );
         let mut none = graph("modules:\n  - { name: m, f: \"${asset:b.bin}\" }\n");
-        let e = resolve_placeholders(&mut none, g, "linux", Path::new("/p"))
+        let e = resolve_placeholders(&mut none, g, crate::test_host::family(), Path::new("/p"))
             .unwrap_err()
             .to_string();
         assert!(e.contains("declares: none"), "{e}");
@@ -1415,7 +1429,7 @@ mod tests {
         // The section, read back by the layout `kernel_abi::program` states.
         use fluxor_abi::kernel_abi::program as pg;
         let section = crate::modules::build_program_section(&programs).unwrap();
-        let u32_at = |at: usize| u32::from_le_bytes(section[at..at + 4].try_into().unwrap());
+        let u32_at = |at: usize| fluxor_abi::wire::le::read_u32(&section, at);
         assert_eq!(u32_at(0), pg::SECTION_MAGIC);
         assert_eq!(section[5], 3);
         assert_eq!(u32_at(8) as usize, section.len());
@@ -1456,7 +1470,7 @@ mod tests {
     }
 
     /// Every family records the params that named an asset, whole value or
-    /// embedded, and the values on wasm and linux are what a module opens
+    /// embedded, and the values on wasm and a process host are what a module opens
     /// through the `fs` contract.
     #[test]
     fn the_params_that_name_an_asset_are_recorded_on_every_family() {
@@ -1465,9 +1479,9 @@ mod tests {
             wasm["modules"][0][ASSET_PARAMS_KEY],
             json!(["document", "font", "logo"])
         );
-        let linux = resolved(DECLARED, "linux");
+        let hosted = resolved(DECLARED, crate::test_host::family());
         assert_eq!(
-            linux["modules"][0][ASSET_PARAMS_KEY],
+            hosted["modules"][0][ASSET_PARAMS_KEY],
             json!(["document", "font", "logo"])
         );
         let rp = resolved(PROGRAMS, "rp2");
@@ -1476,10 +1490,10 @@ mod tests {
             json!(["backup", "document", "fonts"])
         );
         // Under `params:`, in a workload's module and inside a list.
-        let nested = "target: linux\nassets: [a.bin]\nmodules:\n  - name: m\n    params: { f: \"${asset:a.bin}\" }\n    \
+        let nested = "target: $HOST\nassets: [a.bin]\nmodules:\n  - name: m\n    params: { f: \"${asset:a.bin}\" }\n    \
                       list: [x, \"${asset:a.bin}\"]\nworkloads:\n  - name: w\n    modules:\n      - { name: wm, g: \"${asset:a.bin}\" }\n\
                       data:\n  note: { content: \"${asset:a.bin}\" }\n";
-        let g = resolved(nested, "linux");
+        let g = resolved(nested, crate::test_host::family());
         let file = "/p/examples/probe/a.bin";
         assert_eq!(g["modules"][0]["params"]["f"], file);
         assert_eq!(g["modules"][0]["list"][1], file);
@@ -1528,9 +1542,9 @@ mod tests {
                 && e.contains("node image"),
             "{e}"
         );
-        // The same graph on linux reads the file.
+        // The same graph on a process host reads the file.
         assert_eq!(
-            resolved(w, "linux")["workloads"][0]["modules"][0]["rom"],
+            resolved(w, crate::test_host::family())["workloads"][0]["modules"][0]["rom"],
             "/p/examples/probe/a.bin"
         );
     }
@@ -1593,6 +1607,7 @@ mod tests {
             .map(String::from)
             .collect();
         let g = build_step_graph(
+            crate::test_host::host(),
             "compiler",
             Path::new("/p/docs/page.html"),
             &BTreeMap::new(),
@@ -1601,7 +1616,7 @@ mod tests {
         assert_eq!(
             g,
             json!({
-                "target": "linux",
+                "target": crate::test_host::host(),
                 "platform": { "cli": {} },
                 "include": [{
                     "stack": "@compiler",
@@ -1621,7 +1636,13 @@ mod tests {
             ("sizes".to_string(), json!(16)),
         ]
         .into();
-        let g = build_step_graph("compiler", Path::new("/in"), &params, &only);
+        let g = build_step_graph(
+            crate::test_host::host(),
+            "compiler",
+            Path::new("/in"),
+            &params,
+            &only,
+        );
         assert_eq!(
             g["include"][0]["params"],
             json!({ "input": "/in", "fonts": "/p/target/assets/a.gpk", "sizes": 16 })
@@ -1708,7 +1729,7 @@ mod tests {
 
     #[test]
     fn diagnostics_drop_the_runtime_log() {
-        let stderr = "[2026-11-08T10:00:00Z INFO  fluxor_linux] loading config\n\
+        let stderr = "[2026-11-08T10:00:00Z INFO  fluxor_runtime] loading config\n\
                       page.html:3:7: error: unknown property `colour`\n\
                       [1762596000000 WARN  fluxor::kernel] slow step\n\n\
                       page.css:9:1: error: unclosed block\n";

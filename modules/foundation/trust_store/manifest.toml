@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 # The `trust` contract over the host's public root store: `tls` under
 # `trust = "system"` hands this module the peer's chain, the name it dialled
@@ -12,12 +12,12 @@ hardware_targets = ["linux"]
 # opens: /etc/ssl/certs/ca-certificates.crt, /etc/pki/tls/certs/ca-bundle.crt,
 # /etc/ssl/ca-bundle.pem, /etc/ssl/cert.pem. It is read once, at
 # construction, through the `fs` contract (PEM, or concatenated DER); until
-# the read ends VERIFY answers EAGAIN, and a bundle that cannot be read
+# the read ends VERIFY answers RETRY, and a bundle that cannot be read
 # leaves every chain refused as unknown-ca.
 #
 # The verdict: an unordered chain of up to ten certificates is built into a
 # path of at most six intermediates to an anchor of the store, a bounded
-# share per VERIFY call (EAGAIN until done, so a handshake is never held past
+# share per VERIFY call (RETRY until done, so a handshake is never held past
 # its step budget); validity,
 # basicConstraints, pathLenConstraint, keyUsage keyCertSign, serverAuth
 # extended key usage and RFC 5280 name constraints (dNSName, iPAddress, URI)

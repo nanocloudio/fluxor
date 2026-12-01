@@ -18,6 +18,8 @@ args = ["mode", "path", "sample_rate", "channels"]
 # Samples are never dropped: a full lane holds the producer to the device's
 # (or the file's) pace.
 overload = "block"
+# It plays through the host's sound devices.
+privileges = ["audio"]
 
 [[ports]]
 name = "audio"

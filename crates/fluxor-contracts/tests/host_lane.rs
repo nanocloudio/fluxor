@@ -1,0 +1,413 @@
+//! The host lane's messages and ring header: their bytes, locked. Every host
+//! implements these; a change here is a change every host's binding sees.
+
+use fluxor_contracts::channel_table::Entry;
+use fluxor_contracts::host_lane::call::{CallHead, Caller, Span, CALL_HDR};
+use fluxor_contracts::host_lane::link::{self, OwnerFact};
+use fluxor_contracts::host_lane::{
+    dir, gate, handles, lane, owner_event, parse_slot_gen, ring, slot_gen, wants, Accept, Gate,
+    Hello, LaneEntry, LaneMsg, OwnerEvent, ACCEPT, GATE, HELLO, LANE, OWNER_EVENT, OWNER_RELEASED,
+    PACKET_MAX, RELEASED,
+};
+
+#[test]
+fn the_kinds_are_locked() {
+    use fluxor_contracts::host_lane as k;
+    assert_eq!(
+        [
+            k::HELLO,
+            k::ACCEPT,
+            k::REFUSE,
+            k::RING,
+            k::STOP,
+            k::RELEASED,
+            k::UNABLE,
+            k::OWNER_EVENT,
+            k::LANE,
+            k::LANE_RING,
+            k::GATE,
+            k::OWNER_RELEASED,
+            k::END,
+            k::SETTLE,
+            k::EXIT,
+            k::READY,
+        ],
+        [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17]
+    );
+    assert_eq!((wants::LANES, wants::ENDS), (1, 4));
+    assert_eq!((owner_event::READY, owner_event::FAILED), (1, 2));
+    assert_eq!(
+        (link::OWNER, link::OWNER_GONE, link::OWNER_HANDLES_MAX),
+        (1, 2, 1)
+    );
+    assert_eq!((link::PEER, link::PEER_HANDLES), (3, 1));
+    assert_eq!((lane::ADD, lane::DEL, lane::DRAIN), (1, 2, 3));
+    assert_eq!((dir::DOWN, dir::UP, dir::BOTH), (1, 2, 3));
+    assert_eq!((gate::PORT, gate::LANE, gate::OPEN), (0, 1, 1));
+    assert_eq!((handles::MAX, handles::LANE_ADD, PACKET_MAX), (64, 2, 4096));
+}
+
+#[test]
+fn hello_bytes_are_locked() {
+    let mut e = Entry::EMPTY;
+    e.content_type[..3].copy_from_slice(b"Raw");
+    e.ct_len = 3;
+    e.framing = 2;
+    e.len_off = 1;
+    e.len_width = 2;
+    e.len_add = 0x0102_0304;
+    e.max_record = 0x0A0B_0C0D;
+    let h = Hello {
+        digest: [0x11; 32],
+        incarnation: [0x22; 16],
+        wants: wants::ENDS,
+        contracts: vec![0x0506],
+        table: vec![LaneEntry {
+            entry: e,
+            dirs: dir::BOTH,
+        }],
+    };
+    let mut want = vec![HELLO];
+    want.extend_from_slice(b"FXLN");
+    want.extend_from_slice(&[0x11; 32]);
+    want.extend_from_slice(&[0x22; 16]);
+    want.extend_from_slice(&[4, 1, 0x06, 0x05, 1]);
+    want.extend_from_slice(&[3, b'R', b'a', b'w', 2, 1, 2]);
+    want.extend_from_slice(&[0x04, 0x03, 0x02, 0x01, 0x0D, 0x0C, 0x0B, 0x0A, 3]);
+    assert_eq!(h.encode(), want);
+    assert_eq!(Hello::parse(&want), Some(h));
+    assert_eq!(Hello::parse(&want[..want.len() - 1]), None);
+    let mut trailing = want.clone();
+    trailing.push(0);
+    assert_eq!(Hello::parse(&trailing), None);
+}
+
+#[test]
+fn accept_bytes_are_locked() {
+    let a = Accept {
+        rings: vec![(0, dir::DOWN), (0, dir::UP), (2, dir::UP)],
+        lanes: 0x0102,
+    };
+    let want = vec![ACCEPT, 3, 0, 1, 0, 2, 2, 2, 0x02, 0x01];
+    assert_eq!(a.encode(), Some(want.clone()));
+    assert_eq!(Accept::parse(&want), Some(a));
+    assert_eq!(Accept::parse(&want[..want.len() - 1]), None);
+    let too_many = Accept {
+        rings: vec![(0, dir::DOWN); handles::MAX + 1],
+        lanes: 0,
+    };
+    assert_eq!(too_many.encode(), None);
+}
+
+#[test]
+fn owner_event_bytes_are_locked() {
+    let e = OwnerEvent {
+        slot: 0x0102,
+        generation: 0x0304_0506,
+        event: owner_event::FAILED,
+        rc: -12,
+    };
+    let want = vec![
+        OWNER_EVENT,
+        0x02,
+        0x01,
+        0x06,
+        0x05,
+        0x04,
+        0x03,
+        2,
+        0xF4,
+        0xFF,
+        0xFF,
+        0xFF,
+    ];
+    assert_eq!(e.encode().to_vec(), want);
+    assert_eq!(OwnerEvent::parse(&want), Some(e));
+    let mut ready_with_code = want.clone();
+    ready_with_code[7] = owner_event::READY;
+    assert_eq!(OwnerEvent::parse(&ready_with_code), None);
+    let mut failed_without = want.clone();
+    failed_without[8..].fill(0);
+    assert_eq!(OwnerEvent::parse(&failed_without), None);
+    assert_eq!(OwnerEvent::parse(&want[..11]), None);
+}
+
+#[test]
+fn call_head_bytes_are_locked() {
+    let head = CallHead {
+        call: 7,
+        contract: 0x0017,
+        opcode: 0x1700,
+        handle: -1,
+        caller: Caller {
+            slot: 3,
+            generation: 4,
+            owner_uid: [0; 16],
+            authority_uid: [0; 16],
+        },
+        admitted: Some((0x0102, 0x0304_0506)),
+    };
+    let mut rec = Vec::new();
+    head.encode(&[9, 9], 0, &[], &mut rec);
+    assert_eq!(CALL_HDR, 64);
+    assert_eq!(&rec[56..64], &[0x02, 0x01, 1, 0, 0x06, 0x05, 0x04, 0x03]);
+    let c = CallHead::parse(&rec, Span::None).unwrap();
+    assert_eq!(c.head, head);
+    let none = CallHead {
+        admitted: None,
+        ..head
+    };
+    none.encode(&[9, 9], 0, &[], &mut rec);
+    assert_eq!(&rec[56..64], &[0; 8]);
+    assert_eq!(
+        CallHead::parse(&rec, Span::None).unwrap().head.admitted,
+        None
+    );
+    rec[58] = 2;
+    assert_eq!(
+        CallHead::parse(&rec, Span::None),
+        None,
+        "an unknown admitted word"
+    );
+}
+
+#[test]
+fn link_owner_bytes_are_locked() {
+    let f = OwnerFact {
+        slot: 0x0102,
+        generation: 0x0304_0506,
+        owner_uid: [0x77; 16],
+        process: 0x0A0B_0C0D,
+    };
+    let mut want = vec![link::OWNER, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03];
+    want.extend_from_slice(&[0x77; 16]);
+    want.extend_from_slice(&[0x0D, 0x0C, 0x0B, 0x0A]);
+    assert_eq!(f.encode().to_vec(), want);
+    assert_eq!(OwnerFact::parse(&want), Some(f));
+    let mut none = want.clone();
+    none[23..27].fill(0);
+    assert_eq!(OwnerFact::parse(&none), None, "a fact names a process");
+    assert_eq!(
+        link::owner_gone(0x0102, 0x0304_0506),
+        [link::OWNER_GONE, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03]
+    );
+    assert_eq!(
+        link::parse_owner_gone(&link::owner_gone(1, 2)),
+        Some((1, 2))
+    );
+}
+
+/// The spawner's `PEER` on a provider's link channel: its kind alone, the
+/// link end its one handle.
+#[test]
+fn link_peer_bytes_are_locked() {
+    assert_eq!(link::peer(), [0x03]);
+    assert!(link::is_peer(&[0x03]));
+    assert!(!link::is_peer(&[0x03, 0x00]), "PEER carries no body");
+    assert!(!link::is_peer(&[link::OWNER]));
+    assert!(!link::is_peer(&[]));
+}
+
+#[test]
+fn lane_bytes_are_locked() {
+    let m = LaneMsg {
+        op: lane::ADD,
+        key: 9,
+        owner_slot: 0x0102,
+        owner_generation: 0x0304_0506,
+        max_record: 0x0A0B_0C0D,
+    };
+    let want = vec![
+        LANE, 1, 9, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03, 0x0D, 0x0C, 0x0B, 0x0A,
+    ];
+    assert_eq!(m.encode().to_vec(), want);
+    assert_eq!(LaneMsg::parse(&want), Some(m));
+}
+
+#[test]
+fn gate_bytes_are_locked() {
+    let g = Gate {
+        on: gate::LANE,
+        index: 4,
+        owner_slot: 0x0102,
+        owner_generation: 0x0304_0506,
+        flags: gate::OPEN,
+        grants: vec![0xAA, 0xBB],
+    };
+    let want = vec![
+        GATE, 1, 4, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03, 1, 0xAA, 0xBB,
+    ];
+    assert_eq!(g.encode(), Some(want.clone()));
+    assert_eq!(Gate::parse(&want), Some(g));
+    let mut unknown_flag = want.clone();
+    unknown_flag[9] = 2;
+    assert_eq!(Gate::parse(&unknown_flag), None);
+}
+
+#[test]
+fn slot_generation_bytes_are_locked() {
+    for kind in [RELEASED, OWNER_RELEASED] {
+        let want = [kind, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03];
+        assert_eq!(slot_gen(kind, 0x0102, 0x0304_0506), want);
+        assert_eq!(parse_slot_gen(kind, &want), Some((0x0102, 0x0304_0506)));
+        assert_eq!(parse_slot_gen(kind, &want[..6]), None);
+    }
+}
+
+#[test]
+fn the_ring_header_is_locked() {
+    assert_eq!(ring::MAGIC, *b"FXLN");
+    assert_eq!(
+        (
+            ring::OFF_CAP,
+            ring::OFF_MAX,
+            ring::OFF_PROD,
+            ring::OFF_CONS,
+            ring::OFF_WAIT,
+            ring::OFF_ROOM,
+            ring::HEADER
+        ),
+        (4, 8, 16, 24, 32, 36, 64)
+    );
+    assert_eq!(ring::PAD, u32::MAX);
+    assert_eq!(ring::footprint(0), 4);
+    assert_eq!(ring::footprint(5), 12);
+    assert_eq!(ring::capacity_for(10), 256);
+    assert_eq!(ring::capacity_for(1000), 2008);
+}
+
+#[test]
+fn the_capacity_rule_is_locked() {
+    assert_eq!(ring::CAPACITY_MAX, 16 << 20);
+    // The least wins below it, a want is rounded up to 4, and the most is
+    // CAPACITY_MAX unless two records need more.
+    assert_eq!(ring::capacity_with(10, 0), 256);
+    assert_eq!(ring::capacity_with(10, 1001), 1004);
+    assert_eq!(ring::capacity_with(1000, 1500), 2008);
+    assert_eq!(ring::capacity_with(10, usize::MAX), 16 << 20);
+    assert_eq!(
+        ring::capacity_with(10 << 20, usize::MAX),
+        2 * ((10 << 20) + 4)
+    );
+    assert!(ring::capacity_ok(10, 256));
+    assert!(ring::capacity_ok(10, 16 << 20));
+    assert!(!ring::capacity_ok(10, 252), "below two records");
+    assert!(!ring::capacity_ok(10, 258), "not a multiple of 4");
+    assert!(!ring::capacity_ok(10, (16 << 20) + 4), "beyond the most");
+    assert!(ring::capacity_ok(10 << 20, 2 * ((10 << 20) + 4)));
+}
+
+#[test]
+fn the_spawner_kinds_and_words_are_locked() {
+    use fluxor_contracts::host_lane::spawner as s;
+    assert_eq!(
+        [
+            s::IMAGE,
+            s::SPAWN,
+            s::SPAWNED,
+            s::REFUSED,
+            s::EXITED,
+            s::SIGNAL
+        ],
+        [64, 65, 66, 67, 68, 69]
+    );
+    assert_eq!((s::signal::TERM, s::signal::KILL), (1, 2));
+    assert_eq!(
+        [
+            s::refused::UNKNOWN,
+            s::refused::TOLD,
+            s::refused::ABSENT,
+            s::refused::PIN,
+            s::refused::IDENTITY,
+            s::refused::START,
+            s::refused::HANDLES,
+            s::refused::PROTOCOL
+        ],
+        [1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!((s::handles::IMAGE_MAX, s::handles::SPAWN), (1, 1));
+    assert_eq!(s::RUNTIME_TOLD, &["clock_origin_us", "mailbox_bytes"]);
+    assert!(s::told_admissible(""));
+    assert!(s::told_admissible("clock_origin_us=5 mailbox_bytes=0:64"));
+    assert!(!s::told_admissible("clock_origin_us=5 state_dir=/"));
+    assert!(!s::told_admissible("module_type=x"));
+    assert!(!s::told_admissible("not-a-word"));
+}
+
+#[test]
+fn spawn_bytes_are_locked() {
+    use fluxor_contracts::host_lane::spawner::{Spawn, SPAWN};
+    let m = Spawn {
+        request: 0x0102_0304,
+        instance: 0x0506,
+        record: [0xAB; 32],
+        told: b"clock_origin_us=7".to_vec(),
+    };
+    let p = m.encode().unwrap();
+    let mut want = vec![SPAWN, 4, 3, 2, 1, 6, 5];
+    want.extend_from_slice(&[0xAB; 32]);
+    want.extend_from_slice(&[17, 0]);
+    want.extend_from_slice(b"clock_origin_us=7");
+    assert_eq!(p, want);
+    assert_eq!(Spawn::parse(&p), Some(m.clone()));
+    assert_eq!(Spawn::parse(&p[..p.len() - 1]), None, "short told");
+    let mut long = p.clone();
+    long.push(b'x');
+    assert_eq!(Spawn::parse(&long), None, "trailing bytes");
+    let too_long = Spawn {
+        told: vec![b'a'; PACKET_MAX],
+        ..m
+    };
+    assert_eq!(too_long.encode(), None);
+}
+
+#[test]
+fn spawner_answer_bytes_are_locked() {
+    use fluxor_contracts::host_lane::spawner::{
+        Exited, Refused, Signal, Spawned, EXITED, REFUSED, SIGNAL, SPAWNED,
+    };
+    let sp = Spawned {
+        request: 1,
+        child: 0x0A0B_0C0D,
+        process: 0x1122_3344,
+    };
+    assert_eq!(
+        sp.encode(),
+        [SPAWNED, 1, 0, 0, 0, 0x0D, 0x0C, 0x0B, 0x0A, 0x44, 0x33, 0x22, 0x11]
+    );
+    assert_eq!(Spawned::parse(&sp.encode()), Some(sp));
+
+    let r = Refused {
+        request: 2,
+        reason: 4,
+        why: b"pin".to_vec(),
+    };
+    assert_eq!(r.encode(), vec![REFUSED, 2, 0, 0, 0, 4, b'p', b'i', b'n']);
+    assert_eq!(Refused::parse(&r.encode()), Some(r));
+    let long = Refused {
+        request: 2,
+        reason: 4,
+        why: vec![b'x'; 2 * PACKET_MAX],
+    };
+    assert_eq!(long.encode().len(), PACKET_MAX, "a long reason is cut");
+
+    let e = Exited {
+        child: 3,
+        status: -9,
+    };
+    assert_eq!(e.encode(), [EXITED, 3, 0, 0, 0, 0xF7, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(Exited::parse(&e.encode()), Some(e));
+
+    let s = Signal {
+        child: 5,
+        signal: 2,
+    };
+    assert_eq!(s.encode(), [SIGNAL, 5, 0, 0, 0, 2]);
+    assert_eq!(Signal::parse(&s.encode()), Some(s));
+    assert_eq!(
+        Signal::parse(&[SIGNAL, 5, 0, 0, 0, 3]),
+        None,
+        "only TERM and KILL"
+    );
+    assert_eq!(Signal::parse(&[SIGNAL, 5, 0, 0, 0, 0]), None);
+}

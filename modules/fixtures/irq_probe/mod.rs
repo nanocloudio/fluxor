@@ -15,14 +15,6 @@
 //! to core 1).
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -38,7 +30,7 @@ struct IrqProbeState {
     out_chan: i32,
     /// Count of `module_isr_entry` dispatches (incremented from ISR context).
     isr_calls: u32,
-    /// The first input bridge's handle, or the errno `SELF_BRIDGE` answered.
+    /// The first input bridge's handle, or the answer `SELF_BRIDGE` answered.
     in_bridge: i32,
     /// Last bridge `POLL` return code (proves the ISR-bridge ABI is reachable).
     poll_rc: i32,
@@ -64,10 +56,10 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<IrqProbeState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut IrqProbeState);
         s.syscalls = syscalls as *const SyscallTable;
@@ -106,13 +98,13 @@ pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
 pub extern "C" fn module_isr_entry(state: *mut u8) -> i32 {
     unsafe {
         if state.is_null() {
-            return -1;
+            return abi::answer::FAILED;
         }
         let s = &mut *(state as *mut IrqProbeState);
         s.isr_calls = s.isr_calls.wrapping_add(1);
         // Exercise the ISR-safe bridge ABI from real ISR context. With no
         // bridge wired the poll is refused, but the call COMPLETING (not
-        // EACCES, not a fault that would stall dispatch) validates that the
+        // DENIED, not a fault that would stall dispatch) validates that the
         // §D7 exemption works on silicon.
         if !s.syscalls.is_null() {
             let sys = &*s.syscalls;

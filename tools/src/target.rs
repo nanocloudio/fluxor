@@ -10,7 +10,7 @@
 //! tooling must not carry alias tables.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -44,6 +44,8 @@ struct TomlSiliconFile {
 
 #[derive(Deserialize, Default)]
 struct TomlKernelConfig {
+    /// The kernel is a process of a host operating system.
+    process: Option<bool>,
     state_arena_kb: Option<u32>,
     buffer_arena_kb: Option<u32>,
     module_code_kb: Option<u32>,
@@ -456,6 +458,8 @@ struct TomlBuildConfig {
     loader_target: Option<String>,
     /// Where the firmware looks for that loader on the boot volume.
     loader_path: Option<String>,
+    /// The runtime binary a process host's graphs run on.
+    runtime_bin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -561,6 +565,212 @@ struct TomlBoardMeta {
     description: String,
 }
 
+// ── The embedded catalog ────────────────────────────────────────────────────
+
+/// The node network role: the end a workload's `wiring:` names for the node's
+/// network (`node_net.net_out`, `node_net.net_in`). The composer maps it to
+/// the node's net module ([`TargetDescriptor::net_module`]).
+pub const NODE_NET: &str = "node_net";
+
+/// The node network module of a target that declares none in `[platform.net]
+/// module`: Fluxor's own stack.
+pub const NODE_NET_DEFAULT: &str = "ip";
+
+/// Every module that is some target's node network: each catalog target's
+/// `[platform.net] module`, and [`NODE_NET_DEFAULT`]. A workload names none of
+/// them; it names the role, [`NODE_NET`].
+pub fn node_net_modules() -> Vec<&'static str> {
+    let mut out = vec![NODE_NET_DEFAULT];
+    for t in catalog() {
+        if let Some(m) = t.str("platform.net", "module") {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// The node network module of `target` (a target or runtime of the
+/// catalog): its `[platform.net] module`, else [`NODE_NET_DEFAULT`].
+pub fn net_module_of(target: &str) -> &'static str {
+    catalog_target(target)
+        .and_then(|t| t.str("platform.net", "module"))
+        .unwrap_or(NODE_NET_DEFAULT)
+}
+
+/// A target of the catalog the CLI was built with (`tools/build.rs`): its own
+/// TOML and, for a board, the TOML of the silicon or host it stands on.
+pub struct CatalogTarget {
+    /// The target's name (its file stem).
+    pub name: &'static str,
+    own: toml::Table,
+    base: Option<toml::Table>,
+}
+
+impl CatalogTarget {
+    /// `[<table>] <key>`, the target's own value first, then its base's.
+    /// `table` may be dotted (`platform.net`).
+    pub fn value(&self, table: &str, key: &str) -> Option<&toml::Value> {
+        self.table(table)
+            .and_then(|t| t.get(key))
+            .or_else(|| table_in(self.base.as_ref()?, table)?.get(key))
+    }
+
+    /// `[<table>] <key>` as a string.
+    pub fn str(&self, table: &str, key: &str) -> Option<&str> {
+        self.value(table, key)?.as_str()
+    }
+
+    /// `[<table>] <key>` as a boolean.
+    pub fn bool(&self, table: &str, key: &str) -> Option<bool> {
+        self.value(table, key)?.as_bool()
+    }
+
+    /// `[<table>] <key>` as a list of strings (empty when absent).
+    pub fn strs(&self, table: &str, key: &str) -> Vec<&str> {
+        self.value(table, key)
+            .and_then(toml::Value::as_array)
+            .map(|a| a.iter().filter_map(toml::Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// A whole table, the target's own first, then its base's.
+    pub fn table(&self, table: &str) -> Option<&toml::Table> {
+        table_in(&self.own, table).or_else(|| table_in(self.base.as_ref()?, table))
+    }
+
+    /// The runtime this target is (`[target] runtime`).
+    pub fn runtime(&self) -> Option<&str> {
+        self.str("target", "runtime")
+    }
+
+    /// A process host (`[kernel] process = true`, its own or its base's).
+    pub fn is_process(&self) -> bool {
+        self.bool("kernel", "process").unwrap_or(false)
+    }
+
+    /// A board (it stands on a silicon or a host).
+    pub fn is_board(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// A host target (`targets/host/`).
+    pub fn is_host(&self) -> bool {
+        crate::capacity::catalog::HOST_NAMES.contains(&self.name)
+    }
+}
+
+/// The table at a dotted path of `doc`.
+fn table_in<'a>(doc: &'a toml::Table, path: &str) -> Option<&'a toml::Table> {
+    let mut t = doc;
+    for part in path.split('.') {
+        t = t.get(part)?.as_table()?;
+    }
+    Some(t)
+}
+
+/// Every target of the embedded catalog, parsed once.
+pub fn catalog() -> &'static [CatalogTarget] {
+    static CATALOG: std::sync::OnceLock<&'static [CatalogTarget]> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let parse = |t: &str| toml::from_str::<toml::Table>(t).unwrap_or_default();
+        let rows: Vec<CatalogTarget> = crate::capacity::catalog::TARGET_CATALOG
+            .iter()
+            .map(|&(name, own, base)| CatalogTarget {
+                name,
+                own: parse(own),
+                base: base.map(parse),
+            })
+            .collect();
+        Box::leak(rows.into_boxed_slice())
+    })
+}
+
+/// Every target of the embedded catalog as text: `(name, its TOML, is a
+/// board)`.
+pub fn catalog_text() -> impl Iterator<Item = (&'static str, &'static str, bool)> {
+    crate::capacity::catalog::TARGET_CATALOG
+        .iter()
+        .map(|&(name, own, base)| (name, own, base.is_some()))
+}
+
+/// The catalog target named `name`.
+pub fn catalog_target(name: &str) -> Option<&'static CatalogTarget> {
+    catalog().iter().find(|t| t.name == name)
+}
+
+/// The class token a module manifest's `hardware_targets` may name for every
+/// process host: each runtime a catalog TOML with `[kernel] process = true`
+/// names.
+pub const PROCESS_CLASS: &str = "process";
+
+/// The runtimes of the catalog's process hosts, in catalog order.
+pub fn process_runtimes() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for t in catalog().iter().filter(|t| t.is_process()) {
+        if let Some(rt) = t.runtime() {
+            if !out.contains(&rt) {
+                out.push(rt);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `runtime` is the runtime of a process host.
+pub fn is_process_runtime(runtime: &str) -> bool {
+    process_runtimes().contains(&runtime)
+}
+
+/// Whether the catalog target (or runtime) `name` is a process host.
+pub fn is_process_target(name: &str) -> bool {
+    catalog_target(name).is_some_and(CatalogTarget::is_process) || is_process_runtime(name)
+}
+
+/// Whether `family` is the `[target] family` of a process host.
+pub fn is_process_family(family: &str) -> bool {
+    process_hosts().any(|h| h.str("target", "family") == Some(family))
+}
+
+/// The process hosts of the catalog (host TOMLs, not the boards standing on
+/// them).
+pub fn process_hosts() -> impl Iterator<Item = &'static CatalogTarget> {
+    catalog().iter().filter(|t| t.is_process() && t.is_host())
+}
+
+/// The host targets of the catalog (`targets/host/`).
+pub fn hosts() -> impl Iterator<Item = &'static CatalogTarget> {
+    catalog().iter().filter(|t| t.is_host())
+}
+
+/// The build host: the catalog's process host whose `[target] family` is the
+/// operating system the tools run on. It is used only for what runs on this
+/// machine (the runtime a run spawns, the synthesised scenario host); it never
+/// picks a graph's target. None, or more than one, is an error naming the
+/// candidates.
+pub fn build_host() -> Result<&'static CatalogTarget> {
+    let os = std::env::consts::OS;
+    let matching: Vec<_> = process_hosts()
+        .filter(|t| t.str("target", "family") == Some(os))
+        .collect();
+    match matching.as_slice() {
+        [one] => Ok(one),
+        [] => Err(Error::Config(format!(
+            "no process host of the target catalog runs on this machine's operating system \
+             `{os}` (process hosts: {})",
+            process_hosts()
+                .map(|t| t.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        many => Err(Error::Config(format!(
+            "more than one process host of the target catalog runs on `{os}`: {}",
+            many.iter().map(|t| t.name).collect::<Vec<_>>().join(", ")
+        ))),
+    }
+}
+
 // ── Public types ────────────────────────────────────────────────────────────
 
 /// Which registry directory a target name resolved through. Boards deploy,
@@ -595,6 +805,12 @@ pub struct TargetDescriptor {
     /// module (`[host_provider]`), an executable the host runs. A graph
     /// composing one for a target without it is refused.
     pub host_providers: bool,
+    /// `[kernel] process`: the kernel is a process of a host operating
+    /// system, built with its standard library (a process host).
+    pub process: bool,
+    /// `[platform.net] module`: the module the node network role
+    /// (`node_net`) names on this target, where it declares one.
+    pub net_module: Option<String>,
     /// Board description, if loaded via board file
     pub board_description: Option<String>,
     /// Build configuration (None for validation-only targets)
@@ -725,6 +941,9 @@ pub struct BuildConfig {
     /// volume (`EFI/BOOT/BOOTAA64.EFI`, the firmware's default).
     pub loader_target: Option<String>,
     pub loader_path: Option<String>,
+    /// `[build] runtime_bin`: the runtime binary a process host's graphs run
+    /// on, built for `rust_target`.
+    pub runtime_bin: Option<String>,
 }
 
 /// Pin assignment table for a peripheral bus.
@@ -871,10 +1090,47 @@ impl TargetDescriptor {
         &self.runtime
     }
 
-    /// True for host-level targets (`linux`, `wasm`) — fluxor as a
-    /// process on an OS/runtime rather than a board or bare silicon.
+    /// True for host-level targets (`targets/host/`) — fluxor on an OS, a
+    /// browser or firmware rather than a board or bare silicon.
     pub fn is_host(&self) -> bool {
         self.kind == TargetKind::Host
+    }
+
+    /// A process host: the kernel runs as a process of a host operating
+    /// system (`[kernel] process = true`, its own or the host's a board
+    /// stands on).
+    pub fn is_process(&self) -> bool {
+        self.process
+    }
+
+    /// The runtime binary this target's graphs run on (`[build]
+    /// runtime_bin`), for a process host that declares one.
+    pub fn runtime_bin(&self) -> Option<&str> {
+        self.build.as_ref()?.runtime_bin.as_deref()
+    }
+
+    /// The module the node network role (`node_net`) names here: the
+    /// target's `[platform.net] module`, else Fluxor's own `ip`.
+    pub fn net_module(&self) -> &str {
+        self.net_module.as_deref().unwrap_or(NODE_NET_DEFAULT)
+    }
+
+    /// Where this target's runtime binary is built under `project_root`
+    /// (`target/<rust_target>/release/<runtime_bin>`), for a process host.
+    pub fn runtime_path(&self, project_root: &Path) -> Result<PathBuf> {
+        let build = self.build.as_ref();
+        match (build, self.runtime_bin()) {
+            (Some(b), Some(bin)) if self.process => Ok(project_root
+                .join("target")
+                .join(&b.rust_target)
+                .join("release")
+                .join(bin)),
+            _ => Err(Error::Config(format!(
+                "target '{}' is not a process host with a runtime binary \
+                 (`[kernel] process = true` and `[build] runtime_bin`)",
+                self.build_id()
+            ))),
+        }
     }
 
     /// Display name: "pico2w (RP2350 (dual Cortex-M33))" or "rp2350 (...)"
@@ -984,7 +1240,7 @@ pub fn load_target(name: &str, project_root: &Path) -> Result<TargetDescriptor> 
 // The "did you mean" lookup lives in `tools/src/text_distance.rs`, shared
 // with the library-side `manifest.rs`; the binary-tree callers
 // (stack_expand, config, this file) reach it through this re-export.
-pub(crate) use crate::text_distance::closest_match;
+pub use crate::text_distance::closest_match;
 
 /// Try to resolve `name` under a single root. Returns `Ok(None)`
 /// when neither the board nor silicon file exists — distinct from
@@ -1083,6 +1339,7 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
             module_target: b.module_target,
             loader_target: b.loader_target,
             loader_path: b.loader_path,
+            runtime_bin: b.runtime_bin,
         }
     });
 
@@ -1153,6 +1410,14 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
                 .and_then(|bytes| u32::try_from(bytes / 1024).ok())
         });
 
+    let net_module = silicon
+        .platform
+        .as_ref()
+        .and_then(|p| p.get("net"))
+        .and_then(|n| n.get("module"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
+
     Ok(TargetDescriptor {
         kind,
         id: silicon.target.id,
@@ -1163,6 +1428,12 @@ fn load_silicon_target(path: &Path, kind: TargetKind) -> Result<TargetDescriptor
         runtime: silicon.target.runtime,
         module_abi: silicon.target.module_abi,
         host_providers: silicon.target.host_providers,
+        process: silicon
+            .kernel
+            .as_ref()
+            .and_then(|k| k.process)
+            .unwrap_or(false),
+        net_module,
         build,
         max_pin: silicon.gpio.max_pin.unwrap_or(29),
         reserved_pins: Vec::new(),
@@ -1341,6 +1612,15 @@ fn load_board_target(board_path: &Path, targets_dir: &Path) -> Result<TargetDesc
     // Platform stack defaults (e.g. [platform.net] phy="wifi"). Only string
     // entries are stack facts; structured sections (pcie aliases) are read from
     // the raw board TOML by build.rs, not here.
+    if let Some(m) = board
+        .platform
+        .as_ref()
+        .and_then(|p| p.get("net"))
+        .and_then(|n| n.get("module"))
+        .and_then(toml::Value::as_str)
+    {
+        desc.net_module = Some(m.to_string());
+    }
     desc.platform_defaults = platform_string_defaults(board.platform);
 
     // Merge board-level build overrides onto silicon's build config.
@@ -1412,7 +1692,7 @@ mod tests {
     fn targets_plan_against_the_arena_their_kernel_allocates() {
         let root = repo_root();
         for target in [
-            "linux",
+            crate::test_host::host(),
             "wasm",
             "pi5",
             "bcm2712",
@@ -1452,7 +1732,11 @@ mod tests {
     fn shipped_targets_declare_their_runtime_and_abi() {
         let root = repo_root();
         for (target, runtime, abi) in [
-            ("linux", "linux", "aarch64"),
+            (
+                crate::test_host::host(),
+                crate::test_host::host(),
+                "aarch64",
+            ),
             ("pi5", "bcm2712", "aarch64"),
             ("bcm2712", "bcm2712", "aarch64"),
             ("rp2350", "rp2350", "thumbv8m"),
@@ -1501,21 +1785,22 @@ mod tests {
             );
             assert_eq!(g.slot_b + g.slot_size, g.data_store, "`{target}` slot B");
         }
-        for target in ["linux", "pi5", "wasm"] {
+        for target in [crate::test_host::host(), "pi5", "wasm"] {
             let desc = super::load_target(target, &root).expect("target loads");
             assert!(desc.graph_flash().is_none(), "`{target}` has no XIP flash");
         }
     }
 
-    /// A board that stands on a host (`[board] host = "linux"`) resolves
+    /// A board that stands on a host (`[board] host = "<host>"`) resolves
     /// through `targets/host/`, builds as that host, and is still a board.
     #[test]
     fn a_hosted_board_resolves_through_its_host() {
         let root = repo_root();
-        let desc = super::load_target("ec2-linux-arm64", &root).expect("hosted board loads");
-        let host = super::load_target("linux", &root).expect("host loads");
+        let board = crate::test_host::hosted_board().expect("a board stands on the process host");
+        let desc = super::load_target(board, &root).expect("hosted board loads");
+        let host = super::load_target(crate::test_host::host(), &root).expect("host loads");
         assert_eq!(desc.kind, super::TargetKind::Board);
-        assert_eq!(desc.board_id.as_deref(), Some("ec2-linux-arm64"));
+        assert_eq!(desc.board_id.as_deref(), Some(board));
         assert_eq!(desc.runtime(), host.runtime());
         assert_eq!(desc.module_abi(), host.module_abi());
         assert_eq!(

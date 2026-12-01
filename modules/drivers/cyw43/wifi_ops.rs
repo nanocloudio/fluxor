@@ -1,9 +1,9 @@
 //! WiFi operation state machines for CYW43.
 //!
 //! Each WiFi operation (scan, connect, disconnect) is a multi-step sequence
-//! of gSPI ioctl commands. These are driven by the main `module_step()` loop
+//! of gSPI CDC commands. These are driven by the main `module_step()` loop
 //! when the module is in `PHASE_RUNNING`: an op step runs on an idle bus and
-//! starts at most one ioctl, which `step_wifi_ops` collects on a later step
+//! starts at most one CDC command, which `step_wifi_ops` collects on a later step
 //! before the op runs again.
 
 use super::abi::kernel_abi::timer as dev_timer;
@@ -27,7 +27,7 @@ unsafe fn get_millis(s: &Cyw43State) -> u64 {
 }
 
 /// Longest the connect sequence waits for the firmware to answer its
-/// security ioctls before it gives up.
+/// security CDC commands before it gives up.
 const IOCTL_BARRIER_MS: u64 = 2000;
 
 // ============================================================================
@@ -68,7 +68,7 @@ pub enum ConnectStep {
     DelaySaePassword = 25,
     // SET_INFRA before association (after security config)
     SetInfraPost = 26,
-    // Barrier: wait for all ioctl responses before SET_SSID
+    // Barrier: wait for all CDC command responses before SET_SSID
     WaitIoctlBarrier = 28,
     // Backoff: AP sent Association Comeback via Timeout Interval IE
     WaitComeback = 29,
@@ -80,14 +80,14 @@ pub enum ConnectStep {
 // Ioctl Helpers
 // ============================================================================
 
-/// Send an ioctl SET command with a u32 payload.
+/// Send a CDC SET command with a u32 payload.
 /// Builds SDPCM + CDC frame and sends via WLAN function.
 pub unsafe fn ioctl_set_u32(s: &mut Cyw43State, cmd: u32, value: u32) -> i32 {
     let payload = value.to_le_bytes();
     ioctl_set(s, cmd, &payload)
 }
 
-/// Send an ioctl SET command with arbitrary payload.
+/// Send a CDC SET command with arbitrary payload.
 pub unsafe fn ioctl_set(s: &mut Cyw43State, cmd: u32, payload: &[u8]) -> i32 {
     let hdr_len = gspi::build_ioctl_header(
         &mut s.frame_buf,
@@ -107,7 +107,7 @@ pub unsafe fn ioctl_set(s: &mut Cyw43State, cmd: u32, payload: &[u8]) -> i32 {
     }
 
     let total = hdr_len + payload.len();
-    s.pending_ioctl_id = s.sdpcm_seq as u16; // CDC id = seq before increment
+    s.pending_cmd_id = s.sdpcm_seq as u16; // CDC id = seq before increment
     s.pending_ioctl_status = -1; // no response yet
     s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
     s.ioctl_send_count = s.ioctl_send_count.wrapping_add(1);
@@ -116,7 +116,7 @@ pub unsafe fn ioctl_set(s: &mut Cyw43State, cmd: u32, payload: &[u8]) -> i32 {
     gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total)
 }
 
-/// Send an ioctl SET_VAR command (set an iovar by name).
+/// Send a CDC SET_VAR command (set an iovar by name).
 pub unsafe fn ioctl_set_var(s: &mut Cyw43State, name: &[u8], value: &[u8]) -> i32 {
     // Build payload: name (null-terminated) + value
     let name_len = name.len();
@@ -148,7 +148,7 @@ pub unsafe fn ioctl_set_var(s: &mut Cyw43State, name: &[u8], value: &[u8]) -> i3
     }
 
     let total = hdr_len + payload_len;
-    s.pending_ioctl_id = s.sdpcm_seq as u16;
+    s.pending_cmd_id = s.sdpcm_seq as u16;
     s.pending_ioctl_status = -1;
     s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
     s.ioctl_send_count = s.ioctl_send_count.wrapping_add(1);
@@ -160,7 +160,7 @@ pub unsafe fn ioctl_set_var(s: &mut Cyw43State, name: &[u8], value: &[u8]) -> i3
 // Ioctl GET Helpers
 // ============================================================================
 
-/// Send an ioctl GET_VAR command (read an iovar by name).
+/// Send a CDC GET_VAR command (read an iovar by name).
 /// The variable name is sent as payload; the firmware returns the value
 /// in the F2 response frame's CDC payload.
 pub unsafe fn ioctl_get_var(s: &mut Cyw43State, name: &[u8], buf_len: usize) -> i32 {
@@ -195,7 +195,7 @@ pub unsafe fn ioctl_get_var(s: &mut Cyw43State, name: &[u8], buf_len: usize) -> 
     }
 
     let total = hdr_len + payload_len;
-    s.pending_ioctl_id = s.sdpcm_seq as u16;
+    s.pending_cmd_id = s.sdpcm_seq as u16;
     s.pending_ioctl_status = -1;
     s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
     s.ioctl_send_count = s.ioctl_send_count.wrapping_add(1);
@@ -209,7 +209,7 @@ pub unsafe fn ioctl_get_var(s: &mut Cyw43State, name: &[u8], buf_len: usize) -> 
 
 /// Drive the WiFi connect sequence.
 ///
-/// The cyw43-driver's ioctl ordering:
+/// The cyw43-driver's CDC command ordering:
 ///   Common:  WSEC → sup_wpa → sup_wpa2_eapver → sup_wpa_tmo → [100ms]
 ///   WPA3:    sae_password
 ///   WPA2:    PMK
@@ -226,7 +226,7 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             if s.security == SECURITY_OPEN {
                 // Open network connect path not yet implemented
                 super::log_error(s, b"cyw43: open networks not supported");
-                return -1;
+                return super::abi::answer::FAILED;
             }
             s.ioctl_send_count = 0;
             s.ioctl_recv_count = 0;
@@ -432,14 +432,14 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
             0
         }
 
-        // ── Barrier: wait for all ioctl responses before join ──────
+        // ── Barrier: wait for all CDC command responses before join ──────
         ConnectStep::WaitIoctlBarrier => {
-            // The firmware processes ioctls asynchronously. txn_poll only
+            // The firmware processes CDC commands asynchronously. txn_poll only
             // confirms the SPI write reached the chip FIFO. Wait until
-            // channel-0 responses arrive for every sent ioctl, proving
+            // channel-0 responses arrive for every sent CDC command, proving
             // the firmware has fully applied the security config.
             // Wrapping-safe: (send - recv) small and positive is answers
-            // still owed. Negative is an answer to an ioctl sent before the
+            // still owed. Negative is an answer to a CDC command sent before the
             // counts were reset (the DISASSOC a comeback ends with), which
             // owes nothing here.
             let pending = s.ioctl_send_count.wrapping_sub(s.ioctl_recv_count) as i8;
@@ -448,15 +448,15 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
                 // every later connect, for ever: give up, and the caller's
                 // retry starts the sequence again.
                 if get_millis(s).wrapping_sub(s.delay_start) > IOCTL_BARRIER_MS {
-                    super::log_error(s, b"cyw43: ioctl answers missing");
-                    return -1;
+                    super::log_error(s, b"cyw43: CDC command answers missing");
+                    return super::abi::answer::FAILED;
                 }
                 return 0; // Keep polling frames (step_running falls through)
             }
-            // Check if any ioctl was rejected by firmware
+            // Check if any CDC command was rejected by firmware
             if s.ioctl_error_seen {
-                super::log_error(s, b"cyw43: ioctl rejected");
-                return -1; // Abort connect
+                super::log_error(s, b"cyw43: CDC command rejected");
+                return super::abi::answer::FAILED; // Abort connect
             }
             s.wifi_substep = ConnectStep::SetSsid as u8;
             0

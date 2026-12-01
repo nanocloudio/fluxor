@@ -6,14 +6,6 @@
 //! bus; every op copies between a ring and the caller's `data`.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -244,10 +236,10 @@ pub unsafe extern "C" fn uart_dispatch(
 
     if opcode == UART_OPEN {
         let Some(&bus) = arg.first() else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         if bus as usize >= MAX_BUSES {
-            return E_INVAL;
+            return answer::INVALID;
         }
         let mut i = 0usize;
         while i < MAX_HANDLES {
@@ -261,15 +253,15 @@ pub unsafe extern "C" fn uart_dispatch(
             }
             i += 1;
         }
-        return E_BUSY;
+        return answer::BUSY;
     }
 
     if handle < 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let idx = handle as usize;
     if idx >= MAX_HANDLES || s.handles[idx].in_use == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let bus = s.handles[idx].bus_id;
 
@@ -296,14 +288,14 @@ pub unsafe extern "C" fn uart_dispatch(
         UART_CONFIGURE => {
             // arg=[baud:u32 LE] (4 bytes)
             let Some(b) = arg.get(..4) else {
-                return E_INVAL;
+                return answer::INVALID;
             };
             let baud = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             let sys = &*s.syscalls;
             configure_uart(sys, bus, baud);
             0
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -337,10 +329,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<UartState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut UartState);
         s.syscalls = syscalls as *const SyscallTable;

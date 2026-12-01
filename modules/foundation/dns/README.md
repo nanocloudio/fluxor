@@ -22,8 +22,8 @@ refuses to construct.
 ## Interface
 
 Two `NetProto` ports, `net_in` and `net_out`, wired to the transport
-(`ip` on bare metal, `linux_net` on a Linux host); the module builds for
-rp2040, rp2350, bcm2712 and linux. [manifest.toml](manifest.toml) is the
+(`ip` on bare metal, the host net provider on a process host); the module
+builds for the targets its manifest names. [manifest.toml](manifest.toml) is the
 declaration.
 
 ## Parameters

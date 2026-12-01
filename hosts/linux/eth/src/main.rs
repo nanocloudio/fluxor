@@ -10,7 +10,7 @@
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
-use fluxor_abi::errno;
+use fluxor_abi::answer;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
 use fluxor_provider_eth::{
@@ -197,7 +197,7 @@ impl Eth {
 
 impl Handler for Eth {
     fn call(&mut self, _call: &Call<'_>, _out: &mut [u8]) -> (i32, usize) {
-        (errno::ENOSYS, 0)
+        (answer::UNKNOWN_OP, 0)
     }
 
     /// `ip` → wire. A frame the socket refuses (a full buffer, a link that
@@ -312,7 +312,7 @@ fn main() {
         requires: 0,
         wants: 0,
     };
-    let mut lane = match Provider::connect(&id, fluxor_host_lane::ABI_SURFACE_DIGEST) {
+    let mut lane = match Provider::connect(&id) {
         Ok(l) => l,
         Err(e) => {
             fluxor_host_lane::error!("{e}");

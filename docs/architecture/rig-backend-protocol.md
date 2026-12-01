@@ -5,7 +5,7 @@ Normative specification for the subprocess contract between
 
 The orchestrator knows only the capability vocabulary and the run
 lifecycle. It knows nothing about any specific mechanism (smart-plug
-model, netboot protocol, serial tty setup, …). Every concrete mechanism
+model, netboot protocol, serial device setup, …). Every concrete mechanism
 is an external executable that speaks the protocol on this page.
 
 See also:
@@ -311,7 +311,7 @@ Event kinds:
 |---------|---------------------------------------------|---------|
 | `ready` | —                                           | Setup finished; observation is live. The orchestrator does not stage or power the rig until every attached transport has sent it (or closed its stdout), up to 10 s; a backend that never sends it costs that wait. Anything reported about the open itself (a `boot` found on opening) goes before it. |
 | `bytes` | `data` (base64 string)                      | Raw transport bytes. Base64 keeps the line `cat`-safe. |
-| `boot`  | —                                           | The machine behind this transport started again: a USB tty that enumerated anew, a serial log the power step started afresh, a cloud instance that entered `running`. **Never on the first open** — the machine may have been running for hours. The orchestrator uses it to tell the new image's output from the old one's. |
+| `boot`  | —                                           | The machine behind this transport started again: a USB serial device that enumerated anew, a serial log the power step started afresh, a cloud instance that entered `running`. **Never on the first open** — the machine may have been running for hours. The orchestrator uses it to tell the new image's output from the old one's. |
 | `fetch` | `filename` (string), `client_ip` (optional string) | A deploy-adjacent fetch event (e.g. TFTP served a file). An `observe.netboot_fetch` rule matches on `filename`. |
 | `dhcp`  | —                                           | Informational DHCP activity. Purely diagnostic. |
 | `error` | `message` (string)                          | Non-fatal backend-surfaced error. An `observe.netboot_fetch` fail rule whose regex matches `message` fails the run. |
@@ -374,13 +374,16 @@ secret values on stderr.**
 ```sh
 #!/bin/sh
 # power-manual: asks the operator to switch the DUT by hand. The
-# invocation on stdin is read and ignored; the operator answers on the
-# terminal, since stdin carries the invocation and is closed after it.
+# invocation on stdin is read and ignored. The operator is reached on
+# their terminal, named by $OPERATOR_TERMINAL: stdin carries the
+# invocation and is closed after it, and an actuator's stderr is
+# captured rather than shown.
 read _invocation
+: "${OPERATOR_TERMINAL:?name the operator's terminal device}"
 
 ask() {
-  printf '[power-manual] %s, then press Enter ' "$1" >/dev/tty
-  read _ </dev/tty
+  printf '[power-manual] %s, then press Enter ' "$1" >"$OPERATOR_TERMINAL"
+  read _ <"$OPERATOR_TERMINAL"
 }
 
 case "$1" in
@@ -392,6 +395,10 @@ case "$1" in
          exit 64 ;;
 esac
 ```
+
+`OPERATOR_TERMINAL` is the device of the terminal the operator runs the rig
+from, which the backend inherits in its environment; each host's docs
+([host docs](../hosts/)) name it.
 
 ### 8.2 Minimal `console-stub` (transport, for tests)
 

@@ -26,6 +26,7 @@ use std::path::Path;
 
 use fluxor_contracts::boot_config::{self, BootConfigSpec};
 use fluxor_contracts::graph::{self, GraphSpec, ModuleRecord};
+use fluxor_contracts::params_tlv;
 
 use crate::hash::fnv1a_hash;
 
@@ -430,24 +431,16 @@ pub fn give_applet_data_dir(
     bound: &dyn Fn(u32, u8) -> Option<(u32, u32)>,
 ) -> Result<(Vec<u8>, Widened), String> {
     rewrite_entries(blob, &mut |name_hash, id, params| {
-        let Some(end) = basic_end(params) else {
+        if basic_end(params).is_none() {
             return Ok(None);
-        };
+        }
         let mut out = params[..4].to_vec();
         let mut given = false;
-        let mut pos = 4usize;
-        while pos + 2 <= end {
-            let tag = params[pos];
-            if tag == 0xFF {
-                break;
-            }
-            let len = params[pos + 1] as usize;
-            let Some(value) = params.get(pos + 2..pos + 2 + len) else {
-                return Ok(None);
-            };
-            pos += 2 + len;
+        let mut walk = params_tlv::entries(params);
+        for (tag, value) in &mut walk {
             let Some(rest) = data_dir_rest(value) else {
-                out.extend_from_slice(&params[pos - 2 - len..pos]);
+                out.extend_from_slice(&[tag, value.len() as u8]);
+                out.extend_from_slice(value);
                 continue;
             };
             let n = dir.len() + rest.len();
@@ -480,7 +473,7 @@ pub fn give_applet_data_dir(
         // carried over as they were.
         let payload = u16::try_from(out.len() + 2 - 4).unwrap_or(u16::MAX);
         out[2..4].copy_from_slice(&payload.to_le_bytes());
-        out.extend_from_slice(&params[pos..]);
+        out.extend_from_slice(&params[walk.offset()..]);
         Ok(Some(out))
     })
 }
@@ -507,17 +500,7 @@ fn data_dir_rest(value: &[u8]) -> Option<&[u8]> {
 
 /// Every basic TLV entry's value, in order.
 fn basic_values(params: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let end = basic_end(params).unwrap_or(0);
-    let mut pos = 4;
-    core::iter::from_fn(move || {
-        if pos + 2 > end || params[pos] == 0xFF {
-            return None;
-        }
-        let len = params[pos + 1] as usize;
-        let v = params.get(pos + 2..pos + 2 + len)?;
-        pos += 2 + len;
-        Some(v)
-    })
+    basic_entries_all(params).map(|(_, v)| v)
 }
 
 /// An entry rewriter for [`extend_entries`]: module type hash, module index
@@ -605,47 +588,23 @@ fn basic_param_len(params: &[u8], want: u8) -> Option<usize> {
 
 /// Every basic TLV entry tagged `want`, in order.
 fn basic_entries(params: &[u8], want: u8) -> impl Iterator<Item = &[u8]> {
-    let end = basic_end(params).unwrap_or(0);
-    let mut pos = 4;
-    core::iter::from_fn(move || {
-        while pos + 2 <= end {
-            let tag = params[pos];
-            if tag == 0xFF {
-                return None;
-            }
-            let len = params[pos + 1] as usize;
-            if pos + 2 + len > end {
-                return None;
-            }
-            let at = pos;
-            pos += 2 + len;
-            if tag == want {
-                return Some(&params[at + 2..at + 2 + len]);
-            }
-        }
-        None
-    })
+    basic_entries_all(params).filter_map(move |(tag, v)| (tag == want).then_some(v))
 }
 
 /// A basic TLV entry's value, when the entry is present.
 fn basic_param(params: &[u8], want: u8) -> Option<&[u8]> {
-    let end = basic_end(params)?;
-    let mut pos = 4;
-    while pos + 2 <= end {
-        let tag = params[pos];
-        if tag == 0xFF {
-            break;
-        }
-        let len = params[pos + 1] as usize;
-        if pos + 2 + len > end {
-            break;
-        }
-        if tag == want {
-            return Some(&params[pos + 2..pos + 2 + len]);
-        }
-        pos += 2 + len;
-    }
-    None
+    basic_entries(params, want).next()
+}
+
+/// Every basic TLV entry, `(tag, value)` in order; none when `params` is
+/// not a v1 TLV with a terminator.
+fn basic_entries_all(params: &[u8]) -> params_tlv::Entries<'_> {
+    let blob = if basic_end(params).is_some() {
+        params
+    } else {
+        &[]
+    };
+    params_tlv::entries(blob)
 }
 
 /// Where the basic TLV section ends and the extended entries begin: past its
@@ -655,14 +614,7 @@ fn basic_end(params: &[u8]) -> Option<usize> {
     if params.len() < 4 || params[0] != 0xFE || params[1] != 0x01 {
         return None;
     }
-    let mut pos = 4usize;
-    while pos + 2 <= params.len() {
-        if params[pos] == 0xFF {
-            return Some(pos + 2);
-        }
-        pos += 2 + params[pos + 1] as usize;
-    }
-    None
+    params_tlv::terminator_at(params, params.len()).map(|t| t + 2)
 }
 
 /// The payload of the first extended entry carrying `want`, scanned the

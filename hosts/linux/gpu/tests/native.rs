@@ -23,6 +23,7 @@
     reason = "a suite that skips on a machine with no adapter says so on stderr"
 )]
 
+use fluxor_abi::wire::le;
 use fluxor_provider_gpu::GpuProvider;
 use fluxor_sdk::gpu::*;
 
@@ -328,8 +329,8 @@ fn the_adapters_facts_are_read_off_the_adapter() {
         })
         .unwrap_or_else(|| panic!("no capability record: {recs:?}"));
 
-    assert_eq!(get_u32(&caps, CAPS_BACKEND), Some(BACKEND_WGPU_NATIVE));
-    let features = get_u32(&caps, CAPS_FEATURES).unwrap();
+    assert_eq!(le::u32_at(&caps, CAPS_BACKEND), Some(BACKEND_WGPU_NATIVE));
+    let features = le::u32_at(&caps, CAPS_FEATURES).unwrap();
     assert_eq!(features & FEATURE_COMPUTE, FEATURE_COMPUTE);
     assert_eq!(features & FEATURE_READBACK, FEATURE_READBACK);
     // Implemented here, so advertised: pipelines from the contract's raster
@@ -353,8 +354,8 @@ fn the_adapters_facts_are_read_off_the_adapter() {
     // WGSL is the one accepted program target. SPIR-V passthrough has no
     // exact-version validation story here, so it is refused rather than
     // half-supported.
-    assert_eq!(get_u32(&caps, CAPS_TARGETS), Some(TARGET_WGSL));
-    assert_eq!(get_u32(&caps, CAPS_TARGETS + 4), Some(TARGET_NONE));
+    assert_eq!(le::u32_at(&caps, CAPS_TARGETS), Some(TARGET_WGSL));
+    assert_eq!(le::u32_at(&caps, CAPS_TARGETS + 4), Some(TARGET_NONE));
 
     // The arithmetic table is the honest half. i32/u32/f32 are native
     // everywhere WGSL runs; byte and half-word types are storable and nothing
@@ -374,16 +375,16 @@ fn the_adapters_facts_are_read_off_the_adapter() {
         assert_eq!(caps[CAPS_ARITH_TABLE + t], 0, "type index {t}");
     }
 
-    let align = get_u32(&caps, CAPS_MIN_ALIGN).unwrap();
+    let align = le::u32_at(&caps, CAPS_MIN_ALIGN).unwrap();
     assert!(align.is_power_of_two() && align > 0);
-    assert!(get_u32(&caps, CAPS_MAX_WORKGROUP_INVOCATIONS).unwrap() >= 64);
-    assert!(get_u64(&caps, CAPS_MAX_RESIDENT_BYTES).unwrap() <= RESIDENT);
+    assert!(le::u32_at(&caps, CAPS_MAX_WORKGROUP_INVOCATIONS).unwrap() >= 64);
+    assert!(le::u64_at(&caps, CAPS_MAX_RESIDENT_BYTES).unwrap() <= RESIDENT);
     eprintln!(
         "adapter facts: align {align} B, workgroup {}x{}x{}, {} bindings, f16 {}",
-        get_u32(&caps, CAPS_MAX_WORKGROUP_X).unwrap(),
-        get_u32(&caps, CAPS_MAX_WORKGROUP_Y).unwrap(),
-        get_u32(&caps, CAPS_MAX_WORKGROUP_Z).unwrap(),
-        get_u32(&caps, CAPS_MAX_BINDINGS).unwrap(),
+        le::u32_at(&caps, CAPS_MAX_WORKGROUP_X).unwrap(),
+        le::u32_at(&caps, CAPS_MAX_WORKGROUP_Y).unwrap(),
+        le::u32_at(&caps, CAPS_MAX_WORKGROUP_Z).unwrap(),
+        le::u32_at(&caps, CAPS_MAX_BINDINGS).unwrap(),
         caps[CAPS_ARITH_TABLE + ARITH_F16] & ARITH_NATIVE != 0,
     );
 }
@@ -687,7 +688,19 @@ fn a_reset_retires_every_handle_and_the_device_still_draws_afterwards() {
     let mut items = vec![0u8; 512];
     let mut at = 0;
     at += item_begin_pass(&mut items[at..], target, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
-    at += item_draw(&mut items[at..], pipe, &[], vview, HANDLE_NONE, 0, 3, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: vview,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let mut rec = vec![0u8; 1024];
     let n = req_submit(&mut rec, 630, QUEUE_RASTER, &[], &items[..at]).unwrap();
@@ -730,7 +743,19 @@ fn a_reset_retires_every_handle_and_the_device_still_draws_afterwards() {
 
     at = 0;
     at += item_begin_pass(&mut items[at..], target2, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
-    at += item_draw(&mut items[at..], pipe2, &[], vview2, HANDLE_NONE, 0, 3, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe2,
+        &[],
+        &DrawGeometry {
+            vertex: vview2,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let n = req_submit(&mut rec, 730, QUEUE_RASTER, &[], &items[..at]).unwrap();
     p.send(&rec[..n]);
@@ -1025,7 +1050,19 @@ fn a_triangle_is_drawn_and_read_back_from_real_silicon() {
     let mut items = vec![0u8; 512];
     let mut at = 0;
     at += item_begin_pass(&mut items[at..], target, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
-    at += item_draw(&mut items[at..], pipe, &[], vview, HANDLE_NONE, 0, 3, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: vview,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let mut rec = vec![0u8; 1024];
     let n = req_submit(&mut rec, 130, QUEUE_RASTER, &[], &items[..at]).unwrap();
@@ -1073,8 +1110,32 @@ fn the_depth_test_orders_geometry_rather_than_the_draw_order() {
         CLEAR_BLUE,
     )
     .unwrap();
-    at += item_draw(&mut items[at..], pipe, &[], nview, HANDLE_NONE, 0, 3, 1).unwrap();
-    at += item_draw(&mut items[at..], pipe, &[], fview, HANDLE_NONE, 0, 3, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: nview,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: fview,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let mut rec = vec![0u8; 1024];
     let n = req_submit(&mut rec, 240, QUEUE_RASTER, &[], &items[..at]).unwrap();
@@ -1126,7 +1187,19 @@ fn an_indexed_draw_reuses_its_vertices() {
     let mut items = vec![0u8; 512];
     let mut at = 0;
     at += item_begin_pass(&mut items[at..], target, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
-    at += item_draw(&mut items[at..], pipe, &[], vview, iview, 0, 6, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: vview,
+            index: iview,
+            first: 0,
+            count: 6,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let n = req_submit(&mut rec, 340, QUEUE_RASTER, &[], &items[..at]).unwrap();
     p.send(&rec[..n]);
@@ -1245,7 +1318,19 @@ fn a_compute_output_is_drawn_without_passing_through_the_cpu() {
     // what replaces the readback that would otherwise have to sit here.
     let mut at = 0;
     at += item_begin_pass(&mut items[at..], target, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
-    at += item_draw(&mut items[at..], raster, &[], gv, HANDLE_NONE, 0, 3, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        raster,
+        &[],
+        &DrawGeometry {
+            vertex: gv,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let n = req_submit(&mut rec, 960, QUEUE_RASTER, &[meshed], &items[..at]).unwrap();
     p.send(&rec[..n]);
@@ -1286,7 +1371,19 @@ fn a_submission_the_device_refuses_fails_its_fence() {
     let mut at = 0;
     at += item_begin_pass(&mut items[at..], target, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
     // Three vertices in the buffer, three hundred asked for.
-    at += item_draw(&mut items[at..], pipe, &[], vview, HANDLE_NONE, 0, 300, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: vview,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 300,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let mut rec = vec![0u8; 1024];
     let n = req_submit(&mut rec, 1030, QUEUE_RASTER, &[], &items[..at]).unwrap();
@@ -1302,7 +1399,19 @@ fn a_submission_the_device_refuses_fails_its_fence() {
     let (_vb2, good) = geometry(&mut p, 1040, &verts);
     at = 0;
     at += item_begin_pass(&mut items[at..], target, PASS_CLEAR_COLOUR, CLEAR_BLUE).unwrap();
-    at += item_draw(&mut items[at..], pipe, &[], good, HANDLE_NONE, 0, 3, 1).unwrap();
+    at += item_draw(
+        &mut items[at..],
+        pipe,
+        &[],
+        &DrawGeometry {
+            vertex: good,
+            index: HANDLE_NONE,
+            first: 0,
+            count: 3,
+            instances: 1,
+        },
+    )
+    .unwrap();
     at += item_end_pass(&mut items[at..]).unwrap();
     let n = req_submit(&mut rec, 1050, QUEUE_RASTER, &[], &items[..at]).unwrap();
     p.send(&rec[..n]);
@@ -1332,7 +1441,7 @@ fn the_published_alignment_is_the_one_the_device_enforces() {
             _ => None,
         })
         .expect("a capability record");
-    let align = u64::from(get_u32(&caps, CAPS_MIN_ALIGN).unwrap());
+    let align = u64::from(le::u32_at(&caps, CAPS_MIN_ALIGN).unwrap());
     assert!(align >= 4, "an alignment below a word is not a real answer");
 
     let size = align * 4;

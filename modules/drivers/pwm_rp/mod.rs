@@ -12,14 +12,6 @@
 //! module implements the domain logic.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -146,6 +138,9 @@ unsafe fn gpio_release(sys: &SyscallTable, handle: i32) -> i32 {
 // Slot management (pointer arithmetic — no array indexing)
 // ============================================================================
 
+/// No free slot, as `find_free_slot` answers it.
+const NO_SLOT: i32 = -1;
+
 unsafe fn find_free_slot(s: &PwmState) -> i32 {
     let base = s.slots.as_ptr();
     let mut i = 0usize;
@@ -156,7 +151,7 @@ unsafe fn find_free_slot(s: &PwmState) -> i32 {
         }
         i += 1;
     }
-    -1
+    NO_SLOT
 }
 
 unsafe fn get_slot(s: &PwmState, handle: i32) -> *const PwmSlot {
@@ -204,40 +199,40 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
     _data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return -22; // EINVAL
+        return abi::answer::INVALID; // INVALID
     }
     let s = &mut *(state as *mut PwmState);
     if s.syscalls.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     let sys = &*s.syscalls;
 
     match opcode {
         PWM_OPEN => {
             if arg.is_null() || arg_len < 1 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let pin = *arg;
             if pin > 29 {
-                return -22;
+                return abi::answer::INVALID;
             }
 
             // Pin to slice mapping: slice = pin / 2 (use shift, no division)
             let slice = pin >> 1;
             if (slice as usize) >= NUM_SLICES {
-                return -22;
+                return abi::answer::INVALID;
             }
 
             // Check slice conflict (pointer arithmetic)
             let slice_ptr = s.slice_used.as_ptr().add(slice as usize);
             if *slice_ptr {
-                return -16; // EBUSY
+                return abi::answer::BUSY; // BUSY
             }
 
             // Find free slot
             let idx = find_free_slot(s);
             if idx < 0 {
-                return -12; // ENOMEM
+                return abi::answer::NO_MEMORY; // NO_MEMORY
             }
 
             // Claim GPIO pin
@@ -289,7 +284,7 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
         PWM_CLOSE => {
             let slot_ptr = get_slot_mut(s, handle);
             if slot_ptr.is_null() {
-                return -22;
+                return abi::answer::INVALID;
             }
             let slot = &mut *slot_ptr;
             let slice = slot.slice;
@@ -320,10 +315,10 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
         PWM_CONFIGURE => {
             let slot_ptr = get_slot_mut(s, handle);
             if slot_ptr.is_null() {
-                return -22;
+                return abi::answer::INVALID;
             }
             if arg.is_null() || arg_len < 4 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let slot = &mut *slot_ptr;
             let top = u16::from_le_bytes([*arg, *arg.add(1)]);
@@ -331,7 +326,7 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
             let div_frac = *arg.add(3);
 
             if div_int == 0 {
-                return -22;
+                return abi::answer::INVALID;
             }
 
             slot.top = top;
@@ -361,10 +356,10 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
         PWM_SET_DUTY => {
             let slot_ptr = get_slot_mut(s, handle);
             if slot_ptr.is_null() {
-                return -22;
+                return abi::answer::INVALID;
             }
             if arg.is_null() || arg_len < 2 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let slot = &mut *slot_ptr;
             let mut duty = u16::from_le_bytes([*arg, *arg.add(1)]);
@@ -389,12 +384,12 @@ pub unsafe extern "C" fn pwm_provider_dispatch(
         PWM_GET_DUTY => {
             let slot_ptr = get_slot(s, handle);
             if slot_ptr.is_null() {
-                return -22;
+                return abi::answer::INVALID;
             }
             (*slot_ptr).duty as i32
         }
 
-        _ => -38, // ENOSYS
+        _ => abi::answer::UNKNOWN_OP, // UNKNOWN_OP
     }
 }
 
@@ -422,10 +417,10 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<PwmState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut PwmState);
@@ -444,11 +439,11 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut PwmState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // Signal ready (once). Provider registration is handled by the

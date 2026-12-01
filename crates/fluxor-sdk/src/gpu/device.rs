@@ -42,7 +42,7 @@
 
 // ── Capacities ──────────────────────────────────────────────────────────
 //
-// Fixed per-slot array bounds. These are R2 identifier-width ceilings, not
+// Fixed per-slot array bounds. These are identifier-width ceilings, not
 // memory budgets: they bound the core's own work per request so a step's cost
 // is knowable, and the caller sizes the tables themselves.
 
@@ -1068,8 +1068,8 @@ impl<'a> GpuDevice<'a> {
         self.stats.rejected += 1;
         self.stats.last_reason = reason;
         let mut payload = [0u8; 8];
-        put_u16(&mut payload, 0, reason);
-        put_u32(&mut payload, 4, detail);
+        le::put_u16(&mut payload, 0, reason);
+        le::put_u32(&mut payload, 4, detail);
         self.emit(OUT_REJECTED, corr, &payload, 0);
     }
 
@@ -1173,7 +1173,7 @@ impl<'a> GpuDevice<'a> {
         self.out_reserved += reserve;
         self.t.fences[fence as usize].ring_reserved = reserve as u32;
         let mut p = [0u8; 8];
-        put_u64(&mut p, 0, h);
+        le::put_u64(&mut p, 0, h);
         self.emit(OUT_ACCEPTED, corr, &p, RESERVE_ACCEPTED);
         self.t.fences[fence as usize].ring_reserved -= RESERVE_ACCEPTED as u32;
         h
@@ -1182,7 +1182,7 @@ impl<'a> GpuDevice<'a> {
     pub fn emit_handle(&mut self, fence: u16, handle: u64) {
         let corr = self.t.fences[fence as usize].corr;
         let mut p = [0u8; 8];
-        put_u64(&mut p, 0, handle);
+        le::put_u64(&mut p, 0, handle);
         self.emit(OUT_HANDLE, corr, &p, RESERVE_HANDLE);
         let f = &mut self.t.fences[fence as usize];
         f.ring_reserved = f.ring_reserved.saturating_sub(RESERVE_HANDLE as u32);
@@ -1222,53 +1222,53 @@ impl<'a> GpuDevice<'a> {
     #[must_use]
     pub fn encode_caps(&self) -> [u8; CAPS_LEN] {
         let mut c = [0u8; CAPS_LEN];
-        put_u32(&mut c, CAPS_BACKEND, self.backend);
-        put_u32(&mut c, CAPS_PROVIDER_EPOCH, self.provider_epoch);
-        put_u32(&mut c, CAPS_DEVICE_EPOCH, self.epoch as u32);
-        put_u32(&mut c, CAPS_FEATURES, self.limits.features);
-        put_u32(&mut c, CAPS_ARITH_OPS, self.limits.arith_ops);
-        put_u32(&mut c, CAPS_MAX_RESOURCES, self.t.resources.len() as u32);
-        put_u32(&mut c, CAPS_MAX_VIEWS, self.t.views.len() as u32);
-        put_u32(&mut c, CAPS_MAX_PROGRAMS, self.t.programs.len() as u32);
-        put_u32(&mut c, CAPS_MAX_PIPELINES, self.t.pipelines.len() as u32);
-        put_u32(&mut c, CAPS_MAX_FENCES, self.t.fences.len() as u32);
-        put_u32(
+        le::put_u32(&mut c, CAPS_BACKEND, self.backend);
+        le::put_u32(&mut c, CAPS_PROVIDER_EPOCH, self.provider_epoch);
+        le::put_u32(&mut c, CAPS_DEVICE_EPOCH, self.epoch as u32);
+        le::put_u32(&mut c, CAPS_FEATURES, self.limits.features);
+        le::put_u32(&mut c, CAPS_ARITH_OPS, self.limits.arith_ops);
+        le::put_u32(&mut c, CAPS_MAX_RESOURCES, self.t.resources.len() as u32);
+        le::put_u32(&mut c, CAPS_MAX_VIEWS, self.t.views.len() as u32);
+        le::put_u32(&mut c, CAPS_MAX_PROGRAMS, self.t.programs.len() as u32);
+        le::put_u32(&mut c, CAPS_MAX_PIPELINES, self.t.pipelines.len() as u32);
+        le::put_u32(&mut c, CAPS_MAX_FENCES, self.t.fences.len() as u32);
+        le::put_u32(
             &mut c,
             CAPS_MAX_QUEUE_DEPTH,
             self.limits.max_queue_depth as u32,
         );
-        put_u32(&mut c, CAPS_MAX_BINDINGS, self.limits.max_bindings);
-        put_u32(&mut c, CAPS_MIN_ALIGN, self.limits.min_align);
-        put_u32(&mut c, CAPS_MAX_WORKGROUP_X, self.limits.max_workgroup[0]);
-        put_u32(&mut c, CAPS_MAX_WORKGROUP_Y, self.limits.max_workgroup[1]);
-        put_u32(&mut c, CAPS_MAX_WORKGROUP_Z, self.limits.max_workgroup[2]);
-        put_u32(
+        le::put_u32(&mut c, CAPS_MAX_BINDINGS, self.limits.max_bindings);
+        le::put_u32(&mut c, CAPS_MIN_ALIGN, self.limits.min_align);
+        le::put_u32(&mut c, CAPS_MAX_WORKGROUP_X, self.limits.max_workgroup[0]);
+        le::put_u32(&mut c, CAPS_MAX_WORKGROUP_Y, self.limits.max_workgroup[1]);
+        le::put_u32(&mut c, CAPS_MAX_WORKGROUP_Z, self.limits.max_workgroup[2]);
+        le::put_u32(
             &mut c,
             CAPS_MAX_WORKGROUP_INVOCATIONS,
             self.limits.max_workgroup_invocations,
         );
-        put_u32(&mut c, CAPS_MAX_GRID_X, self.limits.max_grid[0]);
-        put_u32(&mut c, CAPS_MAX_GRID_Y, self.limits.max_grid[1]);
-        put_u32(&mut c, CAPS_MAX_GRID_Z, self.limits.max_grid[2]);
-        put_u32(&mut c, CAPS_MAX_RECORD_PAYLOAD, MAX_PAYLOAD);
-        put_u64(&mut c, CAPS_MAX_ALLOC_BYTES, self.limits.max_alloc_bytes);
-        put_u64(
+        le::put_u32(&mut c, CAPS_MAX_GRID_X, self.limits.max_grid[0]);
+        le::put_u32(&mut c, CAPS_MAX_GRID_Y, self.limits.max_grid[1]);
+        le::put_u32(&mut c, CAPS_MAX_GRID_Z, self.limits.max_grid[2]);
+        le::put_u32(&mut c, CAPS_MAX_RECORD_PAYLOAD, MAX_PAYLOAD);
+        le::put_u64(&mut c, CAPS_MAX_ALLOC_BYTES, self.limits.max_alloc_bytes);
+        le::put_u64(
             &mut c,
             CAPS_MAX_RESIDENT_BYTES,
             self.limits.max_resident_bytes,
         );
-        put_u64(
+        le::put_u64(
             &mut c,
             CAPS_MAX_STAGING_BYTES,
             self.limits.max_staging_bytes,
         );
-        put_u64(
+        le::put_u64(
             &mut c,
             CAPS_MAX_SCRATCH_BYTES,
             self.limits.max_scratch_bytes,
         );
         for (i, t) in self.limits.targets.iter().enumerate() {
-            put_u32(&mut c, CAPS_TARGETS + i * 4, *t);
+            le::put_u32(&mut c, CAPS_TARGETS + i * 4, *t);
         }
         c[CAPS_ARITH_TABLE..CAPS_ARITH_TABLE + ARITH_TYPE_COUNT]
             .copy_from_slice(&self.limits.arith_types);
@@ -1282,9 +1282,9 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let size = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let usage = get_u32(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let rights = get_u32(p, 12).ok_or((REASON_MALFORMED, 0))?;
+        let size = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let usage = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let rights = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
         let residency = get_u8(p, 16).ok_or((REASON_MALFORMED, 0))?;
         self.validate_new_resource(size, usage, rights, residency)?;
         // Candidate storage that cannot be written could never be produced.
@@ -1332,12 +1332,12 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let width = get_u32(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let height = get_u32(p, 4).ok_or((REASON_MALFORMED, 0))?;
-        let layers = get_u32(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let format = get_u32(p, 12).ok_or((REASON_MALFORMED, 0))?;
-        let usage = get_u32(p, 16).ok_or((REASON_MALFORMED, 0))?;
-        let rights = get_u32(p, 20).ok_or((REASON_MALFORMED, 0))?;
+        let width = le::u32_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let height = le::u32_at(p, 4).ok_or((REASON_MALFORMED, 0))?;
+        let layers = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let format = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
+        let usage = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
+        let rights = le::u32_at(p, 20).ok_or((REASON_MALFORMED, 0))?;
         if self.limits.features & FEATURE_RASTER == 0 && usage & USAGE_RENDER_TARGET != 0 {
             return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER));
         }
@@ -1395,9 +1395,9 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let filter = get_u32(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let address = get_u32(p, 4).ok_or((REASON_MALFORMED, 0))?;
-        let rights = get_u32(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let filter = le::u32_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let address = le::u32_at(p, 4).ok_or((REASON_MALFORMED, 0))?;
+        let rights = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
         if rights & !RIGHT_ALL != 0 {
             return Err((REASON_MALFORMED, rights));
         }
@@ -1493,7 +1493,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self.check_resource(h, owner).map_err(|r| (r, 0))?;
         if self.t.resources[idx as usize].rights & RIGHT_OWN == 0 {
             return Err((REASON_ACCESS_DENIED, 0));
@@ -1547,11 +1547,11 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let rh = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let offset = get_u64(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let length = get_u64(p, 16).ok_or((REASON_MALFORMED, 0))?;
-        let usage = get_u32(p, 24).ok_or((REASON_MALFORMED, 0))?;
-        let rights = get_u32(p, 28).ok_or((REASON_MALFORMED, 0))?;
+        let rh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let offset = le::u64_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let length = le::u64_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
+        let usage = le::u32_at(p, 24).ok_or((REASON_MALFORMED, 0))?;
+        let rights = le::u32_at(p, 28).ok_or((REASON_MALFORMED, 0))?;
         let idx = self.check_resource(rh, owner).map_err(|r| (r, 0))?;
         let res = self.t.resources[idx as usize];
         if length == 0 {
@@ -1618,7 +1618,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self.check_handle(h, KIND_VIEW, owner).map_err(|r| (r, 0))?;
         let fence = self
             .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
@@ -1636,7 +1636,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self.check_resource(h, owner).map_err(|r| (r, 0))?;
         if self.t.resources[idx as usize].rights & RIGHT_OWN == 0 {
             return Err((REASON_ACCESS_DENIED, 0));
@@ -1668,7 +1668,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let state = get_u8(p, 8).ok_or((REASON_MALFORMED, 0))?;
         let idx = self.check_resource(h, owner).map_err(|r| (r, 0))?;
         if !matches!(
@@ -1698,9 +1698,9 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let program = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let chunk_offset = get_u32(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let total_len = get_u32(p, 12).ok_or((REASON_MALFORMED, 0))?;
+        let program = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let chunk_offset = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let total_len = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
         let body = p.get(16..).ok_or((REASON_MALFORMED, 0))?;
         if body.is_empty() || total_len as usize > MAX_PACK_BYTES {
             return Err((REASON_OVERSIZE, total_len));
@@ -1843,7 +1843,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self
             .check_handle(h, KIND_PROGRAM, owner)
             .map_err(|r| (r, 0))?;
@@ -1873,9 +1873,9 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let ph = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let ph = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let kind = get_u8(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let state_len = get_u32(p, 12).ok_or((REASON_MALFORMED, 0))?;
+        let state_len = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
         if p.len() < 16 + state_len as usize {
             return Err((REASON_MALFORMED, 0));
         }
@@ -1933,7 +1933,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self
             .check_handle(h, KIND_PIPELINE, owner)
             .map_err(|r| (r, 0))?;
@@ -1952,9 +1952,9 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let vh = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let offset = get_u64(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let byte_len = get_u32(p, 16).ok_or((REASON_MALFORMED, 0))?;
+        let vh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let offset = le::u64_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let byte_len = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
         let bytes = p.get(24..).ok_or((REASON_MALFORMED, 0))?;
         if bytes.len() != byte_len as usize || byte_len == 0 {
             return Err((REASON_MALFORMED, byte_len));
@@ -1991,9 +1991,9 @@ impl<'a> GpuDevice<'a> {
         if self.limits.features & FEATURE_READBACK == 0 {
             return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_READBACK));
         }
-        let vh = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let offset = get_u64(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let byte_len = get_u32(p, 16).ok_or((REASON_MALFORMED, 0))?;
+        let vh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let offset = le::u64_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let byte_len = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
         if byte_len == 0 {
             return Err((REASON_MALFORMED, 0));
         }
@@ -2164,8 +2164,8 @@ impl<'a> GpuDevice<'a> {
     ) -> Result<Work, (u16, u32)> {
         let queue = get_u8(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let wait_count = get_u8(p, 1).ok_or((REASON_MALFORMED, 0))? as usize;
-        let _flags = get_u16(p, 2).ok_or((REASON_MALFORMED, 0))?;
-        let item_len = get_u32(p, 4).ok_or((REASON_MALFORMED, 0))? as usize;
+        let _flags = le::u16_at(p, 2).ok_or((REASON_MALFORMED, 0))?;
+        let item_len = le::u32_at(p, 4).ok_or((REASON_MALFORMED, 0))? as usize;
         if queue as usize >= QUEUE_COUNT {
             return Err((REASON_MALFORMED, queue as u32));
         }
@@ -2191,7 +2191,7 @@ impl<'a> GpuDevice<'a> {
         let mut waits = [NO_SLOT; MAX_WAITS];
         let mut wait_gens = [0u16; MAX_WAITS];
         for i in 0..wait_count {
-            let h = get_u64(p, waits_off + i * 8).ok_or((REASON_MALFORMED, 0))?;
+            let h = le::u64_at(p, waits_off + i * 8).ok_or((REASON_MALFORMED, 0))?;
             let idx = self
                 .check_handle(h, KIND_FENCE, owner)
                 .map_err(|r| (r, 0))?;
@@ -2269,9 +2269,9 @@ impl<'a> GpuDevice<'a> {
                     }
                     let binds = self.parse_binds(items, off, owner)?;
                     let next = binds.next;
-                    let gx = get_u32(items, next).ok_or((REASON_MALFORMED, 0))?;
-                    let gy = get_u32(items, next + 4).ok_or((REASON_MALFORMED, 0))?;
-                    let gz = get_u32(items, next + 8).ok_or((REASON_MALFORMED, 0))?;
+                    let gx = le::u32_at(items, next).ok_or((REASON_MALFORMED, 0))?;
+                    let gy = le::u32_at(items, next + 4).ok_or((REASON_MALFORMED, 0))?;
+                    let gz = le::u32_at(items, next + 8).ok_or((REASON_MALFORMED, 0))?;
                     if gx == 0 || gy == 0 || gz == 0 {
                         return Err((REASON_MALFORMED, 0));
                     }
@@ -2285,9 +2285,9 @@ impl<'a> GpuDevice<'a> {
                     off = next + 12;
                 }
                 ITEM_COPY => {
-                    let src = get_u64(items, off).ok_or((REASON_MALFORMED, 0))?;
-                    let dst = get_u64(items, off + 8).ok_or((REASON_MALFORMED, 0))?;
-                    let len = get_u64(items, off + 16).ok_or((REASON_MALFORMED, 0))?;
+                    let src = le::u64_at(items, off).ok_or((REASON_MALFORMED, 0))?;
+                    let dst = le::u64_at(items, off + 8).ok_or((REASON_MALFORMED, 0))?;
+                    let len = le::u64_at(items, off + 16).ok_or((REASON_MALFORMED, 0))?;
                     if len == 0 {
                         return Err((REASON_MALFORMED, 0));
                     }
@@ -2307,9 +2307,9 @@ impl<'a> GpuDevice<'a> {
                     if queue != QUEUE_RASTER || in_pass {
                         return Err((REASON_MALFORMED, op as u32));
                     }
-                    let target = get_u64(items, off).ok_or((REASON_MALFORMED, 0))?;
-                    let _flags = get_u32(items, off + 8).ok_or((REASON_MALFORMED, 0))?;
-                    let _clear = get_u32(items, off + 12).ok_or((REASON_MALFORMED, 0))?;
+                    let target = le::u64_at(items, off).ok_or((REASON_MALFORMED, 0))?;
+                    let _flags = le::u32_at(items, off + 8).ok_or((REASON_MALFORMED, 0))?;
+                    let _clear = le::u32_at(items, off + 12).ok_or((REASON_MALFORMED, 0))?;
                     let tidx = self.check_resource(target, owner).map_err(|r| (r, 0))?;
                     if self.t.resources[tidx as usize].usage & USAGE_RENDER_TARGET == 0 {
                         return Err((REASON_USAGE_DENIED, USAGE_RENDER_TARGET));
@@ -2324,11 +2324,11 @@ impl<'a> GpuDevice<'a> {
                     }
                     let binds = self.parse_binds(items, off, owner)?;
                     let next = binds.next;
-                    let vertex = get_u64(items, next).ok_or((REASON_MALFORMED, 0))?;
-                    let index = get_u64(items, next + 8).ok_or((REASON_MALFORMED, 0))?;
-                    let _first = get_u32(items, next + 16).ok_or((REASON_MALFORMED, 0))?;
-                    let count = get_u32(items, next + 20).ok_or((REASON_MALFORMED, 0))?;
-                    let instances = get_u32(items, next + 24).ok_or((REASON_MALFORMED, 0))?;
+                    let vertex = le::u64_at(items, next).ok_or((REASON_MALFORMED, 0))?;
+                    let index = le::u64_at(items, next + 8).ok_or((REASON_MALFORMED, 0))?;
+                    let _first = le::u32_at(items, next + 16).ok_or((REASON_MALFORMED, 0))?;
+                    let count = le::u32_at(items, next + 20).ok_or((REASON_MALFORMED, 0))?;
+                    let instances = le::u32_at(items, next + 24).ok_or((REASON_MALFORMED, 0))?;
                     if count == 0 || instances == 0 {
                         return Err((REASON_MALFORMED, 0));
                     }
@@ -2380,8 +2380,8 @@ impl<'a> GpuDevice<'a> {
     /// pipeline slot, the byte range of the binding entries, and the offset
     /// just past them.
     pub fn parse_binds(&self, items: &[u8], off: usize, owner: u16) -> Result<Binds, (u16, u32)> {
-        let ph = get_u64(items, off).ok_or((REASON_MALFORMED, 0))?;
-        let n = get_u16(items, off + 8).ok_or((REASON_MALFORMED, 0))? as usize;
+        let ph = le::u64_at(items, off).ok_or((REASON_MALFORMED, 0))?;
+        let n = le::u16_at(items, off + 8).ok_or((REASON_MALFORMED, 0))? as usize;
         if n > self.limits.max_bindings as usize {
             return Err((REASON_OVERSIZE, n as u32));
         }
@@ -2432,8 +2432,8 @@ impl<'a> GpuDevice<'a> {
         let mut supplied = 0usize;
         for i in 0..n {
             let e = start + i * BIND_ENTRY_LEN;
-            let slot = get_u16(items, e).ok_or((REASON_MALFORMED, 0))?;
-            let vh = get_u64(items, e + 4).ok_or((REASON_MALFORMED, 0))?;
+            let slot = le::u16_at(items, e).ok_or((REASON_MALFORMED, 0))?;
+            let vh = le::u64_at(items, e + 4).ok_or((REASON_MALFORMED, 0))?;
             let decl = (0..prog.binding_count as usize)
                 .map(|k| prog.bindings[k])
                 .find(|b| b.slot == slot)
@@ -2538,7 +2538,7 @@ impl<'a> GpuDevice<'a> {
         hdr: &Header,
         p: &[u8],
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self
             .check_handle(h, KIND_FENCE, owner)
             .map_err(|r| (r, 0))?;
@@ -2561,7 +2561,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         _reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self
             .check_handle(h, KIND_FENCE, owner)
             .map_err(|r| (r, 0))?;
@@ -2580,7 +2580,7 @@ impl<'a> GpuDevice<'a> {
         // Admission already checked ring room before any state could change.
         self.release_fence_slot(idx);
         let mut payload = [0u8; 24];
-        put_u32(&mut payload, 8, COMPLETED_PUBLISHED);
+        le::put_u32(&mut payload, 8, COMPLETED_PUBLISHED);
         // Null fence: this correlated completion itself needs no release.
         self.emit(OUT_COMPLETED, hdr.corr, &payload, 0);
         Ok(Work::None)
@@ -2593,7 +2593,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let target = self
             .check_handle(h, KIND_FENCE, owner)
             .map_err(|r| (r, 0))?;
@@ -2675,11 +2675,11 @@ impl<'a> GpuDevice<'a> {
         if self.limits.features & FEATURE_SHARED_SURFACE == 0 {
             return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_SHARED_SURFACE));
         }
-        let vh = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let width = get_u32(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let height = get_u32(p, 12).ok_or((REASON_MALFORMED, 0))?;
-        let format = get_u32(p, 16).ok_or((REASON_MALFORMED, 0))?;
-        let colour = get_u32(p, 20).ok_or((REASON_MALFORMED, 0))?;
+        let vh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let width = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
+        let height = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
+        let format = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
+        let colour = le::u32_at(p, 20).ok_or((REASON_MALFORMED, 0))?;
         if width == 0 || height == 0 {
             return Err((REASON_MALFORMED, 0));
         }
@@ -2776,28 +2776,28 @@ impl<'a> GpuDevice<'a> {
     pub fn encode_surface(&self, slot: u16) -> [u8; SURFACE_LEN] {
         let mut d = [0u8; SURFACE_LEN];
         let s = self.t.surfaces[slot as usize];
-        put_u64(
+        le::put_u64(
             &mut d,
             SURFACE_HANDLE,
             self.handle_for(KIND_SURFACE, slot, s.generation),
         );
-        put_u32(&mut d, SURFACE_PROVIDER_EPOCH, self.provider_epoch);
-        put_u32(&mut d, SURFACE_DEVICE_EPOCH, self.epoch as u32);
-        put_u64(
+        le::put_u32(&mut d, SURFACE_PROVIDER_EPOCH, self.provider_epoch);
+        le::put_u32(&mut d, SURFACE_DEVICE_EPOCH, self.epoch as u32);
+        le::put_u64(
             &mut d,
             SURFACE_RESOURCE,
             self.handle_for(KIND_VIEW, s.view, s.view_gen),
         );
-        put_u64(&mut d, SURFACE_PRODUCER_FENCE, s.producer_fence);
-        put_u32(&mut d, SURFACE_WIDTH, s.width);
-        put_u32(&mut d, SURFACE_HEIGHT, s.height);
-        put_u32(&mut d, SURFACE_STRIDE, s.stride);
-        put_u32(&mut d, SURFACE_FORMAT, s.format);
-        put_u32(&mut d, SURFACE_COLOUR_SPACE, s.colour_space);
-        put_u32(&mut d, SURFACE_DAMAGE_W, s.width);
-        put_u32(&mut d, SURFACE_DAMAGE_H, s.height);
-        put_u32(&mut d, SURFACE_SEQUENCE, s.sequence);
-        put_u32(&mut d, SURFACE_FLAGS, s.flags);
+        le::put_u64(&mut d, SURFACE_PRODUCER_FENCE, s.producer_fence);
+        le::put_u32(&mut d, SURFACE_WIDTH, s.width);
+        le::put_u32(&mut d, SURFACE_HEIGHT, s.height);
+        le::put_u32(&mut d, SURFACE_STRIDE, s.stride);
+        le::put_u32(&mut d, SURFACE_FORMAT, s.format);
+        le::put_u32(&mut d, SURFACE_COLOUR_SPACE, s.colour_space);
+        le::put_u32(&mut d, SURFACE_DAMAGE_W, s.width);
+        le::put_u32(&mut d, SURFACE_DAMAGE_H, s.height);
+        le::put_u32(&mut d, SURFACE_SEQUENCE, s.sequence);
+        le::put_u32(&mut d, SURFACE_FLAGS, s.flags);
         d
     }
 
@@ -2808,7 +2808,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        let h = get_u64(p, 0).ok_or((REASON_MALFORMED, 0))?;
+        let h = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
         let idx = self
             .check_handle(h, KIND_SURFACE, owner)
             .map_err(|r| (r, 0))?;
@@ -2898,9 +2898,9 @@ impl<'a> GpuDevice<'a> {
             &Header::new(OUT_RESULT, (RESULT_PREFIX + bytes.len()) as u32, corr).encode(),
         );
         let body = &mut out[HEADER_LEN..];
-        put_u64(body, 0, fh);
-        put_u64(body, 8, offset);
-        put_u32(body, 16, bytes.len() as u32);
+        le::put_u64(body, 0, fh);
+        le::put_u64(body, 8, offset);
+        le::put_u32(body, 16, bytes.len() as u32);
         body[24..].copy_from_slice(bytes);
         self.out_len += total;
         self.stats.readback_bytes += bytes.len() as u64;
@@ -3050,16 +3050,16 @@ impl<'a> GpuDevice<'a> {
         let f = self.t.fences[fence as usize];
         let fh = self.handle_for(KIND_FENCE, fence, f.generation);
         let mut payload = [0u8; 24];
-        put_u64(&mut payload, 0, fh);
+        le::put_u64(&mut payload, 0, fh);
         let len = match f.outcome {
             OUT_COMPLETED => {
-                put_u32(&mut payload, 8, COMPLETED_PUBLISHED | f.detail);
-                put_u64(&mut payload, 16, f.gpu_nanos);
+                le::put_u32(&mut payload, 8, COMPLETED_PUBLISHED | f.detail);
+                le::put_u64(&mut payload, 16, f.gpu_nanos);
                 24
             }
             OUT_FAILED => {
-                put_u16(&mut payload, 8, f.reason);
-                put_u32(&mut payload, 12, f.detail);
+                le::put_u16(&mut payload, 8, f.reason);
+                le::put_u32(&mut payload, 12, f.detail);
                 16
             }
             OUT_CANCELLED => {
@@ -3067,8 +3067,8 @@ impl<'a> GpuDevice<'a> {
                 16
             }
             OUT_DEVICE_LOST => {
-                put_u16(&mut payload, 8, f.reason);
-                put_u32(&mut payload, 12, f.detail);
+                le::put_u16(&mut payload, 8, f.reason);
+                le::put_u32(&mut payload, 12, f.detail);
                 16
             }
             _ => return,
@@ -3297,10 +3297,10 @@ impl<'a> GpuDevice<'a> {
         // Announce the epoch change once, so a consumer that was not waiting
         // on any fence still learns its handles are gone.
         let mut p = [0u8; 16];
-        put_u32(&mut p, 0, old as u32);
-        put_u32(&mut p, 4, self.epoch as u32);
-        put_u16(&mut p, 8, REASON_DEVICE_LOST);
-        put_u32(&mut p, 12, blast);
+        le::put_u32(&mut p, 0, old as u32);
+        le::put_u32(&mut p, 4, self.epoch as u32);
+        le::put_u16(&mut p, 8, REASON_DEVICE_LOST);
+        le::put_u32(&mut p, 12, blast);
         self.emit(OUT_DEVICE_LOST, 0, &p, 0);
         self.epoch
     }
@@ -3533,7 +3533,7 @@ impl<'p> ItemWalk<'p> {
     #[must_use]
     pub fn binding(&self, binds_offset: usize, i: usize) -> Option<(u16, u64)> {
         let e = binds_offset + i * BIND_ENTRY_LEN;
-        Some((get_u16(self.bytes, e)?, get_u64(self.bytes, e + 4)?))
+        Some((le::u16_at(self.bytes, e)?, le::u64_at(self.bytes, e + 4)?))
     }
 }
 
@@ -3549,14 +3549,14 @@ impl Iterator for ItemWalk<'_> {
         let o = self.off + 1;
         let item = match op {
             ITEM_DISPATCH => {
-                let pipeline = get_u64(b, o)?;
-                let n = get_u16(b, o + 8)? as usize;
+                let pipeline = le::u64_at(b, o)?;
+                let n = le::u16_at(b, o + 8)? as usize;
                 let binds_offset = o + 12;
                 let next = binds_offset + n * BIND_ENTRY_LEN;
                 let groups = [
-                    get_u32(b, next)?,
-                    get_u32(b, next + 4)?,
-                    get_u32(b, next + 8)?,
+                    le::u32_at(b, next)?,
+                    le::u32_at(b, next + 4)?,
+                    le::u32_at(b, next + 8)?,
                 ];
                 self.off = next + 12;
                 SubmitItem::Dispatch {
@@ -3568,36 +3568,36 @@ impl Iterator for ItemWalk<'_> {
             }
             ITEM_COPY => {
                 let item = SubmitItem::Copy {
-                    src: get_u64(b, o)?,
-                    dst: get_u64(b, o + 8)?,
-                    len: get_u64(b, o + 16)?,
+                    src: le::u64_at(b, o)?,
+                    dst: le::u64_at(b, o + 8)?,
+                    len: le::u64_at(b, o + 16)?,
                 };
                 self.off = o + 24;
                 item
             }
             ITEM_BEGIN_PASS => {
                 let item = SubmitItem::BeginPass {
-                    target: get_u64(b, o)?,
-                    flags: get_u32(b, o + 8)?,
-                    clear: get_u32(b, o + 12)?,
+                    target: le::u64_at(b, o)?,
+                    flags: le::u32_at(b, o + 8)?,
+                    clear: le::u32_at(b, o + 12)?,
                 };
                 self.off = o + 16;
                 item
             }
             ITEM_DRAW => {
-                let pipeline = get_u64(b, o)?;
-                let n = get_u16(b, o + 8)? as usize;
+                let pipeline = le::u64_at(b, o)?;
+                let n = le::u16_at(b, o + 8)? as usize;
                 let binds_offset = o + 12;
                 let next = binds_offset + n * BIND_ENTRY_LEN;
                 let item = SubmitItem::Draw {
                     pipeline,
                     binds_offset,
                     bind_count: n,
-                    vertex: get_u64(b, next)?,
-                    index: get_u64(b, next + 8)?,
-                    first: get_u32(b, next + 16)?,
-                    count: get_u32(b, next + 20)?,
-                    instances: get_u32(b, next + 24)?,
+                    vertex: le::u64_at(b, next)?,
+                    index: le::u64_at(b, next + 8)?,
+                    first: le::u32_at(b, next + 16)?,
+                    count: le::u32_at(b, next + 20)?,
+                    instances: le::u32_at(b, next + 24)?,
                 };
                 self.off = next + 28;
                 item

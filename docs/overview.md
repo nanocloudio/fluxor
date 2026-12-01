@@ -8,11 +8,13 @@ the domain's execution mode. The runtime
 distinguishes wall-clock time from stream-clock time, giving
 predictable pipelines for audio, display, control, networking, storage,
 consensus, and compute workloads across microcontrollers, application
-processors, Linux-hosted runs, and browser-hosted WASM bundles.
+processors, runs hosted as a process of a host OS, and browser-hosted WASM
+bundles.
 
 ## Start Here
 
-- [guides/running.md](guides/running.md) — bring a graph up on the Linux host, config included
+- [hosts/](hosts/) — each host's docs: a complete bring-up with its config embedded, and what the host realises for Fluxor's contracts
+- [guides/running.md](guides/running.md) — `fluxor run`, a graph's target, and running a published service
 - [architecture/pipeline.md](architecture/pipeline.md) — graphs, channels, and the execution model
 - [architecture/module_architecture.md](architecture/module_architecture.md) — module contract, step semantics, composition rules
 - [vision.md](vision.md) — the capability-centric argument and where the model is headed
@@ -62,7 +64,7 @@ How the system works. These are the authoritative references.
 
 How to build and run things with the system.
 
-- [guides/running.md](guides/running.md) — the simplest validated bring-up, config embedded
+- [guides/running.md](guides/running.md) — running a graph and a published service; the bring-up itself is in [hosts/](hosts/)
 - [guides/project-layout.md](guides/project-layout.md) — a project's shape: what it ships under `packaging/`, references as pins, one params model, the Makefile
 - [guides/workload-packages.md](guides/workload-packages.md) — workload packages (service and applet): identity, the graph's params, references and runs
 - [guides/publishing.md](guides/publishing.md) — publishing artefacts into the local OCI store, consuming them downstream, and keeping the store itself (pins, quarantine, collection)

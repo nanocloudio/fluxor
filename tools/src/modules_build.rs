@@ -81,7 +81,7 @@ const ABI_SPECS: &[AbiSpec] = &[
         // byte slice a chain of byte loads. Module code never runs that
         // way: on the Pi 5 and on QEMU virt the kernel enables the MMU, with
         // alignment checking off, before any module is loaded
-        // (`arch/aarch64/boot_mmu.rs`), and under `fluxor-linux` a module is
+        // (`arch/aarch64/boot_mmu.rs`), and under a process host's runtime a module is
         // ordinary user memory. Device memory reaches a module only through
         // BAR, device-window or peripheral addresses, which drivers touch
         // with aligned scalar volatile accesses — the compiler knows their
@@ -152,10 +152,6 @@ pub struct BuildReport {
 }
 
 impl BuildReport {
-    #[allow(
-        dead_code,
-        reason = "public API exposed for consumers driving the build orchestrator from the lib surface; main.rs reads the per-target reports directly"
-    )]
     pub fn ok(&self) -> bool {
         self.per_target.iter().all(|t| t.failed.is_empty())
     }
@@ -221,12 +217,6 @@ struct Candidate {
 #[derive(serde::Deserialize)]
 struct ManifestRaw {
     #[serde(default)]
-    #[allow(
-        dead_code,
-        reason = "field exists in manifest for documentation; consumed by Manifest::from_toml elsewhere"
-    )]
-    version: Option<String>,
-    #[serde(default)]
     hardware_targets: Option<Vec<String>>,
     /// Refused: `[host_provider]` declares a module with no entry file.
     #[serde(default)]
@@ -274,12 +264,13 @@ struct VariantRaw {
     features: Vec<String>,
     #[serde(default)]
     default: bool,
-    #[serde(default)]
-    #[allow(dead_code, reason = "consumed by Manifest::apply_variant at pack time")]
-    omit_ports: Vec<String>,
-    #[serde(default)]
-    #[allow(dead_code, reason = "validated and applied at manifest packing")]
-    omit_capabilities: Vec<String>,
+    /// `omit_ports` and `omit_capabilities`, checked against the declared
+    /// ports and capabilities by `Manifest::from_toml_for_target`;
+    /// discovery only admits the keys.
+    #[serde(default, rename = "omit_ports")]
+    _omit_ports: Vec<String>,
+    #[serde(default, rename = "omit_capabilities")]
+    _omit_capabilities: Vec<String>,
     /// `[variant.capacities]`, resolved and checked by
     /// `Manifest::from_toml_for_target`; discovery only admits the key.
     #[serde(default, rename = "capacities")]
@@ -294,7 +285,7 @@ const SUPPORTED_EDITIONS: &[&str] = &["2015", "2018", "2021", "2024"];
 /// inventory `fluxor modules list` reports.
 fn discover_all(project_root: &Path) -> Result<Vec<Candidate>> {
     let mut out = Vec::new();
-    for dir in crate::manifest::MODULE_LAYERS {
+    for dir in crate::manifest::module_layers(project_root) {
         let root = project_root.join(dir);
         if !root.is_dir() {
             continue;
@@ -475,7 +466,7 @@ const HOST_TEST_FEATURE: &str = "host-test";
 /// pays it.
 ///
 /// A distinct cfg from the kernel's `fluxor_platform` rather than a reuse of
-/// the name: the kernel's value set separates `host-linux` from `host-wasm`,
+/// the name: the kernel's value set separates one host's platform feature from another's,
 /// while modules are compiled per module ABI. One name admitting two
 /// different value sets would be worse than two accurate names.
 ///
@@ -591,7 +582,7 @@ fn refuse_manifests_outside_layers(project_root: &Path) -> Result<()> {
          lives at `<layer>/<name>/` or `<layer>/<group>/<name>/`, a layer being one of {}",
         outside.len(),
         outside.join(", "),
-        crate::manifest::MODULE_LAYERS.join(", "),
+        crate::manifest::module_layers(project_root).join(", "),
     )))
 }
 
@@ -890,10 +881,6 @@ pub fn clippy_check_modules(project_root: &Path, verbose: bool) -> Result<Module
 /// A consumer of the built artefacts wants exactly this set: a shelf outside it
 /// is not part of what this project declares it produces, whatever is lying in
 /// it.
-#[allow(
-    dead_code,
-    reason = "consumer-conditional: `store_publish` is the caller and reaches this through               the library, while the binary crate mounts this module directly and does not"
-)]
 pub fn declared_shelves(project_root: &Path) -> Result<std::collections::BTreeSet<String>> {
     // Declaring no targets is a valid shape — a project with no module tree
     // has no shelves — and the answer to "which are declared" is then the
@@ -1016,10 +1003,10 @@ fn build_one_target(
     };
     let total = pending.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let results = parallel_map(&pending, |(cand, out_path)| {
         let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if tty {
+        if interactive {
             eprint!("\r     [{n:>3}/{total}] {target} {:<28}", cand.name);
         } else if opts.verbose {
             eprintln!("     [{n:>3}/{total}] {target} {}", cand.name);
@@ -1033,7 +1020,7 @@ fn build_one_target(
         (cand.name.clone(), out_path.clone(), r)
     });
 
-    if tty && total > 0 {
+    if interactive && total > 0 {
         eprintln!("\r     [{total}/{total}] {target} done{:<28}", "");
     }
     for (name, out_path, build_result) in results {
@@ -1392,10 +1379,6 @@ fn includes_are_older(dir: &Path, out_mtime: SystemTime) -> bool {
 /// checkout. Unresolvable paths are ignored — cfg'd variants and
 /// macro-generated paths are the compiler's business, not a hashing
 /// failure.
-#[allow(
-    dead_code,
-    reason = "lib-surface API: consumed by store_publish's input-digest walk, which the dual-context bin build does not include"
-)]
 pub fn transitive_source_refs(dir: &Path, allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
     let roots: Vec<PathBuf> = allowed_roots
         .iter()
@@ -2981,11 +2964,13 @@ pub static TICKS_ATOMIC: AtomicU32 = AtomicU32::new(3);
     fn a_host_provider_module_needs_no_entry() {
         let dir = tempfile::tempdir().unwrap();
         let opts = targeted_project(dir.path());
-        let m = dir.path().join("modules/platform/linux/kernel_side");
+        let m = dir
+            .path()
+            .join(crate::test_host::sub("modules/platform/$HOST/kernel_side"));
         std::fs::create_dir_all(&m).unwrap();
         std::fs::write(
             m.join("manifest.toml"),
-            "version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n\
+            "version = \"1.0.0\"\nhardware_targets = [\"process\"]\n\
              [host_provider]\nruntime = \"fluxor-provider-example\"\n",
         )
         .unwrap();
@@ -3229,7 +3214,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
         std::fs::create_dir_all(&m).unwrap();
         std::fs::write(
             m.join("manifest.toml"),
-            "version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n",
+            "version = \"1.0.0\"\nhardware_targets = [\"process\"]\n",
         )
         .unwrap();
         std::fs::write(m.join("mod.rs"), "// entry\n").unwrap();
@@ -3243,13 +3228,13 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
 
     /// `modules_dir_for` and `resolve` send every target — silicon, host
     /// or board — to its module ABI's shelf. A path built from the target's
-    /// own name (`target/fluxor/linux/modules`) is never written.
+    /// own name (`target/fluxor/<host>/modules`) is never written.
     #[test]
     fn every_target_loads_from_its_abi_shelf() {
         let root = repo_root();
         let out = root.join("target/fluxor");
         for (target, want) in [
-            ("linux", "aarch64"),
+            (crate::test_host::host(), "aarch64"),
             ("bcm2712", "aarch64"),
             ("pi5", "aarch64"),
             ("rp2350", "thumbv8m"),
@@ -3323,7 +3308,10 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
         assert_eq!(resolve_abi("rp2040", &root).unwrap(), "thumbv6m");
         assert_eq!(resolve_abi("wasm", &root).unwrap(), "wasm32");
         assert_eq!(resolve_abi("bcm2712", &root).unwrap(), "aarch64");
-        assert_eq!(resolve_abi("linux", &root).unwrap(), "aarch64");
+        assert_eq!(
+            resolve_abi(crate::test_host::host(), &root).unwrap(),
+            "aarch64"
+        );
         // Boards are a level error in module-build slots.
         let err = resolve_abi("pi5", &root).unwrap_err().to_string();
         assert!(err.contains("board id"), "{err}");
@@ -3352,11 +3340,11 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
 
-        let native = root.join("modules/platform/linux/host_thing");
+        let native = root.join(crate::test_host::sub("modules/platform/$HOST/host_thing"));
         std::fs::create_dir_all(&native).unwrap();
         std::fs::write(
             native.join("manifest.toml"),
-            "version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n\
+            "version = \"1.0.0\"\nhardware_targets = [\"process\"]\n\
              [host_provider]\nruntime = \"fluxor-provider-example\"\n",
         )
         .unwrap();
@@ -3418,8 +3406,14 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
     #[test]
     fn a_module_is_built_for_every_abi_its_runtimes_load() {
         assert!(matches_abi(&candidate(&[]), "thumbv8m"));
-        assert!(matches_abi(&candidate(&["linux"]), "aarch64"));
-        assert!(!matches_abi(&candidate(&["linux"]), "thumbv8m"));
+        assert!(matches_abi(
+            &candidate(&[crate::test_host::host()]),
+            "aarch64"
+        ));
+        assert!(!matches_abi(
+            &candidate(&[crate::test_host::host()]),
+            "thumbv8m"
+        ));
         assert!(matches_abi(&candidate(&["bcm2712"]), "aarch64"));
         assert!(!matches_abi(&candidate(&["bcm2712"]), "thumbv6m"));
         assert!(matches_abi(&candidate(&["rp2350", "wasm"]), "wasm32"));

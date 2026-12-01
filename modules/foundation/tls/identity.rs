@@ -42,7 +42,7 @@
 // chain is taken no handshake proceeds past the point where one would be
 // presented: there is nothing honest to present.
 //
-// A vault that is not yet readable (`EAGAIN` while the node's store comes up)
+// A vault that is not yet readable (`RETRY` while the node's store comes up)
 // is retried; no key is generated in its place, since one generated now would
 // be replaced by the persisted one later and every certificate for it lost.
 
@@ -89,7 +89,7 @@ struct LabelIdentity {
     refused: u32,
     /// Handshakes refused because no certificate was held yet.
     early: u32,
-    /// Client dials refused (`EAGAIN`) because no certificate was held yet.
+    /// Client dials refused (`RETRY`) because no certificate was held yet.
     early_dials: u32,
     /// `trust_issuer`: the held chain's issuer is also a trust anchor.
     trust_issuer: u8,
@@ -278,7 +278,7 @@ fn identity_presentable(s: &TlsState) -> bool {
 /// May a client dial now? A label identity that holds no certificate yet
 /// (and so, under `trust_issuer`, no adopted anchor either) could neither
 /// present itself nor verify a peer of its runtime authority: a dial now
-/// would fail its handshake and cost the peer one. Refused with `EAGAIN`
+/// would fail its handshake and cost the peer one. Refused with `RETRY`
 /// on the requester's tag instead, which a consumer's backoff redials; a
 /// file identity, or none, may always dial.
 fn identity_dialable(s: &TlsState) -> bool {
@@ -302,9 +302,9 @@ unsafe fn identity_refuse_dial(s: &mut TlsState) {
     if s.label_id.early_dials & 63 == 1 {
         let sys = &*s.syscalls;
         let msg: &[u8] = if s.creds.ready() {
-            b"[tls] identity not yet certified: dial refused EAGAIN"
+            b"[tls] identity not yet certified: dial refused RETRY"
         } else {
-            b"[tls] credentials not yet read from their files: dial refused EAGAIN"
+            b"[tls] credentials not yet read from their files: dial refused RETRY"
         };
         dev_log(sys, 2, msg.as_ptr(), msg.len());
     }
@@ -350,7 +350,7 @@ unsafe fn identity_open(s: &mut TlsState, now: u64) -> bool {
         point.as_mut_ptr(),
         point.len(),
     );
-    if rc == abi::errno::EAGAIN {
+    if rc == abi::answer::RETRY {
         s.label_id.next_at = now + ID_OPEN_RETRY_MS;
         return false;
     }

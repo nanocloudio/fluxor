@@ -57,7 +57,7 @@ the module and the platform profile (`HEAP_SEGMENTS` in
   contained` or `isolated`: its heap must lie where its protection regions
   cover it) and every module on a one-segment profile (RP and wasm, whose
   small arenas are planned up front).
-- **Elastic** — linux, bcm2712 and uefi (`HEAP_SEGMENTS = 8`). A module's
+- **Elastic** — the process host, bcm2712 and uefi (`HEAP_SEGMENTS = 8`). A module's
   **declared** heap is its working set, committed whole as its first
   segment at instantiation, before the module runs: the arena its module
   facts declare (`arena_bytes`), or, for a type that sizes its heap from its
@@ -106,11 +106,11 @@ Elastic growth follows the bare-metal rules:
   arena's bounded free list, else a bump); the segment table is fixed. No
   search grows with the heap.
 - **Zeroing off the step.** The state arena hands out zeroed memory without
-  zeroing on the step that asks. On Linux a region is returned to zero when
-  it is freed (`madvise(MADV_DONTNEED)` on its whole pages, a memset of its
-  partial edge pages), and memory above the arena's `clean_mark` — the
+  zeroing on the step that asks. On a process host a region is returned to zero when
+  it is freed (its whole pages handed back to the host, which maps them
+  zeroed again, and a memset of its partial edge pages), and memory above the arena's `clean_mark` — the
   highest offset ever handed out — has never been written, so no allocation
-  zeroes at all; `heap_zero_step_bytes` (bytes zeroed while a module's step
+  zeroes at all; `heap_zero_step_bytes_total` (bytes zeroed while a module's step
   ran) stays 0 under growth. On the other zero-initialised arenas (wasm, RP)
   only memory below the mark is zeroed.
 - **From the device tree's DRAM on bcm2712.** The state arena is the
@@ -124,7 +124,7 @@ Elastic growth follows the bare-metal rules:
   to an *in-zeroing* list, on neither free list, until a domain with slack has
   zeroed it and it joins the free list. A segment carved on a step therefore
   takes zeroed memory; only when nothing zeroed fits does the allocation zero
-  synchronously, and that is what `heap_zero_step_bytes` counts. The kernel's
+  synchronously, and that is what `heap_zero_step_bytes_total` counts. The kernel's
   `[heap] zstep= zslack= zsync= fr= off=` heartbeat reports it.
 - **Fail loud.** Growth that cannot be satisfied (the cap reached, or the
   state arena exhausted) returns null, counts the failure (`fail_count`, and
@@ -357,7 +357,7 @@ In `crates/fluxor-rt/src/heap.rs`:
 // Allocate from this module's heap
 let buf = heap_alloc(sys, 256);
 if buf.is_null() {
-    return -12; // ENOMEM
+    return -12; // NO_MEMORY
 }
 
 // Use the buffer...
@@ -375,7 +375,7 @@ Query heap statistics via `provider_query` with key
 `query_key::HEAP_STATS` (6); `handle = -1` queries the calling
 module's own heap. The answer is the `abi::heap_stats` record: nine
 little-endian u32 fields at fixed offsets, exactly `heap_stats::LEN` (36)
-bytes; a buffer of any other length is refused `EINVAL`.
+bytes; a buffer of any other length is refused `INVALID`.
 
 | Offset | Field | Description |
 |--------|-------|-------------|
@@ -475,7 +475,7 @@ the heaps commit has to fit, and a heap that cannot grow fails loudly.
 |--------|-------------|---------------------|
 | RP2040 | 64 KiB | 1-4 KiB per module |
 | RP2350 | 240 KiB | 4-32 KiB per module |
-| BCM2712, Linux | 1 GiB | KiB to MiB per module (elastic) |
+| BCM2712, process host | 1 GiB | KiB to MiB per module (elastic) |
 | UEFI | 512 MiB | KiB to MiB per module (elastic) |
 | wasm | 96 MiB | KiB to MiB per module |
 

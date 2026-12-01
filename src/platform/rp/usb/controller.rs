@@ -27,18 +27,10 @@ pub use crate::platform::rp::usb::events::{translate, Event};
 mod main_ctrl {
     /// Enable the controller.
     pub const CONTROLLER_EN: u32 = 1 << 0;
-    /// Host mode when set, device mode when clear.
-    ///
-    /// Named but unused: device mode is "this bit clear", and writing
-    /// MAIN_CTRL with only CONTROLLER_EN is what selects it. Naming the bit
-    /// is what makes that a stated choice rather than an omission. Device
-    /// and host are role-exclusive backends, so a future HCD sets this bit
-    /// and this DCD must never see it set.
-    #[expect(
-        dead_code,
-        reason = "device mode is this bit clear; naming it states the choice"
-    )]
-    pub const HOST_NDEVICE: u32 = 1 << 1;
+    // Bit 1, HOST_NDEVICE, selects host mode when set and device mode when
+    // clear. Writing MAIN_CTRL with only CONTROLLER_EN is what selects device
+    // mode. Device and host are role-exclusive backends, so a future HCD
+    // sets that bit and this DCD must never see it set.
 }
 
 /// `SIE_CTRL` bits.

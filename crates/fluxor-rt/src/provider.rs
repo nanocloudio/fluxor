@@ -163,12 +163,12 @@ pub unsafe fn dev_log(sys: &SyscallTable, level: u8, msg: *const u8, len: usize)
     );
 }
 
-/// Poll any fd via provider_call (kernel primitive HANDLE_POLL, opcode `kernel::HANDLE_POLL`).
+/// Poll any handle via provider_call (kernel primitive HANDLE_POLL, opcode `kernel::HANDLE_POLL`).
 #[inline(always)]
-pub unsafe fn dev_fd_poll(sys: &SyscallTable, fd: i32, events: u32) -> i32 {
+pub unsafe fn dev_handle_poll(sys: &SyscallTable, handle: i32, events: u32) -> i32 {
     let mut buf = [events as u8];
     (sys.provider_call)(
-        fd,
+        handle,
         abi::registry::kernel::HANDLE_POLL,
         buf.as_mut_ptr(),
         1,
@@ -307,10 +307,6 @@ pub unsafe fn dev_report_latency(sys: &SyscallTable, frames: u32) {
 
 /// `StepEffect` codes for [`dev_report_step_effect`]. Mirrors
 /// `kernel_abi::step_effect` and the kernel's `step_effect`.
-#[allow(
-    dead_code,
-    reason = "module SDK surface; not every module reports every variant"
-)]
 pub mod step_effect {
     pub const IDLE: u8 = 0;
     pub const WAITING: u8 = 1;
@@ -369,7 +365,7 @@ unsafe fn channel_op(sys: &SyscallTable, handle: i32, op: u32) -> i32 {
 }
 
 /// Drop what the channel holds and start its stream over
-/// (`kernel_abi::channel::FLUSH`): either end. `EBUSY` while a mailbox
+/// (`kernel_abi::channel::FLUSH`): either end. `BUSY` while a mailbox
 /// record is lent.
 #[inline(always)]
 pub unsafe fn dev_channel_flush(sys: &SyscallTable, handle: i32) -> i32 {
@@ -383,7 +379,7 @@ pub unsafe fn dev_channel_set_hup(sys: &SyscallTable, handle: i32) -> i32 {
 }
 
 /// The largest write the channel's ring takes now
-/// (`kernel_abi::channel::WRITABLE`), or a negative errno: the producer. 0
+/// (`kernel_abi::channel::WRITABLE`), or a negative answer: the producer. 0
 /// for a full ring and for a mailbox.
 #[inline(always)]
 pub unsafe fn dev_channel_writable(sys: &SyscallTable, handle: i32) -> i32 {
@@ -403,7 +399,7 @@ pub unsafe fn dev_channel_writable(sys: &SyscallTable, handle: i32) -> i32 {
 }
 
 /// The unread bytes of the record at the head of the channel
-/// (`kernel_abi::channel::RECORD_LEN`): the consumer. `EAGAIN` when nothing
+/// (`kernel_abi::channel::RECORD_LEN`): the consumer. `RETRY` when nothing
 /// is buffered.
 #[inline(always)]
 pub unsafe fn dev_channel_record_len(sys: &SyscallTable, handle: i32) -> i32 {
@@ -558,23 +554,23 @@ pub unsafe fn dev_call_data(
 /// A handle bound to the provider of `contract` registered under `name`: a
 /// keyed volume, or `platform` for the platform's own provider beneath the
 /// graph (`kernel::BIND`). Every op through it reaches that provider, and a
-/// handle an op through it mints is bound to the same one. Negative errno:
-/// `EINVAL` for a name past `bind::NAME_MAX`, `ENODEV` when nothing carries
+/// handle an op through it mints is bound to the same one. Negative answer:
+/// `INVALID` for a name past `bind::NAME_MAX`, `NO_DEVICE` when nothing carries
 /// it.
 #[inline(always)]
 pub unsafe fn dev_bind_name(sys: &SyscallTable, contract: u16, name: &[u8]) -> i32 {
     use abi::kernel_abi::bind;
     let mut arg = [0u8; bind::ARG_MAX];
     let Some(n) = bind::name(name, &mut arg) else {
-        return -22;
+        return abi::answer::INVALID;
     };
     (sys.provider_open)(u32::from(contract), bind::BIND, arg.as_ptr(), n)
 }
 
 /// A handle bound to the module at the other end of this module's port
 /// `index` of `port_type` (`bind::PORT_IN` / `PORT_OUT` / `PORT_CTRL`), which
-/// serves the edge contract `contract` there. `ENODEV` when the port is not
-/// wired, `ENOSYS` when the module there does not serve `contract`.
+/// serves the edge contract `contract` there. `NO_DEVICE` when the port is not
+/// wired, `UNKNOWN_OP` when the module there does not serve `contract`.
 #[inline(always)]
 pub unsafe fn dev_bind_port(sys: &SyscallTable, contract: u16, port_type: u8, index: u8) -> i32 {
     use abi::kernel_abi::bind;

@@ -14,6 +14,7 @@
 //! little-endian.
 
 use crate::crypto::sha256::Sha256;
+use fluxor_abi::wire::le;
 
 /// The image's magic, `"FXVS"`, as an integer read little-endian.
 const MAGIC: [u8; 4] = *b"FXVS";
@@ -29,16 +30,6 @@ pub const MIN_IMAGE: usize = 512;
 /// Slots an image alternates between: A (0) and B (1).
 pub const SLOTS: u8 = 2;
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    let mut s = [0u8; 8];
-    s.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(s)
-}
-
 /// Whether `len` is an image size: a multiple of 512 of at least
 /// [`MIN_IMAGE`].
 pub fn valid_len(len: usize) -> bool {
@@ -47,7 +38,7 @@ pub fn valid_len(len: usize) -> bool {
 
 /// The sequence `img` carries.
 pub fn seq(img: &[u8]) -> u64 {
-    u64_at(img, SEQ)
+    le::read_u64(img, SEQ)
 }
 
 /// The record count `img` carries.
@@ -69,7 +60,7 @@ pub fn valid(img: &[u8]) -> bool {
     if img.len() < HEADER || img[0..4] != MAGIC || img[4] != VERSION {
         return false;
     }
-    let body = u32_at(img, BODY_LEN) as usize;
+    let body = le::read_u32(img, BODY_LEN) as usize;
     if body > img.len() - HEADER {
         return false;
     }
@@ -77,7 +68,7 @@ pub fn valid(img: &[u8]) -> bool {
 }
 
 fn digest_of(img: &[u8]) -> [u8; 32] {
-    let body = (u32_at(img, BODY_LEN) as usize).min(img.len() - HEADER);
+    let body = (le::read_u32(img, BODY_LEN) as usize).min(img.len() - HEADER);
     let mut h = Sha256::new();
     h.update(&img[..DIGEST]);
     h.update(&img[HEADER..HEADER + body]);
@@ -93,7 +84,7 @@ pub fn seal_digest(img: &mut [u8]) {
 /// Walk `img`'s records: `(offset, name, blob)`; `f` returns false to stop.
 pub fn records(img: &[u8], mut f: impl FnMut(usize, &[u8], &[u8]) -> bool) {
     let count = count(img) as usize;
-    let end = HEADER + (u32_at(img, BODY_LEN) as usize).min(img.len() - HEADER);
+    let end = HEADER + (le::read_u32(img, BODY_LEN) as usize).min(img.len() - HEADER);
     let mut at = HEADER;
     for _ in 0..count {
         let Some(&nl) = img.get(at) else { return };
@@ -148,7 +139,7 @@ pub enum Change {
 /// changes when the result fits.
 pub fn change(img: &mut [u8], name: &[u8], put: Option<&[u8]>) -> Change {
     let len = img.len();
-    let body = (u32_at(img, BODY_LEN) as usize).min(len - HEADER);
+    let body = (le::read_u32(img, BODY_LEN) as usize).min(len - HEADER);
     let mut old: Option<(usize, usize)> = None;
     records(img, |at, n, b| {
         if n == name {
@@ -246,7 +237,7 @@ impl Scan {
         }
         if end > HEADER {
             // The header is whole by now: it came first.
-            let body = (u32_at(&self.header, BODY_LEN) as usize).min(image_len - HEADER);
+            let body = (le::read_u32(&self.header, BODY_LEN) as usize).min(image_len - HEADER);
             let from = offset.max(HEADER);
             let to = end.min(HEADER + body);
             if to > from {
@@ -256,7 +247,7 @@ impl Scan {
         self.got = end;
         if self.got == image_len {
             let h = &self.header;
-            let body = u32_at(h, BODY_LEN) as usize;
+            let body = le::read_u32(h, BODY_LEN) as usize;
             let digest = self.sha.clone().finalize();
             self.digest = digest;
             if h[0..4] == MAGIC
@@ -264,7 +255,7 @@ impl Scan {
                 && body <= image_len - HEADER
                 && digest[..] == h[DIGEST..DIGEST + 32]
             {
-                self.seq = Some(u64_at(h, SEQ));
+                self.seq = Some(le::read_u64(h, SEQ));
             }
         }
         true

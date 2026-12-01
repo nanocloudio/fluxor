@@ -101,38 +101,17 @@ pub fn parse_board_rig_str(raw: &str, ctx: &str) -> Result<Option<BoardRig>> {
 
 /// Default board descriptors compiled into fluxor-tools so the rig
 /// harness works when invoked from another project without its own
-/// `targets/boards/` tree. User overrides and project-local copies
-/// always win over these.
-///
-/// Paths are relative to this file (`tools/src/rig/board.rs`) and reach
-/// up to the repo's `targets/boards/` directory at build time.
-pub(crate) const EMBEDDED_BOARDS: &[(&str, &str)] = &[
-    ("pi5", include_str!("../../../targets/boards/pi5.toml")),
-    ("linux", include_str!("../../../targets/host/linux.toml")),
-    ("pico", include_str!("../../../targets/boards/pico.toml")),
-    (
-        "pico2w",
-        include_str!("../../../targets/boards/pico2w.toml"),
-    ),
-    ("picow", include_str!("../../../targets/boards/picow.toml")),
-    (
-        "ec2-linux-arm64",
-        include_str!("../../../targets/boards/ec2-linux-arm64.toml"),
-    ),
-    (
-        "ec2-arm64",
-        include_str!("../../../targets/boards/ec2-arm64.toml"),
-    ),
-    (
-        "qemu-uefi-arm64",
-        include_str!("../../../targets/boards/qemu-uefi-arm64.toml"),
-    ),
-    ("uefi", include_str!("../../../targets/host/uefi.toml")),
-    (
-        "waveshare-lcd4",
-        include_str!("../../../targets/boards/waveshare-lcd4.toml"),
-    ),
-];
+/// `targets/boards/` tree: every board and host of the target catalog the
+/// CLI was built with (`crate::target::catalog_text`). User overrides and
+/// project-local copies always win over these.
+pub(crate) fn embedded_boards() -> Vec<(&'static str, &'static str)> {
+    crate::target::catalog_text()
+        .filter(|(name, _, board)| {
+            *board || crate::target::catalog_target(name).is_some_and(|t| t.is_host())
+        })
+        .map(|(name, text, _)| (name, text))
+        .collect()
+}
 
 /// Describes where a resolved board descriptor came from — useful for
 /// `--plan` output and for tracking which layer a change hit.
@@ -184,8 +163,8 @@ pub fn resolve_board_rig(
             return Ok((rig, BoardSource::Project(project_path)));
         }
     }
-    for (id, src) in EMBEDDED_BOARDS {
-        if *id == board_id {
+    for (id, src) in embedded_boards() {
+        if id == board_id {
             let rig = parse_board_rig_str(src, &format!("<embedded:{id}>"))?;
             return Ok((rig, BoardSource::Embedded(id)));
         }
@@ -198,7 +177,7 @@ pub fn resolve_board_rig(
         user_override_board_path(board_id)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<unresolved $HOME>".to_string()),
-        EMBEDDED_BOARDS
+        embedded_boards()
             .iter()
             .map(|(id, _)| *id)
             .collect::<Vec<_>>(),
@@ -419,7 +398,7 @@ mod tests {
     /// resolve the wrong layer.
     struct EnvGuard {
         keys: Vec<(String, Option<std::ffi::OsString>)>,
-        _lock: crate::project::tests::EnvLockGuard,
+        _lock: crate::project::test_env::EnvLockGuard,
     }
 
     impl EnvGuard {
@@ -427,7 +406,7 @@ mod tests {
             // A poisoned lock means some other test panicked mid-mutation.
             // Take it anyway: this guard restores every key it touches, so
             // the next test still starts from a known environment.
-            let lock = match crate::project::tests::ENV_LOCK.lock() {
+            let lock = match crate::project::test_env::ENV_LOCK.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };

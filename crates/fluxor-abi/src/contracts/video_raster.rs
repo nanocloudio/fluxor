@@ -49,6 +49,8 @@
 // a small target's ring, and the header states the record's length.
 
 /// The first four bytes of every record.
+use crate::wire::le;
+
 pub const MAGIC: [u8; 4] = *b"SRF1";
 
 /// Bytes before the pixels.
@@ -128,10 +130,6 @@ pub struct Header {
     pub y: u16,
     pub w: u16,
     pub h: u16,
-}
-
-const fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
 }
 
 impl Header {
@@ -255,18 +253,18 @@ impl Header {
         if buf[0] != MAGIC[0] || buf[1] != MAGIC[1] || buf[2] != MAGIC[2] || buf[3] != MAGIC[3] {
             return Err(Fault::BadMagic);
         }
-        if u16_at(buf, OFF_RESERVED) != 0 {
+        if le::read_u16(buf, OFF_RESERVED) != 0 {
             return Err(Fault::Reserved);
         }
         let header = Header {
-            surface_w: u16_at(buf, OFF_SURFACE_W),
-            surface_h: u16_at(buf, OFF_SURFACE_H),
+            surface_w: le::read_u16(buf, OFF_SURFACE_W),
+            surface_h: le::read_u16(buf, OFF_SURFACE_H),
             format: buf[OFF_FORMAT],
             flags: buf[OFF_FLAGS],
-            x: u16_at(buf, OFF_X),
-            y: u16_at(buf, OFF_Y),
-            w: u16_at(buf, OFF_W),
-            h: u16_at(buf, OFF_H),
+            x: le::read_u16(buf, OFF_X),
+            y: le::read_u16(buf, OFF_Y),
+            w: le::read_u16(buf, OFF_W),
+            h: le::read_u16(buf, OFF_H),
         };
         match header.validate() {
             Ok(()) => Ok(header),

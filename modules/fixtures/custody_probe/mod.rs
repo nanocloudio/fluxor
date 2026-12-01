@@ -55,10 +55,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);
@@ -76,19 +76,11 @@ unsafe fn put(out: *mut u8, at: usize, b: &[u8]) -> usize {
     at + b.len()
 }
 
-fn nibble(v: u8) -> u8 {
-    if v < 10 {
-        b'0' + v
-    } else {
-        b'a' + (v - 10)
-    }
-}
-
 unsafe fn put_hex(out: *mut u8, mut at: usize, b: &[u8]) -> usize {
     let mut i = 0usize;
     while i < b.len() {
-        *out.add(at) = nibble(b[i] >> 4);
-        *out.add(at + 1) = nibble(b[i] & 15);
+        *out.add(at) = hex::digit(b[i] >> 4);
+        *out.add(at + 1) = hex::digit(b[i] & 15);
         at += 2;
         i += 1;
     }
@@ -120,11 +112,11 @@ unsafe fn report(s: &State) {
     dev_log(sys, 3, p, n);
 }
 
-/// The answer to one call, or `None` while it is out (EAGAIN).
+/// The answer to one call, or `None` while it is out (RETRY).
 unsafe fn call(s: &mut State, handle: i32, op: u32, arg: &mut [u8]) -> Option<i32> {
     let sys = &*s.syscalls;
     let rc = dev_call(sys, handle, op, arg.as_mut_ptr(), arg.len());
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         s.waits = s.waits.wrapping_add(1);
         return None;
     }

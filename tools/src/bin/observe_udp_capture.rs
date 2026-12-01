@@ -26,12 +26,11 @@
 
 #![allow(
     unsafe_code,
-    reason = "rig backend wraps signal handler installation via libc"
+    reason = "the SIGTERM/SIGINT handler that ends a capture is installed with `libc::signal`; std has no signal API"
 )]
 #![allow(
-    clippy::print_stdout,
     clippy::print_stderr,
-    reason = "rig backend streams NDJSON to stdout and diagnostics to stderr; both are part of the protocol"
+    reason = "a refused invocation and the bound address are reported on stderr, apart from the NDJSON datagrams on stdout"
 )]
 
 use std::io::{self, Read, Write};

@@ -686,6 +686,14 @@ fn intent_from_control(ctl: &Value) -> Option<ControlIntent> {
 
 /// Find the named surface-trait authority module (by `type`, falling back to
 /// `name`) in a config's `modules` array.
+/// The surface-traits authority module of every process host of the
+/// catalog: its target TOML's `[surface] authority`.
+fn process_host_authorities() -> Vec<&'static str> {
+    crate::target::process_hosts()
+        .filter_map(|h| h.str("surface", "authority"))
+        .collect()
+}
+
 fn find_authority<'a>(config: &'a Value, ty: &str) -> Option<&'a Value> {
     config
         .get("modules")
@@ -759,10 +767,10 @@ pub fn panel_dpr_refusal(config: &Value) -> Option<String> {
 
 /// Derive the surface a config presents on. A `panel_surface_traits` authority
 /// names a bare-metal panel (including the screenless `display_count = 0` case);
-/// a `linux_surface_traits` authority names a Linux host — which, like the
-/// panel, owns its framebuffer and has NO host chrome region (the chrome overlay
-/// is a browser-only renderer), so chrome-affinity controls auto-extend to
-/// content there. Absent either authority, assume a browser/host surface with
+/// a process host's authority (the module its target TOML names in `[surface]
+/// authority`) names that host — which, like the panel, owns its framebuffer
+/// and has NO host chrome region (the chrome overlay is a browser-only
+/// renderer), so chrome-affinity controls auto-extend to content there. Absent either authority, assume a browser/host surface with
 /// chrome. The non-browser cases are checked at the *compact* size class — the
 /// smallest plausible viewport — so a control needing more room is caught.
 pub fn surface_from_config(config: &Value) -> Surface {
@@ -803,20 +811,24 @@ pub fn surface_from_config(config: &Value) -> Surface {
                 DPR_UNREPORTED
             },
         }
-    } else if let Some(m) = find_authority(config, "linux_surface_traits") {
+    } else if let Some(m) = process_host_authorities()
+        .into_iter()
+        .find_map(|a| find_authority(config, a))
+    {
         let display_count = m.get("display_count").and_then(|v| v.as_u64()).unwrap_or(1) as u8;
         Surface {
             size_class_w: SizeClass::Compact,
-            // Linux host input paths (keyboard/pointer); scanned at runtime, but
-            // for the lint assume the baseline present set.
+            // The host's input paths (keyboard/pointer); scanned at runtime,
+            // but for the lint assume the baseline present set.
             modalities: MODALITY_KEY | MODALITY_POINTER_FINE,
             display_count,
-            // No host chrome overlay on Linux — the app owns its framebuffer.
+            // No host chrome overlay on a process host — the app owns its
+            // framebuffer.
             chrome_region: false,
             physical_buttons: 0,
             chrome_capacity: 0,
             content_capacity: if display_count > 0 { 64 } else { 0 },
-            // The Linux display takes a raster in logical pixels and
+            // The host's display takes a raster in logical pixels and
             // magnifies it itself.
             dpr_eighths: if display_count > 0 {
                 DPR_1X

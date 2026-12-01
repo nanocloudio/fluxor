@@ -12,20 +12,20 @@
 use crate::kernel::workload::owner::OwnerHandle;
 
 /// Release everything `owner` holds through this library's providers, while
-/// the owner still resolves: its host-process workloads and the terminal
-/// sessions it opened into them, so no host process outlives it; then the
-/// host files and processes an owner acting with the node's authority opened
-/// and spawned. Its network endpoints are the network provider's, which
-/// observes the same release through its `host_lane` and has let go of them
-/// when its observer returns.
+/// the owner still resolves: the host files (the node's own file system,
+/// never a volume's: `volume_paths`) and the processes an owner acting with
+/// the node's authority opened and spawned. Its host-process workloads and
+/// their sessions are the workload provider's, its network endpoints the
+/// network provider's and the volume files it opened the volume provider's:
+/// each observes the same release through its `host_lane` (and hears every
+/// calling module that goes), and has let go of them when its observer
+/// returns. The runtime holds no sandbox and no volume file to release.
 pub fn release_owner(owner: OwnerHandle) {
     if owner.is_node() {
         return;
     }
-    super::workload::linux_workload_close_owner(owner);
     // SAFETY: owner release runs on the scheduler thread, as every dispatch.
     unsafe {
-        super::host_backend::hp_tty_release_owner(owner);
         super::providers::release_owner_files(owner);
         super::providers::release_owner_procs(owner);
     }

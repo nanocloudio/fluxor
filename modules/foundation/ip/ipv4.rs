@@ -10,11 +10,8 @@ pub const PROTO_UDP: u8 = 17;
 
 /// Parsed IPv4 header fields
 pub struct Ipv4Header {
-    pub ihl: u8, // header length in 32-bit words
     pub total_len: u16,
-    pub identification: u16,
     pub flags_frag: u16,
-    pub ttl: u8,
     pub protocol: u8,
     pub src_ip: u32,
     pub dst_ip: u32,
@@ -48,9 +45,7 @@ pub unsafe fn parse_ipv4(data: *const u8, len: usize) -> Option<Ipv4Header> {
         return None;
     }
 
-    let identification = (*data.add(4) as u16) << 8 | (*data.add(5) as u16);
     let flags_frag = (*data.add(6) as u16) << 8 | (*data.add(7) as u16);
-    let ttl = *data.add(8);
     let protocol = *data.add(9);
 
     let src_ip = u32::from_be_bytes([*data.add(12), *data.add(13), *data.add(14), *data.add(15)]);
@@ -63,11 +58,8 @@ pub unsafe fn parse_ipv4(data: *const u8, len: usize) -> Option<Ipv4Header> {
     }
 
     Some(Ipv4Header {
-        ihl,
         total_len,
-        identification,
         flags_frag,
-        ttl,
         protocol,
         src_ip,
         dst_ip,

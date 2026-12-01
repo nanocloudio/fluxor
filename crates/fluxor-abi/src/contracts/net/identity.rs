@@ -5,7 +5,7 @@
 // The control-plane contract by which a workload's network identity (a
 // secondary local address) and its name-service context are installed on the
 // node's **net-identity provider** — the module that owns the node's IP stack
-// (`ip` on bare metal, the host net provider on Linux). The provider exposes a
+// (`ip` on bare metal, the host net provider on a process host). The provider exposes a
 // single-writer control input port (`addr_ctl`) and an event output
 // (`addr_evt`); both are ordinary wired edges. On a node that admits
 // workloads the writer is the **workload creator** (the node agent): after
@@ -212,7 +212,7 @@ pub use super::super::super::registry::msg::identity::MSG_ADDR_REFUSED;
 /// `DRAINED` (`registry::net_tx_drain::DRAINED`): `arg` out `[completed u32
 /// LE]`. Answer: `0` when the driver holds no unread frame on that edge and
 /// every submitted transmit descriptor is reported complete by the hardware,
-/// with the driver's completed transmit count in `arg`; `EAGAIN` while either
+/// with the driver's completed transmit count in `arg`; `RETRY` while either
 /// is still pending. A driver that serves no such contract makes the bind
 /// fail: it cannot prove the wire, so the fence reports
 /// `cutoff::RING_HANDOFF`.

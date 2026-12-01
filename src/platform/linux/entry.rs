@@ -9,14 +9,20 @@
 //! rebuild is taken there between passes. Every other thread exchanges with
 //! the scheduler through state of its own and never reads a kernel table:
 //!
-//! - the process executor's pipe pumps move bytes through an `ExtBridge`;
-//! - the `host_mount` workers run host filesystem calls and publish a result
-//!   slot;
 //! - log records reach the owner-attribution tee, which reads the module
 //!   owner table only on the scheduler thread (`SCHED_TID`) and returns
 //!   before it on any other;
 //! - the stop-signal handler (`stop.rs`) stores atomics, or restores the
 //!   terminal and re-raises; it reads no kernel table.
+//!
+//! Before any of that, the process starts its spawner (`spawner.rs`): a
+//! sealed copy of this binary, re-executed with the command line, which
+//! reads the operator's policy and the node image itself and is the only
+//! starter of host providers. The runtime maps the image bytes the spawner
+//! hands it, so both see one image, and ends if the spawner does. Then,
+//! still one thread, the runtime gives up its host privilege for good
+//! (`service.rs`): the service identity, no capability, `no_new_privs`,
+//! securebits locked, no secret in its environment.
 //!
 //! Usage: `fluxor-linux --image node.img`
 
@@ -57,8 +63,12 @@ use crate::kernel::module::loader;
 
 /// The command line, held for the run ([`flags::install`]); a malformed one
 /// ends the process with the reason.
-fn parse_args() -> &'static flags::RuntimeFlags {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn parse_args(raw: &[std::ffi::OsString]) -> &'static flags::RuntimeFlags {
+    let args: Vec<String> = raw
+        .iter()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     match flags::parse(&args) {
         Ok(Some(f)) => {
             let _ = flags::install(f);
@@ -153,6 +163,11 @@ fn stage_plan_from(path: &str) {
                 buffers.push(bytes);
             }
         }
+        // No plan published yet: the runtime runs the node graph alone and
+        // stages the plan when the agent writes it (its mtime appears).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::info!("[owner] no plan at {path} yet")
+        }
         Err(e) => crate::error!("[owner] plan reload from {path} failed: {e}"),
     }
 }
@@ -185,7 +200,30 @@ fn check_abi_floor() {
     }
 }
 
+/// The spawner is gone: every provider went with it, and the runtime,
+/// which starts providers only through it, ends too.
+static SPAWNER_LOST: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
+
 pub fn main() {
+    let raw: Vec<std::ffi::OsString> = env::args_os().collect();
+    // The spawner's own process: nothing below runs in it.
+    if super::spawner::is_spawner(&raw) {
+        super::spawner::main(raw);
+    }
+    // The spawner starts before anything is parsed.
+    let session = super::spawner::start(&raw);
+    let _ = fluxor_host_lane::spawner::install(session);
+
+    // Then the runtime gives up its privilege, while it is still one
+    // thread: the spawner holds what the node's providers need, and the
+    // runtime parses nothing untrusted until it holds nothing.
+    let args = parse_args(&raw);
+    let dropped = super::service::drop_privilege(args);
+
+    if let Some(c) = fluxor_host_lane::spawner::installed() {
+        c.watch(|| SPAWNER_LOST.store(true, crate::arch::atomic::Ordering::Release));
+    }
+
     #[cfg(target_arch = "aarch64")]
     check_abi_floor();
 
@@ -193,8 +231,6 @@ pub fn main() {
     start_clock();
     // The terminal's modes as the run found them, put back as it ends.
     super::terminal_modes::record();
-
-    let args = parse_args();
 
     // Logging through the owner-log tee: the `FLUXOR_LOG` filter, stderr,
     // and per-owner ring routing for `fluxor agent logs`, the rings riding
@@ -205,16 +241,21 @@ pub fn main() {
     register_scheduler_thread();
 
     crate::info!("[fluxor] linux platform boot");
+    crate::info!("[service] the runtime {dropped}");
 
     // The node image is mapped whole, PROT_READ | PROT_EXEC: the module
     // table holds PIC code, which a heap copy could not run. The mapping is
     // never unmapped, so the config the kernel parses borrows its module
     // params from it in place for the life of the process, as on every
     // platform. The file's length bounds the image.
-    let image_file = fs::File::open(&args.image).unwrap_or_else(|e| {
-        eprintln!("error: failed to open image {}: {}", args.image, e);
-        process::exit(1);
-    });
+    let image_file = fluxor_host_lane::spawner::installed()
+        .ok_or_else(|| "no spawner".to_string())
+        .and_then(fluxor_host_lane::spawner::Client::take_image)
+        .map(fs::File::from)
+        .unwrap_or_else(|e| {
+            eprintln!("error: failed to open image {}: {}", args.image, e);
+            process::exit(1);
+        });
     let image_len = image_file.metadata().map(|m| m.len()).unwrap_or(0) as usize;
     if image_len == 0 {
         eprintln!("error: image {} is empty", args.image);
@@ -364,6 +405,14 @@ pub fn main() {
 
     loop {
         let t0 = Instant::now();
+
+        if SPAWNER_LOST.load(crate::arch::atomic::Ordering::Acquire) {
+            crate::error!(
+                "[spawner] the spawner is gone, and every host provider with it; exiting"
+            );
+            super::terminal_modes::restore();
+            process::exit(1);
+        }
 
         // A stop signal drains the graph, then exits; see `linux/stop.rs`.
         if stop.is_none() && stop_requested() {

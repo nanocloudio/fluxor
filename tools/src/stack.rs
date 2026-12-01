@@ -128,10 +128,10 @@ const DOC_KEYS: &[&str] = &[
 /// may carry an `include:` of its own.
 pub const WORKLOADS_KEY: &str = "workloads";
 
-/// The node's network as a workload's `wiring:` names it — the platform
-/// provider a node graph declares, `linux_net` on a hosted node and `ip` on
-/// metal — when the workload has no module of that name.
-pub const WORKLOAD_NET_ENDS: &[&str] = &["linux_net", "ip"];
+/// The node's network as a workload's `wiring:` names it: the role
+/// [`crate::target::NODE_NET`], which the composer maps to the node's net
+/// module (`[platform.net] module`).
+pub const WORKLOAD_NET_END: &str = crate::target::NODE_NET;
 
 /// Every key one `include:` entry may carry.
 const INCLUDE_ENTRY_KEYS: &[&str] = &["stack", "as", "params", "node"];
@@ -843,7 +843,8 @@ fn module_entry_name(entry: &Value) -> Option<&str> {
 /// `modules:` and `wiring:` by the same rules, its names checked against
 /// its own modules alone. Such an include takes no `node:` (a workload's
 /// modules run together, where the workload runs) and its `as:` is never
-/// the node's network a workload wires as [`WORKLOAD_NET_ENDS`].
+/// the node's network a workload wires as [`WORKLOAD_NET_END`], nor a module
+/// that is some target's node network.
 pub fn expand_includes(
     config: &mut Value,
     ctx: &IncludeContext<'_>,
@@ -950,10 +951,10 @@ fn expand_scope(
             ));
         }
         if workload.is_some() {
-            if WORKLOAD_NET_ENDS.contains(&alias) {
+            if alias == WORKLOAD_NET_END || crate::target::node_net_modules().contains(&alias) {
                 return Err(format!(
-                    "{at}: `as: {alias}` is the node's network a workload's wiring names; \
-                     give the include another name"
+                    "{at}: `as: {alias}` is the node's network a workload's wiring names \
+                     (`{WORKLOAD_NET_END}`); give the include another name"
                 ));
             }
             if entry.get("node").is_some_and(|n| !n.is_null()) {
@@ -1876,7 +1877,7 @@ wiring:
 
     fn one_volume(params: Value) -> Value {
         json!({
-            "target": "linux",
+            "target": crate::test_host::host(),
             "include": [{"stack": "volume.yaml", "as": "data", "params": params}],
             "modules": [{"name": "fs", "type": "fat32"}],
             "wiring": [{"from": "data.blocks", "to": "fs.blocks"}],
@@ -2360,9 +2361,11 @@ wiring:
         let graph = sb.path().join("g.yaml");
         std::fs::write(
             &graph,
-            "target: linux\nparams:\n  size: {type: integer, default: 1024, min: 512, max: \
+            crate::test_host::sub(
+                "target: $HOST\nparams:\n  size: {type: integer, default: 1024, min: 512, max: \
              2048}\ninclude:\n  - stack: volume.yaml\n    as: data\n    params:\n      image: \
              d.img\n      block_size: ${param:size}\nmodules: []\n",
+            ),
         )
         .unwrap();
         let (doc, declared) = read_expanded(&graph, sb.path(), None).unwrap();
@@ -2380,7 +2383,7 @@ wiring:
     /// graph names a module the include's would collide with there.
     fn workload_volume(include: Value) -> Value {
         json!({
-            "target": "linux",
+            "target": crate::test_host::host(),
             "modules": [{"name": "data_disk", "type": "file_block"}],
             "wiring": [],
             "workloads": [{
@@ -2462,7 +2465,7 @@ wiring:
         // The node's network is not an instance name.
         let e = sb
             .expand(workload_volume(
-                json!({"stack": "volume.yaml", "as": "linux_net",
+                json!({"stack": "volume.yaml", "as": crate::test_host::host_net(),
                                            "params": {"image": "d.img"}}),
             ))
             .unwrap_err();
@@ -2497,11 +2500,13 @@ wiring:
         let graph = sb.path().join("w.yaml");
         std::fs::write(
             &graph,
-            "target: linux\nparams:\n  size: {type: integer, default: 1024, min: 512, max: \
+            crate::test_host::sub(
+                "target: $HOST\nparams:\n  size: {type: integer, default: 1024, min: 512, max: \
              2048}\nmodules: []\nworkloads:\n  - include:\n      - stack: volume.yaml\n        \
              as: data\n        params:\n          image: d.img\n          block_size: \
-             ${param:size}\n    wiring:\n      - from: linux_net.net_out\n        to: \
+             ${param:size}\n    wiring:\n      - from: $NET.net_out\n        to: \
              data.lower\n",
+            ),
         )
         .unwrap();
         let g = load_graph(&graph, sb.path()).unwrap();
@@ -2511,10 +2516,13 @@ wiring:
             edges(w)[..2],
             [
                 (
-                    "linux_net.net_out".to_string(),
+                    format!("{}.net_out", crate::test_host::host_net()).to_string(),
                     "data_disk.blocks".to_string()
                 ),
-                ("linux_net.net_out".into(), "data_seal.lower".into()),
+                (
+                    format!("{}.net_out", crate::test_host::host_net()),
+                    "data_seal.lower".into()
+                ),
             ],
             "an export fans out; the node's network end is left for the lane rule"
         );
@@ -2572,8 +2580,10 @@ wiring:
 
     #[test]
     fn a_stack_carries_no_graph_wide_settings() {
-        let e = Stack::parse("stack: s\ntarget: linux\nplatform: {net: {}}\nmodules: [a]\n")
-            .unwrap_err();
+        let e = Stack::parse(&crate::test_host::sub(
+            "stack: s\ntarget: $HOST\nplatform: {net: {}}\nmodules: [a]\n",
+        ))
+        .unwrap_err();
         assert!(e.contains("unknown key `target`"), "{e}");
         assert!(e.contains("unknown key `platform`"), "{e}");
     }
@@ -2603,18 +2613,20 @@ wiring:
 
     #[test]
     fn a_stack_owns_its_shape_and_wires_only_its_own_modules() {
-        let e = Stack::parse(
+        let e = Stack::parse(&crate::test_host::sub(
             "stack: s\nparams:\n  t: {type: string, default: x}\n  unused: {type: integer, \
              default: 1}\nexports:\n  out: ghost.out\nmodules:\n  - name: a\n    type: \
-             ${param:t}\n  - name: b\n    node: elsewhere\nwiring:\n  - from: linux_net.net_out\n    \
+             ${param:t}\n  - name: b\n    node: elsewhere\nwiring:\n  - from: $NET.net_out\n    \
              to: a.in\n  - from: a.out\n    to: b.${param:t}\n  - from: a.x\n    to: b.y\n    \
              depth: ${param:nope}\n",
-        )
+        ))
         .unwrap_err();
         assert!(e.contains("module 'a': `type` is parameterised"), "{e}");
         assert!(e.contains("module 'b' carries `node:`"), "{e}");
         assert!(
-            e.contains("names 'linux_net', which is not a module of this stack"),
+            e.contains(&crate::test_host::sub(
+                "names '$NET', which is not a module of this stack"
+            )),
             "{e}"
         );
         assert!(e.contains("'b.${param:t}' is parameterised"), "{e}");
@@ -2741,7 +2753,10 @@ wiring:
             .expect("the document shows a stack");
         let graph = blocks
             .iter()
-            .find(|y| y.contains("\ninclude:"))
+            .find(|y| {
+                (y.starts_with("include:") || y.contains("\ninclude:"))
+                    && y.contains("sealed_volume.yaml")
+            })
             .expect("the document shows an include");
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("sealed_volume.yaml"), stack).unwrap();

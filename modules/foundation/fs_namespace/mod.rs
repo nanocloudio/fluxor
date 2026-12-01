@@ -5,7 +5,7 @@
 //! of a directory tree: "what lives under this prefix?" (`LIST`) and "what is
 //! this entry?" (`STAT`, on a handle `LOOKUP` bound). It reads the `fs`
 //! provider below with `OPENDIR`/`READDIR`/`OPEN`/`STAT`, so it works over
-//! `fat32` on a board and the host file system on Linux alike.
+//! `fat32` on a board and the host file system on a process host alike.
 //!
 //! ## One key space with `fs`
 //!
@@ -22,14 +22,10 @@
 //! passes over the directory as it needs, each keeping the [`PICK`] smallest
 //! names past the last one listed. A name that is not UTF-8 is not
 //! expressible in the contract and is not listed.
-//! The file system may answer `EAGAIN` (a cold `fat32` cluster): the call
+//! The file system may answer `RETRY` (a cold `fat32` cluster): the call
 //! answers it too and is asked again with the same bytes.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    clippy::manual_contains,
-    reason = "`<[u8]>::contains` lowers to core's memchr, which a PIC module cannot link"
-)]
 
 use core::ffi::c_void;
 
@@ -41,7 +37,7 @@ use fluxor_rt::*;
 use abi::contracts::storage::fs as fsop;
 use abi::contracts::storage::namespace as ns;
 use abi::fence;
-use abi::kernel_abi::errno;
+use abi::kernel_abi::answer;
 
 /// Names one pass keeps; a page takes as many passes as it needs.
 const PICK: usize = 8;
@@ -57,7 +53,6 @@ const ROOT_TOO_LONG: u8 = ROOT_MAX as u8 + 1;
 const MAX_OPEN: usize = 8;
 /// A `READDIR` batch.
 const BATCH: usize = 512;
-const ENOTDIR: i32 = -20;
 
 #[derive(Clone, Copy)]
 struct Path {
@@ -169,24 +164,24 @@ fn caller(s: &State) -> [u8; 8] {
 /// component that climbs is refused.
 fn resolve(s: &State, key: &[u8]) -> Result<Path, i32> {
     if key.len() > NAME_MAX {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     if key
         .split(|&b| b == b'/')
         .any(|c| !c.is_empty() && c.iter().all(|&b| b == b'.') && c.len() > 1)
-        || key.iter().any(|&b| b == 0)
+        || has_byte(key, 0)
     {
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
     let mut p = Path::EMPTY;
     let root = &s.root[..usize::from(s.root_len)];
     p.push(root);
     if !key.is_empty() {
         if !root.is_empty() && !key.starts_with(b"/") && !p.push(b"/") {
-            return Err(errno::E2BIG);
+            return Err(answer::TOO_BIG);
         }
         if !p.push(key) {
-            return Err(errno::E2BIG);
+            return Err(answer::TOO_BIG);
         }
     }
     if p.n == 0 {
@@ -227,7 +222,7 @@ fn consider(picks: &mut [Pick; PICK], n_picked: &mut usize, name: &[u8], dir: bo
 fn pick_pass(s: &mut State, dir: &Path, after: &[u8]) -> Result<(usize, bool), i32> {
     let mut path = *dir;
     let d = fs_call(s, -1, fsop::OPENDIR, &mut path.b[..path.n], &mut []);
-    if d == errno::ENOENT || d == ENOTDIR || d == errno::ENODEV {
+    if d == answer::NOT_FOUND || d == answer::NOT_DIRECTORY || d == answer::NO_DEVICE {
         return Ok((0, false));
     }
     if d < 0 {
@@ -262,7 +257,7 @@ fn pick_pass(s: &mut State, dir: &Path, after: &[u8]) -> Result<(usize, bool), i
             }
             if name.len() > NAME_MAX {
                 fs_close(s, d);
-                return Err(errno::EOVERFLOW);
+                return Err(answer::OVERFLOW);
             }
             if consider(&mut s.picks, &mut picked, name, kind == 1) {
                 left_out = true;
@@ -277,12 +272,12 @@ fn pick_pass(s: &mut State, dir: &Path, after: &[u8]) -> Result<(usize, bool), i
 /// many as the page holds.
 fn list(s: &mut State, arg: &mut [u8], out: &mut [u8]) -> i32 {
     let Some(req) = ns::list::parse_request(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // Directory-shaped: the cursor is a child name, so one that is not UTF-8
     // or that holds a `/` was not issued here.
-    if req.cursor.iter().any(|&b| b == b'/') || !utf8(req.cursor) {
-        return errno::EINVAL;
+    if has_byte(req.cursor, b'/') || !utf8(req.cursor) {
+        return answer::INVALID;
     }
     let dir = match resolve(s, req.prefix) {
         Ok(p) => p,
@@ -323,14 +318,14 @@ fn list(s: &mut State, arg: &mut [u8], out: &mut [u8]) -> i32 {
     let cursor: &[u8] = if more {
         // A page that cannot hold the next entry made no progress.
         if !listed {
-            return errno::ENOMEM;
+            return answer::NO_MEMORY;
         }
         &after[..al]
     } else {
         &[]
     };
     let Some(n) = page.finish(cursor) else {
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     };
     fence::trailer::put(arg, &fence::Fence::Volatile);
     n as i32
@@ -380,7 +375,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// `STAT`: `[size][mtime][kind][etag]` of the bound path.
 fn stat(s: &State, idx: usize, out: &mut [u8]) -> i32 {
     if out.len() < ns::stat::FIXED_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let mut path = s.bound[idx].path;
     let n = path.n;
@@ -394,16 +389,20 @@ fn stat(s: &State, idx: usize, out: &mut [u8]) -> i32 {
                 return rc;
             }
             let Some(st) = fsop::Stat::decode(&st) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             (st.size, st.mtime, ns::KIND_OBJECT)
-        } else if h == errno::EAGAIN {
+        } else if h == answer::RETRY {
             return h;
         } else {
             let mut path = s.bound[idx].path;
             let d = fs_call(s, -1, fsop::OPENDIR, &mut path.b[..n], &mut []);
             if d < 0 {
-                return if d == errno::EAGAIN { d } else { errno::ENODEV };
+                return if d == answer::RETRY {
+                    d
+                } else {
+                    answer::NO_DEVICE
+                };
             }
             fs_close(s, d);
             (0, 0, ns::KIND_NAMESPACE)
@@ -412,7 +411,7 @@ fn stat(s: &State, idx: usize, out: &mut [u8]) -> i32 {
     let etag = fnv1a64(s.bound[idx].path.bytes()) ^ size ^ mtime.rotate_left(17);
     match ns::stat::encode(out, size, mtime, kind, &etag.to_le_bytes()) {
         Some(n) => n as i32,
-        None => errno::EINVAL,
+        None => answer::INVALID,
     }
 }
 
@@ -426,11 +425,11 @@ fn owned(s: &State, handle: i32) -> Option<usize> {
 fn dispatch(s: &mut State, handle: i32, op: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     if op == fence::QUERY_OP {
         if arg.len() < fence::WIRE_MAX_LEN || owned(s, handle).is_none() {
-            return errno::ENOSYS;
+            return answer::UNKNOWN_OP;
         }
         return match fence::Fence::Volatile.encode(arg) {
             Some(n) => n as i32,
-            None => errno::EINVAL,
+            None => answer::INVALID,
         };
     }
     match op {
@@ -440,7 +439,7 @@ fn dispatch(s: &mut State, handle: i32, op: u32, arg: &mut [u8], data: &mut [u8]
                 Err(e) => return e,
             };
             let Some(i) = s.bound.iter().position(|b| !b.in_use) else {
-                return errno::ENOMEM;
+                return answer::NO_MEMORY;
             };
             s.bound[i] = Bound {
                 in_use: true,
@@ -451,7 +450,7 @@ fn dispatch(s: &mut State, handle: i32, op: u32, arg: &mut [u8], data: &mut [u8]
         }
         ns::STAT => match owned(s, handle) {
             Some(i) => stat(s, i, arg),
-            None => errno::EINVAL,
+            None => answer::INVALID,
         },
         ns::LIST => list(s, arg, data),
         ns::CLOSE => match owned(s, handle) {
@@ -459,11 +458,11 @@ fn dispatch(s: &mut State, handle: i32, op: u32, arg: &mut [u8], data: &mut [u8]
                 s.bound[i] = BOUND_EMPTY;
                 0
             }
-            None => errno::EINVAL,
+            None => answer::INVALID,
         },
         // Read-only and directory-shaped.
         ns::CAPS => abi::kernel_abi::caps_word::answer(arg, ns::caps::CHILD_NAMES),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -534,10 +533,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() {
-        return -2;
+        return answer::INVALID;
     }
     if state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -3;
+        return answer::INVALID;
     }
     // SAFETY: the loader's block, sized for `State`, zeroed before use.
     let s = unsafe {
@@ -559,7 +558,7 @@ pub unsafe extern "C" fn module_new(
         let why = b"[fs_namespace] refusing to construct: `root` is longer than 96 bytes";
         // SAFETY: `why` is live for the call.
         unsafe { dev_log(s.sys(), 1, why.as_ptr(), why.len()) };
-        return -1;
+        return answer::INVALID;
     }
     0
 }
@@ -590,7 +589,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     // SAFETY: this module's own state, and the caller's spans, valid and
     // disjoint for the call.
@@ -609,7 +608,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
         (s, a, d)
     };
     if s.syscalls.is_null() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if op == abi::internal::reconfigure::OWNER_RELEASED {
         owner_released(s, a);

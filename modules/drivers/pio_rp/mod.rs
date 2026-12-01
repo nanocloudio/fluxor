@@ -17,18 +17,10 @@
 //!   - PIO register bridge (`pio_raw::*`, `rp_raw::PIO_SM_EXEC`-`rp_raw::PIO_SM_RESTART`): SM config,
 //!     instruction memory, forced instructions
 //!   - PLATFORM_DMA `channel::*`: the command transfers' two channels
-//!   - PLATFORM_DMA_FD `fd::*` (`platform_dma_fd::CREATE`-`platform_dma_fd::QUEUE`): DMA fd lifecycle + transfers
+//!   - PLATFORM_DMA_HANDLE `handle::*` (`platform_dma_handle::CREATE`-`platform_dma_handle::QUEUE`): DMA handle lifecycle + transfers
 //!   - HANDLE_POLL (`kernel::HANDLE_POLL`): non-blocking DMA completion check
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -136,12 +128,12 @@ use abi::platform::rp::pio_raw::{
     SM_RESTART as PIO_SM_RESTART, SM_WRITE_REG as PIO_SM_WRITE_REG,
 };
 // pio_rp uses BOTH DMA families:
-//   * `dma_fd::*` for stream transfers (ping-pong queued) — see the
+//   * `dma_handle::*` for stream transfers (ping-pong queued) — see the
 //     dma_fd_* helpers below.
 //   * `dma_channel::*` for CMD transfers — see raw_dma_* helpers.
 // Both families live under the single PLATFORM_DMA contract.
-use abi::kernel_abi::HANDLE_POLL as FD_POLL;
-use abi::platform::rp::dma_raw::{channel as dma_channel, fd as dma_fd};
+use abi::kernel_abi::HANDLE_POLL;
+use abi::platform::rp::dma_raw::{channel as dma_channel, handle as dma_handle};
 use abi::platform::rp::raw_claim;
 
 // DMA flags: the memory side advances, in words.
@@ -184,7 +176,7 @@ struct StreamSlot {
     pio: PioRef,
     sm_num: u8,     // assigned at configure time, on PIO 0 by default
     active_buf: u8, // 0=A is front (DMA source), 1=B is front
-    dma_fd: i32,
+    dma_handle: i32,
     push_pending: u8,
     push_count: u16, // words pending in back buffer
     _pad0: u8,
@@ -275,7 +267,7 @@ struct RxSlot {
     pio: PioRef,
     sm_num: u8,
     active_buf: u8, // which buffer DMA is filling (0=A, 1=B)
-    dma_fd: i32,
+    dma_handle: i32,
     instr_mask: u32,
     instr_origin: u8,
     program_loaded: u8,
@@ -438,40 +430,45 @@ unsafe fn pio_sm_restart(sys: &SyscallTable, pio: PioRef, sm_mask: u8) {
     );
 }
 
-// DMA FD helpers — open against PLATFORM_DMA_FD.
+// DMA handle helpers — open against PLATFORM_DMA_HANDLE.
 
-/// Cookie of a slot's double buffer, lent on its DMA fd.
-const FD_LEND: u32 = 1;
+/// Cookie of a slot's double buffer, lent on its DMA handle.
+const DMA_LEND: u32 = 1;
 
-/// A DMA fd with a slot's double buffer (`span[..len]`) lent on it in
+/// A DMA handle with a slot's double buffer (`span[..len]`) lent on it in
 /// direction `dir`; -1 when either cannot be had.
-unsafe fn dma_fd_create(sys: &SyscallTable, span: *mut u8, len: usize, dir: u8) -> i32 {
-    const PLATFORM_DMA_FD: u32 = abi::registry::platform_dma_fd::ID as u32;
-    let fd = (sys.provider_open)(PLATFORM_DMA_FD, dma_fd::CREATE, core::ptr::null(), 0);
-    if fd < 0 {
-        return fd;
+unsafe fn dma_handle_create(sys: &SyscallTable, span: *mut u8, len: usize, dir: u8) -> i32 {
+    const PLATFORM_DMA_HANDLE: u32 = abi::registry::platform_dma_handle::ID as u32;
+    let handle = (sys.provider_open)(
+        PLATFORM_DMA_HANDLE,
+        dma_handle::CREATE,
+        core::ptr::null(),
+        0,
+    );
+    if handle < 0 {
+        return handle;
     }
-    if dev_lend_open(sys, fd, dir, FD_LEND, span, len) < 0 {
-        dma_fd_free(sys, fd);
-        return -1;
+    if dev_lend_open(sys, handle, dir, DMA_LEND, span, len) < 0 {
+        dma_handle_free(sys, handle);
+        return abi::answer::FAILED;
     }
-    fd
+    handle
 }
 
-/// Start `count` units at `offset` in the fd's lend, paced by `dreq` (which
+/// Start `count` units at `offset` in the handle's lend, paced by `dreq` (which
 /// names the FIFO and the direction).
-unsafe fn dma_fd_start(
+unsafe fn dma_handle_start(
     sys: &SyscallTable,
-    fd: i32,
+    handle: i32,
     offset: u32,
     count: u32,
     dreq: u8,
     flags: u8,
 ) -> i32 {
-    let mut arg = abi::platform::rp::dma_raw::start::encode(FD_LEND, offset, count, dreq, flags);
+    let mut arg = abi::platform::rp::dma_raw::start::encode(DMA_LEND, offset, count, dreq, flags);
     (sys.provider_call)(
-        fd,
-        dma_fd::START,
+        handle,
+        dma_handle::START,
         arg.as_mut_ptr(),
         arg.len(),
         core::ptr::null_mut(),
@@ -479,10 +476,10 @@ unsafe fn dma_fd_start(
     )
 }
 
-unsafe fn dma_fd_free(sys: &SyscallTable, fd: i32) {
+unsafe fn dma_handle_free(sys: &SyscallTable, handle: i32) {
     (sys.provider_call)(
-        fd,
-        dma_fd::FREE,
+        handle,
+        dma_handle::FREE,
         core::ptr::null_mut(),
         0,
         core::ptr::null_mut(),
@@ -490,11 +487,11 @@ unsafe fn dma_fd_free(sys: &SyscallTable, fd: i32) {
     );
 }
 
-unsafe fn dma_fd_poll(sys: &SyscallTable, fd: i32) -> bool {
+unsafe fn dma_handle_poll(sys: &SyscallTable, handle: i32) -> bool {
     let ev = POLL_IN as u8; // HANDLE_POLL takes a 1-byte events arg
     (sys.provider_call)(
-        fd,
-        FD_POLL,
+        handle,
+        HANDLE_POLL,
         &ev as *const u8 as *mut u8,
         1,
         core::ptr::null_mut(),
@@ -911,7 +908,7 @@ pub unsafe extern "C" fn pio_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     let s = &mut *(state as *mut PioState);
     let sys = &*s.syscalls;
@@ -935,7 +932,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 let sp = s.streams.as_mut_ptr().add(i);
                 if (*sp).state == SLOT_FREE {
                     (*sp).state = SLOT_ALLOCATED;
-                    (*sp).dma_fd = -1;
+                    (*sp).dma_handle = -1;
                     (*sp).push_pending = 0;
                     (*sp).dma_active = 0;
                     (*sp).program_loaded = 0;
@@ -952,19 +949,19 @@ pub unsafe extern "C" fn pio_dispatch(
                 }
                 i += 1;
             }
-            -12 // ENOMEM
+            abi::answer::NO_MEMORY
         }
         STREAM_LOAD_PROGRAM => {
             let idx = slot(handle);
             if idx >= MAX_STREAM_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let sp = s.streams.as_mut_ptr().add(idx);
             if (*sp).state == SLOT_FREE || (*sp).state == SLOT_BUSY {
-                return -16;
+                return abi::answer::BUSY;
             }
             if !take_program(&mut (*sp).program, arg_bytes, data_bytes) {
-                return -22;
+                return abi::answer::INVALID;
             }
             (*sp).program_status = 1; // pending
             0
@@ -972,15 +969,15 @@ pub unsafe extern "C" fn pio_dispatch(
         STREAM_CONFIGURE => {
             // PioConfigureArgs: clock_div:u32, data_pin:u8, clock_base:u8, shift_bits:u8, pad:u8
             if arg.is_null() || arg_len < 8 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = slot(handle);
             if idx >= MAX_STREAM_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let sp = s.streams.as_mut_ptr().add(idx);
             if (*sp).state == SLOT_FREE {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
             (*sp).clock_div = u32::from_le_bytes([*arg, *arg.add(1), *arg.add(2), *arg.add(3)]);
             (*sp).out_pin = *arg.add(4);
@@ -1007,8 +1004,8 @@ pub unsafe extern "C" fn pio_dispatch(
                     configure_stream_sm(sys, &*sp, origin as u8);
                     (*sp).program_loaded = 1;
                     (*sp).program_status = 2; // loaded
-                                              // Create DMA FD
-                    (*sp).dma_fd = dma_fd_create(
+                                              // Create DMA handle
+                    (*sp).dma_handle = dma_handle_create(
                         sys,
                         (*sp).buf_a.as_mut_ptr() as *mut u8,
                         STREAM_BUF_WORDS * 8,
@@ -1039,18 +1036,18 @@ pub unsafe extern "C" fn pio_dispatch(
             // `data` = the words, copied into the back buffer.
             let idx = slot(handle);
             if idx >= MAX_STREAM_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let sp = s.streams.as_mut_ptr().add(idx);
             if (*sp).state != SLOT_READY && (*sp).state != SLOT_BUSY {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
             if (*sp).push_pending != 0 {
-                return -16;
+                return abi::answer::BUSY;
             }
             let bytes = data_bytes.len();
             if bytes == 0 || !bytes.is_multiple_of(4) || bytes > STREAM_BUF_WORDS * 4 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let count = (bytes / 4) as u16;
             // Capture t0 on first push
@@ -1092,10 +1089,10 @@ pub unsafe extern "C" fn pio_dispatch(
             }
             // Stop SM
             pio_sm_enable(sys, (*sp).pio, 1 << (*sp).sm_num, false);
-            // Free DMA FD
-            if (*sp).dma_fd >= 0 {
-                dma_fd_free(sys, (*sp).dma_fd);
-                (*sp).dma_fd = -1;
+            // Free DMA handle
+            if (*sp).dma_handle >= 0 {
+                dma_handle_free(sys, (*sp).dma_handle);
+                (*sp).dma_handle = -1;
             }
             // Free instruction memory
             if (*sp).instr_mask != 0 {
@@ -1111,7 +1108,7 @@ pub unsafe extern "C" fn pio_dispatch(
             // first active stream's time (documented "first active PIO
             // stream" path in kernel_abi::STREAM_TIME).
             if arg.is_null() || arg_len < 24 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = if handle < 0 {
                 let mut found: usize = MAX_STREAM_SLOTS;
@@ -1125,18 +1122,18 @@ pub unsafe extern "C" fn pio_dispatch(
                     i += 1;
                 }
                 if found >= MAX_STREAM_SLOTS {
-                    return -19;
-                } // ENODEV
+                    return abi::answer::NO_DEVICE;
+                } // NO_DEVICE
                 found
             } else {
                 slot(handle)
             };
             if idx >= MAX_STREAM_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let sp = s.streams.as_ptr().add(idx);
             if (*sp).state == SLOT_FREE {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
             // consumed_units (u64 LE)
             let lo = (*sp).consumed_lo.to_le_bytes();
@@ -1183,16 +1180,16 @@ pub unsafe extern "C" fn pio_dispatch(
                 return (*sp).program_status as i32;
             }
             // Check cmd slots (handle >= 0x100 convention)
-            -22
+            abi::answer::INVALID
         }
         STREAM_SET_RATE => {
             if arg.is_null() || arg_len < 4 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rate = u32::from_le_bytes([*arg, *arg.add(1), *arg.add(2), *arg.add(3)]);
             let idx = slot(handle);
             if idx >= MAX_STREAM_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let sp = s.streams.as_mut_ptr().add(idx);
             (*sp).rate_q16 = rate;
@@ -1202,12 +1199,12 @@ pub unsafe extern "C" fn pio_dispatch(
         // ==== CMD ====
         CMD_ALLOC => {
             if arg.is_null() || arg_len < 2 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let pio_idx = *arg;
             let sm_idx = *arg.add(1);
             if pio_idx > 2 || sm_idx > 3 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let mut i = 0usize;
             while i < MAX_CMD_SLOTS {
@@ -1227,19 +1224,19 @@ pub unsafe extern "C" fn pio_dispatch(
                 }
                 i += 1;
             }
-            -12 // ENOMEM
+            abi::answer::NO_MEMORY
         }
         CMD_LOAD_PROGRAM => {
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let cp = s.cmds.as_mut_ptr().add(idx);
             if (*cp).state == SLOT_FREE || (*cp).state == SLOT_BUSY {
-                return -16;
+                return abi::answer::BUSY;
             }
             if !take_program(&mut (*cp).program, arg_bytes, data_bytes) {
-                return -22;
+                return abi::answer::INVALID;
             }
             (*cp).program_status = 1;
             0
@@ -1247,15 +1244,15 @@ pub unsafe extern "C" fn pio_dispatch(
         CMD_CONFIGURE => {
             // PioCmdConfigureArgs: data_pin:u8, clk_pin:u8, pad:[u8;2], clock_div:u32
             if arg.is_null() || arg_len < 8 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let cp = s.cmds.as_mut_ptr().add(idx);
             if (*cp).state == SLOT_FREE {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
             (*cp).data_pin = *arg;
             (*cp).clk_pin = *arg.add(1);
@@ -1275,21 +1272,21 @@ pub unsafe extern "C" fn pio_dispatch(
             // `data` in: [tx_words u32][tx words][rx_words u32], copied into
             // the slot's scratch during the call.
             if data.is_null() || data_len < 8 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let cp = s.cmds.as_mut_ptr().add(idx);
             if (*cp).state != SLOT_READY {
-                return -16;
+                return abi::answer::BUSY;
             }
             if (*cp).setup != SETUP_DONE {
-                return abi::errno::EAGAIN;
+                return abi::answer::RETRY;
             }
             if (*cp).program_loaded == 0 || (*cp).lend_tx < 0 || (*cp).lend_rx < 0 {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
 
             let frame = data_bytes;
@@ -1300,11 +1297,11 @@ pub unsafe extern "C" fn pio_dispatch(
             let tx_words = word_at(0);
             let rw_off = 4 + tx_words * 4;
             if tx_words == 0 || tx_words + CMD_COUNT_WORDS > CMD_TX_WORDS || rw_off > data_len {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rx_words = word_at(rw_off);
             if rx_words > CMD_RX_WORDS {
-                return -22;
+                return abi::answer::INVALID;
             }
             // The program completes the full TX→RX cycle, so at least one
             // word always comes back.
@@ -1349,24 +1346,28 @@ pub unsafe extern "C" fn pio_dispatch(
             0
         }
         CMD_POLL => {
-            // Completion of the transfer started by `CMD_TRANSFER`: `EAGAIN`
+            // Completion of the transfer started by `CMD_TRANSFER`: `RETRY`
             // while it runs, the byte count once it has finished and its RX
             // words have been copied to `data`, 0 when nothing is in flight,
-            // and `ETIMEDOUT` once it has been seen moving for
+            // and `TIMED_OUT` once it has been seen moving for
             // [`XFER_LIMIT_US`] (both channels aborted, the machine
             // re-armed), or a channel's refusal.
             //
             // The RX channel alone is asked: the machine reads only after
             // it has pulled every word the TX channel feeds it, so RX
             // stopping means both have.
-            const EAGAIN: i32 = -11;
+            use abi::answer::RETRY;
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let cp = s.cmds.as_mut_ptr().add(idx);
             if (*cp).state != SLOT_BUSY {
-                return if (*cp).state == SLOT_READY { 0 } else { -5 };
+                return if (*cp).state == SLOT_READY {
+                    0
+                } else {
+                    abi::answer::IO_FAILED
+                };
             }
             let rx = raw_dma_op(sys, (*cp).dma_h_rx, dma_channel::BUSY);
             if rx < 0 {
@@ -1379,10 +1380,10 @@ pub unsafe extern "C" fn pio_dispatch(
                 let now = dev_micros(sys);
                 if (*cp).xfer_moving_since_us == 0 {
                     (*cp).xfer_moving_since_us = now.max(1);
-                    return EAGAIN;
+                    return RETRY;
                 }
                 if now.wrapping_sub((*cp).xfer_moving_since_us) <= XFER_LIMIT_US {
-                    return EAGAIN;
+                    return RETRY;
                 }
                 let tx = raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::BUSY);
                 raw_dma_op(sys, (*cp).dma_h_tx, dma_channel::ABORT);
@@ -1395,7 +1396,7 @@ pub unsafe extern "C" fn pio_dispatch(
                     b"[pio] cmd transfer timed out, rx busy".as_slice()
                 };
                 dev_log(sys, 1, line.as_ptr(), line.len());
-                return abi::errno::ETIMEDOUT;
+                return abi::answer::TIMED_OUT;
             }
             (*cp).state = SLOT_READY;
             let rx_bytes = ((*cp).xfer_rx_words as usize) << 2;
@@ -1412,14 +1413,14 @@ pub unsafe extern "C" fn pio_dispatch(
         CMD_LEVEL => {
             let idx = slot(handle);
             if idx >= MAX_CMD_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let cp = s.cmds.as_mut_ptr().add(idx);
             if (*cp).state == SLOT_BUSY {
-                return -16;
+                return abi::answer::BUSY;
             }
             if (*cp).state != SLOT_READY {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
             let mut pin = [(*cp).data_pin];
             (sys.provider_call)(
@@ -1474,7 +1475,7 @@ pub unsafe extern "C" fn pio_dispatch(
                 let rp = s.rxs.as_mut_ptr().add(i);
                 if (*rp).state == SLOT_FREE {
                     (*rp).state = SLOT_ALLOCATED;
-                    (*rp).dma_fd = -1;
+                    (*rp).dma_handle = -1;
                     (*rp).dma_active = 0;
                     (*rp).pull_ready = 0;
                     (*rp).program_loaded = 0;
@@ -1487,19 +1488,19 @@ pub unsafe extern "C" fn pio_dispatch(
                 }
                 i += 1;
             }
-            -12
+            abi::answer::NO_MEMORY
         }
         RX_STREAM_LOAD_PROGRAM => {
             let idx = slot(handle);
             if idx >= MAX_RX_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rp = s.rxs.as_mut_ptr().add(idx);
             if (*rp).state == SLOT_FREE || (*rp).state == SLOT_BUSY {
-                return -16;
+                return abi::answer::BUSY;
             }
             if !take_program(&mut (*rp).program, arg_bytes, data_bytes) {
-                return -22;
+                return abi::answer::INVALID;
             }
             (*rp).program_status = 1;
             0
@@ -1507,15 +1508,15 @@ pub unsafe extern "C" fn pio_dispatch(
         RX_STREAM_CONFIGURE => {
             // PioRxConfigureArgs: clock_div:u32, in_pin:u8, sideset_base:u8, shift_bits:u8, pad:u8
             if arg.is_null() || arg_len < 8 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = slot(handle);
             if idx >= MAX_RX_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rp = s.rxs.as_mut_ptr().add(idx);
             if (*rp).state == SLOT_FREE {
-                return -5;
+                return abi::answer::IO_FAILED;
             }
             (*rp).clock_div = u32::from_le_bytes([*arg, *arg.add(1), *arg.add(2), *arg.add(3)]);
             (*rp).in_pin = *arg.add(4);
@@ -1531,7 +1532,7 @@ pub unsafe extern "C" fn pio_dispatch(
                     (*rp).instr_mask = mask;
                     (*rp).instr_origin = origin as u8;
                     configure_rx_sm(sys, &*rp, origin as u8);
-                    (*rp).dma_fd = dma_fd_create(
+                    (*rp).dma_handle = dma_handle_create(
                         sys,
                         (*rp).buf_a.as_mut_ptr() as *mut u8,
                         RX_BUF_WORDS * 8,
@@ -1565,7 +1566,7 @@ pub unsafe extern "C" fn pio_dispatch(
             // goes back to the DMA either way.
             let idx = slot(handle);
             if idx >= MAX_RX_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rp = s.rxs.as_mut_ptr().add(idx);
             if (*rp).state == SLOT_FREE || (*rp).pull_ready == 0 {
@@ -1595,9 +1596,9 @@ pub unsafe extern "C" fn pio_dispatch(
                 return 0;
             }
             pio_sm_enable(sys, (*rp).pio, 1 << (*rp).sm_num, false);
-            if (*rp).dma_fd >= 0 {
-                dma_fd_free(sys, (*rp).dma_fd);
-                (*rp).dma_fd = -1;
+            if (*rp).dma_handle >= 0 {
+                dma_handle_free(sys, (*rp).dma_handle);
+                (*rp).dma_handle = -1;
             }
             if (*rp).instr_mask != 0 {
                 pio_instr_free(sys, (*rp).pio, (*rp).instr_mask);
@@ -1608,19 +1609,19 @@ pub unsafe extern "C" fn pio_dispatch(
         }
         RX_STREAM_SET_RATE => {
             if arg.is_null() || arg_len < 4 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rate = u32::from_le_bytes([*arg, *arg.add(1), *arg.add(2), *arg.add(3)]);
             let idx = slot(handle);
             if idx >= MAX_RX_SLOTS {
-                return -22;
+                return abi::answer::INVALID;
             }
             let rp = s.rxs.as_mut_ptr().add(idx);
             (*rp).rate_q16 = rate;
             0
         }
 
-        _ => -38, // ENOSYS
+        _ => abi::answer::UNKNOWN_OP, // UNKNOWN_OP
     }
 }
 
@@ -1662,10 +1663,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<PioState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut PioState);
@@ -1714,7 +1715,7 @@ unsafe fn log_rc(sys: &SyscallTable, msg: &[u8], rc: i32) {
 
 /// Advance a command slot's setup by one stage: load the program, then set
 /// the pins and the state machine, then take the two DMA channels and lend
-/// each its scratch. A transfer before the last stage is answered `EAGAIN`;
+/// each its scratch. A transfer before the last stage is answered `RETRY`;
 /// a failed load leaves the slot unusable and says so.
 unsafe fn cmd_setup_step(sys: &SyscallTable, cp: *mut CmdSlot) {
     match (*cp).setup {
@@ -1825,8 +1826,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
 
             // Check if DMA completed
-            if (*sp).dma_active != 0 && (*sp).dma_fd >= 0 {
-                if dma_fd_poll(sys, (*sp).dma_fd) {
+            if (*sp).dma_active != 0 && (*sp).dma_handle >= 0 {
+                if dma_handle_poll(sys, (*sp).dma_handle) {
                     // DMA done — track consumed units
                     let count = (*sp).push_count as u32;
                     let lo = (*sp).consumed_lo;
@@ -1859,19 +1860,19 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
                 let tx_dreq = ((*sp).pio.num << 3) + (*sp).sm_num;
 
-                // If DMA FD not created yet, create now
-                if (*sp).dma_fd < 0 {
-                    (*sp).dma_fd = dma_fd_create(
+                // If DMA handle not created yet, create now
+                if (*sp).dma_handle < 0 {
+                    (*sp).dma_handle = dma_handle_create(
                         sys,
                         (*sp).buf_a.as_mut_ptr() as *mut u8,
                         STREAM_BUF_WORDS * 8,
                         LEND_IN,
                     );
                 }
-                if (*sp).dma_fd >= 0 {
-                    let rc = dma_fd_start(
+                if (*sp).dma_handle >= 0 {
+                    let rc = dma_handle_start(
                         sys,
-                        (*sp).dma_fd,
+                        (*sp).dma_handle,
                         offset,
                         count,
                         tx_dreq,
@@ -1898,8 +1899,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     configure_stream_sm(sys, &*sp, origin as u8);
                     (*sp).program_loaded = 1;
                     (*sp).program_status = 2;
-                    if (*sp).dma_fd < 0 {
-                        (*sp).dma_fd = dma_fd_create(
+                    if (*sp).dma_handle < 0 {
+                        (*sp).dma_handle = dma_handle_create(
                             sys,
                             (*sp).buf_a.as_mut_ptr() as *mut u8,
                             STREAM_BUF_WORDS * 8,
@@ -1927,7 +1928,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
 
             // Check DMA completion
-            if (*rp).dma_active != 0 && (*rp).dma_fd >= 0 && dma_fd_poll(sys, (*rp).dma_fd) {
+            if (*rp).dma_active != 0
+                && (*rp).dma_handle >= 0
+                && dma_handle_poll(sys, (*rp).dma_handle)
+            {
                 // DMA buffer full
                 if (*rp).pull_ready != 0 {
                     // Overflow — module hasn't read previous buffer
@@ -1941,7 +1945,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             }
 
             // Start next DMA capture if idle
-            if (*rp).dma_active == 0 && (*rp).dma_fd >= 0 {
+            if (*rp).dma_active == 0 && (*rp).dma_handle >= 0 {
                 // `buf_b` follows `buf_a` in the lend.
                 let offset = if (*rp).active_buf == 0 {
                     0
@@ -1949,9 +1953,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     (RX_BUF_WORDS * 4) as u32
                 };
                 let rx_dreq = ((*rp).pio.num << 3) + (*rp).sm_num + 4;
-                let rc = dma_fd_start(
+                let rc = dma_handle_start(
                     sys,
-                    (*rp).dma_fd,
+                    (*rp).dma_handle,
                     offset,
                     RX_BUF_WORDS as u32,
                     rx_dreq,
@@ -1971,8 +1975,8 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                     (*rp).instr_mask = mask;
                     (*rp).instr_origin = origin as u8;
                     configure_rx_sm(sys, &*rp, origin as u8);
-                    if (*rp).dma_fd < 0 {
-                        (*rp).dma_fd = dma_fd_create(
+                    if (*rp).dma_handle < 0 {
+                        (*rp).dma_handle = dma_handle_create(
                             sys,
                             (*rp).buf_a.as_mut_ptr() as *mut u8,
                             RX_BUF_WORDS * 8,

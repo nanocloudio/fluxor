@@ -35,7 +35,7 @@ use genstore_wire::{GenHeaderView, PointerRecord};
 /// A flat key→bytes durable store. Keys are short ASCII names (see module docs).
 pub trait Storage {
     /// Read `key`. `Ok(None)` means the key is genuinely absent; `Err` means the
-    /// read itself failed (EIO, permissions, …). Callers MUST distinguish the
+    /// read itself failed (IO_FAILED, permissions, …). Callers MUST distinguish the
     /// two: treating an I/O error as "absent" would let a transient fault look
     /// like empty state and silently drop live workloads.
     fn read(&self, key: &str) -> std::io::Result<Option<Vec<u8>>>;
@@ -70,7 +70,7 @@ impl Storage for MemStorage {
 }
 
 /// Directory-backed store: one file per key, durable across process restarts.
-/// This is the Linux host / node-agent backend; the Pi 5 eMMC/NVMe backend
+/// This is the process-host / node-agent backend; the Pi 5 eMMC/NVMe backend
 /// implements the same trait over the kernel's block-storage provider calls.
 ///
 /// Writes go through temp-file + rename so a crash mid-write can never leave a
@@ -93,7 +93,7 @@ impl Storage for FsStorage {
     fn read(&self, key: &str) -> std::io::Result<Option<Vec<u8>>> {
         match std::fs::read(self.root.join(key)) {
             Ok(bytes) => Ok(Some(bytes)),
-            // A genuinely-missing key is `Ok(None)`; every other error (EIO,
+            // A genuinely-missing key is `Ok(None)`; every other error (IO_FAILED,
             // permission, …) propagates so a fault can never be mistaken for
             // "not present" and silently drop persisted state.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -179,7 +179,7 @@ pub enum StoreError {
     /// Persisted state exists but could not be decoded — treated as a hard error
     /// rather than silently reset to empty (which would drop live workloads).
     CorruptState,
-    /// A read of persisted state failed at the I/O layer (EIO, permissions, …).
+    /// A read of persisted state failed at the I/O layer (IO_FAILED, permissions, …).
     /// Distinct from "absent": a fault must never be mistaken for empty state,
     /// which would drop live workloads on the next reconcile.
     StorageIo,

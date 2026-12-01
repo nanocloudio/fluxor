@@ -9,9 +9,9 @@
 // native provider passes an owned Rust enum across a thread; the browser
 // backend is JavaScript, which cannot hold a Rust value, so its work has to be
 // bytes. Rather than inventing a second private layout inside the wasm
-// native module, the layout lives here — path-mounted by the Rust side and pinned
-// against the JS literals by `tests/harness/tests/gpu_backend_wire.rs`, which
-// is the only way a number can move on one side and not the other.
+// native module, the layout lives here — path-mounted by the Rust side, with
+// the JS literals held equal to these numbers, so a number cannot move on one
+// side and not the other.
 //
 // Deliberately NOT part of the producer contract. Nothing outside a provider
 // and its own backend ever encodes or decodes these bytes, and a consumer that

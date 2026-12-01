@@ -25,8 +25,8 @@
 //! Host binding (`wasm_browser_image_codec` in `host_shims.js`):
 //! `host_image_decode_open(enc, enc_len, width, height)` copies the encoded
 //! image and starts a decode, answering a handle or a negative error;
-//! `host_image_decode_size(handle)` answers the decoded byte count, `-1`
-//! while decoding, `-2` failed, `-3` no such job;
+//! `host_image_decode_size(handle)` answers the decoded byte count, `RETRY`
+//! while decoding, `IO_FAILED` failed, `BAD_HANDLE` no such job;
 //! `host_image_decode_recv(handle, buf, len)` copies decoded bytes,
 //! answering the count, 0 when drained, negative on error;
 //! `host_image_decode_close(handle)` releases the job.
@@ -127,8 +127,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -151,11 +154,11 @@ pub unsafe extern "C" fn module_new(
         }
         // The surface the decode is scaled to: an instance must name it.
         if s.width == 0 || s.height == 0 {
-            return -22;
+            return abi::answer::INVALID;
         }
         s.encoded = ((*s.syscalls).heap_alloc)(s.max_bytes);
         if s.encoded.is_null() {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
     }
     0
@@ -217,7 +220,7 @@ unsafe fn start_decode(s: &mut State, sys: &SyscallTable) {
 
 unsafe fn decoding(s: &mut State, sys: &SyscallTable) {
     let size = host_image_decode_size(s.handle);
-    if size == -1 {
+    if size == abi::answer::RETRY {
         return;
     }
     if size < 0 {

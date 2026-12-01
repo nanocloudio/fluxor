@@ -14,16 +14,10 @@ pub use abi::registry::poll::OUT as POLL_OUT;
 pub use abi::registry::poll::WROTE as POLL_WROTE;
 
 // ============================================================================
-// Common Error Codes (from kernel errno)
+// Answers: the registry's negative return values (`answer::RETRY`, …)
 // ============================================================================
 
-pub use abi::registry::errno::EAGAIN as E_AGAIN;
-pub use abi::registry::errno::EBUSY as E_BUSY;
-pub use abi::registry::errno::ECONNREFUSED as E_CONNREFUSED;
-pub use abi::registry::errno::EINPROGRESS as E_INPROGRESS;
-pub use abi::registry::errno::EINVAL as E_INVAL;
-pub use abi::registry::errno::EIO as E_IO;
-pub use abi::registry::errno::ENOSYS as E_NOSYS;
+pub use abi::answer;
 
 // ============================================================================
 // Socket Types (net_proto stream surface)

@@ -19,7 +19,7 @@
 //! so `len()` never shrinks and a slot once valid stays valid.
 //!
 //! What can actually be granted is bounded by the elastic region, not by
-//! `MAX_TCP_CONNS`: at 16 MiB on linux and bcm2712 (the kernel's
+//! `MAX_TCP_CONNS`: at 16 MiB on the process hosts and bcm2712 (the kernel's
 //! `ELASTIC_REGION_SIZE` in `kernel::config`, shared with every other elastic-region
 //! pool, TLS sessions among them) a 256-slot chunk rounds to ~576 KiB, so
 //! roughly 28 chunks — ~7k slots on top of the inline block — until that

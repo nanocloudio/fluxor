@@ -369,7 +369,7 @@ pub const MSS: u16 = 1460;
 /// 1 segment (the historical RFC 2581 value) to ~10 MSS (≈14 KB) so
 /// short flows can fill a typical residential BDP within one RTT
 /// instead of slow-start-clipping the first ~100 ms of every
-/// connection. Linux uses this default since 3.0; matching it
+/// connection. RFC 6928's initial window, the common default; matching it
 /// brings sub-RTT HTTP responses into the same ballpark.
 pub const INITIAL_CWND: u16 = 10 * MSS;
 
@@ -811,36 +811,11 @@ pub unsafe fn reorder_insert(conn: &mut TcpConn, seq: u32, payload: *const u8, l
     true
 }
 
-/// Pop the next in-order segment from the reorder buffer if its seq matches
-/// `rcv_nxt`. Returns (ptr, len) on hit, None otherwise. The returned pointer
-/// is valid until the next `reorder_insert` or `reorder_take_next`.
-///
-/// # Safety
-/// `conn.reorder_buf` must outlive the returned slice; the slot's
-/// `valid` flag is cleared before return so a subsequent re-fill must
-/// be observed only after the slice is consumed.
-pub unsafe fn reorder_take_next(conn: &mut TcpConn, rcv_nxt: u32) -> Option<(&[u8], u32)> {
-    let mut i = 0;
-    while i < REORDER_SLOTS {
-        if conn.reorder_slots[i].valid && conn.reorder_slots[i].seq == rcv_nxt {
-            let len = conn.reorder_slots[i].len as usize;
-            let off = i * REORDER_SLOT_BYTES;
-            let next_seq = rcv_nxt.wrapping_add(len as u32);
-            conn.reorder_slots[i].valid = false;
-            let slice = core::slice::from_raw_parts(conn.reorder_buf.as_ptr().add(off), len);
-            return Some((slice, next_seq));
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Borrow the next contiguous reorder slot without consuming it.
 /// The caller must call `reorder_consume_at(seq)` after the bytes
 /// reach the consumer; if delivery is rejected (channel full) the
 /// slot stays valid for the next retry. The returned slice is valid
-/// until the next `reorder_insert` / `reorder_take_next` /
-/// `reorder_consume_at`.
+/// until the next `reorder_insert` / `reorder_consume_at`.
 ///
 /// # Safety
 /// `conn.reorder_buf` must outlive the returned slice. The caller

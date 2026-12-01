@@ -65,6 +65,8 @@
 // reads them there; a second copy here could only disagree with it.
 
 /// Record kinds.
+use crate::wire::le;
+
 pub const KIND_STREAM: u8 = 1;
 pub const KIND_UNIT: u8 = 2;
 pub const KIND_END: u8 = 3;
@@ -220,10 +222,6 @@ pub enum Parse<'a> {
     Fault(Fault),
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
 /// Parse the record at the front of `buf`.
 ///
 /// `capacity` is the size of the caller's carry buffer: a record whose
@@ -238,7 +236,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
             if buf.len() < STREAM_HEADER {
                 return Parse::NeedMore;
             }
-            let config_len = u32_at(buf, 8) as usize;
+            let config_len = le::read_u32(buf, 8) as usize;
             let Some(total) = STREAM_HEADER.checked_add(config_len) else {
                 return Parse::Fault(Fault::Oversize);
             };
@@ -252,7 +250,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
                 codec: buf[1],
                 packing: buf[2],
                 channels: buf[3],
-                clock_rate: u32_at(buf, 4),
+                clock_rate: le::read_u32(buf, 4),
                 config: &buf[STREAM_HEADER..total],
             };
             if !stream_is_valid(
@@ -279,7 +277,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
             {
                 return Parse::Fault(Fault::BadFlags);
             }
-            let len = u32_at(buf, 2) as usize;
+            let len = le::read_u32(buf, 2) as usize;
             let Some(total) = UNIT_HEADER.checked_add(len) else {
                 return Parse::Fault(Fault::Oversize);
             };
@@ -294,7 +292,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
             let unit = Unit {
                 flags,
                 pts: i64::from_le_bytes(pts),
-                pts_minus_dts: u32_at(buf, 14) as i32,
+                pts_minus_dts: le::read_u32(buf, 14) as i32,
                 payload: &buf[UNIT_HEADER..total],
             };
             Parse::Record {

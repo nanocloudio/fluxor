@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 grants = ["workload.create"]
 
 # Workload-churn driver: admits and reaps a small workload `cycles` times
@@ -12,7 +12,7 @@ grants = ["workload.create"]
 # more when the loop ends:
 #   [churn] progress n=<cycles> ok=<lane reads> tmo=<timeouts> cf=<refused creates>
 #           cmax_us=<worst CREATE> dmax_us=<worst DESTROY> gapmax_ms=<worst own step gap>
-# Three refused CREATEs in a row end the loop: `[churn] exhausted n=<cycle> rc=<errno>`.
+# Three refused CREATEs in a row end the loop: `[churn] exhausted n=<cycle> rc=<answer>`.
 # The kernel's own `[live]` line (workload_graph.rs) reports both arenas'
 # high-water marks beside the graph's population, so a leak is a reading.
 #

@@ -11,7 +11,7 @@ use super::*;
 /// provider through `provider_call`, not a channel. And it matters wherever a
 /// provider cannot be ready at construction — a store whose disk mounts only
 /// once the graph steps (bare metal: nvme, then fat32, then the store) answers
-/// `EAGAIN` until then, and a consumer that subscribes or reads once at its
+/// `RETRY` until then, and a consumer that subscribes or reads once at its
 /// first step concludes it was refused and never asks again.
 ///
 /// Runs after instantiation, when providers have registered (the edge mask

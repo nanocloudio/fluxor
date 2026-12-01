@@ -1,7 +1,7 @@
 //! proc_probe — runs its argv as one host command through the node's
 //! command runner (`host_process::PROC_SPAWN`), copies what the command
 //! prints to stdout, and exits with the command's exit code; a refused
-//! spawn prints `proc_probe: refused rc=<errno>` and exits 126.
+//! spawn prints `proc_probe: refused rc=<answer>` and exits 126.
 
 #![no_std]
 
@@ -21,6 +21,8 @@ const CHUNK: usize = 512;
 const ARGV_WAIT_STEPS: u32 = 2000;
 /// The exit code of a spawn the node refused.
 const EXIT_REFUSED: i32 = 126;
+/// The exit code reported when the process's status could not be read.
+const UNKNOWN_EXIT: i32 = -1;
 
 const PHASE_ARGS: u8 = 0;
 const PHASE_RUN: u8 = 1;
@@ -154,7 +156,7 @@ unsafe fn run(sys: &SyscallTable, state: &mut State) -> StepReturn {
     let code = if running == 0 {
         i32::from_le_bytes(code)
     } else {
-        -1
+        UNKNOWN_EXIT
     };
     finish(sys, state, code)
 }
@@ -179,10 +181,10 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if state.is_null() || syscalls.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let state = state as *mut State;
         core::ptr::write_bytes(state, 0, 1);

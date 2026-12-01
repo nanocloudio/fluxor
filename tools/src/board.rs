@@ -160,7 +160,7 @@ pub(crate) const INTERRUPT_MODE_KEYS: [&str; 2] = ["max_cycles", "irq"];
 /// Why a module holding `manifest`'s grants cannot run in an `exec: mode`
 /// (`timer` or `irq`) domain, if it cannot: the calls that run on the
 /// primary core (flash, the `reconfigure` contract and its op grants)
-/// answer `ENOTSUP` in handler mode, so a module holding one of them would
+/// answer `WRONG_MODE` in handler mode, so a module holding one of them would
 /// hold a grant it can never use. The refusal names the module and the
 /// grant. (A module provider such as the key vault runs in its caller's
 /// domain, which `validate_provider_domains` checks.)
@@ -176,7 +176,7 @@ pub(crate) fn isr_grant_refusal(
         .find(|g| matches!(*g, "flash" | "reconfigure") || g.starts_with("reconfigure."))?;
     Some(format!(
         "module '{name}' is in an `exec: {mode}` domain and holds the `{grant}` grant: flash \
-         and reconfigure calls run on the primary core and answer ENOTSUP from an interrupt \
+         and reconfigure calls run on the primary core and answer WRONG_MODE from an interrupt \
          handler. Move the module to a cooperative domain, or drop the grant."
     ))
 }
@@ -659,7 +659,10 @@ mod tests {
             }
             // A target with no backend compiled in: refused, never run
             // without it.
-            assert_eq!(isolation_errors("linux", config.clone()).len(), 1);
+            assert_eq!(
+                isolation_errors(crate::test_host::host(), config.clone()).len(),
+                1
+            );
         }
     }
 

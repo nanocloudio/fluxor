@@ -305,11 +305,11 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         }
     }
 
-    /// The bookkeeping, with the lock the caller holds.
-    #[allow(clippy::mut_from_ref, reason = "every caller holds `self.lock`")]
-    fn inner(&self, _held: &SpinGuard<'_>) -> &mut Inner<F, G> {
-        // SAFETY: `_held` is this arena's lock, so this is the only
-        // reference into `inner`.
+    /// The bookkeeping, with the lock the caller holds: borrowed for as long
+    /// as the guard is, so one guard hands out one reference at a time.
+    fn inner<'g>(&self, _held: &'g mut SpinGuard<'_>) -> &'g mut Inner<F, G> {
+        // SAFETY: `_held` is this arena's lock, borrowed exclusively for the
+        // reference's lifetime, so this is the only reference into `inner`.
         unsafe { &mut *self.inner.get() }
     }
 
@@ -328,21 +328,21 @@ impl<const F: usize, const G: usize> Arena<F, G> {
 
     /// `(live bytes, capacity)`: the ledger's sample.
     pub fn usage(&self) -> (usize, usize) {
-        let g = self.lock.lock();
-        let live = self.inner(&g).live;
+        let mut g = self.lock.lock();
+        let live = self.inner(&mut g).live;
         (live, self.cap.load(Ordering::Acquire))
     }
 
     /// The bump mark: the highest offset in use, holes below it included.
     pub fn mark(&self) -> usize {
-        let g = self.lock.lock();
-        self.inner(&g).mark
+        let mut g = self.lock.lock();
+        self.inner(&mut g).mark
     }
 
     /// `(extents, bytes they hold, bytes dropped)` of the free list.
     pub fn free_list_usage(&self) -> (usize, usize, usize) {
-        let g = self.lock.lock();
-        let inner = self.inner(&g);
+        let mut g = self.lock.lock();
+        let inner = self.inner(&mut g);
         (inner.free.len(), inner.free.bytes(), inner.free.dropped())
     }
 
@@ -351,8 +351,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         if !GRANTS {
             return (0, 0);
         }
-        let g = self.lock.lock();
-        let inner = self.inner(&g);
+        let mut g = self.lock.lock();
+        let inner = self.inner(&mut g);
         inner.grants[..inner.grant_len]
             .iter()
             .filter(|r| r.kind == KIND_MODULE)
@@ -395,8 +395,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     /// something else before, so the state arena raises its clean mark over
     /// it and an allocation there zeroes what it takes.
     pub fn install(&self, base: usize, cap: usize, dirty_from: usize) {
-        let g = self.lock.lock();
-        let inner = self.inner(&g);
+        let mut g = self.lock.lock();
+        let inner = self.inner(&mut g);
         inner.mark = 0;
         inner.live = 0;
         inner.free.clear();
@@ -525,10 +525,10 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         record: bool,
     ) -> Option<(*mut u8, (usize, usize))> {
         let pool = self.spec.pool;
-        let g = self.lock.lock();
+        let mut g = self.lock.lock();
         let base = self.base.load(Ordering::Acquire);
         let cap = self.cap.load(Ordering::Acquire);
-        let inner = self.inner(&g);
+        let inner = self.inner(&mut g);
         if cap == 0 {
             note(pool, Note::Unplaced, need, 0, 0);
             return None;
@@ -664,8 +664,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             return;
         }
         let need = {
-            let g = self.lock.lock();
-            let inner = self.inner(&g);
+            let mut g = self.lock.lock();
+            let inner = self.inner(&mut g);
             match inner.grants[..inner.grant_len]
                 .iter()
                 .position(|r| r.at == at)
@@ -698,8 +698,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             return;
         }
         {
-            let g = self.lock.lock();
-            let inner = self.inner(&g);
+            let mut g = self.lock.lock();
+            let inner = self.inner(&mut g);
             let base = self.base.load(Ordering::Acquire);
             if at < base || at.checked_add(need).is_none_or(|e| e > base + inner.mark) {
                 note(self.spec.pool, Note::Stray, need, at, 0);
@@ -729,8 +729,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
                 SYNC_ZEROED.fetch_add(need as u64, Ordering::Relaxed);
             }
         }
-        let g = self.lock.lock();
-        let inner = self.inner(&g);
+        let mut g = self.lock.lock();
+        let inner = self.inner(&mut g);
         self.give_back(inner, at, need);
     }
 
@@ -787,8 +787,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         if !GRANTS {
             return false;
         }
-        let g = self.lock.lock();
-        let inner = self.inner(&g);
+        let mut g = self.lock.lock();
+        let inner = self.inner(&mut g);
         let (kind, id) = owner.encode();
         let at = ptr as usize;
         if let Some(r) = inner.grants[..inner.grant_len]
@@ -817,8 +817,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         }
         loop {
             let taken = {
-                let g = self.lock.lock();
-                let inner = self.inner(&g);
+                let mut g = self.lock.lock();
+                let inner = self.inner(&mut g);
                 match inner.grants[..inner.grant_len]
                     .iter()
                     .position(|r| r.owner() == owner)
@@ -850,8 +850,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
         #[cfg(fluxor_process)]
         if self.spec.zero == Zero::State {
             let clean = {
-                let g = self.lock.lock();
-                self.inner(&g).clean
+                let mut g = self.lock.lock();
+                self.inner(&mut g).clean
             };
             let base = self.base.load(Ordering::Acquire);
             if base != 0 {
@@ -862,10 +862,10 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             }
         }
         #[cfg(feature = "aarch64-metal")]
-        let g = self.lock_with_no_claim();
+        let mut g = self.lock_with_no_claim();
         #[cfg(not(feature = "aarch64-metal"))]
-        let g = self.lock.lock();
-        let inner = self.inner(&g);
+        let mut g = self.lock.lock();
+        let inner = self.inner(&mut g);
         // Nothing is handed out, so a carve may take the arena's top again.
         self.high.store(0, Ordering::SeqCst);
         inner.mark = 0;
@@ -947,11 +947,11 @@ impl<const F: usize, const G: usize> Arena<F, G> {
     fn claim_chunk(&self) -> Option<(u8, usize, usize)> {
         use Ordering::{AcqRel, Acquire, Release};
         let chunk = crate::kernel::config::ZERO_CHUNK_BYTES;
-        let g = self.lock.try_lock()?;
+        let mut g = self.lock.try_lock()?;
         if self.claim.load(Acquire) != CLAIM_NONE {
             return None;
         }
-        let inner = self.inner(&g);
+        let inner = self.inner(&mut g);
         if inner.zeroing_len > 0 {
             let i = inner.zeroing_len - 1;
             let r = inner.zeroing[i];
@@ -994,8 +994,8 @@ impl<const F: usize, const G: usize> Arena<F, G> {
             let off = at - self.base.load(Ordering::Acquire);
             self.frontier.store(off + len, Ordering::Release);
         } else {
-            let g = self.lock.lock();
-            let inner = self.inner(&g);
+            let mut g = self.lock.lock();
+            let inner = self.inner(&mut g);
             self.give_back(inner, at, len);
         }
         self.claim.store(CLAIM_NONE, Ordering::Release);
@@ -1254,8 +1254,8 @@ pub fn zero_in_slack(slack_us: u64) {
                 SYNC_ZEROED.load(Ordering::Relaxed),
                 STATE.cap.load(Ordering::Relaxed)
             );
-            // The memory map beside it: a one-shot boot line can miss the
-            // rig's capture.
+            // The memory map beside it, for an observer that attached after
+            // boot.
             #[cfg(feature = "chip-bcm2712")]
             crate::platform::bcm2712::memmap::report();
         }
@@ -1282,8 +1282,8 @@ pub fn prime_frontier() {
 /// `(frontier, mark, regions waiting to be zeroed)` of the state arena; the
 /// frontier is the mark off aarch64, where no frontier is kept.
 pub fn zero_state() -> (usize, usize, usize) {
-    let g = STATE.lock.lock();
-    let inner = STATE.inner(&g);
+    let mut g = STATE.lock.lock();
+    let inner = STATE.inner(&mut g);
     #[cfg(feature = "aarch64-metal")]
     {
         (

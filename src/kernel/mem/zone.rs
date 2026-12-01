@@ -14,8 +14,9 @@
 //!   the code region starts at its bottom and nothing is lost to aligning
 //!   it), made when the first plan places them; pages are backed as they are
 //!   written. Its tables come from the host's allocator, not the zone.
-//! - **wasm**: one static of the profile's arenas, paged in by `memory.grow`
-//!   as it is touched.
+//! - **A kernel planned at compile time** (`[kernel] tables = "static"`, no
+//!   `cfg(fluxor_planned_tables)`): one static of the profile's arenas, its
+//!   pages backed as they are touched (wasm: by `memory.grow`).
 //!
 //! Kernel tables are carved off the zone's top, one way and downwards
 //! ([`carve`]), on the targets that size them from the zone (aarch64, RP).
@@ -227,16 +228,17 @@ struct Pool([u8; crate::kernel::config::KERNEL_POOL_SIZE]);
 #[cfg(feature = "rp")]
 static mut POOL: Pool = Pool([0; crate::kernel::config::KERNEL_POOL_SIZE]);
 
-/// wasm: the zone, the profile's arenas side by side.
-#[cfg(feature = "host-wasm")]
-const WASM_ZONE: usize = crate::kernel::config::STATE_ARENA_SIZE
+/// A kernel planned at compile time: the zone, the profile's arenas side by
+/// side, on a 64 KiB boundary (a wasm page).
+#[cfg(not(fluxor_planned_tables))]
+const STATIC_ZONE: usize = crate::kernel::config::STATE_ARENA_SIZE
     + crate::kernel::config::BUFFER_ARENA_SIZE
     + crate::kernel::config::CODE_REGION_SIZE;
-#[cfg(feature = "host-wasm")]
+#[cfg(not(fluxor_planned_tables))]
 #[repr(C, align(65536))]
-struct WasmZone([u8; WASM_ZONE]);
-#[cfg(feature = "host-wasm")]
-static mut ZONE: WasmZone = WasmZone([0; WASM_ZONE]);
+struct StaticZone([u8; STATIC_ZONE]);
+#[cfg(not(fluxor_planned_tables))]
+static mut ZONE: StaticZone = StaticZone([0; STATIC_ZONE]);
 
 /// aarch64: storage for the zone's free extents, a carve of its own.
 #[cfg(feature = "aarch64-metal")]
@@ -561,14 +563,14 @@ fn ensure_zone_for(bytes: usize) -> bool {
     true
 }
 
-/// wasm: the zone is the static.
-#[cfg(feature = "host-wasm")]
+/// A kernel planned at compile time: the zone is the static.
+#[cfg(not(fluxor_planned_tables))]
 fn ensure_zone_for(_bytes: usize) -> bool {
     if ZONE_HI.load(Ordering::Relaxed) == 0 {
         let lo = core::ptr::addr_of_mut!(ZONE).cast::<u8>() as usize;
         ZONE_LO.store(lo, Ordering::Relaxed);
-        ZONE_HI.store(lo + WASM_ZONE, Ordering::Relaxed);
-        FLOOR.store(lo + WASM_ZONE, Ordering::Release);
+        ZONE_HI.store(lo + STATIC_ZONE, Ordering::Relaxed);
+        FLOOR.store(lo + STATIC_ZONE, Ordering::Release);
     }
     true
 }
@@ -644,7 +646,7 @@ fn place(code: usize, buffer: usize, state_asked: Option<usize>) -> Result<Split
     if PLACED.load(Ordering::Acquire) {
         return Ok(placed_split());
     }
-    #[cfg(any(fluxor_process, feature = "host-wasm"))]
+    #[cfg(any(fluxor_process, not(fluxor_planned_tables)))]
     {
         let state = ledger::ceiling_bytes(res::POOL_STATE_ARENA) as usize;
         let total = zone_bytes(code, buffer, state);

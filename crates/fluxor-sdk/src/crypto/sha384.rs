@@ -322,10 +322,6 @@ pub fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 pub fn sha384(data: &[u8]) -> [u8; 48] {
     let mut h = Sha384::new();
     h.update(data);
@@ -334,9 +330,8 @@ pub fn sha384(data: &[u8]) -> [u8; 48] {
 
 // ============================================================================
 // SHA-512 (FIPS 180-4) — same compression function as SHA-384, different
-// IV and full 64-byte output. Exposed from this file so consumers that
-// `include!()` sha384.rs (e.g. ed25519.rs, which needs SHA-512 per
-// RFC 8032) get it without a second copy of `compress512`/`K512`.
+// IV and full 64-byte output, sharing `compress512`/`K512` (Ed25519 needs
+// SHA-512, RFC 8032).
 // ============================================================================
 
 #[derive(Clone)]
@@ -506,10 +501,6 @@ impl Sha512 {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(data);

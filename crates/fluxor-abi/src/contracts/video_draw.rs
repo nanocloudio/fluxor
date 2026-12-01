@@ -278,6 +278,8 @@
 // split. A consumer keeps a carry buffer, appends what it reads, and calls
 // `parse` until it answers `NeedMore`.
 
+use crate::wire::le;
+
 /// Bytes of every record's header.
 pub const HEADER: usize = 4;
 
@@ -900,24 +902,12 @@ pub enum Parse<'a> {
     Fault(Fault),
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
-fn i32_at(b: &[u8], at: usize) -> i32 {
-    u32_at(b, at) as i32
-}
-
 fn rect_at(b: &[u8], at: usize) -> Result<Rect, Fault> {
     let r = Rect {
-        x: i32_at(b, at),
-        y: i32_at(b, at + 4),
-        w: i32_at(b, at + 8),
-        h: i32_at(b, at + 12),
+        x: le::read_i32(b, at),
+        y: le::read_i32(b, at + 4),
+        w: le::read_i32(b, at + 8),
+        h: le::read_i32(b, at + 12),
     };
     if r.w < 0 || r.h < 0 {
         return Err(Fault::BadGeometry);
@@ -929,7 +919,7 @@ fn radii_at(b: &[u8], at: usize) -> Result<Radii, Fault> {
     let mut radii = [[0i32; 2]; 4];
     for (i, corner) in radii.iter_mut().enumerate() {
         for (j, v) in corner.iter_mut().enumerate() {
-            *v = i32_at(b, at + 8 * i + 4 * j);
+            *v = le::read_i32(b, at + 8 * i + 4 * j);
             if *v < 0 {
                 return Err(Fault::BadGeometry);
             }
@@ -940,10 +930,10 @@ fn radii_at(b: &[u8], at: usize) -> Result<Radii, Fault> {
 
 fn prect_at(b: &[u8], at: usize) -> PRect {
     PRect {
-        x: u16_at(b, at),
-        y: u16_at(b, at + 2),
-        w: u16_at(b, at + 4),
-        h: u16_at(b, at + 6),
+        x: le::read_u16(b, at),
+        y: le::read_u16(b, at + 2),
+        w: le::read_u16(b, at + 4),
+        h: le::read_u16(b, at + 6),
     }
 }
 
@@ -995,12 +985,12 @@ fn paint_at(b: &[u8], at: usize, current: bool) -> Result<Colour, Fault> {
 
 fn transform_at(b: &[u8], at: usize) -> Result<Transform, Fault> {
     let t = Transform {
-        a: i32_at(b, at),
-        b: i32_at(b, at + 4),
-        c: i32_at(b, at + 8),
-        d: i32_at(b, at + 12),
-        tx: i32_at(b, at + 16),
-        ty: i32_at(b, at + 20),
+        a: le::read_i32(b, at),
+        b: le::read_i32(b, at + 4),
+        c: le::read_i32(b, at + 8),
+        d: le::read_i32(b, at + 12),
+        tx: le::read_i32(b, at + 16),
+        ty: le::read_i32(b, at + 20),
     };
     if [t.a, t.b, t.c, t.d]
         .iter()
@@ -1029,13 +1019,13 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 return Err(Fault::Reserved);
             }
             let s = Stream {
-                width: u16_at(p, off::STREAM_WIDTH),
-                height: u16_at(p, off::STREAM_HEIGHT),
-                band_rows: u16_at(p, off::STREAM_BAND_ROWS),
+                width: le::read_u16(p, off::STREAM_WIDTH),
+                height: le::read_u16(p, off::STREAM_HEIGHT),
+                band_rows: le::read_u16(p, off::STREAM_BAND_ROWS),
                 max_depth: p[off::STREAM_MAX_DEPTH],
-                max_resources: u16_at(p, off::STREAM_MAX_RESOURCES),
-                resource_bytes: u32_at(p, off::STREAM_RESOURCE_BYTES),
-                generation: u32_at(p, off::STREAM_GENERATION),
+                max_resources: le::read_u16(p, off::STREAM_MAX_RESOURCES),
+                resource_bytes: le::read_u32(p, off::STREAM_RESOURCE_BYTES),
+                generation: le::read_u32(p, off::STREAM_GENERATION),
             };
             if s.width == 0 || s.height == 0 {
                 return Err(Fault::BadGeometry);
@@ -1048,10 +1038,10 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 return Err(Fault::BadLen);
             }
             let mut d = ResDef {
-                id: u16_at(p, off::RES_ID),
+                id: le::read_u16(p, off::RES_ID),
                 kind: p[off::RES_KIND],
                 format: p[off::RES_FORMAT],
-                total_len: u32_at(p, off::RES_TOTAL_LEN),
+                total_len: le::read_u32(p, off::RES_TOTAL_LEN),
                 digest: digest_at(p, off::RES_DIGEST),
                 width: 0,
                 height: 0,
@@ -1086,8 +1076,8 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                     if p.len() != RES_DEF_PIXMAP_LEN {
                         return Err(Fault::BadLen);
                     }
-                    d.width = u16_at(p, off::RES_PIXMAP_WIDTH);
-                    d.height = u16_at(p, off::RES_PIXMAP_HEIGHT);
+                    d.width = le::read_u16(p, off::RES_PIXMAP_WIDTH);
+                    d.height = le::read_u16(p, off::RES_PIXMAP_HEIGHT);
                     if d.width == 0 || d.height == 0 {
                         return Err(Fault::BadGeometry);
                     }
@@ -1105,20 +1095,20 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 return Err(Fault::BadLen);
             }
             Record::ResData {
-                id: u16_at(p, off::RES_DATA_ID),
-                offset: u32_at(p, off::RES_DATA_OFFSET),
+                id: le::read_u16(p, off::RES_DATA_ID),
+                offset: le::read_u32(p, off::RES_DATA_OFFSET),
                 bytes: &p[off::RES_DATA_BYTES..],
             }
         }
         KIND_RES_DROP => Record::ResDrop {
-            id: u16_at(p, off::RES_ID),
+            id: le::read_u16(p, off::RES_ID),
         },
         KIND_RES_REF => {
             let r = ResRef {
-                id: u16_at(p, off::RES_ID),
+                id: le::read_u16(p, off::RES_ID),
                 kind: p[off::RES_KIND],
                 format: p[off::RES_FORMAT],
-                selector: u32_at(p, off::RES_SELECTOR),
+                selector: le::read_u32(p, off::RES_SELECTOR),
                 digest: digest_at(p, off::RES_DIGEST),
             };
             let (selector_ok, format_ok) = match r.kind {
@@ -1137,16 +1127,16 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             Record::ResRef(r)
         }
         KIND_FRAME => Record::Frame {
-            generation: u32_at(p, off::FRAME_GENERATION),
-            revision: u32_at(p, off::FRAME_REVISION),
+            generation: le::read_u32(p, off::FRAME_GENERATION),
+            revision: le::read_u32(p, off::FRAME_REVISION),
             damage: prect_at(p, off::FRAME_DAMAGE),
         },
         KIND_BAND => Record::Band {
-            y: u16_at(p, off::BAND_Y),
-            rows: u16_at(p, off::BAND_ROWS),
+            y: le::read_u16(p, off::BAND_Y),
+            rows: le::read_u16(p, off::BAND_ROWS),
         },
         KIND_COMMIT => Record::Commit {
-            revision: u32_at(p, 0),
+            revision: le::read_u32(p, 0),
         },
         KIND_SAVE => Record::Save,
         KIND_RESTORE => Record::Restore,
@@ -1156,8 +1146,8 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             radii: radii_at(p, off::RADII)?,
         },
         KIND_TRANSLATE => Record::Translate {
-            dx: i32_at(p, 0),
-            dy: i32_at(p, 4),
+            dx: le::read_i32(p, 0),
+            dy: le::read_i32(p, 4),
         },
         KIND_CURRENT_COLOR => Record::CurrentColor(colour_at(p, 0)),
         KIND_FILL_RECT => Record::FillRect {
@@ -1175,7 +1165,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             let mut widths = [0i32; 4];
             let mut colours = [[0u8; 4]; 4];
             for i in 0..4 {
-                widths[i] = i32_at(p, off::BORDER_WIDTHS + 4 * i);
+                widths[i] = le::read_i32(p, off::BORDER_WIDTHS + 4 * i);
                 if widths[i] < 0 {
                     return Err(Fault::BadGeometry);
                 }
@@ -1196,7 +1186,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             let (filter, src, dst) =
                 sample_at(p, off::PIXMAP_FILTER, off::PIXMAP_SRC, off::PIXMAP_DST)?;
             Record::Pixmap {
-                id: u16_at(p, off::PIXMAP_ID),
+                id: le::read_u16(p, off::PIXMAP_ID),
                 filter,
                 src,
                 dst,
@@ -1206,21 +1196,21 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             if p.len() < GLYPHS_FIXED {
                 return Err(Fault::BadLen);
             }
-            let count = u16_at(p, off::GLYPHS_COUNT) as usize;
+            let count = le::read_u16(p, off::GLYPHS_COUNT) as usize;
             if p.len() != GLYPHS_FIXED + count * GLYPH_ENTRY {
                 return Err(Fault::BadLen);
             }
             Record::Glyphs(Glyphs {
-                res: u16_at(p, off::GLYPHS_RES),
+                res: le::read_u16(p, off::GLYPHS_RES),
                 colour: paint_at(p, off::GLYPHS_COLOUR, current)?,
                 current,
-                x: i32_at(p, off::GLYPHS_X),
-                y: i32_at(p, off::GLYPHS_Y),
+                x: le::read_i32(p, off::GLYPHS_X),
+                y: le::read_i32(p, off::GLYPHS_Y),
                 entries: &p[off::GLYPHS_ENTRIES..],
             })
         }
         KIND_SURFACE => {
-            if u16_at(p, off::SURFACE_RESERVED) != 0 {
+            if le::read_u16(p, off::SURFACE_RESERVED) != 0 {
                 return Err(Fault::Reserved);
             }
             let (filter, src, dst) =
@@ -1241,7 +1231,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 return Err(Fault::BadValue);
             }
             Record::FillPath {
-                path: u16_at(p, off::PATH_ID),
+                path: le::read_u16(p, off::PATH_ID),
                 rule,
                 colour: paint_at(p, off::PATH_COLOUR, current)?,
                 current,
@@ -1249,23 +1239,23 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             }
         }
         KIND_STROKE_PATH => {
-            if u16_at(p, off::STROKE_RESERVED) != 0 {
+            if le::read_u16(p, off::STROKE_RESERVED) != 0 {
                 return Err(Fault::Reserved);
             }
             let (join, cap) = (p[off::PATH_JOIN], p[off::PATH_CAP]);
-            let miter_limit = u16_at(p, off::STROKE_MITER);
+            let miter_limit = le::read_u16(p, off::STROKE_MITER);
             if join > JOIN_BEVEL
                 || cap > CAP_SQUARE
                 || !(MITER_MIN..=MITER_MAX).contains(&miter_limit)
             {
                 return Err(Fault::BadValue);
             }
-            let width = i32_at(p, off::STROKE_WIDTH);
+            let width = le::read_i32(p, off::STROKE_WIDTH);
             if !(0..=STROKE_WIDTH_MAX).contains(&width) {
                 return Err(Fault::BadGeometry);
             }
             Record::StrokePath {
-                path: u16_at(p, off::PATH_ID),
+                path: le::read_u16(p, off::PATH_ID),
                 join,
                 cap,
                 colour: paint_at(p, off::PATH_COLOUR, current)?,
@@ -1291,7 +1281,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
         return Parse::NeedMore;
     }
     let kind = buf[0];
-    let len = u16_at(buf, 2) as usize;
+    let len = le::read_u16(buf, 2) as usize;
     match (kind, fixed_len(kind)) {
         (_, Some(want)) if want != len => return Parse::Fault(Fault::BadLen),
         (KIND_RES_DEF | KIND_RES_DATA | KIND_GLYPHS, None) | (_, Some(_)) => {}
@@ -1348,7 +1338,7 @@ pub fn resync(buf: &[u8]) -> Resync {
                 at_stream: true,
             };
         }
-        let total = HEADER + u16_at(rest, 2) as usize;
+        let total = HEADER + le::read_u16(rest, 2) as usize;
         if rest.len() < total {
             return Resync {
                 discard: buf.len(),
@@ -1391,17 +1381,9 @@ fn put_prect(p: &mut [u8], at: usize, r: &PRect) {
     }
 }
 
-fn put_u16(p: &mut [u8], at: usize, v: u16) {
-    p[at..at + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-fn put_u32(p: &mut [u8], at: usize, v: u32) {
-    p[at..at + 4].copy_from_slice(&v.to_le_bytes());
-}
-
 fn put_transform(p: &mut [u8], at: usize, t: &Transform) {
     for (i, v) in [t.a, t.b, t.c, t.d, t.tx, t.ty].into_iter().enumerate() {
-        put_u32(p, at + 4 * i, v as u32);
+        le::put_u32(p, at + 4 * i, v as u32);
     }
 }
 
@@ -1450,45 +1432,45 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
     match record {
         Record::Stream(s) => {
             put_header(head, KIND_STREAM, len);
-            put_u16(p, off::STREAM_WIDTH, s.width);
-            put_u16(p, off::STREAM_HEIGHT, s.height);
-            put_u16(p, off::STREAM_BAND_ROWS, s.band_rows);
+            le::put_u16(p, off::STREAM_WIDTH, s.width);
+            le::put_u16(p, off::STREAM_HEIGHT, s.height);
+            le::put_u16(p, off::STREAM_BAND_ROWS, s.band_rows);
             p[off::STREAM_MAX_DEPTH] = s.max_depth;
-            put_u16(p, off::STREAM_MAX_RESOURCES, s.max_resources);
-            put_u32(p, off::STREAM_RESOURCE_BYTES, s.resource_bytes);
-            put_u32(p, off::STREAM_GENERATION, s.generation);
+            le::put_u16(p, off::STREAM_MAX_RESOURCES, s.max_resources);
+            le::put_u32(p, off::STREAM_RESOURCE_BYTES, s.resource_bytes);
+            le::put_u32(p, off::STREAM_GENERATION, s.generation);
         }
         Record::End => put_header(head, KIND_END, len),
         Record::ResDef(d) => {
             put_header(head, KIND_RES_DEF, len);
-            put_u16(p, off::RES_ID, d.id);
+            le::put_u16(p, off::RES_ID, d.id);
             p[off::RES_KIND] = d.kind;
             p[off::RES_FORMAT] = d.format;
-            put_u32(p, off::RES_TOTAL_LEN, d.total_len);
+            le::put_u32(p, off::RES_TOTAL_LEN, d.total_len);
             p[off::RES_DIGEST..off::RES_DIGEST + 32].copy_from_slice(&d.digest);
             if d.kind == RES_PIXMAP {
-                put_u16(p, off::RES_PIXMAP_WIDTH, d.width);
-                put_u16(p, off::RES_PIXMAP_HEIGHT, d.height);
+                le::put_u16(p, off::RES_PIXMAP_WIDTH, d.width);
+                le::put_u16(p, off::RES_PIXMAP_HEIGHT, d.height);
             } else if d.width != 0 || d.height != 0 {
                 return None;
             }
         }
         Record::ResData { id, offset, bytes } => {
             put_header(head, KIND_RES_DATA, len);
-            put_u16(p, off::RES_DATA_ID, *id);
-            put_u32(p, off::RES_DATA_OFFSET, *offset);
+            le::put_u16(p, off::RES_DATA_ID, *id);
+            le::put_u32(p, off::RES_DATA_OFFSET, *offset);
             p[off::RES_DATA_BYTES..].copy_from_slice(bytes);
         }
         Record::ResDrop { id } => {
             put_header(head, KIND_RES_DROP, len);
-            put_u16(p, off::RES_ID, *id);
+            le::put_u16(p, off::RES_ID, *id);
         }
         Record::ResRef(r) => {
             put_header(head, KIND_RES_REF, len);
-            put_u16(p, off::RES_ID, r.id);
+            le::put_u16(p, off::RES_ID, r.id);
             p[off::RES_KIND] = r.kind;
             p[off::RES_FORMAT] = r.format;
-            put_u32(p, off::RES_SELECTOR, r.selector);
+            le::put_u32(p, off::RES_SELECTOR, r.selector);
             p[off::RES_DIGEST..off::RES_DIGEST + 32].copy_from_slice(&r.digest);
         }
         Record::Frame {
@@ -1497,18 +1479,18 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             damage,
         } => {
             put_header(head, KIND_FRAME, len);
-            put_u32(p, off::FRAME_GENERATION, *generation);
-            put_u32(p, off::FRAME_REVISION, *revision);
+            le::put_u32(p, off::FRAME_GENERATION, *generation);
+            le::put_u32(p, off::FRAME_REVISION, *revision);
             put_prect(p, off::FRAME_DAMAGE, damage);
         }
         Record::Band { y, rows } => {
             put_header(head, KIND_BAND, len);
-            put_u16(p, off::BAND_Y, *y);
-            put_u16(p, off::BAND_ROWS, *rows);
+            le::put_u16(p, off::BAND_Y, *y);
+            le::put_u16(p, off::BAND_ROWS, *rows);
         }
         Record::Commit { revision } => {
             put_header(head, KIND_COMMIT, len);
-            put_u32(p, 0, *revision);
+            le::put_u32(p, 0, *revision);
         }
         Record::Save => put_header(head, KIND_SAVE, len),
         Record::Restore => put_header(head, KIND_RESTORE, len),
@@ -1523,8 +1505,8 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
         }
         Record::Translate { dx, dy } => {
             put_header(head, KIND_TRANSLATE, len);
-            put_u32(p, 0, *dx as u32);
-            put_u32(p, 4, *dy as u32);
+            le::put_u32(p, 0, *dx as u32);
+            le::put_u32(p, 4, *dy as u32);
         }
         Record::CurrentColor(colour) => {
             put_header(head, KIND_CURRENT_COLOR, len);
@@ -1561,7 +1543,7 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             put_rect(p, off::RECT, rect);
             put_radii(p, off::RADII, radii);
             for i in 0..4 {
-                put_u32(p, off::BORDER_WIDTHS + 4 * i, widths[i] as u32);
+                le::put_u32(p, off::BORDER_WIDTHS + 4 * i, widths[i] as u32);
                 let c = off::BORDER_COLOURS + 4 * i;
                 p[c..c + 4].copy_from_slice(&colours[i]);
             }
@@ -1573,18 +1555,18 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             dst,
         } => {
             put_header(head, KIND_PIXMAP, len);
-            put_u16(p, off::PIXMAP_ID, *id);
+            le::put_u16(p, off::PIXMAP_ID, *id);
             p[off::PIXMAP_FILTER] = *filter;
             put_prect(p, off::PIXMAP_SRC, src);
             put_rect(p, off::PIXMAP_DST, dst);
         }
         Record::Glyphs(g) => {
             put_flagged(head, KIND_GLYPHS, g.current, len);
-            put_u16(p, off::GLYPHS_RES, g.res);
-            put_u16(p, off::GLYPHS_COUNT, g.count() as u16);
+            le::put_u16(p, off::GLYPHS_RES, g.res);
+            le::put_u16(p, off::GLYPHS_COUNT, g.count() as u16);
             p[off::GLYPHS_COLOUR..off::GLYPHS_COLOUR + 4].copy_from_slice(&g.colour);
-            put_u32(p, off::GLYPHS_X, g.x as u32);
-            put_u32(p, off::GLYPHS_Y, g.y as u32);
+            le::put_u32(p, off::GLYPHS_X, g.x as u32);
+            le::put_u32(p, off::GLYPHS_Y, g.y as u32);
             p[off::GLYPHS_ENTRIES..].copy_from_slice(g.entries);
         }
         Record::Surface {
@@ -1607,7 +1589,7 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             transform,
         } => {
             put_flagged(head, KIND_FILL_PATH, *current, len);
-            put_u16(p, off::PATH_ID, *path);
+            le::put_u16(p, off::PATH_ID, *path);
             p[off::PATH_RULE] = *rule;
             p[off::PATH_COLOUR..off::PATH_COLOUR + 4].copy_from_slice(colour);
             put_transform(p, off::PATH_TRANSFORM, transform);
@@ -1623,13 +1605,13 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             miter_limit,
         } => {
             put_flagged(head, KIND_STROKE_PATH, *current, len);
-            put_u16(p, off::PATH_ID, *path);
+            le::put_u16(p, off::PATH_ID, *path);
             p[off::PATH_JOIN] = *join;
             p[off::PATH_CAP] = *cap;
             p[off::PATH_COLOUR..off::PATH_COLOUR + 4].copy_from_slice(colour);
             put_transform(p, off::PATH_TRANSFORM, transform);
-            put_u32(p, off::STROKE_WIDTH, *width as u32);
-            put_u16(p, off::STROKE_MITER, *miter_limit);
+            le::put_u32(p, off::STROKE_WIDTH, *width as u32);
+            le::put_u16(p, off::STROKE_MITER, *miter_limit);
         }
     }
     match parse(out, total) {
@@ -1653,8 +1635,8 @@ pub fn write_res_data_header(out: &mut [u8], id: u16, offset: u32, len: usize) -
     let total = HEADER + RES_DATA_FIXED;
     let out = out.get_mut(..total)?;
     put_header(out, KIND_RES_DATA, RES_DATA_FIXED + len);
-    put_u16(out, HEADER + off::RES_DATA_ID, id);
-    put_u32(out, HEADER + off::RES_DATA_OFFSET, offset);
+    le::put_u16(out, HEADER + off::RES_DATA_ID, id);
+    le::put_u32(out, HEADER + off::RES_DATA_OFFSET, offset);
     Some(total)
 }
 
@@ -2430,6 +2412,7 @@ impl<'t> Sequence<'t> {
 /// (`RES_PATH_PACK`): see PATHS in the contract's header.
 pub mod path {
     use super::{Fault, CURVE_SEGMENTS_MAX, PATH_COMMANDS_MAX, PATH_COORD_MAX, PATH_EDGES_MAX};
+    use crate::wire::le;
 
     /// Bytes of a path's header.
     pub const HEADER: usize = 24;
@@ -2513,14 +2496,6 @@ pub mod path {
         }
     }
 
-    fn i32_at(b: &[u8], at: usize) -> i32 {
-        i32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-    }
-
-    fn u32_at(b: &[u8], at: usize) -> u32 {
-        i32_at(b, at) as u32
-    }
-
     /// A path read in place.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Path<'a> {
@@ -2538,12 +2513,12 @@ pub mod path {
             }
             Some(Path {
                 header: Header {
-                    x0: i32_at(bytes, OFF_X0),
-                    y0: i32_at(bytes, OFF_Y0),
-                    x1: i32_at(bytes, OFF_X1),
-                    y1: i32_at(bytes, OFF_Y1),
-                    commands: u32_at(bytes, OFF_COMMANDS),
-                    edges: u32_at(bytes, OFF_EDGES),
+                    x0: le::read_i32(bytes, OFF_X0),
+                    y0: le::read_i32(bytes, OFF_Y0),
+                    x1: le::read_i32(bytes, OFF_X1),
+                    y1: le::read_i32(bytes, OFF_Y1),
+                    commands: le::read_u32(bytes, OFF_COMMANDS),
+                    edges: le::read_u32(bytes, OFF_EDGES),
                 },
                 commands: &bytes[HEADER..],
             })
@@ -2582,8 +2557,8 @@ pub mod path {
                     _ => return Err(BAD),
                 }
                 for i in 0..points {
-                    let x = i32_at(b, at + 1 + i * POINT);
-                    let y = i32_at(b, at + 5 + i * POINT);
+                    let x = le::read_i32(b, at + 1 + i * POINT);
+                    let y = le::read_i32(b, at + 5 + i * POINT);
                     if x < h.x0 || x > h.x1 || y < h.y0 || y > h.y1 {
                         return Err(BAD);
                     }
@@ -2629,7 +2604,7 @@ pub mod path {
             }
             let p = |i: usize| {
                 let at = self.at + 1 + i * POINT;
-                [i32_at(b, at), i32_at(b, at + 4)]
+                [le::read_i32(b, at), le::read_i32(b, at + 4)]
             };
             let command = match verb {
                 MOVE => Command::Move(p(0)),
@@ -2716,7 +2691,7 @@ pub mod path {
         if pack.len() < 4 {
             return None;
         }
-        let count = u32_at(pack, 0) as usize;
+        let count = le::read_u32(pack, 0) as usize;
         let index = (selector as usize).checked_sub(1)?;
         if index >= count {
             return None;
@@ -2725,7 +2700,7 @@ pub mod path {
         if table > pack.len() {
             return None;
         }
-        let offset = |i: usize| u32_at(pack, 4 + 4 * i) as usize;
+        let offset = |i: usize| le::read_u32(pack, 4 + 4 * i) as usize;
         let start = offset(index);
         let end = if index + 1 < count {
             offset(index + 1)
@@ -2763,6 +2738,7 @@ pub mod path {
 /// RGBA8 as bytes red, green, blue, alpha.
 pub mod vector {
     use super::super::video_raster;
+    use crate::wire::le;
 
     /// The first four bytes of a vector file.
     pub const MAGIC: [u8; 4] = *b"VDV1";
@@ -2789,11 +2765,6 @@ pub mod vector {
         inputs: &'a [u8],
     }
 
-    fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-        let s = b.get(at..at + 4)?;
-        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-    }
-
     /// The length of the surface record at the front of `b`.
     fn surface_len(b: &[u8]) -> Option<usize> {
         let h = video_raster::Header::decode(b).ok()?;
@@ -2812,7 +2783,7 @@ pub mod vector {
             }
             let surfaces = *file.get(OFF_SURFACES)?;
             let blobs = *file.get(OFF_BLOBS)?;
-            let stream_len = u32_at(file, OFF_STREAM_LEN)? as usize;
+            let stream_len = le::u32_at(file, OFF_STREAM_LEN)? as usize;
             let mut rgb565 = [0u8; 32];
             let mut rgba8 = [0u8; 32];
             rgb565.copy_from_slice(file.get(OFF_RGB565..OFF_RGB565 + 32)?);
@@ -2823,7 +2794,7 @@ pub mod vector {
                 at = at.checked_add(surface_len(body.get(at..)?)?)?;
             }
             for _ in 0..blobs {
-                let len = u32_at(body, at)? as usize;
+                let len = le::u32_at(body, at)? as usize;
                 at = at.checked_add(4)?.checked_add(len)?;
             }
             let inputs = body.get(..at)?;
@@ -2866,9 +2837,9 @@ pub mod vector {
                 at += surface_len(&self.inputs[at..])?;
             }
             for _ in 0..i {
-                at += 4 + u32_at(self.inputs, at)? as usize;
+                at += 4 + le::u32_at(self.inputs, at)? as usize;
             }
-            let len = u32_at(self.inputs, at)? as usize;
+            let len = le::u32_at(self.inputs, at)? as usize;
             self.inputs.get(at + 4..at + 4 + len)
         }
     }

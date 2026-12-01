@@ -35,7 +35,7 @@ use crate::abi::contracts::resource::POOL_LENDS;
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
 use crate::kernel::module::loader::ModuleMemory;
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 /// Lend directions, as `lend::OPEN` names them: what the borrower may do.
 pub mod dir {
@@ -65,11 +65,11 @@ const OVERDUE_MS: u64 = 5_000;
 /// The lend contract's id: the contract field of every lend handle.
 const LEND: u16 = crate::abi::registry::lend::ID;
 const GEN_MASK: u16 = crate::abi::kernel_abi::handle::GEN_MASK;
-#[allow(
-    clippy::absurd_extreme_comparisons,
-    reason = "a table the boot plan sizes compiles to 0 slots here; `size` holds it to the same bound"
-)]
-const _: () = assert!(MAX_LENDS <= crate::abi::kernel_abi::handle::INDEX_LIMIT);
+// Every lend slot has a handle index: the limit holds `MAX_LENDS` (which
+// the boot plan may size to none).
+const _: () = assert!(crate::abi::kernel_abi::handle::INDEX_LIMIT
+    .checked_sub(MAX_LENDS)
+    .is_some());
 
 #[derive(Clone, Copy)]
 struct Lend {
@@ -210,15 +210,15 @@ fn index_of(lends: &[Lend], h: i32) -> Option<usize> {
 /// calling module. `arg` is `[dir u8][0; 3][cookie u32]`.
 pub fn open(session: i32, arg: &[u8], span: &mut UserSpan<'_>) -> i32 {
     let Some(arg) = arg.get(..OPEN_ARG_LEN) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let d = arg[0];
     let cookie = u32::from_le_bytes([arg[4], arg[5], arg[6], arg[7]]);
     if !matches!(d, dir::IN | dir::OUT | dir::INOUT) || span.is_empty() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let Some((borrower, inner)) = crate::kernel::module::provider::session_server(session) else {
-        return errno::EBADF;
+        return answer::BAD_HANDLE;
     };
     let lender = crate::kernel::exec::scheduler::current_module_id();
     let (addr, len) = span.as_raw();
@@ -227,11 +227,11 @@ pub fn open(session: i32, arg: &[u8], span: &mut UserSpan<'_>) -> i32 {
             .iter()
             .any(|l| l.live && l.borrower == borrower && l.inner == inner && l.cookie == cookie)
         {
-            return errno::EEXIST;
+            return answer::EXISTS;
         }
         let Some(idx) = lends.iter().position(|l| !l.live) else {
             crate::kernel::sys::resource_ledger::deny(POOL_LENDS);
-            return errno::ENOSPC;
+            return answer::NO_SPACE;
         };
         let generation = lends[idx].generation.wrapping_add(1) & GEN_MASK;
         lends[idx] = Lend {
@@ -257,11 +257,11 @@ pub fn close(h: i32) -> i32 {
     let caller = crate::kernel::exec::scheduler::current_module_id();
     with(|lends, _| {
         let Some(idx) = index_of(lends, h) else {
-            return errno::EBADF;
+            return answer::BAD_HANDLE;
         };
         let l = &mut lends[idx];
         if l.lender != caller || l.closing {
-            return errno::EBADF;
+            return answer::BAD_HANDLE;
         }
         if l.borrows == 0 {
             l.free();
@@ -277,7 +277,7 @@ pub fn close(h: i32) -> i32 {
 /// `[addr u64][len u32][dir u8]` out.
 pub fn resolve(arg: &mut [u8]) -> i32 {
     let Some(arg) = arg.get_mut(..RESOLVE_ARG_LEN) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let inner = i32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]);
     let cookie = u32::from_le_bytes([arg[4], arg[5], arg[6], arg[7]]);
@@ -290,7 +290,7 @@ pub fn resolve(arg: &mut [u8]) -> i32 {
         Some((l.addr, l.len, l.dir))
     });
     let Some((addr, len, d)) = found else {
-        return errno::ENOENT;
+        return answer::NOT_FOUND;
     };
     arg[0..8].copy_from_slice(&(addr as u64).to_le_bytes());
     arg[8..12].copy_from_slice(&(len as u32).to_le_bytes());
@@ -322,7 +322,7 @@ pub fn resolve_kernel(inner: i32, cookie: u32, lender: ModuleId) -> Option<(usiz
 /// `RETURN`, by the borrower: one borrow of `[inner i32][cookie u32]` back.
 pub fn give_back(arg: &[u8]) -> i32 {
     let Some(arg) = arg.get(..RETURN_ARG_LEN) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let inner = i32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]);
     let cookie = u32::from_le_bytes([arg[4], arg[5], arg[6], arg[7]]);
@@ -332,10 +332,10 @@ pub fn give_back(arg: &[u8]) -> i32 {
             .iter_mut()
             .find(|l| l.live && l.borrower == caller && l.inner == inner && l.cookie == cookie)
         else {
-            return errno::ENOENT;
+            return answer::NOT_FOUND;
         };
         if l.borrows == 0 {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         l.borrows -= 1;
         if l.borrows == 0 && l.closing {

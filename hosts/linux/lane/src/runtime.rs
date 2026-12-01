@@ -1,10 +1,17 @@
-//! The runtime's end of a lane: start the provider, check what it says it
-//! is, hand it its rings, and move records and calls across.
+//! The runtime's end of a lane: ask the spawner for the provider, check
+//! what it says it is, hand it its rings, and move records and calls
+//! across.
+//!
+//! The runtime never starts a provider itself: it names the provider's
+//! record by reference and hands the spawner the provider's end of the
+//! lane ([`crate::spawner::Client::spawn`]); the spawner starts it from a
+//! record of its own, and ends it on the runtime's word, by the child id it
+//! issued.
 //!
 //! Nothing here blocks for long. Starting a provider waits for its `HELLO`,
 //! and then for its `READY`, each up to [`Spec::hello_timeout`]; a call
 //! waits for its answer only as long as the caller allows, then answers
-//! `EAGAIN` and is collected by the identical repeat — the key vault's
+//! `RETRY` and is collected by the identical repeat — the key vault's
 //! resumable rule.
 //!
 //! ## Calls
@@ -13,7 +20,7 @@
 //! opcode, the handle and the SHA-256 of its `arg`, its `data` span's length
 //! and, when the span moves in, the span's bytes. Each caller has at most
 //! one call in flight per contract: a different call from a caller whose
-//! call is still out answers `EBUSY` and starts nothing, as does a call
+//! call is still out answers `BUSY` and starts nothing, as does a call
 //! when [`CALLS_IN_FLIGHT`] calls are out. A call nobody repeats for
 //! [`fluxor_abi::contracts::key_vault::sign::JOB_IDLE_MS`] is abandoned; a
 //! caller that is gone ([`Lane::caller_gone`]) has its calls dropped and the
@@ -22,29 +29,28 @@
 //!
 //! ## Owners and dynamic lanes
 //!
-//! A provider that takes them ([`control::wants`]) is told each owner's host
-//! process as it starts and when it is gone ([`Lane::owner_fact`]), and is
-//! handed dynamic lanes, each a ring pair of its own, as the kernel attaches
-//! them ([`Lane::lane_add`]); their records cross like port records, never
-//! as calls.
+//! A provider that takes them ([`control::wants`]) is handed dynamic lanes,
+//! each a ring pair of its own, as the kernel attaches them
+//! ([`Lane::lane_add`]); their records cross like port records, never as
+//! calls. A provider that realises an owner a call admitted reports it
+//! realised or failed (`OWNER_EVENT`, [`Lane::take_owner_events`]).
 
-use std::ffi::OsString;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
-use std::process::Child;
+use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
-use fluxor_abi::errno;
+use fluxor_abi::answer;
 use fluxor_contracts::channel_table::Entry;
 
-use fluxor_abi::registry::gate::Dir;
+use fluxor_contracts::host_lane::call::Span;
 
-use crate::control::{self, dir, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerFact, Recv};
+use crate::control::{
+    self, dir, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, Recv,
+};
 use crate::frame::{self, moves_in, moves_out, CallHead, Caller};
-use crate::privilege::Privilege;
 use crate::ring::{Consumer, Producer, Push};
 use crate::served::{served, ServedContract};
-use crate::spawn::{self, Launch};
+use crate::spawn;
+use crate::spawner::{self, refused, RecordRef, SpawnError};
 
 /// Calls a lane holds out at once, across every caller.
 pub const CALLS_IN_FLIGHT: usize = 16;
@@ -57,15 +63,17 @@ pub const CALL_IDLE: Duration =
 const STOP_GRACE: Duration = Duration::from_millis(fluxor_contracts::host_lane::STOP_GRACE_MS);
 
 /// What a lane is started from.
+#[derive(Clone)]
 pub struct Spec {
-    /// The provider binary.
-    pub binary: PathBuf,
-    /// Its own parameter string.
-    pub args: String,
-    /// What the runtime tells it of its own ([`crate::provider::told`]).
+    /// The reference of the provider's record, as the spawner holds it:
+    /// everything that decides what runs (binary, pin, privileges,
+    /// arguments, environment, identity) is the spawner's.
+    pub record: RecordRef,
+    /// The module instance the provider stands behind, for statement.
+    pub instance: u16,
+    /// What the runtime tells it of its own ([`crate::provider::told`]):
+    /// words of [`spawner::RUNTIME_TOLD`] alone.
     pub told: String,
-    /// The whole environment it starts with.
-    pub env: Vec<(OsString, OsString)>,
     /// The port channels, index = port pair.
     pub ports: Vec<Entry>,
     /// Per port, the bytes each of its rings holds at least: what the graph
@@ -75,33 +83,26 @@ pub struct Spec {
     pub ring_bytes: Vec<usize>,
     /// The contracts the provider must serve.
     pub contracts: Vec<u16>,
-    /// The ABI surface digest the provider must have been built against.
-    pub digest: [u8; 32],
-    /// The SHA-256 of the provider binary the node image pins: any other
-    /// binary at the path is refused before it runs.
-    pub pin: [u8; 32],
-    /// How long the provider has to say `HELLO`, and again, once accepted,
-    /// to say `READY`.
+    /// How long the spawner has to start the provider, the provider to say
+    /// `HELLO`, and again, once accepted, to say `READY`.
     pub hello_timeout: Duration,
-    /// The capabilities the provider keeps.
-    pub privilege: Privilege,
     /// The most dynamic lanes this lane carries; 0 for none.
     pub lanes: usize,
-    /// The provider serves the run's terminal: it shares the runtime's
-    /// standard input and output and its session's foreground, and is
-    /// stopped by the runtime alone ([`crate::spawn::Launch::terminal`]).
-    pub terminal: bool,
 }
 
 /// Why a lane did not open.
 #[derive(Debug)]
 pub enum OpenError {
-    /// No provider binary at the path.
-    Absent(PathBuf),
-    /// The binary at the path is not the one the node image pins.
-    Unpinned(PathBuf),
-    /// The process could not be started.
-    Spawn(std::io::Error),
+    /// No spawner client is installed in this process.
+    NoSpawner,
+    /// No provider binary for the record, as the spawner says.
+    Absent(String),
+    /// The binary is not the one the node image pins, as the spawner says.
+    Unpinned(String),
+    /// The spawner refused otherwise ([`refused`]), or its session is over.
+    Spawn(SpawnError),
+    /// The control channel could not be made.
+    Channel(std::io::Error),
     /// A contract no lane can carry.
     Unserved(u16),
     /// The provider exited, said something other than `HELLO`, or said
@@ -121,20 +122,18 @@ pub enum OpenError {
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OpenError::Absent(p) => write!(f, "no provider binary at {}", p.display()),
-            OpenError::Unpinned(p) => write!(
-                f,
-                "the provider binary at {} is not the one the node image pins",
-                p.display()
-            ),
+            OpenError::NoSpawner => write!(f, "no spawner serves this process"),
+            OpenError::Absent(why) => write!(f, "{why}"),
+            OpenError::Unpinned(why) => write!(f, "{why}"),
             OpenError::Spawn(e) => write!(f, "the provider did not start: {e}"),
+            OpenError::Channel(e) => write!(f, "the lane's channel: {e}"),
             OpenError::Unserved(c) => write!(f, "contract {c:#06x} is not one a lane carries"),
             OpenError::Hello(why) => write!(f, "no HELLO from the provider: {why}"),
             OpenError::Refused(r) => write!(
                 f,
                 "the provider's HELLO does not match: {}",
                 match *r {
-                    control::refuse::DIGEST => "built against another ABI surface",
+                    control::refuse::DIGEST => "it speaks another lane protocol",
                     control::refuse::CONTRACTS => "it serves other contracts",
                     control::refuse::TABLE => "its channel table differs",
                     control::refuse::LANES => "it takes no dynamic lanes",
@@ -196,13 +195,15 @@ pub struct CallReq {
     pub contract: u16,
     pub opcode: u32,
     pub handle: i32,
+    /// The owner the kernel admitted for the call, `(slot, generation)`.
+    pub admitted: Option<(u16, u32)>,
 }
 
 /// What a call answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub rc: i32,
-    /// Bytes of the `data` span written back; with `rc` = `ERANGE`, the
+    /// Bytes of the `data` span written back; with `rc` = `SHORT_BUFFER`, the
     /// length the answer needs when the span was short (what fitted is
     /// written).
     pub data_len: usize,
@@ -215,9 +216,19 @@ struct RtLane {
     up: Consumer,
 }
 
+/// A provider the spawner started for a lane: its child id and the host's
+/// process id, stated.
+#[derive(Clone, Copy, Debug)]
+struct Started {
+    child: u32,
+    process: u32,
+}
+
 /// An open lane.
 pub struct Lane {
-    child: Option<Child>,
+    /// The spawner session that started the provider.
+    client: &'static spawner::Client,
+    child: Option<Started>,
     ctl: Control,
     table: Vec<LaneEntry>,
     ports: usize,
@@ -241,6 +252,8 @@ pub struct Lane {
     settle: bool,
     /// The run's status, as the provider said it.
     exit: Option<i32>,
+    /// Owner events the provider sent, oldest first, not yet taken.
+    owner_events: Vec<OwnerEvent>,
 }
 
 /// The table a spec states: its ports both ways, then each contract's call
@@ -293,38 +306,43 @@ pub fn first_record(e: &Entry, taken: &[u8]) -> Option<usize> {
 }
 
 /// The SHA-256 of the provider binary at `path`: what a node image pins
-/// for it (`Spec::pin`).
+/// for it.
 pub fn binary_digest(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
     spawn::digest_of(&spawn::open_binary(path)?)
 }
 
 impl Lane {
-    /// Start the provider and open the lane, or say why not.
+    /// Have the spawner start the provider and open the lane, or say why
+    /// not.
     pub fn open(spec: Spec) -> Result<Lane, OpenError> {
+        Lane::open_via(spawner::installed().ok_or(OpenError::NoSpawner)?, spec)
+    }
+
+    /// [`Lane::open`] through the spawner session of `client` rather than
+    /// the process's installed one.
+    pub fn open_via(client: &'static spawner::Client, spec: Spec) -> Result<Lane, OpenError> {
         let table = table_of(&spec.ports, &spec.contracts)?;
-        if !spec.binary.is_file() {
-            return Err(OpenError::Absent(spec.binary));
-        }
-        let (ctl, theirs) = Control::pair().map_err(OpenError::Spawn)?;
-        let binary = spec.binary.clone();
-        let child = spawn::spawn(
-            Launch {
-                binary: spec.binary,
-                pin: spec.pin,
-                args: spec.args,
-                told: spec.told,
-                env: spec.env,
-                privilege: spec.privilege,
-                terminal: spec.terminal,
-            },
-            theirs,
-        )
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidData => OpenError::Unpinned(binary),
-            _ => OpenError::Spawn(e),
-        })?;
+        let (ctl, theirs) = Control::pair().map_err(OpenError::Channel)?;
+        let started = client
+            .spawn(
+                spec.record,
+                spec.instance,
+                &spec.told,
+                &theirs,
+                spec.hello_timeout,
+            )
+            .map_err(|e| match e {
+                SpawnError::Refused(refused::ABSENT, why) => OpenError::Absent(why),
+                SpawnError::Refused(refused::PIN, why) => OpenError::Unpinned(why),
+                e => OpenError::Spawn(e),
+            })?;
+        drop(theirs);
         let mut lane = Lane {
-            child: Some(child),
+            client,
+            child: Some(Started {
+                child: started.child,
+                process: started.process,
+            }),
             ctl,
             table,
             ports: spec.ports.len(),
@@ -344,6 +362,7 @@ impl Lane {
             down_ended: vec![false; spec.ports.len()],
             settle: false,
             exit: None,
+            owner_events: Vec::new(),
         };
         let mut at = spec.ports.len();
         for &c in &spec.contracts {
@@ -352,12 +371,7 @@ impl Lane {
                 at += 2;
             }
         }
-        lane.handshake(
-            &spec.digest,
-            &spec.contracts,
-            &spec.ring_bytes,
-            spec.hello_timeout,
-        )?;
+        lane.handshake(&spec.contracts, &spec.ring_bytes, spec.hello_timeout)?;
         lane.await_ready(spec.hello_timeout)?;
         Ok(lane)
     }
@@ -394,7 +408,6 @@ impl Lane {
 
     fn handshake(
         &mut self,
-        digest: &[u8; 32],
         contracts: &[u16],
         ring_bytes: &[usize],
         timeout: Duration,
@@ -419,7 +432,7 @@ impl Lane {
                 .send(&[control::REFUSE, control::refuse::PROTOCOL], &[]);
             return Err(OpenError::Refused(control::refuse::PROTOCOL));
         };
-        let reason = if hello.digest != *digest {
+        let reason = if hello.digest != crate::PROTOCOL_DIGEST {
             Some(control::refuse::DIGEST)
         } else if hello.contracts != contracts {
             Some(control::refuse::CONTRACTS)
@@ -488,14 +501,22 @@ impl Lane {
         self.incarnation
     }
 
-    /// Whether the provider takes owner facts.
-    pub fn takes_owners(&self) -> bool {
-        self.wants & wants::OWNERS != 0
+    /// The owner events the provider has sent since the last take, oldest
+    /// first: owners a call admitted, realised or failed.
+    pub fn take_owner_events(&mut self) -> Vec<OwnerEvent> {
+        self.poll_control();
+        std::mem::take(&mut self.owner_events)
     }
 
-    /// The provider's process id while it runs.
+    /// The host's process id of the provider while it runs, as the spawner
+    /// stated it: for statement and inspection, never to end it.
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
+        self.child.map(|c| c.process)
+    }
+
+    /// The spawner's id of the provider while it runs.
+    pub fn child(&self) -> Option<u32> {
+        self.child.map(|c| c.child)
     }
 
     /// Whether the lane has closed: the provider exited or broke the
@@ -553,6 +574,13 @@ impl Lane {
                     .get_or_insert(i32::from_le_bytes([p[1], p[2], p[3], p[4]]));
                 true
             }
+            Some(&control::OWNER_EVENT) => match OwnerEvent::parse(p) {
+                Some(ev) => {
+                    self.owner_events.push(ev);
+                    true
+                }
+                None => false,
+            },
             Some(&(control::END | control::SETTLE | control::EXIT | control::READY)) => false,
             _ => true,
         }
@@ -594,11 +622,11 @@ impl Lane {
     }
 
     /// End port `i`'s input: no more records follow those committed. Only
-    /// to a provider that takes ends; `EINVAL` otherwise, and for no such
+    /// to a provider that takes ends; `INVALID` otherwise, and for no such
     /// port.
     pub fn end_input(&mut self, i: usize) -> Result<(), i32> {
         if !self.takes_ends() || i >= self.ports {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         if self.closed || self.down_ended[i] {
             return Ok(());
@@ -606,7 +634,7 @@ impl Lane {
         self.down_ended[i] = true;
         self.ctl
             .send(&[control::END, i as u8, dir::DOWN], &[])
-            .map_err(|_| errno::EIO)
+            .map_err(|_| answer::IO_FAILED)
     }
 
     /// Ask the provider to stop without waiting for it: [`Lane::stop`]
@@ -620,10 +648,10 @@ impl Lane {
 
     fn close(&mut self) {
         self.closed = true;
-        // Every call out now answers EIO when its caller comes back for it.
+        // Every call out now answers IO_FAILED when its caller comes back for it.
         for p in &mut self.calls {
             if matches!(p.state, State::Sent) {
-                p.state = State::Answered(errno::EIO, Vec::new(), 0, Vec::new());
+                p.state = State::Answered(answer::IO_FAILED, Vec::new(), 0, Vec::new());
             }
         }
     }
@@ -714,7 +742,7 @@ impl Lane {
     /// Make or collect a call with no `data` span. `arg` is the op's record
     /// in, and holds the provider's answer on return when the call is
     /// answered. `wait` bounds how long this waits for an answer before
-    /// answering `EAGAIN`.
+    /// answering `RETRY`.
     pub fn call(&mut self, req: CallReq, arg: &mut [u8], wait: Duration) -> i32 {
         self.call_data(req, arg, &mut [], wait).rc
     }
@@ -722,8 +750,8 @@ impl Lane {
     /// Make or collect a call. `arg` as for [`Lane::call`]; `data` is the
     /// op's span, moving the way the op's registry rule says: its bytes
     /// cross when it moves in, and the answer's bytes are written over it
-    /// when it moves out. A span the op does not have is `EINVAL`; one
-    /// moving in that is longer than the lane carries is `E2BIG`; one
+    /// when it moves out. A span the op does not have is `INVALID`; one
+    /// moving in that is longer than the lane carries is `TOO_BIG`; one
     /// moving out is offered to the provider up to what the lane carries.
     pub fn call_data(
         &mut self,
@@ -734,19 +762,19 @@ impl Lane {
     ) -> Answer {
         let refuse = |rc| Answer { rc, data_len: 0 };
         let Some(&(sc, _)) = self.contracts.iter().find(|(s, _)| s.id == req.contract) else {
-            return refuse(errno::ENOSYS);
+            return refuse(answer::UNKNOWN_OP);
         };
         let Some((d, max)) = sc.span(req.opcode) else {
-            return refuse(errno::ENOSYS);
+            return refuse(answer::UNKNOWN_OP);
         };
         if arg.len() > sc.arg_max {
-            return refuse(errno::EINVAL);
+            return refuse(answer::INVALID);
         }
-        if matches!(d, Dir::None) && !data.is_empty() {
-            return refuse(errno::EINVAL);
+        if matches!(d, Span::None) && !data.is_empty() {
+            return refuse(answer::INVALID);
         }
         if moves_in(d) && data.len() > max {
-            return refuse(errno::E2BIG);
+            return refuse(answer::TOO_BIG);
         }
         let span_len = data.len().min(max);
         self.collect();
@@ -776,7 +804,7 @@ impl Lane {
             p.id
         } else {
             if self.closed {
-                return refuse(errno::EIO);
+                return refuse(answer::IO_FAILED);
             }
             let busy = self.calls.iter().any(|p| {
                 p.collectable()
@@ -785,7 +813,7 @@ impl Lane {
                     && p.key.contract == key.contract
             });
             if busy || self.calls.len() >= CALLS_IN_FLIGHT {
-                return refuse(errno::EBUSY);
+                return refuse(answer::BUSY);
             }
             let id = self.next_id();
             let head = CallHead {
@@ -794,6 +822,7 @@ impl Lane {
                 opcode: req.opcode,
                 handle: req.handle,
                 caller: req.caller,
+                admitted: req.admitted,
             };
             let mut rec = std::mem::take(&mut self.scratch);
             let bytes: &[u8] = if moves_in(d) { data } else { &[] };
@@ -803,8 +832,8 @@ impl Lane {
             self.scratch = rec;
             match sent {
                 Ok(()) => {}
-                Err(SendError::Full) => return refuse(errno::EBUSY),
-                Err(_) => return refuse(errno::EIO),
+                Err(SendError::Full) => return refuse(answer::BUSY),
+                Err(_) => return refuse(answer::IO_FAILED),
             }
             self.calls.push(Pending {
                 id,
@@ -819,20 +848,20 @@ impl Lane {
         };
         self.wait_for(id, wait);
         let Some(i) = self.calls.iter().position(|p| p.id == id) else {
-            return refuse(errno::EIO);
+            return refuse(answer::IO_FAILED);
         };
         if matches!(self.calls[i].state, State::Sent) {
-            return refuse(errno::EAGAIN);
+            return refuse(answer::RETRY);
         }
         let p = self.calls.swap_remove(i);
         let State::Answered(rc, out, data_len, back) = p.state else {
-            return refuse(errno::EIO);
+            return refuse(answer::IO_FAILED);
         };
         if out.len() > arg.len() || back.len() > span_len || (!moves_out(d) && !back.is_empty()) {
-            return refuse(errno::EIO);
+            return refuse(answer::IO_FAILED);
         }
-        if rc != errno::ERANGE && data_len > span_len {
-            return refuse(errno::EIO);
+        if rc != answer::SHORT_BUFFER && data_len > span_len {
+            return refuse(answer::IO_FAILED);
         }
         arg[..out.len()].copy_from_slice(&out);
         data[..back.len()].copy_from_slice(&back);
@@ -976,6 +1005,7 @@ impl Lane {
                         generation: p.key.generation,
                         ..Caller::default()
                     },
+                    admitted: None,
                 };
                 let mut rec = std::mem::take(&mut self.scratch);
                 head.encode(&[], 0, &[], &mut rec);
@@ -1028,41 +1058,17 @@ impl Lane {
         }
     }
 
-    /// Tell the provider an owner's host process: its facts, and `netlink`,
-    /// a `NETLINK_ROUTE` socket inside its network namespace, when there is
-    /// one. Nothing is sent to a provider that takes no owner facts.
-    pub fn owner_fact(&mut self, fact: OwnerFact, netlink: Option<&OwnedFd>) {
-        if self.closed || !self.takes_owners() {
-            return;
-        }
-        let fds: Vec<RawFd> = netlink.iter().map(|f| f.as_raw_fd()).collect();
-        if self.ctl.send(&fact.encode(), &fds).is_err() {
-            self.close();
-        }
-    }
-
-    /// Tell the provider an owner's process is gone.
-    pub fn owner_fact_gone(&mut self, slot: u16, generation: u32) {
-        if self.closed || !self.takes_owners() {
-            return;
-        }
-        let msg = control::slot_gen(control::OWNER_GONE, slot, generation);
-        if self.ctl.send(&msg, &[]).is_err() {
-            self.close();
-        }
-    }
-
     /// Tell the provider what an owner may claim through a port's records
-    /// or a dynamic lane's ([`Gate`]). `E2BIG` for grants one packet cannot
-    /// carry, `EIO` closed.
+    /// or a dynamic lane's ([`Gate`]). `TOO_BIG` for grants one packet cannot
+    /// carry, `IO_FAILED` closed.
     pub fn gate(&mut self, gate: &Gate) -> Result<(), i32> {
         if self.closed {
-            return Err(errno::EIO);
+            return Err(answer::IO_FAILED);
         }
-        let p = gate.encode().ok_or(errno::E2BIG)?;
+        let p = gate.encode().ok_or(answer::TOO_BIG)?;
         if self.ctl.send(&p, &[]).is_err() {
             self.close();
-            return Err(errno::EIO);
+            return Err(answer::IO_FAILED);
         }
         Ok(())
     }
@@ -1121,7 +1127,7 @@ impl Lane {
 
     /// Attach dynamic lane `key` for owner `(owner_slot, owner_generation)`:
     /// a ring pair of `max_record` each way, handed to the provider.
-    /// `ENOSPC` past capacity, `EEXIST` for a key attached, `EIO` closed.
+    /// `NO_SPACE` past capacity, `EXISTS` for a key attached, `IO_FAILED` closed.
     pub fn lane_add(
         &mut self,
         key: u8,
@@ -1130,16 +1136,16 @@ impl Lane {
         max_record: u32,
     ) -> Result<(), i32> {
         if self.closed {
-            return Err(errno::EIO);
+            return Err(answer::IO_FAILED);
         }
         if self.lanes.iter().any(|l| l.key == key) {
-            return Err(errno::EEXIST);
+            return Err(answer::EXISTS);
         }
         if self.lanes.len() >= self.lanes_cap || max_record == 0 {
-            return Err(errno::ENOSPC);
+            return Err(answer::NO_SPACE);
         }
-        let (down, dfd) = Producer::create(max_record).map_err(|_| errno::ENOMEM)?;
-        let (up, ufd) = Consumer::create(max_record).map_err(|_| errno::ENOMEM)?;
+        let (down, dfd) = Producer::create(max_record).map_err(|_| answer::NO_MEMORY)?;
+        let (up, ufd) = Consumer::create(max_record).map_err(|_| answer::NO_MEMORY)?;
         let msg = LaneMsg {
             op: control::lane::ADD,
             key,
@@ -1153,7 +1159,7 @@ impl Lane {
             .is_err()
         {
             self.close();
-            return Err(errno::EIO);
+            return Err(answer::IO_FAILED);
         }
         self.lanes.push(RtLane { key, down, up });
         Ok(())
@@ -1161,7 +1167,7 @@ impl Lane {
 
     fn lane_op(&mut self, op: u8, key: u8) -> Result<(), i32> {
         let Some(i) = self.lanes.iter().position(|l| l.key == key) else {
-            return Err(errno::ENOENT);
+            return Err(answer::NOT_FOUND);
         };
         if op == control::lane::DEL {
             self.lanes.swap_remove(i);
@@ -1182,12 +1188,12 @@ impl Lane {
         Ok(())
     }
 
-    /// Detach dynamic lane `key`. `ENOENT` for none.
+    /// Detach dynamic lane `key`. `NOT_FOUND` for none.
     pub fn lane_del(&mut self, key: u8) -> Result<(), i32> {
         self.lane_op(control::lane::DEL, key)
     }
 
-    /// Say lane `key`'s owner is draining. `ENOENT` for none.
+    /// Say lane `key`'s owner is draining. `NOT_FOUND` for none.
     pub fn lane_drain(&mut self, key: u8) -> Result<(), i32> {
         self.lane_op(control::lane::DRAIN, key)
     }
@@ -1280,28 +1286,136 @@ impl Lane {
         self.calls.len()
     }
 
-    /// Ask the provider to exit, give it [`STOP_GRACE`], then kill it.
+    /// Ask the provider to exit, give it [`STOP_GRACE`], then have the
+    /// spawner end it.
     pub fn stop(&mut self) {
         if !self.closed {
             let _ = self.ctl.send(&[control::STOP], &[]);
         }
         self.close();
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + STOP_GRACE;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        self.ctl.wait(Duration::from_millis(10));
-                        let mut buf = [0u8; 64];
-                        let _ = self.ctl.try_recv(&mut buf);
-                    }
-                    _ => break,
-                }
+        let Some(started) = self.child.take() else {
+            return;
+        };
+        let client = self.client;
+        let deadline = Instant::now() + STOP_GRACE;
+        loop {
+            // What the provider still says is read and dropped, so nothing
+            // it sends as it finishes holds it up.
+            let mut buf = [0u8; 64];
+            while let Ok(Recv::Packet(..)) = self.ctl.try_recv(&mut buf) {}
+            let now = Instant::now();
+            if client
+                .wait_exit(
+                    started.child,
+                    (deadline.saturating_duration_since(now)).min(Duration::from_millis(10)),
+                )
+                .is_some()
+            {
+                client.forget(started.child);
+                return;
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if Instant::now() >= deadline {
+                break;
+            }
         }
+        client.signal(started.child, spawner::signal::KILL);
+        let _ = client.wait_exit(started.child, KILL_WAIT);
+        client.forget(started.child);
+    }
+}
+
+/// How long a provider the spawner was told to kill is waited for.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Starting a lane's provider again after it ended without being asked
+/// to: the spawner starts the same record afresh — the same image's
+/// record, so the same binary, privileges and policy — and the lane is
+/// opened anew. Starts back off ([`Restart::FIRST`] doubling to
+/// [`Restart::MAX`]), so a provider that cannot start never spins its
+/// runtime, and start over once a lane has run [`Restart::HEALTHY`]. The
+/// opening (the spawn, `HELLO` and `READY`) runs on a thread of its own,
+/// so whoever polls is never held up by a provider that is slow to start.
+pub struct Restart {
+    spec: Spec,
+    backoff: Duration,
+    not_before: Option<Instant>,
+    opening: Option<std::thread::JoinHandle<Result<Lane, OpenError>>>,
+    up_since: Option<Instant>,
+    /// Starts made.
+    pub count: u32,
+}
+
+impl Restart {
+    /// The first wait before a start again.
+    pub const FIRST: Duration = Duration::from_millis(100);
+    /// The longest wait between starts.
+    pub const MAX: Duration = Duration::from_secs(10);
+    /// How long a lane runs before its backoff starts over.
+    pub const HEALTHY: Duration = Duration::from_secs(30);
+
+    /// Starts again of the lane `spec` opened, which runs from `now`.
+    pub fn new(spec: Spec, now: Instant) -> Restart {
+        Restart {
+            spec,
+            backoff: Self::FIRST,
+            not_before: None,
+            opening: None,
+            up_since: Some(now),
+            count: 0,
+        }
+    }
+
+    /// The lane has closed at `now`: start it again once the backoff has
+    /// passed. A lane that ran [`Restart::HEALTHY`] waits the first backoff.
+    pub fn arm(&mut self, now: Instant) {
+        if self
+            .up_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= Self::HEALTHY)
+        {
+            self.backoff = Self::FIRST;
+        }
+        self.up_since = None;
+        self.not_before = Some(now + self.backoff);
+        self.backoff = (self.backoff * 2).min(Self::MAX);
+    }
+
+    /// Whether a start is due or under way.
+    pub fn pending(&self) -> bool {
+        self.not_before.is_some() || self.opening.is_some()
+    }
+
+    /// Make the start that is due at `now`, without waiting for it: `None`
+    /// while none is due or the one under way has not finished; then the
+    /// lane opened (running from `now`), or why not (the next start
+    /// armed).
+    pub fn poll(&mut self, now: Instant) -> Option<Result<Lane, OpenError>> {
+        if let Some(t) = &self.opening {
+            if !t.is_finished() {
+                return None;
+            }
+            let t = self.opening.take().unwrap_or_else(|| unreachable!());
+            let r = t
+                .join()
+                .unwrap_or(Err(OpenError::Ready("the opening thread panicked")));
+            match &r {
+                Ok(_) => self.up_since = Some(now),
+                Err(_) => self.arm(now),
+            }
+            return Some(r);
+        }
+        if self.not_before.is_some_and(|t| now >= t) {
+            self.not_before = None;
+            self.count += 1;
+            let spec = self.spec.clone();
+            match std::thread::Builder::new()
+                .name("lane-restart".into())
+                .spawn(move || Lane::open(spec))
+            {
+                Ok(t) => self.opening = Some(t),
+                Err(_) => self.arm(now),
+            }
+        }
+        None
     }
 }
 

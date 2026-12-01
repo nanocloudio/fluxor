@@ -43,10 +43,6 @@ pub struct ModuleInfo {
     pub in_place_writer: bool,
     /// Module exports module_drain for live reconfigure (header flags bit 3).
     /// Used by `fluxor inspect` for transition-plan display.
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
     pub drain_capable: bool,
     /// Raw param schema bytes (if module uses define_params! macro)
     pub schema: Option<Vec<u8>>,
@@ -537,11 +533,6 @@ pub struct PackResult {
 #[derive(Debug, Default)]
 struct ElfSection {
     name: String,
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
-    sh_type: u32,
     /// `sh_flags` (`SHF_ALLOC` = 0x2: the section occupies the image).
     flags: u64,
     addr: usize,
@@ -554,17 +545,8 @@ struct ElfSection {
 struct ElfSymbol {
     name: String,
     value: u32,
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
-    size: u32,
     bind: u8,
     sym_type: u8,
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
     section_idx: u16,
 }
 
@@ -701,7 +683,6 @@ fn parse_elf(data: &[u8]) -> Result<(Vec<ElfSection>, Vec<ElfSymbol>)> {
 
         sections.push(ElfSection {
             name,
-            sh_type,
             flags: sh_flags,
             addr: sh_addr,
             data: section_data,
@@ -722,22 +703,20 @@ fn parse_elf(data: &[u8]) -> Result<(Vec<ElfSection>, Vec<ElfSymbol>)> {
                 break;
             }
 
-            let (st_name, st_value, st_size, st_info, st_shndx) = if elf64 {
+            let (st_name, st_value, st_info, st_shndx) = if elf64 {
                 // ELF64: name(4), info(1), other(1), shndx(2), value(8), size(8)
                 let name = u32::from_le_bytes(symtab[i..i + 4].try_into().unwrap()) as usize;
                 let info = symtab[i + 4];
                 let shndx = u16::from_le_bytes([symtab[i + 6], symtab[i + 7]]);
                 let value = u64::from_le_bytes(symtab[i + 8..i + 16].try_into().unwrap()) as u32;
-                let size = u64::from_le_bytes(symtab[i + 16..i + 24].try_into().unwrap()) as u32;
-                (name, value, size, info, shndx)
+                (name, value, info, shndx)
             } else {
                 // ELF32: name(4), value(4), size(4), info(1), other(1), shndx(2)
                 let name = u32::from_le_bytes(symtab[i..i + 4].try_into().unwrap()) as usize;
                 let value = u32::from_le_bytes(symtab[i + 4..i + 8].try_into().unwrap());
-                let size = u32::from_le_bytes(symtab[i + 8..i + 12].try_into().unwrap());
                 let info = symtab[i + 12];
                 let shndx = u16::from_le_bytes([symtab[i + 14], symtab[i + 15]]);
-                (name, value, size, info, shndx)
+                (name, value, info, shndx)
             };
 
             // Get symbol name
@@ -749,7 +728,6 @@ fn parse_elf(data: &[u8]) -> Result<(Vec<ElfSection>, Vec<ElfSymbol>)> {
                 symbols.push(ElfSymbol {
                     name,
                     value: st_value,
-                    size: st_size,
                     bind: st_info >> 4,
                     sym_type: st_info & 0xf,
                     section_idx: st_shndx,
@@ -1877,7 +1855,7 @@ mod tests {
         use super::check_record_bounds;
         let toml = r#"
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 [[ports]]
 name = "net_in"
@@ -1917,7 +1895,7 @@ max_record = { default = 1603, aarch64 = 8195 }
     fn a_netproto_port_without_its_bound_is_refused() {
         let toml = r#"
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 [[ports]]
 name = "net_in"

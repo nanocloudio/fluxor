@@ -3,7 +3,7 @@
 //!
 //! This is the object-surface sibling of [`super::fs`]. Where the FS
 //! provider fronts whole-file streaming `GET`s and intentionally has
-//! no seek (`FS_SEEK` → `ENOSYS`), the object provider adds the
+//! no seek (`FS_SEEK` → `UNKNOWN_OP`), the object provider adds the
 //! bounded-range reads a wasm host needs to demand-page immutable
 //! assets instead of fetching whole files.
 //!
@@ -37,7 +37,7 @@
 //! fence stays `Volatile`, matching the browser quota model (origin
 //! storage may be evicted).
 //!
-//! `LIST` answers `ENOSYS`: reads fall through to `fetch()` against the
+//! `LIST` answers `UNKNOWN_OP`: reads fall through to `fetch()` against the
 //! page origin, which cannot be enumerated, and a listing of the written
 //! layer alone would omit objects `GET` serves.
 //!
@@ -47,27 +47,28 @@
 //! thin async transport wrapper. `host_object_recv` uses the same
 //! four-state return shape as `host_fetch_recv`:
 //!
-//!   shim n  > 0  → bytes delivered
-//!   shim n == 0  → pending; retry (EAGAIN)
-//!   shim n == -1 → stream complete (EOF)
-//!   shim n  < -1 → error
+//!   shim n  > 0      → bytes delivered
+//!   shim n == RETRY → pending; retry
+//!   shim n == 0      → stream complete (EOF)
+//!   shim other n < 0 → error
 //!
 //! The `host_object_head` / `host_object_range_open` shims MUST be
 //! idempotent per `(key)` / `(key, offset, length)` so a provider call
-//! that returns `EAGAIN` and is retried re-finds the same in-flight
+//! that returns `RETRY` and is retried re-finds the same in-flight
 //! request rather than issuing a duplicate fetch.
 
 use crate::abi::contracts::storage::handle as dev_obj_handle;
 use crate::abi::contracts::storage::object as dev_obj;
 use crate::abi::contracts::storage::object::precondition as obj_precondition;
 use crate::abi::fence as dev_fence;
+use crate::abi::wire::le;
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 pub(super) const MAX_OPEN_OBJECTS: usize = 16;
 /// Longest object key: the contract's one bound, so a key `PUT` writes is
 /// one `storage.namespace` can list. A slot keeps a bounded copy of its key
-/// to re-issue a ranged GET across `EAGAIN` retries without the caller's
+/// to re-issue a ranged GET across `RETRY` retries without the caller's
 /// buffer staying live.
 const MAX_KEY_LEN: usize = dev_obj_handle::STORAGE_KEY_MAX;
 
@@ -106,12 +107,12 @@ extern "C" {
     /// Issue an HTTP `HEAD` for `key_ptr[..key_len]`. Returns a
     /// non-negative handle whose first `host_object_recv` yields the
     /// 16-byte `[size:u64 LE][mtime:u64 LE]` metadata record, or a
-    /// negative errno. Idempotent per key.
+    /// negative answer. Idempotent per key.
     fn host_object_head(key_ptr: *const u8, key_len: usize) -> i32;
 
     /// Issue a ranged `GET` (`Range: bytes=offset-…`) for
     /// `key_ptr[..key_len]`. Returns a non-negative stream handle for
-    /// `host_object_recv`, or a negative errno. Idempotent per
+    /// `host_object_recv`, or a negative answer. Idempotent per
     /// `(key, offset, length)`.
     fn host_object_range_open(key_ptr: *const u8, key_len: usize, offset: u64, length: u64) -> i32;
 
@@ -125,7 +126,7 @@ extern "C" {
     /// Write `body_ptr[..body_len]` to the persistent (OPFS) layer under
     /// `key_ptr[..key_len]`. Returns `0` once the write is *accepted*
     /// (staged in the host's in-memory store and queued for OPFS
-    /// persistence), or a negative errno. The acceptance is synchronous —
+    /// persistence), or a negative answer. The acceptance is synchronous —
     /// a subsequent `host_object_head`/`host_object_range_open` for the
     /// same key reads the staged bytes immediately — but OPFS durability
     /// is best-effort (background commit), so the contract fence is
@@ -138,7 +139,7 @@ extern "C" {
     ) -> i32;
 
     /// Remove `key_ptr[..key_len]` from the persistent (OPFS/IDB) write
-    /// layer. Returns `0` when the key is gone, `-2 ENOENT` when this
+    /// layer. Returns `0` when the key is gone, `NOT_FOUND` when this
     /// layer never held it — a key served only by the read layer
     /// (shipped content behind `fetch`) is not this provider's to
     /// delete. Acceptance is synchronous; the backing removal is
@@ -168,11 +169,11 @@ fn wasm_object_dispatch(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
         if opcode == dev_fence::QUERY_OP {
             let objs = &*core::ptr::addr_of!(OBJECTS);
             if !objs.get(handle as usize).is_some_and(|s| s.in_use) {
-                return errno::ENOSYS;
+                return answer::UNKNOWN_OP;
             }
             return match dev_fence::Fence::Volatile.encode(arg) {
                 Some(n) => n as i32,
-                None => errno::EINVAL,
+                None => answer::INVALID,
             };
         }
         match opcode {
@@ -186,29 +187,21 @@ fn wasm_object_dispatch(handle: i32, opcode: u32, arg: &mut [u8], mut data: User
             // condition, no kept field, no streamed put, no grants.
             dev_obj::CAPS => crate::abi::kernel_abi::caps_word::answer(arg, dev_obj::caps::WRITE),
             // See the module docs: the origin cannot be enumerated.
-            dev_obj::LIST => errno::ENOSYS,
-            _ => errno::ENOSYS,
+            dev_obj::LIST => answer::UNKNOWN_OP,
+            _ => answer::UNKNOWN_OP,
         }
     }
 }
 
-/// Read a little-endian `u64` from `b[off..off+8]`; the caller has checked
-/// the length.
-fn read_u64(b: &[u8], off: usize) -> u64 {
-    let mut v = [0u8; 8];
-    v.copy_from_slice(&b[off..off + 8]);
-    u64::from_le_bytes(v)
-}
-
-/// Allocate a slot bound to `key`, returning its index or errno.
+/// Allocate a slot bound to `key`, returning its index or answer.
 unsafe fn alloc_slot(key: &[u8]) -> i32 {
     if key.is_empty() || key.len() > MAX_KEY_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let objs = &mut *core::ptr::addr_of_mut!(OBJECTS);
     let slot_idx = match objs.iter().position(|s| !s.in_use) {
         Some(i) => i,
-        None => return errno::ENOMEM,
+        None => return answer::NO_MEMORY,
     };
     let slot = &mut objs[slot_idx];
     slot.key[..key.len()].copy_from_slice(key);
@@ -228,32 +221,32 @@ unsafe fn alloc_slot(key: &[u8]) -> i32 {
 /// trailer on success. `content_type` is parsed for layout but not kept
 /// (no etag store). A precondition other than `ANY`, or any field for the
 /// store to keep, asks for a guarantee this layer cannot make, so it is
-/// REFUSED with `ENOSYS` rather than silently downgraded — the contract
+/// REFUSED with `UNKNOWN_OP` rather than silently downgraded — the contract
 /// requires that, because downgrading a conditional write to an
 /// unconditional one turns a refusal into a lost update, and a retained
 /// write to a deletable one.
 unsafe fn obj_put(arg: &mut [u8], body: &[u8]) -> i32 {
     let Some(req) = dev_obj::put::parse(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     if req.key.is_empty() || req.key.len() > MAX_KEY_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if req.precondition != obj_precondition::ANY || !req.kept.is_none() {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     // A key that is not UTF-8 is not one a listing can name.
     if core::str::from_utf8(req.key).is_err() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let rc = host_object_put(req.key.as_ptr(), req.key.len(), body.as_ptr(), body.len());
     if rc < 0 {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     }
     // PUT acceptance carries the strongest fence the commit achieved;
     // the browser write layer is best-effort, so that is Volatile.
     let _ = dev_fence::trailer::put(arg, &dev_fence::Fence::Volatile);
-    errno::OK
+    answer::OK
 }
 
 /// `GET` — `arg` is the `[key_len:u16][key]` record; reserve a handle bound
@@ -261,26 +254,26 @@ unsafe fn obj_put(arg: &mut [u8], body: &[u8]) -> i32 {
 unsafe fn obj_get(arg: &[u8]) -> i32 {
     match dev_obj::key::parse(arg) {
         Some(key) => alloc_slot(key),
-        None => errno::EINVAL,
+        None => answer::INVALID,
     }
 }
 
 /// `RANGE_GET` — `arg` is `[offset:u64 LE]`, `out` the caller's `data`.
 /// Reads up to `out.len()` bytes from `offset` into `out`, returning the
-/// byte count (possibly less near the tail), `EAGAIN` while the fetch is
-/// pending, or negative errno.
+/// byte count (possibly less near the tail), `RETRY` while the fetch is
+/// pending, or negative answer.
 unsafe fn obj_range_get(handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
     let Some(offset) = dev_obj::range_get::parse(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let slot_idx = handle as usize;
     let objs = &mut *core::ptr::addr_of_mut!(OBJECTS);
     if slot_idx >= MAX_OPEN_OBJECTS || !objs[slot_idx].in_use {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let length = out.len() as u64;
     if length == 0 {
-        return errno::OK; // empty window — nothing to read.
+        return answer::OK; // empty window — nothing to read.
     }
 
     let slot = &mut objs[slot_idx];
@@ -300,7 +293,7 @@ unsafe fn obj_range_get(handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
         }
         let h = host_object_range_open(slot.key.as_ptr(), slot.key_len, offset, length);
         if h < 0 {
-            return errno::ENODEV;
+            return answer::NO_DEVICE;
         }
         slot.host_handle = h;
         slot.open_offset = offset;
@@ -313,17 +306,17 @@ unsafe fn obj_range_get(handle: i32, arg: &[u8], out: &mut [u8]) -> i32 {
         // stream. `range::Cursor` mirrors this accounting in tests.
         slot.open_offset = offset + n as u64;
         n
+    } else if n == answer::RETRY {
+        answer::RETRY
     } else if n == 0 {
-        errno::EAGAIN
-    } else if n == -1 {
         // Window exhausted at the object tail.
         host_object_close(slot.host_handle);
         slot.host_handle = -1;
-        errno::OK
+        answer::OK
     } else {
         host_object_close(slot.host_handle);
         slot.host_handle = -1;
-        errno::ERROR
+        answer::FAILED
     }
 }
 
@@ -338,36 +331,36 @@ unsafe fn obj_head(arg: &mut [u8]) -> i32 {
             key[..k.len()].copy_from_slice(k);
             k.len()
         }
-        _ => return errno::EINVAL,
+        _ => return answer::INVALID,
     };
 
-    // Idempotent per key: a retry after EAGAIN re-finds the same
+    // Idempotent per key: a retry after RETRY re-finds the same
     // in-flight HEAD on the host side.
     let h = host_object_head(key.as_ptr(), key_len);
     if h < 0 {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     }
     let mut meta = [0u8; 16];
     let got = host_object_recv(h, meta.as_mut_ptr(), meta.len());
-    if got == 0 {
-        return errno::EAGAIN; // metadata not ready — keep host cache, retry.
+    if got == answer::RETRY {
+        return answer::RETRY; // metadata not ready — keep host cache, retry.
     }
     if got < 0 || (got as usize) < 16 {
         host_object_close(h);
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     }
     host_object_close(h);
 
-    let size = read_u64(&meta, 0);
-    let mtime = read_u64(&meta, 8);
+    let size = le::read_u64(&meta, 0);
+    let mtime = le::read_u64(&meta, 8);
 
     let Some(out) = dev_obj::head::answer_area(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let written =
         match dev_obj::range::encode_head(out, size, mtime, &[], &[], dev_obj::Kept::none()) {
             Some(n) => n,
-            None => return errno::ENOMEM,
+            None => return answer::NO_MEMORY,
         };
     let _ = dev_fence::trailer::put(arg, &dev_fence::Fence::Volatile);
     written as i32
@@ -378,18 +371,18 @@ unsafe fn obj_head(arg: &mut [u8]) -> i32 {
 ///
 /// Preconditions are REFUSED rather than ignored. This layer keys bytes
 /// and holds no etag to compare, and the contract is explicit that a
-/// provider which cannot offer a condition must refuse it with `ENOSYS`
+/// provider which cannot offer a condition must refuse it with `UNKNOWN_OP`
 /// — silently downgrading a conditional delete to an unconditional one
 /// turns a refusal into a lost update.
 unsafe fn obj_delete(arg: &mut [u8]) -> i32 {
     let Some(req) = dev_obj::delete::parse_request(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     if req.key.is_empty() || req.key.len() > MAX_KEY_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if req.precondition != dev_obj::precondition::ANY {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     let rc = host_object_delete(req.key.as_ptr(), req.key.len());
     if rc < 0 {
@@ -406,7 +399,7 @@ unsafe fn obj_close(handle: i32) -> i32 {
     let slot_idx = handle as usize;
     let objs = &mut *core::ptr::addr_of_mut!(OBJECTS);
     if slot_idx >= MAX_OPEN_OBJECTS || !objs[slot_idx].in_use {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let slot = &mut objs[slot_idx];
     if slot.host_handle >= 0 {
@@ -417,5 +410,5 @@ unsafe fn obj_close(handle: i32) -> i32 {
     slot.open_offset = 0;
     slot.open_end = 0;
     slot.in_use = false;
-    errno::OK
+    answer::OK
 }

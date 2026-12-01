@@ -121,9 +121,9 @@ pub unsafe fn net_read_frame_sized(
 }
 
 /// Fill buffer with cryptographically secure random bytes.
-/// Returns 0 on success, `EAGAIN` while the kernel's pool is still being
+/// Returns 0 on success, `RETRY` while the kernel's pool is still being
 /// seeded (nothing is written; ask again on a later step), another negative
-/// errno when the entropy source failed.
+/// answer when the entropy source failed.
 #[inline(always)]
 pub unsafe fn dev_csprng_fill(sys: &SyscallTable, buf: *mut u8, len: usize) -> i32 {
     (sys.provider_call)(
@@ -136,34 +136,25 @@ pub unsafe fn dev_csprng_fill(sys: &SyscallTable, buf: *mut u8, len: usize) -> i
     )
 }
 
-/// Build + emit a `MSG_TRACE_CTX` frame (`stream_trace`) carrying a
-/// connection's W3C trace context downstream (the transport after
-/// MSG_ACCEPTED, or a forwarding stage with its own span id), for a
-/// connection granted `net_proto::flag::TRACE`. Payload:
-/// `[conn_id][trace_id 16][parent_span_id 8][trace_flags 1]`. `flags` is the
-/// W3C trace-flags byte (low bit = `sampled`). Returns true if the frame was
-/// written.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat trace-context args (conn id, trace/span ids, flags) plus the caller's scratch buffer — a struct would just move the list"
-)]
+/// Emit a `MSG_TRACE_CTX` frame (`stream_trace`) carrying a connection's
+/// W3C trace context downstream (the transport after MSG_ACCEPTED, or a
+/// forwarding stage with its own span id), for a connection granted
+/// `net_proto::flag::TRACE`. `ctx` is the payload `stream_trace::ctx`
+/// builds: `[conn_id][trace_id 16][parent_span_id 8][trace_flags 1]`.
+/// Returns true if the frame was written.
 pub unsafe fn dev_net_send_trace_ctx(
     sys: &SyscallTable,
     chan: i32,
-    conn_id: u16,
-    trace_id: &[u8; 16],
-    span_id: &[u8; 8],
-    flags: u8,
+    ctx: &[u8; abi::contracts::net::stream_trace::CTX_LEN],
     scratch: *mut u8,
     scratch_max: usize,
 ) -> bool {
-    use abi::contracts::net::stream_trace::{ctx, CTX_LEN, MSG_TRACE_CTX};
-    let payload = ctx(conn_id, trace_id, span_id, flags);
+    use abi::contracts::net::stream_trace::{CTX_LEN, MSG_TRACE_CTX};
     net_write_frame(
         sys,
         chan,
         MSG_TRACE_CTX,
-        payload.as_ptr(),
+        ctx.as_ptr(),
         CTX_LEN,
         scratch,
         scratch_max,
@@ -206,109 +197,78 @@ pub const DG_AF_INET: u8 = abi::contracts::net::datagram::AF_INET;
 pub const DG_AF_INET6: u8 = abi::contracts::net::datagram::AF_INET6;
 pub const DG_AF_NAME: u8 = abi::contracts::net::datagram::AF_NAME;
 
-/// Build and emit a `CMD_DG_SEND_TO` frame for an IPv4 destination.
-/// Layout:
-///   `[0x21][len:2 LE][ep_id:1][af:1=4][dst_addr:4 BE][dst_port:2 LE][data...]`
-///
-/// `dst_ip` is a u32 whose high byte is the first IP octet (i.e.
-/// `192.168.1.1` is stored as `0xC0A80101` so `to_be_bytes()` writes
-/// the wire-order octets). Port is little-endian per contract.
+/// Where one datagram goes: an address the surface carries and the
+/// destination port (little-endian on the wire, per contract).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DgPeer<'a> {
+    /// IPv4; `ip`'s high byte is the first octet (`192.168.1.1` is
+    /// `0xC0A80101`).
+    V4 { ip: u32, port: u16 },
+    /// IPv6, network order.
+    V6 { addr: &'a [u8; 16], port: u16 },
+    /// A name the provider resolves. A name it does not yet hold starts a
+    /// lookup and drops the datagram, so callers retransmit as on loss.
+    Name { name: &'a [u8], port: u16 },
+}
+
+/// Build and emit one `CMD_DG_SEND_TO` frame to `to`:
+///   IPv4: `[0x21][len:2 LE][ep_id:1][af:1=4][dst_addr:4 BE][dst_port:2 LE][data...]`
+///   IPv6: `[ep_id][af = 6][addr 16][port u16 LE][data]`
+///   name: `[ep_id][af = 1][len][name…][port: u16 LE][data…]`
 ///
 /// Returns total bytes handed to `channel_write` (NET_FRAME_HDR +
 /// payload_len). Returns `0` on validation failure (chan < 0, ep_id == 0xFF,
-/// scratch too small for `DG_V4_PREFIX + data_len + NET_FRAME_HDR`) **or when
-/// the channel rejected the write (backpressure)** — the datagram frame is
-/// atomic, so a short write is a drop. Callers MUST treat 0 as "not sent" and
-/// retain the payload.
+/// a name the surface does not carry, scratch too small for the frame) **or
+/// when the channel rejected the write (backpressure)** — the datagram frame
+/// is atomic, so a short write is a drop. Callers MUST treat 0 as "not sent"
+/// and retain the payload.
 ///
 /// See `crates/fluxor-abi/src/contracts/net/datagram.rs` for the wire spec.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "datagram send wire-shape: signature mirrors the on-wire datagram envelope fields"
-)]
-pub unsafe fn dev_dg_send_to_v4(
+pub unsafe fn dev_dg_send_to(
     sys: &SyscallTable,
     chan: i32,
     ep_id: u8,
-    dst_ip: u32,
-    dst_port: u16,
-    data: *const u8,
-    data_len: usize,
+    to: DgPeer<'_>,
+    data: &[u8],
     scratch: *mut u8,
     scratch_max: usize,
 ) -> usize {
-    let mut head = [0u8; 1 + 1 + 4 + 2];
+    const NAME_MAX: usize = abi::contracts::net::net_proto::MAX_NAME_LEN;
+    let mut head = [0u8; 1 + 1 + 1 + NAME_MAX + 2];
     head[0] = ep_id;
-    head[1] = DG_AF_INET;
-    head[2..6].copy_from_slice(&dst_ip.to_be_bytes());
-    head[6..8].copy_from_slice(&dst_port.to_le_bytes());
-    dg_send_to(sys, chan, &head, data, data_len, scratch, scratch_max)
-}
-
-/// Send one datagram to a NAMED destination on the datagram surface:
-/// `[ep_id][af = 1][len][name…][port: u16 LE][data…]`. The provider
-/// resolves the name; a name it does not yet hold starts a lookup and drops
-/// this datagram, so callers retransmit as on loss. Returns the frame length
-/// written, or `0` when the name is not one the surface carries, the scratch
-/// is too small, or the channel refused.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "an addressed datagram send is destination plus payload plus scratch"
-)]
-pub unsafe fn dev_dg_send_to_name(
-    sys: &SyscallTable,
-    chan: i32,
-    ep_id: u8,
-    name: &[u8],
-    dst_port: u16,
-    data: *const u8,
-    data_len: usize,
-    scratch: *mut u8,
-    scratch_max: usize,
-) -> usize {
-    if name.is_empty() || name.len() > abi::contracts::net::net_proto::MAX_NAME_LEN {
-        return 0;
-    }
-    let mut head = [0u8; 1 + 1 + 1 + abi::contracts::net::net_proto::MAX_NAME_LEN + 2];
-    head[0] = ep_id;
-    head[1] = DG_AF_NAME;
-    head[2] = name.len() as u8;
-    head[3..3 + name.len()].copy_from_slice(name);
-    head[3 + name.len()..5 + name.len()].copy_from_slice(&dst_port.to_le_bytes());
+    let len = match to {
+        DgPeer::V4 { ip, port } => {
+            head[1] = DG_AF_INET;
+            head[2..6].copy_from_slice(&ip.to_be_bytes());
+            head[6..8].copy_from_slice(&port.to_le_bytes());
+            8
+        }
+        DgPeer::V6 { addr, port } => {
+            head[1] = DG_AF_INET6;
+            head[2..18].copy_from_slice(addr);
+            head[18..20].copy_from_slice(&port.to_le_bytes());
+            20
+        }
+        DgPeer::Name { name, port } => {
+            if name.is_empty() || name.len() > NAME_MAX {
+                return 0;
+            }
+            head[1] = DG_AF_NAME;
+            head[2] = name.len() as u8;
+            head[3..3 + name.len()].copy_from_slice(name);
+            head[3 + name.len()..5 + name.len()].copy_from_slice(&port.to_le_bytes());
+            5 + name.len()
+        }
+    };
     dg_send_to(
         sys,
         chan,
-        &head[..5 + name.len()],
-        data,
-        data_len,
+        &head[..len],
+        data.as_ptr(),
+        data.len(),
         scratch,
         scratch_max,
     )
-}
-
-/// `CMD_DG_SEND_TO` to an IPv6 destination: `[ep_id][af = 6][addr 16]
-/// [port u16 LE][data]`. Same contract as the IPv4 form.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "an addressed datagram send is destination plus payload plus scratch"
-)]
-pub unsafe fn dev_dg_send_to_v6(
-    sys: &SyscallTable,
-    chan: i32,
-    ep_id: u8,
-    dst: &[u8; 16],
-    dst_port: u16,
-    data: *const u8,
-    data_len: usize,
-    scratch: *mut u8,
-    scratch_max: usize,
-) -> usize {
-    let mut head = [0u8; 1 + 1 + 16 + 2];
-    head[0] = ep_id;
-    head[1] = DG_AF_INET6;
-    head[2..18].copy_from_slice(dst);
-    head[18..20].copy_from_slice(&dst_port.to_le_bytes());
-    dg_send_to(sys, chan, &head, data, data_len, scratch, scratch_max)
 }
 
 /// One `CMD_DG_SEND_TO` frame: `head` (`[ep_id][af][addr][port]`), then the

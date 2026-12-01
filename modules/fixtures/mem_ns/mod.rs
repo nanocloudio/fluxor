@@ -37,7 +37,7 @@
 //! last entry only, so no record carries a revision past the page's cut.
 //! A `since` older than the log reaches is `LOST`, and the empty token
 //! relists the prefix by path, pinned at the revision its first page saw.
-//! Nothing here waits, so no answer is `EAGAIN` and a read never re-rings
+//! Nothing here waits, so no answer is `RETRY` and a read never re-rings
 //! its subscription.
 //!
 //! # Parameters
@@ -46,14 +46,6 @@
 //! and stays inert when unwired.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -87,12 +79,7 @@ use abi::kernel_abi::{doorbell, query_key};
 // Entry kind tags.
 const KIND_MAX: u8 = 2; // 0=object, 1=namespace, 2=stream
 
-// Errnos beyond the SDK's consts.rs set (E_INVAL/E_NOSYS come from the
-// runtime include).
-const E_NOENT: i32 = -2;
-const E_EXIST: i32 = -17;
-const E_NOSPC: i32 = -28;
-const E_NOMEM: i32 = -12;
+use abi::answer::{EXISTS, NOT_FOUND, NO_MEMORY, NO_SPACE};
 
 const MAX_BINDINGS: usize = 64;
 const MAX_PATH: usize = 96;
@@ -237,10 +224,10 @@ pub extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<MemNsState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut MemNsState);
         s.syscalls = syscalls as *const SyscallTable;
@@ -287,12 +274,12 @@ pub extern "C" fn module_step(_state: *mut u8) -> StepReturn {
 
 /// Write the achieved fence — always `Volatile` here — into the trailer of
 /// `a`. Written before the op acts, since nothing here can fail to reach
-/// it; an `arg` with no room for the trailer is `EINVAL`.
+/// it; an `arg` with no room for the trailer is `INVALID`.
 fn write_volatile_fence(a: &mut [u8]) -> i32 {
     if abi::fence::trailer::put(a, &abi::fence::Fence::Volatile) {
         0
     } else {
-        E_INVAL
+        answer::INVALID
     }
 }
 
@@ -317,26 +304,26 @@ unsafe fn ns_bind(s: &mut MemNsState, a: &mut [u8]) -> i32 {
         return frc;
     }
     let Some(req) = bind::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let (path, kind, flags, target) = (req.path, req.kind, req.flags, req.target);
     let (pl, tl) = (path.len(), target.len());
     if pl == 0 || pl > MAX_PATH || tl > MAX_TARGET {
-        return E_INVAL;
+        return answer::INVALID;
     }
     // A path is what LIST names, and a listed name is UTF-8.
     if !utf8_valid(path) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if kind > KIND_MAX {
-        return E_INVAL;
+        return answer::INVALID;
     }
 
     let existing = find_binding(s, path);
     let slot = match existing {
         Some(idx) if flags & 0x01 == 0 => {
             let _ = idx;
-            return E_EXIST;
+            return EXISTS;
         }
         Some(idx) => idx,
         None => {
@@ -351,7 +338,7 @@ unsafe fn ns_bind(s: &mut MemNsState, a: &mut [u8]) -> i32 {
             }
             match free {
                 Some(i) => i,
-                None => return E_NOSPC,
+                None => return NO_SPACE,
             }
         }
     };
@@ -377,10 +364,10 @@ unsafe fn ns_bind(s: &mut MemNsState, a: &mut [u8]) -> i32 {
 /// LOOKUP — arg is the raw UTF-8 path; returns an open handle.
 fn ns_lookup(s: &mut MemNsState, a: &[u8]) -> i32 {
     if a.is_empty() || a.len() > MAX_PATH {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let Some(bidx) = find_binding(s, a) else {
-        return E_NOENT;
+        return NOT_FOUND;
     };
     let mut i = 0;
     while i < MAX_OPEN {
@@ -393,23 +380,23 @@ fn ns_lookup(s: &mut MemNsState, a: &[u8]) -> i32 {
         }
         i += 1;
     }
-    E_NOSPC
+    NO_SPACE
 }
 
 /// STAT — handle-bound; output per namespace.rs (size/mtime/kind/etag).
 fn ns_stat(s: &MemNsState, handle: i32, out: &mut [u8]) -> i32 {
     let idx = handle as usize;
     if handle < 0 || idx >= MAX_OPEN || s.open[idx].in_use == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let b = &s.bindings[s.open[idx].binding as usize];
     if b.in_use == 0 {
-        return E_NOENT; // deleted behind the handle
+        return NOT_FOUND; // deleted behind the handle
     }
     // No clock in the fixture, and no etag.
     match stat::encode(out, b.target_len as u64, 0, b.kind, &[]) {
         Some(n) => n as i32,
-        None => E_INVAL,
+        None => answer::INVALID,
     }
 }
 
@@ -423,7 +410,7 @@ fn ns_list(s: &MemNsState, a: &mut [u8], out: &mut [u8]) -> i32 {
         return frc;
     }
     let Some(req) = abi::contracts::storage::namespace::list::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // Key-shaped: the cursor is the last path a page returned, so one that is
     // not UTF-8 or not under the prefix was not issued here.
@@ -432,7 +419,7 @@ fn ns_list(s: &MemNsState, a: &mut [u8], out: &mut [u8]) -> i32 {
     } else if req.cursor.starts_with(req.prefix) && utf8_valid(req.cursor) {
         Some(req.cursor)
     } else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let mut page = abi::contracts::storage::namespace::list::PageWriter::new(out);
     let mut more = false;
@@ -470,13 +457,13 @@ fn ns_list(s: &MemNsState, a: &mut [u8], out: &mut [u8]) -> i32 {
         &[]
     } else if last_binding == MAX_BINDINGS {
         // A page that cannot hold the next entry made no progress.
-        return E_NOMEM;
+        return NO_MEMORY;
     } else {
         let b = &s.bindings[last_binding];
         &b.path[..b.path_len as usize]
     };
     let Some(n) = page.finish(cursor) else {
-        return E_NOMEM;
+        return NO_MEMORY;
     };
     n as i32
 }
@@ -488,20 +475,20 @@ unsafe fn ns_rename(s: &mut MemNsState, a: &mut [u8]) -> i32 {
         return frc;
     }
     let Some(req) = rename::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let (src, dst, flags) = (req.src, req.dst, req.flags);
     if src.is_empty() || dst.is_empty() || dst.len() > MAX_PATH || !utf8_valid(dst) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let dl = dst.len();
     let Some(src_idx) = find_binding(s, src) else {
-        return E_NOENT;
+        return NOT_FOUND;
     };
     let mut dst_hint = HINT_CREATED;
     if let Some(d) = find_binding(s, dst) {
         if flags & rename::FLAG_REPLACE == 0 {
-            return E_EXIST;
+            return EXISTS;
         }
         if d != src_idx {
             s.bindings[d] = BINDING_EMPTY;
@@ -533,14 +520,14 @@ unsafe fn ns_delete(s: &mut MemNsState, a: &mut [u8]) -> i32 {
         return frc;
     }
     let Some(req) = delete::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let path = req.path;
     if path.is_empty() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let Some(idx) = find_binding(s, path) else {
-        return E_NOENT;
+        return NOT_FOUND;
     };
     s.bindings[idx] = BINDING_EMPTY;
     s.revision += 1;
@@ -554,7 +541,7 @@ unsafe fn ns_close(s: &mut MemNsState, handle: i32) -> i32 {
     }
     let idx = handle as usize;
     if handle < 0 || idx >= MAX_OPEN || s.open[idx].in_use == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     s.open[idx] = OpenSlot {
         in_use: 0,
@@ -566,14 +553,14 @@ unsafe fn ns_close(s: &mut MemNsState, handle: i32) -> i32 {
 // ── subscriptions ──────────────────────────────────────────────────
 
 /// An 8-byte record from a `handle = -1` query (`CALLER_OWNER`), or the
-/// errno.
+/// answer.
 unsafe fn query_record(sys: &SyscallTable, key: u32) -> Result<[u8; 8], i32> {
     let mut r = [0u8; 8];
     let rc = (sys.provider_query)(-1, key, r.as_mut_ptr(), r.len());
     match rc {
         8 => Ok(r),
         rc if rc < 0 => Err(rc),
-        _ => Err(E_INVAL),
+        _ => Err(answer::INVALID),
     }
 }
 
@@ -648,18 +635,18 @@ fn sub_slot(s: &MemNsState, handle: i32) -> Option<usize> {
 /// SUBSCRIBE — `namespace::subscribe`.
 unsafe fn ns_subscribe(s: &mut MemNsState, a: &[u8]) -> i32 {
     let Some(req) = subscribe::parse(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     if req.prefix.len() > MAX_PATH {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let sys = &*s.syscalls;
     // A call from outside any module has no owner to stamp.
     let Ok(owner) = query_record(sys, query_key::CALLER_OWNER) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let Some(i) = admit(s, &owner) else {
-        return E_NOMEM;
+        return NO_MEMORY;
     };
     let sub = &mut s.subs[i];
     *sub = SUB_EMPTY;
@@ -678,15 +665,15 @@ unsafe fn ns_subscribe(s: &mut MemNsState, a: &[u8]) -> i32 {
 /// subscription of the caller's owner not yet bound.
 unsafe fn sub_bind_doorbell(s: &mut MemNsState, handle: i32, a: &[u8]) -> i32 {
     let Some((d, _)) = doorbell::parse_bind(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let Some(i) = sub_slot(s, handle) else {
-        return abi::kernel_abi::errno::EBADF;
+        return abi::kernel_abi::answer::BAD_HANDLE;
     };
     let sys = &*s.syscalls;
     if s.subs[i].doorbell >= 0 || query_record(sys, query_key::CALLER_OWNER) != Ok(s.subs[i].owner)
     {
-        return abi::kernel_abi::errno::EBADF;
+        return abi::kernel_abi::answer::BAD_HANDLE;
     }
     s.subs[i].doorbell = d as i32;
     if s.subs[i].owed != 0 {
@@ -767,14 +754,14 @@ fn last_for_key(s: &MemNsState, i: usize) -> bool {
 /// -1; nothing here waits, so no read re-rings one.
 unsafe fn ns_changes(s: &MemNsState, handle: i32, a: &mut [u8], out: &mut [u8]) -> i32 {
     if handle >= 0 && !own_sub(s, handle) {
-        return abi::kernel_abi::errno::EBADF;
+        return abi::kernel_abi::answer::BAD_HANDLE;
     }
     let frc = write_volatile_fence(a);
     if frc != 0 {
         return frc;
     }
     let Some(req) = changes::parse_request(a) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let tok = req.token;
     if tok.is_empty() || tok[0] == TOKEN_RELIST && tok.len() > 9 {
@@ -799,7 +786,7 @@ fn changes_log(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> i32
         // Older than the log reaches, or a revision this store never
         // reached (it restarted): relist.
         if since < s.lost_upto || since > s.revision {
-            return changes::write_lost(out).map_or(E_NOMEM, |n| n as i32);
+            return changes::write_lost(out).map_or(NO_MEMORY, |n| n as i32);
         }
         let mut i = 0;
         while i < len && log_at(s, i).rev <= since {
@@ -814,21 +801,21 @@ fn changes_log(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> i32
         // Entries of that revision were overwritten: the ordinal no
         // longer names the same entry.
         if rev <= s.lost_upto {
-            return changes::write_lost(out).map_or(E_NOMEM, |n| n as i32);
+            return changes::write_lost(out).map_or(NO_MEMORY, |n| n as i32);
         }
         let mut i = 0;
         while i < len && log_at(s, i).rev < rev {
             i += 1;
         }
         if i + ord >= len || log_at(s, i + ord).rev != rev {
-            return E_INVAL; // not a continuation issued here
+            return answer::INVALID; // not a continuation issued here
         }
         i + ord
     } else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let Some(mut page) = changes::PageWriter::new(out, TOKEN_LOG_LEN) else {
-        return E_NOMEM;
+        return NO_MEMORY;
     };
     let mut i = start;
     while i < len && i - start < SCAN_BUDGET {
@@ -851,7 +838,7 @@ fn changes_log(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> i32
             };
             if !pushed {
                 if i == start {
-                    return E_NOMEM; // not even one record fits
+                    return NO_MEMORY; // not even one record fits
                 }
                 break;
             }
@@ -869,7 +856,7 @@ fn changes_log(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> i32
         t[9..11].copy_from_slice(&ordinal(s, i).to_le_bytes());
         page.finish(true, next - 1, &t)
     };
-    n.map_or(E_NOMEM, |n| n as i32)
+    n.map_or(NO_MEMORY, |n| n as i32)
 }
 
 /// A relist page: the bindings under the prefix in path order, with their
@@ -884,12 +871,12 @@ fn changes_relist(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> 
         r.copy_from_slice(&tok[1..9]);
         let cursor = &tok[9..];
         if !cursor.starts_with(prefix) || cursor.len() > MAX_PATH {
-            return E_INVAL;
+            return answer::INVALID;
         }
         (u64::from_le_bytes(r), Some(cursor))
     };
     let Some(mut page) = changes::PageWriter::new(out, TOKEN_RELIST_MAX) else {
-        return E_NOMEM;
+        return NO_MEMORY;
     };
     let mut more = false;
     let mut walked = 0;
@@ -929,7 +916,7 @@ fn changes_relist(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> 
             )
         {
             if !progressed {
-                return E_NOMEM;
+                return NO_MEMORY;
             }
             more = true;
             break;
@@ -949,7 +936,7 @@ fn changes_relist(s: &MemNsState, prefix: &[u8], tok: &[u8], out: &mut [u8]) -> 
     } else {
         page.finish(false, pin, &changes::revision_token(pin))
     };
-    n.map_or(E_NOMEM, |n| n as i32)
+    n.map_or(NO_MEMORY, |n| n as i32)
 }
 
 // ── provider exports ───────────────────────────────────────────────
@@ -974,7 +961,7 @@ pub unsafe extern "C" fn mem_ns_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut MemNsState);
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
@@ -991,15 +978,15 @@ pub unsafe extern "C" fn mem_ns_dispatch(
     // Per-handle fence introspection: everything here is RAM.
     if opcode == abi::fence::QUERY_OP {
         if a.len() < abi::fence::WIRE_MAX_LEN {
-            return E_INVAL;
+            return answer::INVALID;
         }
         let idx = handle as usize;
         if handle < 0 || idx >= MAX_OPEN || s.open[idx].in_use == 0 {
-            return E_NOSYS;
+            return answer::UNKNOWN_OP;
         }
         return match abi::fence::Fence::Volatile.encode(a) {
             Some(n) => n as i32,
-            None => E_INVAL,
+            None => answer::INVALID,
         };
     }
 
@@ -1018,7 +1005,7 @@ pub unsafe extern "C" fn mem_ns_dispatch(
         NS_SUBSCRIBE => ns_subscribe(s, a),
         doorbell::BIND_DOORBELL => sub_bind_doorbell(s, handle, a),
         NS_CHANGES => ns_changes(s, handle, a, d),
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 

@@ -16,6 +16,7 @@ use fluxor_abi::contracts::mesh::capability as cap;
 
 use crate::crypto;
 use crate::error::{Error, Result};
+use crate::hash::hex;
 
 struct Tool;
 
@@ -63,25 +64,10 @@ fn refusal(r: cap::Refusal) -> Error {
 }
 
 fn parse_hex<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
-    let b = s.as_bytes();
-    if b.len() != 2 * N {
+    if s.len() != 2 * N {
         return Err(Error::Config(format!("{what} is not {} hex digits", 2 * N)));
     }
-    let nibble = |c: u8| {
-        char::from(c)
-            .to_digit(16)
-            .filter(|_| c.is_ascii_hexdigit())
-            .ok_or_else(|| Error::Config(format!("{what} is not hex")))
-    };
-    let mut out = [0u8; N];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = (nibble(b[2 * i])? * 16 + nibble(b[2 * i + 1])?) as u8;
-    }
-    Ok(out)
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::hash::unhex_array(s).ok_or_else(|| Error::Config(format!("{what} is not hex")))
 }
 
 /// An object id: 32 hex digits, or a UUID.
@@ -370,10 +356,6 @@ pub fn cmd_inspect(chain: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(
-        dead_code,
-        reason = "the fixture names every field a consumer checks; these tests read some"
-    )]
     mod golden {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -441,6 +423,7 @@ mod tests {
                 assert_ne!(v.expect, 0, "vector {}", v.name);
                 continue;
             }
+            assert_eq!(t.object_id, golden::OBJECT, "vector {}", v.name);
             checked += 1;
         }
         assert!(checked >= 2, "only {checked} golden links reissued");

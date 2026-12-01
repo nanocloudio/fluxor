@@ -124,6 +124,8 @@ pub fn apply(plan: &Plan<'_>) -> usize {
     // The plan is authoritative for residency: revoke owners not re-installed
     // below so a removed workload's slot fails closed (generations preserved).
     table.reset_workloads();
+    // The owners admitted for providers' work went with the reset.
+    crate::kernel::workload::admission::reset();
     let mut installed = 0usize;
     for a in plan.assignments() {
         // Install with the plan's admitted caps (cap 0 = unlimited); per-owner
@@ -487,10 +489,10 @@ pub fn drain_tick(now_unix: u64) -> usize {
 /// `workload::OWNERS`: the node's owner facts into `out` — every workload
 /// owner the table holds, then every freed owner whose revocation the
 /// retained plan still lists, by slot (`workload::owners` has the layout).
-/// Returns the answer's length, `ERANGE` when `out` cannot hold it.
+/// Returns the answer's length, `SHORT_BUFFER` when `out` cannot hold it.
 /// Scheduler thread only.
 pub fn owners_answer(out: &mut [u8]) -> i32 {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     let plan = retained();
     let revocation_of = |slot: u16, generation: u32| {
         plan.as_ref().and_then(|p| {
@@ -525,6 +527,7 @@ pub fn owners_answer(out: &mut [u8]) -> i32 {
                 rec.state = match e.state {
                     OwnerState::Draining => owners::STATE_DRAINING,
                     OwnerState::Paused => owners::STATE_PAUSED,
+                    OwnerState::Creating => owners::STATE_CREATING,
                     _ => owners::STATE_ACTIVE,
                 };
                 rec.modules = live.modules_total;
@@ -555,7 +558,7 @@ pub fn owners_answer(out: &mut [u8]) -> i32 {
     }
     let need = owners::HEADER_LEN + count * owners::RECORD_LEN;
     if out.len() < need {
-        return errno::ERANGE;
+        return answer::SHORT_BUFFER;
     }
     owners::write_head(
         out,

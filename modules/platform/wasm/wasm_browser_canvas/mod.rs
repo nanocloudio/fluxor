@@ -224,8 +224,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -266,7 +269,7 @@ pub unsafe extern "C" fn module_new(
                 sys,
                 format_args!("[canvas] `width` and `height` are required"),
             );
-            return abi::registry::errno::EINVAL;
+            return abi::registry::answer::INVALID;
         }
         s.frames = Frames::new(s.max_w, s.max_h);
         let cap = (s.max_w as usize) * (s.max_h as usize) * WIDEST_PIXEL;
@@ -276,7 +279,7 @@ pub unsafe extern "C" fn module_new(
                 sys,
                 format_args!("[canvas] no memory for a {cap}-byte region buffer"),
             );
-            return abi::registry::errno::ENOMEM;
+            return abi::registry::answer::NO_MEMORY;
         }
         s.buf_cap = cap as u32;
     }

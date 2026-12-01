@@ -36,7 +36,7 @@ fn dtls_find_session(s: &TlsState, ip: &[u8; 4], port: u16) -> i32 {
         }
         i += 1;
     }
-    -1
+    NO_SESSION
 }
 
 unsafe fn dtls_alloc_session(s: &mut TlsState, ip: &[u8; 4], port: u16) -> Option<usize> {
@@ -500,21 +500,21 @@ unsafe fn dtls_pump_send_client_hello(s: &mut TlsState, idx: usize) -> bool {
         return true;
     }
     let x25519_pub = driver.x25519_public;
-    let msg_len = build_client_hello_sni(
-        &random,
-        &session_id,
-        &driver.ecdh_public,
-        if X25519_OFFERED {
+    let hello = ClientHelloOffer {
+        random: &random,
+        session_id: &session_id,
+        p256_share: &driver.ecdh_public,
+        x25519_share: if X25519_OFFERED {
             Some(&x25519_pub)
         } else {
             None
         },
-        &[],
-        &[],
-        &sni_buf[..sni_len],
-        TLS13_RECORD_SUITES,
-        &mut driver.scratch,
-    );
+        suites: TLS13_RECORD_SUITES,
+        quic_tp: &[],
+        alpn: &[],
+        sni: &sni_buf[..sni_len],
+    };
+    let msg_len = build_client_hello(&hello, &mut driver.scratch);
 
     driver.transcript = Some(Transcript::new(HashAlg::Sha256));
     if let Some(ref mut t) = driver.transcript {
@@ -1015,28 +1015,13 @@ unsafe fn service_pending_peer_identity_dtls(s: &mut TlsState) {
 
 unsafe fn dtls_drain_outbound(s: &mut TlsState, idx: usize) {
     loop {
-        let suite;
-        let is_initial;
-        {
-            let sess = &s.peer_sessions[idx];
-            if sess.endpoint.driver.out_len == 0 {
-                return;
-            }
-            suite = sess.endpoint.driver.suite;
-            is_initial = sess.endpoint.send_is_initial();
+        if s.peer_sessions[idx].endpoint.driver.out_len == 0 {
+            return;
         }
         let mut datagram = [0u8; DGRAM_MAX];
-        let endpoint = &mut s.peer_sessions[idx].endpoint;
-        let n = dtls_emit_from_driver(
-            suite,
-            is_initial,
-            &mut endpoint.write_keys,
-            &mut endpoint.send_state,
-            &mut endpoint.next_send_msg_seq,
-            &mut endpoint.current_frag_off,
-            &mut endpoint.driver,
-            &mut datagram,
-        );
+        let n = s.peer_sessions[idx]
+            .endpoint
+            .emit_from_driver(&mut datagram);
         if n == 0 {
             return;
         }
@@ -1095,13 +1080,15 @@ unsafe fn dtls_send_datagram(
 ) {
     // `peer.ip` is wire-order octets; `send_to` re-serialises via `to_be_bytes`.
     let dst_ip = u32::from_be_bytes(peer.ip);
+    let to = DgPeer::V4 {
+        ip: dst_ip,
+        port: peer.port,
+    };
     ep.send_to(
         sys,
         net_out,
-        dst_ip,
-        peer.port,
-        bytes.as_ptr(),
-        bytes.len(),
+        to,
+        bytes,
         scratch.as_mut_ptr(),
         NET_SCRATCH_SIZE,
     );
@@ -1253,12 +1240,11 @@ unsafe fn dtls_module_step(s: &mut TlsState) -> StepReturn {
             let opcode = hdr[0];
             let payload_len = (hdr[1] as usize) | ((hdr[2] as usize) << 8);
             match opcode {
-                x if x == DG_MSG_BOUND => {
-                    // MSG_DG_BOUND payload: [ep_id: u8] [local_port: u16 LE].
-                    // Provider may broadcast BOUND for endpoints belonging
-                    // to other consumers on the shared net_out channel —
-                    // accept only the one whose local_port matches our
-                    // requested dtls_port.
+                x if x == DG_MSG_BOUND || x == DG_MSG_ERROR => {
+                    // MSG_DG_BOUND / MSG_DG_ERROR (datagram contract), both
+                    // carrying the bind's requester tag: the provider may
+                    // fan them out to every consumer on the shared channel,
+                    // so the endpoint claims only its own tag (and port).
                     let mut buf = [0u8; 16];
                     let take = if payload_len < 16 { payload_len } else { 16 };
                     if take > 0 {
@@ -1267,13 +1253,21 @@ unsafe fn dtls_module_step(s: &mut TlsState) -> StepReturn {
                     if payload_len > take {
                         dtls_discard_bytes(sys, s.cipher_in, payload_len - take);
                     }
-                    if take >= 3 {
-                        let bound_port = (buf[1] as u16) | ((buf[2] as u16) << 8);
-                        // Port-filter our own BOUND off the (possibly broadcast)
-                        // channel, then hand the ep_id to the endpoint.
-                        if bound_port == s.dtls_port && !s.dtls_endpoint.is_ready() {
-                            s.dtls_endpoint.on_bound(buf[0]);
-                            dev_log(sys, 3, b"[dtls] bound".as_ptr(), b"[dtls] bound".len());
+                    let frame = &buf[..if payload_len == take { take } else { 0 }];
+                    if x == DG_MSG_BOUND {
+                        if let Some((ep_id, bound_port, tag)) =
+                            abi::contracts::net::datagram::dg_bound_parts(frame)
+                        {
+                            if s.dtls_endpoint.on_bound(ep_id, bound_port, tag) {
+                                dev_log(sys, 3, b"[dtls] bound".as_ptr(), b"[dtls] bound".len());
+                            }
+                        }
+                    } else if let Some((ep_id, _, tag)) =
+                        abi::contracts::net::datagram::error_parts(frame)
+                    {
+                        if s.dtls_endpoint.on_error(sys, ep_id, tag) {
+                            let m = b"[dtls] bind refused, retrying";
+                            dev_log(sys, 2, m.as_ptr(), m.len());
                         }
                     }
                 }

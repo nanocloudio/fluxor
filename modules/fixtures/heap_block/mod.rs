@@ -47,17 +47,17 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     unsafe {
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
         s.block = ((*s.syscalls).heap_alloc)(BLOCK_BYTES);
         if s.block.is_null() {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
     }
     0

@@ -288,7 +288,7 @@ names that scope's object. The store verifies the chain and answers a grant
 handle, and every later op passes that grant as its handle. Each op is
 admitted only inside the scope, with the bit its access class needs, while
 the grant's window is open, and only for the module that presented it. The
-Linux store enforces this whenever it is configured with roots (see
+process host's key store enforces this whenever it is configured with roots (see
 [presenting a grant to a store](storage_capability_surface.md#31-presenting-a-grant-to-a-store)).
 
 ## Handles
@@ -419,7 +419,7 @@ channel.
   (`crates/fluxor-abi/src/contracts/mesh/capability.rs`), with their golden vectors;
 - issuance and checking in the `fluxor` CLI (`fluxor modules cap`);
 - capability grants on `storage.object` (`PRESENT`): scope, permission
-  and expiry enforced per op by the Linux store when it holds roots;
+  and expiry enforced per op by the process host's key store when it holds roots;
 - the remote-channel fabric.
 
 There is no object registry and no mesh bridge: nothing in the tree

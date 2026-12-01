@@ -10,9 +10,10 @@
 //! checked before every use and every allocation).
 //!
 //! Labels live in a scope: the owning module's type (`CALLER_MODULE`'s type
-//! hash) within its owner's realm (`CALLER_OWNER_UID`, zero for the node).
-//! No module reaches another type's labels, and no workload another
-//! realm's.
+//! hash) within its realm: the node's for every caller acting with the
+//! node's authority (`CALLER_AUTHORITY`), however many such owners are live,
+//! and its owner's uid (`CALLER_OWNER_UID`) for a workload. No module
+//! reaches another type's labels, and no workload another realm's.
 //!
 //! **Persistence.** A labelled key asked to `PERSIST` is filed as a record
 //! (`fluxor_sdk::cores::vault_record`) in an FXVS image
@@ -20,7 +21,7 @@
 //! slots on the block source wired to `blocks`. A new image goes to the slot
 //! not holding the durable one, block by block, then a flush, and only then
 //! is a key made since handed out; a boot loads the valid slot with the
-//! higher sequence. Labelled ops answer `EAGAIN` until the image is loaded.
+//! higher sequence. Labelled ops answer `RETRY` until the image is loaded.
 //! With nothing wired, keys live as long as the instance and `DESCRIBE`
 //! says so.
 //!
@@ -32,7 +33,7 @@
 //! composer gives a workload's vault: the vault takes one 32-byte frame,
 //! derives its record key from it and zeroes it; a later frame is drained
 //! and zeroed with no effect, and a frame of another length is refused.
-//! Labelled ops answer `EAGAIN` until the key has arrived, and `seal_in` is
+//! Labelled ops answer `RETRY` until the key has arrived, and `seal_in` is
 //! read from the step and at the start of every op. The records follow that
 //! key and the medium, not the node. `none` keeps them readable, and each
 //! key says so.
@@ -44,11 +45,11 @@
 //! with uses the token gives are made and held by the token; a label is
 //! looked up here first, then on the token, so a key either holds is the one
 //! opened. A token that does not answer is never replaced by software.
-//! The `key_custody` provider is a Linux host lane: a build for
+//! The `key_custody` provider is a process host's lane: a build for
 //! `target_arch = "arm"` (RP) carries no token client and refuses
 //! `custody = token` at construction.
 //!
-//! Every token call is resumable: an op that needs one answers `EAGAIN`
+//! Every token call is resumable: an op that needs one answers `RETRY`
 //! until the token has answered, and its caller repeats it unchanged. The
 //! vault makes one token call per vault call and holds a multi-call op's
 //! progress against the caller and the op's bytes.
@@ -56,7 +57,7 @@
 //! **Suites** are the variant's: `p256_ed25519` (P-256, Ed25519, HMAC,
 //! ChaCha20-Poly1305 and AES-256-GCM keys, KDF masters), `pq` adds ML-DSA,
 //! `rsa` adds imported RSA identities, `full` both. P-256 signs as a job of
-//! `sign_bits` ladder bits per call (whole by default on aarch64 and Linux,
+//! `sign_bits` ladder bits per call (whole by default on aarch64 and the process hosts,
 //! 16 on a microcontroller); RSA and ML-DSA sign as jobs too.
 //!
 //! Parameters: `slots`, `persisted`, `sign_jobs`, `consumed` size the
@@ -67,17 +68,14 @@
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(not(feature = "host-test"), no_main)]
 #![deny(clippy::unwrap_used)]
-#![allow(
-    clippy::too_many_arguments,
-    reason = "the vault's record and suite helpers take each field of a fixed wire layout"
-)]
 
 use core::ffi::c_void;
 
 use abi::contracts::key_vault as kv;
 use abi::contracts::storage::block as blk;
-use abi::registry::errno::{
-    EACCES, EAGAIN, EBUSY, EINPROGRESS, EINVAL, ENODEV, ENOENT, ENOMEM, ENOSYS, ERANGE, ERROR,
+use abi::registry::answer::{
+    BUSY, DENIED, FAILED, INVALID, IN_PROGRESS, NOT_FOUND, NO_DEVICE, NO_MEMORY, RETRY,
+    SHORT_BUFFER, UNKNOWN_OP,
 };
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -338,7 +336,7 @@ fn take_table<T>(s: &State, n: usize) -> *mut T {
 /// Refuse to construct, saying why.
 fn refuse(s: &State, why: &[u8]) -> i32 {
     log(s, 1, why);
-    -1
+    INVALID
 }
 
 /// Take every table and the sealing key. 0, or the refusal.
@@ -517,10 +515,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -1;
+        return INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return NO_MEMORY;
     }
     // SAFETY: the loader hands a block of at least `State`'s size, zeroed
     // here before it is read as one; every field is valid at all-zero bytes.
@@ -541,7 +539,7 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(FAILED);
     }
     // SAFETY: the kernel passes the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
@@ -572,12 +570,12 @@ pub unsafe extern "C" fn key_vault_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return EINVAL;
+        return INVALID;
     }
     // SAFETY: the kernel passes the state block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
     if s.slots.is_null() {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
         &mut []

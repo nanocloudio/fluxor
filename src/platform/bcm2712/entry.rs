@@ -83,7 +83,7 @@ pub(super) static mut PCIE1_MSI_SPI_REGISTERED: bool = false;
 /// Enable `spi_irq` in the GIC distributor and route its fires into the
 /// brcmstb PCIe1 MSI mux (`pcie::pcie1_msi_dispatch`, the architecture's
 /// registered IRQ multiplexer), so all 32 MSI vectors are serviced through
-/// one GIC SPI. Returns 0 on success, -ENOMEM if the binding table is full.
+/// one GIC SPI. Returns 0 on success, -NO_MEMORY if the binding table is full.
 pub(super) fn register_pcie1_msi_spi(spi_irq: u32) -> i32 {
     gic::set_irq_mux(pcie1_msi_mux);
     gic::irq_bind(
@@ -182,102 +182,20 @@ unsafe fn rp1_pcie_disable_aspm() {
 }
 
 // ============================================================================
-// RP1 Ethernet (Cadence GEM_GXL 1p09) — register map
+// RP1 Ethernet (Cadence GEM_GXL 1p09) — the module-ID probe
 // ============================================================================
 //
-// Two MMIO regions:
-//   eth     @ 0x1c_0010_0000 (16 kB)   Cadence GEM core
-//   eth_cfg @ 0x1c_0010_4000 (16 kB)   RP1 wrapper (clkgen, TSU, irq mux)
-//   pads_eth@ 0x1c_000f_c000           RGMII pad config
-//
-// Core offsets from Linux drivers/net/ethernet/cadence/macb.h (MACB + GEM
-// classic register indices) cross-referenced with RP1 datasheet §7.
-//
-// VPU firmware leaves the GEM powered, clocked, and out of reset at kernel
-// handoff — ethernet works under Linux with no clock/reset setup in the
-// macb driver path. We rely on that state for initial bring-up.
+// The GEM core sits at 0x1c_0010_0000 (16 kB). VPU firmware leaves it
+// powered, clocked and out of reset at kernel handoff; the boot path reads
+// its module ID to confirm the PCIe BAR mapping reaches it. The `rp1_gem`
+// driver module owns the rest of the register map.
 
-#[allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
 mod eth {
     pub const GEM_BASE: usize = 0x1c_0010_0000;
-    pub const ETH_CFG_BASE: usize = 0x1c_0010_4000;
-
-    // --- Cadence GEM core register offsets ---
-    pub const NCR: usize = 0x000; // Network Control
-    pub const NCFGR: usize = 0x004; // Network Config
-    pub const NSR: usize = 0x008; // Network Status (MDIO idle etc)
-    pub const TSR: usize = 0x014; // Transmit Status
-    pub const RBQP: usize = 0x018; // classic MACB RX Queue Ptr
-    pub const TBQP: usize = 0x01c; // classic MACB TX Queue Ptr
-    pub const RSR: usize = 0x020; // Receive Status
-    pub const ISR: usize = 0x024;
-    pub const IER: usize = 0x028;
-    pub const IDR: usize = 0x02c;
-    pub const IMR: usize = 0x030;
-    pub const MAN: usize = 0x034; // PHY Maintenance (MDIO)
-    pub const HRB: usize = 0x090; // Hash Bottom
-    pub const HRT: usize = 0x094; // Hash Top
-    pub const SA1B: usize = 0x098; // Specific address 1 Bottom (MAC lo)
-    pub const SA1T: usize = 0x09c; // Specific address 1 Top    (MAC hi)
-    pub const USRIO: usize = 0x0c0; // User IO
-    pub const WOL: usize = 0x0c4;
-    pub const MID: usize = 0x0fc; // Module ID (RO) — Pi 5 = 0x00070109
-
-    pub const DMACFG: usize = 0x010; // GEM DMA Config
-    pub const GEM_TBQP_0: usize = 0x440; // GEM queue-0 TX BD ptr
-    pub const GEM_RBQP_0: usize = 0x480; // GEM queue-0 RX BD ptr
-
-    // --- NCR bits ---
-    pub const NCR_LB: u32 = 1 << 0; // loopback
-    pub const NCR_LLB: u32 = 1 << 1; // local loopback
-    pub const NCR_RE: u32 = 1 << 2; // RX enable
-    pub const NCR_TE: u32 = 1 << 3; // TX enable
-    pub const NCR_MPE: u32 = 1 << 4; // Management port enable (MDIO)
-    pub const NCR_CLRSTAT: u32 = 1 << 5;
-    pub const NCR_INCSTAT: u32 = 1 << 6;
-    pub const NCR_WESTAT: u32 = 1 << 7;
-    pub const NCR_BP: u32 = 1 << 8;
-    pub const NCR_TSTART: u32 = 1 << 9; // Start transmission
-    pub const NCR_THALT: u32 = 1 << 10;
-
-    // --- MID expected value (verified via Linux /dev/mem on DUT) ---
+    /// Module ID (read-only).
+    pub const MID: usize = 0x0fc;
+    /// The Pi 5's GEM module ID.
     pub const EXPECTED_MID: u32 = 0x0007_0109;
-
-    // --- eth_cfg wrapper offsets (RP1 datasheet §7.1) ---
-    pub const CFG_CONTROL: usize = 0x00;
-    pub const CFG_STATUS: usize = 0x04; // RGMII_LINK/SPEED/DUPLEX
-    pub const CFG_TSU_CNT0: usize = 0x08;
-    pub const CFG_TSU_CNT1: usize = 0x0c;
-    pub const CFG_TSU_CNT2: usize = 0x10;
-    pub const CFG_CLKGEN: usize = 0x14; // TXCLKDELEN, ENABLE, SPEED_OVERRIDE
-    pub const CFG_CLK2FC: usize = 0x18;
-    pub const CFG_INTR: usize = 0x1c; // bit 0 = ETHERNET top-level irq
-    pub const CFG_INTE: usize = 0x20;
-    pub const CFG_INTF: usize = 0x24;
-    pub const CFG_INTS: usize = 0x28;
-
-    #[inline(always)]
-    pub unsafe fn read(off: usize) -> u32 {
-        core::ptr::read_volatile((GEM_BASE + off) as *const u32)
-    }
-
-    #[inline(always)]
-    pub unsafe fn write(off: usize, val: u32) {
-        core::ptr::write_volatile((GEM_BASE + off) as *mut u32, val);
-    }
-
-    #[inline(always)]
-    pub unsafe fn cfg_read(off: usize) -> u32 {
-        core::ptr::read_volatile((ETH_CFG_BASE + off) as *const u32)
-    }
-
-    #[inline(always)]
-    pub unsafe fn cfg_write(off: usize, val: u32) {
-        core::ptr::write_volatile((ETH_CFG_BASE + off) as *mut u32, val);
-    }
 }
 
 // The generic timer driver is `crate::arch::aarch64::timer`:
@@ -306,7 +224,7 @@ global_asm!(
     ".global _start",
     ".type _start, @function",
     "_start:",
-    // aarch64 Linux boot protocol: x0 = DTB physical address. Stash it in
+    // arm64 boot protocol: x0 = DTB physical address. Stash it in
     // x19 (callee-saved) so we can hand it to `main` after the MMU comes
     // up — storing to a symbol here would use the virtual link address,
     // which does not map anywhere real with the MMU off.
@@ -851,7 +769,7 @@ pub fn wake_secondary_cores() {
 // already maps (table[64]/[65]). The status word at +0x200 is valid only when
 // bits 16 and 10 are set; the low 10 bits are the raw code. Per the stock
 // device-tree `coefficients = <-550, 450000>`:  T(milli°C) = 450000 − 550·raw.
-// Verified on silicon (raw=714 → 57.3 °C, matching the Linux thermal zone).
+// Verified on silicon (raw=714 → 57.3 °C, matching the upstream thermal driver's reading).
 
 const AVS_TEMP_STATUS: usize = chip::AVS_TEMP_STATUS;
 const AVS_TEMP_VALID: u32 = (1 << 16) | (1 << 10);

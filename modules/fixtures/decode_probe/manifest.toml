@@ -5,8 +5,8 @@ hardware_targets = ["wasm"]
 # asks for `key[0..length)` decoded to `width` x `height` RGB565, then drains
 # the job, logging each answer:
 #
-#   [decode_probe] decode=<job or errno>
-#   [decode_probe] recv=<bytes or errno> first=<hex of the first byte>
+#   [decode_probe] decode=<job or answer>
+#   [decode_probe] recv=<bytes or answer> first=<hex of the first byte>
 #   [decode_probe] done total=<bytes>
 
 [[resources]]

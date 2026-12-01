@@ -28,10 +28,6 @@ pub struct TomlExemption {
     #[serde(default)]
     pub reason: String,
     #[serde(default)]
-    #[allow(
-        dead_code,
-        reason = "documentation-only at scan time, mirrors hygiene exemptions"
-    )]
     pub expires: Option<String>,
 }
 

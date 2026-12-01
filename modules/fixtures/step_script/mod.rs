@@ -8,14 +8,12 @@
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
+use fluxor_abi::kernel_abi::answer;
 
 use fluxor_rt::*;
 
 /// Longest script.
 const SCRIPT_MAX: usize = 64;
-
-/// The errno an `E` answers.
-const EIO: i32 = -5;
 
 #[repr(C)]
 pub struct State {
@@ -66,7 +64,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return answer::INVALID;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);
@@ -95,7 +93,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         b'D' => StepReturn::Done,
         b'B' => StepReturn::Burst,
         b'R' => StepReturn::Ready,
-        b'E' => StepReturn::error(EIO),
+        b'E' => StepReturn::error(answer::IO_FAILED), // the answer an `E` answers
         _ => StepReturn::Continue,
     }
 }

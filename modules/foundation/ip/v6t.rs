@@ -27,7 +27,7 @@
 //! - **Segment size.** The IPv6 header is twenty bytes longer, so a
 //!   connection to a stand-in segments at `V6T_MSS`, a SYN's MSS option is
 //!   clamped to it on the way out, and a datagram whose IPv6 packet would
-//!   pass the link MTU is refused (`EMSGSIZE`).
+//!   pass the link MTU is refused (`MESSAGE_TOO_LONG`).
 //! - **Neighbours.** A peer's link-layer address is learnt from the frame
 //!   that introduced it, or from a neighbour advertisement answering our
 //!   solicitation (an outbound connect, or a standby that imported the
@@ -36,7 +36,7 @@
 //!   pin ARP gives the IPv4 gateway). With `gateway6` set every peer is
 //!   reached through that router.
 //! - **Source.** Traffic to an IPv6 peer leaves from an IPv6 address of
-//!   its sender's own: a workload's from its own (none is `ENETUNREACH`),
+//!   its sender's own: a workload's from its own (none is `UNREACHABLE`),
 //!   the node's from an address no workload owns (`owner_slot`,
 //!   `node_slot`). A frame whose source is not a local stand-in is never
 //!   given another address's.
@@ -577,11 +577,8 @@ pub unsafe fn rx_tcp(s: &mut IpState, h: &ipv6::Ipv6Header, l4: *mut u8, l4_len:
     csum4(l4, l4_len, src, dst);
     s.v6t_stats.rx = s.v6t_stats.rx.wrapping_add(1);
     let hdr = ipv4::Ipv4Header {
-        ihl: 5,
         total_len: (ipv4::IPV4_HEADER_LEN + l4_len) as u16,
-        identification: 0,
         flags_frag: 0x4000,
-        ttl: h.hop_limit,
         protocol: ipv4::PROTO_TCP,
         src_ip: src,
         dst_ip: dst,
@@ -618,11 +615,8 @@ pub unsafe fn rx_udp(s: &mut IpState, h: &ipv6::Ipv6Header, l4: *mut u8, l4_len:
     *l4.add(7) = 0;
     s.v6t_stats.rx = s.v6t_stats.rx.wrapping_add(1);
     let hdr = ipv4::Ipv4Header {
-        ihl: 5,
         total_len: (ipv4::IPV4_HEADER_LEN + l4_len) as u16,
-        identification: 0,
         flags_frag: 0x4000,
-        ttl: h.hop_limit,
         protocol: ipv4::PROTO_UDP,
         src_ip: src,
         dst_ip: dst,

@@ -83,7 +83,7 @@ pub fn emit(module_idx: u16, rec: &[u8]) {
 }
 
 /// Claim a drain slot for `owner` with `filter`, seeding its tail to HEAD (start
-/// from "now"). Returns the slot id, or `-1` if all slots are in use.
+/// from "now"). Returns the slot id, or `NO_SPACE` if all slots are in use.
 pub fn subscribe(owner: u16, filter: u32) -> i32 {
     let held = RING.lock();
     for slot in 0..CONSUMERS {
@@ -95,16 +95,25 @@ pub fn subscribe(owner: u16, filter: u32) -> i32 {
             return slot as i32;
         }
     }
-    -1
+    crate::kernel::sys::answer::NO_SPACE
 }
 
-/// Release a drain slot. Under the lock, so `ENABLED` cannot be recomputed
-/// from a half-updated slot table while a concurrent subscribe holds it.
-pub fn unsubscribe(slot: usize) {
-    if slot < CONSUMERS {
-        let held = RING.lock();
-        RING.deactivate(&held, slot);
-        OWNERS[slot].store(NO_OWNER, Ordering::Release);
+/// Release every drain slot `owner` holds: a module leaving its slot takes
+/// its subscriptions with it, so the next module seated at that index owns
+/// none of them and their records stop being kept for nobody. Under the
+/// lock, so `ENABLED` cannot be recomputed from a half-updated slot table
+/// while a concurrent subscribe holds it.
+pub fn release_owned_by(owner: u16) {
+    let held = RING.lock();
+    let mut released = false;
+    for (slot, held_by) in OWNERS.iter().enumerate() {
+        if held_by.load(Ordering::Acquire) == owner as u32 {
+            RING.deactivate(&held, slot);
+            held_by.store(NO_OWNER, Ordering::Release);
+            released = true;
+        }
+    }
+    if released {
         refresh_enabled();
     }
 }

@@ -39,25 +39,25 @@ Builds for: `rp2350`. [manifest.toml](manifest.toml) is the declaration.
 `max_blocks` 1 — and not `F_READ_STREAM`: a filesystem reads a writable
 source that offers it through its stream, and the stream does not bound a
 request's `nblocks` (it runs on until restarted), so this card is read
-through requests. `SUBMIT` answers `EAGAIN` while the card is attaching or the
-one slot is taken, and `EINVAL` for a refused request (a range past the card,
+through requests. `SUBMIT` answers `RETRY` while the card is attaching or the
+one slot is taken, and `INVALID` for a refused request (a range past the card,
 a buffer that does not cover the block, or a block the card cannot address).
 A queued request runs as soon as the stream's block in flight finishes, ahead
 of the stream's next block, and advances one bounded poll per step.
 
 - **A read** runs on the stream's own read machine. The block is copied to
   the caller's buffer only when it arrives whole; a failed read completes
-  with `EIO`.
+  with `IO_FAILED`.
 - **A write** is copied at `SUBMIT`, so the caller's buffer is free when it
   returns. It runs `CMD24`, sends the block, reads the card's data response
   and waits out the busy line (at most 500 ms, the SD limit). In SPI mode the
   card keeps no write cache (its cache stays off unless CMD48/49 enable it,
   which this driver never does), so a completed write is on the card: it
   carries a `LocalDurable` fence, and `FUA` and `FLUSH` cost nothing. A
-  rejected block or a busy line held past the limit completes with `EIO` and
+  rejected block or a busy line held past the limit completes with `IO_FAILED` and
   no fence.
 
-`EXEC` is not served and answers `ENOSYS`. It must finish inside the call,
+`EXEC` is not served and answers `UNKNOWN_OP`. It must finish inside the call,
 and a card transfer takes as long as the card takes, so serving it would hold
 a scheduler step for that long; the contract gives `EXEC` no retryable
 answer. A consumer reads this source through `SUBMIT` / `REAP`.
@@ -71,7 +71,7 @@ reports end-of-stream (`POLL_HUP`) and the module keeps running, so `CAPS`,
 The card's read and write commands take a 32-bit argument: a block number on a
 block-addressed card (SDHC/SDXC, 2 TiB at most) and a byte offset on a
 byte-addressed one (SDSC, 2 GiB at most). The address is computed in 64 bits
-and a request whose argument would not fit in 32 is refused with `EINVAL`
+and a request whose argument would not fit in 32 is refused with `INVALID`
 rather than wrapped onto another block; the stream stops with a read error
 at such a block. `CAPS` reports the card's real block count, so a request
 past it is refused before it reaches the card.

@@ -13,6 +13,10 @@ id = "bcm2712"
 family = "bcm"
 description = "BCM2712 (Cortex-A76, aarch64)"
 runtime = "bcm2712"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x04
 module_abi = "aarch64"
 
 [build]
@@ -35,6 +39,9 @@ pio_state_machines = 0
 dma_channels = 16
 
 [kernel]
+# The kernel capacity profile, by shape: bare metal on a board whose firmware and device tree give the memory map
+# (`kernel::config::profile_soc`, `cfg(fluxor_profile)`).
+profile = "soc"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
@@ -99,7 +106,7 @@ device_ranges = [
 # declares more.
 isolated_stack_kb = 64
 # Isolated modules at once in the node graph: the isolation-slot pool's
-# default reserve (`isolated_slots`, `kernel::config::profile_bcm2712`), whose
+# default reserve (`isolated_slots`, `kernel::config::profile_soc`), whose
 # slots workloads' gated modules also take theirs from. The kernel sizes the
 # pool at boot from the node graph's isolated modules plus this reserve.
 isolated_slots = 32
@@ -118,13 +125,12 @@ mpidr_core_shift = 8
 
 # The SoC blocks the kernel drives, at their CPU physical addresses: the
 # die's own debug UART, the AVS temperature monitor's status word, the
-# VideoCore mailbox, the iproc-rng200 TRNG and the DMA40 engine.
+# VideoCore mailbox and the iproc-rng200 TRNG.
 [soc]
 debug_uart = "0x107d001000"
 avs_temp_status = "0x107d542200"
 vc_mbox = "0x107c013880"
 rng200 = "0x107d208000"
-dma40 = "0x1000e000"
 
 # NOTE: no [memory] here — the memory map is the board's (see the header).
 
@@ -161,7 +167,7 @@ icache = "core"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 # A workload reaches none of these; its `fs` is the node graph's workload layer

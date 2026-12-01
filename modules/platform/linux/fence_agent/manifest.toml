@@ -58,7 +58,7 @@ timer_class = "wall_clock"
 #   [fence_agent] cut <ip> holding <ms>ms          it exited 0
 #   [fence_agent] fenced <ip> gen=<n> count=<c>    the hold-up has passed
 #   [fence_agent] restoring <ip> / restored <ip>
-#   [fence_agent] actuator not spawned rc=-<errno>
+#   [fence_agent] actuator not spawned rc=-<answer>
 #   [fence_agent] refused <ip> op=<op> reason=<r>
 
 capabilities = ["fence.enforceable"]

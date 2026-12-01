@@ -212,7 +212,8 @@ bindings:
         let path = dir.join("not_a_scenario.yaml");
         write!(
             fs::File::create(&path).unwrap(),
-            "target: linux\nmodules: []\n"
+            "{}",
+            crate::test_host::sub("target: $HOST\nmodules: []\n")
         )
         .unwrap();
         let err = parse(&path).unwrap_err();
@@ -275,7 +276,10 @@ bindings:
         );
         let s = parse(&path).unwrap();
         let yaml = render_synthesised_host(&s, &path).unwrap().unwrap();
-        assert!(yaml.contains("target: linux"), "{yaml}");
+        assert!(
+            yaml.contains(&crate::test_host::sub("target: $HOST")),
+            "{yaml}"
+        );
         assert!(yaml.contains("stack: '@file_server'"), "{yaml}");
         assert!(yaml.contains("port: 9876"), "{yaml}");
         let root = tmp
@@ -303,7 +307,8 @@ bindings:
         fs::create_dir_all(dir.join("decoder")).unwrap();
         write!(
             fs::File::create(dir.join("decoder/graph.yaml")).unwrap(),
-            "target: linux\nmodules: []\nwiring: []\n"
+            "{}",
+            crate::test_host::sub("target: $HOST\nmodules: []\nwiring: []\n")
         )
         .unwrap();
         let path = dir.join("scenario.yaml");
@@ -367,14 +372,15 @@ bindings:
         // A plain YAML — should NOT show up.
         writeln!(
             fs::File::create(dir.join("not_a_scenario.yaml")).unwrap(),
-            "target: linux"
+            "{}",
+            crate::test_host::sub("target: $HOST")
         )
         .unwrap();
         // A graph YAML carrying an inline `scenario:` block — listed
         // under the inline block's name.
         write!(
             fs::File::create(dir.join("inline.yaml")).unwrap(),
-            "target: linux\nscenario:\n  name: inline_baz\n  host:\n    port: 80\n  bindings:\n    - serve: main\n"
+            "{}", crate::test_host::sub("target: $HOST\nscenario:\n  name: inline_baz\n  host:\n    port: 80\n  bindings:\n    - serve: main\n")
         )
         .unwrap();
         // A scenario with a parse error — still listed.
@@ -438,7 +444,7 @@ bindings:
 
     #[test]
     fn synthesised_host_opts_into_accept_cycles() {
-        // The synthesised host's `web <-> linux_net` wiring is a
+        // The synthesised host's `web <-> <net module>` wiring is a
         // 2-cycle the scheduler rejects unless the graph attests to it,
         // so the synthesiser sets `scheduler.accept_cycles: true`.
         let _g = cwd_lock();
@@ -489,7 +495,7 @@ bindings:
         );
         let s = parse(&path).unwrap();
         let config = synthesise_host_config(&s, &path).unwrap().unwrap();
-        assert_eq!(config["target"], "linux");
+        assert_eq!(config["target"], crate::test_host::host());
         assert!(config["platform"]["net"].is_object());
         assert!(config.get("modules").is_none());
         let include = config["include"].as_array().unwrap();
@@ -508,8 +514,8 @@ bindings:
         assert_eq!(
             wiring,
             [
-                ("linux_net.net_out", "web.net_in"),
-                ("web.net_out", "linux_net.net_in")
+                (crate::test_host::sub("$NET.net_out").as_str(), "web.net_in"),
+                ("web.net_out", crate::test_host::sub("$NET.net_in").as_str())
             ]
         );
     }
@@ -911,8 +917,10 @@ modules:
             .iter()
             .map(|w| (w["from"].as_str().unwrap(), w["to"].as_str().unwrap()))
             .collect();
-        assert!(wiring.contains(&("linux_net.net_out", "web_srv.net_in")));
-        assert!(wiring.contains(&("web_srv.net_out", "linux_net.net_in")));
+        let net_out = crate::test_host::sub("$NET.net_out");
+        let net_in = crate::test_host::sub("$NET.net_in");
+        assert!(wiring.contains(&(net_out.as_str(), "web_srv.net_in")));
+        assert!(wiring.contains(&("web_srv.net_out", net_in.as_str())));
     }
 
     /// A component's config is its graph with its `runtime_override:`
@@ -930,21 +938,26 @@ wiring:
   - from: ip.net_out
     to: web.net_in
 ",
-            "\
+            &crate::test_host::sub(
+                "\
 kind: scenario
 name: split
 components:
   decoder:
     graph: decoder/graph.yaml
-    runtime_override: linux
+    runtime_override: $HOST
     port: 8080
 ",
+            ),
         );
         let s = parse(&path).unwrap();
         validate(&s, &path).unwrap();
         let config = component_config("decoder", &s, &path).unwrap();
-        assert_eq!(config["target"], "linux");
-        assert_eq!(config["wiring"][0]["from"], "linux_net.net_out");
+        assert_eq!(config["target"], crate::test_host::host());
+        assert_eq!(
+            config["wiring"][0]["from"],
+            crate::test_host::sub("$NET.net_out")
+        );
         assert_eq!(config["modules"].as_array().unwrap().len(), 2);
     }
 
@@ -957,13 +970,14 @@ components:
         let (_tmp, path) = make_split_tree(
             "et_override",
             "target: pi5\nmodules: []\nwiring: []\n",
-            "\
+            &crate::test_host::sub(
+                "\
 kind: scenario
 name: split
 components:
   decoder:
     graph: decoder/graph.yaml
-    runtime_override: linux
+    runtime_override: $HOST
   viewer:
     graph: viewer/graph.yaml
     host_page: viewer/viewer.html
@@ -972,11 +986,12 @@ host:
 bindings:
   - serve: viewer
 ",
+            ),
         );
         let s = parse(&path).unwrap();
         let decoder = s.components.get("decoder").unwrap();
         let viewer = s.components.get("viewer").unwrap();
-        assert_eq!(effective_target(&path, decoder), "linux");
+        assert_eq!(effective_target(&path, decoder), crate::test_host::host());
         assert_eq!(effective_target(&path, viewer), "wasm");
     }
 
@@ -991,8 +1006,8 @@ bindings:
     /// nothing else: a change made under `project`'s lock would still move the
     /// directory out from under a test here, and that surfaced as a merged YAML
     /// written into a temporary root another test had just removed.
-    fn cwd_lock() -> crate::project::tests::EnvLockGuard {
-        crate::project::tests::ENV_LOCK
+    fn cwd_lock() -> crate::project::test_env::EnvLockGuard {
+        crate::project::test_env::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1004,7 +1019,7 @@ bindings:
         let _g = cwd_lock();
         let (tmp, path) = make_split_tree(
             "wc_yaml",
-            "target: linux\nmodules:\n  - name: srv\n",
+            &crate::test_host::sub("target: $HOST\nmodules:\n  - name: srv\n"),
             "\
 kind: scenario
 name: write_component_test
@@ -1024,7 +1039,7 @@ components:
         );
         let parsed: serde_json::Value =
             serde_yaml::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
-        assert_eq!(parsed["target"], "linux");
+        assert_eq!(parsed["target"], crate::test_host::host());
     }
 
     // -------------------------------------------------------------
@@ -1036,9 +1051,13 @@ components:
         let fluxor = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let aliases = |t: &str| target_aliases(t, &fluxor);
         // A target places exactly the modules that name its runtime: the
-        // linux host shares bcm2712's module ABI, not its contracts, so a
+        // process host shares bcm2712's module ABI, not its contracts, so a
         // bare-metal `["bcm2712"]` module is not placed under it.
-        assert_eq!(aliases("linux"), vec!["linux".to_string()]);
+        let host = crate::test_host::host();
+        assert_eq!(
+            aliases(host),
+            vec![crate::test_host::host_runtime().to_string()]
+        );
         // A board resolves to its silicon's runtime; the board id itself is
         // NOT a legal `hardware_targets` token.
         assert_eq!(aliases("pi5"), vec!["bcm2712".to_string()]);
@@ -1066,17 +1085,17 @@ components:
             .map(|rt| rt.id)
             .collect();
         assert!(
-            !runtimes.is_empty() && !runtimes.contains(&"linux"),
+            !runtimes.is_empty() && !runtimes.contains(&crate::test_host::host_runtime()),
             "{runtimes:?}"
         );
     }
 
     #[test]
     fn validate_module_targets_rejects_silicon_mismatch_with_actionable_error() {
-        // A real linux scenario that lists a rp2350-only module —
+        // A real process host scenario that lists a rp2350-only module —
         // should be rejected. We use `wifi` (CYW43-only RP module)
         // because its hardware_targets manifest definitely doesn't
-        // include linux or bcm2712.
+        // include a process host or bcm2712.
         let _tmp = tempfile::Builder::new()
             .prefix("fluxor_scenario_test_mask_")
             .tempdir()
@@ -1085,7 +1104,8 @@ components:
         let graph = dir.join("graph.yaml");
         write!(
             fs::File::create(&graph).unwrap(),
-            "target: linux\nmodules:\n  - name: wifi\nwiring: []\n"
+            "{}",
+            crate::test_host::sub("target: $HOST\nmodules:\n  - name: wifi\nwiring: []\n")
         )
         .unwrap();
         let scenario = dir.join("scenario.yaml");
@@ -1134,10 +1154,10 @@ components:
     }
 
     #[test]
-    fn validate_module_targets_accepts_bcm2712_under_runtime_override_linux() {
+    fn validate_module_targets_accepts_bcm2712_under_a_process_host_override() {
         // The split-decoder pattern: a pi5 graph using foundation/http
-        // (hardware_targets = ["rp2350", "bcm2712"]) coerced to linux
-        // — should pass because target_aliases("linux") includes
+        // (hardware_targets = ["rp2350", "bcm2712"]) coerced to a process
+        // host — should pass because its target aliases include
         // "bcm2712".
         let _tmp = tempfile::Builder::new()
             .prefix("fluxor_scenario_test_mask_ok_")
@@ -1153,7 +1173,7 @@ components:
         let scenario = dir.join("scenario.yaml");
         write!(
             fs::File::create(&scenario).unwrap(),
-            "kind: scenario\nname: test\ncomponents:\n  c:\n    graph: graph.yaml\n    runtime_override: linux\n"
+            "{}", crate::test_host::sub("kind: scenario\nname: test\ncomponents:\n  c:\n    graph: graph.yaml\n    runtime_override: $HOST\n")
         )
         .unwrap();
         let s = parse(&scenario).unwrap();
@@ -1171,7 +1191,7 @@ components:
 
         match res {
             Ok(()) => {}
-            Err(e) => panic!("expected pass under runtime_override: linux, got: {e}"),
+            Err(e) => panic!("expected pass under a process host runtime_override, got: {e}"),
         }
     }
 }

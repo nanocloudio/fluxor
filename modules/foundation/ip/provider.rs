@@ -17,11 +17,9 @@ use super::*;
 use abi::contracts::net::policy as np;
 use abi::contracts::net::route as nr;
 use abi::kernel_abi::query_key;
-use fluxor_sdk::cores::net_tables::{Caller, NoHook, NoRealizer, Writer};
+use fluxor_sdk::cores::net_tables::{Caller, NoHook, NoRealizer, TableCall, Writer};
 
-const EINVAL: i32 = -22;
-const ENOSYS: i32 = -38;
-const ESRCH: i32 = -3;
+use abi::kernel_abi::answer::{INVALID, NO_SUBJECT, UNKNOWN_OP};
 
 /// What this provider realizes of `net.route`: segments (a workload
 /// address joins one through `ADDR_ADD`), peer routes reached directly, and
@@ -84,11 +82,11 @@ pub unsafe extern "C" fn ip_provider_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() || handle >= 0 {
-        return EINVAL;
+        return INVALID;
     }
     let s = &mut *(state as *mut IpState);
     if s.syscalls.is_null() {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let a: &mut [u8] = if arg.is_null() || arg_len == 0 {
         &mut []
@@ -101,7 +99,7 @@ pub unsafe extern "C" fn ip_provider_dispatch(
         core::slice::from_raw_parts_mut(data, data_len)
     };
     let Some(c) = caller(s) else {
-        return ESRCH;
+        return NO_SUBJECT;
     };
     let sys = s.syscalls;
     let is_live = move |w: Writer| live(sys, w);
@@ -119,12 +117,15 @@ pub unsafe extern "C" fn ip_provider_dispatch(
             i += 1;
         }
         let attached = move |id: u16| id != 0 && joined.contains(&id);
-        return route::store(s).dispatch(
-            c,
-            ROUTE_CAPS,
+        let call = TableCall {
+            caller: c,
             opcode,
-            a,
-            d,
+            arg: a,
+            data: d,
+        };
+        return route::store(s).dispatch(
+            call,
+            ROUTE_CAPS,
             &is_live,
             &attached,
             None::<&mut NoRealizer>,
@@ -137,9 +138,15 @@ pub unsafe extern "C" fn ip_provider_dispatch(
         if own || st.enforcer_attached(&is_live) {
             caps |= np::caps::ENFORCED;
         }
-        return st.dispatch(c, caps, false, opcode, a, d, &is_live, None::<&mut NoHook>);
+        let call = TableCall {
+            caller: c,
+            opcode,
+            arg: a,
+            data: d,
+        };
+        return st.dispatch(call, caps, false, &is_live, None::<&mut NoHook>);
     }
-    ENOSYS
+    UNKNOWN_OP
 }
 
 /// Whether segment `id` holds address `a16` as a workload's: the

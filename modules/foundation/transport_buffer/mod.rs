@@ -40,14 +40,6 @@
 //! | 4   | transport | u8   | 0 (udp) | 0 = udp, 1 = uart.                        |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -196,13 +188,15 @@ unsafe fn send_one(s: &mut TransportBufferState) -> usize {
             0
         }
     } else {
+        let to = DgPeer::V4 {
+            ip: s.dst_ip,
+            port: s.dst_port,
+        };
         s.endpoint.send_to(
             sys,
             s.net_out_chan,
-            s.dst_ip,
-            s.dst_port,
-            s.pending.as_ptr().add(off),
-            remaining,
+            to,
+            &s.pending[off..off + remaining],
             s.net_buf.as_mut_ptr(),
             NET_BUF_SIZE,
         )
@@ -324,13 +318,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<TransportBufferState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut TransportBufferState);
         s.init(syscalls as *const SyscallTable);
@@ -355,11 +349,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut TransportBufferState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         if s.transport == TRANSPORT_UART {
@@ -376,8 +370,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.net_in_chan,
             s.bind_port,
             s.dst_ip,
-            s.net_buf.as_mut_ptr(),
-            NET_BUF_SIZE,
+            &mut s.net_buf,
         );
         if s.endpoint.is_disabled() && s.disabled_warned == 0 {
             let msg = b"[transport_buffer] udp dst_ip unset/broadcast; forwarding disabled";

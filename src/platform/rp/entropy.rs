@@ -24,9 +24,11 @@
 //!   raw bit passes the SP 800-90B Repetition Count and Adaptive Proportion
 //!   Tests ([`RoscHealth`]) before it is conditioned; a failure stops the
 //!   source for good, so a pool it has not seeded stays unseeded and a draw
-//!   answers `EAGAIN`. The source declares itself
+//!   answers `RETRY`. The source declares itself
 //!   [`Quality::ConditionedRosc`], not a hardware CSPRNG, because it is not
-//!   one.
+//!   one. An operator re-validating the source reads it raw
+//!   (`diag::ENTROPY_RAW`, [`take_raw_samples`]): those samples share the pacing,
+//!   and are never credited to the pool or absorbed into it.
 
 /// How good the underlying entropy source is.
 ///
@@ -183,6 +185,73 @@ impl RoscCollector {
     pub fn failed(&self) -> bool {
         self.failures != 0
     }
+
+    /// Take a raw sample for the operator's raw-noise read
+    /// ([`take_raw_samples`]) at `now_us`, under the same pacing as
+    /// [`offer`](Self::offer): `None` while the interval since the source's
+    /// last sample, whoever took it, has not passed. Otherwise `read` gives
+    /// the bit, the sample becomes the source's last, and the answer is the
+    /// bit and the interval since the previous sample (`None` before the
+    /// first). The bit touches neither the byte being assembled for the pool
+    /// nor the health tests: it is never conditioned, credited or absorbed.
+    #[inline]
+    pub fn take_raw(
+        &mut self,
+        now_us: u64,
+        read: impl FnOnce() -> bool,
+    ) -> Option<(bool, Option<u64>)> {
+        let interval = match self.last_us {
+            Some(last) => {
+                let since = now_us.wrapping_sub(last);
+                if since < ROSC_MIN_SAMPLE_US {
+                    return None;
+                }
+                Some(since)
+            }
+            None => None,
+        };
+        self.last_us = Some(now_us);
+        Some((read(), interval))
+    }
+}
+
+/// The most samples one raw-noise read takes: the registry's `data_max` for
+/// `diag::ENTROPY_RAW`. At [`ROSC_MIN_SAMPLE_US`] apiece that is at least
+/// 630 µs and, with the clock read between samples, well under a millisecond:
+/// inside the 2 ms step deadline of the module that asks.
+pub const RAW_SAMPLES_MAX: usize = 64;
+
+/// One raw-noise read: up to [`RAW_SAMPLES_MAX`] samples into `out`, one a
+/// byte (0 or 1), each taken through `collector` at `now()` once
+/// [`ROSC_MIN_SAMPLE_US`] has passed since the source's last sample. Returns
+/// the samples taken and the least and greatest interval before one of them
+/// (0, 0 when none had a predecessor). Nothing reaches the pool.
+pub fn take_raw_samples(
+    collector: &mut RoscCollector,
+    out: &mut [u8],
+    mut now: impl FnMut() -> u64,
+    mut read: impl FnMut() -> bool,
+) -> (usize, u32, u32) {
+    let n = out.len().min(RAW_SAMPLES_MAX);
+    let (mut min, mut max) = (u32::MAX, 0u32);
+    for slot in &mut out[..n] {
+        let (bit, interval) = loop {
+            if let Some(taken) = collector.take_raw(now(), &mut read) {
+                break taken;
+            }
+            core::hint::spin_loop();
+        };
+        *slot = u8::from(bit);
+        if let Some(us) = interval {
+            let us = u32::try_from(us).unwrap_or(u32::MAX);
+            min = min.min(us);
+            max = max.max(us);
+        }
+    }
+    if min == u32::MAX {
+        min = 0;
+    }
+    (n, min, max)
 }
 
 impl Default for RoscCollector {
@@ -285,9 +354,16 @@ mod rp {
         Timeout,
     }
 
-    /// The ring oscillator's collector: boot's, then the domain loop's.
+    /// The ring oscillator's collector: boot's, then the domain loop's and
+    /// the raw-noise read's, which share its pacing.
     #[cfg(feature = "chip-rp2040")]
     static mut COLLECTOR: super::RoscCollector = super::RoscCollector::new();
+
+    // The raw-noise read reaches the collector from a module step without a
+    // lock, which is sound only where every step runs on the core whose loop
+    // samples it.
+    #[cfg(all(fluxor_raw_noise, feature = "smp"))]
+    compile_error!("[kernel] raw_noise on a part that steps modules on a second core needs the collector locked");
 
     /// One `RANDOMBIT` sample offered to the collector, and the byte it
     /// completes conditioned into the pool. Logs a health-test failure once.
@@ -324,7 +400,7 @@ mod rp {
     /// Seed the pool before any module is constructed: on RP2040, 2,048
     /// ring-oscillator samples taken back to back at their pace; on RP2350,
     /// 64 TRNG bytes. A source that fails leaves the pool unseeded, and every
-    /// draw answers `EAGAIN` (RP2040) or `ERROR` (RP2350). Returns the
+    /// draw answers `RETRY` (RP2040) or `FAILED` (RP2350). Returns the
     /// microseconds it took.
     pub fn seed_at_boot() -> u64 {
         let t0 = crate::platform::rp::timer::now_us();
@@ -369,8 +445,33 @@ mod rp {
         };
     }
 
-    /// Fill `out` from the pool: 0, `EAGAIN` while it is not yet seeded, or
-    /// `ERROR` when the source failed.
+    /// The raw-noise read behind `diag::ENTROPY_RAW`, on a silicon whose
+    /// target declares a slow raw source (`[kernel] raw_noise`): up to
+    /// [`RAW_SAMPLES_MAX`](super::RAW_SAMPLES_MAX) `RANDOMBIT` samples into
+    /// `out`, paced with the domain loop's through the one collector, so no
+    /// sample lands within `ROSC_MIN_SAMPLE_US` of another. Returns the
+    /// samples taken and the least and greatest interval before one. The
+    /// samples are never credited to the pool nor absorbed into it, so
+    /// nothing disclosed here is seed material; and they pass no health
+    /// test, so an operator can read a source the tests have stopped.
+    #[cfg(fluxor_raw_noise)]
+    pub fn raw_noise(out: &mut [u8]) -> (usize, u32, u32) {
+        use crate::platform::chip::{ROSC_BASE, ROSC_RANDOMBIT_OFFSET};
+        use crate::platform::rp::regs::read32;
+        let addr = ROSC_BASE as usize + ROSC_RANDOMBIT_OFFSET as usize;
+        // SAFETY: a module step on core 0, between the domain loop's
+        // `poll`s: on a one-core part the collector's only user at this
+        // moment.
+        let collector = unsafe { &mut *core::ptr::addr_of_mut!(COLLECTOR) };
+        super::take_raw_samples(collector, out, crate::platform::rp::timer::now_us, || {
+            // SAFETY: the generated ROSC base and offset for this silicon;
+            // RANDOMBIT is read-only.
+            unsafe { read32(addr) & 1 != 0 }
+        })
+    }
+
+    /// Fill `out` from the pool: 0, `RETRY` while it is not yet seeded, or
+    /// `FAILED` when the source failed.
     pub fn fill(out: &mut [u8]) -> i32 {
         #[cfg(feature = "chip-rp2040")]
         {
@@ -382,7 +483,7 @@ mod rp {
                 Ok(rc) => rc,
                 Err(e) => {
                     crate::error!("[entropy] refusing to produce key material: {e:?}");
-                    crate::kernel::sys::errno::ERROR
+                    crate::kernel::sys::answer::FAILED
                 }
             }
         }

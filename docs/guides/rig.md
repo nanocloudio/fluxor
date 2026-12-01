@@ -46,14 +46,10 @@ interface picotool drives. With those, `picotool load -f image.uf2` takes
 a *running* board into BOOTSEL, flashes it and reboots it — one command,
 no button, no drive.
 
-Host setup, once:
-
-```
-# picotool needs to open the device without root.
-echo 'SUBSYSTEM=="usb", ATTRS{idVendor}=="2e8a", MODE="0666", TAG+="uaccess"' \
-  | sudo tee /etc/udev/rules.d/99-picotool.rules
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
+Host setup, once: picotool must open the device without root, so the
+host's device-permission rule grants the operator access to USB devices of
+vendor `2e8a` (the Raspberry Pi vendor id). Each host's docs
+([host docs](../hosts/)) give the rule in that host's form.
 
 The deploy, power and console backends for the board go on the discovery
 path — `$FLUXOR_BACKEND_PATH`, or `~/.local/share/fluxor/backends/`;

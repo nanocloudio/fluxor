@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 fluxor-abi = { path = "../../../crates/fluxor-abi" }
 fluxor-host-lane = { path = "../lane" }
-fluxor-contracts = { path = "../../../contracts", default-features = false, features = ["alloc"] }
+fluxor-contracts = { path = "../../../crates/fluxor-contracts", default-features = false, features = ["alloc"] }
 libc = "0.2.186"
 
 [lints]

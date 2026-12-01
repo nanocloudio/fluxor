@@ -92,10 +92,15 @@ pub enum OwnerState {
     Revoked,
     /// Reversible quiesce: admission is closed (`authorize_admit` fails)
     /// and the scheduler skips the owner's graphs, but held resources stay
-    /// valid (`authorize_use` passes) so `owner_resume` restores the exact
-    /// pre-pause posture. Weaker than `Draining` — no `module_drain`, no
+    /// valid (use of a held handle is state-blind) so `owner_resume`
+    /// restores the exact pre-pause posture. Weaker than `Draining` — no `module_drain`, no
     /// channel-empty requirement.
     Paused,
+    /// Admitted for work a provider realises asynchronously
+    /// (`workload::admission`): committed, holding its slot and its uid, and
+    /// admitting nothing new until the provider reports the work realised
+    /// (it becomes `Active`) or failed (it is released).
+    Creating,
 }
 
 /// One ledger line of an owner: bytes charged against a cap (0 = uncapped).
@@ -520,23 +525,6 @@ impl OwnerTable {
         None
     }
 
-    /// True when `h` may keep USING resources it already holds — established
-    /// connections, held provider handles, committed queue slots. `Active`,
-    /// `Draining`, and `Paused` qualify: a draining owner keeps serving until
-    /// revoked, and a paused owner keeps everything it holds — pause is
-    /// reversible, so revoking use would turn resume into a partial
-    /// re-admission.
-    pub fn authorize_use(&self, h: OwnerHandle) -> bool {
-        self.lookup(h)
-            .map(|e| {
-                matches!(
-                    e.state,
-                    OwnerState::Active | OwnerState::Draining | OwnerState::Paused
-                )
-            })
-            .unwrap_or(false)
-    }
-
     /// True when `h` may ADMIT new work — new allocation, open, accept, queue
     /// grant, timer arm. Only `Active` qualifies: admission closes the moment
     /// a drain begins, which is what lets in-flight work run dry. A `Paused`
@@ -803,13 +791,4 @@ impl Default for OwnerTable {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Cross-owner access predicate: a caller may touch a target resource when the
-/// target is node-owned or the same owner — slot and generation both, so a
-/// resource stamped by an owner that is gone is never the next owner of its
-/// slot's. Explicit cross-owner bindings are not modeled by this predicate.
-#[inline]
-pub fn same_or_node(caller: OwnerHandle, target: OwnerHandle) -> bool {
-    target.is_node() || caller == target
 }

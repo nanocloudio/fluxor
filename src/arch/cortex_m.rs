@@ -258,6 +258,9 @@ pub mod fault {
     /// Configurable Fault Status Register — which fault, and why.
     #[cfg(not(armv6m))]
     const CFSR: usize = 0xE000_ED28;
+    /// HardFault Status Register — why a fault escalated.
+    #[cfg(not(armv6m))]
+    const HFSR: usize = 0xE000_ED2C;
     /// Bus Fault Address Register — the address that faulted.
     #[cfg(not(armv6m))]
     const BFAR: usize = 0xE000_ED38;
@@ -277,6 +280,20 @@ pub mod fault {
         {
             // SAFETY: a defined SCB register on this architecture.
             unsafe { core::ptr::read_volatile(CFSR as *const u32) }
+        }
+    }
+
+    /// Read `HFSR`, or 0 where the architecture has no such register.
+    #[inline]
+    pub fn escalation() -> u32 {
+        #[cfg(armv6m)]
+        {
+            0
+        }
+        #[cfg(not(armv6m))]
+        {
+            // SAFETY: a defined SCB register on this architecture.
+            unsafe { core::ptr::read_volatile(HFSR as *const u32) }
         }
     }
 

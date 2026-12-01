@@ -27,7 +27,7 @@ grants = ["timer.discipline"]
 # a poll interval.
 #
 # Privileged (`timer.discipline`): DISCIPLINE decides every validity window on
-# the node. Unauthenticated NTP is the same trust Linux gives chrony/timesyncd
+# the node. Unauthenticated NTP is the same trust a desktop OS gives its time daemon
 # by default; a signed source (roughtime / NTS) is the upgrade path.
 #
 # Logs: `[sntp] sync n=<agreeing> got=<replies> spread_us= err_us= unix_ms=

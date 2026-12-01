@@ -22,7 +22,7 @@
 //     named revision of a named source — durability is bounded by
 //     the source's revision log.
 //
-// "Ok / errno" cannot express any of that. The `Fence` enum carries
+// "Ok / answer" cannot express any of that. The `Fence` enum carries
 // it: every storage op that completes successfully returns the
 // strongest fence the provider actually achieved. Consumers store
 // it, gossip it, or refuse to proceed until the achieved fence
@@ -408,7 +408,7 @@ pub mod trailer {
 /// `provider_query(handle, kernel_abi::query_key::LAST_FENCE, …)`;
 /// the kernel forwards that as `provider::provider_call(handle,
 /// QUERY_OP, out, out_len)`. Routing through `provider_call` is the
-/// load-bearing piece: it resolves the contract from the FD tag and
+/// load-bearing piece: it resolves the contract from the handle tag and
 /// invokes the contract's vtable, which strips the tag before
 /// re-entering the provider dispatch. PIC modules answer this
 /// opcode through the same dispatch function they already export —
@@ -420,12 +420,12 @@ pub mod trailer {
 ///   - On success the provider writes the prefix-tagged
 ///     `Fence::encode` bytes into `arg` and returns the byte count.
 ///   - For a handle the provider does not own (closed, stale, or
-///     out of range) the provider returns `ENOSYS`. `EINVAL` is
+///     out of range) the provider returns `UNKNOWN_OP`. `INVALID` is
 ///     reserved for malformed calls (null `arg`, undersized
 ///     `arg_len`).
 ///
 /// Class byte 0x00 (COMMON) is intentional — fence query is
-/// cross-cutting and the contract is resolved from the handle's FD
+/// cross-cutting and the contract is resolved from the handle's
 /// tag rather than from the opcode class byte.
 pub use super::registry::kernel::QUERY_OP;
 

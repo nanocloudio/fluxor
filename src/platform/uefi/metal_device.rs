@@ -3,13 +3,13 @@
 // PCI by handle and MSI vectors.
 //
 // DMA memory is ordinary cacheable RAM carved from the zone, for both the
-// coherent and the streaming kind. The machines this runtime targets (QEMU,
-// Nitro) keep PCI I/O coherent with the CPU's caches and do not translate
-// device addresses, so a buffer's CPU address is its device address.
+// coherent and the streaming kind. The virtual machines this runtime targets
+// keep PCI I/O coherent with the CPU's caches and do not translate device
+// addresses, so a buffer's CPU address is its device address.
 
 use crate::abi::contracts::hal::pcie_device;
 use crate::arch::aarch64::{gic, mmio};
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 use super::{acpi, pci};
 
@@ -56,7 +56,7 @@ pub fn configure(machine: &acpi::Machine) {
 }
 
 /// The `metal_device` table: the devices' memory BARs as apertures, DMA
-/// memory carved from the zone (one arena for both kinds: QEMU and Nitro keep
+/// memory carved from the zone (one arena for both kinds: the machines keep
 /// PCI I/O coherent with the caches), and no scan-before-bind PCI table.
 pub static METAL_DEVICE: crate::kernel::module::metal_device::MetalDeviceOps =
     crate::kernel::module::metal_device::MetalDeviceOps {
@@ -106,7 +106,7 @@ pub fn handle_slots() -> usize {
 fn answer_msi(arg: &mut [u8], raises: Raises, vector: u32, target: u64, data: u32) -> i32 {
     use pcie_device::msi;
     let Some(slot) = vectors().iter().position(|v| v.0 == Raises::Free) else {
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     };
     vectors()[slot] = (raises, false);
     let out = &mut arg[..msi::ARG_LEN];
@@ -124,7 +124,7 @@ fn answer_msi(arg: &mut [u8], raises: Raises, vector: u32, target: u64, data: u3
 fn msi_alloc(handle: i32, arg: &mut [u8]) -> i32 {
     const V2M_SETSPI: u64 = 0x040;
     if arg.len() < pcie_device::msi::ARG_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if let Some(rid) = pci::requester_id(handle) {
         let device_id = facts().device_id(rid);
@@ -133,17 +133,17 @@ fn msi_alloc(handle: i32, arg: &mut [u8]) -> i32 {
                 Ok((target, data, lpi)) => answer_msi(arg, Raises::Lpi(lpi), data, target, data),
                 Err(why) => {
                     crate::error!("[its] msi refused: {why}");
-                    errno::ENOMEM
+                    answer::NO_MEMORY
                 }
             };
         }
     }
     let f = facts();
     if f.v2m_base == 0 {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     if f.v2m_next_spi >= f.v2m_end_spi {
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     }
     let spi = f.v2m_next_spi;
     let rc = answer_msi(arg, Raises::Spi(spi), spi, f.v2m_base + V2M_SETSPI, spi);
@@ -154,10 +154,10 @@ fn msi_alloc(handle: i32, arg: &mut [u8]) -> i32 {
 }
 
 /// Bind the doorbell an MSI vector rings: its interrupt then signals it.
-/// `EBADF` for an index that names no vector, or one already bound.
+/// `BAD_HANDLE` for an index that names no vector, or one already bound.
 fn bind_doorbell(handle: i32, arg: &[u8]) -> i32 {
     let Some((doorbell, _)) = crate::abi::kernel_abi::doorbell::parse_bind(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     let Some(v) = handle
         .checked_sub(VECTOR_BASE)
@@ -165,7 +165,7 @@ fn bind_doorbell(handle: i32, arg: &[u8]) -> i32 {
         .and_then(|i| vectors().get_mut(i))
         .filter(|v| v.0 != Raises::Free && !v.1)
     else {
-        return errno::EBADF;
+        return answer::BAD_HANDLE;
     };
     let rc = match v.0 {
         Raises::Lpi(lpi) => gic::bind_lpi(lpi, doorbell as i32),
@@ -182,7 +182,7 @@ fn bind_doorbell(handle: i32, arg: &[u8]) -> i32 {
                 0,
             )
         }
-        Raises::Free => errno::EBADF,
+        Raises::Free => answer::BAD_HANDLE,
     };
     if rc == 0 {
         v.1 = true;
@@ -200,7 +200,7 @@ pub fn dispatch(
     match opcode {
         pcie_device::BIND => {
             if arg.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             pci::bind(arg)
         }
@@ -214,6 +214,6 @@ pub fn dispatch(
         pcie_device::MSI_ALLOC => msi_alloc(handle, arg),
         crate::abi::kernel_abi::doorbell::BIND_DOORBELL => bind_doorbell(handle, arg),
         pcie_device::INFO => pci::info(handle, arg),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }

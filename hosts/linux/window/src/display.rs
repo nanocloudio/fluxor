@@ -164,7 +164,7 @@ pub fn extent_record(width: u32, height: u32, epoch: u32) -> [u8; surface_traits
         audio_channels: 0,
         audio_rate_hz: 0,
         epoch,
-        authority: surface_traits::AUTHORITY_LINUX,
+        authority: surface_traits::AUTHORITY_HOST,
         display_count: 1,
         dpr_eighths: surface_traits::DPR_1X,
     })

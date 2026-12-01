@@ -16,10 +16,10 @@ pub use super::super::registry::monitor::FAULT_MONITOR_POP;
 /// Kernel signals the event whenever any module faults. Only one subscriber.
 pub use super::super::registry::monitor::FAULT_MONITOR_SUBSCRIBE;
 /// Query per-module fault stats. handle=module_idx, arg=12-byte output
-/// buffer (FaultStats layout). Returns 0 or negative errno.
+/// buffer (FaultStats layout). Returns 0 or negative answer.
 pub use super::super::registry::monitor::FAULT_STATS_QUERY;
 /// Query a module's scheduler-visible state. handle=module_idx,
-/// arg=`MODULE_STATE_LEN`-byte output buffer (or larger, for the name). Returns 0 or negative errno.
+/// arg=`MODULE_STATE_LEN`-byte output buffer (or larger, for the name). Returns 0 or negative answer.
 ///
 /// This is what settles "why is this module not being stepped?" without
 /// inference. The scheduler already tracks every field; until this
@@ -56,7 +56,7 @@ pub use super::super::registry::monitor::FAULT_STATS_QUERY;
 /// could trust.
 pub use super::super::registry::monitor::MODULE_STATE_QUERY;
 /// Query step timing histogram. handle=module_idx (or -1 for global),
-/// arg=output buffer of 8*u32 (bucket counts). Returns 0 or errno.
+/// arg=output buffer of 8*u32 (bucket counts). Returns 0 or answer.
 pub use super::super::registry::monitor::STEP_HISTOGRAM_QUERY;
 
 /// The fixed header `MODULE_STATE_QUERY` always writes. A variable
@@ -97,7 +97,7 @@ pub mod module_state_flags {
 /// Raise a fault against a module. handle=-1,
 /// arg=[module_idx:u16 LE, fault_kind:u8]. Fault kinds mirror
 /// `step_guard::fault_type::*` (TIMEOUT=1, STEP_ERROR=2, MPU_FAULT=4,
-/// DRAIN_TIMEOUT=5). Returns 0 or -errno.
+/// DRAIN_TIMEOUT=5). Returns 0 or -answer.
 pub use super::super::registry::monitor::FAULT_RAISE;
 
 /// Query arena memory usage. handle=-1.
@@ -107,7 +107,7 @@ pub use super::super::registry::monitor::ARENA_USAGE;
 
 /// Query an interrupt-mode module's metrics. handle=-1, arg=[mode:u8, slot:u8]
 /// (2 bytes input). `mode` is the `ExecMode` byte of an interrupt mode
-/// (2 = `timer`, 3 = `irq`; any other byte is `EINVAL`); `slot` is the slot
+/// (2 = `timer`, 3 = `irq`; any other byte is `INVALID`); `slot` is the slot
 /// index within that mode. On success, writes the 24-byte metrics record to
 /// the arg buffer.
 pub use super::super::registry::monitor::INTERRUPT_METRICS;

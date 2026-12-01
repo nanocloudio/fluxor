@@ -27,9 +27,9 @@
 // `append_path` / `matches_format` helpers and calls `finish_scan` to
 // sort + derive the count. It answers true once the scan is decided (done,
 // or failed for real) and false while the backend answered "not yet"
-// (`EAGAIN`): the core then asks again on the very next step, and a
+// (`RETRY`): the core then asks again on the very next step, and a
 // backend that holds a listing cursor (`scan_handle`) resumes from it.
-// `backend_open_handle` answering `EAGAIN` is likewise re-asked on the
+// `backend_open_handle` answering `RETRY` is likewise re-asked on the
 // next step; only decided failures (a missing file or directory) wait for
 // the slow retry.
 
@@ -89,7 +89,7 @@ macro_rules! bank_stream {
             /// Backend handle for the currently selected path (-1 when nothing
             /// is open: between selections, or in preset-selector mode where no
             /// paths are configured).
-            pub fs_fd: i32,
+            pub fs_file: i32,
 
             /// Total navigation positions. Set explicitly via `item_count` /
             /// `file_count` or derived from the count of populated path slots.
@@ -115,8 +115,8 @@ macro_rules! bank_stream {
 
             /// Inter-cycle pause in milliseconds. After hitting EOF on the
             /// current file with `auto_advance` on, the player waits this long
-            /// before opening the next file. `0` (the default) preserves
-            /// legacy back-to-back streaming. Useful for slideshow-style
+            /// before opening the next file. `0` (the default) streams the
+            /// files back to back. Useful for slideshow-style
             /// graphs where a downstream codec needs time to decode/present
             /// the buffered frame before the next one arrives — without it,
             /// the player cycles the directory at channel-write speed (many
@@ -173,7 +173,7 @@ macro_rules! bank_stream {
             /// (-1 otherwise), so a scan the backend interrupted resumes at its
             /// cursor instead of starting over.
             pub scan_handle: i32,
-            /// 1 when the last open answered `EAGAIN`: re-asked next step.
+            /// 1 when the last open answered `RETRY`: re-asked next step.
             pub open_again: u8,
             pub _pad_scan: [u8; 3],
 
@@ -186,7 +186,7 @@ macro_rules! bank_stream {
             /// `total_bytes_emitted` at the previous heartbeat + consecutive
             /// heartbeats with no byte progress while a file is open — the
             /// heartbeat's `stall=` field. Non-zero with `paused=0` and a
-            /// valid fd means the downstream is not draining.
+            /// valid file means the downstream is not draining.
             pub hb_last_bytes: u32,
             pub hb_stall: u16,
             /// FMP commands consumed from `ctrl_chan` (toggle / next / prev
@@ -274,7 +274,7 @@ macro_rules! bank_stream {
                 // Directory-scan mode — auto-populates `paths[]` from a live
                 // enumeration at init. Use this for `standard` examples
                 // where the user just drops files into `/audio` or `/images`
-                // on the SD card (or under cwd on Linux); the player discovers
+                // on the SD card (or under cwd on a process host); the player discovers
                 // them on its first tick and cycles through whatever's there.
                 // `dir` and `path_*` are mutually exclusive: if both are set
                 // the directory scan wins (paths from `dir` overwrite any
@@ -316,7 +316,7 @@ macro_rules! bank_stream {
         }
 
         /// Open the path at slot `idx` via the backend. Returns true on
-        /// success. Failure leaves `fs_fd = -1`; the next pass-through tick
+        /// success. Failure leaves `fs_file = -1`; the next pass-through tick
         /// silently produces no bytes (consumer just sees EOF / silence).
         #[inline]
         pub unsafe fn fs_open_index(s: &mut BankState, idx: u16) -> bool {
@@ -330,14 +330,14 @@ macro_rules! bank_stream {
             }
             let mut path = [0u8; MAX_PATH_LEN];
             path[..n].copy_from_slice(&s.paths[idx as usize][..n]);
-            let fd = backend_open_handle(s, path.as_mut_ptr(), n);
+            let file = backend_open_handle(s, path.as_mut_ptr(), n);
             // "Not yet" is asked again on the next step; a decided failure waits
             // for the slow retry.
-            s.open_again = u8::from(fd == E_AGAIN);
-            if fd < 0 {
+            s.open_again = u8::from(file == answer::RETRY);
+            if file < 0 {
                 return false;
             }
-            s.fs_fd = fd;
+            s.fs_file = file;
             // Fresh open: drop any stale pending writes from the previous
             // file. The output channel's HUP flag is left alone — its only
             // setter is `select_index`, which is the boundary signal the
@@ -438,7 +438,7 @@ macro_rules! bank_stream {
 
         /// Finalise a backend directory scan: sort the populated `paths[]`
         /// case-insensitively so playback order is stable across providers
-        /// (Linux `readdir` returns inode order, FAT32 returns insertion order,
+        /// (a host directory listing returns inode order, FAT32 returns insertion order,
         /// neither is human-friendly), then derive `count` from the scan if the
         /// user didn't set `item_count`/`file_count`. Bubble sort is fine —
         /// `MAX_PATHS = 16`, so at most 120 comparisons.
@@ -605,10 +605,10 @@ macro_rules! bank_stream {
         ) -> i32 {
             unsafe {
                 if syscalls.is_null() || state.is_null() {
-                    return -1;
+                    return $crate::abi::answer::INVALID;
                 }
                 if state_size < core::mem::size_of::<BankState>() {
-                    return -2;
+                    return $crate::abi::answer::NO_MEMORY;
                 }
                 let s = &mut *(state as *mut BankState);
                 core::ptr::write_bytes(
@@ -621,7 +621,7 @@ macro_rules! bank_stream {
                 s.out_chans[1] = dev_channel_port(&*s.syscalls, 1, 1);
                 s.out_count = if s.out_chans[1] >= 0 { 2 } else { 1 };
                 s.ctrl_chan = ctrl_chan;
-                s.fs_fd = -1;
+                s.fs_file = -1;
                 s.scan_handle = -1;
                 s.phase = BankPhase::Init;
                 s.mode = MODE_LOOP;
@@ -629,8 +629,8 @@ macro_rules! bank_stream {
 
                 let is_tlv = !params.is_null()
                     && params_len >= 4
-                    && *params == 0xFE
-                    && *params.add(1) == 0x01;
+                    && *params == $crate::TLV_MAGIC
+                    && *params.add(1) == $crate::TLV_VERSION;
                 if is_tlv {
                     params_def::parse_tlv(s, params, params_len);
                 } else {
@@ -653,11 +653,11 @@ macro_rules! bank_stream {
         pub extern "C" fn module_step(state: *mut u8) -> i32 {
             unsafe {
                 if state.is_null() {
-                    return -1;
+                    return $crate::abi::answer::INVALID;
                 }
                 let s = &mut *(state as *mut BankState);
                 if s.syscalls.is_null() {
-                    return -1;
+                    return $crate::abi::answer::INVALID;
                 }
 
                 // Periodic heartbeat (~500 ms at tick_us=100). Surfaces
@@ -667,7 +667,10 @@ macro_rules! bank_stream {
                 // format as `[fat32] hb`.
                 s.tick_count = s.tick_count.wrapping_add(1);
                 if s.tick_count.is_multiple_of(5000) {
-                    let mut buf = [0u8; 96];
+                    // The labels (75 bytes here, 7 for the backend's
+                    // `stall=` tail) and ten `u32` fields of up to ten digits
+                    // each: 182 bytes at most, written unchecked.
+                    let mut buf = [0u8; 192];
                     let p = buf.as_mut_ptr();
                     let pfx = b"[bank] hb phase=";
                     let mut q = 0usize;
@@ -702,14 +705,14 @@ macro_rules! bank_stream {
                         t += 1;
                     }
                     q += fmt_u32_raw(p.add(q), s.index as u32);
-                    let fd = b" fd=";
+                    let file = b" file=";
                     let mut t = 0;
-                    while t < fd.len() {
-                        *p.add(q) = fd[t];
+                    while t < file.len() {
+                        *p.add(q) = file[t];
                         q += 1;
                         t += 1;
                     }
-                    q += fmt_u32_raw(p.add(q), s.fs_fd as u32);
+                    q += fmt_u32_raw(p.add(q), s.fs_file as u32);
                     let ps = b" paused=";
                     let mut t = 0;
                     while t < ps.len() {
@@ -769,7 +772,7 @@ macro_rules! bank_stream {
                 // Prompt continuation — on bare-metal targets the provider
                 // (fat32) reads the boot sector + GPT entries + FAT chain before
                 // it can answer, and its directory walks and opens answer
-                // `EAGAIN` ("not yet, ask again") while their sectors are fetched
+                // `RETRY` ("not yet, ask again") while their sectors are fetched
                 // between steps. A scan or open answered that way is re-asked on
                 // the very next step; the scan resumes at its cursor.
                 if s.dir_path_len > 0 && s.dir_scanned == 0 && backend_scan(s) {
@@ -784,7 +787,7 @@ macro_rules! bank_stream {
                         emit_notification(s);
                     }
                 }
-                if s.fs_fd < 0 && s.open_again != 0 && s.path_count > 0 && s.count > 0 {
+                if s.fs_file < 0 && s.open_again != 0 && s.path_count > 0 && s.count > 0 {
                     fs_open_index(s, s.index);
                 }
 
@@ -797,9 +800,9 @@ macro_rules! bank_stream {
                     if s.dir_path_len > 0 && s.path_count == 0 && s.dir_scanned != 0 {
                         s.dir_scanned = 0;
                     }
-                    // Path-mode retry: re-open the selected index when fs_fd
+                    // Path-mode retry: re-open the selected index when fs_file
                     // is unset and we have at least one configured path.
-                    if s.fs_fd < 0 && s.open_again == 0 && s.path_count > 0 && s.count > 0 {
+                    if s.fs_file < 0 && s.open_again == 0 && s.path_count > 0 && s.count > 0 {
                         fs_open_index(s, s.index);
                     }
                 }
@@ -911,11 +914,11 @@ macro_rules! bank_stream {
                         }
                     }
 
-                    if s.fs_fd < 0 {
+                    if s.fs_file < 0 {
                         // No file open — most likely paused at EOF in `once`
                         // mode. Idle until a navigation command opens a fresh
                         // file (or until pause is toggled off, which still
-                        // requires an open fd).
+                        // requires an open file).
                         return 0;
                     }
 

@@ -11,14 +11,6 @@
 //! 200-tick period slot (`fast=0`, dt up to ~800 ms at tick_us=4000).
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -56,10 +48,10 @@ pub extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if state.is_null() || syscalls.is_null() {
-        return -1;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     unsafe {
         let s = &mut *(state as *mut State);
@@ -75,7 +67,7 @@ pub extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut State);
         if s.syscalls.is_null() || s.in_chan < 0 {
@@ -104,7 +96,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
         ]);
         let now = dev_millis(sys);
-        // A zeroed clock (e.g. the timer contract call failing ENOSYS
+        // A zeroed clock (e.g. the timer contract call failing UNKNOWN_OP
         // because `[[resources]]` didn't declare it) would fake dt=0
         // and make every delivery look instant — fail loudly instead.
         if now == 0 || sent == 0 {

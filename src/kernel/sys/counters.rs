@@ -24,7 +24,7 @@
 use crate::arch::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::abi::contracts::counters as wire;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::sys::guard::KernelGuard;
 use crate::kernel::sys::hal;
 
@@ -205,10 +205,10 @@ pub fn dispatch(op: u32, arg: &mut [u8]) -> i32 {
     let record = match op {
         wire::DESCRIBE => wire::encode_describe(&describe()),
         wire::READ => wire::encode_read(&read()),
-        _ => return errno::ENOSYS,
+        _ => return answer::UNKNOWN_OP,
     };
     let (Some(record), Some(out)) = (record, arg.get_mut(..wire::READ_SIZE)) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     out.copy_from_slice(&record);
     0

@@ -25,10 +25,10 @@
 // - Ops that transform bytes (`SIGN`, `ECDH`, the AEADs, `SHARE_REWRAP`)
 //   work IN PLACE: the input is the head of `data` and the answer is
 //   written over `data` from byte 0.
-// - An answer that does not fit `data` is `ERANGE`. An op whose answer has
-//   no fixed length carries a `len` field in `arg`; on `ERANGE` the vault
+// - An answer that does not fit `data` is `SHORT_BUFFER`. An op whose answer has
+//   no fixed length carries a `len` field in `arg`; on `SHORT_BUFFER` the vault
 //   writes the length it needs there. Nothing is consumed or minted by a
-//   call answered `ERANGE`.
+//   call answered `SHORT_BUFFER`.
 //
 // ## Resumable `SIGN`
 //
@@ -36,27 +36,29 @@
 // (P-256, RSA, ML-DSA: [`describe_suite::flags::RESUMABLE_SIGN`]) signs as
 // a job the vault keeps against the key:
 //
-// 1. The call that starts the job answers `EAGAIN`, always.
+// 1. The call that starts the job answers `RETRY`, always.
 // 2. The caller repeats the IDENTICAL call — same handle, same `arg`, same
 //    input bytes at the head of `data` — once per step. Each answers
-//    `EAGAIN` until the last, which writes the signature over `data` and
+//    `RETRY` until the last, which writes the signature over `data` and
 //    returns its length.
-// 3. A different `SIGN` on a key whose job is under way answers `EBUSY` and
+// 3. A different `SIGN` on a key whose job is under way answers `BUSY` and
 //    starts nothing; the caller asks again later. A job not advanced for
 //    [`sign::JOB_IDLE_MS`] is abandoned, and the next call on the key
 //    replaces it.
-// 4. `EBUSY` also answers a call that finds every job the vault can hold
+// 4. `BUSY` also answers a call that finds every job the vault can hold
 //    already under way.
 //
-// A backend that signs whole (a token) never answers `EAGAIN`; a caller
+// A backend that signs whole (a token) never answers `RETRY`; a caller
 // handles it anyway. Backend facts — which suites exist, how big each
 // answer is, which sign resumably — come from [`DESCRIBE_SUITE`]; the
 // isolation a backend gives comes from [`CUSTODY`]. A consumer MUST NOT claim
 // a hardware guarantee it did not read from `CUSTODY`.
 
+use crate::wire::le;
+
 /// Import a private key. handle=-1. arg in [`store`]; `data` in = the key's
 /// bytes (their length is the key's). Returns an opaque handle (>= 0) or a
-/// negative errno. Pass the handle back unmodified; do not decode it.
+/// negative answer. Pass the handle back unmodified; do not decode it.
 ///
 /// STORE is an *import* path: the key existed outside the backend and is
 /// received-then-wiped, not never-present. A non-extractable backend may
@@ -75,7 +77,7 @@ pub use super::super::registry::key_vault::STORE;
 /// ECDH: derive the shared secret. handle = the key (must permit
 /// [`usage::AGREE`]). arg inout [`ecdh`]; `data` inout: the peer's public
 /// key in its first `len` bytes, the shared secret written over `data` from
-/// byte 0. Returns the secret's length (32 for P-256), `ERANGE` with the
+/// byte 0. Returns the secret's length (32 for P-256), `SHORT_BUFFER` with the
 /// requirement in `len`.
 ///
 /// A signing key used for key agreement is a cross-purpose reuse, and the
@@ -85,7 +87,7 @@ pub use super::super::registry::key_vault::ECDH;
 /// Sign with the key. handle = the key (must permit [`usage::SIGN`]). arg
 /// inout [`sign`]; `data` inout: the input in its first `len` bytes, the
 /// signature written over `data` from byte 0. Returns the signature's
-/// length; `ERANGE` with the requirement in `len`; `EAGAIN` / `EBUSY` under
+/// length; `SHORT_BUFFER` with the requirement in `len`; `RETRY` / `BUSY` under
 /// the resumable rule (module header).
 ///
 /// `mode` is on the wire rather than inferred from the suite — see
@@ -112,7 +114,7 @@ pub use super::super::registry::key_vault::SIGN;
 
 /// Verify a signature. arg in [`verify`]; `data` in = message ‖ signature ‖
 /// public key, at the lengths `arg` gives. Returns 1 if valid, 0 if not,
-/// a negative errno on malformed input.
+/// a negative answer on malformed input.
 ///
 /// With handle=-1: ECDSA P-256 under the caller's public key (the stored
 /// keys are not consulted). The message is the digest; the signature is the
@@ -131,7 +133,7 @@ pub use super::super::registry::key_vault::DESTROY;
 
 /// Generate a key inside the backend. handle=-1. arg inout [`generate`];
 /// `data` out = the public key. Returns an opaque handle (>= 0), with the
-/// public key's length in `len`; `ERANGE` with the requirement in `len`.
+/// public key's length in `len`; `SHORT_BUFFER` with the requirement in `len`.
 ///
 /// The private key is born in backend custody and never exists in the
 /// clear anywhere — the only path that gives true "key never leaves", and
@@ -145,7 +147,7 @@ pub use super::super::registry::key_vault::GENERATE;
 /// The key's public half (for JWK/JWKS/kid derivation). handle = the key
 /// (must permit [`usage::EXPORT_PUBLIC`], which never implies the private
 /// half may be exported). arg out [`public`]; `data` out = the public key.
-/// Returns its length; `ERANGE` with the requirement in `arg`.
+/// Returns its length; `SHORT_BUFFER` with the requirement in `arg`.
 pub use super::super::registry::key_vault::PUBLIC;
 
 /// The backend's custody. handle=-1. arg out `[custody u8]` (a
@@ -160,16 +162,16 @@ pub use super::super::registry::key_vault::CUSTODY;
 /// Open the key named by `label`, generating it if it does not exist.
 /// handle=-1. arg inout [`open`]; `data` out = the public key. Returns an
 /// opaque handle (>= 0) with the public key's length in `len`, or:
-/// - `EACCES`: the key exists under another suite, or with fewer uses than
+/// - `DENIED`: the key exists under another suite, or with fewer uses than
 ///   `usage` asks for;
-/// - `EBUSY`: another instance of the caller's module type holds it open;
-/// - `ENOMEM`: no slot is free;
-/// - `ERANGE`: `data` is short for the public key, whose length is in
+/// - `BUSY`: another instance of the caller's module type holds it open;
+/// - `NO_MEMORY`: no slot is free;
+/// - `SHORT_BUFFER`: `data` is short for the public key, whose length is in
 ///   `len` (nothing was opened or made);
-/// - `EAGAIN`: the vault's store cannot be read yet, or the key (`PERSIST`)
+/// - `RETRY`: the vault's store cannot be read yet, or the key (`PERSIST`)
 ///   is not on the store's medium yet; asked again, the same key is
 ///   answered once it is;
-/// - `ERROR`: the store's medium refused the key's record.
+/// - `FAILED`: the store's medium refused the key's record.
 ///
 /// **This is the operation that makes an issuer key survive a restart**,
 /// and it is one operation rather than "does it exist?" then "create it"
@@ -181,7 +183,7 @@ pub use super::super::registry::key_vault::CUSTODY;
 /// later caller can widen by asking.
 pub use super::super::registry::key_vault::OPEN_OR_GENERATE;
 
-/// Open an existing key by label, failing (`ENOENT`) if absent. handle=-1,
+/// Open an existing key by label, failing (`NOT_FOUND`) if absent. handle=-1,
 /// as [`OPEN_OR_GENERATE`].
 ///
 /// Separate from `OPEN_OR_GENERATE` because "use the existing issuer key"
@@ -191,10 +193,10 @@ pub use super::super::registry::key_vault::OPEN_OR_GENERATE;
 pub use super::super::registry::key_vault::OPEN;
 
 /// Destroy the key named by `label`, wherever it is stored. handle=-1. arg
-/// in [`destroy_by_label`]. Returns 0, `ENOENT` when no key has the label,
-/// `EAGAIN` while the vault's store cannot be read yet or its medium still
+/// in [`destroy_by_label`]. Returns 0, `NOT_FOUND` when no key has the label,
+/// `RETRY` while the vault's store cannot be read yet or its medium still
 /// holds the record (asked again once it does not, the label names nothing:
-/// `ENOENT`), or `ERROR` when the sealed record could not be removed (it
+/// `NOT_FOUND`), or `FAILED` when the sealed record could not be removed (it
 /// would come back).
 ///
 /// By label rather than by handle because the point is to remove the
@@ -213,12 +215,12 @@ pub use super::super::registry::key_vault::DESCRIBE;
 /// What the vault can do with a suite. handle=-1. arg inout
 /// [`describe_suite`]: in a cursor, out the record of the first suite the
 /// vault supports whose id is at least the cursor, and the cursor that
-/// follows it. Returns [`describe_suite::LEN`]; `ENOENT` past the last.
+/// follows it. Returns [`describe_suite::LEN`]; `NOT_FOUND` past the last.
 ///
 /// One op answers both questions a caller has: "can you use suite S?"
 /// (cursor = S; the answer is S's record exactly when the record's `suite`
 /// is S) and "which suites can you use?" (cursor 0, then each `next` until
-/// `ENOENT`).
+/// `NOT_FOUND`).
 ///
 /// Lengths rather than a capability bitmap, because a bitmap answers "is
 /// P-256 supported" and cannot answer "how big is an ML-DSA-65 signature",
@@ -231,7 +233,7 @@ pub use super::super::registry::key_vault::DESCRIBE_SUITE;
 /// `"FXAT"`) ending in the vault's custody byte, and the signature is over the
 /// record in the key's suite convention: ECDSA over the record's SHA-256 for
 /// P-256, the whole record for Ed25519 and ML-DSA. Returns the length
-/// written; `ERANGE` with the requirement in `len`.
+/// written; `SHORT_BUFFER` with the requirement in `len`.
 ///
 /// The challenge is the caller's, so the answer cannot be replayed; the
 /// record carries the boot incarnation, so it cannot outlive the boot. What
@@ -243,7 +245,7 @@ pub use super::super::registry::key_vault::ATTEST_COMPOSITION;
 
 /// Wrap the key for one destination vault. handle = the key (must permit
 /// [`usage::WRAP`]). arg inout [`key_wrap`]; `data` out = the wrapped key
-/// (layout [`wrap`]). Returns its length; `ERANGE` with the requirement in
+/// (layout [`wrap`]). Returns its length; `SHORT_BUFFER` with the requirement in
 /// `len`.
 ///
 /// The wrapped key is `["FXKW"][eph_pub:65][attest_digest:32][nonce:12]
@@ -257,17 +259,17 @@ pub use super::super::registry::key_vault::KEY_WRAP;
 
 /// Unwrap into a fresh key. handle = the key holding this vault's P-256
 /// private key (must permit [`usage::AGREE`]). No arg; `data` in = the
-/// wrapped key. Returns the new key's handle, or `EACCES` when the wrapped
+/// wrapped key. Returns the new key's handle, or `DENIED` when the wrapped
 /// key's `attest_digest` is not this composition's digest — the composition
 /// changed since it was attested, and the key was wrapped for the one that
-/// was — or `EINVAL` when it does not open.
+/// was — or `INVALID` when it does not open.
 pub use super::super::registry::key_vault::KEY_UNWRAP;
 
 /// Seal bytes under an [`suite::AEAD_KEY`] key (must permit
 /// [`usage::SEAL`]) with a nonce the vault draws. arg inout [`aead`]: in
 /// the associated data and the plaintext's length, out the nonce; `data`
 /// inout: the plaintext in its first `len` bytes, sealed in place with the
-/// 16-byte tag appended. Returns `len + 16`; `ERANGE` (with `len + 16` in
+/// 16-byte tag appended. Returns `len + 16`; `SHORT_BUFFER` (with `len + 16` in
 /// `len`) when `data` is shorter.
 ///
 /// The nonce is fresh from the CSPRNG per call; the caller keeps it with
@@ -279,7 +281,7 @@ pub use super::super::registry::key_vault::AEAD_SEAL;
 /// Open what [`AEAD_SEAL`] produced. handle = the key (must permit
 /// [`usage::OPEN`]). arg in [`aead`]: the nonce, the associated data and
 /// the sealed length (ciphertext and tag); `data` inout: the sealed bytes,
-/// opened in place. Returns `len - 16`, or `EINVAL` when the tag does not
+/// opened in place. Returns `len - 16`, or `INVALID` when the tag does not
 /// verify (the bytes are zeroed: unauthenticated plaintext is never left
 /// behind).
 pub use super::super::registry::key_vault::AEAD_OPEN;
@@ -306,7 +308,7 @@ pub use super::super::registry::key_vault::AEAD_SEAL_UNITS;
 
 /// Open one storage unit in place, checking its tag. arg in [`units`] (the
 /// nonce, the tag, the associated data); `data` inout = the unit. Returns 0,
-/// or `EINVAL` when the tag does not verify (the unit is zeroed, so
+/// or `INVALID` when the tag does not verify (the unit is zeroed, so
 /// unauthenticated plaintext is never left behind).
 pub use super::super::registry::key_vault::AEAD_OPEN_UNITS;
 
@@ -315,7 +317,7 @@ pub use super::super::registry::key_vault::AEAD_OPEN_UNITS;
 /// [`suite::AEAD_KEY`] or [`suite::AEAD_AES256_GCM`]). arg in
 /// [`share::split`]; `data` out = three [`share`] envelopes, for share
 /// indices 1, 2 and 3 in recipient order. Returns
-/// [`share::split::OUT_LEN`]; `ERANGE` when `data` is shorter.
+/// [`share::split::OUT_LEN`]; `SHORT_BUFFER` when `data` is shorter.
 ///
 /// The shares exist only inside the call: each is sealed to its recipient
 /// as it is made, and the scratch is zeroed. Any two envelopes, opened by
@@ -341,14 +343,14 @@ pub use super::super::registry::key_vault::SHARE_REWRAP;
 /// arg in [`share::combine`]; `data` in = the envelope.
 ///
 /// The first envelope is opened and its share held by the vault for the
-/// caller: the call answers `EINPROGRESS`. The second — the same recovery
+/// caller: the call answers `IN_PROGRESS`. The second — the same recovery
 /// set, resource, epoch and AEAD, another share index, the same `arg` —
 /// reconstructs the key into a fresh handle, owned by the caller, which the
 /// call returns. Each call answers, without holding anything:
-/// - `EINVAL`: the envelope is malformed or does not open, or it does not
+/// - `INVALID`: the envelope is malformed or does not open, or it does not
 ///   pair with the share held (another set, resource, epoch or AEAD, or the
 ///   same index);
-/// - `EACCES`: the envelope is not wrapped to the handle opening it, has
+/// - `DENIED`: the envelope is not wrapped to the handle opening it, has
 ///   expired (or carries an expiry with no wall clock to check it), was
 ///   already consumed, or is for another resource or epoch than asked.
 ///
@@ -484,18 +486,6 @@ pub mod usage {
 /// what a backend must be able to store and index.
 pub const MAX_LABEL: usize = 64;
 
-/// The little-endian `u16` at `b[at..]`.
-fn rd16(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-/// The little-endian `u32` at `b[at..]`.
-fn rd32(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 /// Write `bytes` at `b[at..]`; false when they do not fit.
 fn wr(b: &mut [u8], at: usize, bytes: &[u8]) -> bool {
     match at
@@ -512,7 +502,7 @@ fn wr(b: &mut [u8], at: usize, bytes: &[u8]) -> bool {
 
 /// The `len` field of an op that has one: read and rewritten at `at`.
 fn len_at(arg: &[u8], at: usize) -> Option<usize> {
-    rd32(arg, at).map(|n| n as usize)
+    le::u32_at(arg, at).map(|n| n as usize)
 }
 
 /// Write `n` into the `len` field at `at`; false when `arg` is short.
@@ -534,12 +524,15 @@ pub mod store {
 
     /// `(suite, usage)`.
     pub fn parse(arg: &[u8]) -> Option<(u16, u32)> {
-        Some((super::rd16(arg, 0)?, super::rd32(arg, 2)?))
+        Some((
+            crate::wire::le::u16_at(arg, 0)?,
+            crate::wire::le::u32_at(arg, 2)?,
+        ))
     }
 }
 
 /// [`SIGN`]: arg inout `[mode:u8][0:u8][len:u32]`. In: `len` is how many
-/// bytes at the head of `data` are the input. Out on `ERANGE`: `len` is the
+/// bytes at the head of `data` are the input. Out on `SHORT_BUFFER`: `len` is the
 /// signature length `data` must hold.
 pub mod sign {
     pub const ARG_LEN: usize = 6;
@@ -562,7 +555,7 @@ pub mod sign {
         Some((arg[0], super::len_at(arg, LEN)?))
     }
 
-    /// The length field: the requirement after `ERANGE`.
+    /// The length field: the requirement after `SHORT_BUFFER`.
     pub fn len(arg: &[u8]) -> Option<usize> {
         super::len_at(arg, LEN)
     }
@@ -573,7 +566,7 @@ pub mod sign {
 }
 
 /// [`ECDH`]: arg inout `[len:u32]`. In: `len` is the peer key's length at
-/// the head of `data`. Out on `ERANGE`: the secret's length.
+/// the head of `data`. Out on `SHORT_BUFFER`: the secret's length.
 pub mod ecdh {
     pub const ARG_LEN: usize = 4;
     pub const LEN: usize = 0;
@@ -622,9 +615,9 @@ pub mod verify {
 
     pub fn parse(arg: &[u8]) -> Option<Lens> {
         Some(Lens {
-            msg: super::rd32(arg, 0)? as usize,
-            sig: super::rd16(arg, 4)? as usize,
-            public: super::rd16(arg, 6)? as usize,
+            msg: crate::wire::le::u32_at(arg, 0)? as usize,
+            sig: crate::wire::le::u16_at(arg, 4)? as usize,
+            public: crate::wire::le::u16_at(arg, 6)? as usize,
         })
     }
 
@@ -647,7 +640,7 @@ pub mod verify {
 
 /// [`GENERATE`]: arg inout `[suite:u16][usage:u32][flags:u8][0:u8][len:u32]`.
 /// Out: `len` is the public key's length (written, or required on
-/// `ERANGE`).
+/// `SHORT_BUFFER`).
 pub mod generate {
     pub const ARG_LEN: usize = 12;
     pub const LEN: usize = 8;
@@ -673,7 +666,11 @@ pub mod generate {
         if arg.len() < ARG_LEN {
             return None;
         }
-        Some((super::rd16(arg, 0)?, super::rd32(arg, 2)?, arg[6]))
+        Some((
+            crate::wire::le::u16_at(arg, 0)?,
+            crate::wire::le::u32_at(arg, 2)?,
+            arg[6],
+        ))
     }
 
     pub fn len(arg: &[u8]) -> Option<usize> {
@@ -685,7 +682,7 @@ pub mod generate {
     }
 }
 
-/// [`PUBLIC`]: arg out `[len:u32]`, written only on `ERANGE` (the
+/// [`PUBLIC`]: arg out `[len:u32]`, written only on `SHORT_BUFFER` (the
 /// requirement).
 pub mod public {
     pub const ARG_LEN: usize = 4;
@@ -708,7 +705,7 @@ pub mod custody_arg {
 
 /// [`OPEN`] / [`OPEN_OR_GENERATE`]: arg inout
 /// `[suite:u16][usage:u32][flags:u8][label_len:u8][len:u32][label]`. Out:
-/// `len` is the public key's length (written, or required on `ERANGE`).
+/// `len` is the public key's length (written, or required on `SHORT_BUFFER`).
 pub mod open {
     pub const HEADER: usize = 12;
     pub const LEN: usize = 8;
@@ -752,8 +749,8 @@ pub mod open {
             return None;
         }
         Some(Request {
-            suite: super::rd16(arg, 0)?,
-            usage: super::rd32(arg, 2)?,
+            suite: crate::wire::le::u16_at(arg, 0)?,
+            usage: crate::wire::le::u32_at(arg, 2)?,
             flags: arg[6],
             label: arg.get(LABEL..LABEL + label_len)?,
         })
@@ -819,8 +816,8 @@ pub mod describe {
             return None;
         }
         Some(Described {
-            suite: super::rd16(arg, 0)?,
-            usage: super::rd32(arg, 2)?,
+            suite: crate::wire::le::u16_at(arg, 0)?,
+            usage: crate::wire::le::u32_at(arg, 2)?,
             custody: arg[6],
             persisted: arg[7],
         })
@@ -882,7 +879,7 @@ pub mod describe_suite {
     }
 
     pub fn parse_cursor(arg: &[u8]) -> Option<u16> {
-        super::rd16(arg, 0)
+        crate::wire::le::u16_at(arg, 0)
     }
 
     pub const fn encode(r: &Record) -> [u8; LEN] {
@@ -904,20 +901,20 @@ pub mod describe_suite {
             return None;
         }
         Some(Record {
-            suite: super::rd16(arg, 0)?,
-            next: super::rd16(arg, 2)?,
-            usage: super::rd32(arg, 4)?,
-            priv_len: super::rd16(arg, 8)?,
-            pub_len: super::rd16(arg, 10)?,
-            sig_len: super::rd16(arg, 12)?,
-            secret_len: super::rd16(arg, 14)?,
+            suite: crate::wire::le::u16_at(arg, 0)?,
+            next: crate::wire::le::u16_at(arg, 2)?,
+            usage: crate::wire::le::u32_at(arg, 4)?,
+            priv_len: crate::wire::le::u16_at(arg, 8)?,
+            pub_len: crate::wire::le::u16_at(arg, 10)?,
+            sig_len: crate::wire::le::u16_at(arg, 12)?,
+            secret_len: crate::wire::le::u16_at(arg, 14)?,
             flags: arg[16],
         })
     }
 }
 
 /// [`ATTEST_COMPOSITION`]: arg inout `[challenge:32][len:u32]`. Out on
-/// `ERANGE`: `len` is the length `data` must hold.
+/// `SHORT_BUFFER`: `len` is the length `data` must hold.
 pub mod attest_composition {
     pub const ARG_LEN: usize = 36;
     pub const LEN: usize = 32;
@@ -945,7 +942,7 @@ pub mod attest_composition {
 
 /// [`KEY_WRAP`]: arg inout `[dest_pub:65][attest_digest:32][len:u32]`, the
 /// destination's P-256 public key and the composition digest from its
-/// [`ATTEST_COMPOSITION`] record. Out on `ERANGE`: `len` is the wrapped
+/// [`ATTEST_COMPOSITION`] record. Out on `SHORT_BUFFER`: `len` is the wrapped
 /// key's length.
 pub mod key_wrap {
     pub const DEST_PUB: usize = 0;
@@ -979,7 +976,7 @@ pub mod key_wrap {
 
 /// [`AEAD_SEAL`] / [`AEAD_OPEN`]: arg `[nonce:12][len:u32][aad_len:u16]
 /// [aad]`. `AEAD_SEAL`: `nonce` out (the vault draws it), `len` in = the
-/// plaintext's length (out on `ERANGE`: `len + TAG_LEN`). `AEAD_OPEN`:
+/// plaintext's length (out on `SHORT_BUFFER`: `len + TAG_LEN`). `AEAD_OPEN`:
 /// `nonce` in, `len` in = the sealed length (ciphertext and tag).
 pub mod aead {
     pub const NONCE: usize = 0;
@@ -1020,7 +1017,7 @@ pub mod aead {
     }
 
     pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
-        let aad_len = super::rd16(arg, AAD_LEN)? as usize;
+        let aad_len = crate::wire::le::u16_at(arg, AAD_LEN)? as usize;
         if aad_len > MAX_AAD {
             return None;
         }
@@ -1101,14 +1098,14 @@ pub mod derive {
 
     pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
         let label_len = *arg.get(LABEL_LEN)? as usize;
-        let context_len = super::rd16(arg, CONTEXT_LEN)? as usize;
+        let context_len = crate::wire::le::u16_at(arg, CONTEXT_LEN)? as usize;
         if label_len == 0 || label_len > MAX_LABEL || context_len > MAX_CONTEXT {
             return None;
         }
         let c = LABEL + label_len;
         Some(Request {
-            suite: super::rd16(arg, TARGET_SUITE)?,
-            usage: super::rd32(arg, TARGET_USAGE)?,
+            suite: crate::wire::le::u16_at(arg, TARGET_SUITE)?,
+            usage: crate::wire::le::u32_at(arg, TARGET_USAGE)?,
             label: arg.get(LABEL..c)?,
             context: arg.get(c..c + context_len)?,
         })
@@ -1162,7 +1159,7 @@ pub mod units {
     }
 
     pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
-        let aad_len = super::rd16(arg, AAD_LEN)? as usize;
+        let aad_len = crate::wire::le::u16_at(arg, AAD_LEN)? as usize;
         if aad_len > MAX_AAD {
             return None;
         }

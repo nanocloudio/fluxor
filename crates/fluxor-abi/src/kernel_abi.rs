@@ -9,10 +9,10 @@
 // orchestration lives in `internal/*`; chip-specific raw registers
 // live in `platform/*`.
 //
-// Vocabulary: the POSIX-derived low-level terms here — `fd` (a handle),
-// `errno` (negative error code), poll flags — are universally understood
-// primitives at the kernel/module boundary, not an orchestrator's
-// vocabulary. Ownership is Fluxor's own: `owner`, `workload`, `lease`,
+// Vocabulary: Fluxor's own words at the kernel/module boundary — a
+// `handle` (the word a call opens and later names), an `answer` (the
+// negative return value, one registry row per meaning), poll flags — not a
+// host's and not an orchestrator's. Ownership is Fluxor's own: `owner`, `workload`, `lease`,
 // `posture`, `endpoint`, `grant`. No user, group or mode bit crosses this
 // boundary; those belong to the host-process platform contract alone.
 //
@@ -88,11 +88,11 @@ impl ChannelAddr {
 #[repr(C)]
 pub struct SyscallTable {
     pub version: u32,
-    /// Read from a channel. Returns bytes read, `EAGAIN` when nothing is
+    /// Read from a channel. Returns bytes read, `RETRY` when nothing is
     /// buffered or `len == 0`, <0 on error.
     pub channel_read: unsafe extern "C" fn(handle: i32, buf: *mut u8, len: usize) -> i32,
     /// Write one record to a channel, whole or not at all. Returns `len`,
-    /// `EAGAIN` when it does not fit now, 0 for `len == 0` (nothing is
+    /// `RETRY` when it does not fit now, 0 for `len == 0` (nothing is
     /// published), <0 on error.
     pub channel_write: unsafe extern "C" fn(handle: i32, data: *const u8, len: usize) -> i32,
     /// Poll a channel for readiness. Returns bitmask of ready events.
@@ -112,7 +112,7 @@ pub struct SyscallTable {
     pub heap_realloc: unsafe extern "C" fn(ptr: *mut u8, new_size: u32) -> *mut u8,
 
     /// Open a handle on the named contract with a specific open-style
-    /// operation. Returns handle (>= 0) on success, negative errno on
+    /// operation. Returns handle (>= 0) on success, negative answer on
     /// failure. `open_op` is the contract opcode that produces a
     /// handle (e.g. `gpio::CLAIM`, `gpio::SET_INPUT`, `spi::OPEN`,
     /// `timer::CREATE`); `config` / `config_len` are its arg payload.
@@ -151,7 +151,7 @@ pub struct SyscallTable {
     /// without consuming them: from a FIFO, the head of its stream; from a
     /// mailbox, the head of its pending record, which stays pending.
     /// Returns the number of bytes copied (0 when nothing is buffered), or
-    /// `EINVAL` for a null buffer, `EBADF` for a handle that is not the
+    /// `INVALID` for a null buffer, `BAD_HANDLE` for a handle that is not the
     /// caller's input.
     ///
     /// Used by frame-aware consumers that inspect a header (message type,
@@ -175,10 +175,10 @@ pub struct SyscallTable {
     /// Drop the next `len` bytes of a channel's stream without copying
     /// them. On a FIFO, what is buffered goes at once and the rest is
     /// dropped from the front of each later write as it arrives; returns
-    /// `len`, or `EINVAL` for a `len` past `i32::MAX`. On a mailbox the unit
+    /// `len`, or `INVALID` for a `len` past `i32::MAX`. On a mailbox the unit
     /// is the record: `len` at least the pending record's releases it whole
-    /// and returns its length, a shorter non-zero `len` is `EINVAL` (no
-    /// partial record is left), and `EAGAIN` when none is pending. `len == 0`
+    /// and returns its length, a shorter non-zero `len` is `INVALID` (no
+    /// partial record is left), and `RETRY` when none is pending. `len == 0`
     /// returns 0.
     ///
     /// The consuming half of a whole-frame read: a frame-aware consumer
@@ -267,98 +267,112 @@ pub mod poll {
     pub use super::super::registry::poll::WROTE;
 }
 
-/// Standard error codes (negative errno values).
+/// Standard error codes (negative answer values).
 /// These values are part of the stable ABI — modules hardcode them.
-pub mod errno {
-    /// Argument list / output buffer too long — caller should retry
-    /// with a larger buffer. Used by FS_READDIR when one entry
-    /// doesn't fit and no progress could be made.
-    pub use super::super::registry::errno::E2BIG;
-    /// Refused: the caller does not hold the op's grant.
-    pub use super::super::registry::errno::EACCES;
-    /// Resource temporarily unavailable — try again.
-    pub use super::super::registry::errno::EAGAIN;
-    /// The handle is not the caller's: free, or another module's.
-    pub use super::super::registry::errno::EBADF;
-    /// Resource busy.
-    pub use super::super::registry::errno::EBUSY;
-    /// Entry already exists. `LINK` against a name that is taken.
-    pub use super::super::registry::errno::EEXIST;
+pub mod answer {
     /// A pointer the caller passed is not the caller's memory.
-    pub use super::super::registry::errno::EFAULT;
-    /// Operation in progress (async not yet complete).
-    pub use super::super::registry::errno::EINPROGRESS;
+    pub use super::super::registry::answer::BAD_ADDRESS;
+    /// The handle is not the caller's: free, or another module's.
+    pub use super::super::registry::answer::BAD_HANDLE;
+    /// Resource busy.
+    pub use super::super::registry::answer::BUSY;
+    /// Cross-device link: the two paths are not on the same volume, so no
+    /// second name can reference the same file.
+    pub use super::super::registry::answer::CROSS_DEVICE;
+    /// Refused: the caller does not hold the op's grant.
+    pub use super::super::registry::answer::DENIED;
+    /// Entry already exists. `LINK` against a name that is taken.
+    pub use super::super::registry::answer::EXISTS;
+    /// Generic / unspecified error.
+    pub use super::super::registry::answer::FAILED;
     /// Invalid argument.
-    pub use super::super::registry::errno::EINVAL;
+    pub use super::super::registry::answer::INVALID;
+    /// Operation in progress (async not yet complete).
+    pub use super::super::registry::answer::IN_PROGRESS;
     /// I/O error: the medium refused or lost what it was given.
-    pub use super::super::registry::errno::EIO;
+    pub use super::super::registry::answer::IO_FAILED;
     /// Target is a directory. `LINK` against one, and `UNLINK` against one
     /// on a provider that separates directory removal into `RMDIR`.
-    pub use super::super::registry::errno::EISDIR;
-    /// No such device.
-    pub use super::super::registry::errno::ENODEV;
-    /// A module that cannot be brought up: no module of that name, or one
-    /// whose constructor refused.
-    pub use super::super::registry::errno::ENOEXEC;
-    /// Cannot allocate memory / no free slots.
-    pub use super::super::registry::errno::ENOMEM;
-    /// Capacity denial — a resource-ledger pool or budget is exhausted.
-    /// Distinct from `ENOMEM` (allocator failure): the request was
-    /// well-formed and the denial is accounted (pool `denials` counter,
-    /// PSTATUS `POOL` records).
-    pub use super::super::registry::errno::ENOSPC;
-    /// Function / syscall not implemented.
-    pub use super::super::registry::errno::ENOSYS;
+    pub use super::super::registry::answer::IS_DIRECTORY;
     /// Directory not empty. `RMDIR` against a directory that still holds
     /// entries; the check is the provider's, because a caller's enumeration
     /// only describes the moment it looked.
-    pub use super::super::registry::errno::ENOTEMPTY;
-    /// No such device or address (e.g. I2C NACK).
-    pub use super::super::registry::errno::ENXIO;
-    /// Read-only: a write, a create or a remove on a volume or object store
-    /// that takes none.
-    pub use super::super::registry::errno::EROFS;
-    /// Generic / unspecified error.
-    pub use super::super::registry::errno::ERROR;
+    pub use super::super::registry::answer::NOT_EMPTY;
+    /// A module that cannot be brought up: no module of that name, or one
+    /// whose constructor refused.
+    pub use super::super::registry::answer::NOT_EXECUTABLE;
+    /// No such device.
+    pub use super::super::registry::answer::NO_DEVICE;
+    /// Cannot allocate memory / no free slots.
+    pub use super::super::registry::answer::NO_MEMORY;
+    /// Capacity denial — a resource-ledger pool or budget is exhausted.
+    /// Distinct from `NO_MEMORY` (allocator failure): the request was
+    /// well-formed and the denial is accounted (pool `denials` counter,
+    /// PSTATUS `POOL` records).
+    pub use super::super::registry::answer::NO_SPACE;
     /// No such process / no such context. Answered by
     /// [`query_key::CALLER_OWNER`] when nothing is on the provider stack —
     /// there is no requester to name, which is a different statement from
     /// "the requester is the node owner".
-    pub use super::super::registry::errno::ESRCH;
-    /// Cross-device link: the two paths are not on the same volume, so no
-    /// second name can reference the same file.
-    pub use super::super::registry::errno::EXDEV;
+    pub use super::super::registry::answer::NO_SUBJECT;
+    /// No such device or address (e.g. I2C NACK).
+    pub use super::super::registry::answer::NO_UNIT;
     /// Operation completed successfully.
-    pub use super::super::registry::errno::OK;
+    pub use super::super::registry::answer::OK;
+    /// Read-only: a write, a create or a remove on a volume or object store
+    /// that takes none.
+    pub use super::super::registry::answer::READ_ONLY;
+    /// Resource temporarily unavailable — try again.
+    pub use super::super::registry::answer::RETRY;
+    /// Argument list / output buffer too long — caller should retry
+    /// with a larger buffer. Used by FS_READDIR when one entry
+    /// doesn't fit and no progress could be made.
+    pub use super::super::registry::answer::TOO_BIG;
+    /// Function / syscall not implemented.
+    pub use super::super::registry::answer::UNKNOWN_OP;
 
     /// No such entry. A lookup that found nothing, as distinct from one
     /// that could not be performed.
-    pub use super::super::registry::errno::ENOENT;
+    pub use super::super::registry::answer::NOT_FOUND;
 
-    /// Connection refused.
-    pub use super::super::registry::errno::ECONNREFUSED;
+    /// The local address and port are already bound by another endpoint.
+    pub use super::super::registry::answer::ADDRESS_IN_USE;
+    /// The local address is not this node's.
+    pub use super::super::registry::answer::ADDRESS_UNAVAILABLE;
+    /// A datagram past the path's size, refused before any copy.
+    pub use super::super::registry::answer::MESSAGE_TOO_LONG;
     /// Transport endpoint is not connected.
-    pub use super::super::registry::errno::ENOTCONN;
-    /// Operation not supported (e.g. wrong pin mode).
-    pub use super::super::registry::errno::ENOTSUP;
+    pub use super::super::registry::answer::NOT_CONNECTED;
+    /// A file where a directory was meant: a path walk through a file.
+    pub use super::super::registry::answer::NOT_DIRECTORY;
+    /// Transient buffer exhaustion: retry once buffers drain.
+    pub use super::super::registry::answer::NO_BUFFERS;
     /// A value is too large for the field that must carry it (a name past
     /// `STORAGE_KEY_MAX` in a listing), refused rather than clamped.
-    pub use super::super::registry::errno::EOVERFLOW;
+    pub use super::super::registry::answer::OVERFLOW;
+    /// Connection refused.
+    pub use super::super::registry::answer::REFUSED;
+    /// A `storage.object` object's retention or legal hold refuses the
+    /// change. No host errno has this value, so a provider relaying a host
+    /// call's answer can never produce it by accident.
+    pub use super::super::registry::answer::RETAINED;
     /// The caller's buffer is too small, and the call has written the
     /// exact requirement into the layout's `*_len_out` field.
     ///
-    /// Distinct from `ENOSPC` (the STORE is full) and from `EINVAL` (the
+    /// Distinct from `NO_SPACE` (the STORE is full) and from `INVALID` (the
     /// request was wrong). This one says the request was right and the
     /// caller should resize — a caller that cannot tell those apart either
     /// gives up on a recoverable call or retries an unrecoverable one
     /// forever.
-    pub use super::super::registry::errno::ERANGE;
-    /// A `storage.object` object's retention or legal hold refuses the
-    /// change. No host errno has this value, so a provider relaying a host
-    /// call's answer can never produce it by accident.
-    pub use super::super::registry::errno::ERETAINED;
+    pub use super::super::registry::answer::SHORT_BUFFER;
     /// Connection timed out.
-    pub use super::super::registry::errno::ETIMEDOUT;
+    pub use super::super::registry::answer::TIMED_OUT;
+    /// The provider's open table is full.
+    pub use super::super::registry::answer::TOO_MANY_OPEN;
+    /// No route to the destination.
+    pub use super::super::registry::answer::UNREACHABLE;
+    /// Operation not supported (e.g. wrong pin mode).
+    pub use super::super::registry::answer::WRONG_MODE;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -372,7 +386,7 @@ pub mod errno {
 // object. Every op is checked against the caller's end: reads, peeks,
 // discards, `RECORD_LEN` and the read and in-place lends are the consumer's;
 // writes, `SET_HUP`, `WRITABLE` and the write lend the producer's; `POLL` and
-// `FLUSH` either end's. `EBADF` for anyone else.
+// `FLUSH` either end's. `BAD_HANDLE` for anyone else.
 //
 // Records. Every write is one record (a write over 65535 bytes is several),
 // and a ring keeps each record's boundary: `RECORD_LEN` answers the unread
@@ -381,15 +395,15 @@ pub mod errno {
 // of ring, so a ring of N bytes takes a write of at most N - 2.
 //
 // Zero lengths. A write of 0 bytes publishes nothing and returns 0; a read
-// that fits no byte (`len == 0`, or nothing buffered) returns `EAGAIN`; a
+// that fits no byte (`len == 0`, or nothing buffered) returns `RETRY`; a
 // peek or discard of 0 returns 0. On a mailbox a read needs room for the whole record (a shorter
-// buffer is `EINVAL`, the record left in place), and a discard drops the
+// buffer is `INVALID`, the record left in place), and a discard drops the
 // record whole: `n >= record` returns the record's length, `0 < n < record`
-// is `EINVAL`.
+// is `INVALID`.
 //
 // The mailbox's record is IDLE, WRITING, READY or READING. A lend (WRITING or
 // READING) is its acquirer's until it releases or cancels it, it retires, or
-// the channel closes: `FLUSH` answers `EBUSY` while one is out.
+// the channel closes: `FLUSH` answers `BUSY` while one is out.
 pub mod channel {
     /// The consumer's lend of the READY record for modification, when no
     /// in-place writer has processed it yet (READY → WRITING);
@@ -406,7 +420,7 @@ pub mod channel {
     pub use super::super::registry::channel::FACTS;
     /// Either end: drop what is buffered and start the stream over — the
     /// ring's bytes or the mailbox's READY record, the owed discard and
-    /// `WROTE`, and `HUP` unless the producer is gone (`ERR` stays). `EBUSY`
+    /// `WROTE`, and `HUP` unless the producer is gone (`ERR` stays). `BUSY`
     /// while the mailbox record is lent.
     pub use super::super::registry::channel::FLUSH;
     /// `arg` = the ring's capacity in bytes, `u32` LE, a power of two within
@@ -414,7 +428,7 @@ pub mod channel {
     pub use super::super::registry::channel::OPEN;
     pub use super::super::registry::channel::PORT;
     /// The consumer: the unread bytes of the record at the head, as the
-    /// call's result (on a mailbox, the READY record's length); `EAGAIN`
+    /// call's result (on a mailbox, the READY record's length); `RETRY`
     /// when nothing is buffered.
     pub use super::super::registry::channel::RECORD_LEN;
     /// The lend's holder ends a read lend, consuming the record (READING →
@@ -422,9 +436,9 @@ pub mod channel {
     pub use super::super::registry::channel::RELEASE_READ;
     /// The lend's holder publishes the record (WRITING → READY) and the call
     /// returns its length. Argument: `u32` LE, the record's length, at most
-    /// the capacity `ACQUIRE_WRITE` reported (`EINVAL` past it, the lend
+    /// the capacity `ACQUIRE_WRITE` reported (`INVALID` past it, the lend
     /// kept). A length of `0` cancels the lend (WRITING → IDLE), publishes
-    /// nothing and returns 0. `EBUSY` from anyone but the lend's holder.
+    /// nothing and returns 0. `BUSY` from anyone but the lend's holder.
     pub use super::super::registry::channel::RELEASE_WRITE;
     /// The producer: end of stream, seen as `poll::HUP` (a tap of the
     /// channel sees it too). No argument.
@@ -438,11 +452,11 @@ pub mod channel {
     /// status and never the address: a pointer does not fit the `i32` a call
     /// returns on a 64-bit target.
     ///
-    /// Result `0`: acquired. `EAGAIN`: the mailbox is not available now
+    /// Result `0`: acquired. `RETRY`: the mailbox is not available now
     /// (write: its record is not IDLE and `LEN` is the capacity; read and
-    /// in-place: no record is ready). `ENOTSUP`: the channel is not a
-    /// mailbox. `EINVAL`: an argument shorter than [`SIZE`] (nothing is
-    /// acquired then). `EBADF`: no such channel, or not the caller's end.
+    /// in-place: no record is ready). `WRONG_MODE`: the channel is not a
+    /// mailbox. `INVALID`: an argument shorter than [`SIZE`] (nothing is
+    /// acquired then). `BAD_HANDLE`: no such channel, or not the caller's end.
     pub mod acquired {
         /// Total length, in bytes.
         pub const SIZE: usize = 16;
@@ -455,7 +469,7 @@ pub mod channel {
 
     /// `FACTS`' answer, written into `arg`: `[producer_owner u16 LE]
     /// [flags u8][0 u8]`, about a channel the caller is an end of (handle =
-    /// the channel; `EBADF` for one it is not).
+    /// the channel; `BAD_HANDLE` for one it is not).
     ///
     /// `producer_owner` is the owner slot of the module that writes the
     /// channel (0 = the host), as the kernel knows it: a provider reading
@@ -535,12 +549,12 @@ pub mod timer {
     /// valid. Use `TRUSTED_UNIX` for that. handle=-1, arg=[u64 LE].
     pub use super::super::registry::timer::UNIX_MILLIS;
 
-    /// Cancel timer. handle=timer_fd.
+    /// Cancel timer. handle=timer_handle.
     pub use super::super::registry::timer::CANCEL;
     /// Create a timer. handle=-1. Returns the timer's handle.
     ///
-    /// A timer is an fd in every sense that matters: `SET` arms it, the
-    /// generic fd `POLL` reports `POLL_IN` once it has fired, and the KERNEL
+    /// A timer is a handle in every sense that matters: `SET` arms it, the
+    /// generic handle `POLL` reports `POLL_IN` once it has fired, and the KERNEL
     /// steps the owning module when it fires — the owner's wake bit latches
     /// exactly as an event's does, once per arming, and the earliest armed
     /// timer bounds the pacer's sleep, relaxed idle backstop included. So a
@@ -548,7 +562,7 @@ pub mod timer {
     /// backstop is 50 ms, not at 50: a module waits on its timer rather than
     /// polling the clock on a tick it does not control.
     pub use super::super::registry::timer::CREATE;
-    /// Destroy timer. handle=timer_fd.
+    /// Destroy timer. handle=timer_handle.
     pub use super::super::registry::timer::DESTROY;
     /// Anchor the platform's wall clock to a network time measurement — for a
     /// board with no RTC and no OS time service (the `sntp` foundation module
@@ -557,13 +571,13 @@ pub mod timer {
     /// (a `MICROS` reading, not in the future) it was `unix_us`, within
     /// `error_us`. The platform then reports `NETWORK_SYNC` through
     /// `TRUSTED_UNIX`, its uncertainty growing with the anchor's age, until
-    /// the anchor goes stale (one hour without a fresh one). `EINVAL` for an anchor that cannot be true (a
+    /// the anchor goes stale (one hour without a fresh one). `INVALID` for an anchor that cannot be true (a
     /// Unix time before 2024, or a monotonic instant in the future).
     /// Privileged (`timer.discipline`): whoever anchors the clock decides every
-    /// credential's validity window. `ENOSYS` on a platform whose wall clock
+    /// credential's validity window. `UNKNOWN_OP` on a platform whose wall clock
     /// does not come from this anchor (bcm2712 is the one that does).
     pub use super::super::registry::timer::DISCIPLINE;
-    /// Start/restart timer. handle=timer_fd, arg[0..4]=delay_ms (LE).
+    /// Start/restart timer. handle=timer_handle, arg[0..4]=delay_ms (LE).
     pub use super::super::registry::timer::SET;
     /// A security-grade time observation: what time it is, and what is known
     /// about how much that is worth.
@@ -573,9 +587,8 @@ pub mod timer {
     /// conclude from it", which is what a credential decision actually needs
     /// and what a bare `u64` structurally cannot carry. Every expiry, replay
     /// window, certificate lifetime and key-retirement decision is a
-    /// statement about time, and on a board with no RTC each of them is
-    /// currently being made against a number that may be zero or may be
-    /// wrong with no way to tell the two apart.
+    /// statement about time, and on a board with no RTC the bare number may
+    /// be zero or wrong with no way to tell the two apart.
     ///
     /// `handle=-1`, `arg` receives `trusted_time::LEN` bytes:
     ///
@@ -641,7 +654,7 @@ pub mod event {
 // ABI. Anything that only infrastructure modules touch (fault monitor,
 // reconfigure, bridge) lives in `internal/*` instead.
 
-/// Poll any handle. handle=fd, arg[0]=events mask. Returns poll result bitmask.
+/// Poll any handle. `handle` = the handle polled, arg[0]=events mask. Returns poll result bitmask.
 pub use super::registry::kernel::HANDLE_POLL;
 /// Log message. handle=log_level, no `arg`, `data` in = the message.
 pub use super::registry::kernel::LOG_WRITE;
@@ -705,7 +718,7 @@ pub use super::registry::kernel::ARENA_GET;
 
 /// Fill buffer with cryptographically secure random bytes.
 /// handle=-1, no `arg`, `data` out = the bytes to fill.
-/// Returns 0 on success, or a negative errno. A fill is all-or-nothing:
+/// Returns 0 on success, or a negative answer. A fill is all-or-nothing:
 /// there is no partial success to report a byte count for, and a caller
 /// that gets 0 has every byte of `data`.
 /// Entropy comes from whatever the platform calls a CSPRNG — a hardware
@@ -717,7 +730,7 @@ pub use super::registry::kernel::SYS_CLOCK_HZ;
 
 /// Query the calling module's own scheduler index. handle=-1, no arg.
 /// Returns the index — a u16 value below the kernel's module-slot count
-/// (`internal::reconfigure::SLOT_CAPACITY`) — on success, negative errno on
+/// (`internal::reconfigure::SLOT_CAPACITY`) — on success, negative answer on
 /// failure.
 /// Used by anchors / workers to render `mod=<idx>` in MON_SESSION
 /// telemetry lines, and by orchestration modules to name themselves.
@@ -725,7 +738,7 @@ pub use super::registry::kernel::SELF_INDEX;
 
 /// Copy the calling module's per-instance params blob into `data`.
 /// handle=-1, no `arg`. Returns the number of bytes written (≤ the length
-/// of `data`) on success, or negative errno. An empty `data` returns the
+/// of `data`) on success, or negative answer. An empty `data` returns the
 /// natural size without copying — used to size a buffer before the read. The blob shape
 /// is the manifest TLV: `[0xFE 0x01 len_lo len_hi {tag len value}*
 /// 0xFF]`.
@@ -755,7 +768,7 @@ pub use super::registry::kernel::BOOT_INCARNATION;
 /// `handle = -1`; `arg` is a buffer of at least [`program::INFO_LEN`] bytes
 /// whose first byte names the program's slot (0 for the first) on entry. On
 /// success it receives the description [`program::INFO_LEN`] lays out and
-/// the call answers the bytes written; `ENOENT` when this instance has no
+/// the call answers the bytes written; `NOT_FOUND` when this instance has no
 /// program in that slot. Ungated self-query: the kernel finds the programs by the calling
 /// module, so a module can only ever name its own.
 ///
@@ -772,13 +785,13 @@ pub use super::registry::kernel::PROGRAM_INFO;
 /// Copy bytes of one of the calling module's programs into `data`.
 /// `handle = -1`; `arg` holds `[slot: u8][0; 3][offset: u32 LE]` and `data`
 /// is as many bytes as are wanted; the call fills it with program bytes from
-/// `offset` and answers how many (0 at the end). `ENOENT` for no program in
+/// `offset` and answers how many (0 at the end). `NOT_FOUND` for no program in
 /// that slot.
 pub use super::registry::kernel::PROGRAM_READ;
 
 /// The signing root this kernel verifies modules and graph-slot signatures
 /// against: the 32-byte Ed25519 public key written into the kernel image.
-/// `handle = -1`, `arg` receives 32 bytes; `ENOENT` on a rootless image,
+/// `handle = -1`, `arg` receives 32 bytes; `NOT_FOUND` on a rootless image,
 /// which checks no signature. Ungated: the key is public, and a slot writer
 /// (`graph_slot`) checks a signature before it activates a slot rather than
 /// leaving a bad image for the next boot to discover.
@@ -793,14 +806,14 @@ pub use super::registry::kernel::SIGNING_ROOT;
 /// hash (u32 LE) followed by `ctx` ([`seal::derive`]): the same key every
 /// boot for one module type and context, and another for any other. The
 /// platform key itself never leaves the kernel. `provenance` is the
-/// platform's `SealProvenance` byte. `ENOSYS` when the platform has no
+/// platform's `SealProvenance` byte. `UNKNOWN_OP` when the platform has no
 /// sealing key; needs the `seal_key` grant.
 pub use super::registry::kernel::SEAL_KEY_DERIVE;
 
 /// The graph's composition record, the payload `key_vault`'s
 /// `ATTEST_COMPOSITION` signs. `handle = -1`; `arg` = `[challenge: 32]
 /// [custody: u8]` in, `data` receives the record. Returns its length; when
-/// `data` is shorter, `ERANGE` with the length needed written to `arg[..4]`
+/// `data` is shorter, `SHORT_BUFFER` with the length needed written to `arg[..4]`
 /// (u32 LE). Read only, and ungated: the record names hashes of what the
 /// node runs, nothing secret.
 pub use super::registry::kernel::COMPOSITION_RECORD;
@@ -808,8 +821,8 @@ pub use super::registry::kernel::COMPOSITION_RECORD;
 /// A fact of the board the firmware handed the kernel at boot (on bcm2712,
 /// the device tree): `handle = -1`; `arg` in = `[fact u8]`
 /// ([`board_fact`]), and on success the fact's bytes are written over it.
-/// Returns their length, `ENODEV` when the board gave none, `EINVAL` for a
-/// fact id none has, `ERANGE` when `arg` is shorter than the fact.
+/// Returns their length, `NO_DEVICE` when the board gave none, `INVALID` for a
+/// fact id none has, `SHORT_BUFFER` when `arg` is shorter than the fact.
 pub use super::registry::kernel::BOARD_FACT;
 
 /// [`BOARD_FACT`] ids.
@@ -819,11 +832,11 @@ pub mod board_fact {
 }
 
 /// The next lane change the kernel queued for the calling module: a node
-/// module that serves lanes (`ip`; `linux_net`), whose every
+/// module that serves lanes (`ip`; the host net provider), whose every
 /// consumer — a node-graph module under the node owner (slot 0) or a
 /// workload's module under its own — reaches it by a lane.
 /// `handle = -1`; `arg` out = one [`lane`] record. Returns
-/// [`lane::RECORD_LEN`], 0 when nothing is queued, `EACCES` to a module
+/// [`lane::RECORD_LEN`], 0 when nothing is queued, `DENIED` to a module
 /// that serves no lanes. An attach hands the caller the lane's commands
 /// channel (it reads) and events channel (it writes).
 pub use super::registry::kernel::LANE_TAKE;
@@ -854,14 +867,14 @@ pub mod lane {
 /// order, then those its admission granted (a resident workload's boot
 /// record, a `CREATE`'s `net`/`endpoint` options). Returns their length, 0
 /// for an owner granted nothing, which holds nothing. Answered only to a
-/// module holding one of that owner's lanes (`EACCES` otherwise); `ERANGE`
+/// module holding one of that owner's lanes (`DENIED` otherwise); `SHORT_BUFFER`
 /// with the length needed as `[len u32]` in `arg` when `data` is short. The
 /// kinds are the stack's (`contracts::net::net_proto::grant`).
 pub use super::registry::kernel::OWNER_GRANTS;
 
 /// The node image's modules, as a workload creator pins against them:
 /// `handle = -1`; `data` out = `[count u16][0 u16]` then `[name_hash u32]
-/// [sha256 32]` per module. Returns the length, `ERANGE` when `data` is
+/// [sha256 32]` per module. Returns the length, `SHORT_BUFFER` when `data` is
 /// short.
 pub use super::registry::kernel::MODULE_DIGESTS;
 /// One [`MODULE_DIGESTS`] record: `[name_hash u32][sha256 32]`.
@@ -904,7 +917,7 @@ pub mod seal {
     /// platform's key comes from, and so what a key derived from it is
     /// worth.
     pub mod provenance {
-        /// No platform key (never answered: the op is `ENOSYS` then).
+        /// No platform key (never answered: the op is `UNKNOWN_OP` then).
         pub const NONE: u8 = 0;
         /// A key the host can also read: sealing protects against a
         /// compromised module, not a compromised host.
@@ -928,7 +941,7 @@ pub mod seal {
 
 /// Which graph slots this boot's slot selector admitted: `handle = -1`, the
 /// answer is a mask (bit 0 = slot A, bit 1 = slot B), on an RP board only
-/// (`ENOSYS` elsewhere). A slot is admitted when its header decodes, its ABI
+/// (`UNKNOWN_OP` elsewhere). A slot is admitted when its header decodes, its ABI
 /// pin matches, and -- on an image with a signing root -- its signature verifies
 /// and its payload matches its digest. A slot writer that cannot afford to
 /// verify a signature every time it asks which slot is live (`graph_slot`)
@@ -939,7 +952,7 @@ pub use super::registry::kernel::SLOT_ADMITTED;
 /// `flash_layout::GRAPH_FLASH_LEN` bytes, `flash_layout::GraphFlash::encode`
 /// of the kernel's own partition (where the firmware region ends, the two
 /// graph slots and their size, the parameter store). On an RP board only;
-/// `ENOSYS` elsewhere. The kernel is built for one board and computes it from
+/// `UNKNOWN_OP` elsewhere. The kernel is built for one board and computes it from
 /// that board's flash size (`flash_layout::graph_flash`), so a module asks
 /// rather than compiling a geometry in, and one module build serves every
 /// board of its silicon. Ungated: it is the shape of the flash, not its
@@ -1016,8 +1029,8 @@ pub use super::registry::kernel::MODULE_FLOW_BUDGET;
 /// Raise software-generated interrupt `sgi` (0..=15) on core `core`: the
 /// stimulus an `irq` module that owns an SGI is tested with. handle=-1,
 /// arg=[core:u8, sgi:u8] (2 bytes). Needs `kernel.signal_core`. Returns 0,
-/// `EINVAL` for a core the machine does not have or an `sgi` above 15, or
-/// `ENOSYS` where the machine has no generic interrupt controller.
+/// `INVALID` for a core the machine does not have or an `sgi` above 15, or
+/// `UNKNOWN_OP` where the machine has no generic interrupt controller.
 pub use super::registry::kernel::SIGNAL_CORE;
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1038,7 +1051,7 @@ pub mod query_key {
     /// provider answers this for handles it owns. The output buffer
     /// must be at least `abi::fence::WIRE_MAX_LEN` bytes;
     /// the provider writes the prefix-tagged encoding documented in
-    /// `contracts/fence.rs` and returns the byte count, or `ENOSYS`
+    /// `contracts/fence.rs` and returns the byte count, or `UNKNOWN_OP`
     /// for handles whose contract has no fence concept (HAL
     /// peripherals, channels, timers). Consumers decode via
     /// `Fence::decode` — an unknown tag is not promoted to
@@ -1056,7 +1069,7 @@ pub mod query_key {
     /// module in the fleet, for a fact the kernel already holds. A provider
     /// that never asks is unaffected.
     ///
-    /// Returns `ESRCH` when nothing is on the provider stack — a module
+    /// Returns `NO_SUBJECT` when nothing is on the provider stack — a module
     /// stepping normally is not serving anybody's request, and answering
     /// with the node owner there would let a provider charge its own
     /// background work to whoever last called it.
@@ -1071,7 +1084,7 @@ pub mod query_key {
     /// moves whenever the slot is reset, restarted or given another module,
     /// so the pair names one occupancy: a provider stamps what it holds for
     /// a module with it and asks [`MODULE_LIVE`] later whether that
-    /// occupancy still stands. `ESRCH` when nothing is on the provider stack.
+    /// occupancy still stands. `NO_SUBJECT` when nothing is on the provider stack.
     pub use super::super::registry::kernel::QUERY_CALLER_MODULE as CALLER_MODULE;
 
     /// Whether a module occupancy still stands: the out buffer carries an
@@ -1084,7 +1097,7 @@ pub mod query_key {
 
     /// The durable owner uid of the module that invoked the provider frame
     /// currently running: `handle = -1`; writes 16 bytes and returns 16.
-    /// A node-owned caller answers 16 zero bytes (the node's realm). `ESRCH`
+    /// A node-owned caller answers 16 zero bytes (the node's realm). `NO_SUBJECT`
     /// when nothing is on the provider stack.
     pub use super::super::registry::kernel::QUERY_CALLER_OWNER_UID as CALLER_OWNER_UID;
 
@@ -1094,7 +1107,7 @@ pub mod query_key {
     /// for an owner admitted with the node's authority, its own owner
     /// otherwise — and returns 8. A provider of something that is the
     /// node's (its routes, its packet policy) refuses a caller that does not
-    /// act with the node's authority. `ESRCH` when nothing is on the provider
+    /// act with the node's authority. `NO_SUBJECT` when nothing is on the provider
     /// stack.
     pub use super::super::registry::kernel::QUERY_CALLER_AUTHORITY as CALLER_AUTHORITY;
 }
@@ -1109,7 +1122,7 @@ pub mod query_key {
 // table; any other handle by a route the kernel keeps to the provider that
 // serves it. A provider — kernel, platform or module — returns and receives
 // only its own index, a non-negative `i32` it chooses. A handle whose
-// generation is not its slot's current one names nothing (`EBADF`).
+// generation is not its slot's current one names nothing (`BAD_HANDLE`).
 pub mod handle {
     pub use super::super::registry::handle::*;
 }
@@ -1162,13 +1175,7 @@ pub mod provider_selector {
     /// nudged to `1` so it never aliases the default.
     #[inline]
     pub const fn hash(bytes: &[u8]) -> u32 {
-        let mut h: u32 = 0x811c_9dc5;
-        let mut i = 0;
-        while i < bytes.len() {
-            h ^= bytes[i] as u32;
-            h = h.wrapping_mul(0x0100_0193);
-            i += 1;
-        }
+        let h = crate::wire::fnv1a32(bytes);
         if h == 0 {
             1
         } else {
@@ -1186,18 +1193,18 @@ pub mod provider_selector {
 /// has a `CAPS` op at low byte `0xFF`: `handle = -1` or a bound handle, no
 /// `data`, `arg` out exactly [`caps_word::LEN`] bytes holding the `u32` LE
 /// word, returning 0. Every provider of such a contract implements it, so
-/// `ENOSYS` from `CAPS` means no provider.
+/// `UNKNOWN_OP` from `CAPS` means no provider.
 pub mod caps_word {
     /// The `CAPS` argument's exact length.
     pub const LEN: usize = 4;
     /// Every `CAPS` op's low byte.
     pub const OP_LOW: u8 = 0xFF;
 
-    /// Write `word` into a `CAPS` argument: 0, or `EINVAL` when `arg` is not
+    /// Write `word` into a `CAPS` argument: 0, or `INVALID` when `arg` is not
     /// exactly [`LEN`] bytes.
     pub fn answer(arg: &mut [u8], word: u32) -> i32 {
         if arg.len() != LEN {
-            return super::errno::EINVAL;
+            return super::answer::INVALID;
         }
         arg.copy_from_slice(&word.to_le_bytes());
         0

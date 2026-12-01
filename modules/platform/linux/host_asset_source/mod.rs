@@ -29,7 +29,7 @@ const CHUNK: usize = 1024;
 struct State {
     syscalls: *const SyscallTable,
     out_chan: i32,
-    fd: i32,
+    file: i32,
     opened: u8,
     done: u8,
     _pad: u16,
@@ -107,21 +107,21 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+        return abi::answer::INVALID;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes,
     // zeroed by the loader.
     let s = unsafe { &mut *(state as *mut State) };
     s.syscalls = syscalls as *const SyscallTable;
     s.out_chan = out_chan;
-    s.fd = -1;
+    s.file = -1;
     if !params.is_null() && params_len > 0 {
         // SAFETY: `params_len` bytes at `params`.
         unsafe { params_def::parse_tlv(s, params, params_len) };
     }
     if s.path_len == 0 {
         log(s.sys(), 1, b"[host_asset] no path", b"", b"");
-        return -22;
+        return abi::answer::INVALID;
     }
     0
 }
@@ -155,7 +155,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if s.opened == 0 {
         let len = usize::from(s.path_len);
         // SAFETY: `len` bytes of `path`; the provider reads them for the call.
-        let fd = unsafe {
+        let file = unsafe {
             (sys.provider_call)(
                 -1,
                 FS_OPEN,
@@ -165,24 +165,24 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 0,
             )
         };
-        if fd == E_AGAIN {
+        if file == answer::RETRY {
             return StepReturn::Continue;
         }
         let path = &s.path[..len];
-        if fd < 0 {
+        if file < 0 {
             log(sys, 2, b"[host_asset] open '", path, b"' failed");
             s.done = 1;
             return StepReturn::Done;
         }
         log(sys, 3, b"[host_asset] streaming ", path, b"");
-        s.fd = fd;
+        s.file = file;
         s.opened = 1;
     }
 
     // SAFETY: `CHUNK` writable bytes of `pending`.
     let n = unsafe {
         (sys.provider_call)(
-            s.fd,
+            s.file,
             FS_READ,
             core::ptr::null_mut(),
             0,
@@ -190,7 +190,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             CHUNK,
         )
     };
-    if n == E_AGAIN {
+    if n == answer::RETRY {
         return StepReturn::Continue;
     }
     if n <= 0 {
@@ -202,7 +202,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // SAFETY: a handle this module opened; no spans.
         unsafe {
             (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
@@ -210,7 +210,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 0,
             )
         };
-        s.fd = -1;
+        s.file = -1;
         s.done = 1;
         return StepReturn::Done;
     }

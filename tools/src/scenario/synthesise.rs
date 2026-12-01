@@ -12,10 +12,12 @@ pub const FILE_SERVER: &str = "file_server";
 /// The instance name the host includes [`FILE_SERVER`] as.
 const HOST_INCLUDE_AS: &str = "web";
 
-/// Construct the synthesised host graph as a `serde_json::Value`: a linux
-/// graph that includes `@file_server` and points it at the scenario's
-/// document root ([`write_document_root`], written here). Returns `None`
-/// when the scenario has no `host:` block.
+/// Construct the synthesised host graph as a `serde_json::Value`: a graph
+/// for a process host ([`synthesised_host_target`]) that includes
+/// `@file_server` and points it at the scenario's document root
+/// ([`write_document_root`], written here), wired to that host's net module
+/// (its `[platform.net] module`). Returns `None` when the scenario has no
+/// `host:` block.
 ///
 /// The graph names no module: what serves the files is the stack the
 /// scenario's project binds. Its includes are unexpanded, as a hand-written
@@ -31,11 +33,14 @@ pub fn synthesise_host_config(
     let root = write_document_root(scenario, scenario_path)?;
     let net_in = format!("{HOST_INCLUDE_AS}.net_in");
     let net_out = format!("{HOST_INCLUDE_AS}.net_out");
+    let target = synthesised_host_target(scenario_path)?;
+    let net = crate::target::net_module_of(&target);
     let config = serde_json::json!({
-        "target": "linux",
-        // Fluxor's own network: `linux_net` on Linux.
+        "target": target,
+        // The node's network: the host's net module, which its platform
+        // stack provides.
         "platform": { "net": {} },
-        // The net_in/net_out pair with `linux_net` is a 2-cycle; the
+        // The net_in/net_out pair with the net module is a 2-cycle; the
         // scheduler refuses a cycle the graph does not accept, and a stack
         // carries no `scheduler:`, so the host graph accepts it.
         "scheduler": { "accept_cycles": true },
@@ -48,11 +53,27 @@ pub fn synthesise_host_config(
             },
         }],
         "wiring": [
-            { "from": "linux_net.net_out", "to": net_in },
-            { "from": net_out, "to": "linux_net.net_in" },
+            { "from": format!("{net}.net_out"), "to": net_in },
+            { "from": net_out, "to": format!("{net}.net_in") },
         ],
     });
     Ok(Some(config))
+}
+
+/// The process host the synthesised host graph is for: the project default
+/// (`[build] target` in `fluxor.toml`) when it is a process host, else the
+/// build host (the catalog's process host this machine runs). The host runs
+/// on this machine, so the build host is a fact of where it runs.
+pub fn synthesised_host_target(scenario_path: &Path) -> Result<String> {
+    let project_root = crate::project::root_for_config(scenario_path);
+    if let Some(t) = crate::project::default_target(&project_root).map_err(Error::Config)? {
+        if crate::target::is_process_target(&t)
+            || crate::target::load_target(&t, &project_root).is_ok_and(|d| d.is_process())
+        {
+            return Ok(t);
+        }
+    }
+    Ok(crate::target::build_host()?.name.to_string())
 }
 
 /// Marker in `runtime.html` where the overlay `<script>` is injected.
@@ -193,7 +214,10 @@ pub fn write_document_root(scenario: &Scenario, scenario_path: &Path) -> Result<
         fs::create_dir_all(&dir).map_err(|e| at(format!("cannot create {}", dir.display()), e))?;
         let mut files: Vec<(&str, String)> = vec![
             ("host_shims.js", host.read("host_shims.js", scenario_path)?),
-            ("fluxor-worker.js", host.read("fluxor-worker.js", scenario_path)?),
+            (
+                "fluxor-worker.js",
+                host.read("fluxor-worker.js", scenario_path)?,
+            ),
         ];
         let bundle_url = format!("{}/fluxor.wasm", prefix.trim_end_matches('/'));
         if let Some(serve) = serve {
@@ -547,8 +571,8 @@ pub fn render_synthesised_host(
 
 /// Load a component's graph YAML as the run builds it: its
 /// `runtime_override:`, if any, sets its target, and a silicon graph
-/// overridden to linux has its wiring to `ip` moved onto
-/// `linux_net`. A scenario adds nothing else to a component's graph; a
+/// overridden to a process host has its wiring to `ip` moved onto that
+/// host's net module (`[platform.net] module`). A scenario adds nothing else to a component's graph; a
 /// component that serves its own routes writes them in that graph.
 pub fn component_config(
     comp_name: &str,
@@ -597,12 +621,13 @@ pub fn component_config(
     }
     if let Some(target) = &comp.runtime_override {
         config["target"] = serde_json::Value::String(target.clone());
-        // The linux stack provides `linux_net` where a silicon graph wires
-        // `ip`; the two expose the same `net_in` / `net_out` ports carrying
-        // `NetProto`, so a name-level rewrite of the graph's own edges keeps
-        // the config self-consistent.
-        if target == "linux" {
-            rewrite_wiring_module(&mut config, "ip", "linux_net");
+        // A process host's platform stack provides its net module where a
+        // silicon graph wires `ip`; the two expose the same `net_in` /
+        // `net_out` ports carrying `NetProto`, so a name-level rewrite of the
+        // graph's own edges keeps the config self-consistent.
+        let net = crate::target::net_module_of(target);
+        if crate::target::is_process_target(target) && net != crate::target::NODE_NET_DEFAULT {
+            rewrite_wiring_module(&mut config, crate::target::NODE_NET_DEFAULT, net);
         }
     }
     Ok(config)
@@ -613,10 +638,10 @@ pub fn component_config(
 ///
 /// Used at the runtime_override pivot: when a silicon graph
 /// references the silicon-side net module by name (`ip`) but the
-/// expanded linux stack provides `linux_net` with the same port
-/// surface (`net_in`/`net_out` carrying `NetProto`), we patch the
-/// user's wiring so it points at the module the linux stack
-/// actually exports. No-op when neither endpoint references
+/// expanded process host stack provides its own net module with the same
+/// port surface (`net_in`/`net_out` carrying `NetProto`), we patch the
+/// user's wiring so it points at the module that stack actually
+/// exports. No-op when neither endpoint references
 /// `old_name`.
 ///
 /// Only the leading `<name>.` segment is rewritten; ports are
@@ -751,7 +776,7 @@ pub fn wasm_bundle_target_path(
 /// Effective target for a component: the `runtime_override:` (if set)
 /// wins, otherwise the graph's declared `target:`. The spawn path uses
 /// it to classify components as wasm (passive, build-bundle-only) vs.
-/// linux/pi5 (active, spawn-a-kernel).
+/// a process host, or silicon overridden to one (active, spawn-a-kernel).
 pub fn effective_target(scenario_path: &Path, comp: &ComponentSpec) -> String {
     if let Some(ovr) = &comp.runtime_override {
         return ovr.clone();
@@ -812,7 +837,7 @@ pub fn write_component_yaml(
 /// Delegates to the `targets/` registry: a module is placeable when its
 /// `hardware_targets` names the target's runtime (`crate::runtime_abi`).
 /// Sharing a module ABI is not enough — bare-metal `["bcm2712"]` modules
-/// do not run under `linux`. Boards never appear in `hardware_targets` — a
+/// do not run under a process host. Boards never appear in `hardware_targets` — a
 /// board id there is the level error this validator exists to catch.
 fn target_aliases(target: &str, project_root: &Path) -> Vec<String> {
     match crate::target::load_target(target, project_root) {
@@ -947,7 +972,7 @@ pub fn revalidate_all(scenario: &Scenario, scenario_path: &Path) -> Result<()> {
                 scenario_path.display()
             ))
         })?;
-        let target_desc = load_target("linux", &project_root)?;
+        let target_desc = load_target(&synthesised_host_target(scenario_path)?, &project_root)?;
         let result = crate::board::validate_config(&host_cfg, &target_desc)?;
         if !result.is_ok() {
             return Err(Error::Config(format!(

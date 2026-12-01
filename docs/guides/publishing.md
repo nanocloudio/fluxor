@@ -32,7 +32,7 @@ built is skipped.
 Runtimes are read from `target/<host-triple>/release/`, which
 `make build` does not rebuild: publish ships whatever release binary
 is there. Rebuild the release runtimes (`make install` does) before a
-publish that should carry CLI or `fluxor-linux` changes.
+publish that should carry CLI or host runtime changes.
 Consumers pick up the new state with `fluxor sync` (workspace
 members) or `fluxor update && fluxor sync` (pinned checkouts).
 
@@ -45,9 +45,9 @@ project index (`fluxor/meta`) lists:
 | Artefact | Content | Tag |
 |---|---|---|
 | Module crate source trees | canonical tars of `crates/fluxor-abi/**`, `crates/fluxor-sdk/**` and `crates/fluxor-rt/**`, unprefixed; `fluxor sync` extracts each to `target/fluxor/<name>/`, where `fluxor modules build` compiles it to the rlib every module links | `fluxor/src/fluxor-abi:<ver>`, `fluxor/src/fluxor-sdk:<ver>`, `fluxor/src/fluxor-rt:<ver>` |
-| Contracts crate | canonical tar of `contracts/Cargo.toml` and `contracts/src/**`; `fluxor sync` extracts it to `target/fluxor/fluxor-contracts/`, where the module build compiles it and a cargo project depends on it by path | `fluxor/src/fluxor-contracts:<ver>` |
+| Contracts crate | canonical tar of `crates/fluxor-contracts/Cargo.toml` and `crates/fluxor-contracts/src/**`; `fluxor sync` extracts it to `target/fluxor/fluxor-contracts/`, where the module build compiles it and a cargo project depends on it by path | `fluxor/src/fluxor-contracts:<ver>` |
 | fmod palette | compiled `.fmod` + manifest for every module this repo owns (every layer under `modules/`), per declared module ABI shelf | `<abi>/<name>:<ver>` |
-| Runtimes | `fluxor-linux` and the `fluxor` CLI itself, one binary layer per host triple | `fluxor/run/<name>-<triple>:<ver>` |
+| Runtimes | each process host's runtime binary and the `fluxor` CLI itself, one binary layer per host triple | `fluxor/run/<name>-<triple>:<ver>` |
 | Project index | standard OCI index over the artefact manifests above; annotations carry fluxor's dependency declarations | `fluxor/meta:<ver>` |
 
 Beyond those, a project's `fluxor publish` sweeps everything else it
@@ -86,7 +86,7 @@ chosen kinds' tags move; the project index is rewritten over them plus the
 project's other artefacts already in the store.
 
 Only fluxor publishes runtimes; the `fluxor/run/` namespace is
-reserved. A sibling "runtime" is a graph on `fluxor-linux`.
+reserved. A sibling "runtime" is a graph on a host's runtime binary.
 
 One workload package publishes on its own with
 `fluxor publish package <packaging/…/workload.toml | dir>`: it emits the
@@ -110,7 +110,7 @@ references the project makes.
 A workload that brings its own modules is published the same way, on its
 own. `fluxor build <graph> --emit=workload --output <dir>` takes the graph's
 one `workloads:` entry — its modules and wiring written as a node graph's,
-`module.port` ends and the platform's `linux_net` for the node's network (see
+`module.port` ends and the role `node_net` for the node's network (see
 [Lanes for a workload staged at runtime](../architecture/network.md#lanes-for-a-workload-staged-at-runtime))
 — and writes `graph.flxa` (the subgraph as the kernel
 admits it), `modules/<name>.fmod` for every module it names, and
@@ -272,8 +272,8 @@ make install
 ```
 
 Bootstrap only — the first build on an empty-store machine. It
-builds the CLI, the launcher, the rig observers, `fluxor-linux` and the
-wasm kernel,
+builds the CLI, the launcher, the rig observers, the host's runtime binary
+and the wasm kernel,
 publishes the runtimes (`fluxor publish --only runtime`), installs
 the launcher at `$BINDIR/fluxor` (default `$CARGO_HOME/bin`, else
 `~/.cargo/bin`; it resolves `:latest` and execs the content-addressed
@@ -295,8 +295,8 @@ checkout changes only how it resolves, never how you publish.
 make build && make publish  # fluxor build, then fluxor publish
 ```
 
-(Plus a release rebuild of the runtimes first when the CLI or
-`fluxor-linux` changed; see above.)
+(Plus a release rebuild of the runtimes first when the CLI or a
+host runtime changed; see above.)
 
 - **Publish is always explicit.** Sync never builds or publishes on
   fluxor's behalf. `:latest` means "most recently published digest"
@@ -388,7 +388,7 @@ is that binary, and `$FLUXOR_BIN` names it, so a stale installed CLI
 never tests the wrong tool. The module build and the `host-binary`
 phase run ahead of every test phase on every run (each a no-op when
 current), so the tests and e2e scripts always load modules and a
-`fluxor-linux` built from the tree under test.
+host runtime binary built from the tree under test.
 `--skip` is refused when `$CI` is set, and a run with any skip records
 no green stamp, so a publish never records a ci digest the gate did
 not cover.

@@ -14,12 +14,12 @@
 // unqualified; each `include!` site must bring both into scope first —
 // `abi` is the SDK root, so `abi::contracts::storage::namespace` and
 // `abi::kernel_abi` resolve (module crates via `use crate::abi;
-// use crate::abi::SyscallTable;`, the harness via `use fluxor::abi;
+// use crate::abi::SyscallTable;`, a host crate via `use fluxor::abi;
 // use fluxor::abi::SyscallTable;`).
 //
 // ## The pattern
 //
-//   1. Subscribe — `SUBSCRIBE` on the prefix. `EAGAIN` is asked again
+//   1. Subscribe — `SUBSCRIBE` on the prefix. `RETRY` is asked again
 //      next step, any other refusal after a backoff; the subscription is
 //      opened *before* the first read, so every change after it rings. A
 //      new subscription is *pending* with the token it holds — empty on a
@@ -35,8 +35,8 @@
 //      page by key as it lands.
 //      *Pending* is cleared only by a page whose `more` is clear; that
 //      page carries the 8-byte revision token kept at rest. Any failure
-//      (`EAGAIN`, `ENOMEM`, …) leaves the token where it was and the
-//      consumer pending, so the next step asks again — an `EAGAIN` also
+//      (`RETRY`, `NO_MEMORY`, …) leaves the token where it was and the
+//      consumer pending, so the next step asks again — an `RETRY` also
 //      re-rings the subscription the read came through, once the store can
 //      answer.
 //   4. Loss recovery with shadow swap — a LOST answer (the token is older
@@ -75,6 +75,7 @@
 // header).
 
 use fluxor_abi as abi;
+use fluxor_abi::kernel_abi::answer::{INVALID, RETRY};
 use fluxor_abi::kernel_abi::SyscallTable;
 
 use abi::contracts::storage::namespace::{self as ns, changes, subscribe};
@@ -90,10 +91,6 @@ pub const RESUBSCRIBE_BACKOFF_STEPS: u32 = 1024;
 /// `CHANGES` pages read in one step at most. A relist of a large prefix
 /// spans steps; the step stays bounded whatever the prefix holds.
 pub const PAGES_PER_STEP: usize = 4;
-
-/// Errnos the consumer tells apart.
-pub const ERR_AGAIN: i32 = -11;
-pub const ERR_INVAL: i32 = -22;
 
 /// The caller's table, driven by the consumer. Implementors keep a live
 /// table and a shadow table; the helper fills the shadow during a
@@ -210,7 +207,7 @@ impl TableConsumer {
     /// store `store` names (empty: the default; see "Which store"). `scratch` is
     /// a caller-owned buffer for one page: it must hold the page head,
     /// the largest record (key and value) and the trailer
-    /// (`changes::min_out_cap`); a smaller one answers `ENOMEM` and the
+    /// (`changes::min_out_cap`); a smaller one answers `NO_MEMORY` and the
     /// read waits, keeping the prior table. It is transient — consumers
     /// stepped in turn may share one.
     ///
@@ -245,14 +242,14 @@ impl TableConsumer {
                 None,
             );
             if n < 0 {
-                if n == ERR_INVAL && token_len != 0 && token_len != changes::REVISION_TOKEN_LEN {
+                if n == INVALID && token_len != 0 && token_len != changes::REVISION_TOKEN_LEN {
                     // A continuation the store does not recognise (it
                     // restarted mid-read): start the read over as a relist.
                     self.restart_relist();
                     continue;
                 }
-                // EAGAIN (the store rings again when it can answer),
-                // ENOMEM or anything else: keep the token and stay
+                // RETRY (the store rings again when it can answer),
+                // NO_MEMORY or anything else: keep the token and stay
                 // pending; the next step asks again.
                 return;
             }
@@ -319,10 +316,10 @@ impl TableConsumer {
         false
     }
 
-    /// A refused subscribe: asked again next step on `EAGAIN`, else after
+    /// A refused subscribe: asked again next step on `RETRY`, else after
     /// the backoff.
     fn refuse(&mut self, rc: i32) {
-        if rc != ERR_AGAIN {
+        if rc != RETRY {
             self.sub = SUB_REFUSED;
             self.backoff = RESUBSCRIBE_BACKOFF_STEPS;
         }
@@ -330,7 +327,7 @@ impl TableConsumer {
 
     /// The handle ops on the store `store` names go through: `-1` for the
     /// default, else the binding of the named store, opened on first use and
-    /// kept. A negative errno when the store cannot be bound.
+    /// kept. A negative answer when the store cannot be bound.
     ///
     /// # Safety
     /// `sys` must be a live syscall table.
@@ -383,7 +380,7 @@ pub unsafe fn rang(sys: &SyscallTable, handle: i32) -> bool {
 /// Encode + issue `SUBSCRIBE` on `prefix` (`namespace::subscribe`) through
 /// `handle` (`-1`, or a handle bound to the store). Returns the subscription
 /// handle (routed to the bound store), which polls ready when it rings, or a
-/// negative errno.
+/// negative answer.
 ///
 /// # Safety
 /// `sys` must be a live syscall table.
@@ -391,7 +388,7 @@ pub unsafe fn subscribe(sys: &SyscallTable, handle: i32, prefix: &[u8], flags: u
     let mut arg = [0u8; subscribe::ARG_MAX];
     let req = subscribe::Request { prefix, flags };
     let Some(len) = subscribe::encode(&mut arg, &req) else {
-        return ERR_INVAL;
+        return INVALID;
     };
     (sys.provider_call)(
         handle,
@@ -407,7 +404,7 @@ pub unsafe fn subscribe(sys: &SyscallTable, handle: i32, prefix: &[u8], flags: u
 /// through `handle`: the subscription the read serves, or `-1` (or a handle
 /// bound to the store) for a read none serves. The fence of the page, when
 /// `fence` asks for it, is decoded from the trailer. Returns the byte count
-/// written to `out`, or a negative errno.
+/// written to `out`, or a negative answer.
 ///
 /// # Safety
 /// `sys` must be a live syscall table.
@@ -422,7 +419,7 @@ pub unsafe fn read_changes(
     let mut arg = [0u8; changes::ARG_MAX];
     let req = changes::Request { prefix, token };
     let Some(len) = changes::encode_request(&mut arg, &req) else {
-        return ERR_INVAL;
+        return INVALID;
     };
     let rc = (sys.provider_call)(
         handle,
@@ -443,14 +440,14 @@ pub unsafe fn read_changes(
 }
 
 /// Bind the store registered under `name` (`kernel_abi::bind`, `NAME`): the
-/// bound handle, or a negative errno.
+/// bound handle, or a negative answer.
 ///
 /// # Safety
 /// `sys` must be a live syscall table.
 pub unsafe fn bind_store(sys: &SyscallTable, name: &[u8]) -> i32 {
     let mut b = [0u8; abi::kernel_abi::bind::ARG_MAX];
     let Some(n) = abi::kernel_abi::bind::name(name, &mut b) else {
-        return ERR_INVAL;
+        return INVALID;
     };
     (sys.provider_open)(
         u32::from(abi::registry::storage_namespace::ID),

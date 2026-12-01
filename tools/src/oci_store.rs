@@ -140,7 +140,7 @@ pub const ANN_RUNTIME_PLACEMENT: &str = "io.fluxor.runtime.placement";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimePlacement {
     /// A binary cargo builds: `target/<triple>/release/<name>`, its target
-    /// a host triple (`fluxor-linux`, the wasm kernel).
+    /// a host triple (a process host's runtime, the wasm kernel).
     Release,
     /// A board's kernel image: `target/<board>/<name>`, its target the
     /// board id, where `tools/firmware.sh` writes `firmware.elf` and
@@ -600,7 +600,7 @@ impl OciStore {
     /// file under a content-addressed path is an error, never data.
     ///
     /// The three failure modes are distinct and stay distinct in the
-    /// message: absent, present but unreadable (`EACCES`, `EIO`), and
+    /// message: absent, present but unreadable (`DENIED`, `IO_FAILED`), and
     /// present but failing integrity. Callers word remedies off them —
     /// a corrupt blob is not a missing one.
     pub fn read_blob(&self, digest: &str) -> Result<Vec<u8>> {
@@ -928,7 +928,7 @@ impl OciStore {
 /// Everything needed to publish one built module into the store.
 pub struct ModulePublish<'a> {
     pub name: &'a str,
-    /// Silicon target the `.fmod` was built for (e.g. `bcm2712`, `linux`).
+    /// Target the `.fmod` was built for (e.g. `bcm2712`, a process host).
     pub target: &'a str,
     pub fmod_bytes: &'a [u8],
     /// The module's `manifest.toml` text, carried as a metadata layer.
@@ -1653,12 +1653,17 @@ fn base_provenance(meta: &ArtifactMeta<'_>) -> ProvenanceRow {
 /// the `prepare_*` fns and the final `commit_publish` all happen under
 /// this one advisory lock, so a concurrent `remove`'s sweep can never
 /// delete staged-but-uncommitted blobs.
-pub struct PublishLock(#[allow(dead_code, reason = "held for its Drop")] fs::File);
+pub struct PublishLock {
+    /// The index lock, released when this drops.
+    _index: fs::File,
+}
 
 impl OciStore {
     /// Open a publish transaction (see [`PublishLock`]).
     pub fn begin_publish(&self) -> Result<PublishLock> {
-        Ok(PublishLock(self.lock_index()?))
+        Ok(PublishLock {
+            _index: self.lock_index()?,
+        })
     }
 
     /// Stage a module artifact for a batch commit — `publish_module`'s
@@ -1770,7 +1775,7 @@ impl OciStore {
         if meta.project != "fluxor" {
             return Err(Error::Config(format!(
                 "runtime artifacts are fluxor's alone (a sibling \"runtime\" is a graph \
-                 on fluxor-linux); refusing to publish runtime '{name}' from project '{}'",
+                 on a process host's runtime); refusing to publish runtime '{name}' from project '{}'",
                 meta.project
             )));
         }
@@ -2428,7 +2433,7 @@ impl OciStore {
     /// A pin whose blob is ABSENT contributes just itself and is not an
     /// error: a direct layer pin has no closure, and a pin the store
     /// never held cannot be walked. A pin whose blob is PRESENT but
-    /// unreadable — failed integrity verification, `EACCES`, `EIO` — is
+    /// unreadable — failed integrity verification, `DENIED`, `IO_FAILED` — is
     /// an error: its closure is unknowable, so the sweep must fail
     /// closed rather than assume the pin references nothing.
     fn add_closure_by_digest(
@@ -2845,12 +2850,12 @@ pub fn sha256_hex_prefixed(bytes: &[u8]) -> String {
 /// Process-wide serialisation for tests that mutate `FLUXOR_STORE` /
 /// `FLUXOR_WORKSPACE`: env vars are process-global and cargo runs the
 /// lib tests threaded, so every env-touching test holds this guard.
-/// It is the crate's one env mutex, `project::tests::ENV_LOCK`, so these
+/// It is the crate's one env mutex, `project::test_env::ENV_LOCK`, so these
 /// tests also exclude the project-discovery tests that set the same
 /// variables.
 #[cfg(test)]
-pub(crate) fn test_env_lock() -> crate::project::tests::EnvLockGuard {
-    crate::project::tests::ENV_LOCK
+pub(crate) fn test_env_lock() -> crate::project::test_env::EnvLockGuard {
+    crate::project::test_env::ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -3162,7 +3167,7 @@ mod tests {
                 &store,
                 &WorkloadImagePublish {
                     name: "probe",
-                    target: "linux",
+                    target: crate::test_host::host(),
                     module_abi: "aarch64",
                     abi_surface_hex: "00",
                     graph: b"FLXG",
@@ -3543,6 +3548,7 @@ mod tests {
         let graph = b"modules: []\n".to_vec();
         let fmod = b"router-fmod".to_vec();
         let cfg = format!("sha256:{}", "ab".repeat(32));
+        let host_family = crate::test_host::family();
         let workload = format!(
             r#"{{
   "schemaVersion": 1,
@@ -3554,7 +3560,7 @@ mod tests {
     "update": {{ "drainTimeoutMs": 1000, "statePolicy": "discard" }}
   }},
   "implementations": [ {{
-    "target": {{ "family": "linux", "architecture": "aarch64", "fluxorAbi": 1 }},
+    "target": {{ "family": "{host_family}", "architecture": "aarch64", "fluxorAbi": 1 }},
     "graph": {{ "digest": "{graph_d}" }},
     "modules": [ {{ "name": "router", "digest": "{fmod_d}" }} ],
     "resources": {{ "digest": "{res_d}" }},

@@ -4,7 +4,7 @@
 // The kernel ledger (`kernel::sys::resource_ledger`) tracks
 // `{cap, cur, peak, denials}` per pool and publishes them as PSTATUS `POOL`
 // telemetry records (`telemetry::PSTATUS_POOL`); a denied request returns
-// `errno::ENOSPC` and increments the pool's `denials` counter. Consumers
+// `answer::NO_SPACE` and increments the pool's `denials` counter. Consumers
 // (observe, otel, owner status) name pools from this registry.
 //
 // Units are per-pool: arena pools count bytes; table pools count slots.
@@ -34,7 +34,6 @@ pub use super::super::registry::pool::{
     MODULE_COUNT as MODULE_POOL_COUNT, MODULE_SLOTS as POOL_MODULE_SLOTS, OWNERS as POOL_OWNERS,
     SANDBOXES as POOL_SANDBOXES, STATE_ARENA as POOL_STATE_ARENA,
     STATE_FREE_LIST as POOL_STATE_FREE_LIST, STORE_SUBS as POOL_STORE_SUBS, TIMERS as POOL_TIMERS,
-    TTY_SESSIONS as POOL_TTY_SESSIONS,
 };
 
 /// Class of a kernel pool id. Every kernel pool is a memory pool; a pool of
@@ -79,7 +78,7 @@ pub const fn decode_entry(pool: u16, n: u32) -> u64 {
 /// arg in: `[bytes u32 LE]`; the kernel rounds the grant up to the
 /// elastic quantum. arg out (same buffer, 12 bytes):
 /// `[addr u64 LE][len u32 LE]`, `len` the granted byte count.
-/// Returns 0, `errno::EINVAL` for 0 bytes, or `errno::ENOSPC` — an
+/// Returns 0, `answer::INVALID` for 0 bytes, or `answer::NO_SPACE` — an
 /// accounted denial against `POOL_ELASTIC_REGION` (the live grants would pass
 /// its ceiling, 0 on targets without grants) or `POOL_STATE_ARENA` (the
 /// arena cannot hold the chunk).
@@ -117,7 +116,7 @@ pub use super::super::registry::resource::ELASTIC_ALLOC;
 ///
 /// `handle = -1`; `arg = [pool: u16 LE]`, `arg_len = 2`. The provider
 /// answers the pool's in-use figure in the pool's own unit (`>= 0`), or a
-/// negative errno when it cannot say — the ledger then reads the pool from
+/// negative answer when it cannot say — the ledger then reads the pool from
 /// its kernel owner until a later round's answer. The handler must be
 /// bounded: a count it keeps, not a walk.
 pub use super::super::registry::resource::POOL_SAMPLE;
@@ -126,13 +125,13 @@ pub use super::super::registry::resource::POOL_SAMPLE;
 pub const POOL_SAMPLE_ARG_LEN: usize = 2;
 
 /// Count a refusal against `pool`: the provider of a module-provided pool
-/// refused a request for want of capacity (it answered the request `ENOMEM`,
+/// refused a request for want of capacity (it answered the request `NO_MEMORY`,
 /// as the store family does). `handle = -1`; `arg = [pool: u16 LE]`.
 /// The ledger counts the denial and pushes the pool's `POOL` record, as for
 /// its own refusals. Admitted only from the module currently registered as
 /// the default (unkeyed) provider of the pool's contract
-/// ([`module_provided_pool_contract`]): `EACCES` from any other caller,
-/// `EINVAL` for a pool no module provides. Answers 0.
+/// ([`module_provided_pool_contract`]): `DENIED` from any other caller,
+/// `INVALID` for a pool no module provides. Answers 0.
 pub use super::super::registry::resource::LEDGER_DENY;
 
 // ── Owner lines ─
@@ -162,8 +161,8 @@ pub const OWNER_LINE_COUNT: usize = 3;
 ///
 /// Admitted only inside a provider frame of a module holding a workload-scoped
 /// layer, for a caller acting with its own authority, and only for
-/// [`OWNER_LINE_STORAGE`]: `EACCES` otherwise, and `EACCES` for an owner
-/// with no storage line. `ENOSPC` past the cap. Answers 0. The charged owner
+/// [`OWNER_LINE_STORAGE`]: `DENIED` otherwise, and `DENIED` for an owner
+/// with no storage line. `NO_SPACE` past the cap. Answers 0. The charged owner
 /// is never an argument: it is the frame's caller, so a provider charges
 /// only an owner it is serving.
 pub use super::super::registry::resource::LEDGER_CHARGE;

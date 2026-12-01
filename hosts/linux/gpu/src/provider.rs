@@ -47,6 +47,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
+use fluxor_abi::wire::le;
 use fluxor_sdk::gpu as gpu_wire;
 
 // ── Sizing ──────────────────────────────────────────────────────────────
@@ -223,7 +224,6 @@ pub struct GpuProvider {
     cmd: Vec<u8>,
     cmd_len: u32,
     ring: Vec<u8>,
-    pack_buf: Vec<u8>,
     out_buf: Vec<u8>,
 
     resources: Vec<gpu_wire::ResourceSlot>,
@@ -234,13 +234,10 @@ pub struct GpuProvider {
     surfaces: Vec<gpu_wire::SurfaceSlot>,
     saved: gpu_wire::DeviceScalars,
 
-    pack: gpu_wire::PackCursor,
+    packs: ProgramPacks,
     out: gpu_wire::OutCursor,
     faulted: bool,
 
-    /// The artifact bytes of a program the worker has not been told about yet
-    /// — a pack is validated by the core before its WGSL is handed over.
-    program_source: HashMap<u16, (String, String)>,
     /// Submissions admitted but not yet runnable, keyed by fence slot. Held
     /// here because the record they were decoded from is gone by the time
     /// their dependencies settle.
@@ -248,6 +245,19 @@ pub struct GpuProvider {
     /// Readbacks the worker has answered but whose bytes have not all reached
     /// the outcome ring: `(fence, offset, bytes, sent)`.
     pending_bytes: Vec<(u16, u64, Vec<u8>, usize)>,
+}
+
+/// Chunked program packs on their way to the worker: the one being
+/// assembled, and the programs whose packs validated but whose WGSL the
+/// worker has not been handed yet.
+struct ProgramPacks {
+    cursor: gpu_wire::PackCursor,
+    /// Assembly buffer for the pack in progress.
+    buf: Vec<u8>,
+    /// The artifact bytes (WGSL, entry point) of a program the worker has
+    /// not been told about yet — a pack is validated by the core before its
+    /// WGSL is handed over.
+    source: HashMap<u16, (String, String)>,
 }
 
 // ── The worker ──────────────────────────────────────────────────────────
@@ -340,14 +350,8 @@ mod worker {
             limits,
         })));
 
-        let mut buffers: HashMap<u16, wgpu::Buffer> = HashMap::new();
-        let mut textures: HashMap<u16, Target> = HashMap::new();
         let mut modules: HashMap<u16, (wgpu::ShaderModule, String)> = HashMap::new();
-        let mut pipelines: HashMap<u16, Pipe> = HashMap::new();
-        // Depth attachments are pass-local and nothing outside a pass can
-        // name one, so they are kept here keyed by extent and format and
-        // reused rather than allocated per pass.
-        let mut depths: HashMap<(u32, u32, u32), wgpu::Texture> = HashMap::new();
+        let mut objects = DeviceObjects::default();
 
         while let Ok(job) = jobs.recv() {
             match job {
@@ -378,7 +382,7 @@ mod worker {
                                     usage: texture_usage(usage),
                                     view_formats: &[],
                                 });
-                                textures.insert(
+                                objects.textures.insert(
                                     slot,
                                     Target {
                                         texture: tex,
@@ -410,7 +414,7 @@ mod worker {
                         usage: buffer_usage(usage),
                         mapped_at_creation: false,
                     });
-                    buffers.insert(slot, buf);
+                    objects.buffers.insert(slot, buf);
                     let _ = out.send(Done::Completed {
                         fence,
                         gpu_nanos: 0,
@@ -418,10 +422,10 @@ mod worker {
                 }
 
                 Job::DestroyResource { fence, slot } => {
-                    if let Some(b) = buffers.remove(&slot) {
+                    if let Some(b) = objects.buffers.remove(&slot) {
                         b.destroy();
                     }
-                    if let Some(t) = textures.remove(&slot) {
+                    if let Some(t) = objects.textures.remove(&slot) {
                         t.texture.destroy();
                     }
                     let _ = out.send(Done::Completed {
@@ -504,7 +508,7 @@ mod worker {
                         let _ = out.send(Done::PipelineReady { slot, ok: false });
                         continue;
                     };
-                    pipelines.insert(slot, pipeline);
+                    objects.pipelines.insert(slot, pipeline);
                     let _ = out.send(Done::PipelineReady { slot, ok: true });
                     let _ = out.send(Done::Completed {
                         fence,
@@ -523,7 +527,7 @@ mod worker {
                 }
 
                 Job::ReleasePipeline { fence, slot } => {
-                    pipelines.remove(&slot);
+                    objects.pipelines.remove(&slot);
                     let _ = out.send(Done::Completed {
                         fence,
                         gpu_nanos: 0,
@@ -536,7 +540,7 @@ mod worker {
                     offset,
                     bytes,
                 } => {
-                    let Some(buf) = buffers.get(&slot) else {
+                    let Some(buf) = objects.buffers.get(&slot) else {
                         let _ = out.send(Done::Failed {
                             fence,
                             reason: w::REASON_BAD_HANDLE,
@@ -564,15 +568,7 @@ mod worker {
                     // draws nothing — the consumer is told its frame was
                     // rendered and reads back an empty target.
                     device.push_error_scope(wgpu::ErrorFilter::Validation);
-                    match record_and_submit(
-                        &device,
-                        &queue,
-                        &buffers,
-                        &textures,
-                        &mut depths,
-                        &pipelines,
-                        &items,
-                    ) {
+                    match record_and_submit(&device, &queue, &mut objects, &items) {
                         Ok(()) => {
                             // Conservative queue completion: the whole queue
                             // is drained before the fence is reported. Not a
@@ -613,7 +609,15 @@ mod worker {
                     offset,
                     len,
                 } => {
-                    match readback(&device, &queue, &buffers, &textures, slot, offset, len) {
+                    match readback(
+                        &device,
+                        &queue,
+                        &objects.buffers,
+                        &objects.textures,
+                        slot,
+                        offset,
+                        len,
+                    ) {
                         // Bytes only. The fence completes when they have all
                         // reached the outcome ring, which the step decides —
                         // completing here would report a result the consumer
@@ -653,18 +657,18 @@ mod worker {
                     // timeout on its own frees nothing precisely because it
                     // proves nothing about this poll.
                     let quiesced = device.poll(wgpu::PollType::Wait).is_ok();
-                    for (_, b) in buffers.drain() {
+                    for (_, b) in objects.buffers.drain() {
                         b.destroy();
                     }
-                    for (_, t) in textures.drain() {
+                    for (_, t) in objects.textures.drain() {
                         t.texture.destroy();
                     }
-                    for (_, t) in depths.drain() {
+                    for (_, t) in objects.depths.drain() {
                         t.destroy();
                     }
                     // Pipelines and shader modules hold compiled code and a
                     // pipeline cache keyed on the old epoch's identities.
-                    pipelines.clear();
+                    objects.pipelines.clear();
                     modules.clear();
                     if quiesced {
                         let _ = out.send(Done::Completed {
@@ -686,6 +690,18 @@ mod worker {
             }
         }
         let _ = timestamps;
+    }
+
+    /// The device objects the worker holds for the graph, by slot.
+    #[derive(Default)]
+    pub struct DeviceObjects {
+        pub buffers: HashMap<u16, wgpu::Buffer>,
+        pub textures: HashMap<u16, Target>,
+        pub pipelines: HashMap<u16, Pipe>,
+        /// Depth attachments are pass-local and nothing outside a pass can
+        /// name one, so they are kept here keyed by extent and format and
+        /// reused rather than allocated per pass.
+        pub depths: HashMap<(u32, u32, u32), wgpu::Texture>,
     }
 
     /// A colour attachment or sampled texture, with the facts a pass needs
@@ -910,21 +926,18 @@ mod worker {
     /// or a render pass; a render pass is opened by its `BeginPass` and
     /// closed by its `EndPass`, both of which the device core has already
     /// checked are balanced and on the raster queue.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the worker's device objects live in separate maps because \
-                  they have separate lifetimes; boxing them together would \
-                  only move the destructuring into this function"
-    )]
     fn record_and_submit(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        buffers: &HashMap<u16, wgpu::Buffer>,
-        textures: &HashMap<u16, Target>,
-        depths: &mut HashMap<(u32, u32, u32), wgpu::Texture>,
-        pipelines: &HashMap<u16, Pipe>,
+        objects: &mut DeviceObjects,
         items: &[ExecItem],
     ) -> Result<(), (u16, u32)> {
+        let DeviceObjects {
+            buffers,
+            textures,
+            pipelines,
+            depths,
+        } = objects;
         // Everything a pass borrows has to be created before any pass is
         // open: a bind group, a texture view or a depth attachment made
         // inside the pass would not outlive it.
@@ -1457,7 +1470,6 @@ impl GpuProvider {
             cmd: vec![0u8; CMD_BUF],
             cmd_len: 0,
             ring: vec![0u8; RING_BYTES],
-            pack_buf: vec![0u8; PACK_BUF],
             out_buf: vec![0u8; gpu_wire::MAX_RECORD],
             resources: vec![gpu_wire::ResourceSlot::EMPTY; MAX_RESOURCES],
             views: vec![gpu_wire::ViewSlot::EMPTY; MAX_VIEWS],
@@ -1466,10 +1478,13 @@ impl GpuProvider {
             fences: vec![gpu_wire::FenceSlot::EMPTY; MAX_FENCES],
             surfaces: vec![gpu_wire::SurfaceSlot::EMPTY; MAX_SURFACES],
             saved: gpu_wire::DeviceScalars::initial(),
-            pack: gpu_wire::PackCursor::idle(),
+            packs: ProgramPacks {
+                cursor: gpu_wire::PackCursor::idle(),
+                buf: vec![0u8; PACK_BUF],
+                source: HashMap::new(),
+            },
             out: gpu_wire::OutCursor::default(),
             faulted: false,
-            program_source: HashMap::new(),
             deferred: HashMap::new(),
             pending_bytes: Vec::new(),
         }
@@ -1660,7 +1675,6 @@ impl GpuProvider {
             cmd,
             cmd_len,
             ring,
-            pack_buf,
             out_buf,
             resources,
             views,
@@ -1669,10 +1683,9 @@ impl GpuProvider {
             fences,
             surfaces,
             saved,
-            pack,
+            packs,
             out,
             faulted,
-            program_source,
             deferred,
             pending_bytes,
             ..
@@ -1711,18 +1724,7 @@ impl GpuProvider {
             cmd,
             cmd_len,
             faulted,
-            |dev, record, work| {
-                translate(
-                    dev,
-                    to_worker,
-                    program_source,
-                    deferred,
-                    pack,
-                    pack_buf,
-                    record,
-                    work,
-                )
-            },
+            |dev, record, work| translate(dev, to_worker, packs, deferred, record, work),
         );
 
         // Dependencies settle, then anything now runnable goes to the device.
@@ -1807,21 +1809,19 @@ fn drain_pending_bytes(
 /// it came from is gone by the time the queue writes it. That copy is the
 /// explicit transfer cost this contract insists on reporting rather than
 /// hiding. Answers whether admission may continue past this record.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the disjoint borrows the step split out of one state struct; \
-              re-boxing them would only move the destructuring"
-)]
 fn translate(
     dev: &mut gpu_wire::GpuDevice<'_>,
     to_worker: &Sender<Job>,
-    program_source: &mut HashMap<u16, (String, String)>,
+    packs: &mut ProgramPacks,
     deferred: &mut HashMap<u16, Vec<ExecItem>>,
-    pack: &mut gpu_wire::PackCursor,
-    pack_buf: &mut [u8],
     record: &[u8],
     work: gpu_wire::Work,
 ) -> bool {
+    let ProgramPacks {
+        cursor: pack,
+        buf: pack_buf,
+        source: program_source,
+    } = packs;
     use gpu_wire::Work;
     // A fence slot is reused as soon as it is released, and a plan left
     // under its index outlives it: the fence that never reached
@@ -1945,7 +1945,7 @@ fn translate(
             let payload = &record[gpu_wire::HEADER_LEN..];
             let kind = gpu_wire::get_u8(payload, 8).unwrap_or(gpu_wire::QUEUE_COMPUTE);
             let raster = if kind == gpu_wire::QUEUE_RASTER {
-                let len = gpu_wire::get_u32(payload, 12).unwrap_or(0) as usize;
+                let len = le::u32_at(payload, 12).unwrap_or(0) as usize;
                 let state = payload.get(16..16 + len).unwrap_or(&[]);
                 match gpu_wire::RasterState::decode(state) {
                     Ok(st) => Some(Box::new(st)),
@@ -2199,8 +2199,8 @@ fn resolve_binds(
     let mut binds = Vec::with_capacity(bind_count);
     for i in 0..bind_count {
         let e = binds_offset + i * gpu_wire::BIND_ENTRY_LEN;
-        let slot = gpu_wire::get_u16(bytes, e)?;
-        let view = gpu_wire::get_u64(bytes, e + 4)?;
+        let slot = le::u16_at(bytes, e)?;
+        let view = le::u64_at(bytes, e + 4)?;
         let vslot = dev.slot_of(view, gpu_wire::KIND_VIEW, OWNER)?;
         let (res, offset, len) = dev.view_range(vslot)?;
         binds.push((slot as u32, res, offset, len));

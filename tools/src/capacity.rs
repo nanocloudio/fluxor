@@ -31,7 +31,7 @@ const KERNEL_OWNER: &str = include_str!("../../src/kernel/workload/owner.rs");
 /// The targets the CLI builds kernels for: every `targets/{host,silicon,
 /// boards}/*.toml` of the tree it was built from, by name, with the TOML of
 /// the silicon or host a board stands on (`tools/build.rs`).
-mod catalog {
+pub(crate) mod catalog {
     include!(concat!(env!("OUT_DIR"), "/target_catalog.rs"));
 }
 
@@ -70,53 +70,32 @@ impl Profile {
     }
 }
 
-/// The kernel profile a target's TOML selects: a target whose `[kernel]`
-/// says `process = true` (its own, or that of the host a board stands on)
-/// compiles the process profile, sized by that host's own TOML; otherwise
-/// the kernel platform its `[target] runtime` names. `own` is the target's
-/// TOML text, `base` the silicon's or host's a board stands on. A runtime
-/// with no kernel platform is refused.
+/// The kernel profile a target's TOML selects: the `[kernel] profile` it
+/// declares (its own, or that of the silicon or host a board stands on), the
+/// fact build.rs turns into `cfg(fluxor_profile)` for the kernel. `own` is the
+/// target's TOML text, `base` the silicon's or host's a board stands on. A
+/// target that declares no profile has no kernel the CLI builds.
 pub fn select_profile(own: &'static str, base: Option<&'static str>) -> Result<Profile, String> {
     let parse = |t: &str| toml::from_str::<toml::Table>(t).map_err(|e| e.to_string());
     let own_doc = parse(own)?;
     let base_doc = base.map(parse).transpose()?;
     let defining = if base_doc.is_some() { base } else { Some(own) };
     let doc = base_doc.as_ref().unwrap_or(&own_doc);
-    let process = doc
+    let declared = doc
         .get("kernel")
-        .and_then(|k| k.get("process"))
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    if process {
-        return Ok(Profile {
-            name: "profile_process",
-            toml: defining,
-        });
-    }
-    let runtime = doc
-        .get("target")
-        .and_then(|t| t.get("runtime"))
+        .and_then(|k| k.get("profile"))
         .and_then(toml::Value::as_str)
-        .ok_or("names no [target] runtime")?;
-    Ok(match runtime {
-        "bcm2712" => Profile {
-            name: "profile_bcm2712",
-            toml: defining,
-        },
-        "uefi" => Profile {
-            name: "profile_uefi",
-            toml: defining,
-        },
-        "wasm" => Profile {
-            name: "profile_wasm",
-            toml: defining,
-        },
-        "rp2040" | "rp2350" => Profile {
-            name: "profile_rp",
-            toml: None,
-        },
-        other => return Err(format!("runtime '{other}' has no kernel the CLI builds")),
-    })
+        .ok_or("declares no [kernel] profile: no kernel the CLI builds")?;
+    let (name, toml) = match declared {
+        "process" => ("profile_process", defining),
+        "soc" => ("profile_soc", defining),
+        "server" => ("profile_server", defining),
+        "static" => ("profile_static", defining),
+        // Per-die sizes, which the target descriptor carries.
+        "mcu" => ("profile_mcu", None),
+        other => return Err(format!("[kernel] profile '{other}' is no kernel profile")),
+    };
+    Ok(Profile { name, toml })
 }
 
 /// The catalog's TOMLs of `target`: its own, and the silicon's or host's a
@@ -166,7 +145,7 @@ fn chip_size(p: Profile, konst: &str) -> Option<u64> {
 /// Evaluate a profile's integer expression: a literal product (`16 * 1024`),
 /// the name of another constant of the same profile, or a size the profile
 /// takes from `platform::chip` ([`chip_size`]). `None` for anything else
-/// (profile_rp's per-silicon `crate::platform::chip::…` sizes, which the
+/// (profile_mcu's per-silicon `crate::platform::chip::…` sizes, which the
 /// silicon TOML carries and the target descriptor reads).
 fn eval(p: Profile, expr: &str) -> Option<u64> {
     let expr = expr.trim();
@@ -232,7 +211,7 @@ fn profile_table(target: &str, table: &str) -> Vec<(String, Option<u64>)> {
 
 /// `target`'s static size for `pool`, from its profile's `STATIC_POOLS`, in
 /// the pool's own units (bytes for arenas, slots for tables). `None` where the
-/// profile sizes the pool at boot (every pool on Linux, bcm2712, uefi and RP).
+/// profile sizes the pool at boot (every pool on a process host, bcm2712, uefi and RP).
 pub fn kernel_pool_static_size(target: &str, pool: &str) -> Option<u64> {
     profile_table(target, "STATIC_POOLS")
         .into_iter()
@@ -265,18 +244,18 @@ pub fn kernel_has_pool(target: &str, pool: &str) -> bool {
 }
 
 /// Whether `target`'s kernel sizes its edge and channel tables at boot from
-/// the graph (Linux, bcm2712, uefi) rather than compiling them at the
+/// the graph (a process host, bcm2712, uefi) rather than compiling them at the
 /// profile's `GRAPH_EDGES` (RP and wasm), which is then also its channel-id
 /// range.
 pub fn edge_tables_sized_at_boot(target: &str) -> bool {
     matches!(
         kernel_profile(target),
-        "profile_process" | "profile_bcm2712" | "profile_uefi"
+        "profile_process" | "profile_soc" | "profile_server"
     )
 }
 
 /// Kernel `MAX_MODULES` for the profile a target compiles: the module-index
-/// range, within which Linux, bcm2712, uefi and RP size their module tables
+/// range, within which a process host, bcm2712, uefi and RP size their module tables
 /// from the graph; wasm's static module table.
 pub fn kernel_max_modules(target: &str) -> usize {
     eval(profile(target), "MAX_MODULES").unwrap_or(32) as usize
@@ -284,7 +263,7 @@ pub fn kernel_max_modules(target: &str) -> usize {
 
 /// Graph edges a target's kernel admits, and so its channel-id range
 /// (`MAX_GRAPH_EDGES`, `MAX_CHANNELS`): the static profile's compiled
-/// `GRAPH_EDGES`, or on Linux, bcm2712 and uefi, whose tables are sized at
+/// `GRAPH_EDGES`, or on a process host, bcm2712 and uefi, whose tables are sized at
 /// boot, [`BOOT_SIZED_MAX_EDGES`].
 pub fn kernel_max_edges(target: &str) -> usize {
     if edge_tables_sized_at_boot(target) {
@@ -308,7 +287,7 @@ pub const RP_CORE_CROSSING_BYTES: u64 = fluxor_contracts::core_map::RP_CROSSING_
 /// pool the arenas share; every other kernel sizes them apart.
 pub fn crossing_arena_charge(runtime: &str, crossings: u64) -> u64 {
     match kernel_profile(runtime) {
-        "profile_rp" => crossings * RP_CORE_CROSSING_BYTES,
+        "profile_mcu" => crossings * RP_CORE_CROSSING_BYTES,
         _ => 0,
     }
 }
@@ -335,7 +314,7 @@ pub fn kernel_pool_size(target: &str, pool: &str) -> Option<u64> {
 /// (`[kernel] buffer_arena_kb`), which the target descriptor carries.
 pub fn kernel_buffer_arena(runtime: &str) -> Option<u64> {
     match kernel_profile(runtime) {
-        "profile_rp" => None,
+        "profile_mcu" => None,
         _ => kernel_pool_size(runtime, "buffer_arena"),
     }
 }
@@ -352,7 +331,7 @@ pub fn kernel_places_arenas(_runtime: &str) -> bool {
 /// bytes from its neighbours (RP's static pool). Elsewhere the zone is the
 /// machine's memory, or the plan's sum on a hosted kernel.
 pub fn kernel_shares_pool(runtime: &str) -> bool {
-    kernel_profile(runtime) == "profile_rp"
+    kernel_profile(runtime) == "profile_mcu"
 }
 
 /// Bytes of state arena the kernel carves for an allocation of `n` bytes: the kernel's carve
@@ -489,7 +468,7 @@ pub fn kernel_lane_targets() -> u64 {
 /// (`kernel::mem::table`), where the compiled figure goes unused.
 pub fn kernel_static_lanes(target: &str) -> Option<u64> {
     match kernel_profile(target) {
-        "profile_wasm" => cfg_const(
+        "profile_static" => cfg_const(
             KERNEL_LANES,
             Some("not(any(fluxor_process, feature = \"aarch64-metal\"))"),
             "STATIC_LANES",
@@ -503,9 +482,9 @@ pub fn kernel_static_lanes(target: &str) -> Option<u64> {
 /// naming the pool. `None` for a pool with no such range (its table is bound
 /// only by the memory the platform gives it).
 pub fn kernel_pool_range(target: &str, pool: &str) -> Option<(u64, &'static str)> {
-    // A process host's host-process backend states its index ranges in its
-    // target TOML (`[kernel] sandbox_range`, `terminal_session_range`), the
-    // facts its kernel build generates them from.
+    // A process host states its sandbox-index range in its target TOML
+    // (`[kernel] sandbox_range`), the fact its kernel build generates
+    // `MAX_SANDBOXES` from.
     let host_range = |key: &str| {
         profile(target)
             .kernel()?
@@ -529,9 +508,6 @@ pub fn kernel_pool_range(target: &str, pool: &str) -> Option<(u64, &'static str)
         )),
         "sandboxes" => {
             host_range("sandbox_range").map(|n| (n, "sandbox-index range (MAX_SANDBOXES)"))
-        }
-        "tty_sessions" => {
-            host_range("terminal_session_range").map(|n| (n, "session-id range (MAX_TTY_SESSIONS)"))
         }
         _ => None,
     }
@@ -658,7 +634,7 @@ fn figure(list: &PoolFigures, pool: &str) -> Option<u64> {
 /// `plan_parts_wide` and `size_kernel_tables` compute it: the structural part
 /// from `shape` (module slots, channels and owners from the graph and its
 /// resident workloads, and where the kernel bridges domains a channel per
-/// cross-domain edge; on Linux the sandboxes from the owner table's workload
+/// cross-domain edge; on a process host the sandboxes from the owner table's workload
 /// slots; the state-arena free list from the module slots), plus `declared`
 /// (`DMND`), plus the reserve — the envelope's entry in `entries`, never
 /// clamped (one past the pool's range is refused), else what a static table

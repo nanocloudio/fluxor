@@ -13,7 +13,7 @@ hardware_targets = ["wasm"]
 # A module that wants to adapt to its surface (viewport / orientation /
 # size class / input modalities / audio) wires an input port to this
 # output and reacts per record; a module that ignores it keeps
-# static-config behaviour, so the surface is purely additive. Linux and
+# static-config behaviour, so the surface is purely additive. Process hosts and
 # bare-metal panels publish the same wire shape from their own
 # authorities.
 

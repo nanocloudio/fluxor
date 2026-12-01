@@ -30,10 +30,10 @@
 /// eight buckets.
 pub const HIST_BOUNDS_US: [u64; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
 
-/// Shared incremental writer over a fixed buffer: appends bytes, decimals, hex,
-/// and JSON-escaped strings, latching `ok = false` on any overflow so a caller
+/// Incremental writer over a fixed buffer: appends bytes, decimals and
+/// JSON-escaped strings, latching `ok = false` on any overflow so a caller
 /// detects truncation once at `finish` instead of checking every call. Backs
-/// both [`MetricDoc`] and [`SpanDoc`].
+/// [`MetricDoc`].
 struct JsonBuf<'a> {
     buf: &'a mut [u8],
     pos: usize,
@@ -70,10 +70,6 @@ impl<'a> JsonBuf<'a> {
         self.put(&one);
     }
 
-    fn put_module_attr(&mut self, module: u16) {
-        self.put_attrs(module, 0)
-    }
-
     /// Datapoint attributes: the module index, plus — when nonzero — the raw
     /// composite dimension index as `fluxor.dim`. The id-table holds the key
     /// names and range factorisation; emitting the raw index keeps distinct
@@ -81,7 +77,7 @@ impl<'a> JsonBuf<'a> {
     /// would silently merge per-dimension cumulative streams into one lying
     /// series. A host collector resolves `fluxor.dim` into the declared keys.
     fn put_attrs(&mut self, module: u16, dim: u16) {
-        // Canonical semconv key (contracts/src/observability.rs FLUXOR_MODULE_INDEX).
+        // Canonical semconv key (crates/fluxor-contracts/src/observability.rs FLUXOR_MODULE_INDEX).
         self.put(b"\"attributes\":[{\"key\":\"fluxor.module.index\",\"value\":{\"intValue\":\"");
         self.put_u64(module as u64);
         self.put(b"\"}}");
@@ -91,16 +87,6 @@ impl<'a> JsonBuf<'a> {
             self.put(b"\"}}");
         }
         self.put(b"]");
-    }
-
-    /// Lowercase-hex encode `bytes` (used for OTLP trace/span ids).
-    fn put_hex(&mut self, bytes: &[u8]) {
-        let mut i = 0;
-        while i < bytes.len() {
-            self.put_byte(hex_nibble((bytes[i] >> 4) & 0xF));
-            self.put_byte(hex_nibble(bytes[i] & 0xF));
-            i += 1;
-        }
     }
 
     /// Write a string with the JSON-significant bytes escaped. Instrument names
@@ -118,8 +104,8 @@ impl<'a> JsonBuf<'a> {
                 b'\t' => self.put(b"\\t"),
                 0x00..=0x1F => {
                     self.put(b"\\u00");
-                    self.put_byte(hex_nibble((c >> 4) & 0xF));
-                    self.put_byte(hex_nibble(c & 0xF));
+                    self.put_byte(fluxor_abi::wire::hex::digit((c >> 4) & 0xF));
+                    self.put_byte(fluxor_abi::wire::hex::digit(c & 0xF));
                 }
                 _ => self.put_byte(c),
             }
@@ -171,17 +157,9 @@ impl<'a> MetricDoc<'a> {
         MetricDoc { j, metric_count: 0 }
     }
 
-    /// Append a scalar metric (counter / up-down) as an OTLP `sum`.
-    /// `monotonic` distinguishes a counter (true) from an up-down (false).
-    pub fn sum(&mut self, name: &[u8], module: u16, t_nanos: u64, value: u64, monotonic: bool) {
-        self.sum_dim(name, module, 0, t_nanos, value, monotonic)
-    }
-
-    /// [`Self::sum`] with a composite dimension index (`0` = undimensioned).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "an OTLP datapoint is a flat record; a struct would just move the arg list"
-    )]
+    /// Append a scalar metric (counter / up-down) as an OTLP `sum`, with a
+    /// composite dimension index (`0` = undimensioned). `monotonic`
+    /// distinguishes a counter (true) from an up-down (false).
     pub fn sum_dim(
         &mut self,
         name: &[u8],
@@ -204,12 +182,6 @@ impl<'a> MetricDoc<'a> {
         self.j.put(b"\",");
         self.j.put_attrs(module, dim);
         self.j.put(b"}]}}");
-    }
-
-    /// Append a histogram metric as an OTLP `histogram` with the fixed
-    /// 8-bucket ladder ([`HIST_BOUNDS_US`]).
-    pub fn histogram(&mut self, name: &[u8], module: u16, t_nanos: u64, buckets: &[u64]) {
-        self.histogram_bounded(name, module, 0, t_nanos, buckets, &HIST_BOUNDS_US)
     }
 
     /// Append a histogram with caller-supplied explicit bounds (µs) and a
@@ -287,92 +259,6 @@ impl<'a> MetricDoc<'a> {
     }
 }
 
-/// Incremental OTLP/JSON **traces** (`resourceSpans`) document writer, posted to
-/// `/v1/traces`. Same overflow discipline as [`MetricDoc`].
-pub struct SpanDoc<'a> {
-    j: JsonBuf<'a>,
-    span_count: u32,
-}
-
-impl<'a> SpanDoc<'a> {
-    /// Begin a traces document. Writes up to (and including) the `spans` array.
-    pub fn begin(buf: &'a mut [u8], service_name: &[u8]) -> Self {
-        let mut j = JsonBuf::new(buf);
-        j.put(b"{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"");
-        j.put_json_str(service_name);
-        j.put(b"\"}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"fluxor\"},\"spans\":[");
-        SpanDoc { j, span_count: 0 }
-    }
-
-    /// Append one span. `telemetry_kind` is the on-device `SPAN_*` value
-    /// (0=internal…); OTLP SpanKind is that plus one (1=internal…). `parent_id`
-    /// all-zero marks a root span. Times are unix-nanos (device micros×1000).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "an OTLP span is a flat record — name, ids, kind, status, and timing — written allocation-free; a struct would just move the arg list"
-    )]
-    pub fn span(
-        &mut self,
-        name: &[u8],
-        module: u16,
-        trace_id: &[u8],
-        span_id: &[u8],
-        parent_id: &[u8],
-        telemetry_kind: u8,
-        status: u8,
-        flags: u32,
-        start_nanos: u64,
-        end_nanos: u64,
-    ) {
-        if self.span_count > 0 {
-            self.j.put(b",");
-        }
-        self.span_count += 1;
-        self.j.put(b"{\"traceId\":\"");
-        self.j.put_hex(trace_id);
-        self.j.put(b"\",\"spanId\":\"");
-        self.j.put_hex(span_id);
-        // OTLP roots carry an EMPTY parentSpanId — never all-zero hex.
-        self.j.put(b"\",\"parentSpanId\":\"");
-        if parent_id.iter().any(|b| *b != 0) {
-            self.j.put_hex(parent_id);
-        }
-        self.j.put(b"\",\"name\":\"");
-        self.j.put_json_str(name);
-        self.j.put(b"\",\"kind\":");
-        self.j.put_u64(telemetry_kind as u64 + 1);
-        self.j.put(b",\"startTimeUnixNano\":\"");
-        self.j.put_u64(start_nanos);
-        self.j.put(b"\",\"endTimeUnixNano\":\"");
-        self.j.put_u64(end_nanos);
-        self.j.put(b"\",\"status\":{\"code\":");
-        self.j.put_u64(status as u64);
-        self.j.put(b"},");
-        // OTLP SpanFlags (low 8 bits = W3C trace-flags). Omit the default 0 to
-        // keep minimal records small; emit it when the span is sampled/marked.
-        if flags != 0 {
-            self.j.put(b"\"flags\":");
-            self.j.put_u64(flags as u64);
-            self.j.put(b",");
-        }
-        self.j.put_module_attr(module);
-        self.j.put(b"}");
-    }
-
-    pub fn finish(mut self) -> Option<usize> {
-        self.j.put(b"]}]}]}");
-        if self.j.ok {
-            Some(self.j.pos)
-        } else {
-            None
-        }
-    }
-
-    pub fn span_count(&self) -> u32 {
-        self.span_count
-    }
-}
-
 const POW10: [u64; 20] = [
     10_000_000_000_000_000_000,
     1_000_000_000_000_000_000,
@@ -395,11 +281,3 @@ const POW10: [u64; 20] = [
     10,
     1,
 ];
-
-fn hex_nibble(n: u8) -> u8 {
-    if n < 10 {
-        b'0' + n
-    } else {
-        b'a' + (n - 10)
-    }
-}

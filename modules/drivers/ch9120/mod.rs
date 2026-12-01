@@ -28,14 +28,6 @@
 //!   - out_chan: Data received from the network (net → CH9120 → UART RX → channel)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -399,7 +391,7 @@ unsafe fn step_init(s: &mut Ch9120State) -> StepReturn {
     if rh < 0 {
         dev_log(sys, 1, b"[ch9120] reset pin claim failed".as_ptr(), 31);
         s.phase = Ch9120Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     dev_gpio_set_mode(sys, rh, 1, 1);
     s.reset_handle = rh;
@@ -409,7 +401,7 @@ unsafe fn step_init(s: &mut Ch9120State) -> StepReturn {
     if ch < 0 {
         dev_log(sys, 1, b"[ch9120] cfg0 pin claim failed".as_ptr(), 30);
         s.phase = Ch9120Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     dev_gpio_set_mode(sys, ch, 1, 1);
     s.cfg0_handle = ch;
@@ -446,10 +438,6 @@ unsafe fn step_reset(s: &mut Ch9120State) -> StepReturn {
                 s.phase = Ch9120Phase::EnterConfig;
             }
         }
-        _ => {
-            s.phase = Ch9120Phase::Error;
-            return StepReturn::error(-1);
-        }
     }
     StepReturn::Continue
 }
@@ -465,7 +453,7 @@ unsafe fn step_enter_config(s: &mut Ch9120State) -> StepReturn {
     if handle < 0 {
         dev_log(sys, 1, b"[ch9120] uart open failed".as_ptr(), 25);
         s.phase = Ch9120Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     s.uart_handle = handle;
 
@@ -505,7 +493,7 @@ unsafe fn step_configure(s: &mut Ch9120State) -> StepReturn {
                 s.cmd_substep = CmdSubstep::ReadResp;
             } else if result < 0 {
                 s.phase = Ch9120Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
         }
         CmdSubstep::ReadResp => {
@@ -523,16 +511,12 @@ unsafe fn step_configure(s: &mut Ch9120State) -> StepReturn {
                 s.cmd_substep = CmdSubstep::Next;
             } else {
                 s.phase = Ch9120Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
         }
         CmdSubstep::Next => {
             s.config_step += 1;
             s.cmd_substep = CmdSubstep::WriteCmd;
-        }
-        _ => {
-            s.phase = Ch9120Phase::Error;
-            return StepReturn::error(-1);
         }
     }
     StepReturn::Continue
@@ -558,7 +542,7 @@ unsafe fn step_save_exit(s: &mut Ch9120State) -> StepReturn {
                 s.save_step = 2;
             } else if result < 0 {
                 s.phase = Ch9120Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
         }
         2 => {
@@ -579,12 +563,12 @@ unsafe fn step_save_exit(s: &mut Ch9120State) -> StepReturn {
                 s.phase = Ch9120Phase::ReopenUart;
             } else if result < 0 {
                 s.phase = Ch9120Phase::Error;
-                return StepReturn::error(-1);
+                return StepReturn::error(abi::answer::FAILED);
             }
         }
         _ => {
             s.phase = Ch9120Phase::Error;
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
     }
     StepReturn::Continue
@@ -605,7 +589,7 @@ unsafe fn step_reopen_uart(s: &mut Ch9120State) -> StepReturn {
     if handle < 0 {
         dev_log(sys, 1, b"[ch9120] uart reopen failed".as_ptr(), 27);
         s.phase = Ch9120Phase::Error;
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     s.uart_handle = handle;
 
@@ -713,10 +697,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<Ch9120State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         // State memory is already zeroed by kernel's alloc_state()
@@ -751,11 +735,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut Ch9120State);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         match s.phase {
@@ -767,11 +751,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             Ch9120Phase::ReopenUart => step_reopen_uart(s),
             Ch9120Phase::OpenNetif => step_open_netif(s),
             Ch9120Phase::Running => step_running(s),
-            Ch9120Phase::Error => StepReturn::error(-1),
-            _ => {
-                s.phase = Ch9120Phase::Error;
-                StepReturn::error(-1)
-            }
+            Ch9120Phase::Error => StepReturn::error(abi::answer::FAILED),
         }
     }
 }

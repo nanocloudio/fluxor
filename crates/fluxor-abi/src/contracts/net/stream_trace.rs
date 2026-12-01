@@ -15,10 +15,7 @@
 // `conn_id` it does not hold.
 
 use super::net_proto::CONN_ID_LEN;
-
-fn u16_at(p: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([p[at], p[at + 1]])
-}
+use crate::wire::le;
 
 /// Payload: `[conn_id: u16 LE][trace_id: 16][parent_span_id: 8]
 /// [trace_flags: u8]` ([`CTX_LEN`]); `trace_flags` is the W3C flags
@@ -39,7 +36,7 @@ pub fn ctx_parts(p: &[u8]) -> Option<(u16, [u8; 16], [u8; 8], u8)> {
     t.copy_from_slice(&p[2..18]);
     let mut s = [0u8; 8];
     s.copy_from_slice(&p[18..26]);
-    Some((u16_at(p, 0), t, s, p[26]))
+    Some((le::read_u16(p, 0), t, s, p[26]))
 }
 
 /// A `MSG_TRACE_CTX` payload.

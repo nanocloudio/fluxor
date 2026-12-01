@@ -7,8 +7,12 @@
 //!        mode bans every form; permissive mode allows a bottom-of-
 //!        file `#[cfg(test)] mod tests { … }` block sized to
 //!        `max_inline_lines`.
-//!      - `#[allow]` discipline: every `#[allow(...)]` and
-//!        `#![allow(...)]` must carry `reason = "..."`.
+//!      - Suppression discipline: every `#[allow(...)]` / `#[expect(...)]`
+//!        (outer or inner) carries `reason = "..."`; an inner one is
+//!        permitted only for a `(file, lint)` pair a
+//!        `[[ci.hygiene.allow_crate_root]]` row names; in product source no
+//!        module-level `dead_code` suppression stands, and no two sites give
+//!        the same reason word for word.
 //!      - SDK-mount rule: `#[path]`/`include!` mounts must read the
 //!        staged, digest-verified `target/fluxor/**` tree, never a
 //!        raw `deps/<project>/modules/{sdk,common}/` checkout.
@@ -16,12 +20,13 @@
 //!        return code (`storage.object` PUT/DELETE/PUT_STREAMED_COMMIT/RETAIN,
 //!        `storage.namespace` RENAME/DELETE/BIND) must go straight
 //!        into `write_answer(...)`, because the write may answer
-//!        `EINPROGRESS`. There is no exemption row; classify the answer.
+//!        `IN_PROGRESS`. There is no exemption row; classify the answer.
 //!      - Vocabulary rule: the portable surface, the kernel and the
 //!        architecture docs name no Unix credential, orchestrator noun or
 //!        host mechanism, outside a reasoned `vocabulary-exempt` block.
-//!      - Descriptor-hygiene rule: in `src/platform/linux/`, every
-//!        descriptor-creating call carries its close-on-exec flag and
+//!      - Descriptor-hygiene rule: in every process host's
+//!        `src/platform/<host>/`, every descriptor-creating call its TOML's
+//!        `[descriptors]` table names carries its close-on-exec flag and
 //!        every spawned `Command` sweeps inherited descriptors.
 //!   3. Whole-repo checks:
 //!      - Module-structure rules over `modules/**`.
@@ -55,6 +60,8 @@ pub enum Rule {
     RepoFiles,
     ConsumerNaming,
     CrateRootAllow,
+    DuplicateReason,
+    ModuleDeadCode,
     PendingWrite,
     TenancyVocabulary,
     RetiredVocabulary,
@@ -73,8 +80,8 @@ impl Rule {
     pub fn guidance(self) -> Option<&'static str> {
         match self {
             Rule::CrateRootAllow => Some(
-                "crate-root-allow: a `#![allow(...)]` at the top of a file suppresses the \
-                 lint for everything in it, including code written later that is \
+                "crate-root-allow: a `#![allow(...)]` or `#![expect(...)]` at the top of a \
+                 file suppresses the lint for everything in it, including code written later that is \
                  accidentally dead. Two remedies, and which one applies depends on where \
                  the cause lives.\n\
                  \n  \
@@ -86,15 +93,30 @@ impl Rule {
                  an error in a configuration where the lint does NOT fire, so a lint \
                  that fires on one target and not another stays `#[allow]` with a reason.\n\
                  \n  \
-                 The cause is source this file only MOUNTS — an `include!`d SDK whose \
-                 whole surface every consumer sees and each uses a subset of: there is \
-                 no item to move the attribute onto, because the unused items are not \
-                 in this file. Declare the prefix once, naming that cause:\n\
+                 The lint is a fact about the whole crate — `unsafe_code` in a crate that \
+                 is the module side of a raw-pointer ABI, `print_stdout` in a binary whose \
+                 output is its interface: declare the exact files and lints, naming that \
+                 fact. A pair the list does not name fails, and so does a listed pair \
+                 that no file carries any more:\n\
                  \n  \
                  [[ci.hygiene.allow_crate_root]]\n  \
-                 prefix = \"modules/\"\n  \
-                 reason = \"\"\"PIC modules mount the SDK wholesale via include!, so each \
-                 compile sees the entire surface and uses a subset.\"\"\"",
+                 files = [\"src/lib.rs\"]\n  \
+                 lints = [\"unsafe_code\"]\n  \
+                 reason = \"\"\"The kernel's platform layers are MMIO and raw pointers \
+                 throughout.\"\"\"",
+            ),
+            Rule::DuplicateReason => Some(
+                "duplicate-reason: a suppression's reason says why the lint is wrong at \
+                 THAT site. The same text at two sites is a boilerplate reason, which can \
+                 be true of at most one of them; say what each site is, or remove the \
+                 suppression by fixing the code.",
+            ),
+            Rule::ModuleDeadCode => Some(
+                "module-dead-code: `#![allow(dead_code)]` (or an `allow(dead_code)` on a \
+                 `mod` item) hides every dead item in the module, including ones written \
+                 later. Delete what is dead on every target, gate the caller's module \
+                 rather than the item, or put a reasoned `#[expect]`/`#[allow]` on the one \
+                 item that needs it.",
             ),
             _ => None,
         }
@@ -106,6 +128,8 @@ impl Rule {
             Rule::InlineTests,
             Rule::AllowWithoutReason,
             Rule::CrateRootAllow,
+            Rule::DuplicateReason,
+            Rule::ModuleDeadCode,
             Rule::ModuleStructure,
             Rule::ShadowGuard,
             Rule::SdkMount,
@@ -127,6 +151,8 @@ impl Rule {
             Rule::InlineTests => "inline-tests",
             Rule::AllowWithoutReason => "allow-without-reason",
             Rule::CrateRootAllow => "crate-root-allow",
+            Rule::DuplicateReason => "duplicate-reason",
+            Rule::ModuleDeadCode => "module-dead-code",
             Rule::ModuleStructure => "module-structure",
             Rule::ShadowGuard => "shadow-guard",
             Rule::SdkMount => "sdk-mount",
@@ -168,8 +194,8 @@ struct HygieneTable {
     forbid_inline_tests: Vec<String>,
     #[serde(default)]
     max_inline_lines: Option<usize>,
-    /// `[[ci.hygiene.allow_crate_root]]` rows: a path prefix and the reason
-    /// a crate-root allow is permitted under it.
+    /// `[[ci.hygiene.allow_crate_root]]` rows: the files, the lints each
+    /// relaxes at its root, and why.
     #[serde(default)]
     allow_crate_root: Vec<AllowCrateRootRow>,
     /// `[[ci.hygiene.ratchet]]` rows: findings a rule still has in one file,
@@ -187,11 +213,15 @@ struct RatchetRow {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AllowCrateRootRow {
-    /// Repo-relative path prefix, `/`-separated.
-    prefix: String,
-    /// Why a crate-root allow is permitted there. Required: an exemption
-    /// without a reason is a conformance failure, not an escape hatch.
+    /// Repo-relative file paths, `/`-separated.
+    files: Vec<String>,
+    /// The lints each file relaxes at its root, as the attribute spells them
+    /// (`unsafe_code`, `clippy::print_stderr`).
+    lints: Vec<String>,
+    /// Why. Required: an exemption without a reason is a conformance
+    /// failure, not an escape hatch.
     reason: String,
 }
 
@@ -200,21 +230,36 @@ pub struct Config {
     pub mode: Mode,
     pub forbid_inline_tests: Vec<String>,
     pub max_inline_lines: usize,
-    /// Path prefixes where a crate-root `#![allow(...)]` is permitted, each
-    /// with the reason it is permitted there.
+    /// The exact `(file, lint)` pairs where a crate-root `#![allow(...)]` or
+    /// `#![expect(...)]` is permitted, each row with the reason.
     ///
-    /// The lint standard bans crate-root allows outright, which a tree
-    /// with a structural cause for them cannot satisfy. The escape is the one
-    /// the ecosystem's other gates take: a structured row carrying its own
-    /// reason: plain path lists are not allowed, and an exemption without a
-    /// reason is a conformance failure, not an escape hatch.
-    pub allow_crate_root: Vec<(String, String)>,
+    /// The lint standard bans crate-root allows outright, which a crate whose
+    /// whole nature is the lint (a raw-pointer ABI, a binary whose output is
+    /// its interface) cannot satisfy. The escape is a structured row naming
+    /// each file and lint exactly, with its reason: a pair the rows do not
+    /// name fails, and so does a named pair no file carries any more.
+    pub allow_crate_root: Vec<CrateRootAllow>,
     /// Findings a rule still has in one file, as a ratchet: exactly `count`
     /// findings of `rule` in `path` are the allowance. More fail as usual;
     /// fewer fail too, naming the count the row should now carry, so an
     /// allowance only ever goes down. Each row carries why the findings
     /// cannot go yet.
     pub ratchet: Vec<Ratchet>,
+}
+
+/// One `[[ci.hygiene.allow_crate_root]]` row: every `(file, lint)` pair of
+/// its cross product is permitted, and must be present.
+#[derive(Debug, Clone)]
+pub struct CrateRootAllow {
+    pub files: Vec<String>,
+    pub lints: Vec<String>,
+    pub reason: String,
+}
+
+impl CrateRootAllow {
+    fn permits(&self, file: &str, lint: &str) -> bool {
+        self.files.iter().any(|f| f == file) && self.lints.iter().any(|l| l == lint)
+    }
 }
 
 /// One `[[ci.hygiene.ratchet]]` row.
@@ -262,6 +307,11 @@ pub enum ConfigError {
     UnknownRatchetRule(String),
     #[error("`[[ci.hygiene.ratchet]]` row for {0} carries no reason")]
     RatchetWithoutReason(String),
+    #[error(
+        "`[[ci.hygiene.allow_crate_root]]` row {0}: `files`, `lints` and `reason` must each be \
+         non-empty"
+    )]
+    CrateRootAllowIncomplete(usize),
 }
 
 impl Config {
@@ -298,8 +348,18 @@ impl Config {
             allow_crate_root: h
                 .allow_crate_root
                 .into_iter()
-                .map(|e| (e.prefix, e.reason))
-                .collect(),
+                .enumerate()
+                .map(|(i, e)| {
+                    if e.files.is_empty() || e.lints.is_empty() || e.reason.trim().is_empty() {
+                        return Err(ConfigError::CrateRootAllowIncomplete(i + 1));
+                    }
+                    Ok(CrateRootAllow {
+                        files: e.files,
+                        lints: e.lints,
+                        reason: e.reason,
+                    })
+                })
+                .collect::<Result<_, _>>()?,
             ratchet: h
                 .ratchet
                 .into_iter()
@@ -382,6 +442,12 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
         .into_iter()
         .filter_entry(|e| !should_skip(e));
 
+    // Every crate-root `(file, lint)` the walk meets, for the stale-row
+    // check; and every product suppression's reason, with its sites.
+    let mut crate_root_found: HashSet<(String, String)> = HashSet::new();
+    let mut reasons: std::collections::BTreeMap<String, Vec<(PathBuf, usize)>> =
+        std::collections::BTreeMap::new();
+
     for entry in walker {
         let entry = entry.map_err(|source| ScanError::Walk {
             root: project_root.to_path_buf(),
@@ -405,6 +471,11 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
                 report
                     .violations
                     .extend(scan_raster_magic_text(&rel, &content));
+                if sdk_owner {
+                    report
+                        .violations
+                        .extend(scan_retired_identifiers(&rel, &content));
+                }
             }
             continue;
         }
@@ -420,6 +491,13 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
                     report
                         .violations
                         .extend(scan_retired_vocabulary(&rel, &content));
+                }
+            }
+            if sdk_owner {
+                if let Ok(content) = fs::read_to_string(path) {
+                    report
+                        .violations
+                        .extend(scan_retired_identifiers(&rel, &content));
                 }
             }
             continue;
@@ -439,13 +517,32 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
         } else {
             layer
         };
-        let mut file_violations = scan_file(&rel, &content, layer, config);
+        let (mut file_violations, file_suppressions) =
+            scan_file_with_suppressions(&rel, &content, layer, config);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let product = classify_layer(&rel) != Layer::Tests;
+        for sup in file_suppressions {
+            if sup.inner {
+                for lint in &sup.lints {
+                    crate_root_found.insert((rel_str.clone(), lint.clone()));
+                }
+            }
+            if product {
+                if let Some(reason) = &sup.reason {
+                    reasons
+                        .entry(reason.clone())
+                        .or_default()
+                        .push((rel.clone(), sup.line));
+                }
+            }
+        }
         // Only in the repo that OWNS the SDK: a consumer's vendored copy
         // is not its to rename.
         if sdk_owner {
             file_violations.extend(scan_consumer_naming(&rel, &content, &consumers));
             file_violations.extend(scan_tenancy_vocabulary(&rel, &content));
             file_violations.extend(scan_retired_vocabulary(&rel, &content));
+            file_violations.extend(scan_retired_identifiers(&rel, &content));
         }
         file_violations.extend(scan_sdk_mounts(&rel, &content));
         file_violations.extend(scan_pending_writes(&rel, &content, &write_consts));
@@ -454,6 +551,12 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
         file_violations.extend(scan_raster_magic(&rel, &content));
         report.violations.extend(file_violations);
     }
+
+    report.violations.extend(stale_crate_root_rows(
+        &config.allow_crate_root,
+        &crate_root_found,
+    ));
+    report.violations.extend(duplicate_reasons(&reasons));
 
     scan_module_structure(project_root, &mut report);
     scan_shadow_guard(project_root, &mut report);
@@ -468,6 +571,63 @@ pub fn scan(project_root: &Path, config: &Config) -> Result<Report, ScanError> {
             .then_with(|| (a.rule as u8).cmp(&(b.rule as u8)))
     });
     Ok(report)
+}
+
+/// A listed crate-root pair that no file carries: the row outlived its cause.
+fn stale_crate_root_rows(
+    rows: &[CrateRootAllow],
+    found: &HashSet<(String, String)>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for row in rows {
+        for file in &row.files {
+            for lint in &row.lints {
+                if !found.contains(&(file.clone(), lint.clone())) {
+                    out.push(Violation {
+                        path: PathBuf::from(file),
+                        line: 0,
+                        rule: Rule::CrateRootAllow,
+                        message: format!(
+                            "`[[ci.hygiene.allow_crate_root]]` permits `{lint}` here, but the \
+                             file carries no crate-root allow of it: remove the pair from the row"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every product site whose suppression reason is word for word another
+/// site's.
+fn duplicate_reasons(
+    reasons: &std::collections::BTreeMap<String, Vec<(PathBuf, usize)>>,
+) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for (reason, sites) in reasons {
+        if sites.len() < 2 {
+            continue;
+        }
+        let short: String = reason.chars().take(72).collect();
+        for (path, line) in sites {
+            out.push(Violation {
+                path: path.clone(),
+                line: *line,
+                rule: Rule::DuplicateReason,
+                message: format!(
+                    "the reason \"{short}{}\" is given at {} sites; say why at this one",
+                    if short.len() < reason.len() {
+                        "…"
+                    } else {
+                        ""
+                    },
+                    sites.len()
+                ),
+            });
+        }
+    }
+    out
 }
 
 /// Hold each ratchet row's findings to its count: exactly `count` are the
@@ -632,41 +792,100 @@ fn scan_module_structure(project_root: &Path, report: &mut Report) {
             .find(|l| l.starts_with("hardware_targets"))
             .unwrap_or("")
             .to_string();
-        let has = |t: &str| targets_line.contains(&format!("\"{t}\""));
-        let linux_only = has("linux") && !has("wasm");
-        let wasm_only = has("wasm") && !has("linux");
+        let tokens = hardware_target_tokens(&targets_line);
         let module_rel_str = module_rel.to_string_lossy().replace('\\', "/");
-        if module_rel_str.starts_with("modules/platform/linux/") && !linux_only {
-            push(
-                module_rel.clone(),
-                format!(
-                    "platform/linux module must declare exactly hardware_targets = [\"linux\"] \
-                     (found: {targets_line})"
-                ),
-                report,
-            );
+        let platforms = host_platform_layers(project_root);
+        if let Some((layer, runtime)) = platforms
+            .iter()
+            .find(|(layer, _)| module_rel_str.starts_with(&format!("{PLATFORM_LAYERS}/{layer}/")))
+        {
+            if tokens != [runtime.as_str()] {
+                push(
+                    module_rel.clone(),
+                    format!(
+                        "platform/{layer} module must declare exactly hardware_targets = \
+                         [\"{runtime}\"] (found: {targets_line})"
+                    ),
+                    report,
+                );
+            }
         }
-        if module_rel_str.starts_with("modules/platform/wasm/") && !wasm_only {
-            push(
-                module_rel.clone(),
-                format!(
-                    "platform/wasm module must declare exactly hardware_targets = [\"wasm\"] \
-                     (found: {targets_line})"
-                ),
-                report,
-            );
-        }
-        if module_rel_str.starts_with("modules/drivers/") && (has("linux") || has("wasm")) {
-            push(
-                module_rel.clone(),
-                format!(
-                    "drivers/ modules are silicon-bound; a host platform in hardware_targets \
-                     belongs under platform/ (found: {targets_line})"
-                ),
-                report,
-            );
+        if module_rel_str.starts_with("modules/drivers/") {
+            let hosted = tokens.iter().find(|t| {
+                **t == crate::target::PROCESS_CLASS
+                    || platforms.iter().any(|(_, runtime)| runtime == *t)
+            });
+            if let Some(t) = hosted {
+                push(
+                    module_rel.clone(),
+                    format!(
+                        "drivers/ modules are silicon-bound; a host platform (`{t}`) in \
+                         hardware_targets belongs under platform/ (found: {targets_line})"
+                    ),
+                    report,
+                );
+            }
         }
     }
+}
+
+/// The layer directory a host's platform modules live under.
+const PLATFORM_LAYERS: &str = "modules/platform";
+
+/// The platform layers that are a host's: each `modules/platform/<h>/` of
+/// `project_root` where `<h>` is a host target (`targets/host/<h>.toml` of
+/// the project, or of the CLI's catalog), with the runtime that host's TOML
+/// names (`<h>` where none is read).
+fn host_platform_layers(project_root: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(project_root.join(PLATFORM_LAYERS)) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let Some(h) = e.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let own = project_root.join("targets/host").join(format!("{h}.toml"));
+        let catalog = crate::target::catalog_target(&h).filter(|t| t.is_host());
+        let runtime = if own.is_file() {
+            fs::read_to_string(&own)
+                .ok()
+                .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+                .and_then(|d| {
+                    d.get("target")?
+                        .get("runtime")?
+                        .as_str()
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| h.clone())
+        } else if let Some(t) = catalog {
+            t.runtime().unwrap_or(&h).to_string()
+        } else {
+            continue;
+        };
+        out.push((h, runtime));
+    }
+    out.sort();
+    out
+}
+
+/// The tokens of a manifest's `hardware_targets = [..]` line.
+fn hardware_target_tokens(line: &str) -> Vec<&str> {
+    let Some((_, list)) = line.split_once('=') else {
+        return Vec::new();
+    };
+    list.trim()
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(|t| t.trim().trim_matches('"'))
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 /// Record one whole-repo violation (a finding about the repo's shape
@@ -931,7 +1150,7 @@ fn shadow_layer_is_empty(shadow_dir: &Path, project_root: &Path, layer: &str) ->
 /// SDK-mount rule. The ABI, the SDK, the module runtime and the contracts are
 /// four crates a module links (`fluxor_abi`, `fluxor_sdk`, `fluxor_rt`,
 /// `fluxor_contracts`); no file anywhere mounts their source by `#[path]` or
-/// `include!` — not from `crates/` or `contracts/`, not from the tree
+/// `include!` — not from `crates/`, not from the tree
 /// `fluxor sync` stages under `target/fluxor/`, not from a `deps/` checkout.
 /// A mount compiles a second copy whose types are not the crate's and whose
 /// digest nothing checks.
@@ -950,9 +1169,7 @@ fn scan_sdk_mounts(rel: &Path, src: &str) -> Vec<Violation> {
             continue;
         };
         let path = line[open + 1..].split('"').next().unwrap_or("");
-        let contracts = path.contains("fluxor-contracts/")
-            || path.starts_with("contracts/src/")
-            || path.contains("/contracts/src/");
+        let contracts = path.contains("fluxor-contracts/");
         let message = if contracts {
             format!(
                 "mounts fluxor-contracts source (`{path}`): it is a crate — a module imports \
@@ -1070,14 +1287,14 @@ fn git_dir(project_root: &Path) -> Option<PathBuf> {
 /// a consumer compiles against.
 fn is_normative_surface(rel: &Path) -> bool {
     let p = rel.to_string_lossy().replace('\\', "/");
-    p.starts_with("contracts/src/")
+    p.starts_with("crates/fluxor-contracts/src/")
         || p.starts_with("crates/fluxor-abi/")
         || p.starts_with("crates/fluxor-sdk/")
         || p.starts_with("crates/fluxor-rt/")
 }
 
-/// Storage write opcodes whose answer may be `EINPROGRESS`
-/// (`crates/fluxor-abi/src/contracts/storage/object.rs`, "Writes: `EINPROGRESS` means ask again
+/// Storage write opcodes whose answer may be `IN_PROGRESS`
+/// (`crates/fluxor-abi/src/contracts/storage/object.rs`, "Writes: `IN_PROGRESS` means ask again
 /// with the same request"): `storage.object` PUT, DELETE, PUT_STREAMED_COMMIT
 /// and RETAIN, and `storage.namespace` RENAME, DELETE and BIND.
 /// Read from the registry, never restated: a renumbering moves them with it.
@@ -1179,7 +1396,7 @@ fn scan_pending_writes(
                 line,
                 rule: Rule::PendingWrite,
                 message: "a storage write's return code must go straight into \
-                          `write_answer(...)`: its answer may be `EINPROGRESS`, \
+                          `write_answer(...)`: its answer may be `IN_PROGRESS`, \
                           meaning ask again with the same request"
                     .to_string(),
             });
@@ -1368,7 +1585,7 @@ fn scan_consumer_naming(rel: &Path, src: &str, consumers: &[String]) -> Vec<Viol
 /// Unix credentials: what a portable contract must never carry. A workload
 /// reaches what its owner was granted, inside a root of its own; a user,
 /// group, mode bit or identity switch is a host-process mechanism, and lives
-/// only in that platform's own contract (`crates/fluxor-abi/src/platform/linux/`).
+/// only in that platform's own contract (`crates/fluxor-abi/src/platform/<host>/`).
 const UNIX_CREDENTIAL_WORDS: &[&str] = &[
     "gid",
     "setuid",
@@ -1396,20 +1613,14 @@ const ORCHESTRATOR_WORDS: &[&str] = &["kubelet", "kubernetes", "k8s"];
 /// portable surface, the kernel and the architecture docs say what is
 /// guaranteed, not which host facility guarantees it. `bridge` and `uid` are
 /// deliberately absent: both are ordinary portable words here (a channel
-/// bridge, an owner uid).
+/// bridge, an owner uid). A host's own mechanism names are its TOML's
+/// `[vocabulary] mechanisms` ([`mechanism_words`] adds every host's).
 const MECHANISM_WORDS: &[&str] = &[
     "veth",
-    "netns",
-    "cgroup",
-    "cgroups",
-    "cgroup2",
-    "unshare",
     "chroot",
     "iptables",
     "ip6tables",
     "ebtables",
-    "nftables",
-    "nft",
     "netfilter",
     "sysctl",
     "ip_forward",
@@ -1417,12 +1628,28 @@ const MECHANISM_WORDS: &[&str] = &[
     "cni",
     "conntrack",
     "masquerade",
-    "netlink",
     "rp_filter",
 ];
 
+/// The table of a host TOML naming that host's own mechanisms.
+const VOCABULARY_TABLE: &str = "vocabulary";
+
+/// The mechanism words the vocabulary rule refuses: [`MECHANISM_WORDS`] and
+/// every catalog host's `[vocabulary] mechanisms`.
+fn mechanism_words() -> Vec<&'static str> {
+    let mut words: Vec<&'static str> = MECHANISM_WORDS.to_vec();
+    for h in crate::target::hosts() {
+        for w in h.strs(VOCABULARY_TABLE, "mechanisms") {
+            if !words.contains(&w) {
+                words.push(w);
+            }
+        }
+    }
+    words
+}
+
 /// Opens a block the vocabulary rule skips: a ruling that must name a backend
-/// (what the Linux realization of a contract is, say). The marker carries its
+/// (what one host's realization of a contract is, say). The marker carries its
 /// reason after a colon, and the block ends at [`VOCABULARY_EXEMPT_END`]. In
 /// Rust a comment (`// vocabulary-exempt-begin: …`), in Markdown an HTML
 /// comment (`<!-- vocabulary-exempt-begin: … -->`), so neither renders.
@@ -1483,6 +1710,7 @@ fn scan_tenancy_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
         message,
     };
     let scope = vocabulary_scope_name(rel);
+    let mechanism_words = mechanism_words();
     let mut out = Vec::new();
     let mut open_at: Option<usize> = None;
     for (i, line) in src.lines().enumerate() {
@@ -1531,7 +1759,7 @@ fn scan_tenancy_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
                         "names the Unix credential `{word}` in {scope} — what a \
                          workload may reach is a grant on its owner, made real inside a root of \
                          its own; a credential belongs to the host-process platform \
-                         (`src/platform/linux/`, `crates/fluxor-abi/src/platform/linux/`)"
+                         (`src/platform/<host>/`, `crates/fluxor-abi/src/platform/<host>/`)"
                     ),
                 ));
             }
@@ -1548,7 +1776,7 @@ fn scan_tenancy_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
                 ));
             }
         }
-        for word in MECHANISM_WORDS {
+        for word in &mechanism_words {
             if word_appears(&lower, word) {
                 out.push(violation(
                     i + 1,
@@ -1665,7 +1893,7 @@ const QUOTED_TIER_KEY: &[&str] = &["`tier`", "\"tier\"", "`tier:`"];
 const RETIRED_POD: &[&str] = &["pod", "pods", "Pod", "Pods"];
 
 /// Whether `rel` is held to the retired-vocabulary rule: the kernel and its
-/// platforms, the tools, the crates, the contracts and the docs. This file
+/// platforms, the tools, the crates (the contracts among them) and the docs. This file
 /// is where the words are defined, so it is not.
 fn is_retired_vocabulary_scope(rel: &Path) -> bool {
     let p = rel.to_string_lossy().replace('\\', "/");
@@ -1673,8 +1901,240 @@ fn is_retired_vocabulary_scope(rel: &Path) -> bool {
         && (p.starts_with("src/")
             || p.starts_with("tools/src/")
             || p.starts_with("crates/")
-            || p.starts_with("contracts/")
             || p.starts_with("docs/"))
+}
+
+/// Fluxor's own answer vocabulary (D20): a negative return value is a
+/// registry `[[answer]]` row, named `answer::INVALID`, never a host's
+/// `errno` name. The retired names, matched case-sensitively as whole
+/// identifiers, each with the row that replaced it. `ERROR` is not here: it
+/// is also a log level, a message type and the English word, so the retired
+/// `answer::FAILED` row is caught only on its `errno::` path.
+const RETIRED_ANSWER_NAMES: &[(&str, &str)] = &[
+    ("EACCES", "DENIED"),
+    ("EFAULT", "BAD_ADDRESS"),
+    ("ENXIO", "NO_UNIT"),
+    ("EBADF", "BAD_HANDLE"),
+    ("EIO", "IO_FAILED"),
+    ("EAGAIN", "RETRY"),
+    ("ENOMEM", "NO_MEMORY"),
+    ("ENOSPC", "NO_SPACE"),
+    ("EROFS", "READ_ONLY"),
+    ("E2BIG", "TOO_BIG"),
+    ("EEXIST", "EXISTS"),
+    ("EISDIR", "IS_DIRECTORY"),
+    ("ENOTDIR", "NOT_DIRECTORY"),
+    ("ENFILE", "TOO_MANY_OPEN"),
+    ("EXDEV", "CROSS_DEVICE"),
+    ("ENOTEMPTY", "NOT_EMPTY"),
+    ("ESRCH", "NO_SUBJECT"),
+    ("EBUSY", "BUSY"),
+    ("ENODEV", "NO_DEVICE"),
+    ("ENOEXEC", "NOT_EXECUTABLE"),
+    ("EINVAL", "INVALID"),
+    ("EINPROGRESS", "IN_PROGRESS"),
+    ("ENOSYS", "UNKNOWN_OP"),
+    ("ENOENT", "NOT_FOUND"),
+    ("ERANGE", "SHORT_BUFFER"),
+    ("EOVERFLOW", "OVERFLOW"),
+    ("ENOTSUP", "WRONG_MODE"),
+    ("EMSGSIZE", "MESSAGE_TOO_LONG"),
+    ("EADDRINUSE", "ADDRESS_IN_USE"),
+    ("EADDRNOTAVAIL", "ADDRESS_UNAVAILABLE"),
+    ("ENETUNREACH", "UNREACHABLE"),
+    ("ENOBUFS", "NO_BUFFERS"),
+    ("ENOTCONN", "NOT_CONNECTED"),
+    ("ETIMEDOUT", "TIMED_OUT"),
+    ("ECONNREFUSED", "REFUSED"),
+    ("ERETAINED", "RETAINED"),
+    ("E_AGAIN", "RETRY"),
+    ("E_BUSY", "BUSY"),
+    ("E_CONNREFUSED", "REFUSED"),
+    ("E_INPROGRESS", "IN_PROGRESS"),
+    ("E_INVAL", "INVALID"),
+    ("E_IO", "IO_FAILED"),
+    ("E_NOSYS", "UNKNOWN_OP"),
+    ("E_NOMEM", "NO_MEMORY"),
+    ("E_NOENT", "NOT_FOUND"),
+    ("E_EXIST", "EXISTS"),
+    ("E_BADF", "BAD_HANDLE"),
+    ("E_ACCES", "DENIED"),
+    ("E_NODEV", "NO_DEVICE"),
+    ("E_MSGSIZE", "MESSAGE_TOO_LONG"),
+];
+
+/// A kernel handle is a `handle` and a provider's open file a `file` (D20's
+/// three words); these identifiers named either one `fd`. A host descriptor
+/// in a host binding keeps the host's word and is not matched here.
+const RETIRED_HANDLE_IDENTIFIERS: &[(&str, &str)] = &[
+    ("fd_poll", "handle_poll"),
+    ("fd_poll_multi", "handle_poll_multi"),
+    ("dev_fd_poll", "dev_handle_poll"),
+    ("timer_fd", "timer_handle"),
+    ("dma_fd", "dma_handle"),
+    ("platform_dma_fd", "platform_dma_handle"),
+    ("PLATFORM_DMA_FD", "PLATFORM_DMA_HANDLE"),
+    ("MAX_DMA_FDS", "MAX_DMA_HANDLES"),
+    ("DMA_FD_BASE", "DMA_HANDLE_BASE"),
+    ("DMA_FD_SLOTS", "DMA_HANDLE_SLOTS"),
+    ("DMA_FD_VTABLE", "DMA_HANDLE_VTABLE"),
+    ("DmaFdSlot", "DmaHandleSlot"),
+    ("dma_fd_create", "dma_handle_create"),
+    ("dma_fd_free", "dma_handle_free"),
+    ("dma_fd_start", "dma_handle_start"),
+    ("dma_fd_poll", "dma_handle_poll"),
+    ("dma_fd_restart", "dma_handle_restart"),
+    ("dma_fd_queue", "dma_handle_queue"),
+    ("dma_fd_poll_ready", "dma_handle_poll_ready"),
+    ("is_dma_fd_handle", "is_dma_handle"),
+    ("release_dma_fds_owned_by", "release_dma_handles_owned_by"),
+    ("fd_handle", "the handle's holder (`dma_handle`)"),
+    ("fd_index", "handle_index"),
+    ("fd_slot", "handle_slot"),
+    ("owned_fd", "owned_handle"),
+    ("msix_vec_fd", "msix_vec_handle"),
+    ("bridge_fd", "bridge_handle"),
+    ("watch_fd", "watch_handle"),
+    ("zio_fd", "zio_file"),
+    ("fs_fd", "fs_file"),
+    ("dir_fd", "dir_file"),
+    ("fd_pos", "file_pos"),
+    ("fd_pos_valid", "file_pos_valid"),
+    ("log_fd", "log_file"),
+    ("wal_fd", "wal_file"),
+    ("fd_cache", "file_cache"),
+    ("fd_tag", "open_tag"),
+    ("TAG_FD", "TAG_FILE"),
+    ("FD_LEND", "DMA_LEND"),
+    ("FD_POLL", "HANDLE_POLL"),
+];
+
+/// The host-binding places, where a host's own `errno` names and
+/// descriptors are the host's words for the host's values: each process
+/// host's platform directory, its provider crates and its ABI platform tree.
+fn host_binding_places() -> Vec<String> {
+    crate::target::process_hosts()
+        .flat_map(|h| {
+            [
+                format!("src/platform/{}/", h.name),
+                format!("hosts/{}/", h.name),
+                format!("crates/fluxor-abi/src/platform/{}/", h.name),
+            ]
+        })
+        .collect()
+}
+
+/// Whether `rel` is held to the retired-identifier rule: the retired-word
+/// scope plus `modules/` and the browser host's scripts, outside the
+/// host-binding places.
+fn is_retired_identifier_scope(rel: &Path) -> bool {
+    let p = rel.to_string_lossy().replace('\\', "/");
+    if host_binding_places()
+        .iter()
+        .any(|h| p.starts_with(h.as_str()))
+    {
+        return false;
+    }
+    is_retired_vocabulary_scope(rel)
+        || p.starts_with("modules/")
+        || (p.starts_with("src/platform/wasm/host/")
+            && (p.ends_with(".js") || p.ends_with(".html")))
+}
+
+/// Whether `needle` appears in `hay` as a whole identifier, matched
+/// case-sensitively: no letter, digit or `_` on either side. A name a
+/// `libc::` path qualifies is the C library's, not Fluxor's, and is skipped.
+fn identifier_appears(hay: &str, needle: &str) -> bool {
+    let bytes = hay.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(needle) {
+        let at = from + rel;
+        let end = at + needle.len();
+        let before_ok = at == 0 || !ident(bytes[at - 1]);
+        let after_ok = end >= bytes.len() || !ident(bytes[end]);
+        if before_ok && after_ok && !hay[..at].ends_with("libc::") {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Whether `line` names the retired `errno` module: an `errno::` path, a
+/// path ending `::errno`, or `mod errno`. The word in prose ("a host
+/// errno") is not the module.
+fn names_errno_module(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(rel) = line[from..].find("errno") {
+        let at = from + rel;
+        let end = at + "errno".len();
+        let before_ok = at == 0 || !ident(bytes[at - 1]);
+        let after_ok = end >= bytes.len() || !ident(bytes[end]);
+        if before_ok && after_ok {
+            let path_after = line[end..].starts_with("::");
+            let path_before = line[..at].ends_with("::");
+            let declared = line[..at].trim_end().ends_with("mod") && {
+                let head = line[..at].trim_end();
+                let h = head.as_bytes();
+                h.len() == 3 || !ident(h[h.len() - 4])
+            };
+            if path_after || path_before || declared {
+                return true;
+            }
+        }
+        from = end;
+    }
+    false
+}
+
+/// D20: the retired `errno` vocabulary (the `E…` names, `errno::` paths,
+/// the `errno` module) and the retired `fd` identifiers are refused with
+/// the name that replaced each. A page that must name them — the D20 map —
+/// sits in a reasoned `vocabulary-exempt` block.
+fn scan_retired_identifiers(rel: &Path, src: &str) -> Vec<Violation> {
+    if !is_retired_identifier_scope(rel) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut exempt = false;
+    for (i, line) in src.lines().enumerate() {
+        if line.contains(VOCABULARY_EXEMPT_END) {
+            exempt = false;
+            continue;
+        }
+        if line.contains(VOCABULARY_EXEMPT_BEGIN) {
+            exempt = true;
+            continue;
+        }
+        if exempt {
+            continue;
+        }
+        let mut refuse = |word: &str, instead: &str| {
+            out.push(Violation {
+                path: rel.to_path_buf(),
+                line: i + 1,
+                rule: Rule::RetiredVocabulary,
+                message: format!("`{word}` is a retired identifier: say {instead}"),
+            });
+        };
+        if names_errno_module(line) {
+            refuse("errno", "`answer` (`answer::INVALID`)");
+        }
+        for (word, instead) in RETIRED_ANSWER_NAMES {
+            if identifier_appears(line, word) {
+                refuse(word, &format!("`{instead}`"));
+            }
+        }
+        for (word, instead) in RETIRED_HANDLE_IDENTIFIERS {
+            if identifier_appears(line, word) {
+                refuse(word, &format!("`{instead}`"));
+            }
+        }
+    }
+    out
 }
 
 /// The first numbered execution tier on `line` (`Tier 2`, `tier1b`,
@@ -1762,50 +2222,61 @@ fn scan_retired_vocabulary(rel: &Path, src: &str) -> Vec<Violation> {
     out
 }
 
-/// Files under `src/platform/linux/` the descriptor-hygiene rule does not
-/// read, each with its reason. Reviewed: a row here is a file whose
-/// descriptors are made safe some other way, never a file nobody fixed.
+/// Files under a process host's `src/platform/<host>/` the
+/// descriptor-hygiene rule does not read, each with its reason. Reviewed: a
+/// row here is a file whose descriptors are made safe some other way, never a
+/// file nobody fixed.
 const DESCRIPTOR_HYGIENE_EXEMPT: &[(&str, &str)] = &[];
 
-/// Descriptor-creating libc calls and how each is made close-on-exec.
-/// `None`: the call cannot take the flag, so its flag-taking sibling is used
-/// instead.
-const DESCRIPTOR_CALLS: &[(&str, Option<&str>)] = &[
-    ("socket", Some("SOCK_CLOEXEC")),
-    ("socketpair", Some("SOCK_CLOEXEC")),
-    ("accept4", Some("SOCK_CLOEXEC")),
-    ("accept", None),
-    ("open", Some("O_CLOEXEC")),
-    ("open64", Some("O_CLOEXEC")),
-    ("openat", Some("O_CLOEXEC")),
-    ("creat", None),
-    ("pipe", None),
-    ("pipe2", Some("O_CLOEXEC")),
-    ("dup", None),
-    ("dup3", Some("O_CLOEXEC")),
-    ("posix_openpt", Some("O_CLOEXEC")),
-    ("epoll_create", None),
-    ("epoll_create1", Some("EPOLL_CLOEXEC")),
-    ("eventfd", Some("EFD_CLOEXEC")),
-    ("timerfd_create", Some("TFD_CLOEXEC")),
-    ("inotify_init", None),
-    ("inotify_init1", Some("IN_CLOEXEC")),
-    ("memfd_create", Some("MFD_CLOEXEC")),
-    ("signalfd", Some("SFD_CLOEXEC")),
-];
+/// The table of a process host's TOML naming its descriptor-creating calls.
+const DESCRIPTORS_TABLE: &str = "descriptors";
 
-/// Descriptor-creating system calls made raw (`libc::syscall(libc::SYS_<name>,
-/// ..)`) whose names differ from the libc wrappers above, and their flags.
-/// `openat2` is absent: it takes its flags in an `open_how`, which the call's
-/// text does not show.
-const DESCRIPTOR_SYSCALLS: &[(&str, Option<&str>)] = &[
-    ("eventfd2", Some("EFD_CLOEXEC")),
-    ("signalfd4", Some("SFD_CLOEXEC")),
-    ("open_tree", Some("OPEN_TREE_CLOEXEC")),
-    ("fsopen", Some("FSOPEN_CLOEXEC")),
-    ("fsmount", Some("FSMOUNT_CLOEXEC")),
-    ("fspick", Some("FSPICK_CLOEXEC")),
-];
+/// One process host's descriptor table: its platform directory
+/// (`src/platform/<host>/`), its descriptor-creating calls and how each is
+/// made close-on-exec (`None`: the call cannot take the flag, so its
+/// flag-taking sibling is used instead), and the raw system calls whose names
+/// differ from those wrappers.
+struct DescriptorTable {
+    dir: String,
+    calls: Vec<(&'static str, Option<&'static str>)>,
+    syscalls: Vec<(&'static str, Option<&'static str>)>,
+}
+
+/// `[descriptors] calls` / `syscalls` of a host TOML: `[["name", "FLAG"],
+/// ["name", ""]]`, an empty flag where the call cannot take one.
+fn descriptor_rows(
+    host: &'static crate::target::CatalogTarget,
+    key: &str,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    host.value(DESCRIPTORS_TABLE, key)
+        .and_then(toml::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    let r = r.as_array()?;
+                    let name = r.first()?.as_str()?;
+                    let flag = r
+                        .get(1)
+                        .and_then(toml::Value::as_str)
+                        .filter(|f| !f.is_empty());
+                    Some((name, flag))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every process host's descriptor table, from its TOML's `[descriptors]`.
+fn descriptor_tables() -> Vec<DescriptorTable> {
+    crate::target::process_hosts()
+        .filter(|h| h.table(DESCRIPTORS_TABLE).is_some())
+        .map(|h| DescriptorTable {
+            dir: format!("src/platform/{}/", h.name),
+            calls: descriptor_rows(h, "calls"),
+            syscalls: descriptor_rows(h, "syscalls"),
+        })
+        .collect()
+}
 
 /// The argument text of the call whose `(` is at `open`, up to its matching
 /// `)` (or the end of the source).
@@ -1827,7 +2298,7 @@ fn call_args(src: &str, open: usize) -> &str {
 }
 
 /// A workload starts holding only what it was granted (`workload` contract):
-/// on Linux, every descriptor the runtime creates is close-on-exec from the
+/// on a process host, every descriptor the runtime creates is close-on-exec from the
 /// call that creates it, and every child the runtime spawns sweeps what it
 /// inherited anyway. Setting the flag afterwards with `fcntl` leaves a window
 /// in which another thread's fork inherits the descriptor, so the flag must be
@@ -1840,9 +2311,11 @@ fn call_args(src: &str, open: usize) -> &str {
 /// seen.
 fn scan_descriptor_hygiene(rel: &Path, src: &str) -> Vec<Violation> {
     let p = rel.to_string_lossy().replace('\\', "/");
-    if !p.starts_with("src/platform/linux/")
-        || DESCRIPTOR_HYGIENE_EXEMPT.iter().any(|(f, _)| *f == p)
-    {
+    let tables = descriptor_tables();
+    let Some(table) = tables.iter().find(|t| p.starts_with(&t.dir)) else {
+        return Vec::new();
+    };
+    if DESCRIPTOR_HYGIENE_EXEMPT.iter().any(|(f, _)| *f == p) {
         return Vec::new();
     }
     // Comments may name the calls; only code is checked.
@@ -1928,9 +2401,11 @@ fn scan_descriptor_hygiene(rel: &Path, src: &str) -> Vec<Violation> {
             }
             continue;
         }
-        let found = DESCRIPTOR_CALLS
+        let no_syscalls = Vec::new();
+        let found = table
+            .calls
             .iter()
-            .chain(if raw { DESCRIPTOR_SYSCALLS } else { &[] })
+            .chain(if raw { &table.syscalls } else { &no_syscalls })
             .find(|(n, _)| *n == name);
         let Some((_, flag)) = found else {
             continue;
@@ -2340,7 +2815,29 @@ fn layer_forbids_inline_tests(layer: Layer, config: &Config) -> bool {
     }
 }
 
+#[cfg(test)]
 fn scan_file(rel: &Path, src: &str, layer: Layer, config: &Config) -> Vec<Violation> {
+    scan_file_with_suppressions(rel, src, layer, config).0
+}
+
+/// One `#[allow]` or `#[expect]` the scan met.
+#[derive(Debug, Clone)]
+struct Suppression {
+    line: usize,
+    /// `#![...]`: the whole enclosing module's (or crate's) scope.
+    inner: bool,
+    /// The lints, as spelled (`dead_code`, `clippy::print_stderr`).
+    lints: Vec<String>,
+    /// The `reason = "..."` text, whitespace collapsed.
+    reason: Option<String>,
+}
+
+fn scan_file_with_suppressions(
+    rel: &Path,
+    src: &str,
+    layer: Layer,
+    config: &Config,
+) -> (Vec<Violation>, Vec<Suppression>) {
     let mut out = Vec::new();
     let parsed = match syn::parse_file(src) {
         Ok(p) => p,
@@ -2354,7 +2851,7 @@ fn scan_file(rel: &Path, src: &str, layer: Layer, config: &Config) -> Vec<Violat
                 rule: Rule::AllowWithoutReason,
                 message: format!("syn parse error: {e}"),
             });
-            return out;
+            return (out, Vec::new());
         }
     };
 
@@ -2379,9 +2876,12 @@ fn scan_file(rel: &Path, src: &str, layer: Layer, config: &Config) -> Vec<Violat
         permitted_trailing: permitted_trailing_id,
         in_permitted_depth: 0,
         allow_crate_root: &config.allow_crate_root,
+        product: classify_layer(rel) != Layer::Tests,
+        suppressions: Vec::new(),
     };
     visitor.visit_file(&parsed);
-    out
+    let suppressions = std::mem::take(&mut visitor.suppressions);
+    (out, suppressions)
 }
 
 fn file_trailing_permitted_mod(file: &syn::File) -> Option<&ItemMod> {
@@ -2408,8 +2908,13 @@ struct HygieneVisitor<'a> {
     /// Recursion depth currently inside the permitted trailing block;
     /// while > 0, inline-test attrs/items are suppressed.
     in_permitted_depth: usize,
-    /// Path prefixes where a crate-root `#![allow]` is declared permitted.
-    allow_crate_root: &'a [(String, String)],
+    /// The `(file, lint)` pairs where a crate-root allow is declared permitted.
+    allow_crate_root: &'a [CrateRootAllow],
+    /// Product source (not a test, bench, example or fuzz tree): held to the
+    /// module-dead-code rule, and its reasons to the duplicate-reason rule.
+    product: bool,
+    /// Every `#[allow]`/`#[expect]` met, in order.
+    suppressions: Vec<Suppression>,
 }
 
 impl<'a> HygieneVisitor<'a> {
@@ -2427,31 +2932,84 @@ impl<'a> HygieneVisitor<'a> {
             line,
             rule: Rule::AllowWithoutReason,
             message: format!(
-                "`#{}[allow(...)]` missing `reason = \"...\"`",
-                if is_inner { "!" } else { "" }
+                "`#{}[{}(...)]` missing `reason = \"...\"`",
+                if is_inner { "!" } else { "" },
+                attr_kind(attr)
             ),
         });
     }
 
-    /// A crate-root `#![allow(...)]` in a
-    /// non-generated file is not permitted. Permitted only where the project
-    /// has declared a prefix and said why.
-    fn check_crate_root_allow(&mut self, attr: &Attribute, exempt: &[(String, String)]) {
+    /// Record a suppression, and hold an inner one to the crate-root list
+    /// and, in product source, to the module-dead-code rule.
+    fn check_suppression(&mut self, attr: &Attribute, exempt: &[CrateRootAllow]) {
         // `exempt` is passed in rather than read from `self` so the borrow
         // checker can see it does not alias `self.violations`.
-        if !attr_is_allow(attr) || !matches!(attr.style, syn::AttrStyle::Inner(_)) {
+        if !attr_is_allow(attr) {
             return;
         }
-        let rel = self.rel.to_string_lossy().replace('\\', "/");
-        if exempt.iter().any(|(prefix, _)| rel.starts_with(prefix)) {
-            return;
+        let line = attr.pound_token.span.start().line;
+        let inner = matches!(attr.style, syn::AttrStyle::Inner(_));
+        let (lints, reason) = suppression_parts(attr);
+        if inner {
+            let rel = self.rel.to_string_lossy().replace('\\', "/");
+            for lint in &lints {
+                if !exempt.iter().any(|row| row.permits(&rel, lint)) {
+                    self.violations.push(Violation {
+                        path: self.rel.to_path_buf(),
+                        line,
+                        rule: Rule::CrateRootAllow,
+                        message: format!(
+                            "crate-root `#![{}({lint})]` — unbounded in scope and in time, \
+                             and no `[[ci.hygiene.allow_crate_root]]` row names this file and lint",
+                            attr_kind(attr)
+                        ),
+                    });
+                }
+            }
+            if self.product && lints.iter().any(|l| is_dead_code_lint(l)) {
+                self.violations.push(Violation {
+                    path: self.rel.to_path_buf(),
+                    line,
+                    rule: Rule::ModuleDeadCode,
+                    message: format!(
+                        "module-level `#![{}(dead_code)]` hides every dead item in the module",
+                        attr_kind(attr)
+                    ),
+                });
+            }
         }
-        self.violations.push(Violation {
-            path: self.rel.to_path_buf(),
-            line: attr.pound_token.span.start().line,
-            rule: Rule::CrateRootAllow,
-            message: "crate-root `#![allow(...)]` — unbounded in scope and in time".to_string(),
+        self.suppressions.push(Suppression {
+            line,
+            inner,
+            lints,
+            reason,
         });
+    }
+
+    /// An outer `#[allow(dead_code)]` on a `mod` item is a module-level
+    /// suppression too.
+    fn check_mod_dead_code(&mut self, m: &ItemMod) {
+        if !self.product {
+            return;
+        }
+        for attr in &m.attrs {
+            if !attr_is_allow(attr) || matches!(attr.style, syn::AttrStyle::Inner(_)) {
+                continue;
+            }
+            let (lints, _) = suppression_parts(attr);
+            if lints.iter().any(|l| is_dead_code_lint(l)) {
+                self.violations.push(Violation {
+                    path: self.rel.to_path_buf(),
+                    line: attr.pound_token.span.start().line,
+                    rule: Rule::ModuleDeadCode,
+                    message: format!(
+                        "`#[{}(dead_code)]` on `mod {}` hides every dead item in the module",
+                        attr_kind(attr),
+                        m.ident
+                    ),
+                });
+            }
+        }
     }
 
     fn check_inline_test_attr(&mut self, attr: &Attribute) {
@@ -2490,11 +3048,12 @@ impl<'a, 'ast> Visit<'ast> for HygieneVisitor<'a> {
         // `#[allow(dead_code)]` without a reason.
         self.check_allow(attr);
         let exempt = self.allow_crate_root;
-        self.check_crate_root_allow(attr, exempt);
+        self.check_suppression(attr, exempt);
         self.check_inline_test_attr(attr);
     }
 
     fn visit_item_mod(&mut self, m: &'ast ItemMod) {
+        self.check_mod_dead_code(m);
         let is_permitted = self
             .permitted_trailing
             .is_some_and(|ptr| std::ptr::eq(ptr, m));
@@ -2522,8 +3081,50 @@ impl<'a, 'ast> Visit<'ast> for HygieneVisitor<'a> {
     }
 }
 
+/// A lint suppression: `allow` or `expect`. Both silence the lint, and
+/// both are held to the same discipline.
 fn attr_is_allow(attr: &Attribute) -> bool {
-    attr.path().is_ident("allow")
+    attr.path().is_ident("allow") || attr.path().is_ident("expect")
+}
+
+fn attr_kind(attr: &Attribute) -> &'static str {
+    if attr.path().is_ident("expect") {
+        "expect"
+    } else {
+        "allow"
+    }
+}
+
+/// `dead_code`, or a group that contains it.
+fn is_dead_code_lint(lint: &str) -> bool {
+    matches!(lint, "dead_code" | "unused")
+}
+
+/// The lints a suppression names and its reason (whitespace collapsed).
+fn suppression_parts(attr: &Attribute) -> (Vec<String>, Option<String>) {
+    use syn::punctuated::Punctuated;
+    let Ok(items) = attr.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+    else {
+        return (Vec::new(), None);
+    };
+    let mut lints = Vec::new();
+    let mut reason = None;
+    for item in items {
+        match item {
+            Meta::Path(p) => lints.push(path_to_string(&p)),
+            Meta::NameValue(nv) if nv.path.is_ident("reason") => {
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = &nv.value
+                {
+                    reason = Some(s.value().split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+            }
+            _ => {}
+        }
+    }
+    (lints, reason)
 }
 
 /// Does the attribute carry a `reason = "..."` keyword argument?
@@ -2708,21 +3309,32 @@ mod tests {
         assert!(v[0].line == 1 && v[0].message.contains("`gid`"));
         assert!(
             scan_tenancy_vocabulary(
-                Path::new("crates/fluxor-abi/src/platform/linux/host_process.rs"),
+                Path::new(&crate::test_host::sub(
+                    "crates/fluxor-abi/src/platform/$HOST/host_process.rs"
+                )),
                 src
             )
             .is_empty(),
             "a platform's own contract names its own mechanisms"
         );
-        assert!(
-            scan_tenancy_vocabulary(Path::new("src/platform/linux/host_backend.rs"), src)
-                .is_empty()
-        );
+        assert!(scan_tenancy_vocabulary(
+            Path::new(&crate::test_host::sub("src/platform/$HOST/node_command.rs")),
+            src
+        )
+        .is_empty());
     }
 
     #[test]
     fn mechanism_words_are_refused_in_the_kernel_and_docs_outside_exempt_blocks() {
-        let src = "// the provider renders nftables\n// vocabulary-exempt-begin: names the Linux backend\n// veth pairs and netns\n// vocabulary-exempt-end\n// a channel bridge, an owner uid\n";
+        // Two of a host's own mechanism words, from its TOML's `[vocabulary]`.
+        let host_words: Vec<&str> = crate::target::hosts()
+            .flat_map(|h| h.strs(VOCABULARY_TABLE, "mechanisms"))
+            .collect();
+        let (w0, w1) = (host_words[0], host_words[1]);
+        let src = format!(
+            "// the provider renders {w0}\n// vocabulary-exempt-begin: names the host backend\n// veth pairs and {w1}\n// vocabulary-exempt-end\n// a channel bridge, an owner uid\n"
+        );
+        let src = src.as_str();
         let v = scan_tenancy_vocabulary(Path::new("src/kernel/workload/lanes.rs"), src);
         assert_eq!(
             v.len(),
@@ -2730,16 +3342,78 @@ mod tests {
             "{:?}",
             v.iter().map(|v| &v.message).collect::<Vec<_>>()
         );
-        assert!(v[0].line == 1 && v[0].message.contains("`nftables` in the portable kernel"));
-        let md = "Driven by kubernetes.\n<!-- vocabulary-exempt-begin: Linux ruling -->\ncgroup v2\n<!-- vocabulary-exempt-end -->\n";
+        assert!(
+            v[0].line == 1
+                && v[0]
+                    .message
+                    .contains(&format!("`{w0}` in the portable kernel"))
+        );
+        let md = format!(
+            "Driven by kubernetes.\n<!-- vocabulary-exempt-begin: host ruling -->\n{w1} v2\n<!-- vocabulary-exempt-end -->\n"
+        );
+        let md = md.as_str();
         let v = scan_tenancy_vocabulary(Path::new("docs/architecture/x.md"), md);
         assert_eq!(v.len(), 1);
         assert!(v[0].line == 1 && v[0].message.contains("`kubernetes` in an architecture doc"));
         assert!(
-            scan_tenancy_vocabulary(Path::new("src/platform/linux/providers.rs"), src).is_empty(),
+            scan_tenancy_vocabulary(
+                Path::new(&crate::test_host::sub("src/platform/$HOST/providers.rs")),
+                src
+            )
+            .is_empty(),
             "a platform names its own mechanisms"
         );
         assert!(scan_tenancy_vocabulary(Path::new("docs/guides/x.md"), md).is_empty());
+    }
+
+    #[test]
+    fn retired_answer_and_fd_identifiers_are_refused() {
+        // Hits: an old name, an `errno::` path, the module, an `E_` alias,
+        // a retired fd identifier, in a module and in the browser host.
+        let src = "return errno::EINVAL;\nuse fluxor_abi::kernel_abi::errno;\npub mod errno {}\n\
+                   if rc == EAGAIN {}\nlet r = E_AGAIN;\ndev_fd_poll(sys, h, 1);\n\
+                   s.timer_fd = -1;\n";
+        let v = scan_retired_identifiers(Path::new("modules/foundation/a/mod.rs"), src);
+        let lines: Vec<_> = v.iter().map(|v| (v.line, v.message.clone())).collect();
+        assert_eq!(
+            v.iter().map(|v| v.line).collect::<Vec<_>>(),
+            vec![1, 1, 2, 3, 4, 5, 6, 7],
+            "{lines:?}"
+        );
+        assert!(v[0].message.contains("`answer`"));
+        assert!(v[1].message.contains("`INVALID`"));
+        assert!(v[5].message.contains("`RETRY`"));
+        assert!(v[6].message.contains("`dev_handle_poll`"));
+        let js = "return ERRNO.EINVAL;\nreturn ANSWER.INVALID;\n";
+        let v = scan_retired_identifiers(Path::new("src/platform/wasm/host/host_shims.js"), js);
+        assert_eq!(v.iter().map(|v| v.line).collect::<Vec<_>>(), vec![1]);
+        // Misses: the new names, `ERROR` (a log level too), the English
+        // word, a host errno in prose, a `libc::` name, names inside longer
+        // identifiers, a host descriptor's `fd`.
+        let clean = "return answer::INVALID;\nLevel::Error => \"ERROR\",\n// an error\n\
+                     // a host errno becomes an answer\nif e == libc::EAGAIN {}\n\
+                     const NBD_EIO: u32 = 5;\nlet EINVALID = 1;\nlet fd = as_raw_fd();\n\
+                     fn nbd_errno() {}\nreturn answer::FAILED;\n";
+        assert!(
+            scan_retired_identifiers(Path::new("modules/foundation/a/mod.rs"), clean).is_empty()
+        );
+        // The host-binding places keep the host's words; out-of-scope trees
+        // are not read.
+        let places = host_binding_places();
+        assert!(!places.is_empty(), "the catalog names a process host");
+        for place in places
+            .iter()
+            .map(|d| format!("{d}a.rs"))
+            .chain(["tests/harness/tests/a.rs".to_string()])
+        {
+            assert!(
+                scan_retired_identifiers(Path::new(&place), src).is_empty(),
+                "{place}"
+            );
+        }
+        let md = "`EINVAL`\n<!-- vocabulary-exempt-begin: the D20 map -->\n| EINVAL | INVALID |\n<!-- vocabulary-exempt-end -->\n";
+        let v = scan_retired_identifiers(Path::new("docs/architecture/x.md"), md);
+        assert_eq!(v.iter().map(|v| v.line).collect::<Vec<_>>(), vec![1]);
     }
 
     #[test]
@@ -2824,10 +3498,86 @@ mod tests {
         assert_eq!(v.len(), 1);
     }
 
+    /// A module under a host's platform layer names exactly that host's
+    /// runtime; a driver names no host runtime and not the `process` class.
+    /// The layers are the directories under `modules/platform/` whose name is
+    /// a host target, discovered rather than listed.
+    #[test]
+    fn platform_layers_and_drivers_follow_the_hosts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let host = crate::test_host::host();
+        let write = |rel: &str, targets: &str| {
+            let d = root.join(rel);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("manifest.toml"),
+                format!("version = \"1.0.0\"\nhardware_targets = {targets}\n"),
+            )
+            .unwrap();
+        };
+        let layer = crate::test_host::platform_layer();
+        write(&format!("{layer}/exact"), &format!("[\"{host}\"]"));
+        write(&format!("{layer}/class"), "[\"process\"]");
+        write(
+            &format!("{layer}/two"),
+            &format!("[\"{host}\", \"bcm2712\"]"),
+        );
+        write("modules/drivers/metal", "[\"bcm2712\", \"rp2350\"]");
+        write(
+            "modules/drivers/hosted",
+            &format!("[\"bcm2712\", \"{host}\"]"),
+        );
+        write("modules/drivers/classed", "[\"bcm2712\", \"process\"]");
+        // A directory under modules/platform/ that is no host is no layer.
+        write("modules/platform/qemu_like/m", "[\"bcm2712\"]");
+        let layers = host_platform_layers(root);
+        assert_eq!(
+            layers,
+            vec![(
+                host.to_string(),
+                crate::test_host::host_runtime().to_string()
+            )]
+        );
+        let mut report = Report::default();
+        scan_module_structure(root, &mut report);
+        let flagged: Vec<String> = report
+            .violations
+            .iter()
+            .filter(|v| v.message.contains("hardware_targets"))
+            .map(|v| v.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let mut flagged = flagged;
+        flagged.sort();
+        assert_eq!(
+            flagged,
+            vec![
+                "modules/drivers/classed".to_string(),
+                "modules/drivers/hosted".to_string(),
+                format!("{layer}/class"),
+                format!("{layer}/two"),
+            ],
+            "{:?}",
+            report
+                .violations
+                .iter()
+                .map(|v| &v.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            hardware_target_tokens("hardware_targets = [\"a\", \"b\"]"),
+            ["a", "b"]
+        );
+        assert!(hardware_target_tokens("").is_empty());
+    }
+
     #[test]
     fn descriptor_calls_need_close_on_exec_at_creation() {
         let src = "fn f() {\n    let a = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);\n    let b = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);\n    let c = libc::open(\n        p,\n        libc::O_RDONLY | libc::O_CLOEXEC,\n    );\n    libc::pipe(fds.as_mut_ptr());\n    libc::dup2(w, libc::STDOUT_FILENO);\n    libc::dup2(w, 9);\n    libc::fcntl(fd, libc::F_DUPFD, 3);\n    libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);\n    // libc::open(p, 0) in a comment\n}\n";
-        let v = scan_descriptor_hygiene(Path::new("src/platform/linux/providers.rs"), src);
+        let v = scan_descriptor_hygiene(
+            Path::new(&crate::test_host::sub("src/platform/$HOST/providers.rs")),
+            src,
+        );
         let lines: Vec<_> = v.iter().map(|v| v.line).collect();
         assert_eq!(
             lines,
@@ -2838,14 +3588,17 @@ mod tests {
         assert!(v.iter().all(|v| v.rule == Rule::DescriptorHygiene));
         assert!(
             scan_descriptor_hygiene(Path::new("src/kernel/x.rs"), src).is_empty(),
-            "Linux platform only"
+            "a process host's platform only"
         );
     }
 
     #[test]
     fn raw_descriptor_syscalls_need_close_on_exec_too() {
         let src = "fn a() {\n    libc::syscall(libc::SYS_pipe2, fds.as_mut_ptr(), 0);\n    libc::syscall(libc::SYS_pipe2, fds.as_mut_ptr(), libc::O_CLOEXEC);\n    libc::syscall(libc::SYS_open_tree, dfd, p, 0);\n    libc::syscall(libc::SYS_getrandom, buf, len, 0);\n    libc::syscall(libc::SYS_dup, fd);\n    libc::syscall(libc::SYS_socket, libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);\n}\n";
-        let v = scan_descriptor_hygiene(Path::new("src/platform/linux/host_mount.rs"), src);
+        let v = scan_descriptor_hygiene(
+            Path::new(&crate::test_host::sub("src/platform/$HOST/host_mount.rs")),
+            src,
+        );
         let lines: Vec<_> = v.iter().map(|v| v.line).collect();
         assert_eq!(
             lines,
@@ -2864,14 +3617,19 @@ mod tests {
 
     #[test]
     fn every_spawned_command_sweeps_inherited_descriptors() {
-        let bare = "fn f() { let c = std::process::Command::new(\"nft\"); }\n";
-        let v = scan_descriptor_hygiene(Path::new("src/platform/linux/providers.rs"), bare);
+        let bare = "fn f() { let c = std::process::Command::new(\"tool\"); }\n";
+        let v = scan_descriptor_hygiene(
+            Path::new(&crate::test_host::sub("src/platform/$HOST/providers.rs")),
+            bare,
+        );
         assert_eq!(v.len(), 1);
         let swept =
-            "fn f() { let mut c = Command::new(\"nft\"); descriptors::sweep_on_exec(&mut c); }\n";
-        assert!(
-            scan_descriptor_hygiene(Path::new("src/platform/linux/providers.rs"), swept).is_empty()
-        );
+            "fn f() { let mut c = Command::new(\"tool\"); descriptors::sweep_on_exec(&mut c); }\n";
+        assert!(scan_descriptor_hygiene(
+            Path::new(&crate::test_host::sub("src/platform/$HOST/providers.rs")),
+            swept
+        )
+        .is_empty());
     }
 
     fn strict() -> Config {
@@ -3009,32 +3767,153 @@ fn f() {}
 
     #[test]
     fn inner_allow_without_reason_is_flagged() {
-        let src = "#![allow(dead_code)]\n";
+        let src = "#![allow(unused_mut)]\n";
         let v = scan_str(src, Layer::Tests, &strict());
         // Two rules fire, and both are right: the attribute carries no
-        // reason, AND it is a crate-root allow with no declared prefix.
+        // reason, AND it is a crate-root allow no row names.
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v.iter().any(|x| x.rule == Rule::AllowWithoutReason));
         assert!(v.iter().any(|x| x.rule == Rule::CrateRootAllow));
     }
 
-    /// A crate-root allow is permitted only where a prefix says so, and the
-    /// prefix must carry a reason: a bare list says nothing about why the
-    /// suppression is sound.
     #[test]
-    fn a_declared_prefix_permits_a_crate_root_allow() {
-        let src = "#![allow(dead_code, reason = \"mounted SDK surface\")]\n";
+    fn expect_without_reason_is_flagged() {
+        let v = scan_str(
+            "#[expect(unused_mut)]\nfn f() {}\n",
+            Layer::Tests,
+            &strict(),
+        );
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].rule, Rule::AllowWithoutReason);
+        assert!(v[0].message.contains("expect"), "{v:?}");
+    }
+
+    fn crate_root_row(files: &[&str], lints: &[&str]) -> CrateRootAllow {
+        CrateRootAllow {
+            files: files.iter().map(|f| (*f).to_string()).collect(),
+            lints: lints.iter().map(|l| (*l).to_string()).collect(),
+            reason: "the test's own file".into(),
+        }
+    }
+
+    /// A crate-root allow is permitted only for a `(file, lint)` pair a row
+    /// names: another lint in the same file, or the same lint in another
+    /// file, still fails.
+    #[test]
+    fn only_a_listed_file_and_lint_permit_a_crate_root_allow() {
+        let src = "#![allow(unsafe_code, reason = \"raw-pointer ABI\")]\n";
         let mut cfg = strict();
         assert_eq!(
             scan_str(src, Layer::Modules, &cfg).len(),
             1,
             "undeclared: the crate-root rule fires"
         );
-        cfg.allow_crate_root = vec![("dummy.rs".into(), "the test's own file".into())];
+        cfg.allow_crate_root = vec![crate_root_row(&["dummy.rs"], &["unsafe_code"])];
         assert!(
             scan_str(src, Layer::Modules, &cfg).is_empty(),
             "declared: nothing fires"
         );
+        cfg.allow_crate_root = vec![crate_root_row(&["dummy.rs"], &["clippy::print_stderr"])];
+        assert_eq!(scan_str(src, Layer::Modules, &cfg).len(), 1, "another lint");
+        cfg.allow_crate_root = vec![crate_root_row(&["src/lib.rs"], &["unsafe_code"])];
+        assert_eq!(scan_str(src, Layer::Modules, &cfg).len(), 1, "another file");
+        let expect = "#![expect(unsafe_code, reason = \"raw-pointer ABI\")]\n";
+        cfg.allow_crate_root = Vec::new();
+        assert_eq!(
+            scan_str(expect, Layer::Modules, &cfg)
+                .iter()
+                .filter(|v| v.rule == Rule::CrateRootAllow)
+                .count(),
+            1,
+            "an inner expect is a crate-root suppression too"
+        );
+    }
+
+    /// A listed pair no file carries fails, naming the pair to remove.
+    #[test]
+    fn a_listed_pair_no_file_carries_is_stale() {
+        let rows = vec![crate_root_row(
+            &["src/lib.rs"],
+            &["unsafe_code", "clippy::print_stdout"],
+        )];
+        let mut found = HashSet::new();
+        found.insert(("src/lib.rs".to_string(), "unsafe_code".to_string()));
+        let v = stale_crate_root_rows(&rows, &found);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].path, PathBuf::from("src/lib.rs"));
+        assert!(v[0].message.contains("clippy::print_stdout"), "{v:?}");
+        found.insert(("src/lib.rs".to_string(), "clippy::print_stdout".to_string()));
+        assert!(stale_crate_root_rows(&rows, &found).is_empty());
+    }
+
+    /// The same reason at two product sites flags both; a reason given once
+    /// does not.
+    #[test]
+    fn a_reason_repeated_across_sites_is_flagged_at_each() {
+        let mut reasons = std::collections::BTreeMap::new();
+        reasons.insert(
+            "kept for diagnostic use".to_string(),
+            vec![
+                (PathBuf::from("src/a.rs"), 3),
+                (PathBuf::from("src/b.rs"), 9),
+            ],
+        );
+        reasons.insert(
+            "a chunk is at most 255 bytes".to_string(),
+            vec![(PathBuf::from("src/c.rs"), 1)],
+        );
+        let v = duplicate_reasons(&reasons);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().all(|x| x.rule == Rule::DuplicateReason));
+        assert!(v
+            .iter()
+            .any(|x| x.path == Path::new("src/a.rs") && x.line == 3));
+        assert!(v
+            .iter()
+            .any(|x| x.path == Path::new("src/b.rs") && x.line == 9));
+    }
+
+    /// Reasons are compared with their whitespace collapsed, so re-wrapping a
+    /// copied reason does not make it a different one.
+    #[test]
+    fn a_suppression_reason_is_read_with_whitespace_collapsed() {
+        let src = "#[allow(dead_code, reason = \"kept   for \\\n    diagnostics\")]\nfn f() {}\n";
+        let (_, sups) =
+            scan_file_with_suppressions(Path::new("src/a.rs"), src, Layer::Src, &strict());
+        assert_eq!(sups.len(), 1);
+        assert_eq!(sups[0].lints, vec!["dead_code".to_string()]);
+        assert_eq!(sups[0].reason.as_deref(), Some("kept for diagnostics"));
+    }
+
+    /// Module-level `dead_code` in product source fails, as an inner
+    /// attribute or an outer one on a `mod` item; on one item it does not, nor
+    /// in a test tree.
+    #[test]
+    fn module_level_dead_code_is_refused_in_product_source() {
+        let rule = |path: &str, src: &str| {
+            scan_file(
+                Path::new(path),
+                src,
+                classify_layer(Path::new(path)),
+                &strict(),
+            )
+            .into_iter()
+            .filter(|v| v.rule == Rule::ModuleDeadCode)
+            .count()
+        };
+        let inner = "#![allow(dead_code, reason = \"x\")]\n";
+        assert_eq!(rule("src/kernel/a.rs", inner), 1);
+        assert_eq!(rule("modules/foundation/x/mod.rs", inner), 1);
+        assert_eq!(
+            rule("src/kernel/a.rs", "#![expect(unused, reason = \"x\")]\n"),
+            1,
+            "`unused` contains dead_code"
+        );
+        assert_eq!(rule("tests/harness/tests/common/rig.rs", inner), 0);
+        let on_mod = "#[allow(dead_code, reason = \"x\")]\nmod m {}\n";
+        assert_eq!(rule("src/kernel/a.rs", on_mod), 1);
+        let on_fn = "#[expect(dead_code, reason = \"x\")]\nfn f() {}\n";
+        assert_eq!(rule("src/kernel/a.rs", on_fn), 0);
     }
 
     #[test]
@@ -3308,8 +4187,8 @@ extern crate alloc;
         let (path, inc) = ("#[path", "include!(");
         let src = format!(
             "\n{path} = \"../../../target/fluxor/fluxor-contracts/src/lib.rs\"]\nmod fluxor_contracts;\n\
-             {inc}\"../../../deps/fluxor/contracts/src/graph.rs\");\n\
-             {path} = \"contracts/src/graph/plan.rs\"]\nmod plan;\n\
+             {inc}\"../../../deps/fluxor/crates/fluxor-contracts/src/graph.rs\");\n\
+             {path} = \"crates/fluxor-contracts/src/graph/plan.rs\"]\nmod plan;\n\
              use fluxor_contracts::graph;\n"
         );
         let v = scan_sdk_mounts(Path::new("modules/app/x/mod.rs"), &src);
@@ -3365,7 +4244,10 @@ extern crate alloc;
              use fluxor_abi::contracts::video_raster::MAGIC;\n\
              fn f(h: &[u8]) -> bool {{ h.starts_with(&MAGIC) }}\n"
         );
-        let v = scan_raster_magic(Path::new("src/platform/linux/x.rs"), &src);
+        let v = scan_raster_magic(
+            Path::new(&crate::test_host::sub("src/platform/$HOST/x.rs")),
+            &src,
+        );
         assert!(v.is_empty(), "got: {v:?}");
     }
 

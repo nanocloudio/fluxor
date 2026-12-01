@@ -34,14 +34,6 @@
 //!    it via SPI_TRANSFER_POLL
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -56,6 +48,8 @@ use fluxor_rt::*;
 
 const MAX_HANDLES: usize = 8;
 const MAX_BUSES: usize = 2;
+/// The chip-select handle of a claim that drives no chip select.
+const NO_CS_HANDLE: i32 = -1;
 
 // SPI register offsets (PL022 / RP2350)
 const SSPCR0: u8 = 0x00; // Control register 0 (format, clock rate)
@@ -213,7 +207,7 @@ unsafe fn spi_set_enable(sys: &SyscallTable, bus: u8, enable: bool) {
 // polls with channel::BUSY. All ops are handle-scoped — the handle is
 // the channel number returned by provider_open(PLATFORM_DMA,
 // channel::ALLOC). See `provider::contract::PLATFORM_DMA` for the
-// channel-vs-fd family distinction.
+// channel-vs-handle family distinction.
 use abi::platform::rp::dma_raw::channel as dma_channel;
 
 const PLATFORM_DMA: u32 = abi::registry::platform_dma::ID as u32;
@@ -408,7 +402,7 @@ unsafe fn start_transfer(s: &mut SpiState, handle_idx: usize) {
         return;
     }
     if !bus_channels(sys, bi) {
-        end_transfer(s, handle_idx, -12); // ENOMEM
+        end_transfer(s, handle_idx, -12); // NO_MEMORY
         return;
     }
     bi.busy = handle_idx as i8;
@@ -511,18 +505,18 @@ pub unsafe extern "C" fn spi_dispatch(
     match opcode {
         SPI_OPEN => {
             if arg.is_null() {
-                return -22;
+                return abi::answer::INVALID;
             }
             let Some(args) = spi_open::parse(core::slice::from_raw_parts(arg, arg_len)) else {
-                return -22;
+                return abi::answer::INVALID;
             };
             if args.bus as usize >= MAX_BUSES {
-                return -22;
+                return abi::answer::INVALID;
             }
             // The chip select is part of the claim: its pin is claimed here,
             // as an output held high (deasserted), and released on CLOSE.
             let cs = if args.cs_pin == spi_open::NO_CS {
-                -1
+                NO_CS_HANDLE
             } else {
                 let mut pin = [args.cs_pin];
                 let h = (sys.provider_open)(
@@ -574,12 +568,12 @@ pub unsafe extern "C" fn spi_dispatch(
             if cs >= 0 {
                 (sys.provider_close)(cs);
             }
-            -16 // EBUSY
+            abi::answer::BUSY
         }
         SPI_CLOSE => {
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let hp = s.handles.as_mut_ptr().add(idx);
             // Abort any active transfer before its borrow goes back.
@@ -612,15 +606,15 @@ pub unsafe extern "C" fn spi_dispatch(
             // itself just attempts the claim once and returns.
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let bus = (*s.handles.as_ptr().add(idx)).bus_id as usize;
             if bus >= MAX_BUSES {
-                return -22;
+                return abi::answer::INVALID;
             }
             let bi = s.buses.as_mut_ptr().add(bus);
             if (*bi).bus_owner >= 0 && (*bi).bus_owner != idx as i8 {
-                return -16; // EBUSY
+                return abi::answer::BUSY; // BUSY
             }
             (*bi).bus_owner = idx as i8;
             0
@@ -628,15 +622,15 @@ pub unsafe extern "C" fn spi_dispatch(
         SPI_BEGIN => {
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let bus = (*s.handles.as_ptr().add(idx)).bus_id as usize;
             if bus >= MAX_BUSES {
-                return -22;
+                return abi::answer::INVALID;
             }
             let bi = s.buses.as_mut_ptr().add(bus);
             if (*bi).bus_owner >= 0 && (*bi).bus_owner != idx as i8 {
-                return -16; // EBUSY
+                return abi::answer::BUSY; // BUSY
             }
             (*bi).bus_owner = idx as i8;
             0
@@ -644,11 +638,11 @@ pub unsafe extern "C" fn spi_dispatch(
         SPI_END => {
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let bus = (*s.handles.as_ptr().add(idx)).bus_id as usize;
             if bus >= MAX_BUSES {
-                return -22;
+                return abi::answer::INVALID;
             }
             let bi = s.buses.as_mut_ptr().add(bus);
             if (*bi).bus_owner == idx as i8 {
@@ -659,11 +653,11 @@ pub unsafe extern "C" fn spi_dispatch(
         SPI_SET_CS => {
             // arg=[level:u8]
             if arg.is_null() || arg_len < 1 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let cs = (*s.handles.as_ptr().add(idx)).cs_handle;
             if cs >= 0 {
@@ -682,11 +676,11 @@ pub unsafe extern "C" fn spi_dispatch(
         SPI_CONFIGURE => {
             // arg=[freq:u32 LE, mode:u8] (5 bytes)
             if arg.is_null() || arg_len < 5 {
-                return -22;
+                return abi::answer::INVALID;
             }
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let hp = s.handles.as_mut_ptr().add(idx);
             (*hp).freq_hz = u32::from_le_bytes([*arg, *arg.add(1), *arg.add(2), *arg.add(3)]);
@@ -695,29 +689,29 @@ pub unsafe extern "C" fn spi_dispatch(
         }
         SPI_TRANSFER_START => {
             if arg.is_null() {
-                return -22;
+                return abi::answer::INVALID;
             }
             let Some((lend, offset, len, fill)) =
                 transfer_start::decode(core::slice::from_raw_parts(arg, arg_len))
             else {
-                return -22;
+                return abi::answer::INVALID;
             };
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let tp = s.transfers.as_mut_ptr().add(idx);
             if (*tp).pending != 0 || (*tp).active != 0 {
-                return -16;
+                return abi::answer::BUSY;
             }
             // The span is borrowed until the transfer ends.
             let Some((base, lent, dir)) = dev_lend_resolve(sys, handle, lend) else {
-                return -2; // ENOENT
+                return abi::answer::NOT_FOUND; // NOT_FOUND
             };
             let end = (offset as usize).checked_add(len as usize);
             if end.is_none_or(|e| e > lent) {
                 dev_lend_return(sys, handle, lend);
-                return -22;
+                return abi::answer::INVALID;
             }
             (*tp).span = base.add(offset as usize);
             (*tp).session = handle;
@@ -732,7 +726,7 @@ pub unsafe extern "C" fn spi_dispatch(
         SPI_TRANSFER_POLL => {
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let tp = s.transfers.as_ptr().add(idx);
             if (*tp).pending != 0 {
@@ -750,7 +744,7 @@ pub unsafe extern "C" fn spi_dispatch(
             //   < 0       = error
             let idx = match live_handle_idx(s, handle) {
                 Some(i) => i,
-                None => return -22,
+                None => return abi::answer::INVALID,
             };
             let tp = s.transfers.as_mut_ptr().add(idx);
             if (*tp).result < 0 {
@@ -770,7 +764,7 @@ pub unsafe extern "C" fn spi_dispatch(
         }
         SPI_CAPS | SPI_DESCRIBE => {
             if arg.is_null() || arg_len != 4 {
-                return -22;
+                return abi::answer::INVALID;
             }
             // Every PL022 drives all four modes.
             use abi::contracts::hal::spi::caps;
@@ -786,7 +780,7 @@ pub unsafe extern "C" fn spi_dispatch(
             *arg.add(3) = w[3];
             0
         }
-        _ => -38, // ENOSYS
+        _ => abi::answer::UNKNOWN_OP, // UNKNOWN_OP
     }
 }
 
@@ -824,10 +818,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<SpiState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut SpiState);

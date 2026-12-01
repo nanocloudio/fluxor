@@ -52,8 +52,9 @@
 
 use crate::instance;
 use crate::netlink as nl;
+use fluxor_abi::answer;
 use fluxor_abi::contracts::net::route as wire;
-use fluxor_abi::errno;
+use fluxor_host_lane::privilege::{self, cap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -71,9 +72,6 @@ const PROBE_SRC: [u8; 4] = [198, 18, 255, 1];
 /// ...to this one, routed out of the second.
 const PROBE_DST: [u8; 4] = [198, 18, 255, 2];
 const PROBE_PORT: u16 = 9;
-/// Capability bit numbers (`linux/capability.h`).
-const CAP_NET_ADMIN: u32 = 12;
-const CAP_NET_RAW: u32 = 13;
 /// The address protocol (`IFA_PROTO`) a `deliver` address carries, so a
 /// reclaim removes only addresses a runtime added.
 pub const HELD_ADDR_PROTO: u8 = 0x46;
@@ -267,31 +265,20 @@ fn set_own_tunable(key: &str, value: &str) -> bool {
     std::fs::write(tunable_path(key), value).is_ok()
 }
 
-/// The effective capability set, from `/proc/self/status`.
-fn effective_caps() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("CapEff:"))
-                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-        })
-        .unwrap_or(0)
-}
-
+/// Whether this process may write the tunable at `path`: it is opened for
+/// writing and closed, nothing written. `access(2)` would not say: it
+/// checks with the real ids and, for a provider that is not root, without
+/// the capabilities that grant a network domain's tunables
+/// (`CAP_NET_ADMIN`), so it answers no where a write succeeds.
 fn writable(path: &std::path::Path) -> bool {
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    // SAFETY: access(2) on a NUL-terminated path we own.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+    std::fs::OpenOptions::new().write(true).open(path).is_ok()
 }
 
 /// Run the probes now (the forwarding probe included).
 pub fn probe() -> Probes {
-    let caps = effective_caps();
-    let admin = caps & (1 << CAP_NET_ADMIN) != 0;
-    let raw = caps & (1 << CAP_NET_RAW) != 0;
+    let caps = privilege::effective();
+    let admin = caps & (1 << cap::NET_ADMIN) != 0;
+    let raw = caps & (1 << cap::NET_RAW) != 0;
     let tunables = writable(&tunable_path("net/ipv4/conf/all/send_redirects"))
         && writable(&tunable_path("net/ipv4/conf/all/forwarding"));
     let nft = admin && crate::nft::works();
@@ -344,7 +331,7 @@ fn ensure_rule() -> Result<(u32, u32), i32> {
         instance::with_live(|l| Ok::<_, i32>((l.table_id()?, l.rule_priority()?)))??;
     let mut m = nl::msg_rule(table, prio);
     let rc = nl::nl_request(&mut m, nl::RTM_NEWRULE, nl::NLM_F_CREATE | nl::NLM_F_EXCL);
-    if rc != 0 && rc != -libc::EEXIST {
+    if rc != 0 && rc != answer::EXISTS {
         return Err(rc);
     }
     Ok((table, prio))
@@ -529,9 +516,8 @@ fn forward_probe() -> Forward {
             return Forward::Unknown;
         };
         let mut nonce = *b"fxprobe0";
-        // SAFETY: getrandom(2) into a buffer we own; a short fill keeps the
-        // fixed bytes, which still identify the probe.
-        unsafe { libc::getrandom(nonce.as_mut_ptr().cast(), nonce.len(), 0) };
+        // A short fill keeps the fixed bytes, which still identify the probe.
+        fluxor_host_lane::fill_random(&mut nonce);
         let packet = probe_packet(&nonce);
         let mut seen = false;
         let mut sent = false;
@@ -762,7 +748,7 @@ fn claim_all(
                     *o = Outcome::Conflict;
                 }
             }
-            Err(instance::ClaimError::Errno(e)) => {
+            Err(instance::ClaimError::Answer(e)) => {
                 log::warn!("[net_route] registry refused {kind:?} claims ({e})");
                 for (_, i) in items {
                     if let Some(o) = outcome.get_mut(*i) {
@@ -780,7 +766,7 @@ fn ensure_dummy(tag: &str) -> Option<nl::LinkInfo> {
     let name = instance::gateway_link_name(tag);
     if link_named(&name).is_none() {
         let rc = nl::create_kind(&name, b"dummy");
-        if rc != 0 && rc != -libc::EEXIST {
+        if rc != 0 && rc != answer::EXISTS {
             log::warn!("[net_route] cannot create {name}: {rc}");
             return None;
         }
@@ -1013,7 +999,7 @@ fn realize(st: &mut State) {
                         nl::RTM_NEWADDR,
                         nl::NLM_F_CREATE | nl::NLM_F_REPLACE,
                     );
-                    if rc != 0 && rc != -libc::EEXIST {
+                    if rc != 0 && rc != answer::EXISTS {
                         log::warn!("[net_route] gateway {} not added: {rc}", dotted(g));
                         *o = Outcome::Failed;
                     } else {
@@ -1304,7 +1290,7 @@ fn host_addrs() -> Result<Vec<HostAddr>, i32> {
         loop {
             let n = nl::nl_recv(fd, &mut buf);
             if n <= 0 {
-                return Err(errno::ERROR);
+                return Err(answer::FAILED);
             }
             let done = nl::walk_messages(buf.get(..n as usize).unwrap_or(&[]), |ty, m| {
                 if ty != nl::RTM_NEWADDR {
@@ -1507,19 +1493,19 @@ fn repeat_announcements(addr: [u8; 4], uplink: String, index: i32, mac: [u8; 6])
 /// Withdraw a realized held address: the proxy entry first (it is what
 /// answers), then the route; or the address.
 fn withdraw_held(r: &HeldReal, table: Option<u32>) -> bool {
-    let ok = |rc: i32, gone: &[i32]| rc == 0 || gone.contains(&-rc) || gone.contains(&rc);
+    let ok = |rc: i32, gone: &[i32]| rc == 0 || gone.contains(&rc);
     if r.mode == wire::held::MODE_ANNOUNCE {
         let mut m = msg_proxy(r.uplink_index, r.addr);
         let a = ok(
             nl::nl_request(&mut m, RTM_DELNEIGH, 0),
-            &[libc::ENOENT, libc::ENODEV],
+            &[answer::NOT_FOUND, answer::NO_DEVICE],
         );
         let b = match table {
             Some(t) => {
                 let mut m = nl::msg_route_key(t, r.addr, 32);
                 ok(
                     nl::nl_request(&mut m, nl::RTM_DELROUTE, 0),
-                    &[libc::ESRCH, libc::ENOENT],
+                    &[answer::NO_SUBJECT, answer::NOT_FOUND],
                 )
             }
             None => true,
@@ -1529,7 +1515,7 @@ fn withdraw_held(r: &HeldReal, table: Option<u32>) -> bool {
         let mut m = nl::msg_addr(r.uplink_index, r.addr, 32);
         ok(
             nl::nl_request(&mut m, nl::RTM_DELADDR, 0),
-            &[libc::EADDRNOTAVAIL, libc::ENODEV],
+            &[answer::ADDRESS_UNAVAILABLE, answer::NO_DEVICE],
         )
     }
 }
@@ -1550,14 +1536,14 @@ fn install_held(
             nl::RTM_NEWADDR,
             nl::NLM_F_CREATE | nl::NLM_F_REPLACE,
         );
-        return if rc == 0 || rc == -libc::EEXIST {
+        return if rc == 0 || rc == answer::EXISTS {
             Ok(())
         } else {
             Err(rc)
         };
     }
-    let table = table.ok_or(errno::ERROR)?;
-    let dummy = ensure_dummy(tag).ok_or(errno::ERROR)?;
+    let table = table.ok_or(answer::FAILED)?;
+    let dummy = ensure_dummy(tag).ok_or(answer::FAILED)?;
     let mut route = nl::msg_route(table, r.addr, 32, dummy.index, None, None, false);
     let rc = nl::nl_request(
         &mut route,
@@ -1572,7 +1558,7 @@ fn install_held(
     let delay = format!("net/ipv4/neigh/{}/proxy_delay", r.uplink);
     if !depend_uplink(live, st, &r.uplink) || !depend(live, &delay, "0") {
         let _ = withdraw_held(r, Some(table));
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
     if !st.proxy_uplinks.contains(&r.uplink) {
         st.proxy_uplinks.push(r.uplink.clone());
@@ -1904,23 +1890,23 @@ impl fluxor_sdk::cores::net_tables::RouteRealizer for HostRealizer {
 /// Attach a workload's host end `link` (index `index`) holding `addr` to
 /// `seg`: the address routed to the link from the gateway in the instance
 /// table, the segment MTU, forwarding, and the guard redone with it.
-/// Returns 0 or a negative errno; the caller removes the link on failure.
+/// Returns 0 or a negative answer; the caller removes the link on failure.
 ///
 /// An address another live attachment holds, or a segment's gateway, is
-/// `EEXIST`: the route to it would be taken from the workload that has it,
+/// `EXISTS`: the route to it would be taken from the workload that has it,
 /// and the guard would let both send as it.
 ///
 /// The attachment is made and recorded while the store holds the segment
 /// table, so no SEGMENTS replace runs across it: a replace either sees the
-/// attachment (`EBUSY`) or came first, and this answers `ENOENT` for a
-/// segment the table no longer holds, or `EAGAIN` for one since changed,
+/// attachment (`BUSY`) or came first, and this answers `NOT_FOUND` for a
+/// segment the table no longer holds, or `RETRY` for one since changed,
 /// with nothing recorded.
 pub fn attach(link: &str, index: i32, addr: [u8; 4], seg: &wire::Segment) -> i32 {
     crate::tables::with_segment(seg.id, |now| {
         if now == seg {
             attach_checked(link, index, addr, seg)
         } else {
-            errno::EAGAIN
+            answer::RETRY
         }
     })
 }
@@ -1931,7 +1917,7 @@ fn attach_checked(link: &str, index: i32, addr: [u8; 4], seg: &wire::Segment) ->
     let mut st = state();
     let p = probes(&mut st);
     if !p.admin || !p.nft || !p.tunables {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     }
     let links = nl::links().unwrap_or_default();
     let taken = st
@@ -1944,7 +1930,7 @@ fn attach_checked(link: &str, index: i32, addr: [u8; 4], seg: &wire::Segment) ->
             "[net_route] {} is already held on this node: not attached to {link}",
             dotted(addr)
         );
-        return errno::EEXIST;
+        return answer::EXISTS;
     }
     // Attachments whose link has gone (a workload whose domain went without
     // its release reaching here) no longer speak for their address.
@@ -1957,11 +1943,11 @@ fn attach_checked(link: &str, index: i32, addr: [u8; 4], seg: &wire::Segment) ->
         .find(|(s, _)| s.id == seg.id)
     {
         Some((_, Outcome::Ok)) => {}
-        Some((_, Outcome::Conflict)) => return errno::EEXIST,
-        _ => return errno::ENOSYS,
+        Some((_, Outcome::Conflict)) => return answer::EXISTS,
+        _ => return answer::UNKNOWN_OP,
     }
     let Ok((table, _)) = ensure_rule() else {
-        return errno::ERROR;
+        return answer::FAILED;
     };
     let mtu = (seg.mtu != 0).then_some(seg.mtu as u32);
     let mut up = nl::msg_link_up(index, mtu);
@@ -1970,7 +1956,7 @@ fn attach_checked(link: &str, index: i32, addr: [u8; 4], seg: &wire::Segment) ->
         return rc;
     }
     if !set_own_tunable(&format!("net/ipv4/conf/{link}/forwarding"), "1") {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     let mut route = nl::msg_route(table, addr, 32, index, None, Some(v4(&seg.gateway)), false);
     let rc = nl::nl_request(
@@ -2046,10 +2032,16 @@ pub fn reclaim_rule(ctx: &instance::ReclaimCtx<'_>) -> Result<(), i32> {
         return Ok(());
     };
     let mut m = nl::msg_rule(table, prio);
-    match nl::nl_request(&mut m, nl::RTM_DELRULE, 0) {
-        0 => Ok(()),
-        rc if rc == -libc::ENOENT || rc == -libc::EPERM => Ok(()),
-        rc => Err(rc),
+    withdrawn(nl::nl_ack(&mut m, nl::RTM_DELRULE, 0), &[libc::ENOENT])
+}
+
+/// A withdrawal's outcome: done, or the kernel refused it as not there
+/// (`EPERM`, or a host value of `gone`), is `Ok`; anything else the answer.
+fn withdrawn(acked: nl::Acked, gone: &[i32]) -> Result<(), i32> {
+    match acked {
+        nl::Acked::Done => Ok(()),
+        nl::Acked::Kernel(host) if host == libc::EPERM || gone.contains(&host) => Ok(()),
+        other => Err(other.answer()),
     }
 }
 
@@ -2065,7 +2057,7 @@ pub fn reclaim_routes(ctx: &instance::ReclaimCtx<'_>) -> Result<(), i32> {
     for r in all.into_iter().filter(|r| r.table == table) {
         let mut m = nl::msg_route_key(table, r.dst, r.dst_len);
         let rc = nl::nl_request(&mut m, nl::RTM_DELROUTE, 0);
-        if rc != 0 && rc != -libc::ESRCH {
+        if rc != 0 && rc != answer::NO_SUBJECT {
             result = Err(rc);
         }
     }
@@ -2096,20 +2088,23 @@ fn withdraw_held_addrs(held: &[[u8; 4]], table: Option<u32>, tag: &str) -> Resul
     }
     let links = nl::links()?;
     let addrs = host_addrs()?;
-    let gone = |rc: i32, ok: &[i32]| rc == 0 || rc == -libc::EPERM || ok.contains(&-rc);
     let mut result = Ok(());
     for &a in held {
         for l in &links {
             let mut m = msg_proxy(l.index, a);
-            let rc = nl::nl_request(&mut m, RTM_DELNEIGH, 0);
-            if !gone(rc, &[libc::ENOENT, libc::ENODEV]) {
+            if let Err(rc) = withdrawn(
+                nl::nl_ack(&mut m, RTM_DELNEIGH, 0),
+                &[libc::ENOENT, libc::ENODEV],
+            ) {
                 result = Err(rc);
             }
         }
         if let Some(t) = table {
             let mut m = nl::msg_route_key(t, a, 32);
-            let rc = nl::nl_request(&mut m, nl::RTM_DELROUTE, 0);
-            if !gone(rc, &[libc::ESRCH, libc::ENOENT]) {
+            if let Err(rc) = withdrawn(
+                nl::nl_ack(&mut m, nl::RTM_DELROUTE, 0),
+                &[libc::ESRCH, libc::ENOENT],
+            ) {
                 result = Err(rc);
             }
         }
@@ -2118,8 +2113,10 @@ fn withdraw_held_addrs(held: &[[u8; 4]], table: Option<u32>, tag: &str) -> Resul
             .filter(|x| x.addr == a && x.len == 32 && x.proto == HELD_ADDR_PROTO)
         {
             let mut m = nl::msg_addr(x.index, a, 32);
-            let rc = nl::nl_request(&mut m, nl::RTM_DELADDR, 0);
-            if !gone(rc, &[libc::EADDRNOTAVAIL, libc::ENODEV]) {
+            if let Err(rc) = withdrawn(
+                nl::nl_ack(&mut m, nl::RTM_DELADDR, 0),
+                &[libc::EADDRNOTAVAIL, libc::ENODEV],
+            ) {
                 result = Err(rc);
             }
         }

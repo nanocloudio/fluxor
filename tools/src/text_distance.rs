@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn closest_match_picks_one_character_typo() {
-        let targets: Vec<String> = ["pico2w", "pico", "pi5", "linux"]
+        let targets: Vec<String> = ["pico2w", "pico", "pi5", crate::test_host::host()]
             .iter()
             .map(|s| s.to_string())
             .collect();
@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn closest_match_returns_none_when_no_candidate_within_threshold() {
-        let targets: Vec<String> = ["pico2w", "pi5", "linux"]
+        let targets: Vec<String> = ["pico2w", "pi5", crate::test_host::host()]
             .iter()
             .map(|s| s.to_string())
             .collect();

@@ -25,7 +25,7 @@ In attach mode the module takes these steps:
 4. It destroys the recipient key, whatever the outcome.
 
 A share set for another recipient or another volume fails the attach with
-`EACCES`. A device with no container is formatted with the share set's volume
+`DENIED`. A device with no container is formatted with the share set's volume
 id and epoch only when `format` is 1. A new attach is a new instance with a
 new recipient key; a share set is never reusable.
 
@@ -34,7 +34,7 @@ new recipient key; a share set is never reusable.
 | Tag | Name | Default | Meaning |
 | --- | --- | --- | --- |
 | 1 | `key` | — | Vault label of the volume master key (`KDF_KEY`), in this module's namespace; at most 64 bytes, and epoch N's `key#N` must fit too |
-| 2 | `format` | 0 | 1: lay a new container over a lower device with no superblock in either slot; a device whose superblocks do not verify holds a container, and the mount fails `ENODEV` |
+| 2 | `format` | 0 | 1: lay a new container over a lower device with no superblock in either slot; a device whose superblocks do not verify holds a container, and the mount fails `NO_DEVICE` |
 | 3 | `block_size` | 512 | Upper logical block size: a power of two from 512 to the unit size |
 | 4 | `unit_size` | 4096 | Authentication unit: a power of two from 512 to 4096, at least the lower block size |
 | 5 | `journal_units` | 64 | Write-ahead journal size in units: even, 2 to 128; a record takes two, a header and its ciphertext |
@@ -93,7 +93,7 @@ A share set that is refused leaves the volume steady and serving at its
 epoch, with the device untouched. A share set is refused when it is for
 another epoch, for another volume, or for a spent recipient. A fresh
 recipient is then announced for the next try. A share set that arrives with
-no rotation waiting for it is refused `EINVAL`.
+no rotation waiting for it is refused `INVALID`.
 
 Attached masters are never persisted, so a restart during a rotation needs
 both epochs' share sets again. The mount then works as follows:
@@ -109,8 +109,8 @@ both epochs' share sets again. The mount then works as follows:
 - It mounts once it holds every master it needs, and the rotation resumes
   where the superblock left it.
 
-A share set for a needed epoch that does not open fails the mount (`EACCES`,
-`EINVAL`), as at attach.
+A share set for a needed epoch that does not open fails the mount (`DENIED`,
+`INVALID`), as at attach.
 
 ## Crypto-erase
 
@@ -119,7 +119,7 @@ volume:
 1. Every master it has is destroyed: the current and previous epochs', and
    a prepared next one. A recipient awaiting a rotation's share set goes too.
 2. Both superblocks are zeroed and flushed.
-3. The device goes offline (`ENODEV`).
+3. The device goes offline (`NO_DEVICE`).
 
 The keys go first, so a crash part-way has already left nothing readable.
 On an attached volume the master was never persisted here; erasing its
@@ -140,14 +140,14 @@ little-endian, written whenever a field changes, and so once at ready:
 | 8 | 4 | Epoch |
 | 12 | 4 | Previous epoch |
 | 16 | 4 | Awaited epoch: the epoch a share set is awaited for, 0 for none (or a blank device, which takes the share set's) |
-| 20 | 4 | Errno: the mount's or erase's failure, or the last background step's result (a refused share set is `EACCES`) |
+| 20 | 4 | Answer: the mount's or erase's failure, or the last background step's result (a refused share set is `DENIED`) |
 | 24 | 16 | Volume id |
 
 What the states mean for a pipeline:
 - **Awaiting share set:** a recipient has been announced for the awaited
   epoch. A mount under a rotation awaits the superblock's epoch first, then
   the other epoch the rotation holds. A refused share set leaves it awaiting,
-  with the refusal in the errno.
+  with the refusal in the answer.
 - **Rotating:** a rotation is under way, in the state the record names.
 - **Ready** with rotation 0 at epoch N after a rotation: it is steady, and
   the old epoch's master is already destroyed. Epoch N-1's custody may
@@ -189,7 +189,7 @@ never reuses one.
   from a Loam volume. The fence is passed through, never strengthened.
 - **Crash recovery:** a crash leaves every unit old or new. A restart replays
   every journal record that opens and is newer than its unit's home.
-- **Reads:** a read that does not authenticate fails `EIO`. A discarded or
+- **Reads:** a read that does not authenticate fails `IO_FAILED`. A discarded or
   never-written unit reads zeros.
 - **Rollback:** on a raw lower device the generations share the data's
   rollback scope. They make crash recovery exact, and do not detect a
@@ -201,7 +201,7 @@ never reuses one.
 
 `crypt_block` keeps one lower request in flight. On a source with `F_ASYNC`
 it submits the request and reaps the completion in the same step or a later
-one; on any other source it issues `EXEC` and, while that answers `EAGAIN`,
+one; on any other source it issues `EXEC` and, while that answers `RETRY`,
 asks again after a step. Every operation, from the mount to a rotation
 phase, waits there and resumes where it left off. A mount over a slow
 source therefore commits one superblock generation, however long it waits.
@@ -213,7 +213,7 @@ Upper requests complete when their lower work does:
 | Call | Completes |
 | --- | --- |
 | `SUBMIT` | Queued; `REAP` returns the completion once its lower work is done. The buffer is lent until then: no `F_WRITE_COPIES` |
-| `EXEC` | Inside the call when its lower work completes inside the call, as over a source that answers inline. Otherwise `EAGAIN`: the request carries on in later steps, and the next `EXEC` of the same request (same bytes, same tag) completes it |
+| `EXEC` | Inside the call when its lower work completes inside the call, as over a source that answers inline. Otherwise `RETRY`: the request carries on in later steps, and the next `EXEC` of the same request (same bytes, same tag) completes it |
 
 The buffer of an `EXEC` is read and written only inside `EXEC` calls. An
 `EXEC` of a different request, or a `SUBMIT`, drops an `EXEC` whose caller

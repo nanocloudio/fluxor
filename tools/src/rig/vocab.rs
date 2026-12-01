@@ -66,7 +66,7 @@ impl Surface {
                 // RegisterImage); the machine is the next `power.on`.
                 "deploy.ec2_ami",
                 // A hosted bundle disk becomes an EBS snapshot that the
-                // instance mounts beside a stock Linux image.
+                // instance mounts beside a stock operating-system image.
                 "deploy.ec2_hosted",
                 // A UEFI disk image gets a per-run qcow2 overlay for QEMU.
                 "deploy.qemu_disk",

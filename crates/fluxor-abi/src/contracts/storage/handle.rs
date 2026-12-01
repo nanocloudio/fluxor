@@ -16,7 +16,7 @@
 // surface that issued it (namespace, object, stream). One revocable
 // identity primitive serves every storage provider — FAT32, a local
 // or distributed log-structured store, HTTP-as-FS, an S3 adapter —
-// without each growing its own FD shape.
+// without each growing its own handle shape.
 //
 // ## Lifecycle
 //
@@ -36,7 +36,7 @@
 //   - Revocation is provider-driven: a FAT32 unmount, a cluster
 //     reconfiguration, or an explicit `revoke` from the issuer
 //     flips `revoked` and frees the slot. Callers see the next op
-//     fail with `EACCES` (capability invalidated) or `ENODEV` (slot
+//     fail with `DENIED` (capability invalidated) or `NO_DEVICE` (slot
 //     freed).
 //
 // ## Surface kinds

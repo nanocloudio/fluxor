@@ -1,7 +1,7 @@
 version = "1.0.0"
 hardware_targets = ["wasm"]
 
-# Truthful AV capabilities, parallel to `linux_audio` / `i2s_pio`: a PCM
+# Truthful AV capabilities, parallel to the host audio provider / `i2s_pio`: a PCM
 # sample sink with a presentation clock. Lets the `audio` platform stack resolve a wasm variant and
 # lets cross-target graph-shape checks treat all PCM sinks alike.
 capabilities = ["audio.sample", "presentation.clock"]
@@ -19,7 +19,7 @@ capabilities = ["audio.sample", "presentation.clock"]
 
 [[ports]]
 # Named `audio` for cross-platform consistency — same port name as
-# `linux_audio.audio`, `i2s_pio.audio`, and `mixer.audio`. Any
+# the host audio provider's `audio`, `i2s_pio.audio`, and `mixer.audio`. Any
 # upstream `codec.audio` (or `mixer.mixed`) drops in unchanged.
 name = "audio"
 direction = "input"

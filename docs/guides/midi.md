@@ -26,7 +26,7 @@ with content type `MidiEvents`. The stack resolves:
 
 - `usb_midi_host` on pico2w and pi5.
 
-The browser and the Linux host have no MIDI binding: a graph naming
+The browser and the process host have no MIDI binding: a graph naming
 `platform.midi` there matches no variant and is refused.
 
 Every variant is a stub: no MIDI traffic flows. A stub registers so a

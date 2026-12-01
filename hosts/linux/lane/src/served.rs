@@ -17,10 +17,20 @@
 use fluxor_abi::contracts::key_custody;
 use fluxor_abi::registry::gate::{self, Bound, Dir};
 use fluxor_contracts::channel_table::Entry;
+use fluxor_contracts::host_lane::call::Span;
 
 use crate::control::{dir, LaneEntry};
 use crate::frame::{ANSWER_HDR, ANSWER_SPANS, CALL_HDR, CALL_SPANS};
 
+/// The lane's word for a registry gate rule's span direction.
+pub fn span_of(d: Dir) -> Span {
+    match d {
+        Dir::None => Span::None,
+        Dir::In => Span::In,
+        Dir::Out => Span::Out,
+        Dir::InOut => Span::InOut,
+    }
+}
 /// What the lane knows of a contract it carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServedContract {
@@ -33,7 +43,7 @@ pub struct ServedContract {
     /// contract with no spans.
     pub data_max: usize,
     /// Ops whose non-negative answer is a handle the caller now holds.
-    pub mints: [u32; 2],
+    pub mints: &'static [u32],
     /// The op that frees such a handle (handle = it, no arg).
     pub destroy: u32,
 }
@@ -47,19 +57,19 @@ impl ServedContract {
 
     /// Which way `op`'s `data` span moves, and the most it may hold on this
     /// lane. `None` for an op the contract does not have.
-    pub fn span(&self, op: u32) -> Option<(Dir, usize)> {
+    pub fn span(&self, op: u32) -> Option<(Span, usize)> {
         if (op >> 8) as u16 != self.id && self.id != loopback::CONTRACT {
             return None;
         }
         if self.id == loopback::CONTRACT {
-            return loopback::span(op).map(|d| (d, self.data_max));
+            return loopback::span(op).map(|d| (span_of(d), self.data_max));
         }
         let rule = gate::op_rule(op)?;
         let max = match rule.data_max {
             Bound::Any => self.data_max,
             Bound::Bytes(n) => n.min(self.data_max),
         };
-        Some((rule.data, max))
+        Some((span_of(rule.data), max))
     }
 
     /// The contract's call and answer entries.
@@ -115,8 +125,125 @@ pub mod stream_clock {
     pub const ARG_MAX: usize = 24;
 }
 
+/// The node's volumes as a host provider serves them: `host_mount`, `fs`
+/// over the volume roots, and `host_tree` under the tree root.
+pub mod volume {
+    /// `host_mount` call and answer records.
+    pub const MOUNT_CALL_CT: &[u8] = b"HostMountCall";
+    pub const MOUNT_ANSWER_CT: &[u8] = b"HostMountAnswer";
+    /// The most one `host_mount` request carries: a projection's files
+    /// whole (a ConfigMap or Secret is at most 1 MiB).
+    pub const MOUNT_DATA_MAX: usize = 4 << 20;
+    /// The longest `arg` a `host_mount` op takes (CAPS' word).
+    pub const MOUNT_ARG_MAX: usize = 4;
+    /// `fs` call and answer records.
+    pub const FS_CALL_CT: &[u8] = b"VolumeFsCall";
+    pub const FS_ANSWER_CT: &[u8] = b"VolumeFsAnswer";
+    /// The most one `fs` read, write or directory listing carries across
+    /// the lane; a larger span is refused (`INVALID`).
+    pub const FS_DATA_MAX: usize = 1 << 20;
+    /// The longest `arg` an `fs` op takes (`READLINK`'s answer room).
+    pub const FS_ARG_MAX: usize = 1024;
+    /// The `fs` ops whose answer is a handle.
+    pub const FS_MINTS: &[u32] = &[
+        fluxor_abi::registry::fs::OPEN,
+        fluxor_abi::registry::fs::OPEN_CREATE,
+        fluxor_abi::registry::fs::OPENDIR,
+    ];
+    /// `host_tree` call and answer records.
+    pub const TREE_CALL_CT: &[u8] = b"HostTreeCall";
+    pub const TREE_ANSWER_CT: &[u8] = b"HostTreeAnswer";
+    /// The most one `host_tree` span carries: a `WRITE`'s bytes (an
+    /// `ENTRY` record is at most `tree::entry::MAX`).
+    pub const TREE_DATA_MAX: usize = 1 << 20;
+    /// The longest `arg` a `host_tree` op takes (a tree's name).
+    pub const TREE_ARG_MAX: usize = 255;
+    /// The `host_tree` op whose answer is a handle.
+    pub const TREE_MINTS: &[u32] = &[fluxor_abi::registry::host_tree::BEGIN];
+}
+
+/// Workloads as host processes, as the workload provider serves them:
+/// `workload` (CREATE, its lifecycle, LOOKUP, CAPS, OPTIONS through the
+/// name `host`) and `host_process`'s `CAPS`.
+pub mod workload {
+    /// `workload` call and answer records.
+    pub const CALL_CT: &[u8] = b"WorkloadCall";
+    pub const ANSWER_CT: &[u8] = b"WorkloadAnswer";
+    /// The longest `arg` a `workload` op takes: CREATE's spec.
+    pub const ARG_MAX: usize = fluxor_abi::registry::gate::ARG_MAX;
+    /// The most one span carries: OPTIONS' directory. A host-process
+    /// CREATE carries its whole spec in `arg`, so a CREATE with a span is
+    /// refused (`TOO_BIG`).
+    pub const DATA_MAX: usize = 4096;
+    /// The `workload` ops whose answer is a handle.
+    pub const MINTS: &[u32] = &[
+        fluxor_abi::registry::workload::CREATE,
+        fluxor_abi::registry::workload::LOOKUP,
+    ];
+    /// `host_process` call and answer records.
+    pub const PROCESS_CALL_CT: &[u8] = b"HostProcessCall";
+    pub const PROCESS_ANSWER_CT: &[u8] = b"HostProcessAnswer";
+    /// The longest `arg` the `host_process` ops it serves take (CAPS').
+    pub const PROCESS_ARG_MAX: usize = 4;
+}
+
 /// The lane facts of contract `id`, if a lane can carry it.
 pub fn served(id: u16) -> Option<ServedContract> {
+    if id == fluxor_abi::registry::workload::ID {
+        return Some(ServedContract {
+            id,
+            call_ct: workload::CALL_CT,
+            answer_ct: workload::ANSWER_CT,
+            arg_max: workload::ARG_MAX,
+            data_max: workload::DATA_MAX,
+            mints: workload::MINTS,
+            destroy: fluxor_abi::registry::workload::DESTROY,
+        });
+    }
+    if id == fluxor_abi::registry::host_process::ID {
+        return Some(ServedContract {
+            id,
+            call_ct: workload::PROCESS_CALL_CT,
+            answer_ct: workload::PROCESS_ANSWER_CT,
+            arg_max: workload::PROCESS_ARG_MAX,
+            data_max: 0,
+            mints: &[],
+            destroy: u32::MAX,
+        });
+    }
+    if id == fluxor_abi::registry::host_mount::ID {
+        return Some(ServedContract {
+            id,
+            call_ct: volume::MOUNT_CALL_CT,
+            answer_ct: volume::MOUNT_ANSWER_CT,
+            arg_max: volume::MOUNT_ARG_MAX,
+            data_max: volume::MOUNT_DATA_MAX,
+            mints: &[],
+            destroy: u32::MAX,
+        });
+    }
+    if id == fluxor_abi::registry::host_tree::ID {
+        return Some(ServedContract {
+            id,
+            call_ct: volume::TREE_CALL_CT,
+            answer_ct: volume::TREE_ANSWER_CT,
+            arg_max: volume::TREE_ARG_MAX,
+            data_max: volume::TREE_DATA_MAX,
+            mints: volume::TREE_MINTS,
+            destroy: fluxor_abi::registry::host_tree::CLOSE,
+        });
+    }
+    if id == fluxor_abi::registry::fs::ID {
+        return Some(ServedContract {
+            id,
+            call_ct: volume::FS_CALL_CT,
+            answer_ct: volume::FS_ANSWER_CT,
+            arg_max: volume::FS_ARG_MAX,
+            data_max: volume::FS_DATA_MAX,
+            mints: volume::FS_MINTS,
+            destroy: fluxor_abi::registry::fs::CLOSE,
+        });
+    }
     if id == fluxor_abi::registry::stream_clock::ID {
         return Some(ServedContract {
             id,
@@ -124,7 +251,7 @@ pub fn served(id: u16) -> Option<ServedContract> {
             answer_ct: stream_clock::ANSWER_CT,
             arg_max: stream_clock::ARG_MAX,
             data_max: 0,
-            mints: [u32::MAX, u32::MAX],
+            mints: &[],
             destroy: u32::MAX,
         });
     }
@@ -135,7 +262,7 @@ pub fn served(id: u16) -> Option<ServedContract> {
             answer_ct: key_custody::ANSWER_CONTENT_TYPE,
             arg_max: key_custody::ARG_MAX,
             data_max: 0,
-            mints: [key_custody::GENERATE, key_custody::FIND],
+            mints: &[key_custody::GENERATE, key_custody::FIND],
             destroy: key_custody::DESTROY,
         });
     }
@@ -146,7 +273,7 @@ pub fn served(id: u16) -> Option<ServedContract> {
             answer_ct: net::ROUTE_ANSWER_CT,
             arg_max: net::ROUTE_ARG_MAX,
             data_max: net::DATA_MAX,
-            mints: [u32::MAX, u32::MAX],
+            mints: &[],
             destroy: u32::MAX,
         });
     }
@@ -157,7 +284,7 @@ pub fn served(id: u16) -> Option<ServedContract> {
             answer_ct: net::POLICY_ANSWER_CT,
             arg_max: net::POLICY_ARG_MAX,
             data_max: net::DATA_MAX,
-            mints: [u32::MAX, u32::MAX],
+            mints: &[],
             destroy: u32::MAX,
         });
     }
@@ -168,7 +295,7 @@ pub fn served(id: u16) -> Option<ServedContract> {
             answer_ct: b"LoopbackAnswer",
             arg_max: loopback::ARG_MAX,
             data_max: loopback::DATA_MAX,
-            mints: [loopback::MINT, loopback::MINT],
+            mints: &[loopback::MINT],
             destroy: loopback::DESTROY,
         });
     }
@@ -201,7 +328,7 @@ pub mod loopback {
     /// `[len:u32]`.
     pub const SUM: u32 = 0xFF00_0005;
     /// `data` out: `arg` = `[want:u32][seed:u8]`; fills `want` bytes
-    /// `seed, seed+1, …`. `rc` = `want`, or `ERANGE` with what fits sent and
+    /// `seed, seed+1, …`. `rc` = `want`, or `SHORT_BUFFER` with what fits sent and
     /// `want` as the span's answered length when the span is shorter.
     pub const FILL: u32 = 0xFF00_0006;
     /// `data` in and out: every byte xor `arg[0]`; `rc` = the span's length.

@@ -207,10 +207,10 @@ pub enum AddError {
 }
 
 impl AddError {
-    /// The negative errno the syscall surface answers, distinct wherever the
+    /// The negative answer the syscall surface answers, distinct wherever the
     /// meaning differs.
     pub fn code(self) -> i32 {
-        use crate::kernel::sys::errno;
+        use crate::kernel::sys::answer;
         match self {
             AddError::Malformed(_)
             | AddError::FlagRefused
@@ -218,9 +218,9 @@ impl AddError {
             | AddError::BadEndpoint
             | AddError::PlanMismatch
             | AddError::BufferGroupRefused
-            | AddError::UnboundEnv => errno::EINVAL,
+            | AddError::UnboundEnv => answer::INVALID,
             AddError::TooManyModules | AddError::TooManyEdges | AddError::PrePassOverflow => {
-                errno::E2BIG
+                answer::TOO_BIG
             }
             AddError::OwnerSlotsExhausted
             | AddError::NoFreeSlot
@@ -228,21 +228,21 @@ impl AddError {
             | AddError::BufferCapExceeded
             | AddError::GroupsExhausted
             | AddError::NoCapacity
-            | AddError::IsolationSlotsExhausted => errno::ENOSPC,
-            AddError::ChannelOpenFailed => errno::ENOMEM,
-            AddError::Instantiate => errno::ENOEXEC,
-            AddError::UnknownModule => errno::ENOENT,
-            AddError::HostProviderRefused => errno::EACCES,
-            AddError::InterruptDomain => errno::ENOTSUP,
-            AddError::WouldBlock => errno::EAGAIN,
-            AddError::LaneAttachFailed | AddError::WorkspaceBusy => errno::EBUSY,
-            AddError::OwnerExists => errno::EEXIST,
-            AddError::BudgetRefused => errno::ERANGE,
-            AddError::GateUnavailable => errno::ENOSYS,
+            | AddError::IsolationSlotsExhausted => answer::NO_SPACE,
+            AddError::ChannelOpenFailed => answer::NO_MEMORY,
+            AddError::Instantiate => answer::NOT_EXECUTABLE,
+            AddError::UnknownModule => answer::NOT_FOUND,
+            AddError::HostProviderRefused => answer::DENIED,
+            AddError::InterruptDomain => answer::WRONG_MODE,
+            AddError::WouldBlock => answer::RETRY,
+            AddError::LaneAttachFailed | AddError::WorkspaceBusy => answer::BUSY,
+            AddError::OwnerExists => answer::EXISTS,
+            AddError::BudgetRefused => answer::INVALID,
+            AddError::GateUnavailable => answer::UNKNOWN_OP,
             AddError::NodeParamRefused
             | AddError::AuthorityRefused
             | AddError::NodeModuleRefused
-            | AddError::GateRefused => errno::EACCES,
+            | AddError::GateRefused => answer::DENIED,
         }
     }
 
@@ -573,13 +573,16 @@ fn check_module(
     Ok((loaded.ok(), level))
 }
 
-/// A host-provider module is the node's alone (a workload never starts a
-/// host process with a provider's privilege), runs outside interrupt-mode
+/// A host-provider module enters with the node image alone: only the boot
+/// graph ([`admit_boot`]) has the node's authority over the system set, so
+/// every live add that carries one is refused (a workload never starts a
+/// host process with a provider's privilege, and the spawner's records are
+/// the image's, fixed for its session). It runs outside interrupt-mode
 /// domains, needs a host that realises providers, and carries a well-formed
 /// implementation record.
 fn check_host_provider(m: &ModuleRecord<'_>, system: bool) -> Result<(), AddError> {
     let why = if !system {
-        Some("a workload's graph carries no host provider")
+        Some("a live add carries no host provider; host providers enter with the node image")
     } else if crate::kernel::sys::hal::host_provider().is_none() {
         Some("this node's host runs no host providers")
     } else if super::domain_exec_mode(usize::from(m.domain)).is_interrupt() {
@@ -661,9 +664,9 @@ pub struct WorkloadModuleFacts {
 /// contract that reaches the kernel, conditional or not): the node vouches
 /// for that code as it does for its own modules, and it runs privileged,
 /// its memory charged to the owner. Any other provider is refused (`GateRefused`,
-/// `EACCES`): other modules' calls into it would run its code privileged.
+/// `DENIED`): other modules' calls into it would run its code privileged.
 /// A native module is kernel code and is refused too. A node with no
-/// backend admits no workload module (`GateUnavailable`, `ENOSYS`).
+/// backend admits no workload module (`GateUnavailable`, `UNKNOWN_OP`).
 pub fn workload_module_level(
     f: &WorkloadModuleFacts,
     gate: WorkloadGate,
@@ -1177,7 +1180,7 @@ fn append_edges(st: &StagedAdd, map: &[u8; 256]) -> Result<(), AddError> {
         let to = resolve(r.to);
         let tap_source = match r.from {
             Endpoint::Tap(_) => sched().ports[from].out_chans[usize::from(r.from_port)],
-            _ => -1,
+            _ => super::NO_CHANNEL,
         };
         let mut edge = Edge::new_indexed(
             from,
@@ -1230,9 +1233,6 @@ fn append_edges(st: &StagedAdd, map: &[u8; 256]) -> Result<(), AddError> {
                 }
             };
             sched().protection[slot] = level;
-            if level.is_gated() {
-                crate::kernel::sys::hal::protection_set_enabled(true);
-            }
         }
     }
     let unwind = |opened: bool| {
@@ -1669,7 +1669,7 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
             .map(|x| x.to);
         let owner = lane_owner(&st, r.from, reader);
         let rc = match (owner, crate::kernel::workload::lanes::resolve(target)) {
-            (None, _) => crate::kernel::sys::errno::EACCES,
+            (None, _) => crate::kernel::sys::answer::DENIED,
             (Some(owner), Some(slot)) => {
                 let s = sched();
                 s.edges[edge_base + i].to_module = slot;
@@ -1682,7 +1682,7 @@ pub fn finish(mut st: StagedAdd) -> Result<OwnerHandle, AddError> {
                     crate::kernel::workload::lanes::attach(owner, key, slot, commands, events)
                 }
             }
-            (Some(_), None) => crate::kernel::sys::errno::ENODEV,
+            (Some(_), None) => crate::kernel::sys::answer::NO_DEVICE,
         };
         if rc != 0 {
             crate::warn!(
@@ -1953,7 +1953,7 @@ pub unsafe fn apply(
 }
 
 /// [`apply`] for the module syscall: `creator` is the calling module, which
-/// a flagged add acts for. The negative errno on refusal.
+/// a flagged add acts for. The negative answer on refusal.
 ///
 /// # Safety
 /// As [`apply`].
@@ -1963,7 +1963,7 @@ pub unsafe fn apply_encoded_by(bytes: &[u8], creator: usize) -> Result<OwnerHand
 }
 
 /// [`apply`] with no creator and no placement: a resident workload in the
-/// config image, read in place. The negative errno on refusal.
+/// config image, read in place. The negative answer on refusal.
 ///
 /// # Safety
 /// As [`apply`].
@@ -1973,7 +1973,7 @@ pub unsafe fn apply_borrowed(bytes: &[u8]) -> Result<OwnerHandle, i32> {
 }
 
 /// [`admit`] with no creator and no placement, for an add its caller
-/// finishes over several calls. The negative errno on refusal.
+/// finishes over several calls. The negative answer on refusal.
 ///
 /// # Safety
 /// As [`admit`].

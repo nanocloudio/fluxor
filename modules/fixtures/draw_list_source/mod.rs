@@ -180,10 +180,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return abi::errno::ENOMEM;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);
@@ -197,11 +197,11 @@ pub unsafe extern "C" fn module_new(
     if s.draw < 0 || s.width == 0 || s.height == 0 {
         let m = b"[draw_list_source] refusing to construct: `draw` must be wired, width and height non-zero";
         dev_log(&*s.syscalls, 1, m.as_ptr(), m.len());
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     }
     match compose(&mut s.stream, s.width, s.height) {
         Some(len) => s.len = len,
-        None => return abi::errno::EINVAL,
+        None => return abi::answer::INVALID,
     }
     0
 }

@@ -23,14 +23,6 @@
 //! **Output:** single byte 0x01 (pressed) or 0x00 (released) on debounced transition
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -121,10 +113,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<ButtonState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut ButtonState);
@@ -161,7 +153,7 @@ pub unsafe extern "C" fn module_new(
         let mut gpio_arg = [s.pin, s.pull];
         let handle = (sys.provider_open)(GPIO_CONTRACT, GPIO_SET_INPUT, gpio_arg.as_mut_ptr(), 2);
         if handle < 0 {
-            return -4;
+            return handle;
         }
         s.gpio_handle = handle;
 
@@ -181,11 +173,11 @@ const GPIO_GET_LEVEL: u32 = abi::registry::gpio::GET_LEVEL;
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut ButtonState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let sys = &*s.syscalls;

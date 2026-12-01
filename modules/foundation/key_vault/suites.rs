@@ -371,16 +371,16 @@ fn suite_record(s: &State, cursor: u16) -> Option<kv::describe_suite::Record> {
 fn describe_suite(s: &State, arg: &mut [u8]) -> i32 {
     use kv::describe_suite as ds;
     let Some(cursor) = ds::parse_cursor(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     if arg.len() < ds::LEN {
-        return EINVAL;
+        return INVALID;
     }
     match suite_record(s, cursor) {
         Some(r) => {
             arg[..ds::LEN].copy_from_slice(&ds::encode(&r));
             ds::LEN as i32
         }
-        None => ENOENT,
+        None => NOT_FOUND,
     }
 }

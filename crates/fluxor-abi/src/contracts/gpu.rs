@@ -9,8 +9,8 @@
 // contract, and the answer is a framing fault rather than a fallback.
 //
 // Every Rust side links it from `fluxor_abi`, so the numbers cannot drift.
-// The JS backend cannot, so a harness test reads `host_shims.js` and checks
-// its literals against these constants.
+// The JS backend cannot, so its literals in `host_shims.js` are checked
+// against these constants.
 //
 // ## What this contract is not
 //
@@ -25,7 +25,7 @@
 // This file is the contract alone. The portable half of a provider —
 // admission, handles, fences, budgets, the pack, the pump and replay — is a
 // library, `fluxor_sdk::gpu`, which re-exports these numbers and which the
-// Linux and wasm GPU providers link.
+// process-host and wasm GPU providers link.
 //
 // ## Envelope
 //
@@ -91,6 +91,8 @@
 ///
 /// A framing check, not a version. A stream that does not start with these
 /// bytes is not this contract, and there is no other contract to fall back to.
+use crate::wire::le;
+
 pub const MAGIC: u16 = 0x47F9;
 /// Bytes before the payload.
 pub const HEADER_LEN: usize = 16;
@@ -804,7 +806,7 @@ const _: () = assert!(CAPS_TARGETS + CAPS_TARGET_SLOTS * 4 == CAPS_ARITH_TABLE);
 //
 // Named here (not in `gpu_pack.rs`) because a provider advertises the set it
 // accepts in its capability record, and the pack declares one of the same
-// numbers. WGSL is the portable browser/Linux source path; direct V3D accepts
+// numbers. WGSL is the portable browser and process-host source path; direct V3D accepts
 // only a precompiled kernel pack and never shader text.
 
 pub const TARGET_NONE: u32 = 0;
@@ -862,41 +864,6 @@ pub fn get_u8(p: &[u8], off: usize) -> Option<u8> {
     p.get(off).copied()
 }
 
-#[must_use]
-pub fn get_u16(p: &[u8], off: usize) -> Option<u16> {
-    let end = off.checked_add(2)?;
-    let s = p.get(off..end)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[must_use]
-pub fn get_u32(p: &[u8], off: usize) -> Option<u32> {
-    let end = off.checked_add(4)?;
-    let s = p.get(off..end)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[must_use]
-pub fn get_u64(p: &[u8], off: usize) -> Option<u64> {
-    let end = off.checked_add(8)?;
-    let s = p.get(off..end)?;
-    Some(u64::from_le_bytes([
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-    ]))
-}
-
-pub fn put_u16(p: &mut [u8], off: usize, v: u16) {
-    p[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-pub fn put_u32(p: &mut [u8], off: usize, v: u32) {
-    p[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-pub fn put_u64(p: &mut [u8], off: usize, v: u64) {
-    p[off..off + 8].copy_from_slice(&v.to_le_bytes());
-}
-
 /// Write a whole record (header + payload) into `out`, answering its length.
 /// `None` when `out` is too small or `payload` exceeds [`MAX_PAYLOAD`] — a
 /// caller that cannot fit a record must apply backpressure, never truncate.
@@ -924,8 +891,8 @@ pub const REJECT_PAYLOAD_LEN: usize = 8;
 #[must_use]
 pub fn encode_reject(out: &mut [u8], corr: u64, reason: u16, detail: u32) -> Option<usize> {
     let mut payload = [0u8; REJECT_PAYLOAD_LEN];
-    put_u16(&mut payload, 0, reason);
-    put_u32(&mut payload, 4, detail);
+    le::put_u16(&mut payload, 0, reason);
+    le::put_u32(&mut payload, 4, detail);
     encode_record(out, OUT_REJECTED, corr, &payload)
 }
 
@@ -1018,9 +985,9 @@ pub fn req_create_buffer(
     residency: u8,
 ) -> Option<usize> {
     let mut p = [0u8; 20];
-    put_u64(&mut p, 0, size);
-    put_u32(&mut p, 8, usage);
-    put_u32(&mut p, 12, rights);
+    le::put_u64(&mut p, 0, size);
+    le::put_u32(&mut p, 8, usage);
+    le::put_u32(&mut p, 12, rights);
     p[16] = residency;
     encode_record(out, OP_CREATE_BUFFER, corr, &p)
 }
@@ -1040,12 +1007,12 @@ pub struct TextureSpec {
 /// `[width u32][height u32][layers u32][format u32][usage u32][rights u32]`.
 pub fn req_create_texture(out: &mut [u8], corr: u64, spec: &TextureSpec) -> Option<usize> {
     let mut p = [0u8; 24];
-    put_u32(&mut p, 0, spec.width);
-    put_u32(&mut p, 4, spec.height);
-    put_u32(&mut p, 8, spec.layers);
-    put_u32(&mut p, 12, spec.format);
-    put_u32(&mut p, 16, spec.usage);
-    put_u32(&mut p, 20, spec.rights);
+    le::put_u32(&mut p, 0, spec.width);
+    le::put_u32(&mut p, 4, spec.height);
+    le::put_u32(&mut p, 8, spec.layers);
+    le::put_u32(&mut p, 12, spec.format);
+    le::put_u32(&mut p, 16, spec.usage);
+    le::put_u32(&mut p, 20, spec.rights);
     encode_record(out, OP_CREATE_TEXTURE, corr, &p)
 }
 
@@ -1058,9 +1025,9 @@ pub fn req_create_sampler(
     rights: u32,
 ) -> Option<usize> {
     let mut p = [0u8; 12];
-    put_u32(&mut p, 0, filter);
-    put_u32(&mut p, 4, address);
-    put_u32(&mut p, 8, rights);
+    le::put_u32(&mut p, 0, filter);
+    le::put_u32(&mut p, 4, address);
+    le::put_u32(&mut p, 8, rights);
     encode_record(out, OP_CREATE_SAMPLER, corr, &p)
 }
 
@@ -1076,11 +1043,11 @@ pub fn req_create_view(
     rights: u32,
 ) -> Option<usize> {
     let mut p = [0u8; 32];
-    put_u64(&mut p, 0, resource);
-    put_u64(&mut p, 8, offset);
-    put_u64(&mut p, 16, length);
-    put_u32(&mut p, 24, usage);
-    put_u32(&mut p, 28, rights);
+    le::put_u64(&mut p, 0, resource);
+    le::put_u64(&mut p, 8, offset);
+    le::put_u64(&mut p, 16, length);
+    le::put_u32(&mut p, 24, usage);
+    le::put_u32(&mut p, 28, rights);
     encode_record(out, OP_CREATE_VIEW, corr, &p)
 }
 
@@ -1088,14 +1055,14 @@ pub fn req_create_view(
 /// cancel. One encoder, because one shape.
 pub fn req_handle_op(out: &mut [u8], corr: u64, op: u16, handle: u64) -> Option<usize> {
     let mut p = [0u8; 8];
-    put_u64(&mut p, 0, handle);
+    le::put_u64(&mut p, 0, handle);
     encode_record(out, op, corr, &p)
 }
 
 /// `OP_SET_RESIDENCY` — `[handle u64][state u8]`.
 pub fn req_set_residency(out: &mut [u8], corr: u64, handle: u64, state: u8) -> Option<usize> {
     let mut p = [0u8; 12];
-    put_u64(&mut p, 0, handle);
+    le::put_u64(&mut p, 0, handle);
     p[8] = state;
     encode_record(out, OP_SET_RESIDENCY, corr, &p)
 }
@@ -1117,9 +1084,9 @@ pub fn req_load_program(
     out[..HEADER_LEN]
         .copy_from_slice(&Header::new(OP_LOAD_PROGRAM, (16 + bytes.len()) as u32, corr).encode());
     let p = &mut out[HEADER_LEN..n];
-    put_u64(p, 0, program);
-    put_u32(p, 8, chunk_offset);
-    put_u32(p, 12, total_len);
+    le::put_u64(p, 0, program);
+    le::put_u32(p, 8, chunk_offset);
+    le::put_u32(p, 12, total_len);
     p[16..].copy_from_slice(bytes);
     Some(n)
 }
@@ -1278,21 +1245,21 @@ impl RasterState {
         }
         let p = &mut out[..n];
         p.fill(0);
-        put_u32(p, 0, self.colour_format);
-        put_u32(p, 4, self.depth_format);
-        put_u32(p, 8, self.vertex_stride);
+        le::put_u32(p, 0, self.colour_format);
+        le::put_u32(p, 4, self.depth_format);
+        le::put_u32(p, 8, self.vertex_stride);
         p[12] = self.topology;
         p[13] = self.cull;
         p[14] = self.front_face;
         p[15] = self.blend;
         p[16] = self.depth_compare;
         p[17] = u8::from(self.depth_write);
-        put_u16(p, 18, self.attrs().len() as u16);
+        le::put_u16(p, 18, self.attrs().len() as u16);
         for (i, a) in self.attrs().iter().enumerate() {
             let at = RASTER_STATE_HEAD + i * RASTER_ATTR_LEN;
-            put_u16(p, at, a.location);
-            put_u16(p, at + 2, a.format);
-            put_u32(p, at + 4, a.offset);
+            le::put_u16(p, at, a.location);
+            le::put_u16(p, at + 2, a.format);
+            le::put_u32(p, at + 4, a.offset);
         }
         Some(n)
     }
@@ -1307,17 +1274,17 @@ impl RasterState {
         if p.len() < RASTER_STATE_HEAD {
             return Err(REASON_MALFORMED);
         }
-        let colour_format = get_u32(p, 0).ok_or(REASON_MALFORMED)?;
-        let depth_format = get_u32(p, 4).ok_or(REASON_MALFORMED)?;
-        let vertex_stride = get_u32(p, 8).ok_or(REASON_MALFORMED)?;
+        let colour_format = le::u32_at(p, 0).ok_or(REASON_MALFORMED)?;
+        let depth_format = le::u32_at(p, 4).ok_or(REASON_MALFORMED)?;
+        let vertex_stride = le::u32_at(p, 8).ok_or(REASON_MALFORMED)?;
         let topology = p[12];
         let cull = p[13];
         let front_face = p[14];
         let blend = p[15];
         let depth_compare = p[16];
         let depth_write = p[17];
-        let attr_count = get_u16(p, 18).ok_or(REASON_MALFORMED)?;
-        if get_u32(p, 20) != Some(0) {
+        let attr_count = le::u16_at(p, 18).ok_or(REASON_MALFORMED)?;
+        if le::u32_at(p, 20) != Some(0) {
             return Err(REASON_MALFORMED);
         }
         if format_texel_bytes(colour_format).is_none() || format_is_depth(colour_format) {
@@ -1371,9 +1338,9 @@ impl RasterState {
         };
         for i in 0..attr_count as usize {
             let at = RASTER_STATE_HEAD + i * RASTER_ATTR_LEN;
-            let location = get_u16(p, at).ok_or(REASON_MALFORMED)?;
-            let format = get_u16(p, at + 2).ok_or(REASON_MALFORMED)?;
-            let offset = get_u32(p, at + 4).ok_or(REASON_MALFORMED)?;
+            let location = le::u16_at(p, at).ok_or(REASON_MALFORMED)?;
+            let format = le::u16_at(p, at + 2).ok_or(REASON_MALFORMED)?;
+            let offset = le::u32_at(p, at + 4).ok_or(REASON_MALFORMED)?;
             let width = vattr_bytes(format).ok_or(REASON_UNSUPPORTED_FEATURE)?;
             // An attribute that runs past the stride reads the next vertex.
             // The device would not fault; it would draw the wrong thing.
@@ -1413,13 +1380,13 @@ pub fn req_create_pipeline(
         &Header::new(OP_CREATE_PIPELINE, (16 + state.len()) as u32, corr).encode(),
     );
     let p = &mut out[HEADER_LEN..n];
-    put_u64(p, 0, program);
+    le::put_u64(p, 0, program);
     p[8] = kind;
     // Padding is written, not left as whatever the caller's buffer held. The
     // same request must encode to the same bytes every time, or a record can
     // neither be compared nor attested.
     p[9..12].fill(0);
-    put_u32(p, 12, state.len() as u32);
+    le::put_u32(p, 12, state.len() as u32);
     p[16..].copy_from_slice(state);
     Some(n)
 }
@@ -1439,9 +1406,9 @@ pub fn req_upload(
     out[..HEADER_LEN]
         .copy_from_slice(&Header::new(OP_UPLOAD, (24 + bytes.len()) as u32, corr).encode());
     let p = &mut out[HEADER_LEN..n];
-    put_u64(p, 0, view);
-    put_u64(p, 8, offset);
-    put_u32(p, 16, bytes.len() as u32);
+    le::put_u64(p, 0, view);
+    le::put_u64(p, 8, offset);
+    le::put_u32(p, 16, bytes.len() as u32);
     // As above: the declared padding is part of the record, so it is written.
     p[20..24].fill(0);
     p[24..].copy_from_slice(bytes);
@@ -1457,9 +1424,9 @@ pub fn req_readback(
     byte_len: u32,
 ) -> Option<usize> {
     let mut p = [0u8; 24];
-    put_u64(&mut p, 0, view);
-    put_u64(&mut p, 8, offset);
-    put_u32(&mut p, 16, byte_len);
+    le::put_u64(&mut p, 0, view);
+    le::put_u64(&mut p, 8, offset);
+    le::put_u32(&mut p, 16, byte_len);
     encode_record(out, OP_READBACK, corr, &p)
 }
 
@@ -1485,10 +1452,10 @@ pub fn req_submit(
     // wire and read as meaning by the first reader that consults it.
     p[0] = queue;
     p[1] = waits.len() as u8;
-    put_u16(p, 2, 0);
-    put_u32(p, 4, items.len() as u32);
+    le::put_u16(p, 2, 0);
+    le::put_u32(p, 4, items.len() as u32);
     for (i, w) in waits.iter().enumerate() {
-        put_u64(p, 8 + i * 8, *w);
+        le::put_u64(p, 8 + i * 8, *w);
     }
     p[8 + waits.len() * 8..].copy_from_slice(items);
     Some(n)
@@ -1518,11 +1485,11 @@ pub fn req_export_surface(
     colour_space: u32,
 ) -> Option<usize> {
     let mut p = [0u8; 24];
-    put_u64(&mut p, 0, view);
-    put_u32(&mut p, 8, width);
-    put_u32(&mut p, 12, height);
-    put_u32(&mut p, 16, format);
-    put_u32(&mut p, 20, colour_space);
+    le::put_u64(&mut p, 0, view);
+    le::put_u32(&mut p, 8, width);
+    le::put_u32(&mut p, 12, height);
+    le::put_u32(&mut p, 16, format);
+    le::put_u32(&mut p, 20, colour_space);
     encode_record(out, OP_EXPORT_SURFACE, corr, &p)
 }
 
@@ -1537,9 +1504,9 @@ pub fn item_binding(out: &mut [u8], slot: u16, view: u64) -> Option<usize> {
     if out.len() < BIND_ENTRY_LEN {
         return None;
     }
-    put_u16(out, 0, slot);
-    put_u16(out, 2, 0);
-    put_u64(out, 4, view);
+    le::put_u16(out, 0, slot);
+    le::put_u16(out, 2, 0);
+    le::put_u64(out, 4, view);
     Some(BIND_ENTRY_LEN)
 }
 
@@ -1555,17 +1522,17 @@ pub fn item_dispatch(
         return None;
     }
     out[0] = ITEM_DISPATCH;
-    put_u64(out, 1, pipeline);
-    put_u16(out, 9, bindings.len() as u16);
-    put_u16(out, 11, 0);
+    le::put_u64(out, 1, pipeline);
+    le::put_u16(out, 9, bindings.len() as u16);
+    le::put_u16(out, 11, 0);
     let mut off = 13;
     for (slot, view) in bindings {
         item_binding(&mut out[off..], *slot, *view)?;
         off += BIND_ENTRY_LEN;
     }
-    put_u32(out, off, groups[0]);
-    put_u32(out, off + 4, groups[1]);
-    put_u32(out, off + 8, groups[2]);
+    le::put_u32(out, off, groups[0]);
+    le::put_u32(out, off + 4, groups[1]);
+    le::put_u32(out, off + 8, groups[2]);
     Some(n)
 }
 
@@ -1575,9 +1542,9 @@ pub fn item_copy(out: &mut [u8], src: u64, dst: u64, len: u64) -> Option<usize> 
         return None;
     }
     out[0] = ITEM_COPY;
-    put_u64(out, 1, src);
-    put_u64(out, 9, dst);
-    put_u64(out, 17, len);
+    le::put_u64(out, 1, src);
+    le::put_u64(out, 9, dst);
+    le::put_u64(out, 17, len);
     Some(25)
 }
 
@@ -1587,47 +1554,49 @@ pub fn item_begin_pass(out: &mut [u8], target: u64, flags: u32, clear: u32) -> O
         return None;
     }
     out[0] = ITEM_BEGIN_PASS;
-    put_u64(out, 1, target);
-    put_u32(out, 9, flags);
-    put_u32(out, 13, clear);
+    le::put_u64(out, 1, target);
+    le::put_u32(out, 9, flags);
+    le::put_u32(out, 13, clear);
     Some(17)
+}
+
+/// The geometry one draw reads: vertex and index views, the element range,
+/// and the instance count. `index` is `HANDLE_NONE` for a non-indexed draw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DrawGeometry {
+    pub vertex: u64,
+    pub index: u64,
+    pub first: u32,
+    pub count: u32,
+    pub instances: u32,
 }
 
 /// `[0x04][pipeline u64][bind_count u16][pad u16][bindings…]`
 /// `[vertex u64][index u64][first u32][count u32][instances u32]`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a draw call's parameters are the draw call; grouping them into a \
-              struct would add a type whose only job is to be destructured here"
-)]
 pub fn item_draw(
     out: &mut [u8],
     pipeline: u64,
     bindings: &[(u16, u64)],
-    vertex: u64,
-    index: u64,
-    first: u32,
-    count: u32,
-    instances: u32,
+    geometry: &DrawGeometry,
 ) -> Option<usize> {
     let n = 13 + bindings.len() * BIND_ENTRY_LEN + 28;
     if out.len() < n || bindings.len() > u16::MAX as usize {
         return None;
     }
     out[0] = ITEM_DRAW;
-    put_u64(out, 1, pipeline);
-    put_u16(out, 9, bindings.len() as u16);
-    put_u16(out, 11, 0);
+    le::put_u64(out, 1, pipeline);
+    le::put_u16(out, 9, bindings.len() as u16);
+    le::put_u16(out, 11, 0);
     let mut off = 13;
     for (slot, view) in bindings {
         item_binding(&mut out[off..], *slot, *view)?;
         off += BIND_ENTRY_LEN;
     }
-    put_u64(out, off, vertex);
-    put_u64(out, off + 8, index);
-    put_u32(out, off + 16, first);
-    put_u32(out, off + 20, count);
-    put_u32(out, off + 24, instances);
+    le::put_u64(out, off, geometry.vertex);
+    le::put_u64(out, off + 8, geometry.index);
+    le::put_u32(out, off + 16, geometry.first);
+    le::put_u32(out, off + 20, geometry.count);
+    le::put_u32(out, off + 24, geometry.instances);
     Some(n)
 }
 
@@ -1715,40 +1684,40 @@ pub fn decode_outcome(bytes: &[u8]) -> Result<Option<(Outcome<'_>, usize)>, u16>
     let out = match h.op {
         OUT_REJECTED => Outcome::Rejected {
             corr,
-            reason: get_u16(p, 0).ok_or(REASON_MALFORMED)?,
-            detail: get_u32(p, 4).ok_or(REASON_MALFORMED)?,
+            reason: le::u16_at(p, 0).ok_or(REASON_MALFORMED)?,
+            detail: le::u32_at(p, 4).ok_or(REASON_MALFORMED)?,
         },
         OUT_ACCEPTED => Outcome::Accepted {
             corr,
-            fence: get_u64(p, 0).ok_or(REASON_MALFORMED)?,
+            fence: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
         },
         OUT_HANDLE => Outcome::Handle {
             corr,
-            handle: get_u64(p, 0).ok_or(REASON_MALFORMED)?,
+            handle: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
         },
         OUT_COMPLETED => Outcome::Completed {
             corr,
-            fence: get_u64(p, 0).ok_or(REASON_MALFORMED)?,
-            flags: get_u32(p, 8).ok_or(REASON_MALFORMED)?,
-            gpu_nanos: get_u64(p, 16).ok_or(REASON_MALFORMED)?,
+            fence: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
+            flags: le::u32_at(p, 8).ok_or(REASON_MALFORMED)?,
+            gpu_nanos: le::u64_at(p, 16).ok_or(REASON_MALFORMED)?,
         },
         OUT_FAILED => Outcome::Failed {
             corr,
-            fence: get_u64(p, 0).ok_or(REASON_MALFORMED)?,
-            reason: get_u16(p, 8).ok_or(REASON_MALFORMED)?,
-            detail: get_u32(p, 12).ok_or(REASON_MALFORMED)?,
+            fence: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
+            reason: le::u16_at(p, 8).ok_or(REASON_MALFORMED)?,
+            detail: le::u32_at(p, 12).ok_or(REASON_MALFORMED)?,
         },
         OUT_CANCELLED => Outcome::Cancelled {
             corr,
-            fence: get_u64(p, 0).ok_or(REASON_MALFORMED)?,
+            fence: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
             disposition: get_u8(p, 8).ok_or(REASON_MALFORMED)?,
         },
         OUT_DEVICE_LOST => Outcome::DeviceLost {
             corr,
-            old_epoch: get_u32(p, 0).ok_or(REASON_MALFORMED)?,
-            new_epoch: get_u32(p, 4).ok_or(REASON_MALFORMED)?,
-            reason: get_u16(p, 8).ok_or(REASON_MALFORMED)?,
-            blast: get_u32(p, 12).ok_or(REASON_MALFORMED)?,
+            old_epoch: le::u32_at(p, 0).ok_or(REASON_MALFORMED)?,
+            new_epoch: le::u32_at(p, 4).ok_or(REASON_MALFORMED)?,
+            reason: le::u16_at(p, 8).ok_or(REASON_MALFORMED)?,
+            blast: le::u32_at(p, 12).ok_or(REASON_MALFORMED)?,
         },
         OUT_CAPS => {
             if p.len() < CAPS_LEN {
@@ -1766,12 +1735,12 @@ pub fn decode_outcome(bytes: &[u8]) -> Result<Option<(Outcome<'_>, usize)>, u16>
             }
         }
         OUT_RESULT => {
-            let len = get_u32(p, 16).ok_or(REASON_MALFORMED)? as usize;
+            let len = le::u32_at(p, 16).ok_or(REASON_MALFORMED)? as usize;
             let bytes = p.get(24..24 + len).ok_or(REASON_MALFORMED)?;
             Outcome::Result {
                 corr,
-                fence: get_u64(p, 0).ok_or(REASON_MALFORMED)?,
-                offset: get_u64(p, 8).ok_or(REASON_MALFORMED)?,
+                fence: le::u64_at(p, 0).ok_or(REASON_MALFORMED)?,
+                offset: le::u64_at(p, 8).ok_or(REASON_MALFORMED)?,
                 bytes,
             }
         }

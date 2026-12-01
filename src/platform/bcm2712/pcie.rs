@@ -9,11 +9,6 @@
 //! access and every rescan holds [`CFG_LOCK`]: two cores interleaving an
 //! index write with another's data access would reach the wrong register.
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 use crate::arch::atomic::{AtomicBool, Ordering};
 
 // ============================================================================
@@ -46,7 +41,7 @@ use crate::arch::atomic::{AtomicBool, Ordering};
 pub const BCM2712_PCIE2_RC_BASE: u64 = 0x10_0012_0000;
 
 /// BCM2712 PCIe2 outbound MMIO window, where the firmware leaves RP1's BAR
-/// for a bare-metal kernel. Linux's own PCIe2 window is at
+/// for a bare-metal kernel. The upstream driver's own PCIe2 window is at
 /// `0x1F_0000_0000`; this kernel uses the mapping live at entry.
 pub const BCM2712_PCIE2_MMIO_BASE: u64 = 0x1C_0000_0000;
 
@@ -54,32 +49,19 @@ pub const BCM2712_PCIE2_MMIO_BASE: u64 = 0x1C_0000_0000;
 /// tree's `pcie@1000110000`.
 pub const BCM2712_PCIE1_RC_BASE: u64 = 0x10_0011_0000;
 
-/// BCM2712 PCIe1 outbound MMIO window base. Linux's brcm-pcie driver on a
+/// BCM2712 PCIe1 outbound MMIO window base. The upstream `pcie-brcmstb` driver on a
 /// Pi 5 reports the windows of `pcie@1000110000` as
 ///   MEM 0x1b80000000..0x1bffffffff -> 0x0080000000   (mem0, 2 GB)
 ///   MEM 0x1800000000..0x1b7fffffff -> 0x0400000000   (mem1, prefetch)
 ///
 /// Effective range: `0x18_0000_0000..0x1B_FFFF_FFFF` (16 GB), mapped Device
 /// by the boot tables (`boot_mmu::DEVICE_APERTURE_GBS`). Not to be confused
-/// with `0x1F_0000_0000`, Linux's PCIe2 window.
+/// with `0x1F_0000_0000`, the upstream driver's PCIe2 window.
 pub const BCM2712_PCIE1_MMIO_BASE: u64 = 0x18_0000_0000;
 
 const MAX_SCAN_DEVS: usize = 32;
 const MAX_BARS: usize = 6;
 const MAX_BAR_MAPS: usize = 8;
-
-// ============================================================================
-// PCIe NIC type detection
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum PcieNicType {
-    Rp1Gem = 0,
-    IntelE810 = 1,
-    MellanoxCx5 = 2,
-    Unknown = 0xFF,
-}
 
 // ============================================================================
 // PcieDevice
@@ -95,7 +77,6 @@ pub struct PcieDevice {
     pub class: u32,
     pub bars: [u64; MAX_BARS],
     pub bar_sizes: [u64; MAX_BARS],
-    pub nic_type: PcieNicType,
 }
 
 impl PcieDevice {
@@ -109,18 +90,9 @@ impl PcieDevice {
             class: 0,
             bars: [0; MAX_BARS],
             bar_sizes: [0; MAX_BARS],
-            nic_type: PcieNicType::Unknown,
         }
     }
 
-    fn identify_nic(&mut self) {
-        self.nic_type = match (self.vendor_id, self.device_id) {
-            (0x1de4, 0x0001) => PcieNicType::Rp1Gem,
-            (0x8086, 0x1592) | (0x8086, 0x1593) => PcieNicType::IntelE810,
-            (0x15B3, 0x1017) | (0x15B3, 0x1019) => PcieNicType::MellanoxCx5,
-            _ => PcieNicType::Unknown,
-        };
-    }
     /// Bus/device/function as one word: the key a BAR map is kept by.
     fn bdf(&self) -> u16 {
         (u16::from(self.bus) << 8) | (u16::from(self.dev) << 3) | u16::from(self.func)
@@ -188,7 +160,7 @@ fn lock_cfg() -> CfgGuard {
 //
 // BCM2712's PCIe root complex does NOT expose a flat ECAM. Config cycles for
 // bus > 0 go through an INDEX/DATA pair in the RC register space (offsets
-// 0x9000 / 0x8000, per Linux `drivers/pci/controller/pcie-brcmstb.c`).
+// 0x9000 / 0x8000, per the upstream `drivers/pci/controller/pcie-brcmstb.c`).
 //
 // Bus 0 config (the RC root bridge itself) is accessible directly at the RC
 // base. For bus 1+, write `(bus << 20) | (devfn << 12)` to EXT_CFG_INDEX,
@@ -204,7 +176,7 @@ fn lock_cfg() -> CfgGuard {
 // ----------------------------------------------------------------------------
 // The PCIe1 RC registers decode only after the SATA/PCIe RESCAL block has been
 // calibrated AND the bridge SW reset line (brcm,brcmstb-reset id=43) is
-// deasserted. Linux's `brcm_pcie_probe` does both before the first RC read.
+// deasserted. The upstream `brcm_pcie_probe` does both before the first RC read.
 // Without this sequence on Pi 5 bare-metal, reads to 0x10_0011_0000 + offset
 // trigger a bus error → CPU exception → reboot loop.
 //
@@ -217,7 +189,6 @@ fn lock_cfg() -> CfgGuard {
 // at +0x18+0x00, SW_INIT_CLEAR at +0x18+0x04, STATUS at +0x18+0x08.
 
 const RESCAL_BASE: u64 = 0x10_0011_9500;
-const RESCAL_START: u64 = 0x00;
 const RESCAL_STATUS: u64 = 0x08;
 
 const BCM_RESET_BASE: u64 = 0x10_0150_4318;
@@ -228,17 +199,10 @@ mod brcm {
     pub const EXT_CFG_DATA: u64 = 0x8000;
     pub const EXT_CFG_INDEX: u64 = 0x9000;
 
-    /// `PCIE_MISC_MISC_CTRL` — controller-wide behaviour bits. Linux's
+    /// `PCIE_MISC_MISC_CTRL` — controller-wide behaviour bits. The upstream driver's
     /// `brcm_pcie_setup` writes this early in probe; without SCB_ACCESS_EN
     /// the controller rejects configuration cycles from the CPU.
     pub const MISC_CTRL: u64 = 0x4008;
-    pub const CTRL_SCB_ACCESS_EN: u32 = 1 << 12;
-    pub const CTRL_CFG_READ_UR: u32 = 1 << 13;
-    pub const CTRL_RCB_MPS_MODE: u32 = 1 << 10;
-    pub const CTRL_RCB_64B_MODE: u32 = 1 << 7;
-    /// MAX_BURST_SIZE field [21:20]: 0=128B, 1=256B, 2=512B.
-    pub const CTRL_MAX_BURST_512: u32 = 0x2 << 20;
-    pub const CTRL_MAX_BURST_MASK: u32 = 0x3 << 20;
 
     pub const MEM_WIN0_LO: u64 = 0x400c;
     pub const MEM_WIN0_HI: u64 = 0x4010;
@@ -246,22 +210,16 @@ mod brcm {
     pub const MEM_WIN0_BASE_HI: u64 = 0x4080;
     pub const MEM_WIN0_LIMIT_HI: u64 = 0x4084;
 
-    /// RC link-up status register. Bit 4 = PHYLINKUP, bit 5 = DL_ACTIVE.
-    /// Both must be set for the link to be usable.
-    pub const MISC_PCIE_STATUS: u64 = 0x4068;
-    pub const STATUS_PHYLINKUP: u32 = 1 << 4;
-    pub const STATUS_DL_ACTIVE: u32 = 1 << 5;
-
     /// Control register. Bit 2 = PCIE_PERSTB (active-high: 1 = PERST#
     /// deasserted / card out of reset). VPU on Pi 5 leaves this clear
-    /// for non-Linux kernel handoff — matching brcm_pcie_perst_set_2712,
+    /// for a handoff to any other kernel — matching brcm_pcie_perst_set_2712,
     /// we set it to release the downstream device.
     pub const MISC_PCIE_CTRL: u64 = 0x4064;
     pub const CTRL_PERSTB: u32 = 1 << 2;
 
     /// PCIe1 outbound window: CPU 0x1B_8000_0000..0x1B_FFFF_FFFF (2 GB)
     /// maps to PCI bus addresses 0x8000_0000..0xFFFF_FFFF. Matches what
-    /// Linux's brcm-pcie driver programs when `dtparam=pciex1` is active.
+    /// the upstream `pcie-brcmstb` driver programs when `dtparam=pciex1` is active.
     pub const PCIE1_OUTBOUND_CPU_BASE: u64 = 0x1B_8000_0000;
     pub const PCIE1_OUTBOUND_CPU_LIMIT: u64 = 0x1B_FFFF_FFFF;
     pub const PCIE1_OUTBOUND_PCI_BASE: u64 = 0x0000_0000_8000_0000;
@@ -300,7 +258,7 @@ mod brcm {
     pub const MDIO_DATA_DONE: u32 = 1 << 31;
     pub const MDIO_SET_ADDR_OFFSET: u8 = 0x1f;
 
-    // --- brcmstb MSI controller (Linux pcie-brcmstb.c v6.12) ---
+    // --- brcmstb MSI controller (upstream pcie-brcmstb.c v6.12) ---
     //
     // RC-internal registers. A PCIe endpoint write posted to
     // `MSI_TARGET_ADDR` is intercepted by the RC MSI mux, decoded via
@@ -328,7 +286,6 @@ mod brcm {
     pub const MSI_INT_MASK_SET: u64 = 0x10;
     pub const MSI_INT_MASK_CLR: u64 = 0x14;
 
-    pub const MSI_VECTOR_COUNT: u32 = 32;
     pub const MSI_MASK_ALL: u32 = 0xFFFF_FFFF;
 
     /// PCIe HW revision register; refuse MSI bring-up below rev 3.3.
@@ -337,14 +294,13 @@ mod brcm {
     pub const HW_REV_33: u32 = (3 << 8) | 3;
 }
 
-/// The PCIe1 root complex's register values after Linux's
+/// The PCIe1 root complex's register values after the upstream
 /// `brcm_pcie_probe` on a Pi 5, read back from the running controller.
-/// Bring-up writes them verbatim so the controller ends in the state Linux
+/// Bring-up writes them verbatim so the controller ends in the state that driver
 /// leaves it in.
 mod post_probe {
     pub const MISC_CTRL: u32 = 0x00263480;
     pub const RC_CFG_RETRY: u32 = 0x0ABA0000;
-    pub const PL_PHY_CTL_15: u32 = 0x4DBC0012;
     pub const AXI_INTF_CTRL: u32 = 0x0000004F;
     pub const AXI_READ_ERR_DATA: u32 = 0xFFFFFFFF;
     pub const UBUS_CTRL: u32 = 0x00082000;
@@ -480,7 +436,7 @@ unsafe fn pcie1_probe_bar0(rc: u64, bus: u8, dev: u8) -> (bool, bool, u64) {
 /// enable MEM + BusMaster.
 ///
 /// Assignment strategy: cursor starts at
-/// `PCIE1_OUTBOUND_PCI_BASE + 0x20000` (the slack Linux leaves between
+/// `PCIE1_OUTBOUND_PCI_BASE + 0x20000` (the slack the upstream driver leaves between
 /// the RC and downstream BARs), advancing by each BAR's size rounded
 /// up to its natural alignment. Capped at
 /// `PCIE1_OUTBOUND_PCI_LIMIT`; devices past that are logged but not
@@ -489,7 +445,7 @@ unsafe fn pcie1_enumerate_bus1() {
     let rc = BCM2712_PCIE1_RC_BASE;
 
     // Outbound window is 2 GB wide on Pi 5 (CPU_LIMIT - CPU_BASE + 1).
-    // Reserve a small slack at the start to match Linux's layout and
+    // Reserve a small slack at the start to match the upstream driver's layout and
     // so the RC's own internal region isn't overlapped.
     let window_size = brcm::PCIE1_OUTBOUND_CPU_LIMIT - brcm::PCIE1_OUTBOUND_CPU_BASE + 1;
     let mut cursor = brcm::PCIE1_OUTBOUND_PCI_BASE + 0x20000;
@@ -530,7 +486,6 @@ unsafe fn pcie1_enumerate_bus1() {
                 "[pcie1] bus1 dev{dev_num} vid={vendor_id:04x} did={device_id:04x} (bridge, htype={header_type})"
             );
             cfg_w32(rc, 1, dev_num, 0, 0x04, cmd_before | 0x0006);
-            pdev.identify_nic();
             record_device(pdev);
             dev_num += 1;
             continue;
@@ -573,7 +528,6 @@ unsafe fn pcie1_enumerate_bus1() {
             pdev.bar_sizes[0]
         );
 
-        pdev.identify_nic();
         record_device(pdev);
 
         dev_num += 1;
@@ -608,7 +562,7 @@ unsafe fn pcie1_program_bus_numbers() {
     rc_w32(rc, 0x18, new);
 
     // Forward memory cycles for PCI 0x80000000..0x800FFFFF (1 MB), which
-    // covers our NVMe device's BAR0 at 0x80020000. Matches Linux
+    // covers our NVMe device's BAR0 at 0x80020000. Matches the upstream driver
     // post-probe (0x80008000). Without this the bridge rejects all
     // downstream MEM cycles and CPU reads return 0xFFFFFFFF.
     rc_w32(rc, 0x20, 0x8000_8000);
@@ -618,35 +572,6 @@ unsafe fn pcie1_program_bus_numbers() {
     // forwarding stays disabled.
     let rc_cmd = rc_r32(rc, 0x04);
     rc_w32(rc, 0x04, rc_cmd | 0x0006);
-}
-
-/// Wait up to `max_ms` (polled against the ARM generic timer via the
-/// cycle counter) for both PHYLINKUP and DL_ACTIVE to come up. VPU on
-/// Pi 5 with `dtparam=pciex1` does *partial* link bring-up; Linux's
-/// `brcm_pcie_start_link` waits ~100 ms for the link-up bits before
-/// walking the bus. We do the same.
-///
-/// Returns the last observed status register value.
-/// Busy-wait for the PCIe1 link to train. Uses the ARM generic timer
-/// `CNTPCT_EL0` counter instead of `now_millis()` because this runs
-/// before IRQs are enabled (the HAL `now_millis` is IRQ-driven).
-unsafe fn pcie1_wait_link_up(max_ms: u64) -> u32 {
-    let rc = BCM2712_PCIE1_RC_BASE;
-    let want = brcm::STATUS_PHYLINKUP | brcm::STATUS_DL_ACTIVE;
-
-    let freq = timer_freq_hz();
-    let start = read_cntpct();
-    let budget = (max_ms * freq) / 1000;
-
-    loop {
-        let status = rc_r32(rc, brcm::MISC_PCIE_STATUS);
-        if status & want == want {
-            return status;
-        }
-        if read_cntpct().wrapping_sub(start) > budget {
-            return status;
-        }
-    }
 }
 
 /// Busy-wait for `us` microseconds via the generic timer counter.
@@ -776,7 +701,7 @@ pub fn enumerate() -> usize {
         }
 
         // MISC_CTRL first (enables SCB_ACCESS_EN required by
-        // the UBUS path we program later). Linux does this right after
+        // the UBUS path we program later). The upstream driver does this right after
         // bridge reset + rescal.
         let rc = BCM2712_PCIE1_RC_BASE;
         rc_w32(rc, brcm::MISC_CTRL, post_probe::MISC_CTRL);
@@ -786,7 +711,7 @@ pub fn enumerate() -> usize {
         // early link-up) can stall the UBUS indefinitely.
         rc_w32(rc, brcm::RC_CFG_RETRY_TIMEOUT, post_probe::RC_CFG_RETRY);
 
-        // Inbound setup — match Linux brcm_pcie_setup ordering for
+        // Inbound setup — match the upstream brcm_pcie_setup ordering for
         // BCM2712, writing after MISC_CTRL and before MDIO / PERST#.
         // Values as `post_probe`.
         //
@@ -802,7 +727,7 @@ pub fn enumerate() -> usize {
         rc_w32(rc, brcm::AXI_READ_ERR_DATA, post_probe::AXI_READ_ERR_DATA);
 
         // RC BAR1/2 config (PCI-side: pci_offset + size encoding).
-        // Match Linux post-probe — the actual DMA target is set by
+        // Match the upstream driver's post-probe — the actual DMA target is set by
         // the UBUS REMAP registers below, not these.
         rc_w32(rc, brcm::RC_BAR1_CONFIG_LO, post_probe::RC_BAR1_LO);
         rc_w32(rc, brcm::RC_BAR1_CONFIG_HI, post_probe::RC_BAR1_HI);
@@ -822,8 +747,8 @@ pub fn enumerate() -> usize {
         rc_w32(rc, brcm::UBUS_BAR1_REMAP_LO, brcm::UBUS_REMAP_ACCESS_EN);
         rc_w32(rc, brcm::UBUS_BAR1_REMAP_HI, 0);
 
-        // BAR2 REMAP: keep Linux post-probe values as-is (not on our
-        // DMA path; BAR2 is a 4 KB placeholder in Linux's config).
+        // BAR2 REMAP: keep the upstream post-probe values as-is (not on our
+        // DMA path; BAR2 is a 4 KB placeholder in the upstream driver's config).
         rc_w32(rc, brcm::UBUS_BAR2_REMAP_LO, post_probe::UBUS_BAR2_REMAP_LO);
         rc_w32(rc, brcm::UBUS_BAR2_REMAP_HI, post_probe::UBUS_BAR2_REMAP_HI);
 
@@ -882,22 +807,6 @@ pub fn enumerate() -> usize {
     }
 }
 
-// ============================================================================
-// Device lookup
-// ============================================================================
-
-pub fn find_by_nic_type(nic_type: PcieNicType) -> Option<usize> {
-    // SAFETY: DEVICES + DEVICE_COUNT are set once at boot by `enumerate`;
-    // read-only access from kernel-side helpers afterwards.
-    unsafe {
-        let devices_p = &raw const DEVICES;
-        (*devices_p)
-            .iter()
-            .take(DEVICE_COUNT)
-            .position(|d| d.nic_type == nic_type)
-    }
-}
-
 pub fn get_device(idx: usize) -> Option<&'static PcieDevice> {
     // SAFETY: bounds-checked against DEVICE_COUNT below; DEVICES is
     // set once at boot.
@@ -938,7 +847,7 @@ pub fn device_cfg_read32(dev_idx: usize, offset: u16) -> u32 {
 }
 
 /// Write a 32-bit value into a discovered device's PCI configuration
-/// space. Returns 0 on success or `-EINVAL` for an out-of-range
+/// space. Returns 0 on success or `-INVALID` for an out-of-range
 /// `dev_idx`.
 pub fn device_cfg_write32(dev_idx: usize, offset: u16, val: u32) -> i32 {
     let _cfg = lock_cfg();
@@ -948,7 +857,7 @@ pub fn device_cfg_write32(dev_idx: usize, offset: u16, val: u32) -> i32 {
     unsafe {
         let count = *core::ptr::addr_of!(DEVICE_COUNT);
         if dev_idx >= count {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         let dev = &DEVICES[dev_idx];
         let rc = BCM2712_PCIE1_RC_BASE;
@@ -960,10 +869,10 @@ pub fn device_cfg_write32(dev_idx: usize, offset: u16, val: u32) -> i32 {
 /// Syscall handler for `PCIE_CFG_READ32`. Arg layout:
 ///   in:  `[dev_idx: u8][_pad: u8][offset: u16 LE]` (4 bytes)
 ///   out: `[value: u32 LE]` at offset 4 (`arg` holds >= 8 B).
-/// Returns 0 on success, -22 on malformed arg.
+/// Returns 0 on success, `INVALID` on malformed arg.
 pub fn syscall_cfg_read32(arg: &mut [u8]) -> i32 {
     if arg.len() < 8 {
-        return -22;
+        return crate::kernel::sys::answer::INVALID;
     }
     let dev_idx = arg[0] as usize;
     let offset = u16::from_le_bytes([arg[2], arg[3]]);
@@ -974,11 +883,11 @@ pub fn syscall_cfg_read32(arg: &mut [u8]) -> i32 {
 
 /// Syscall handler for `PCIE_CFG_WRITE32`. Arg layout:
 ///   in:  `[dev_idx: u8][_pad: u8][offset: u16 LE][value: u32 LE]` (8 bytes).
-/// Returns 0 on success, -22 on malformed arg. Writing config space can
+/// Returns 0 on success, `INVALID` on malformed arg. Writing config space can
 /// affect device state and BAR placement; the caller holds the grant.
 pub fn syscall_cfg_write32(arg: &mut [u8]) -> i32 {
     if arg.len() < 8 {
-        return -22;
+        return crate::kernel::sys::answer::INVALID;
     }
     let dev_idx = arg[0] as usize;
     let offset = u16::from_le_bytes([arg[2], arg[3]]);
@@ -1035,7 +944,7 @@ pub fn bar_map(dev_idx: usize, bar_idx: usize) -> Option<(u64, u64)> {
     }
 }
 
-/// Release the mapping of BAR `bar_idx` of device `dev_idx`; `EINVAL` when
+/// Release the mapping of BAR `bar_idx` of device `dev_idx`; `INVALID` when
 /// it is not mapped.
 pub fn bar_unmap(dev_idx: usize, bar_idx: usize) -> i32 {
     let _cfg = lock_cfg();
@@ -1043,7 +952,7 @@ pub fn bar_unmap(dev_idx: usize, bar_idx: usize) -> i32 {
     // and in `bar_map`, all under CFG_LOCK.
     unsafe {
         if dev_idx >= *core::ptr::addr_of!(DEVICE_COUNT) {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         let bdf = DEVICES[dev_idx].bdf();
         let bar_maps_p = &raw mut BAR_MAPS;
@@ -1055,20 +964,20 @@ pub fn bar_unmap(dev_idx: usize, bar_idx: usize) -> i32 {
                 m.active = false;
                 0
             }
-            None => crate::kernel::sys::errno::EINVAL,
+            None => crate::kernel::sys::answer::INVALID,
         }
     }
 }
 
 /// Write a BAR map's address answer `[addr u64][len u32]` at the head of
-/// `arg`. `ENOMEM` for no mapping, `ERANGE` for a BAR whose size the answer
-/// cannot state.
+/// `arg`. `NO_MEMORY` for no mapping, `OVERFLOW` for a BAR whose size the answer's
+/// `len` field cannot state.
 fn answer_bar(arg: &mut [u8], mapped: Option<(u64, u64)>) -> i32 {
     let Some((addr, size)) = mapped else {
-        return crate::kernel::sys::errno::ENOMEM;
+        return crate::kernel::sys::answer::NO_MEMORY;
     };
     let Ok(len) = u32::try_from(size) else {
-        return crate::kernel::sys::errno::ERANGE;
+        return crate::kernel::sys::answer::OVERFLOW;
     };
     arg[0..8].copy_from_slice(&addr.to_le_bytes());
     arg[8..12].copy_from_slice(&len.to_le_bytes());
@@ -1082,7 +991,7 @@ fn answer_bar(arg: &mut [u8], mapped: Option<(u64, u64)>) -> i32 {
 /// `NIC_BAR_MAP`: in `[dev_idx u8][bar_idx u8]`, out `[addr u64][len u32]`.
 pub fn syscall_bar_map(arg: &mut [u8]) -> i32 {
     if arg.len() < 12 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let (dev_idx, bar_idx) = (usize::from(arg[0]), usize::from(arg[1]));
     answer_bar(arg, bar_map(dev_idx, bar_idx))
@@ -1092,7 +1001,7 @@ pub fn syscall_bar_map(arg: &mut [u8]) -> i32 {
 pub fn syscall_bar_unmap(arg: &[u8]) -> i32 {
     match *arg {
         [dev_idx, bar_idx, ..] => bar_unmap(usize::from(dev_idx), usize::from(bar_idx)),
-        _ => crate::kernel::sys::errno::EINVAL,
+        _ => crate::kernel::sys::answer::INVALID,
     }
 }
 
@@ -1108,7 +1017,7 @@ pub fn syscall_bar_unmap(arg: &[u8]) -> i32 {
 //   "@class=<name>"         PCI class match (must resolve uniquely)
 //
 // Only PCIe1 is enumerated by the bare-metal kernel; selectors that
-// resolve to PCIe2 return ENODEV. Per-handle bookkeeping (root
+// resolve to PCIe2 return NO_DEVICE. Per-handle bookkeeping (root
 // complex, alias string for INFO) lives in `BOUND_DEVICES`, indexed
 // alongside `DEVICES`.
 
@@ -1142,7 +1051,7 @@ static mut BOUND_DEVICES: [BoundDevice; MAX_SCAN_DEVS] =
 static mut ALIAS_ABSENCE_REPORTED: bool = false;
 
 /// Parse a selector and return the bound device handle, or a negative
-/// errno. Invoked by the kernel dispatcher on `PCIE_DEVICE::BIND`.
+/// answer. Invoked by the kernel dispatcher on `PCIE_DEVICE::BIND`.
 ///
 /// # Safety
 /// `sel` must be a valid byte slice readable for the duration of the call.
@@ -1151,10 +1060,10 @@ static mut ALIAS_ABSENCE_REPORTED: bool = false;
 pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
     let s = match core::str::from_utf8(sel) {
         Ok(s) => s.trim_end_matches('\0').trim(),
-        Err(_) => return crate::kernel::sys::errno::EINVAL,
+        Err(_) => return crate::kernel::sys::answer::INVALID,
     };
     if s.is_empty() {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     // The table a rescan rebuilds.
     let _cfg = lock_cfg();
@@ -1165,7 +1074,7 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
             Some(c) => c,
             None => {
                 crate::warn!("[pcie_device] unknown class selector '{rest}'");
-                return crate::kernel::sys::errno::EINVAL;
+                return crate::kernel::sys::answer::INVALID;
             }
         };
         let count = *core::ptr::addr_of!(DEVICE_COUNT);
@@ -1177,7 +1086,7 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
                     crate::warn!(
                         "[pcie_device] class selector '@class={rest}' matches multiple devices"
                     );
-                    return crate::kernel::sys::errno::EBUSY;
+                    return crate::kernel::sys::answer::BUSY;
                 }
                 hit = Some(i);
             }
@@ -1188,7 +1097,7 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
                 crate::platform::bcm2712::pcie_aliases::PcieRoot::Pcie1,
                 "",
             ),
-            None => crate::kernel::sys::errno::ENODEV,
+            None => crate::kernel::sys::answer::NO_DEVICE,
         };
     }
 
@@ -1197,7 +1106,7 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
         Some(a) => a,
         None => {
             crate::warn!("[pcie_device] unknown alias '{s}'");
-            return crate::kernel::sys::errno::ENODEV;
+            return crate::kernel::sys::answer::NO_DEVICE;
         }
     };
     match alias.root {
@@ -1223,12 +1132,12 @@ pub unsafe fn bind_selector(sel: &[u8]) -> i32 {
                     alias.func,
                 );
             }
-            crate::kernel::sys::errno::ENODEV
+            crate::kernel::sys::answer::NO_DEVICE
         }
         crate::platform::bcm2712::pcie_aliases::PcieRoot::Pcie2 => {
             // PCIe2 (RP1) is not brought up by the bare-metal kernel.
             crate::warn!("[pcie_device] alias '{s}' resolves to PCIe2; not supported");
-            crate::kernel::sys::errno::ENODEV
+            crate::kernel::sys::answer::NO_DEVICE
         }
     }
 }
@@ -1239,7 +1148,7 @@ unsafe fn finalize_bind(
     alias: &str,
 ) -> i32 {
     if dev_idx >= MAX_SCAN_DEVS {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let slot = &mut *core::ptr::addr_of_mut!(BOUND_DEVICES[dev_idx]);
     slot.active = true;
@@ -1286,7 +1195,7 @@ pub unsafe fn syscall_device_close(handle: i32) -> i32 {
     }
     let idx = match decode_handle(handle) {
         Some(i) => i,
-        None => return crate::kernel::sys::errno::EINVAL,
+        None => return crate::kernel::sys::answer::INVALID,
     };
     let slot = &mut *core::ptr::addr_of_mut!(BOUND_DEVICES[idx]);
     slot.active = false;
@@ -1298,11 +1207,11 @@ pub unsafe fn syscall_device_close(handle: i32) -> i32 {
 /// writes value:u32 LE to arg[4..8]. `arg` holds >= 8 bytes.
 pub fn syscall_device_cfg_read32(handle: i32, arg: &mut [u8]) -> i32 {
     if arg.len() < 8 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let idx = match decode_handle(handle) {
         Some(i) => i,
-        None => return crate::kernel::sys::errno::EINVAL,
+        None => return crate::kernel::sys::answer::INVALID,
     };
     let offset = u16::from_le_bytes([arg[0], arg[1]]);
     let val = device_cfg_read32(idx, offset);
@@ -1315,11 +1224,11 @@ pub fn syscall_device_cfg_read32(handle: i32, arg: &mut [u8]) -> i32 {
 /// the handle's holder has the contract's grant.
 pub fn syscall_device_cfg_write32(handle: i32, arg: &[u8]) -> i32 {
     if arg.len() < 8 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let idx = match decode_handle(handle) {
         Some(i) => i,
-        None => return crate::kernel::sys::errno::EINVAL,
+        None => return crate::kernel::sys::answer::INVALID,
     };
     let offset = u16::from_le_bytes([arg[0], arg[1]]);
     let val = u32::from_le_bytes([arg[4], arg[5], arg[6], arg[7]]);
@@ -1329,11 +1238,11 @@ pub fn syscall_device_cfg_write32(handle: i32, arg: &[u8]) -> i32 {
 /// PCIE_DEVICE `BAR_MAP`: in `[bar_idx u8]`, out `[addr u64][len u32]`.
 pub fn syscall_device_bar_map(handle: i32, arg: &mut [u8]) -> i32 {
     if arg.len() < 12 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let idx = match decode_handle(handle) {
         Some(i) => i,
-        None => return crate::kernel::sys::errno::EINVAL,
+        None => return crate::kernel::sys::answer::INVALID,
     };
     let bar_idx = usize::from(arg[0]);
     answer_bar(arg, bar_map(idx, bar_idx))
@@ -1364,20 +1273,20 @@ pub unsafe fn bound_device_root(
 ///   [ vendor_id:u16, device_id:u16, class:u32,
 ///     bus:u8, dev:u8, func:u8, _pad:u8,
 ///     alias:[u8; 20] null-terminated ]
-/// Returns 32 on success or -errno.
+/// Returns 32 on success or -answer.
 pub fn syscall_device_info(handle: i32, arg: &mut [u8]) -> i32 {
     let Some(out) = arg.get_mut(..32) else {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     };
     let idx = match decode_handle(handle) {
         Some(i) => i,
-        None => return crate::kernel::sys::errno::EINVAL,
+        None => return crate::kernel::sys::answer::INVALID,
     };
     // SAFETY: DEVICES/DEVICE_COUNT are written only by `enumerate`, which
     // finishes before any module binds a device.
     let dev = unsafe {
         if idx >= *core::ptr::addr_of!(DEVICE_COUNT) {
-            return crate::kernel::sys::errno::ENODEV;
+            return crate::kernel::sys::answer::NO_DEVICE;
         }
         &(*core::ptr::addr_of!(DEVICES))[idx]
     };
@@ -1406,14 +1315,14 @@ pub const BCM2712_PCIE1_MSI_SPI_IRQ: u32 = 237;
 // brcmstb PCIe1 MSI controller
 // ============================================================================
 //
-// Port of `brcm_msi_set_regs` + `brcm_pcie_msi_isr` from Linux
+// Port of `brcm_msi_set_regs` + `brcm_pcie_msi_isr` from the upstream
 // drivers/pci/controller/pcie-brcmstb.c v6.12, narrowed to the Pi 5
 // BCM7712 IP variant (rev 0x0500, 32 MSIs, MSI_INTR2_BASE at 0x4500).
 //
 //   `pcie1_msi_init` programs the RC MSI target/data registers and
 //     unmasks all 32 vectors. Idempotent.
 //   `pcie1_msi_alloc_vector` binds a free vector to a caller-owned
-//     event fd and returns `(vector, target_addr, data)` for the
+//     event handle and returns `(vector, target_addr, data)` for the
 //     peripheral's MSI-X table entry.
 //   `pcie1_msi_dispatch` reads MSI_INT_STATUS, signals each pending
 //     vector's event, and acks via MSI_INT_CLR. Called from the GIC
@@ -1572,7 +1481,7 @@ pub unsafe fn pcie1_msi_dispatch() -> u32 {
     signalled
 }
 
-/// Hand vector `vec` the doorbell it rings: `EBADF` for a vector not
+/// Hand vector `vec` the doorbell it rings: `BAD_HANDLE` for a vector not
 /// allocated or already bound.
 ///
 /// # Safety
@@ -1585,7 +1494,7 @@ pub unsafe fn pcie1_msi_bind_doorbell(vec: u8, doorbell: i32) -> i32 {
             slot.doorbell = doorbell;
             0
         }
-        _ => crate::kernel::sys::errno::EBADF,
+        _ => crate::kernel::sys::answer::BAD_HANDLE,
     }
 }
 
@@ -1600,6 +1509,6 @@ pub unsafe fn pcie1_msi_free(vec: u8) -> i32 {
             *slot = MsiVector::empty();
             0
         }
-        _ => crate::kernel::sys::errno::EBADF,
+        _ => crate::kernel::sys::answer::BAD_HANDLE,
     }
 }

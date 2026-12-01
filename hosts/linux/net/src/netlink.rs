@@ -4,7 +4,7 @@
 //! inside a workload owner's network domain ([`request_on`]), which is how
 //! the provider configures a domain it never enters.
 
-use fluxor_abi::errno;
+use fluxor_abi::answer;
 
 const NETLINK_ROUTE: i32 = 0;
 pub(crate) const RTM_NEWLINK: u16 = 16;
@@ -152,7 +152,7 @@ fn nl_finish(msg: &mut [u8], ty: u16, flags: u16) {
     }
 }
 
-/// An rtnetlink socket, or a negative errno.
+/// An rtnetlink socket, or a negative answer.
 pub(crate) fn nl_socket() -> Result<i32, i32> {
     // SAFETY: plain libc socket call; CLOEXEC keeps the fd out of any child.
     let fd = unsafe {
@@ -163,7 +163,7 @@ pub(crate) fn nl_socket() -> Result<i32, i32> {
         )
     };
     if fd < 0 {
-        Err(errno::ERROR)
+        Err(answer::FAILED)
     } else {
         Ok(fd)
     }
@@ -177,8 +177,8 @@ pub(crate) fn nl_send(fd: i32, msg: &[u8]) -> Result<(), i32> {
         if rc >= 0 {
             return Ok(());
         }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            return Err(errno::ERROR);
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Err(answer::FAILED);
         }
     }
 }
@@ -188,20 +188,49 @@ pub(crate) fn nl_recv(fd: i32, buf: &mut [u8]) -> isize {
     loop {
         // SAFETY: `buf` is a live, writable buffer of its own length.
         let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-        if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        if n >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return n;
         }
     }
 }
 
 /// Send one request on a socket of its own and read its ACK. Returns 0 or
-/// a negative errno (the kernel's own, when it refused).
+/// a negative answer (the kernel's refusal, translated).
 pub(crate) fn nl_request(msg: &mut [u8], ty: u16, flags: u16) -> i32 {
+    nl_ack(msg, ty, flags).answer()
+}
+
+/// What became of one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Acked {
+    /// The kernel did it.
+    Done,
+    /// The kernel refused it: its `errno` (positive), the host's own value.
+    Kernel(i32),
+    /// It did not reach the kernel, or no ACK came back: the answer.
+    Local(i32),
+}
+
+impl Acked {
+    /// 0, or the negative answer: a kernel refusal translated.
+    pub(crate) fn answer(self) -> i32 {
+        match self {
+            Acked::Done => 0,
+            Acked::Kernel(host) => fluxor_host_lane::answer::answer_of(host),
+            Acked::Local(a) => a,
+        }
+    }
+}
+
+/// [`nl_request`], keeping the kernel's own refusal for a caller that
+/// treats one host value as an outcome (a withdrawal finding its object
+/// gone).
+pub(crate) fn nl_ack(msg: &mut [u8], ty: u16, flags: u16) -> Acked {
     let fd = match nl_socket() {
         Ok(fd) => fd,
-        Err(e) => return e,
+        Err(e) => return Acked::Local(e),
     };
-    let rc = request_on(fd, msg, ty, flags);
+    let rc = ack_on(fd, msg, ty, flags);
     // SAFETY: closing the socket opened above.
     unsafe { libc::close(fd) };
     rc
@@ -209,23 +238,30 @@ pub(crate) fn nl_request(msg: &mut [u8], ty: u16, flags: u16) -> i32 {
 
 /// Send one request on `fd` (a `NETLINK_ROUTE` socket, perhaps one the
 /// runtime opened inside a workload owner's network domain) and read its
-/// ACK. Returns 0 or a negative errno.
+/// ACK. Returns 0 or a negative answer (the kernel's refusal, translated).
 pub fn request_on(fd: i32, msg: &mut [u8], ty: u16, flags: u16) -> i32 {
+    ack_on(fd, msg, ty, flags).answer()
+}
+
+fn ack_on(fd: i32, msg: &mut [u8], ty: u16, flags: u16) -> Acked {
     nl_finish(msg, ty, flags | NLM_F_REQUEST | NLM_F_ACK);
     let mut resp = [0u8; 256];
     let n = match nl_send(fd, msg) {
         Ok(()) => nl_recv(fd, &mut resp),
-        Err(e) => return e,
+        Err(e) => return Acked::Local(e),
     };
     if n < (core::mem::size_of::<NlMsgHdr>() + 4) as isize {
-        return errno::ERROR;
+        return Acked::Local(answer::FAILED);
     }
     let ty = u16::from_ne_bytes([resp[4], resp[5]]);
     if ty != NLMSG_ERROR {
-        return errno::ERROR;
+        return Acked::Local(answer::FAILED);
     }
-    // Already a negative errno from the kernel, or 0.
-    i32::from_ne_bytes([resp[16], resp[17], resp[18], resp[19]])
+    // The kernel's errno, negated, or 0.
+    match i32::from_ne_bytes([resp[16], resp[17], resp[18], resp[19]]) {
+        0 => Acked::Done,
+        code => Acked::Kernel(code.saturating_neg()),
+    }
 }
 
 // ---- rtnetlink messages (shared with `net_route.rs`) -------------------------
@@ -386,11 +422,11 @@ pub(crate) fn walk_messages(buf: &[u8], mut f: impl FnMut(u16, &[u8])) -> Result
     let hdr = core::mem::size_of::<NlMsgHdr>();
     let mut at = 0usize;
     while at + hdr <= buf.len() {
-        let h = buf.get(at..at + hdr).ok_or(errno::ERROR)?;
+        let h = buf.get(at..at + hdr).ok_or(answer::FAILED)?;
         let len = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]) as usize;
         let ty = u16::from_ne_bytes([h[4], h[5]]);
         if len < hdr || at + len > buf.len() {
-            return Err(errno::ERROR);
+            return Err(answer::FAILED);
         }
         match ty {
             NLMSG_DONE => return Ok(true),
@@ -398,9 +434,9 @@ pub(crate) fn walk_messages(buf: &[u8], mut f: impl FnMut(u16, &[u8])) -> Result
                 let code = buf
                     .get(at + hdr..at + hdr + 4)
                     .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
-                    .unwrap_or(errno::ERROR);
+                    .unwrap_or(answer::FAILED);
                 if code != 0 {
-                    return Err(code);
+                    return Err(fluxor_host_lane::answer::answer_of(code.saturating_neg()));
                 }
                 return Ok(true);
             }
@@ -470,7 +506,7 @@ pub(crate) fn routes() -> Result<Vec<RouteInfo>, i32> {
         loop {
             let n = nl_recv(fd, &mut buf);
             if n <= 0 {
-                return Err(errno::ERROR);
+                return Err(answer::FAILED);
             }
             let done = walk_messages(buf.get(..n as usize).unwrap_or(&[]), |ty, m| {
                 if ty == RTM_NEWROUTE {
@@ -526,7 +562,7 @@ pub(crate) fn route_oif(dst: [u8; 4]) -> Option<i32> {
 }
 
 /// Set the alias of link `name` (the kernel does not take an alias at
-/// creation). Returns 0 or a negative errno.
+/// creation). Returns 0 or a negative answer.
 fn set_alias(name: &str, alias: &str) -> i32 {
     let mut msg = nl_begin(&IfInfoMsg::default());
     put_attr(&mut msg, IFLA_IFNAME, &name_z(name));
@@ -544,7 +580,7 @@ pub(crate) fn del_link(index: i32) -> i32 {
     };
     let mut msg = nl_begin(&ifi);
     let rc = nl_request(&mut msg, RTM_DELLINK, 0);
-    if rc == -libc::ENODEV {
+    if rc == answer::NO_DEVICE {
         0
     } else {
         rc
@@ -556,7 +592,7 @@ fn del_link_named(name: &str) -> i32 {
     let mut msg = nl_begin(&IfInfoMsg::default());
     put_attr(&mut msg, IFLA_IFNAME, &name_z(name));
     let rc = nl_request(&mut msg, RTM_DELLINK, 0);
-    if rc == -libc::ENODEV {
+    if rc == answer::NO_DEVICE {
         0
     } else {
         rc
@@ -584,17 +620,17 @@ fn parse_links(buf: &[u8], out: &mut Vec<LinkInfo>) -> Result<bool, i32> {
     let ifi = core::mem::size_of::<IfInfoMsg>();
     let mut at = 0usize;
     while at + hdr <= buf.len() {
-        let h = buf.get(at..at + hdr).ok_or(errno::ERROR)?;
+        let h = buf.get(at..at + hdr).ok_or(answer::FAILED)?;
         let len = u32::from_ne_bytes([h[0], h[1], h[2], h[3]]) as usize;
         let ty = u16::from_ne_bytes([h[4], h[5]]);
         if len < hdr || at + len > buf.len() {
-            return Err(errno::ERROR);
+            return Err(answer::FAILED);
         }
         match ty {
             NLMSG_DONE => return Ok(true),
-            NLMSG_ERROR => return Err(errno::ERROR),
+            NLMSG_ERROR => return Err(answer::FAILED),
             RTM_NEWLINK if len >= hdr + ifi => {
-                let m = buf.get(at..at + len).ok_or(errno::ERROR)?;
+                let m = buf.get(at..at + len).ok_or(answer::FAILED)?;
                 let index = i32::from_ne_bytes([m[hdr + 4], m[hdr + 5], m[hdr + 6], m[hdr + 7]]);
                 let mut link = LinkInfo {
                     index,
@@ -657,7 +693,7 @@ pub fn links_on(fd: i32) -> Result<Vec<LinkInfo>, i32> {
     loop {
         let n = nl_recv(fd, &mut buf);
         if n <= 0 {
-            return Err(errno::ERROR);
+            return Err(answer::FAILED);
         }
         if parse_links(buf.get(..n as usize).unwrap_or(&[]), &mut out)? {
             return Ok(out);
@@ -666,7 +702,7 @@ pub fn links_on(fd: i32) -> Result<Vec<LinkInfo>, i32> {
 }
 
 /// Create the veth pair `host`/`peer`, the peer end made directly inside
-/// the network domain of process `pid`. Returns 0 or a negative errno.
+/// the network domain of process `pid`. Returns 0 or a negative answer.
 pub fn create_veth_into(host: &str, peer: &str, pid: u32) -> i32 {
     let ifi = IfInfoMsg::default();
     let mut msg = nl_begin(&ifi);

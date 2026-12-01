@@ -30,6 +30,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use fluxor_abi::wire::le;
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -81,18 +82,18 @@ const CRATES: [ModuleCrate; 4] = [
         pic: PicCheck::Whole,
     },
     ModuleCrate {
+        dir_name: "fluxor-contracts",
+        name: "fluxor_contracts",
+        in_tree: "crates/fluxor-contracts",
+        declared: &["alloc"],
+        pic: PicCheck::AsLinked,
+    },
+    ModuleCrate {
         dir_name: "fluxor-rt",
         name: "fluxor_rt",
         in_tree: "crates/fluxor-rt",
         declared: &[],
         pic: PicCheck::Whole,
-    },
-    ModuleCrate {
-        dir_name: "fluxor-contracts",
-        name: "fluxor_contracts",
-        in_tree: "contracts",
-        declared: &["alloc"],
-        pic: PicCheck::AsLinked,
     },
 ];
 
@@ -195,8 +196,8 @@ fn gc_removed(report: &str) -> Result<std::collections::BTreeMap<String, BTreeSe
 }
 
 /// Where crate `c` is compiled from: its tree in this checkout (a tree whose
-/// manifest names the package, so another project's `contracts/` is never
-/// taken for it), or the source tree `fluxor sync` staged.
+/// manifest names the package, so another project's tree at that path is
+/// never taken for it), or the source tree `fluxor sync` staged.
 fn crate_dir(project_root: &Path, c: &ModuleCrate) -> Option<PathBuf> {
     let in_tree = project_root.join(c.in_tree);
     let package = format!("name = \"{}\"", c.dir_name);
@@ -516,17 +517,13 @@ pub(super) fn elf_functions(elf: &[u8]) -> Result<BTreeSet<String>> {
 fn each_symbol(obj: &[u8], mut f: impl FnMut(&str, u8, usize)) -> Result<()> {
     let bad = || Error::Module("object: malformed ELF".into());
     let get = |o: usize, n: usize| obj.get(o..o.checked_add(n)?);
-    let u16_at = |o: usize| -> Result<usize> {
-        let b = get(o, 2).ok_or_else(bad)?;
-        Ok(usize::from(u16::from_le_bytes([b[0], b[1]])))
-    };
+    let u16_at =
+        |o: usize| -> Result<usize> { le::u16_at(obj, o).map(usize::from).ok_or_else(bad) };
     let u32_at = |o: usize| -> Result<usize> {
-        let b = get(o, 4).ok_or_else(bad)?;
-        usize::try_from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])).map_err(|_| bad())
+        usize::try_from(le::u32_at(obj, o).ok_or_else(bad)?).map_err(|_| bad())
     };
     let u64_at = |o: usize| -> Result<usize> {
-        let b = get(o, 8).ok_or_else(bad)?;
-        usize::try_from(u64::from_le_bytes(b.try_into().map_err(|_| bad())?)).map_err(|_| bad())
+        usize::try_from(le::u64_at(obj, o).ok_or_else(bad)?).map_err(|_| bad())
     };
     if obj.get(0..4) != Some(b"\x7fELF") || obj.get(5) != Some(&1) {
         return Err(bad());

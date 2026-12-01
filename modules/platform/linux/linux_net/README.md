@@ -36,7 +36,7 @@ every `MSG_BOUND` / `MSG_ACCEPTED` / `MSG_CONNECTED`. The host's TCP keeps
 its own copy of what is sent, so a stream is never offered `stream_retx`
 and a record layer above it keeps no retransmission window; it emits no
 trace context and serves no continuity cursors. An undefined flag bit is
-refused `EINVAL`. A stream bind that fails is answered `MSG_ERROR` with no
+refused `INVALID`. A stream bind that fails is answered `MSG_ERROR` with no
 connection and no tag; a datagram bind that fails, `MSG_DG_ERROR` on
 endpoint 0xFF. A datagram endpoint, as a connection, belongs to the lane
 its bind arrived on; a send or close from another lane is refused `EPERM`.

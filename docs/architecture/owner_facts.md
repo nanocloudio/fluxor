@@ -22,7 +22,7 @@ counts and histograms stay in the monitor record stream (`MON_FAULT` /
 
 `OWNERS` takes no handle and no `arg`; the answer lands in `data`. It is the
 node's to read: a caller acting with an authority of its own is answered
-`EACCES`. The layout is `abi::contracts::workload::owners`, little-endian:
+`DENIED`. The layout is `abi::contracts::workload::owners`, little-endian:
 
 ```text
 head (48 B): [count:u16][record_len:u16][_:u32][plan_generation:u64][plan_digest:32]
@@ -68,25 +68,26 @@ revoke) and records how on its slot. A plan may drop a revocation only once
 its owner is freed. Retention is the node agent's: a gone owner stays readable
 exactly as long as the agent's plan keeps listing its revocation.
 
-## On a Linux node
+## On a process-host node
 
-In node-agent mode (`fluxor-linux --plan`) `fluxor-linux` drives `drain_tick` at
-the plan-watch cadence (100 ms) and writes the `OWNERS` answer verbatim beside
+In node-agent mode (the host runtime binary run with `--plan`) the runtime
+drives `drain_tick` at the plan-watch cadence (100 ms) and writes the `OWNERS` answer verbatim beside
 the plan (`fluxor_contracts::node_facts::owner_facts`): the file
 `owner_records`, a 16-byte writer head `["FXOW"][writer:u32][writer_start:u64]`
-(on Linux the pid and its start ticks, `abi::platform::linux::writer`), then
+(the writing process's id and its start time, as the host's platform facts
+define them, `abi::platform::<host>::writer`), then
 the answer —
 atomically replaced (temp write, fsync, rename, parent fsync) whenever the
 answer changes, after every graph rebuild before the rebuilt modules step, and
-at a stop. The start ticks (field 22 of `/proc/<pid>/stat`) let a reader tell
-the writer from a process that reused its pid: a crashed runtime, a recycled
+at a stop. The start time lets a reader tell the writer from a process that
+reused its id: a crashed runtime, a recycled
 pid or a zombie never presents stale facts as live. The runtime derives no
 phase, counts no restart and keeps nothing past the kernel's records.
 
 ### Bound endpoints
 
 Which endpoints an owner holds is not an owner fact: the node's sockets are
-the network provider's (`fluxor-provider-net`, the graph's `linux_net`). In
+the network provider's (`fluxor-provider-net`, the graph's host net provider). In
 node-agent mode the runtime tells the provider the facts directory (its
 `facts_dir` setting), and the provider writes `bound_endpoints` there
 (`fluxor_contracts::node_facts::bound_endpoints`), atomically replaced (temp write,

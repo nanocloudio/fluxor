@@ -96,8 +96,8 @@ QUIC and DTLS bind through the **datagram** surface
 (`crates/fluxor-abi/src/contracts/net/datagram.rs`, opcodes `0x20..0x43`).
 Endpoints carry their source address on every RX, so a connection can
 survive peer migration. The same surface is consumed by DNS, log_net,
-and transport_buffer, and is provided by `linux_net` (host `SOCK_DGRAM`
-sockets) and the bare-metal `ip` module.
+and transport_buffer, and is provided by the host net provider (host
+datagram sockets) and the bare-metal `ip` module.
 
 QUIC publishes its application surface over the **mux** contract
 (`crates/fluxor-abi/src/contracts/net/mux.rs`, opcodes `0xB1..0xCF`), so a
@@ -200,7 +200,7 @@ to the network provider; `app_in` / `app_out` carry the mux-contract
 application surface. Inbound packets are demultiplexed by connection
 id, so multiple QUIC connections share one UDP socket. A loopback
 graph runs a server and a client instance in one process against
-`linux_net`.
+the host net provider.
 
 ## The HTTP/3 boundary
 
@@ -225,14 +225,15 @@ choice, along with SETTINGS, GOAWAY, QPACK, priority, push policy,
 request and response semantics, and WebSocket-over-HTTP/3 extended
 CONNECT (RFC 9220) entirely.
 
-A hosted h3 graph wires:
+An h3 graph wires `quic` to the node's network and `http` to `quic`. As a
+workload, whose wiring names the node's network as the role `node_net`:
 
 ```yaml
 wiring:
-  - from: linux_net.net_out
+  - from: node_net.net_out
     to: quic.net_in
   - from: quic.net_out
-    to: linux_net.net_in
+    to: node_net.net_in
   - from: quic.app_out
     to: http.net_in
   - from: http.net_out

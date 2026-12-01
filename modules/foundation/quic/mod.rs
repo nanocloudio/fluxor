@@ -31,20 +31,10 @@
 //! are the application's, first byte included. HTTP semantics (methods, paths,
 //! header compression, HTTP/3 SETTINGS and QPACK, routing, WebSocket tunnels,
 //! request spans) live in whichever module consumes this one. See
-//! `docs/architecture/protocol_surfaces.md`, and
-//! `examples/test_harness/linux/quic/README.md` for how the transport proves
-//! itself without borrowing a protocol to do it.
+//! `docs/architecture/protocol_surfaces.md`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(not(feature = "host-test"), no_main)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -59,6 +49,7 @@ include!("ticket_replay.rs");
 //: QUIC is this core's first on-wire-sequence consumer.
 pub use fluxor_sdk::cores::nonce_reservation::*;
 // CRC32 chunking reused for continuity checkpoint chunks.
+use fluxor_abi::wire::crc32;
 use fluxor_abi::wire::varint::*;
 pub use fluxor_sdk::cores::session_handoff::*;
 
@@ -164,7 +155,7 @@ const PATH_VALIDATE_TIMEOUT_MS: u64 = 3_000;
 //   quic → app: MSG_MUX_STREAM_CLOSED   [session][stream][reason]  (FIN)
 //   quic → app: MSG_MUX_STREAM_RESET    [session][stream][app_error]
 //   quic → app: MSG_MUX_STREAM_STOPPED  [session][stream][app_error]
-//   quic → app: MSG_MUX_STREAM_ERROR    [session][stream][errno]
+//   quic → app: MSG_MUX_STREAM_ERROR    [session][stream][answer]
 //   quic → app: MSG_MUX_DATAGRAM_RX     [session][data]
 //   app → quic: CMD_MUX_STREAM_OPEN     [session][flags]
 //   app → quic: CMD_MUX_STREAM_SEND     [session][stream][data]
@@ -387,7 +378,7 @@ pub(crate) struct QuicState {
     ticket_parity: u8,
     ticket_vault_warned: bool,
     /// The ticket keys are still to be asked for: at the first step, and
-    /// again while the vault answers `E_AGAIN` (its durable store not
+    /// again while the vault answers `RETRY` (its durable store not
     /// readable yet).
     ticket_keys_pending: bool,
     /// When the pending ticket keys are next asked for.
@@ -673,22 +664,7 @@ fn alpn_cfg_ok(list: &[u8]) -> bool {
 /// Exactly `out.len()` bytes of hex (a NUL ends the text).
 fn parse_hex_into(t: &[u8], out: &mut [u8]) -> bool {
     let t = t.split(|&b| b == 0).next().unwrap_or(&[]);
-    if t.len() != out.len() * 2 {
-        return false;
-    }
-    let hv = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    };
-    for i in 0..out.len() {
-        match (hv(t[2 * i]), hv(t[2 * i + 1])) {
-            (Some(a), Some(b)) => out[i] = (a << 4) | b,
-            _ => return false,
-        }
-    }
-    true
+    hex::decode_into(t, out).is_some()
 }
 
 /// Read and drop `n` bytes of `ch`.
@@ -931,24 +907,24 @@ pub unsafe extern "C" fn module_new(
     parse_extended_params(s, params, params_len);
     if let Some(msg) = quic_creds_admit(s) {
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     // An anchor the module could not take refuses the instance: it was
     // given a trust set, and it either holds all of it or does not run.
     if s.anchor_refused {
         let msg = b"[quic] refusing to construct: a trust anchor does not parse, exceeds MAX_CERT_LEN, or the bundle exceeds MAX_ANCHORS";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.verify_hostname_refused {
         let msg = b"[quic] refusing to construct: `verify_hostname` exceeds 64 bytes; a truncated name authenticates a different host";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     if s.alpn_refused {
         let msg = b"[quic] refusing to construct: `alpn` must be comma-separated names of 1..=24 printable bytes, 64 bytes in all";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
     // An authority the module cannot dial refuses the instance: the
     // graph named a peer, and it either reaches that peer or does not run.
@@ -963,7 +939,7 @@ pub unsafe extern "C" fn module_new(
             _ => b"[quic] refusing to construct: `authority` is not host[:port] (a DNS name or dotted quad, optional :port)",
         };
         dev_log(sys, 1, msg.as_ptr(), msg.len());
-        return -1;
+        return abi::answer::FAILED;
     }
 
     // Resolve the per-target head-sampling default only when
@@ -982,7 +958,7 @@ pub unsafe extern "C" fn module_new(
 
     // Initialise the per-server retry secret from the CSPRNG.
     if dev_csprng_fill(sys, s.retry_secret.as_mut_ptr(), 32) < 0 {
-        return -1;
+        return abi::answer::FAILED;
     }
     // The ticket-sealing keys live in the vault; without them no ticket
     // is issued and every handshake is a full one. They are asked for from
@@ -995,7 +971,7 @@ pub unsafe extern "C" fn module_new(
     while i < MAX_CONNS {
         let mut random = [0u8; 32];
         if dev_csprng_fill(sys, random.as_mut_ptr(), 32) < 0 {
-            return -1;
+            return abi::answer::FAILED;
         }
         let (priv_key, pub_key) = ecdh_keygen(&random);
         s.eph_private[i] = priv_key;
@@ -1424,7 +1400,7 @@ unsafe fn parse_extended_params(s: &mut QuicState, params: *const u8, params_len
 // parity. `KEY_VAULT` is a kernel contract class every module may call.
 
 /// `OPEN_OR_GENERATE` an AEAD key under `label`; the handle, or the vault's
-/// negative errno (`E_AGAIN` while its durable store is not readable yet).
+/// negative answer (`RETRY` while its durable store is not readable yet).
 unsafe fn vault_open_or_generate_aead(sys: &SyscallTable, label: &[u8]) -> i32 {
     let mut arg = [0u8; kv::open::MAX_ARG];
     let req = kv::open::Request {
@@ -1434,7 +1410,7 @@ unsafe fn vault_open_or_generate_aead(sys: &SyscallTable, label: &[u8]) -> i32 {
         label,
     };
     let Some(n) = kv::open::encode(&mut arg, &req) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // A sealing key has no public half: no `data`.
     (sys.provider_call)(
@@ -1554,7 +1530,7 @@ unsafe fn open_sealed<const N: usize>(
 
 /// Open both ticket-key generations. Without a vault no ticket is ever
 /// issued: resumption that cannot be sealed is not offered. A vault whose
-/// durable store is not readable yet answers `E_AGAIN`, and the keys are
+/// durable store is not readable yet answers `RETRY`, and the keys are
 /// asked for again a second later (`ticket_rotate_if_due`) until it
 /// answers; any other refusal is final for the life of the instance.
 unsafe fn ticket_keys_open(s: &mut QuicState) {
@@ -1585,7 +1561,7 @@ unsafe fn ticket_keys_open(s: &mut QuicState) {
         }
     }
     s.ticket_key = [-1, -1];
-    s.ticket_keys_pending = k0 == E_AGAIN || k1 == E_AGAIN;
+    s.ticket_keys_pending = k0 == answer::RETRY || k1 == answer::RETRY;
     s.ticket_keys_due_ms = s.ticket_rotated_ms.saturating_add(1000);
     if !s.ticket_keys_pending && !s.ticket_vault_warned {
         s.ticket_vault_warned = true;
@@ -1785,10 +1761,11 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let opcode = hdr[0];
             let payload_len = (hdr[1] as usize) | ((hdr[2] as usize) << 8);
             match opcode {
-                x if x == DG_MSG_BOUND => {
-                    // MSG_DG_BOUND payload: [ep_id:1][local_port:2 LE].
-                    // Filter by local_port — the provider broadcasts BOUND
-                    // for every consumer on the shared net_out channel.
+                x if x == DG_MSG_BOUND || x == DG_MSG_ERROR => {
+                    // MSG_DG_BOUND / MSG_DG_ERROR (datagram contract), both
+                    // carrying the bind's requester tag: the provider may
+                    // fan them out to every consumer on the shared channel,
+                    // so the endpoint claims only its own tag (and port).
                     let mut buf = [0u8; 16];
                     let take = if payload_len < 16 { payload_len } else { 16 };
                     if take > 0 {
@@ -1797,17 +1774,21 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     if payload_len > take {
                         discard_bytes(sys, s.net_in, payload_len - take);
                     }
-                    let bound = if payload_len == take {
-                        abi::contracts::net::datagram::dg_bound_parts(&buf[..take])
-                    } else {
-                        None
-                    };
-                    if let Some((ep_id, bound_port)) = bound {
-                        // Port-filter our own BOUND off the (possibly broadcast)
-                        // channel, then hand the ep_id to the endpoint.
-                        if bound_port == s.port && !s.endpoint.is_ready() {
-                            s.endpoint.on_bound(ep_id);
-                            dev_log(sys, 3, b"[quic] bound".as_ptr(), b"[quic] bound".len());
+                    let frame = &buf[..if payload_len == take { take } else { 0 }];
+                    if x == DG_MSG_BOUND {
+                        if let Some((ep_id, bound_port, tag)) =
+                            abi::contracts::net::datagram::dg_bound_parts(frame)
+                        {
+                            if s.endpoint.on_bound(ep_id, bound_port, tag) {
+                                dev_log(sys, 3, b"[quic] bound".as_ptr(), b"[quic] bound".len());
+                            }
+                        }
+                    } else if let Some((ep_id, _, tag)) =
+                        abi::contracts::net::datagram::error_parts(frame)
+                    {
+                        if s.endpoint.on_error(sys, ep_id, tag) {
+                            let m = b"[quic] bind refused, retrying";
+                            dev_log(sys, 2, m.as_ptr(), m.len());
                         }
                     }
                 }
@@ -1871,7 +1852,7 @@ pub unsafe extern "C" fn module_step(state: *mut u8) -> StepReturn {
                             let mut idx = if dcid_len > 0 {
                                 find_conn_by_dcid(s, &dcid_buf[..dcid_len])
                             } else {
-                                -1
+                                NO_CONN
                             };
                             if idx < 0 && s.mode == 1 && !s.creds.ready() {
                                 // Credentials named by path and not read
@@ -2942,9 +2923,9 @@ unsafe fn mux_emit_session_closed(s: &mut QuicState, idx: usize, reason: u8) {
 
 /// Report a refused reliable command, so the application learns its
 /// bytes did not go out instead of watching them vanish.
-unsafe fn mux_emit_stream_error(s: &mut QuicState, idx: usize, handle: u32, errno: i8) {
+unsafe fn mux_emit_stream_error(s: &mut QuicState, idx: usize, handle: u32, answer: i8) {
     let sys = &*s.syscalls;
-    let body = [errno as u8];
+    let body = [answer as u8];
     let _ = mux_emit(
         sys,
         s.app_out,
@@ -3364,7 +3345,7 @@ unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
             if stream_send_closed(s, cid, handle) {
                 // The send half is closed, so its final size is fixed
                 // (RFC 9000 §4.5): these bytes can never be sent.
-                mux_emit_stream_error(s, cid, handle, abi::errno::EINVAL as i8);
+                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
             } else {
                 match stream_stage_send(s, cid, handle, data) {
                     Staged::Taken => {}
@@ -3372,7 +3353,7 @@ unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
                     Staged::Wait => return false,
                     // Never silently dropped: the application is told.
                     Staged::Refused => {
-                        mux_emit_stream_error(s, cid, handle, abi::errno::EINVAL as i8);
+                        mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
                     }
                 }
             }
@@ -3382,25 +3363,25 @@ unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
                 return true;
             }
             if !stream_fin_local(s, cid, handle) {
-                mux_emit_stream_error(s, cid, handle, abi::errno::EINVAL as i8);
+                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
             }
         }
         mux::CMD_MUX_STREAM_RESET => {
             if payload.len() < mux::STREAM_DATA_PREFIX + mux::STREAM_APP_ERROR_BODY {
                 return true;
             }
-            let app_error = le_u64(&payload[mux::STREAM_DATA_PREFIX..]);
+            let app_error = le::u64_at(&payload[mux::STREAM_DATA_PREFIX..], 0).unwrap_or(0);
             if !stream_reset_local(s, cid, handle, app_error) {
-                mux_emit_stream_error(s, cid, handle, abi::errno::EINVAL as i8);
+                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
             }
         }
         mux::CMD_MUX_STREAM_STOP_SENDING => {
             if payload.len() < mux::STREAM_DATA_PREFIX + mux::STREAM_APP_ERROR_BODY {
                 return true;
             }
-            let app_error = le_u64(&payload[mux::STREAM_DATA_PREFIX..]);
+            let app_error = le::u64_at(&payload[mux::STREAM_DATA_PREFIX..], 0).unwrap_or(0);
             if !stream_stop_local(s, cid, handle, app_error) {
-                mux_emit_stream_error(s, cid, handle, abi::errno::EINVAL as i8);
+                mux_emit_stream_error(s, cid, handle, abi::answer::INVALID as i8);
             }
         }
         mux::CMD_MUX_STREAM_ACK => {
@@ -3452,15 +3433,6 @@ unsafe fn mux_apply_command(s: &mut QuicState, mt: u8, payload: &[u8]) -> bool {
 #[inline(always)]
 fn plen_lt(payload: &[u8], need: usize) -> bool {
     payload.len() < need
-}
-
-/// Read a little-endian u64 from the front of `b`, or 0 if it is short.
-#[inline(always)]
-fn le_u64(b: &[u8]) -> u64 {
-    if b.len() < 8 {
-        return 0;
-    }
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
 /// The transparent (no-ALPN) byte-stream surface: log inbound bytes,
@@ -3645,17 +3617,14 @@ unsafe fn emit_conn_span(s: &mut QuicState, idx: usize) {
         parent_id: [0u8; 8], // quic is the ingress for this connection → root
         flags,
     };
-    dev_telemetry_span(
-        sys,
-        -1,
-        me as u16,
-        0, // name_id 0 = quic.connection
-        abi::contracts::telemetry::SPAN_SERVER,
-        abi::contracts::telemetry::STATUS_OK,
-        &ctx,
-        start,
-        end,
-    );
+    let span = abi::contracts::telemetry::Span {
+        name_id: 0, // quic.connection
+        kind: abi::contracts::telemetry::SPAN_SERVER,
+        status: abi::contracts::telemetry::STATUS_OK,
+        start_micros: start,
+        end_micros: end,
+    };
+    dev_telemetry_span(sys, -1, me as u16, &span, &ctx);
 }
 
 /// Server at capacity: answer a client Initial with a stateless
@@ -3698,7 +3667,13 @@ unsafe fn emit_stateless_refusal(s: &mut QuicState, ip: &[u8; 16], port: u16, dg
     let mut pkt = [0u8; 256];
     // Our DCID is the client's SCID; our SCID echoes the client's DCID, as a
     // server's first Initial does before it chooses its own.
-    let m = build_initial_packet(&server, &hp, 0, 1, scid, dcid, &[], &close[..n], &mut pkt);
+    let prot = PacketProtection {
+        keys: &server,
+        hp: &hp,
+        pn: 0,
+        pn_len: 1,
+    };
+    let m = build_initial_packet(&prot, scid, dcid, &[], &close[..n], &mut pkt);
     if m == 0 {
         return;
     }
@@ -3745,47 +3720,35 @@ unsafe fn send_datagram(
     scratch: &mut [u8; NET_BUF_SIZE],
 ) -> bool {
     if !peer.has_address() && !peer_name.is_empty() {
-        return ep.send_to_name(
-            sys,
-            net_out,
-            peer_name,
-            peer.port,
-            bytes.as_ptr(),
-            bytes.len(),
-            scratch.as_mut_ptr(),
-            NET_BUF_SIZE,
-        ) != 0;
+        let to = DgPeer::Name {
+            name: peer_name,
+            port: peer.port,
+        };
+        return ep.send_to(sys, net_out, to, bytes, scratch.as_mut_ptr(), NET_BUF_SIZE) != 0;
     }
     // An IPv6 peer goes out as `af = 6`; an IPv4 one (held IPv4-mapped) as
     // `af = 4`, its octets wire order.
     let Some(v4) = ip_v4_of(&peer.ip) else {
-        return ep.send_to6(
-            sys,
-            net_out,
-            &peer.ip,
-            peer.port,
-            bytes.as_ptr(),
-            bytes.len(),
-            scratch.as_mut_ptr(),
-            NET_BUF_SIZE,
-        ) != 0;
+        let to = DgPeer::V6 {
+            addr: &peer.ip,
+            port: peer.port,
+        };
+        return ep.send_to(sys, net_out, to, bytes, scratch.as_mut_ptr(), NET_BUF_SIZE) != 0;
     };
     let dst_ip = u32::from_be_bytes(v4);
-    ep.send_to(
-        sys,
-        net_out,
-        dst_ip,
-        peer.port,
-        bytes.as_ptr(),
-        bytes.len(),
-        scratch.as_mut_ptr(),
-        NET_BUF_SIZE,
-    ) != 0
+    let to = DgPeer::V4 {
+        ip: dst_ip,
+        port: peer.port,
+    };
+    ep.send_to(sys, net_out, to, bytes, scratch.as_mut_ptr(), NET_BUF_SIZE) != 0
 }
 
 // ---------------------------------------------------------------------
 // Connection allocation / lookup
 // ---------------------------------------------------------------------
+
+/// A connection lookup that found none.
+const NO_CONN: i32 = -1;
 
 fn find_conn(s: &QuicState, ip: &[u8; 16], port: u16) -> i32 {
     let mut i = 0;
@@ -3795,7 +3758,7 @@ fn find_conn(s: &QuicState, ip: &[u8; 16], port: u16) -> i32 {
         }
         i += 1;
     }
-    -1
+    NO_CONN
 }
 
 /// Connection demux by Destination Connection ID. RFC 9000 §5.1: the
@@ -3839,7 +3802,7 @@ unsafe fn find_conn_by_dcid(s: &QuicState, dcid: &[u8]) -> i32 {
         }
         i += 1;
     }
-    -1
+    NO_CONN
 }
 
 /// Fill `buf` with CSPRNG bytes that are not all zero.
@@ -4120,6 +4083,9 @@ pub mod test_helpers {
     //! (`cfg(feature = "host-test")`). They let a test observe and drive the
     //! connection lifecycle without standing up a full QUIC crypto handshake.
 
+    /// A packet number that could not be had.
+    const NO_PN: i64 = -1;
+
     use super::{
         drain_inbound_one, emit_connection_close, promote_key_phase, BidiStream, ConnPhase,
         QuicState, MAX_BIDI_STREAMS, MAX_CONNS,
@@ -4147,11 +4113,11 @@ pub mod test_helpers {
         let mut idx = if dcid_len > 0 {
             super::find_conn_by_dcid(s, &dcid_buf[..dcid_len])
         } else {
-            -1
+            super::NO_CONN
         };
         if idx < 0 && !s.creds.ready() {
             super::quic_creds_refuse_early(s);
-            return -1;
+            return super::abi::answer::FAILED;
         }
         if idx < 0 {
             if let Some(new) = super::alloc_server_connection(s, &ip, port) {
@@ -4940,6 +4906,25 @@ pub mod test_helpers {
         CONT_FLOW_ID_BYTES,
     };
 
+    /// A post-handshake 1-RTT connection as [`cont_setup_keyed`] installs
+    /// it: its side, both traffic secrets, its connection ids, its
+    /// continuity flow and epoch, and its peer.
+    #[derive(Clone, Copy)]
+    pub struct KeyedConn<'a> {
+        pub is_server: bool,
+        /// The client→server traffic secret.
+        pub c2s: &'a [u8; 32],
+        /// The server→client traffic secret.
+        pub s2c: &'a [u8; 32],
+        pub our_cid: &'a [u8],
+        pub peer_cid: &'a [u8],
+        pub odcid: &'a [u8],
+        pub flow: &'a [u8; CONT_FLOW_ID_BYTES],
+        pub epoch: u32,
+        pub peer_ip: [u8; 4],
+        pub peer_port: u16,
+    }
+
     /// Configure connection `idx` as a post-handshake 1-RTT peer with real,
     /// deterministic mirrored traffic secrets and preserved CIDs — enough
     /// for a real packet-protection round trip across a takeover without a
@@ -4948,24 +4933,19 @@ pub mod test_helpers {
     ///
     /// # Safety
     /// `state` points to an initialised `QuicState`; `idx < MAX_CONNS`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "a test helper that installs every half of a keyed connection at once; the arguments are the record's fields"
-    )]
-    pub unsafe fn cont_setup_keyed(
-        state: *mut u8,
-        idx: usize,
-        is_server: bool,
-        c2s: &[u8; 32],
-        s2c: &[u8; 32],
-        our_cid: &[u8],
-        peer_cid: &[u8],
-        odcid: &[u8],
-        flow: &[u8; CONT_FLOW_ID_BYTES],
-        epoch: u32,
-        peer_ip: [u8; 4],
-        peer_port: u16,
-    ) {
+    pub unsafe fn cont_setup_keyed(state: *mut u8, idx: usize, conn: &KeyedConn<'_>) {
+        let KeyedConn {
+            is_server,
+            c2s,
+            s2c,
+            our_cid,
+            peer_cid,
+            odcid,
+            flow,
+            epoch,
+            peer_ip,
+            peer_port,
+        } = *conn;
         let s = &mut *(state as *mut QuicState);
         let c = &mut s.conns[idx];
         c.reset();
@@ -5021,7 +5001,7 @@ pub mod test_helpers {
         let s = &mut *(state as *mut QuicState);
         if !s.conns[idx].one_rtt_pn_ok() {
             s.reservation_exhausted_stall = s.reservation_exhausted_stall.wrapping_add(1);
-            return -1;
+            return NO_PN;
         }
         let pn = s.conns[idx].one_rtt.next_send_pn;
         s.conns[idx].one_rtt.next_send_pn = pn + 1;
@@ -5252,8 +5232,13 @@ pub mod test_helpers {
         dcid[..pcl].copy_from_slice(&c.peer_cid[..pcl]);
         let payload = [0x01u8]; // PING
         let mut pkt = [0u8; 1500];
-        let n =
-            super::build_one_rtt_packet(&keys, &hp, pn, 4, kp, &dcid[..pcl], &payload, &mut pkt);
+        let prot = super::PacketProtection {
+            keys: &keys,
+            hp: &hp,
+            pn,
+            pn_len: 4,
+        };
+        let n = super::build_one_rtt_packet(&prot, kp, &dcid[..pcl], &payload, &mut pkt);
         c.one_rtt.next_send_pn = pn + 1;
         c.one_rtt_pn_commit();
         (pkt, n, pn)
@@ -5282,7 +5267,7 @@ pub mod test_helpers {
             &mut copy[..n],
         ) {
             Some((_, _, pn)) => pn as i64,
-            None => -1,
+            None => NO_PN,
         }
     }
 

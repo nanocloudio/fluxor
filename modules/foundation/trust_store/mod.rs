@@ -13,7 +13,7 @@
 //! that parses, with a key this build verifies, becomes an anchor, up to
 //! `anchors` of them; any other is skipped and counted. A default location
 //! that cannot be read, does not decode or holds no anchor gives way to the
-//! next. Until the read ends VERIFY answers `EAGAIN`. A store that cannot be
+//! next. Until the read ends VERIFY answers `RETRY`. A store that cannot be
 //! had leaves every chain refused as `UNKNOWN_CA` with no checks claimed: a
 //! graph that asked for the host's trust and cannot have it is not given
 //! anything wider. The store is read once.
@@ -30,7 +30,7 @@
 //! **Pacing.** The walk is resumable (path.rs): one VERIFY call spends at
 //! most one signature check and a bounded number of expansions, keeps the
 //! walk in an entry of the `jobs` table keyed by the request's SHA-256, and
-//! answers `EAGAIN` until it is done; the consumer asks again with the same
+//! answers `RETRY` until it is done; the consumer asks again with the same
 //! request on a later step. An entry not asked about for five seconds is
 //! reused.
 //!
@@ -41,15 +41,11 @@
 #![cfg_attr(not(feature = "host-test"), no_std)]
 #![cfg_attr(not(feature = "host-test"), no_main)]
 #![deny(clippy::unwrap_used)]
-#![allow(
-    unsafe_code,
-    reason = "PIC module: ABI shim and crypto primitives over raw buffers"
-)]
 
 use core::ffi::c_void;
 
 use abi::contracts::trust as wire;
-use abi::registry::errno::{EAGAIN, EINVAL, ENOSYS};
+use abi::registry::answer::{INVALID, RETRY, UNKNOWN_OP};
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
@@ -348,7 +344,7 @@ fn give_up_on(s: &mut State, why: &[u8]) {
     let n = s.file.path().len();
     p[..n].copy_from_slice(s.file.path());
     let mut e = [0u8; 10];
-    let errno = decimal(s.file.errno.unsigned_abs(), &mut e);
+    let answer = decimal(s.file.answer.unsigned_abs(), &mut e);
     let unreadable = why == b"unreadable";
     log(
         s,
@@ -357,8 +353,8 @@ fn give_up_on(s: &mut State, why: &[u8]) {
             b"[trust_store] ",
             if unreadable { b"cannot read " } else { b"" },
             &p[..n],
-            if unreadable { b" (errno " } else { why },
-            if unreadable { errno } else { b"" },
+            if unreadable { b" (answer " } else { why },
+            if unreadable { answer } else { b"" },
             if unreadable { b")" } else { b"" },
         ],
     );
@@ -435,26 +431,26 @@ fn job_for<'a>(s: &'a mut State, digest: &[u8; 32], now_ms: u64) -> Option<&'a m
 }
 
 /// VERIFY on `handle = -1`: the request in `data`, the verdict written to
-/// `arg`. 0 for a verdict, refusals included; `EINVAL` for a handle-scoped
-/// call, a short `arg` or a request that does not decode; `ENOSYS` for any
-/// other opcode. `EAGAIN` while the store is being read, while every walk
+/// `arg`. 0 for a verdict, refusals included; `INVALID` for a handle-scoped
+/// call, a short `arg` or a request that does not decode; `UNKNOWN_OP` for any
+/// other opcode. `RETRY` while the store is being read, while every walk
 /// entry is busy, and while this request's walk is unfinished: the consumer
 /// asks again, with the same request, on a later step.
 fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &[u8]) -> i32 {
     if opcode != wire::VERIFY {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     if handle >= 0 {
-        return EINVAL;
+        return INVALID;
     }
     let Some(out) = arg.get_mut(..wire::OUT_LEN) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(request) = wire::parse_request(data) else {
-        return EINVAL;
+        return INVALID;
     };
     if s.phase == phase::LOADING {
-        return EAGAIN;
+        return RETRY;
     }
     if request.purpose != wire::purpose::SERVER {
         answer(out, wire::result::REFUSED, 0, wire::reason::BAD_PURPOSE);
@@ -488,7 +484,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &[u8]
     let (store, anchors) = (s.store as *const u8, s.anchors as *const Anchor);
     let (store_len, anchor_count) = (s.store_len, usize::from(s.anchor_count));
     let Some(job) = job_for(s, &digest, now_ms) else {
-        return EAGAIN;
+        return RETRY;
     };
     // SAFETY: the store and the anchor table are the instance's heap,
     // written once at load and only read from here on; the job entry is a
@@ -501,7 +497,7 @@ fn dispatch(s: &mut State, handle: i32, opcode: u32, arg: &mut [u8], data: &[u8]
     };
     let walk = walk_for(store, anchors, &chain[..n], request.unix_seconds);
     let Some(verdict) = judge(&walk, job, expected) else {
-        return EAGAIN;
+        return RETRY;
     };
     job.live = 0;
     match verdict {
@@ -525,7 +521,7 @@ fn construct(s: &mut State) -> i32 {
             1,
             &[b"[trust_store] refusing to construct: `bundle` must be an absolute path of at most 255 bytes"],
         );
-        return -1;
+        return abi::answer::FAILED;
     }
     s.store_cap = usize::from(s.bundle_kb) * 1024;
     s.store = take(s, s.store_cap);
@@ -545,7 +541,7 @@ fn construct(s: &mut State) -> i32 {
             1,
             &[b"[trust_store] refusing to construct: the heap does not hold `bundle_kb`, `anchors` and `jobs`"],
         );
-        return -1;
+        return abi::answer::FAILED;
     }
     s.explicit = s.file.configured();
     if !s.explicit {
@@ -584,10 +580,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -1;
+        return INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -2;
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the loader hands a block of at least `State`'s size, zeroed
     // here before it is read as one; every field is valid at all-zero bytes
@@ -596,7 +592,7 @@ pub unsafe extern "C" fn module_new(
         core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
-        s.file.fd = -1;
+        s.file.handle = -1;
         params_def::set_defaults(s);
         if !params.is_null() && params_len > 0 {
             params_def::parse_tlv(s, params, params_len);
@@ -610,7 +606,7 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     // SAFETY: the kernel passes the block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };
@@ -640,7 +636,7 @@ pub unsafe extern "C" fn trust_store_dispatch(
     data_len: usize,
 ) -> i32 {
     if state.is_null() {
-        return EINVAL;
+        return INVALID;
     }
     // SAFETY: the kernel passes the state block `module_new` initialised.
     let s = unsafe { &mut *(state as *mut State) };

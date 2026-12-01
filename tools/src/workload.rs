@@ -115,7 +115,7 @@ pub struct InterfaceBinding {
     pub container_port: u16,
 }
 
-/// A Linux OCI-backed graph node. `execution_class` is `external-hosted`;
+/// A process-host OCI-backed graph node. `execution_class` is `external-hosted`;
 /// `image` must be digest-pinned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,7 +168,7 @@ pub struct WorkloadManifest {
     pub contract: Contract,
     #[serde(default)]
     pub implementations: Vec<Implementation>,
-    /// A service's run-time parameters: its linux graph's `params:`. The
+    /// A service's run-time parameters: its process host graph's `params:`. The
     /// shipped graph names them as `${param:<name>}`; its digest is the
     /// unrendered graph's, and a run substitutes values checked against this
     /// schema ([`crate::params`]).
@@ -524,6 +524,21 @@ pub fn select_implementation<'a>(
     })
 }
 
+/// The implementation a launch on this machine selects: the one for the
+/// build host's `[target] family` and module ABI at Fluxor ABI 1
+/// (`crate::target::build_host`). The refusal names what was looked for.
+pub fn select_for_build_host(m: &WorkloadManifest) -> Result<&Implementation, String> {
+    let host = crate::target::build_host().map_err(|e| e.to_string())?;
+    let family = host.str("target", "family").unwrap_or(host.name);
+    let abi = host.str("target", "module_abi").unwrap_or_default();
+    select_implementation(m, family, abi, 1).ok_or_else(|| {
+        format!(
+            "workload package '{}' has no {family}/{abi}/abi-1 implementation",
+            m.name
+        )
+    })
+}
+
 // ============================================================================
 // Deterministic subgraph namespacing: each workload's modules are qualified into a
 // per-workload namespace before they join the single device graph
@@ -560,10 +575,11 @@ mod tests {
     use super::*;
 
     /// A Quantum-shaped package exercising the full manifest shape (digests are
-    /// synthetic but valid 64-hex; the linux impl carries an OCI-backed broker
+    /// synthetic but valid 64-hex; the process host impl carries an OCI-backed broker
     /// node).
     fn quantum_manifest_json() -> String {
         let d = format!("sha256:{}", "ab".repeat(32)); // 64 hex
+        let host_family = crate::test_host::family();
         format!(
             r#"{{
   "schemaVersion": 1,
@@ -592,14 +608,14 @@ mod tests {
       }}
     }},
     {{
-      "target": {{ "family": "linux", "architecture": "aarch64", "fluxorAbi": 1 }},
+      "target": {{ "family": "{host_family}", "architecture": "aarch64", "fluxorAbi": 1 }},
       "graph": {{ "digest": "{d}" }},
       "modules": [ {{ "name": "protocol_router", "digest": "{d}" }} ],
       "resources": {{ "digest": "{d}" }},
       "externalNodes": [
         {{
           "module": "broker",
-          "executor": "linux.oci",
+          "executor": "{host_family}.oci",
           "executionClass": "external-hosted",
           "image": "registry.example/broker@{d}",
           "interfaceBindings": [ {{ "proxyPort": "mqtt", "kind": "tcp", "containerPort": 1883 }} ]
@@ -664,8 +680,8 @@ mod tests {
         let m = parse_manifest(&quantum_manifest_json()).unwrap();
         let bcm = select_implementation(&m, "bcm2712", "aarch64", 1).unwrap();
         assert!(bcm.external_nodes.is_empty());
-        let linux = select_implementation(&m, "linux", "aarch64", 1).unwrap();
-        assert_eq!(linux.external_nodes.len(), 1);
+        let hosted = select_implementation(&m, crate::test_host::family(), "aarch64", 1).unwrap();
+        assert_eq!(hosted.external_nodes.len(), 1);
         assert!(select_implementation(&m, "rp2350", "thumbv8m", 1).is_none());
     }
 

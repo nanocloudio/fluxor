@@ -637,49 +637,6 @@ pub fn domain_budget_overruns(domain_id: usize) -> u32 {
     unsafe { (*core::ptr::addr_of!(SCHED)).domains.get(domain_id) }.map_or(0, |d| d.budget_overruns)
 }
 
-/// Pre-pass budget overruns of `domain_id` since boot.
-pub fn domain_pre_pass_overruns(domain_id: usize) -> u32 {
-    // SAFETY: scheduler-thread read.
-    unsafe { (*core::ptr::addr_of!(SCHED)).domains.get(domain_id) }
-        .map_or(0, |d| d.pre_pass_overruns)
-}
-
-/// Pre-pass modules assigned to `domain_id`.
-pub fn domain_pre_pass_count(domain_id: usize) -> usize {
-    // SAFETY: scheduler-thread read.
-    unsafe { (*core::ptr::addr_of!(SCHED)).domains.get(domain_id) }
-        .map_or(0, |d| d.pre_pass_count as usize)
-}
-
-/// The pre-pass module at `pos` in `domain_id`'s slot.
-pub fn domain_pre_pass_at(domain_id: usize, pos: usize) -> Option<usize> {
-    // SAFETY: scheduler-thread read.
-    let d = unsafe { (*core::ptr::addr_of!(SCHED)).domains.get(domain_id) }?;
-    if pos >= d.pre_pass_count as usize || pos >= MAX_PRE_PASS_PER_DOMAIN {
-        return None;
-    }
-    Some(d.pre_pass_order[pos] as usize)
-}
-
-/// µs `domain_id` consumed in its most recent pass.
-pub fn domain_budget_us_consumed(domain_id: usize) -> u64 {
-    // SAFETY: scheduler-thread read.
-    unsafe { (*core::ptr::addr_of!(SCHED)).domains.get(domain_id) }
-        .map_or(0, |d| d.budget_consumed_us)
-}
-
-/// Whether a module of `domain_id` reported useful work during the current
-/// graph's walk (the pacer's work signal).
-pub fn domain_pacer_work_pending(domain_id: usize) -> bool {
-    // SAFETY: an atomic read.
-    unsafe {
-        (*core::ptr::addr_of!(SCHED))
-            .domains
-            .get(domain_id.min(MAX_DOMAINS - 1))
-    }
-    .is_some_and(|d| d.pacer_work.load(Ordering::Relaxed))
-}
-
 /// Run `domain_id`'s pre-pass slot: each module once, the slot as a whole
 /// capped at the domain's pre-pass budget (past it the rest wait for the next
 /// pass, and `MON_PRE_PASS_OVERRUN` is logged). Its cost is taken back out
@@ -716,11 +673,13 @@ fn step_domain_pre_pass(
         if used > budget {
             ds.pre_pass_overruns = ds.pre_pass_overruns.saturating_add(1);
             crate::warn!(
-                "MON_PRE_PASS_OVERRUN domain={} elapsed_us={} budget_us={} last_mod={} tick={}",
+                "MON_PRE_PASS_OVERRUN domain={} elapsed_us={} budget_us={} last_mod={} \
+                 overrun_count={} tick={}",
                 domain_id,
                 used,
                 budget,
                 module_idx,
+                ds.pre_pass_overruns,
                 ds.passes(),
             );
             break;
@@ -1345,22 +1304,9 @@ fn note_stack_fence(module_idx: usize) {
     }
 }
 
-/// `StepEffect` codes reported via `REPORT_STEP_EFFECT`. Values are
-/// wire-stable (module SDK ↔ kernel).
-pub mod step_effect {
-    /// No useful work; no known runnable backlog.
-    pub const IDLE: u8 = 0;
-    /// Blocked on external/device/peer progress — does NOT heat the pacer.
-    pub const WAITING: u8 = 1;
-    /// Useful work happened; no immediate same-module re-step.
-    pub const WORK_DONE: u8 = 2;
-    /// More local work can progress, but fairness says yield — heats the
-    /// pacer, no immediate re-step.
-    pub const RUNNABLE_BACKLOG: u8 = 3;
-    /// Useful work and immediate re-step is productive (mirror of the `Burst`
-    /// return; reporting it here also heats the pacer).
-    pub const BURST: u8 = 4;
-}
+/// `StepEffect` codes reported via `REPORT_STEP_EFFECT`: the ABI's, one
+/// definition for the module SDK and the kernel.
+pub use crate::abi::kernel_abi::step_effect;
 
 /// Record a module's `StepEffect`: `WorkDone`/`RunnableBacklog`/`Burst` mark
 /// its domain busy for the pacer (heat only: a re-step still takes a `Burst`

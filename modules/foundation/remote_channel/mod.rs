@@ -118,14 +118,6 @@
 //!   the provider make together, and only when it changes.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -133,7 +125,7 @@ use abi::config::tls::MAX_SESSIONS as TLS_SESSIONS;
 use abi::contracts::exchange as xc;
 use abi::contracts::mesh::remote_session;
 use abi::contracts::net::{mux, net_proto, peer_identity};
-use abi::{errno, SyscallTable};
+use abi::{answer, SyscallTable};
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
@@ -438,6 +430,13 @@ struct Peer {
     /// Its verified key fingerprint (empty without `require_peer`).
     fp: [u8; PEER_TAG_LEN],
     fp_len: u8,
+    /// The verified fingerprint of the session whose records the reassembly
+    /// rings hold, which each inbound record is stamped with. Fixed when a
+    /// session leaves attaching, its rings empty: records still waiting for
+    /// the local output keep their own session's peer whatever holds the
+    /// slot since.
+    rx_fp: [u8; PEER_TAG_LEN],
+    rx_fp_len: u8,
     /// When its last session ended, by `State::clock`.
     gone_at: u32,
     /// When its last session ended, by the wall clock (`retain_ms`).
@@ -930,6 +929,15 @@ fn peer_fp(s: &State, p: usize) -> [u8; PEER_TAG_LEN] {
     out
 }
 
+/// The stamp of the records in peer slot `p`'s rings (`Peer::rx_fp`) as a
+/// prefix: zero past its length.
+fn rx_stamp(s: &State, p: usize) -> [u8; PEER_TAG_LEN] {
+    let mut out = [0u8; PEER_TAG_LEN];
+    let e = &s.peers[p];
+    out[..e.rx_fp_len as usize].copy_from_slice(&e.rx_fp[..e.rx_fp_len as usize]);
+    out
+}
+
 /// Whether peer `p`'s reassembly rings are empty.
 fn rings_empty(s: &State, p: usize) -> bool {
     (0..n_channels(s)).all(|i| s.peers[p].chans[i].ring_used == 0)
@@ -1281,7 +1289,8 @@ unsafe fn bind_link(s: &mut State, l: usize) -> bool {
         .or_else(|| (0..s.n_peers as usize).find(|&p| !s.peers[p].used))
     {
         // A free slot whose last holder's records have all been delivered
-        // first, so those still waiting keep its fingerprint.
+        // first, so the new session need not wait for them to drain; those
+        // still waiting keep their own stamp (`Peer::rx_fp`) either way.
         claim_peer(s, p);
         p
     } else {
@@ -1394,9 +1403,8 @@ unsafe fn expire_peers(s: &mut State, now: u32) {
 }
 
 /// Release peer slot `p` (no session holds it): every record retained for
-/// it, and one being taken for it, is lost to it and counted. Its
-/// fingerprint stays with the slot until it is claimed, so records of it
-/// still waiting for the local output are stamped as its own.
+/// it, and one being taken for it, is lost to it and counted. Records of it
+/// still waiting for the local output keep its stamp (`Peer::rx_fp`).
 unsafe fn expire_peer(s: &mut State, p: usize) {
     let bit = 1u8 << p;
     for i in 0..n_channels(s) {
@@ -1653,6 +1661,11 @@ unsafe fn try_hello(s: &mut State, l: usize) {
     if !rings_empty(s, p) {
         return;
     }
+    // The rings are empty, and only this session fills them from here on.
+    let e = &mut s.peers[p];
+    e.rx_fp = e.fp;
+    e.rx_fp_len = e.fp_len;
+    let lk = &s.links[l];
     if s.transport == TRANSPORT_MUX {
         if lk.local_init {
             if (lk.opening as usize) < n_channels(s) {
@@ -2366,7 +2379,7 @@ unsafe fn deliver_one(s: &mut State, i: usize, p: usize) -> bool {
     let base = head + RECORD_CHARGE;
     let framing = c.entry.framing;
     let tag = tag_len(s, i) as u32;
-    let fp = peer_fp(s, p);
+    let fp = rx_stamp(s, p);
     let mut refused = false;
     if framing == wire::framing::MAILBOX {
         // One write is one record: lay it out flat, prefix first, and hand
@@ -2394,7 +2407,7 @@ unsafe fn deliver_one(s: &mut State, i: usize, p: usize) -> bool {
             if is_x(s, i) {
                 x_delivered(s, p, stage as usize, out_len);
             }
-        } else if r == errno::EAGAIN || r == 0 {
+        } else if r == answer::RETRY || r == 0 {
             // Nothing placed: the consumer has not taken the last.
             return false;
         } else {
@@ -3061,7 +3074,7 @@ unsafe fn take(s: &mut State, i: usize, targets: u8) {
             c.input,
         );
         let n = (sys.channel_read)(input, s.pool.as_mut_ptr().add(at), max);
-        if n == errno::EINVAL {
+        if n == answer::INVALID {
             // Over the maximum: refuse it by flushing it off the edge.
             dev_channel_flush(sys, input);
             s.chans[i].refused_oversize = s.chans[i].refused_oversize.wrapping_add(1);
@@ -3521,7 +3534,7 @@ unsafe fn ingest(s: &mut State, i: usize) {
                 }
                 let at = c.tx_stage as usize - tag;
                 let n = (sys.channel_read)(input, s.pool.as_mut_ptr().add(at), tag + max as usize);
-                if n == errno::EINVAL {
+                if n == answer::INVALID {
                     dev_channel_flush(sys, input);
                     s.chans[i].refused_oversize = s.chans[i].refused_oversize.wrapping_add(1);
                     log(
@@ -3864,7 +3877,7 @@ unsafe fn x_inbound(s: &mut State, p: usize, stage: usize, len: usize) -> (u8, u
         }
     };
     let fp_len = if s.require_peer != 0 {
-        s.peers[p].fp_len as usize
+        s.peers[p].rx_fp_len as usize
     } else {
         0
     };
@@ -3889,7 +3902,7 @@ unsafe fn x_inbound(s: &mut State, p: usize, stage: usize, len: usize) -> (u8, u
             s.pool[to + j] = s.pool[from + j];
         }
     }
-    let fp = s.peers[p].fp;
+    let fp = s.peers[p].rx_fp;
     s.pool[stage + peer_at..stage + peer_at + fp_len].copy_from_slice(&fp[..fp_len]);
     let pl = (fp_len as u16).to_le_bytes();
     s.pool[stage + xc::REQ_PEER_LEN_AT..stage + xc::REQ_PEER_LEN_AT + 2].copy_from_slice(&pl);
@@ -4004,7 +4017,7 @@ unsafe fn far_take(s: &mut State) {
         }
         let (input, stage, max) = (c.input, c.tx_stage as usize, c.entry.max_record as usize);
         let n = (sys.channel_read)(input, s.pool.as_mut_ptr().add(stage), max);
-        if n == errno::EINVAL {
+        if n == answer::INVALID {
             dev_channel_flush(sys, input);
             s.x_discarded = s.x_discarded.wrapping_add(1);
             continue;
@@ -4108,7 +4121,7 @@ unsafe fn near_discard(s: &mut State) {
     );
     for _ in 0..FRAMES_PER_STEP {
         let n = (sys.channel_read)(input, s.pool.as_mut_ptr().add(stage), max);
-        if n == errno::EINVAL {
+        if n == answer::INVALID {
             dev_channel_flush(sys, input);
         } else if n <= 0 {
             return;
@@ -4226,7 +4239,7 @@ unsafe fn wire_exchange(s: &mut State) -> bool {
 /// Refuse to construct, saying why.
 unsafe fn refuse_construct(s: &State, why: &[u8]) -> i32 {
     log(s, 1, why);
-    -22
+    answer::INVALID
 }
 
 /// # Safety
@@ -4246,10 +4259,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -22;
+        return answer::INVALID;
     }
     if state_size < core::mem::size_of::<State>() {
-        return -6;
+        return answer::NO_MEMORY;
     }
     // Zero the whole state: every field below starts from zero unless set.
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
@@ -4325,7 +4338,7 @@ pub unsafe extern "C" fn module_new(
             Ok(t) => t,
             Err(e) => {
                 log(s, 1, TABLE_ERRORS.get(e as usize));
-                return -22;
+                return answer::INVALID;
             }
         }
     };
@@ -4399,7 +4412,7 @@ pub unsafe extern "C" fn module_new(
         s.slots[i].channel = 0xFF;
     }
     if !wire_exchange(s) {
-        return -22;
+        return answer::INVALID;
     }
     if s.transport == TRANSPORT_NET && s.role == ROLE_DIAL && !adopt_authority(s) {
         return refuse_construct(

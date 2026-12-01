@@ -14,12 +14,12 @@ hardware_targets = ["wasm"]
 # together at its last one. A damage frame changes only its regions,
 # and the rest of the canvas keeps its picture.
 
-# The capabilities of a paced raster present surface, as `linux_display`
+# The capabilities of a paced raster present surface, as the host display provider's
 # declares them: the `display` platform stack resolves a wasm variant, and
 # a graph that sends pixels to `display.pixels` builds for either.
 capabilities = ["video.raster", "display.scanout", "presentation.clock"]
 
-# The sink port `pixels`, named as `linux_display.pixels` is, so
+# The sink port `pixels`, named as the host display provider's is, so
 # `<producer>.pixels -> display.pixels` resolves on every target whose
 # display takes pixels.
 [[ports]]

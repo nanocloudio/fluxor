@@ -67,7 +67,7 @@ unsafe fn cont_vault_open_or_generate(
         label,
     };
     let Some(n) = kv::open::encode(&mut arg, &req) else {
-        return -1;
+        return abi::answer::FAILED;
     };
     (sys.provider_call)(
         -1,
@@ -94,7 +94,7 @@ unsafe fn cont_vault_destroy(sys: &SyscallTable, handle: i32) {
 }
 
 /// The continuity master's handle, opening (or generating) it on first use;
-/// the vault's negative errno when it cannot answer (`E_AGAIN` while a
+/// the vault's negative answer when it cannot answer (`RETRY` while a
 /// master it just made is not yet durable).
 unsafe fn cont_master(s: &mut QuicState) -> i32 {
     if s.continuity.master >= 0 {
@@ -129,7 +129,7 @@ unsafe fn cont_derive_key(s: &mut QuicState, flow: &[u8; CONT_FLOW_ID_BYTES], ep
         context: &ctx,
     };
     let Some(n) = kv::derive::encode(&mut arg, &req) else {
-        return -1;
+        return abi::answer::FAILED;
     };
     let sys = &*s.syscalls;
     let rc = (sys.provider_call)(
@@ -141,7 +141,7 @@ unsafe fn cont_derive_key(s: &mut QuicState, flow: &[u8; CONT_FLOW_ID_BYTES], ep
         0,
     );
     if rc < 0 {
-        -1
+        abi::answer::FAILED
     } else {
         rc
     }
@@ -233,11 +233,15 @@ unsafe fn cont_flow_key(s: &mut QuicState, flow: &[u8; CONT_FLOW_ID_BYTES], epoc
         return s.continuity.keys[i].handle;
     }
     let Some(i) = cont_key_alloc(s) else {
-        return -1;
+        return abi::answer::FAILED;
     };
     let h = cont_derive_key(s, flow, epoch);
     if h < 0 {
-        return if h == E_AGAIN { h } else { -1 };
+        return if h == answer::RETRY {
+            h
+        } else {
+            abi::answer::FAILED
+        };
     }
     cont_key_put(s, i, KEY_DERIVED, flow, epoch, h);
     h
@@ -294,7 +298,7 @@ unsafe fn custody_signer(s: &mut QuicState) -> i32 {
         &mut pubk,
     );
     if h < 0 {
-        return -1;
+        return abi::answer::FAILED;
     }
     s.continuity.signer = h;
     s.continuity.signer_pub = pubk;
@@ -348,7 +352,7 @@ const CONT_VAULT_MS: u64 = 5_000;
 /// op, challenge, evidence).
 pub const VAULT_HELD_MAX: usize = sc::FLOW_HEADER_LEN + 1 + 32 + sc::custody::EVIDENCE_MAX;
 
-/// A command whose flow key the vault cannot answer yet (`E_AGAIN`) is
+/// A command whose flow key the vault cannot answer yet (`RETRY`) is
 /// held whole and handled again at the next step, the commands behind it
 /// unread. False once it has waited `CONT_VAULT_MS`: it is answered as
 /// refused.
@@ -500,7 +504,7 @@ unsafe fn custody_attest_step(s: &mut QuicState) {
         sig.as_mut_ptr(),
         sig.len(),
     );
-    let sig_len = if rc == E_AGAIN || rc == abi::errno::EBUSY {
+    let sig_len = if rc == answer::RETRY || rc == abi::answer::BUSY {
         if dev_millis(sys).wrapping_sub(job.since_ms) <= CUSTODY_SIGN_MS {
             return;
         }
@@ -628,7 +632,7 @@ unsafe fn custody_wrap(
         return Err((sc::STATUS_STALE_EPOCH, cu::why::NO_FLOW));
     }
     let key = cont_flow_key(s, flow, epoch);
-    if key == E_AGAIN {
+    if key == answer::RETRY {
         return Err(VAULT_PENDING);
     }
     if key < 0 {

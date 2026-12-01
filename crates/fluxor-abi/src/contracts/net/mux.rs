@@ -334,11 +334,11 @@ pub use super::super::super::registry::msg::mux::MSG_MUX_STREAM_STOPPED;
 // Opcodes 0xCC and 0xCD are unallocated.
 
 /// Generic session-scoped error.
-/// Payload: [session_id: u32 LE] [errno: i8].
+/// Payload: [session_id: u32 LE] [answer: i8].
 pub use super::super::super::registry::msg::mux::MSG_MUX_SESSION_ERROR;
 
 /// Generic stream-scoped error.
-/// Payload: [session_id: u32 LE] [stream_id: u32 LE] [errno: i8].
+/// Payload: [session_id: u32 LE] [stream_id: u32 LE] [answer: i8].
 ///
 /// This is how a refused reliable command is reported. A provider that
 /// cannot take a `CMD_MUX_STREAM_SEND` whole — no capacity, no

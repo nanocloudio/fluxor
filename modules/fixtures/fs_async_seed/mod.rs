@@ -12,7 +12,7 @@
 //! ```text
 //! [fs_async_seed] durable /ASY0003.DAT
 //! [fs_async_seed] DONE n=8 rounds=1
-//! [fs_async_seed] FAIL <phase> rc=-<errno>
+//! [fs_async_seed] FAIL <phase> rc=-<answer>
 //! ```
 //!
 //! With `rounds` above 1, every pass past the first rewrites each file in
@@ -31,14 +31,6 @@
 //! transport is up.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -79,14 +71,14 @@ fluxor_rt::name_table!(
 /// Steps between repeats of the verdict line (the first can be emitted
 /// before the log's transport is up).
 const BEAT_STEPS: u32 = 5000;
-/// A provider answering `EAGAIN` this many steps running is not busy any
+/// A provider answering `RETRY` this many steps running is not busy any
 /// more, and saying so beats a scenario timeout with nothing to read.
 const MAX_WAITS: u32 = 200_000;
 
 #[repr(C)]
 struct SeedState {
     syscalls: *const SyscallTable,
-    fd: i32,
+    file: i32,
     phase: u8,
     finished: u8,
     failed: u8,
@@ -272,10 +264,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<SeedState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut SeedState);
         core::ptr::write_bytes(
@@ -284,7 +276,7 @@ pub unsafe extern "C" fn module_new(
             core::mem::size_of::<SeedState>(),
         );
         s.syscalls = syscalls as *const SyscallTable;
-        s.fd = -1;
+        s.file = -1;
         let is_tlv =
             !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01;
         if is_tlv {
@@ -334,7 +326,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
     s.waits += 1;
     if s.waits > MAX_WAITS {
-        return fail(s, E_AGAIN);
+        return fail(s, answer::RETRY);
     }
 
     match s.phase {
@@ -347,13 +339,13 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
                 return fail(s, rc);
             }
-            s.fd = rc;
+            s.file = rc;
             s.progress = 0;
             s.phase = PH_WRITE;
             s.waits = 0;
@@ -379,14 +371,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 i += 1;
             }
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_WRITE,
                 core::ptr::null_mut(),
                 0,
                 chunk.as_mut_ptr(),
                 n,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -399,14 +391,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_SUBMIT => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_FSYNC_SUBMIT,
                 s.ticket.as_mut_ptr(),
                 8,
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -419,14 +411,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_POLL => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_FSYNC_POLL,
                 s.ticket.as_mut_ptr(),
                 8,
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == FENCE_PENDING || rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == FENCE_PENDING || rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -441,20 +433,20 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
 
         PH_CLOSE => {
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_CLOSE,
                 core::ptr::null_mut(),
                 0,
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
                 return fail(s, rc);
             }
-            s.fd = -1;
+            s.file = -1;
             s.idx += 1;
             s.waits = 0;
             if s.idx >= s.count {
@@ -481,7 +473,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc < 0 {
@@ -489,10 +481,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 s.vbad += 1;
                 s.vmismatch = 0;
                 s.phase = PH_VCLOSE;
-                s.fd = -1;
+                s.file = -1;
                 return StepReturn::Continue;
             }
-            s.fd = rc;
+            s.file = rc;
             s.progress = 0;
             s.vmismatch = 0;
             s.phase = PH_VREAD;
@@ -519,14 +511,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             };
             let mut chunk = [0u8; CHUNK];
             let rc = (sys.provider_call)(
-                s.fd,
+                s.file,
                 FS_READ,
                 core::ptr::null_mut(),
                 0,
                 chunk.as_mut_ptr(),
                 n,
             );
-            if rc == E_AGAIN || rc == E_INPROGRESS {
+            if rc == answer::RETRY || rc == answer::IN_PROGRESS {
                 return StepReturn::Continue;
             }
             if rc <= 0 {
@@ -550,16 +542,16 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         }
 
         PH_VCLOSE => {
-            if s.fd >= 0 {
+            if s.file >= 0 {
                 let _ = (sys.provider_call)(
-                    s.fd,
+                    s.file,
                     FS_CLOSE,
                     core::ptr::null_mut(),
                     0,
                     core::ptr::null_mut(),
                     0,
                 );
-                s.fd = -1;
+                s.file = -1;
             }
             s.idx += 1;
             s.waits = 0;

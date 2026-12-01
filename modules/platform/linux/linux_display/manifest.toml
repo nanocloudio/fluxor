@@ -22,6 +22,8 @@ channels = [
 args = ["mode", "path", "width", "height", "scale"]
 # A frame is never dropped part-way: a full lane holds the rasteriser.
 overload = "block"
+# It may drive the host's display devices directly.
+privileges = ["display"]
 
 # Every record on `pixels` is a region header
 # (`abi::contracts::video_raster`) and that region's pixels, in RGB565 or

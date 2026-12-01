@@ -41,10 +41,10 @@ pub fn edge_peer(module_idx: usize, port_type: u8, index: u8) -> Option<(usize, 
 }
 
 /// Read a port channel handle for a module.
-/// Returns -1 if unset or out of range.
+/// Returns `NO_CHANNEL` if unset or out of range.
 pub fn get_module_port(module_idx: usize, port_type: u8, port_index: u8) -> i32 {
     if module_idx >= module_slots() {
-        return -1;
+        return NO_CHANNEL;
     }
     // SAFETY: SCHED scheduler-thread owned; module_idx bounded above.
     let ports = unsafe { &SCHED.ports[module_idx] };
@@ -54,24 +54,24 @@ pub fn get_module_port(module_idx: usize, port_type: u8, port_index: u8) -> i32 
             if idx < MAX_PORTS {
                 ports.in_chans[idx]
             } else {
-                -1
+                NO_CHANNEL
             }
         }
         1 => {
             if idx < MAX_PORTS {
                 ports.out_chans[idx]
             } else {
-                -1
+                NO_CHANNEL
             }
         }
         2 => {
             if idx < MAX_PORTS {
                 ports.ctrl_chans[idx]
             } else {
-                -1
+                NO_CHANNEL
             }
         }
-        _ => -1,
+        _ => NO_CHANNEL,
     }
 }
 
@@ -704,16 +704,6 @@ pub fn current_module_id() -> ModuleId {
     }
 }
 
-/// Return the module index a specific core is currently stepping. Lets a
-/// sibling core (e.g. core 0) identify which module another core is stuck in
-/// when that core's tick count has frozen — a cross-core hang diagnostic.
-pub fn module_index_on_core(core: usize) -> usize {
-    if core >= MAX_DOMAINS {
-        return 0;
-    }
-    CURRENT_MODULE_PER_CORE[core].load(crate::arch::atomic::Ordering::Relaxed) as usize
-}
-
 /// Record the arena the loader allocated for `idx`, so `arena_get` hands
 /// the module the same region its `heap_alloc` draws from and teardown has
 /// one range to reclaim. The loader is the allocator because it is the half
@@ -1032,57 +1022,6 @@ pub fn store_dynamic_module(idx: usize, dm: DynamicModule) {
 pub fn graph_sample_rate() -> u32 {
     // SAFETY: scheduler-thread-only read.
     unsafe { SCHED.graph_sample_rate }
-}
-
-/// Snapshot of the currently-loaded graph's top-level identity. Used by
-/// diagnostics and
-/// by tools that need to fingerprint a running configuration without
-/// re-reading the binary blob (e.g. to skip a reconfigure when the
-/// proposed graph hash matches what's already loaded).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GraphSnapshot {
-    /// The config blob's CRC-32, as the parser verified it.
-    pub config_checksum: u32,
-    /// Module count in the compiled graph.
-    pub module_count: u16,
-    /// Compiled edge count (past 255 on the host profile).
-    pub edge_count: u16,
-    /// Tick interval in microseconds (`0` = default `DEFAULT_TICK_US`).
-    pub tick_us: u32,
-    /// Graph-level sample rate (`0` = not configured).
-    pub sample_rate: u32,
-}
-
-/// Build a `GraphSnapshot` from the current `STATIC_CONFIG` and `SCHED`.
-/// Safe to call after `populate_static_state` + `prepare_graph` have run;
-/// before that returns a zero-filled snapshot (every field 0).
-pub fn graph_snapshot() -> GraphSnapshot {
-    // SAFETY: scheduler-thread-only read; static_config/SCHED stable
-    // after populate_static_state + prepare_graph.
-    let cfg = unsafe {
-        let p = &raw const STATIC_CONFIG;
-        &*p
-    };
-    // SAFETY: as above.
-    let sched = unsafe {
-        let p = &raw const SCHED;
-        &*p
-    };
-    GraphSnapshot {
-        config_checksum: cfg.header.checksum,
-        module_count: cfg.module_count,
-        edge_count: cfg.edge_count,
-        tick_us: cfg.header.tick_us as u32,
-        sample_rate: sched.graph_sample_rate,
-    }
-}
-
-/// Set the graph-level sample rate (called from config parsing).
-pub fn set_graph_sample_rate(rate: u32) {
-    // SAFETY: scheduler-thread-only mutation; called from config parse.
-    unsafe {
-        SCHED.graph_sample_rate = rate;
-    }
 }
 
 /// Return the configured tick period in microseconds.

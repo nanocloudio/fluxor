@@ -34,6 +34,8 @@ channels = [
 args = ["resident_mb", "staging_kb"]
 # Work is never dropped: a full lane holds the producer.
 overload = "block"
+# It drives the host's graphics devices.
+privileges = ["display"]
 
 [capability_facts."gpu.compute"]
 backend  = "wgpu_native"

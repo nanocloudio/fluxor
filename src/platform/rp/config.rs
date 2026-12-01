@@ -5,6 +5,7 @@
 //! SPI/I2C/PIO/GPIO, and produces a ResourcePlan consumed by main.rs init
 //! code. Pure function: no side effects, no hardware access.
 
+use crate::abi::wire::le;
 use crate::kernel::boot::config::{
     FlashLayout, GpioConfig, GpioDirection, GpioLevel, GpioPull, MAX_I2C_BUSES, MAX_SPI_BUSES,
 };
@@ -126,14 +127,6 @@ const UART_RECORD_LEN: usize = 8;
 const GPIO_RECORD_LEN: usize = 5;
 const PIO_RECORD_LEN: usize = 4;
 
-fn le16(b: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([b[at], b[at + 1]])
-}
-
-fn le32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
-}
-
 /// Decode the boot blob's `HWRP` payload. Little-endian:
 ///
 /// ```text
@@ -207,7 +200,7 @@ pub fn decode_hardware(p: &[u8]) -> Result<HardwareConfig, &'static str> {
             miso: r[1],
             mosi: r[2],
             sck: r[3],
-            freq_hz: le32(r, 4),
+            freq_hz: le::read_u32(r, 4),
         });
     }
     for slot in hw.i2c.iter_mut().take(i2c_n) {
@@ -216,7 +209,7 @@ pub fn decode_hardware(p: &[u8]) -> Result<HardwareConfig, &'static str> {
             bus: r[0],
             sda: r[1],
             scl: r[2],
-            freq_hz: le32(r, 4),
+            freq_hz: le::read_u32(r, 4),
         });
     }
     for slot in hw.uart.iter_mut().take(uart_n) {
@@ -225,7 +218,7 @@ pub fn decode_hardware(p: &[u8]) -> Result<HardwareConfig, &'static str> {
             bus: r[0],
             tx_pin: r[1],
             rx_pin: r[2],
-            baudrate: le32(r, 4),
+            baudrate: le::read_u32(r, 4),
         });
     }
     for slot in hw.gpio.iter_mut().take(gpio_n) {
@@ -248,7 +241,7 @@ pub fn decode_hardware(p: &[u8]) -> Result<HardwareConfig, &'static str> {
             } else {
                 GpioLevel::Low
             },
-            owner_module_id: le16(r, 3),
+            owner_module_id: le::read_u16(r, 3),
         });
     }
     for slot in hw.pio.iter_mut().take(pio_n) {

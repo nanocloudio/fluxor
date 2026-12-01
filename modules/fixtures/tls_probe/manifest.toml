@@ -1,7 +1,7 @@
 version = "1.0.0"
 # Every target the tls module lists: the probe is how a TLS client
 # handshake is proven on a board.
-hardware_targets = ["rp2350", "bcm2712", "linux"]
+hardware_targets = ["rp2350", "bcm2712", "process"]
 # Its retry backoff is wall-clock; everything else is per-frame.
 timer_class = "wall_clock"
 

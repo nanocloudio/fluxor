@@ -1,5 +1,5 @@
 version = "2.0.0"
-hardware_targets = ["rp2350", "bcm2712", "linux", "uefi"]
+hardware_targets = ["rp2350", "bcm2712", "process", "uefi"]
 # Filesystem state machines are readiness-driven; diagnostic/native telemetry
 # cadence uses dev_millis and contains no scheduler-step deadline.
 timer_class = "wall_clock"
@@ -26,7 +26,7 @@ content_type = "OctetStream"
 contract = "storage.block"
 required = true
 # The volume is mounted from what arrives here: until then every FS call
-# answers EAGAIN, so a module that feeds this port cannot also be one of
+# answers RETRY, so a module that feeds this port cannot also be one of
 # this filesystem's callers (the composer refuses it).
 gates_readiness = true
 

@@ -228,7 +228,7 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
     //
     // A module that calls a module-provided contract (`key_vault`) claims
     // it, so a graph without the provider is refused at compose rather than
-    // answered ENOSYS at the first call.
+    // answered UNKNOWN_OP at the first call.
     results.push(if skip.hygiene {
         skipped("contract-claims")
     } else {
@@ -638,7 +638,7 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
     // and `fluxor publish` publishes nothing else, so this phase checks each
     // shippable the way the publish reads it: every stack parses, versions
     // and renders, and composes only modules a consumer can find; every
-    // package's linux graphs, includes expanded and rendered with their
+    // package's process host graphs, includes expanded and rendered with their
     // params' defaults and examples, pass the same `build --check` a plain
     // graph does — after the module build, for the same reason as the
     // examples phase. Omitted when the project ships nothing.
@@ -938,7 +938,15 @@ fn clippy_downstream(project_root: &Path) -> std::result::Result<(), String> {
 /// build configuration. `fluxor lint` runs the first, the host tools,
 /// alone: the rest compile per target and belong to the gate.
 fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
-    let matrix: &[ClippyJob<'_>] = &[
+    // The host lane and the host providers (every crate under `hosts/<h>/`
+    // of a host whose TOML sets `host_providers`), and each process host's
+    // runtime binary: rows derived from the target catalog.
+    let host_jobs = host_clippy_jobs(project_root);
+    let host_args: Vec<Vec<&str>> = host_jobs
+        .iter()
+        .map(|j| j.args.iter().map(String::as_str).collect())
+        .collect();
+    let mut matrix: Vec<ClippyJob<'_>> = vec![
         // Host tools — all features enabled.
         ClippyJob {
             label: "tools",
@@ -973,153 +981,6 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             ],
             feature_gate: None,
             package_gate: Some("fluxor-rig-observers"),
-            env: &[],
-        },
-        // The host lane and the host providers: shipped binaries of their own
-        // crates (`hosts/linux/`), each holding a third-party tree the runtime
-        // does not link, so each crate is a job of its own like the observers.
-        ClippyJob {
-            label: "host-lane",
-            cwd: "hosts/linux/lane",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-host-lane"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-hsm",
-            cwd: "hosts/linux/hsm",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-hsm"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-net",
-            cwd: "hosts/linux/net",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-net"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-window",
-            cwd: "hosts/linux/window",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-window"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-playback",
-            cwd: "hosts/linux/playback",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-playback"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-evdev",
-            cwd: "hosts/linux/evdev",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-evdev"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-eth",
-            cwd: "hosts/linux/eth",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-eth"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-terminal",
-            cwd: "hosts/linux/terminal",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-terminal"),
-            env: &[],
-        },
-        ClippyJob {
-            label: "provider-gpu",
-            cwd: "hosts/linux/gpu",
-            args: &[
-                "clippy",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            feature_gate: None,
-            package_gate: Some("fluxor-provider-gpu"),
             env: &[],
         },
         // The UEFI loader, on the firmware's PE target: its own crate, so its
@@ -1159,30 +1020,6 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
                 "target-feature=+aes,+sha2,+neon",
             ],
             feature_gate: Some("host-uefi"),
-            package_gate: None,
-            env: &[],
-        },
-        // Linux host kernel binary.
-        ClippyJob {
-            label: "kernel host-linux",
-            cwd: "",
-            args: &[
-                "clippy",
-                "--release",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-                "--bin",
-                "fluxor-linux",
-                "--no-default-features",
-                "--features",
-                "host-linux",
-                "--",
-                "-D",
-                "warnings",
-                "-C",
-                "target-feature=+aes,+sha2,+neon",
-            ],
-            feature_gate: Some("host-linux"),
             package_gate: None,
             env: &[],
         },
@@ -1292,7 +1129,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
                 "clippy",
                 "--all-targets",
                 "--target",
-                "aarch64-unknown-linux-gnu",
+                HARNESS_TARGET,
                 "--",
                 "-D",
                 "warnings",
@@ -1302,6 +1139,19 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
             env: &[],
         },
     ];
+    // After the tools and the rig observers, as the static rows were.
+    let at = matrix.len().min(2);
+    matrix.splice(
+        at..at,
+        host_jobs.iter().zip(&host_args).map(|(j, args)| ClippyJob {
+            label: &j.label,
+            cwd: &j.cwd,
+            args,
+            feature_gate: j.feature_gate.as_deref(),
+            package_gate: j.package_gate.as_deref(),
+            env: &[],
+        }),
+    );
     // Each kernel job is keyed by the feature it builds with; the
     // foundation jobs are keyed by package name. Either gate failing
     // means the job doesn't apply to this workspace (e.g., a slim
@@ -1311,7 +1161,7 @@ fn clippy_matrix(project_root: &Path) -> std::result::Result<(), String> {
     let workspace_packages = workspace_package_set(project_root);
 
     let mut failures = Vec::new();
-    for job in matrix {
+    for job in &matrix {
         if let Some(feat) = job.feature_gate {
             if !workspace_features.contains(feat) {
                 continue;
@@ -1386,6 +1236,137 @@ fn workspace_feature_set(project_root: &Path) -> std::collections::HashSet<Strin
         }
     }
     feats
+}
+
+/// A clippy row derived from the target catalog ([`host_clippy_jobs`]).
+struct HostClippyJob {
+    label: String,
+    cwd: String,
+    args: Vec<String>,
+    feature_gate: Option<String>,
+    package_gate: Option<String>,
+}
+
+/// A crate of a host's providers: `hosts/<host>/<crate>/` of a host whose
+/// TOML sets `host_providers`, its package name, and the host's triple.
+struct HostCrate {
+    cwd: String,
+    package: String,
+    rust_target: String,
+}
+
+/// Every crate under `hosts/<h>/` (`<h>/*/Cargo.toml`) of each catalog host
+/// whose TOML sets `[target] host_providers`, built for its `[build]
+/// rust_target`, in name order.
+fn host_crates(project_root: &Path) -> Vec<HostCrate> {
+    let mut out = Vec::new();
+    for h in crate::target::hosts() {
+        if h.bool("target", "host_providers") != Some(true) {
+            continue;
+        }
+        let Some(rust_target) = h.str("build", "rust_target") else {
+            continue;
+        };
+        let dir = project_root.join("hosts").join(h.name);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut crates: Vec<HostCrate> = entries
+            .flatten()
+            .filter_map(|e| {
+                let manifest = e.path().join("Cargo.toml");
+                let text = std::fs::read_to_string(&manifest).ok()?;
+                let doc: toml::Table = toml::from_str(&text).ok()?;
+                let package = doc.get("package")?.get("name")?.as_str()?.to_string();
+                let name = e.file_name().to_str()?.to_string();
+                Some(HostCrate {
+                    cwd: format!("hosts/{}/{name}", h.name),
+                    package,
+                    rust_target: rust_target.to_string(),
+                })
+            })
+            .collect();
+        crates.sort_by(|a, b| a.cwd.cmp(&b.cwd));
+        out.extend(crates);
+    }
+    out
+}
+
+/// The process hosts whose runtime binary this machine builds for the
+/// harness: `(rust_target, runtime_bin, cargo_features)` of each catalog
+/// process host declaring `[build] runtime_bin`.
+fn process_runtime_builds() -> Vec<(String, String, Vec<String>)> {
+    crate::target::process_hosts()
+        .filter_map(|h| {
+            Some((
+                h.str("build", "rust_target")?.to_string(),
+                h.str("build", "runtime_bin")?.to_string(),
+                h.strs("build", "cargo_features")
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            ))
+        })
+        .collect()
+}
+
+/// The clippy rows the target catalog derives: one per host crate
+/// ([`host_crates`]), and each process host's runtime binary with its
+/// cargo features.
+fn host_clippy_jobs(project_root: &Path) -> Vec<HostClippyJob> {
+    let mut jobs: Vec<HostClippyJob> = host_crates(project_root)
+        .into_iter()
+        .map(|c| HostClippyJob {
+            label: c.package.trim_start_matches("fluxor-").to_string(),
+            cwd: c.cwd,
+            args: [
+                "clippy",
+                "--target",
+                &c.rust_target,
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+            feature_gate: None,
+            package_gate: Some(c.package),
+        })
+        .collect();
+    for (rust_target, bin, features) in process_runtime_builds() {
+        let Some(first) = features.first().cloned() else {
+            continue;
+        };
+        let features = features.join(",");
+        jobs.push(HostClippyJob {
+            label: format!("kernel {first}"),
+            cwd: String::new(),
+            args: [
+                "clippy",
+                "--release",
+                "--target",
+                &rust_target,
+                "--bin",
+                &bin,
+                "--no-default-features",
+                "--features",
+                &features,
+                "--",
+                "-D",
+                "warnings",
+                "-C",
+                "target-feature=+aes,+sha2,+neon",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+            feature_gate: Some(first),
+            package_gate: None,
+        });
+    }
+    jobs
 }
 
 struct ClippyJob<'a> {
@@ -1552,13 +1533,16 @@ pub(crate) fn cargo_host_tools_dir(project_root: &Path) -> Option<PathBuf> {
     (dir != root && dir.join("Cargo.toml").is_file()).then_some(dir)
 }
 
-/// The triple the `irq` harness suites are built and run for. One spelling,
-/// because the phase that runs them and the step that provides their binary
-/// have to agree: a binary under another triple is a binary those tests skip.
-const HARNESS_TARGET: &str = "aarch64-unknown-linux-gnu";
+/// The triple the `irq` harness suites are built and run for: the one the
+/// tools were built for, the machine they run on. One spelling, because the
+/// phase that runs them and the step that provides their binary have to
+/// agree: a binary under another triple is a binary those tests skip.
+const HARNESS_TARGET: &str = env!("FLUXOR_HOST_TRIPLE");
 
-/// Build `fluxor-linux` so the test suites and the project's E2E scripts have
-/// the binary they drive, and have the CURRENT one.
+/// Build the process host's runtime binary (`[build] runtime_bin` of each
+/// catalog process host built for [`HARNESS_TARGET`]) so the test suites and
+/// the project's E2E scripts have the binary they drive, and have the CURRENT
+/// one.
 ///
 /// Those tests boot the production binary and observe it as a user would. When
 /// it is absent each one prints a skip line and RETURNS — which libtest records
@@ -1573,52 +1557,66 @@ const HARNESS_TARGET: &str = "aarch64-unknown-linux-gnu";
 ///
 /// The host providers are built with it, into the same directory: the
 /// runtime finds a provider beside itself, and the harness's lane suites start
-/// them from there (`fluxor-lane-loopback` and every `fluxor-provider-*`).
+/// them from there (the lane's test provider and every provider).
 fn build_host_binary(project_root: &Path, verbose: bool) -> std::result::Result<(), String> {
     if verbose {
-        println!("  building fluxor-linux and the host providers for the test suites");
+        println!("  building the host runtime and the host providers for the test suites");
     }
-    cargo_in(project_root, &host_binary_build_args())?;
-    cargo_in(project_root, &host_provider_build_args())
+    for args in host_binary_build_args() {
+        cargo_in(
+            project_root,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+    }
+    let providers = host_provider_build_args(project_root);
+    if providers.iter().any(|a| a == "-p") {
+        cargo_in(
+            project_root,
+            &providers.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+    }
+    Ok(())
 }
 
-/// The host provider crates: every one `[project].runtimes` publishes, and
-/// the lane's test provider. Built for [`HARNESS_TARGET`] in release mode,
-/// so they land beside `fluxor-linux`.
-const HOST_PROVIDER_PACKAGES: [&str; 9] = [
-    "fluxor-host-lane",
-    "fluxor-provider-eth",
-    "fluxor-provider-evdev",
-    "fluxor-provider-gpu",
-    "fluxor-provider-hsm",
-    "fluxor-provider-net",
-    "fluxor-provider-playback",
-    "fluxor-provider-terminal",
-    "fluxor-provider-window",
-];
-
-/// The `cargo` arguments that build [`HOST_PROVIDER_PACKAGES`]' binaries.
-fn host_provider_build_args() -> Vec<&'static str> {
-    let mut args = vec!["build", "--release", "--target", HARNESS_TARGET, "--bins"];
-    for p in HOST_PROVIDER_PACKAGES {
-        args.extend_from_slice(&["-p", p]);
+/// The `cargo` arguments that build the host crates' binaries (every crate
+/// [`host_crates`] finds for [`HARNESS_TARGET`]), in release mode, so they
+/// land beside the runtime.
+fn host_provider_build_args(project_root: &Path) -> Vec<String> {
+    let mut args: Vec<String> = ["build", "--release", "--target", HARNESS_TARGET, "--bins"]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+    for c in host_crates(project_root) {
+        if c.rust_target == HARNESS_TARGET {
+            args.extend(["-p".to_string(), c.package]);
+        }
     }
     args
 }
 
-/// The `cargo` arguments that build the host runtime for [`HARNESS_TARGET`].
-fn host_binary_build_args() -> [&'static str; 9] {
-    [
-        "build",
-        "--release",
-        "--bin",
-        "fluxor-linux",
-        "--no-default-features",
-        "--features",
-        "host-linux",
-        "--target",
-        HARNESS_TARGET,
-    ]
+/// The `cargo` arguments that build each process host's runtime for
+/// [`HARNESS_TARGET`].
+fn host_binary_build_args() -> Vec<Vec<String>> {
+    process_runtime_builds()
+        .into_iter()
+        .filter(|(triple, _, _)| triple == HARNESS_TARGET)
+        .map(|(triple, bin, features)| {
+            [
+                "build",
+                "--release",
+                "--bin",
+                &bin,
+                "--no-default-features",
+                "--features",
+                &features.join(","),
+                "--target",
+                &triple,
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect()
+        })
+        .collect()
 }
 
 /// The UNIT-test invocation: `(directory, args)`, or `None` with no cargo tree.
@@ -1806,9 +1804,9 @@ fn run_contract_claims(project_root: &Path) -> std::result::Result<(), String> {
 /// The executable of the CLI running this gate, or `None` when it is gone.
 ///
 /// A concurrent `cargo build` replaces the running binary by rename, after
-/// which `current_exe()` names a deleted inode and spawning it fails ENOENT.
-/// `/proc/self/exe` still execs the original image, so [`self_invoke`] falls
-/// back to it; a child that must LOCATE the CLI by path cannot, since that
+/// which `current_exe()` names a deleted inode and spawning it fails NOT_FOUND.
+/// The host binding's own-executable path (`crate::hosts::own_exe`) still
+/// execs the original image, so [`self_invoke`] falls back to it; a child that must LOCATE the CLI by path cannot, since that
 /// link names the child's own image.
 fn running_exe() -> Option<PathBuf> {
     std::env::current_exe().ok().filter(|p| p.exists())
@@ -1819,14 +1817,10 @@ fn running_exe() -> Option<PathBuf> {
 /// `blobs/sha256/<hex>` — spawning it bare puts the hex digest in the child's
 /// argv[0] and the busybox applet dispatch fires instead of the subcommand
 /// parse. Pin argv[0].
-pub(crate) fn self_invoke() -> Command {
-    let exe = running_exe().unwrap_or_else(|| {
-        if cfg!(target_os = "linux") {
-            PathBuf::from("/proc/self/exe")
-        } else {
-            "fluxor".into()
-        }
-    });
+pub fn self_invoke() -> Command {
+    let exe = running_exe()
+        .or_else(crate::hosts::own_exe)
+        .unwrap_or_else(|| "fluxor".into());
     let mut cmd = Command::new(exe);
     #[cfg(unix)]
     {
@@ -1997,7 +1991,7 @@ fn run_examples(project_root: &Path) -> std::result::Result<(), String> {
             continue;
         }
         // Tracked in an index but absent from disk. Build-checking it
-        // yields a bare ENOENT that names no cause, so say the cause:
+        // yields a bare NOT_FOUND that names no cause, so say the cause:
         // an index (commonly the shadow one) still lists a file a
         // deletion removed. Distinguishing this from a broken graph is
         // the difference between "fix your config" and "fix your index".
@@ -3413,11 +3407,6 @@ pub fn all_ok(results: &[PhaseResult]) -> bool {
     results.iter().all(|r| r.status != PhaseStatus::Failed)
 }
 
-// `PathBuf` is referenced in the public signature above; keep the
-// import live even when no other path operations land in this file.
-#[allow(dead_code, reason = "imported for the public signature of `run`")]
-type _PathBufRef = PathBuf;
-
 /// Register location, from `[ci] limit_register`, defaulting to the
 /// standard path. A project keeping its register elsewhere says so once.
 fn limit_register_path(project_root: &Path) -> String {
@@ -3873,37 +3862,60 @@ mod tests {
     /// harness suites run under, in release mode.
     #[test]
     fn the_host_binary_build_names_the_harness_target() {
-        let args = host_binary_build_args();
+        let all = host_binary_build_args();
+        let args = all
+            .first()
+            .expect("the process host builds for this triple");
         assert_eq!(args[0], "build");
-        assert!(args.contains(&"--release"));
+        assert!(args.iter().any(|a| a == "--release"));
         assert!(args.windows(2).any(|w| w == ["--target", HARNESS_TARGET]));
-        assert!(args.windows(2).any(|w| w == ["--bin", "fluxor-linux"]));
+        let bin = crate::test_host::runtime_bin();
+        assert!(args.windows(2).any(|w| w[0] == "--bin" && w[1] == bin));
     }
 
-    /// The host providers are built beside the runtime, for the same triple.
+    /// The host providers are built beside the runtime, for the same triple:
+    /// every crate under the process host's `hosts/<h>/`.
     #[test]
     fn the_host_providers_build_beside_the_runtime() {
-        let args = host_provider_build_args();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let args = host_provider_build_args(&root);
         assert_eq!(args[0], "build");
-        assert!(args.contains(&"--release"));
+        assert!(args.iter().any(|a| a == "--release"));
         assert!(args.windows(2).any(|w| w == ["--target", HARNESS_TARGET]));
-        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-hsm"]));
-        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-net"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-p", "fluxor-provider-window"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-p", "fluxor-provider-playback"]));
-        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-gpu"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-p", "fluxor-provider-evdev"]));
-        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-provider-eth"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["-p", "fluxor-provider-terminal"]));
-        assert!(args.windows(2).any(|w| w == ["-p", "fluxor-host-lane"]));
+        for p in [
+            "fluxor-provider-hsm",
+            "fluxor-provider-net",
+            "fluxor-provider-window",
+            "fluxor-provider-playback",
+            "fluxor-provider-gpu",
+            "fluxor-provider-eth",
+            "fluxor-provider-terminal",
+            "fluxor-host-lane",
+        ] {
+            assert!(args.windows(2).any(|w| w == ["-p", p]), "{p}: {args:?}");
+        }
+        // The rows are the directory's crates, and only those.
+        let dir = root.join("hosts").join(crate::test_host::host());
+        let crates = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().join("Cargo.toml").is_file())
+            .count();
+        assert_eq!(args.iter().filter(|a| *a == "-p").count(), crates);
+    }
+
+    /// Every host crate is a clippy row, and the process host's runtime one,
+    /// derived from the catalog rather than listed.
+    #[test]
+    fn host_clippy_rows_come_from_the_catalog() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let jobs = host_clippy_jobs(&root);
+        assert!(jobs.iter().any(|j| j.label == "host-lane"));
+        assert!(jobs.iter().any(|j| j.label == "provider-net"));
+        let bin = crate::test_host::runtime_bin();
+        assert!(jobs
+            .iter()
+            .any(|j| j.feature_gate.is_some() && j.args.iter().any(|a| a == bin)));
     }
 
     /// A tree whose every lib and bin root lies under a directory that forbids

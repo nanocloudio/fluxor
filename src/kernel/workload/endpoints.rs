@@ -23,7 +23,7 @@
 //! address: its owners count as sharing the node's.
 
 use crate::abi::contracts::net::net_proto::grant;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 use crate::kernel::workload::owner::{OwnerHandle, OWNER_TABLE_SLOTS};
 
 /// One endpoint: `[protocol u8][port u16 LE]`.
@@ -118,11 +118,11 @@ fn held_elsewhere(me: OwnerHandle, ep: &Endpoint) -> bool {
 
 /// Grant the just-admitted owner `owner` the endpoints `endpoints`, each
 /// `[protocol u8][port u16 LE]`, and with `own_address` confine it to
-/// addresses of its own. `EINVAL` for a malformed endpoint (a protocol
-/// other than tcp or udp, port 0, one named twice), `E2BIG` past
-/// [`grant::MAX_ADMITTED_ENDPOINTS`], `EEXIST` for one that another live
+/// addresses of its own. `INVALID` for a malformed endpoint (a protocol
+/// other than tcp or udp, port 0, one named twice), `TOO_BIG` past
+/// [`grant::MAX_ADMITTED_ENDPOINTS`], `EXISTS` for one that another live
 /// owner sharing the node's addresses holds while `owner` would share them
-/// too, `ESRCH` for an owner that is not live. Nothing is granted unless
+/// too, `NO_SUBJECT` for an owner that is not live. Nothing is granted unless
 /// all of them are. Scheduler thread.
 pub fn admit(
     owner: OwnerHandle,
@@ -134,7 +134,7 @@ pub fn admit(
             .lookup(owner)
             .is_none()
     {
-        return Err(errno::ESRCH);
+        return Err(answer::NO_SUBJECT);
     }
     let mut entry = Admitted {
         generation: owner.generation,
@@ -144,24 +144,26 @@ pub fn admit(
     for ep in endpoints {
         let i = usize::from(entry.count);
         if i == grant::MAX_ADMITTED_ENDPOINTS {
-            return Err(errno::E2BIG);
+            return Err(answer::TOO_BIG);
         }
         let port = u16::from_le_bytes([ep[1], ep[2]]);
         if (ep[0] != grant::PROTO_TCP && ep[0] != grant::PROTO_UDP)
             || port == 0
             || entry.endpoints[..i].contains(&ep)
         {
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         if !own_address && held_elsewhere(owner, &ep) {
-            return Err(errno::EEXIST);
+            return Err(answer::EXISTS);
         }
         entry.endpoints[i] = ep;
         entry.count += 1;
     }
     // SAFETY: scheduler-thread state; no other borrow of the table is live.
     let t = unsafe { &mut *core::ptr::addr_of_mut!(ADMITTED) };
-    let slot = t.get_mut(usize::from(owner.slot)).ok_or(errno::ESRCH)?;
+    let slot = t
+        .get_mut(usize::from(owner.slot))
+        .ok_or(answer::NO_SUBJECT)?;
     *slot = entry;
     Ok(())
 }
@@ -181,7 +183,7 @@ pub fn listed(bytes: &[u8]) -> impl Iterator<Item = Endpoint> + '_ {
 
 /// `OWNER_GRANTS`: owner `(slot, generation)`'s grant records into `out`,
 /// the plan's then its admission's (its endpoints, then `OWN_ADDRESS` when
-/// it was admitted with it). Their length (0: granted nothing), `ERANGE`
+/// it was admitted with it). Their length (0: granted nothing), `SHORT_BUFFER`
 /// with the length needed as `[len u32]` in `arg` when `out` is short.
 /// Scheduler thread only.
 pub fn owner_grants(slot: u16, generation: u32, arg: &mut [u8], out: &mut [u8]) -> i32 {
@@ -208,7 +210,7 @@ pub fn owner_grants(slot: u16, generation: u32, arg: &mut [u8], out: &mut [u8]) 
         if let Some(a) = arg.get_mut(..4) {
             a.copy_from_slice(&(need as u32).to_le_bytes());
         }
-        return errno::ERANGE;
+        return answer::SHORT_BUFFER;
     }
     need as i32
 }

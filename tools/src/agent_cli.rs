@@ -6,8 +6,8 @@
 //! address space.
 //!
 //! `fluxor agent commit` — reconcile a single-workload desired state into a durable
-//! generation store and publish the committed plan blob for the Linux
-//! runtime's `--plan` staging. Prints the workload handle
+//! generation store and publish the committed plan blob for a process
+//! host runtime's `--plan` staging. Prints the workload handle
 //! (`fluxor://<owner-uid-hex>/<generation>`) on stdout for the caller to track.
 //!
 //! `fluxor agent serve` and `fluxor agent call` — the agent protocol
@@ -74,7 +74,7 @@ pub struct ServeArgs {
     /// Generation-store directory (created if absent).
     #[arg(long)]
     pub store: PathBuf,
-    /// Path to publish the committed plan blob to (`fluxor-linux --plan` target).
+    /// Path to publish the committed plan blob to (the runtime's `--plan` target).
     #[arg(long)]
     pub publish: PathBuf,
     /// Directory of workload packages, one per `<workload digest hex>/`.
@@ -89,10 +89,11 @@ pub struct ServeArgs {
     /// A controller's key fingerprint: 64 hex chars. Repeatable.
     #[arg(long = "controller")]
     pub controllers: Vec<String>,
-    /// Target capacity profile (linux | pi5 | bcm2712) — sets the kernel
-    /// limits admission checks against.
-    #[arg(long, default_value = "linux")]
-    pub profile: String,
+    /// Target capacity profile (a target of the catalog: a process host,
+    /// pi5, bcm2712, an RP board) — sets the kernel limits admission checks
+    /// against. Default: the project's `[build] target` in `fluxor.toml`.
+    #[arg(long)]
+    pub profile: Option<String>,
     /// Drain window of a REMOVE, in seconds. 0 revokes immediately.
     #[arg(long, default_value_t = 0)]
     pub remove_grace: u16,
@@ -111,7 +112,7 @@ pub struct TransportArgs {
     /// local whatever a client sends.
     #[arg(long)]
     pub socket: Option<PathBuf>,
-    /// A fluxor-linux to carry frames over mutual TLS.
+    /// A runtime to carry frames over mutual TLS.
     #[arg(long)]
     pub runtime: Option<PathBuf>,
     /// The runtime's node image, as `fluxor build` writes it (a graph
@@ -223,10 +224,11 @@ pub struct RemoveArgs {
     /// deadline, whichever comes first. 0 = revoke immediately.
     #[arg(long, default_value_t = 0)]
     pub grace: u16,
-    /// Target capacity profile (linux | pi5 | bcm2712) — sets the kernel
-    /// limits admission checks against.
-    #[arg(long, default_value = "linux")]
-    pub profile: String,
+    /// Target capacity profile (a target of the catalog: a process host,
+    /// pi5, bcm2712, an RP board) — sets the kernel limits admission checks
+    /// against. Default: the project's `[build] target` in `fluxor.toml`.
+    #[arg(long)]
+    pub profile: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -234,7 +236,7 @@ pub struct CommitArgs {
     /// Generation-store directory (created if absent).
     #[arg(long)]
     pub store: PathBuf,
-    /// Path to publish the committed plan blob to (`fluxor-linux --plan` target).
+    /// Path to publish the committed plan blob to (the runtime's `--plan` target).
     #[arg(long)]
     pub publish: PathBuf,
     /// Owner uid as 32 hex chars (dashes allowed).
@@ -257,14 +259,15 @@ pub struct CommitArgs {
     #[arg(long, default_value_t = 0)]
     pub buffer_bytes: u32,
     /// Workload package directory: validates `workload.json`, selects
-    /// the linux implementation, and takes the resource profile from
+    /// the build host's implementation, and takes the resource profile from
     /// `resources.json` — overriding the explicit profile flags above.
     #[arg(long)]
     pub package: Option<PathBuf>,
-    /// Target capacity profile (linux | pi5 | bcm2712) — sets the kernel
-    /// limits admission checks against.
-    #[arg(long, default_value = "linux")]
-    pub profile: String,
+    /// Target capacity profile (a target of the catalog: a process host,
+    /// pi5, bcm2712, an RP board) — sets the kernel limits admission checks
+    /// against. Default: the project's `[build] target` in `fluxor.toml`.
+    #[arg(long)]
+    pub profile: Option<String>,
 }
 
 fn owner_uid_arg(hex: &str) -> Result<[u8; 16]> {
@@ -282,13 +285,31 @@ fn owner_uid_arg(hex: &str) -> Result<[u8; 16]> {
     Ok(uid)
 }
 
-/// Capacity for the named target profile, from the kernel-mirroring table in
-/// `compose` (drift-guarded against the kernel sources there). Unknown
-/// profiles are a hard admission error, never a silent linux fallback.
-fn capacity(profile: &str) -> Result<NodeCapacity> {
-    capacity_for_profile(profile).ok_or_else(|| {
+/// Capacity for the target profile, from the kernel-mirroring table in
+/// `compose` (drift-guarded against the kernel sources there): `--profile`,
+/// else the project's `[build] target`; with neither the call is refused,
+/// naming both. Unknown profiles are a hard admission error, never a silent
+/// fallback.
+fn capacity(profile: &Option<String>) -> Result<NodeCapacity> {
+    let profile = match profile {
+        Some(p) => p.clone(),
+        None => {
+            let root = crate::project::root();
+            crate::project::default_target(&root)
+                .map_err(Error::Config)?
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "no capacity profile: pass `--profile <target>`, or set the project \
+                         default `[build] target` in {}",
+                        root.join("fluxor.toml").display()
+                    ))
+                })?
+        }
+    };
+    capacity_for_profile(&profile).ok_or_else(|| {
         Error::Config(format!(
-            "unknown capacity profile '{profile}' (known: linux, pi5, bcm2712)"
+            "unknown capacity profile '{profile}' (known: {})",
+            fluxor_tools::compose::capacity_profiles().join(", ")
         ))
     })
 }

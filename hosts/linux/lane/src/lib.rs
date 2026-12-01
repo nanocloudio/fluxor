@@ -12,18 +12,26 @@
 //! - the control channel is a `SOCK_SEQPACKET` socket pair, the provider's
 //!   end at descriptor 3, and handles are `SCM_RIGHTS` descriptors
 //!   ([`control`]);
-//! - an owner's network handle is a `NETLINK_ROUTE` socket inside its
-//!   network namespace;
+//! - an owner's network handle is a `NETLINK_ROUTE` socket opened inside
+//!   its user and network namespaces, crossing a provider-to-provider link
+//!   ([`link`]) the spawner made, never the runtime;
+//! - every provider is started by the node's spawner, `fluxor-linux`
+//!   re-executed before the runtime parses anything, from records it read
+//!   itself ([`spawner`]);
 //! - the provider is `execveat`ed from a sealed `memfd` copy of the binary
-//!   it hashed, and dies with the runtime by `PR_SET_PDEATHSIG` ([`spawn`]);
-//! - a named privilege is a set of capabilities ([`privilege`]).
+//!   it hashed, and dies with its spawner by `PR_SET_PDEATHSIG` ([`spawn`]);
+//! - a named privilege is a set of capabilities and groups, held under a
+//!   non-root identity ([`privilege`]);
+//! - a process the node starts for a workload or as a node command is
+//!   confined by one mechanism: `no_new_privs`, its capability sets and a
+//!   system-call filter ([`confine`]).
 //!
-//! A served contract's calls are framed with the caller the kernel names and
-//! the op's `data` span ([`frame`]) and answered resumably ([`runtime`]).
+//! A served contract's calls are framed as the contract states ([`frame`]) and answered resumably ([`runtime`]).
 //! The runtime side is [`runtime::Lane`]; the provider side is
 //! [`provider::Provider`] with a [`provider::Handler`]. The provider API
 //! (`Wake`'s descriptor, the owner handle as an `OwnedFd`) is this binding's.
 //! A provider's log lines go through [`log`], one whole line per write.
+//! A host `errno` becomes a Fluxor answer in [`answer`] alone.
 
 #![allow(
     unsafe_code,
@@ -32,10 +40,14 @@
               with no safe std equivalent"
 )]
 
+pub mod answer;
 pub mod clock;
+pub mod confine;
 pub mod control;
-pub mod frame;
+/// A served contract's call framing: the contract's.
+pub use fluxor_contracts::host_lane::call as frame;
 pub mod input_queue;
+pub mod link;
 pub mod log;
 pub mod privilege;
 pub mod provider;
@@ -43,7 +55,23 @@ pub mod ring;
 pub mod runtime;
 pub mod served;
 pub mod spawn;
+pub mod spawner;
 
-/// The ABI surface digest this build of the lane states and expects: the
-/// one both ends were compiled against.
-pub const ABI_SURFACE_DIGEST: [u8; 32] = fluxor_abi::abi_surface::ABI_SURFACE_DIGEST;
+/// Fill `buf` from the kernel's entropy (`getrandom(2)`, one call): true
+/// when every byte was written. A short fill leaves the bytes past it as
+/// they were.
+pub fn fill_random(buf: &mut [u8]) -> bool {
+    // SAFETY: `buf` is a live exclusive slice, writable for its length.
+    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    n == buf.len() as isize
+}
+
+/// The lane protocol both ends of this build speak, stated in `HELLO`.
+pub const PROTOCOL_DIGEST: [u8; 32] = fluxor_contracts::host_lane::PROTOCOL_DIGEST;
+
+/// The ABI surface every binary linking this crate was built against, kept
+/// whole in the binary so the composer that pins a provider finds it there
+/// and refuses a provider built against another surface: the records and
+/// calls a provider carries are the ABI's.
+#[used]
+pub static ABI_SURFACE_ATTESTATION: [u8; 32] = fluxor_abi::abi_surface::ABI_SURFACE_DIGEST;

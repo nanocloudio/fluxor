@@ -16,7 +16,7 @@
 # is refused (no variant matches) until a real binding exists.
 #
 #   - `usb_midi_host` — kernel-side USB host stack absent;
-#     `provider_open(USB_HOST, ...)` returns ENOSYS.
+#     `provider_open(USB_HOST, ...)` returns UNKNOWN_OP.
 #
 # Configs resolving to a variant load and run cleanly (the stub drains
 # its input channel so producers don't backpressure) and log a STUB

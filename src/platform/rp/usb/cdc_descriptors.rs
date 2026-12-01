@@ -372,7 +372,7 @@ pub const STRING_DESCRIPTOR_MAX: usize = 2 + 2 * PRODUCT.len();
 ///
 /// Not a static, because it is not one: the serial is derived from this
 /// board's unique ID, and two boards on the same rig must not present the
-/// same one or a udev rule written against it addresses whichever enumerated
+/// same one or a host's device rule written against it addresses whichever enumerated
 /// first. [`serial_from_unique_id`] does the derivation; this wraps it in a
 /// string descriptor.
 ///

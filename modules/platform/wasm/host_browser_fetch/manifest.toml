@@ -9,7 +9,7 @@ hardware_targets = ["wasm"]
 # (e.g. `media_loader.rom`) can finalise.
 #
 # Used in the WASM browser-host deployment as the analogue of
-# `host_asset_source` on Linux: a way to bind external static
+# `host_asset_source` on a process host: a way to bind external static
 # assets (ROMs, snapshots, image data) into a graph without baking
 # them into the bundle.
 

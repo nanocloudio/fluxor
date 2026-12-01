@@ -1,7 +1,7 @@
 version          = "1.0.0"
 type             = "Transformer"
 entry            = "mod.rs"
-hardware_targets = ["bcm2712", "rp2350", "linux"]
+hardware_targets = ["bcm2712", "rp2350", "process"]
 # Reacts to channel readiness only; nothing here measures time.
 timer_class      = "agnostic"
 

@@ -58,7 +58,7 @@ required = true
 # frames whose payload is `[0x44][counter u64 LE][tag_len u8][tag]
 # [Ed25519 sig 64]`, verified against the `directive_pubkey` param.
 # Transport-agnostic by design — wire any byte transport here (a UDP
-# bridge, an mqtt_client subscription, linux cli_in, ...).
+# bridge, an mqtt_client subscription, a host's cli_in, ...).
 [[ports]]
 name = "directive"
 index = 1

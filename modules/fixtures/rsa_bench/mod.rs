@@ -31,14 +31,6 @@
 //! the fixture. Arithmetic cost does not depend on primality.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -355,7 +347,7 @@ unsafe fn advance(s: &mut BenchState) -> bool {
             fill(3, &mut seed);
             let (private, public) = ecdh_keygen(&seed);
             let digest = sha256(b"rsa_bench");
-            let Some(sig) = ecdsa_sign(&private, &digest, &seed) else {
+            let Some(sig) = ecdsa_sign(&private, &digest) else {
                 report(s, b"p256_verify", u64::MAX, b"", 0, b"", 0);
                 return true;
             };
@@ -401,10 +393,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<BenchState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
         core::ptr::write_bytes(state, 0, core::mem::size_of::<BenchState>());
         let s = &mut *(state as *mut BenchState);
@@ -420,11 +412,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut BenchState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         if s.measurement >= M_DONE {
             let line = b"[rsa_bench] done";

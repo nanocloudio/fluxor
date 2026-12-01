@@ -349,7 +349,7 @@ mod tests {
     ///
     /// The guard serialises the write-and-spawn window across all tests
     /// in this binary — see `rig::test_utils::EXEC_SPAWN_LOCK` for why
-    /// unique paths alone aren't enough to prevent Linux ETXTBSY races.
+    /// unique paths alone aren't enough to prevent the host's ETXTBSY races.
     /// Callers must keep the guard alive until after their
     /// `Command::spawn` has returned; in practice holding it for the
     /// whole test body is the simplest pattern.
@@ -572,7 +572,7 @@ wait
     /// A transport's stderr is kept beside the run.
     #[test]
     fn stderr_is_kept_in_the_log() {
-        let script = "#!/bin/sh\nread _input\necho 'tty opened' >&2\nprintf '{\"kind\":\"ready\"}\\n'\nexit 0\n";
+        let script = "#!/bin/sh\nread _input\necho 'console opened' >&2\nprintf '{\"kind\":\"ready\"}\\n'\nexit 0\n";
         let (dir, backend, _exec_guard) = fixture("serial", Surface::Console, script);
         let log = dir.join("console-serial-attach.stderr.log");
         let (tx, rx) = mpsc::channel::<RunEvent>();
@@ -589,7 +589,7 @@ wait
         .unwrap();
         let _closed = rx.recv_timeout(Duration::from_secs(2)).expect("closed");
         drop(h);
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "tty opened\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "console opened\n");
     }
 
     #[test]

@@ -255,25 +255,25 @@ fn blob_digest(loader: &crate::kernel::module::loader::ModuleLoader, i: usize) -
 
 /// Serve `COMPOSITION_RECORD`: `arg` = `[challenge 32][custody u8]`, the
 /// record into `out`; with `composition::DIGEST` in the custody byte, the
-/// composition digest (32 bytes) instead. `ERANGE` with the length needed
+/// composition digest (32 bytes) instead. `SHORT_BUFFER` with the length needed
 /// in `arg[..4]` when `out` is short.
 pub fn serve_record(arg: &mut [u8], out: &mut [u8]) -> i32 {
-    use crate::abi::errno::{EINVAL, ERANGE};
+    use crate::abi::answer::{INVALID, SHORT_BUFFER};
     use crate::abi::kernel_abi::composition::{DIGEST, DIGEST_LEN};
     if arg.len() < 33 {
-        return EINVAL;
+        return INVALID;
     }
     // No incarnation yet: the entropy source has not answered, so there is
     // no record to give; ask again.
     if crate::kernel::sys::incarnation::get() == [0u8; 16] {
-        return crate::kernel::sys::errno::EAGAIN;
+        return crate::kernel::sys::answer::RETRY;
     }
     let mut challenge = [0u8; 32];
     challenge.copy_from_slice(&arg[..32]);
     let custody = arg[32];
     let need = |arg: &mut [u8], n: usize| {
         arg[..4].copy_from_slice(&(n as u32).to_le_bytes());
-        ERANGE
+        SHORT_BUFFER
     };
     if custody & DIGEST != 0 {
         if out.len() < DIGEST_LEN {
@@ -281,21 +281,21 @@ pub fn serve_record(arg: &mut [u8], out: &mut [u8]) -> i32 {
         }
         let mut h = Sha256::new();
         if !stream_record(&[0u8; 32], custody & !DIGEST, &mut |b| h.update(b)) {
-            return EINVAL;
+            return INVALID;
         }
         out[..DIGEST_LEN].copy_from_slice(&h.finalize());
         return DIGEST_LEN as i32;
     }
     let n = record_len();
     if n == 0 {
-        return EINVAL;
+        return INVALID;
     }
     if out.len() < n {
         return need(arg, n);
     }
     match write_record(&challenge, custody, out) {
         Some(len) => len as i32,
-        None => EINVAL,
+        None => INVALID,
     }
 }
 

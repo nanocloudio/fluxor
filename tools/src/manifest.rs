@@ -3,11 +3,6 @@
 //! The manifest is a required section in every `.fmod` file (ABI v2+).
 //! It describes ports, resource claims, dependencies, and an optional integrity hash.
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 use std::path::Path;
 
 use serde::Deserialize;
@@ -31,16 +26,41 @@ use crate::hash::fnv1a_hash;
 /// carries no `manifest.toml`, and every consumer keys discovery off
 /// manifest presence, so listing it here is inert until a sibling
 /// project puts a real module there.
-pub const MODULE_LAYERS: &[&str] = &[
-    "modules/foundation",
-    "modules/drivers",
-    "modules/platform/linux",
-    "modules/platform/wasm",
-    "modules/platform/qemu",
-    "modules/fixtures",
-    "modules/app",
-    "modules/common",
-];
+///
+/// The platform layers are discovered, never listed: every directory under
+/// `modules/platform/` of the root asked about is one (`modules/platform/<p>`),
+/// in name order, between the drivers and the fixtures.
+pub fn module_layers(root: &std::path::Path) -> Vec<String> {
+    let mut layers: Vec<String> = MODULE_LAYERS_BEFORE_PLATFORM
+        .iter()
+        .map(|l| l.to_string())
+        .collect();
+    let mut platforms: Vec<String> = std::fs::read_dir(root.join(PLATFORM_LAYERS))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    platforms.sort();
+    layers.extend(
+        platforms
+            .into_iter()
+            .map(|p| format!("{PLATFORM_LAYERS}/{p}")),
+    );
+    layers.extend(MODULE_LAYERS_AFTER_PLATFORM.iter().map(|l| l.to_string()));
+    layers
+}
+
+/// The directory whose subdirectories are the platform layers.
+pub const PLATFORM_LAYERS: &str = "modules/platform";
+
+/// The layers before the platform layers.
+const MODULE_LAYERS_BEFORE_PLATFORM: &[&str] = &["modules/foundation", "modules/drivers"];
+
+/// The layers after the platform layers.
+const MODULE_LAYERS_AFTER_PLATFORM: &[&str] =
+    &["modules/fixtures", "modules/app", "modules/common"];
 
 /// Manifest section magic: "FXMF"
 pub use fluxor_abi::wire::fmod::MANIFEST_MAGIC;
@@ -1125,13 +1145,15 @@ fn hardware_targets_from_list(targets: &[String]) -> Result<u16> {
     let unknown = crate::runtime_abi::unknown_runtimes(targets);
     if !unknown.is_empty() {
         return Err(Error::Module(format!(
-            "`hardware_targets` names {} which is not a runtime (known: {})",
+            "`hardware_targets` names {} which is not a runtime (known: {}, and the class `{}` \
+             for every process host)",
             unknown.join(", "),
             crate::runtime_abi::RUNTIMES
                 .iter()
                 .map(|r| r.id)
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            crate::target::PROCESS_CLASS
         )));
     }
     Ok(crate::runtime_abi::runtime_mask(targets))
@@ -1216,7 +1238,7 @@ pub struct PortSpec {
     pub fact_params: std::collections::BTreeMap<String, String>,
     /// Whether this module, as a contract provider, cannot answer its
     /// contract until it has heard on this input (`gates_readiness`,
-    /// default `true`): a `fat32` answers `EAGAIN` until its `blocks` input
+    /// default `true`): a `fat32` answers `RETRY` until its `blocks` input
     /// has served the volume it mounts. A provider whose calls are answered
     /// whatever has or has not arrived on the input — a store fed commands
     /// by a request pipeline — declares `false`, and the composer's
@@ -1284,7 +1306,7 @@ pub struct ResourceClaim {
     /// `str` params.
     pub active_when_params: Vec<String>,
     /// The module handles the contract being absent (`optional = true`): it
-    /// answers ENOSYS by falling back or by not offering what needs it. A
+    /// answers UNKNOWN_OP by falling back or by not offering what needs it. A
     /// claim is otherwise a requirement, and the composer refuses a graph in
     /// which nothing answers it (`config::validate::required_contract_refusals`).
     /// Tools-side only, never serialised.
@@ -1423,32 +1445,13 @@ pub struct HeapFromParams {
     pub included: u32,
 }
 
-/// The `(tag, value)` entries of a params TLV (`[magic][version][len u16]`
-/// then `[tag][len u8][value]` entries, ending at tag 0xFF), walked as a
-/// module's `parse_tlv` walks it: in order, and only while an entry fits
-/// the blob.
-fn params_tlv_entries(tlv: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut off = 4usize;
-    std::iter::from_fn(move || {
-        let &[tag, len] = tlv.get(off..off + 2)? else {
-            return None;
-        };
-        let value = tlv.get(off + 2..off + 2 + usize::from(len))?;
-        if tag == 0xFF {
-            return None;
-        }
-        off += 2 + usize::from(len);
-        Some((tag, value))
-    })
-}
-
 impl HeapFromParams {
     /// Value bytes of the entries under this rule's tags in a params TLV
     /// (`[magic][version][len u16]` then `[tag][len u8][value]` entries,
     /// ending at tag 0xFF), walked as a module's `parse_tlv` walks it: an
     /// entry counts only when it fits the blob.
     pub fn declared_bytes(&self, tlv: &[u8]) -> u64 {
-        params_tlv_entries(tlv)
+        fluxor_contracts::params_tlv::entries(tlv)
             .filter(|(tag, _)| self.tags.contains(tag))
             .map(|(_, value)| value.len() as u64)
             .sum()
@@ -1499,7 +1502,7 @@ impl DemandFromParams {
     /// several), split on `split`, and the non-blank pieces counted.
     pub fn declared_count(&self, tlv: &[u8], integers: &[(u8, u32)]) -> u64 {
         let mut values: Vec<(u8, Vec<u8>)> = self.tags.iter().map(|&t| (t, Vec::new())).collect();
-        for (tag, value) in params_tlv_entries(tlv) {
+        for (tag, value) in fluxor_contracts::params_tlv::entries(tlv) {
             if let Some((_, v)) = values.iter_mut().find(|(t, _)| *t == tag) {
                 v.extend_from_slice(value);
             }
@@ -1583,7 +1586,7 @@ impl HeapParamTerm {
     /// The count an instance's params TLV declares: the param's value
     /// (little-endian, as the module reads it), its default when unset.
     pub fn declared_count(&self, tlv: &[u8]) -> u64 {
-        params_tlv_entries(tlv)
+        fluxor_contracts::params_tlv::entries(tlv)
             .find(|&(tag, _)| tag == self.tag)
             .map_or(u64::from(self.default), |(_, value)| {
                 value
@@ -2008,7 +2011,7 @@ pub enum ExecutionProfile {
     /// `evidence`. Only a bare-metal target can honour a bound claim.
     AnalyticalBound,
     /// The numbers are observed maxima under a stated workload on a stated
-    /// host. A percentile, not a guarantee; what Linux always publishes.
+    /// host. A percentile, not a guarantee; what a process host always publishes.
     MeasuredEnvelope,
 }
 
@@ -2092,9 +2095,10 @@ pub struct HostProvider {
     #[serde(default = "HostProvider::default_overload")]
     pub overload: String,
     /// The named privileges the host grants the provider, beyond an
-    /// ordinary process of its host (`fluxor_contracts::host_lane::
-    /// privilege`): `network_admin`, `raw_frames`, `low_ports`. None by
-    /// default.
+    /// ordinary process of its host (`fluxor_contracts::host_provider::
+    /// privilege`): `network_admin`, `raw_frames`, `low_ports`, `input`,
+    /// `display`, `audio`, `mount`, `file_authority`, `isolate`, `identity`
+    /// (`privilege::NAMES`). None by default.
     #[serde(default)]
     pub privileges: Vec<String>,
 }
@@ -2111,9 +2115,9 @@ impl HostProvider {
 
     /// The implementation record's privilege bits for the `privileges`
     /// names; `Err` names the first one that is no privilege.
-    pub fn privilege_bits(&self) -> std::result::Result<u8, String> {
-        self.privileges.iter().try_fold(0u8, |bits, name| {
-            fluxor_contracts::host_lane::privilege::from_name(name)
+    pub fn privilege_bits(&self) -> std::result::Result<u16, String> {
+        self.privileges.iter().try_fold(0u16, |bits, name| {
+            fluxor_contracts::host_provider::privilege::from_name(name)
                 .map(|b| bits | b)
                 .ok_or_else(|| name.clone())
         })
@@ -2360,7 +2364,7 @@ pub struct Manifest {
     /// declared `isr_budget_cycles`. The author owns this claim; the
     /// tool does not statically verify it. The flag is mandatory for
     /// admission into a `timer` or `irq` domain — modules without it are
-    /// rejected at build time. The runtime backstop is the EACCES check
+    /// rejected at build time. The runtime backstop is the DENIED check
     /// the scheduler applies to every syscall an interrupt-mode module is
     /// barred from making.
     pub interrupt_safe: bool,
@@ -3682,9 +3686,13 @@ impl Manifest {
                 )));
             }
             if let Err(name) = hp.privilege_bits() {
+                let names: Vec<String> = fluxor_contracts::host_provider::privilege::NAMES
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect();
                 return Err(Error::Module(format!(
-                    "`[host_provider] privileges` names `{name}`: one of `network_admin`, \
-                     `raw_frames`, `low_ports`"
+                    "`[host_provider] privileges` names `{name}`: one of {}",
+                    names.join(", ")
                 )));
             }
             if let Some(k) = hp
@@ -4409,7 +4417,7 @@ impl Manifest {
         //                  + a `module_isr_entry` export — see
         //                  `check_module_exports_isr_entry` and the
         //                  loader's `isr_entry_fn`). The kernel does not
-        //                  read the bit: its runtime gate is the EACCES
+        //                  read the bit: its runtime gate is the DENIED
         //                  check on every gated syscall
         //                  (`scheduler::deny_interrupt_mode_syscall`).
         //          bit 3 = pre_pass (pre-pass opt-in). The
@@ -5185,7 +5193,12 @@ impl TomlExecution {
                     .into(),
             ));
         }
-        for runtime in hardware_targets {
+        let runtimes: Vec<&str> = hardware_targets
+            .iter()
+            .flat_map(|t| crate::runtime_abi::token_runtimes(t))
+            .map(|r| r.id)
+            .collect();
+        for runtime in runtimes {
             let budget = crate::target_facts::TargetFacts::for_runtime(runtime).step_budget_us;
             if max_step_us > budget {
                 return Err(err(format!(
@@ -5376,6 +5389,12 @@ impl TargetCapabilities {
         // `TargetDescriptor::runtime()`). No alias rows: the
         // registry is the single board→silicon mapping.
         match name {
+            // A process host: always all-yes (running on the dev machine).
+            n if crate::target::is_process_runtime(n) => Self {
+                fpu: true,
+                neon: true,
+                mmu: true,
+            },
             // Cortex-M0+, no FPU, no SIMD, no MMU.
             "rp2040" => Self {
                 fpu: false,
@@ -5391,12 +5410,6 @@ impl TargetCapabilities {
             },
             // Cortex-A76 quad-core, full FP/NEON, full MMU.
             "bcm2712" => Self {
-                fpu: true,
-                neon: true,
-                mmu: true,
-            },
-            // Hosted: always all-yes (running on the dev machine).
-            "linux" => Self {
                 fpu: true,
                 neon: true,
                 mmu: true,
@@ -6022,6 +6035,40 @@ struct TomlCommands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `hardware_targets` takes the class `process`: the mask of every
+    /// process host's runtime, signed as naming each would be. An unknown
+    /// token is refused, naming the class among the known.
+    #[test]
+    fn hardware_targets_take_the_process_class() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let class = hardware_targets_from_list(&s(&["process"])).unwrap();
+        let each = hardware_targets_from_list(
+            &crate::target::process_runtimes()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(class, each);
+        assert_ne!(class, 0);
+        let both = hardware_targets_from_list(&s(&["bcm2712", "process"])).unwrap();
+        assert_eq!(
+            both,
+            class | crate::runtime_abi::runtime("bcm2712").unwrap().bit
+        );
+        let e = hardware_targets_from_list(&s(&["procss"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`procss`") || e.contains("procss"), "{e}");
+        assert!(e.contains("`process`"), "{e}");
+        let m = Manifest::from_toml_str_for_target(
+            "version = \"0.1.0\"\nhardware_targets = [\"process\"]\n",
+            None,
+        )
+        .expect("the class parses");
+        assert_eq!(m.hardware_targets, class);
+    }
 
     /// A `[[resources]]` claim names its provider one way: `selector`,
     /// `selector_param` or `selector_runtime`, none of them empty.
@@ -7343,7 +7390,7 @@ default = true
     fn rejects_params_on_a_code_manifest() {
         let src = r#"
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 [[ports]]
 name = "stream"
@@ -7395,7 +7442,7 @@ default = 1
     #[test]
     fn builtin_is_no_manifest_key() {
         for targets in [
-            "hardware_targets = [\"linux\"]\n",
+            "hardware_targets = [\"process\"]\n",
             "hardware_targets = [\"wasm\"]\n",
             "",
         ] {
@@ -7415,7 +7462,7 @@ default = 1
     fn a_host_provider_module_parses_and_refuses_builtin() {
         let served = r#"
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 [host_provider]
 runtime = "fluxor-provider-example"
@@ -7437,7 +7484,7 @@ default = ""
         assert_eq!(m.params.len(), 1, "it carries its own param schema");
         // The target's `host_providers` fact gates where it composes, not
         // its manifest's `hardware_targets`.
-        let wasm = served.replacen("[\"linux\"]", "[\"wasm\"]", 1);
+        let wasm = served.replacen("[\"process\"]", "[\"wasm\"]", 1);
         Manifest::from_toml_str_for_target(&wasm, None).expect("parses on any runtime");
         let both = served.replacen(
             "version = \"1.0.0\"\n",
@@ -7492,7 +7539,7 @@ default = ""
     /// build refuses any other and carries the rest as record bits.
     #[test]
     fn a_host_provider_privilege_is_one_a_host_grants() {
-        use fluxor_contracts::host_lane::privilege as p;
+        use fluxor_contracts::host_provider::privilege as p;
         let m = Manifest::from_toml_str_for_target(
             &format!(
                 "version = \"1.0.0\"\n{HOST_PROVIDER}privileges = [\"network_admin\", \"low_ports\"]\n"
@@ -7511,13 +7558,18 @@ default = ""
         .expect_err("no such privilege")
         .to_string();
         assert!(err.contains("sys_admin"), "{err}");
+        // The refusal lists every name a host grants.
+        for name in p::NAMES {
+            assert!(err.contains(&format!("`{name}`")), "{name}: {err}");
+            assert!(p::from_name(name).is_some(), "{name}");
+        }
     }
 
     #[test]
     fn accepts_params_on_host_provider_manifest() {
         let src = r#"
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 [host_provider]
 runtime = "fluxor-provider-example"
@@ -7570,7 +7622,7 @@ required = true
     fn rejects_required_with_default() {
         let src = r#"
 version = "1.0.0"
-hardware_targets = ["linux"]
+hardware_targets = ["process"]
 
 [host_provider]
 runtime = "fluxor-provider-example"
@@ -7946,7 +7998,7 @@ store_subscriptions = 1
     // composer into its provider's argument; no kernel reads them.
 
     /// The host-provider manifest trees, relative to the repository root.
-    const HOST_PROVIDER_TREES: [&str; 1] = ["modules/platform/linux"];
+    const HOST_PROVIDER_TREES: [&str; 1] = ["modules/platform/$HOST"];
 
     fn repo_root() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -7971,7 +8023,7 @@ store_subscriptions = 1
         let root = repo_root();
         let mut rows = Vec::new();
         for tree in HOST_PROVIDER_TREES {
-            let dir = root.join(tree);
+            let dir = root.join(crate::test_host::sub(tree));
             let mut modules: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
                 .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
                 .filter_map(std::result::Result::ok)
@@ -8018,7 +8070,7 @@ store_subscriptions = 1
     }
 
     fn native_with_params(params: &str) -> String {
-        format!("version = \"1.0.0\"\nhardware_targets = [\"linux\"]\n{HOST_PROVIDER}{params}")
+        format!("version = \"1.0.0\"\nhardware_targets = [\"process\"]\n{HOST_PROVIDER}{params}")
     }
 
     fn native_param_parse_err(params: &str) -> String {
@@ -8353,7 +8405,7 @@ store_subscriptions = 1
                      type = \"u32\"\ndefault = 5000\n",
                     sensor_manifest(fact).replacen(
                         "version = \"0.1.0\"\n",
-                        "version = \"0.1.0\"\nhardware_targets = [\"linux\"]\n",
+                        "version = \"0.1.0\"\nhardware_targets = [\"process\"]\n",
                         1
                     )
                 ),

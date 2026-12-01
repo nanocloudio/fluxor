@@ -10,9 +10,9 @@
 //!
 //! Host binding (`host_browser_fetch` in `host_shims.js`):
 //! `host_fetch_open(url, url_len)` starts the request and answers a handle;
-//! `host_fetch_recv(handle, buf, len)` answers the bytes it copied, `0`
-//! while nothing has arrived, `-1` at the end of the body and `< -1` on a
-//! failure; `host_fetch_close(handle)` releases the handle.
+//! `host_fetch_recv(handle, buf, len)` answers the bytes it copied, `RETRY`
+//! while nothing more has arrived, `0` at the end of the body and any other
+//! negative on a failure; `host_fetch_close(handle)` releases the handle.
 
 #![no_std]
 
@@ -87,8 +87,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<State>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<State>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null.
@@ -162,10 +165,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // SAFETY: a host import writing at most the `rx` bytes it is given.
         let n = unsafe { host_fetch_recv(s.handle, s.rx.as_mut_ptr(), s.rx.len()) };
-        if n == 0 {
+        if n == abi::answer::RETRY {
             return StepReturn::Continue;
         }
-        if n < 0 {
+        if n <= 0 {
             // The end of the body, or a failure: the stream ends either way.
             s.eof = true;
             if s.handle >= 0 {

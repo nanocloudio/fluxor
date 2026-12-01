@@ -1,0 +1,24 @@
+version = "1.0.0"
+hardware_targets = ["rp2040", "rp2350", "bcm2712"]
+
+# The operator's raw-noise capture: re-validation of the slow raw noise source
+# under the kernel's random pool (SP 800-90B §3.2.4). It reads the source raw
+# through `diag::ENTROPY_RAW`, whose samples are never credited to the pool,
+# and prints them packed on the console, lossless or not at all:
+#   [entropy] capture regime=<burst|pass> samples=<total>
+#   [entropy] seq=<n> us=<min>-<max> <hex of up to 256 samples, MSB first>
+#   [entropy] done n=<samples> crc=<CRC-32 of every line's packed bytes>
+# A line goes out only once the previous one was published (`LOG_WRITE`
+# answers RETRY when the ring has no room, and the line is offered again),
+# and a read that comes
+# back short ends the capture with `[entropy] gap at seq=<n>`: no dataset is
+# ever spliced. On a target with no slow raw source the op answers UNKNOWN_OP and
+# the capture prints `[entropy] unsupported` and stops.
+#
+# Regimes: `burst` takes each read's 64 samples back to back at the source's
+# minimum interval (the boot seed's pace); `pass` takes one sample a step,
+# the domain loop's pace.
+grants = ["kernel.entropy_raw"]
+
+[observability]
+exempt = "operator capture of the raw noise source; its '[entropy]' console lines are the dataset"

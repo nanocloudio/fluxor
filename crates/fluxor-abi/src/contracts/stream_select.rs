@@ -8,7 +8,7 @@
 // The consumer binds once — `BIND(stream_select, PORT in <index>)` — and calls
 // `SELECT` through the bound handle; the producer is handed its own output
 // port ref as the handle. What a position means is the producer port's own
-// documented fact; a position it does not hold is `EINVAL`.
+// documented fact; a position it does not hold is `INVALID`.
 //
 // The usual sequence on the consumer: `FLUSH` its input (what is buffered
 // belongs to the stream being abandoned), then `SELECT`. The producer drops

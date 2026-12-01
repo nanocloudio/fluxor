@@ -13,14 +13,6 @@
 //! contract.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -83,13 +75,7 @@ mod params_def {
 }
 
 fn hex8(d: &[u8; 32], out: &mut [u8]) {
-    const H: [u8; 16] = *b"0123456789abcdef";
-    let mut i = 0;
-    while i < 4 {
-        out[2 * i] = H[(d[i] >> 4) as usize];
-        out[2 * i + 1] = H[(d[i] & 15) as usize];
-        i += 1;
-    }
+    hex::encode(&d[..4], out);
 }
 
 fn put(line: &mut [u8], n: &mut usize, b: &[u8]) {
@@ -119,10 +105,9 @@ fn put_dec(line: &mut [u8], n: &mut usize, mut v: u32) {
 }
 
 fn put_hex32(line: &mut [u8], n: &mut usize, v: u32) {
-    const H: [u8; 16] = *b"0123456789abcdef";
     let mut i = 0;
     while i < 8 {
-        put(line, n, &[H[((v >> (28 - 4 * i)) & 15) as usize]]);
+        put(line, n, &[hex::digit(((v >> (28 - 4 * i)) & 15) as u8)]);
         i += 1;
     }
 }
@@ -384,7 +369,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return abi::answer::INVALID;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);

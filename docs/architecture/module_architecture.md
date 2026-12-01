@@ -599,7 +599,7 @@ declares its parameter schema in the manifest TOML under a `[[params]]`
 section; its params reach the provider as words of its argument.
 
 Native manifests live under `modules/platform/<platform>/<name>/`,
-with `linux/` for Linux-host APIs and `host/` for host-OS-agnostic
+with `<host>/` for one host OS's APIs and `host/` for host-OS-agnostic
 pure-Rust modules. The Rust implementation sits in
 `src/platform/<platform>/<name>.rs`. Native vs PIC is a
 deployment distinction (linked-in vs loaded-at-runtime), not a
@@ -651,7 +651,7 @@ module can only read its own:
 
 | Opcode | Use |
 |---|---|
-| `PROGRAM_INFO` (`0x002B`) | `arg[0]` = slot in; out (`program::INFO_LEN` bytes): the address answer `[addr u64][len u32]` (where the program reads in place; `0, 0` on wasm), kind, size, the granted region's end from `addr`, format. `ENOENT` for no program in that slot. |
+| `PROGRAM_INFO` (`0x002B`) | `arg[0]` = slot in; out (`program::INFO_LEN` bytes): the address answer `[addr u64][len u32]` (where the program reads in place; `0, 0` on wasm), kind, size, the granted region's end from `addr`, format. `NOT_FOUND` for no program in that slot. |
 | `PROGRAM_READ` (`0x002C`) | `arg` = `[slot][0; 3][offset: u32 LE]` in, program bytes from `offset` out; answers the count, 0 at the end. |
 
 Both are ungated and need no capability. The kernel bounds the section
@@ -679,7 +679,7 @@ match asset::open(sys, value)? {
 ```
 
 `InPlace` bytes live as long as the node image, which outlives every
-module of it. `open` answers the kernel's `ENOENT` when the slot the value
+module of it. `open` answers the kernel's `NOT_FOUND` when the slot the value
 names holds no program, on which a module refuses to construct.
 
 ### Step Outcome Contract
@@ -690,7 +690,7 @@ names holds no program, on which a module refuses to construct.
 - `1`: Done (module reached terminal completion)
 - `2`: Burst (request immediate re-step in the same tick pass)
 - `3`: Ready (initialisation complete, downstream may run)
-- `<0`: Error (errno-style failure)
+- `<0`: Error (answer-style failure)
 
 `Burst` is a scheduling hint, not a licence for unbounded work. Each step
 call remains bounded and non-blocking.
@@ -702,7 +702,7 @@ the IP module signal "I am initialised" without the kernel needing to
 know what initialisation means for any specific device. A module that
 requires a contract a deferred-ready module provides is gated the same
 way, though no edge joins them: a store that mounts its disk after the
-graph starts stepping answers `EAGAIN` until it is ready, and its
+graph starts stepping answers `RETRY` until it is ready, and its
 consumers wait for `Ready` rather than reading that as a refusal.
 
 ### Drain Contract (Live Reconfigure)
@@ -726,7 +726,7 @@ that answers 0 has work in flight (staged writes to commit, a lease to
 release) and is waited for until it returns `Done`. Any other answer
 means there is nothing to wait for. The process exits once every module
 it waits for has finished, or when the drain deadline passes
-(`fluxor-linux --drain-ms`, default 10 s). It then ends by the signal it was
+(the host runtime binary's `--drain-ms`, default 10 s). It then ends by the signal it was
 sent, and a second signal from the same sender stops it at once. `fluxor
 run` and `fluxor exec` pass the signal to the runtime rather than ending
 it.

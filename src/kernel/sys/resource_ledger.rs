@@ -11,9 +11,9 @@
 //! Two surfaces:
 //! - **Denial**: a capacity-refusal site calls [`deny`], which counts the
 //!   refusal and pushes one immediate PSTATUS `POOL` record (when a
-//!   telemetry consumer is subscribed). The site returns `errno::ENOSPC`
+//!   telemetry consumer is subscribed). The site returns `answer::NO_SPACE`
 //!   to its caller — the accounted capacity denial, distinct from
-//!   `ENOMEM` allocator failure.
+//!   `NO_MEMORY` allocator failure.
 //! - **Cadence**: [`emit_all`] publishes one `POOL` record per kernel pool
 //!   in the scheduler's PSTATUS round (`sample_pstatus`), kernel-stamped.
 //!
@@ -333,8 +333,6 @@ pub fn pool_domain(pool: u16) -> Option<u64> {
         }
         #[cfg(fluxor_process)]
         res::POOL_SANDBOXES => crate::platform::process::MAX_SANDBOXES,
-        #[cfg(fluxor_process)]
-        res::POOL_TTY_SESSIONS => crate::platform::process::MAX_TTY_SESSIONS,
         _ => return None,
     };
     Some(n as u64)
@@ -455,7 +453,7 @@ pub fn planned() -> bool {
 }
 
 /// Count a capacity refusal against `pool` and push one immediate `POOL`
-/// record. The refusing site returns `errno::ENOSPC` to its caller.
+/// record. The refusing site returns `answer::NO_SPACE` to its caller.
 pub fn deny(pool: u16) {
     let Some(i) = idx(pool) else { return };
     DENIALS[i].fetch_add(1, Ordering::Relaxed);
@@ -505,17 +503,15 @@ fn emit_one(pool: u16, t_micros: u64) {
         return;
     }
     let mut rec = [0u8; tlm::PSTATUS_POOL_SIZE];
-    if let Some(n) = tlm::write_pstatus_pool(
-        &mut rec,
-        tlm::MODULE_KERNEL,
-        t_micros,
+    let status = tlm::PoolStatus {
         pool,
-        res::kernel_pool_class(pool),
+        class: res::kernel_pool_class(pool),
         cap,
         cur,
         peak,
         denials,
-    ) {
+    };
+    if let Some(n) = tlm::write_pstatus_pool(&mut rec, tlm::MODULE_KERNEL, t_micros, &status) {
         crate::kernel::sys::telemetry_ring::emit(tlm::MODULE_KERNEL, &rec[..n]);
     }
 }
@@ -533,15 +529,15 @@ pub fn emit_all(t_micros: u64) {
 
 /// A module provider's refusal of `pool` (`resource::LEDGER_DENY`), counted
 /// as the ledger's own [`deny`] when `module_idx` is the module serving the
-/// pool. `EINVAL` for a pool no module provides, `EACCES` for any other
+/// pool. `INVALID` for a pool no module provides, `DENIED` for any other
 /// caller: only the pool's server may charge refusals to it.
 pub fn module_deny(pool: u16, module_idx: usize) -> i32 {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     if idx(pool).is_none() || res::module_provided_pool_contract(pool).is_none() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     if !crate::kernel::module::provider::is_pool_provider(pool, module_idx) {
-        return errno::EACCES;
+        return answer::DENIED;
     }
     deny(pool);
     0

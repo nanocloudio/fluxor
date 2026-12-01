@@ -237,12 +237,14 @@ in on stdin:
 
 ```bash
 fluxor run - <<'EOF'
-<a minimal graph — embedded in docs/guides/running.md>
+<a minimal graph — embedded in docs/hosts/linux/running.md>
 EOF
 ```
 
-[docs/guides/running.md](docs/guides/running.md) carries the full
-embedded config plus bring-up, smoke checks, and shutdown.
+[docs/hosts/linux/running.md](docs/hosts/linux/running.md) carries the full
+embedded config plus bring-up, smoke checks, and shutdown;
+[docs/guides/running.md](docs/guides/running.md) is what `fluxor run` does
+on any process host.
 
 Hardware targets build an artefact and flash it, and a packaged
 artefact can be built without flashing:
@@ -299,8 +301,7 @@ fluxor/
 │   ├── foundation/     # Portable services (ip, fat32, dns, tls, quic, ...)
 │   ├── platform/       # Native modules of the linux and wasm hosts (manifests; code in src/platform/)
 │   └── fixtures/       # Probe and demo modules that exercise the surfaces
-├── crates/             # fluxor-abi, fluxor-sdk, fluxor-rt (the module SDK), fluxor-launcher, fluxor-uefi-loader
-├── contracts/          # Wire records kernel and tools share: composed graph, boot config, state arena
+├── crates/             # fluxor-abi, fluxor-sdk, fluxor-rt (the module SDK), fluxor-contracts (wire records kernel and tools share: composed graph, boot config, state arena), fluxor-launcher, fluxor-uefi-loader
 ├── tools/              # Host CLI: validate, build, run, flash, pack, sign, inspect
 ├── stacks/             # Platform stacks: board-matched substrate a config's `platform:` names
 ├── targets/            # Silicon, board, and host definitions
@@ -320,7 +321,7 @@ index.
 
 Recommended reading path:
 
-1. [docs/guides/running.md](docs/guides/running.md) — bring a graph up on the Linux host
+1. [docs/hosts/linux/running.md](docs/hosts/linux/running.md) — bring a graph up on the Linux host
 2. [docs/architecture/pipeline.md](docs/architecture/pipeline.md) — graphs, channels, mailbox mode
 3. [docs/architecture/scheduler.md](docs/architecture/scheduler.md) — domains, execution modes, passes
 4. [docs/architecture/module_architecture.md](docs/architecture/module_architecture.md) — module contract, lifecycle, fault recovery

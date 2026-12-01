@@ -1,7 +1,7 @@
 version = "1.0.0"
 # Every target the tls module lists, so the numbers that size its RSA
-# steps are read from the silicon they apply to; `linux` for a sanity run.
-hardware_targets = ["rp2350", "bcm2712", "linux"]
+# steps are read from the silicon they apply to; the process hosts for a sanity run.
+hardware_targets = ["rp2350", "bcm2712", "process"]
 
 # Reads the microsecond clock around each measurement; what it measures
 # does not depend on the cadence it is stepped at.

@@ -31,8 +31,9 @@ const LINUX_FS_DEVICE_ID: DeviceId = 0x6c69_6e75_785f_6673; // "linux_fs"
 const MAX_OPEN_FILES: usize = 256;
 
 /// How many handles the library's own provider tables can hand modules at
-/// once: the part of the `handles` pool the boot plan derives. Files, spawned
-/// processes and host workloads.
+/// once: the part of the `handles` pool the boot plan derives. Files,
+/// spawned processes and graph workloads (host-process workloads are the
+/// workload provider's, whose handles it counts with its sandboxes).
 pub fn handle_slots() -> usize {
     use crate::abi::contracts::resource as res;
     use crate::kernel::sys::resource_ledger::ceiling;
@@ -100,13 +101,13 @@ fn owned(slot: &LinuxFileSlot) -> bool {
 }
 
 /// Claim a file slot for `fd` on behalf of `owner`. The slot's index, or
-/// `ENOMEM` with `fd` closed when the table is full.
+/// `NO_MEMORY` with `fd` closed when the table is full.
 unsafe fn claim_file_slot(fd: i32, owner: crate::kernel::workload::owner::OwnerHandle) -> i32 {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     let mut files = LINUX_FILES.lock();
     let Some(slot_idx) = files.iter().position(|s| !s.in_use) else {
         libc::close(fd);
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     };
     files[slot_idx] = LinuxFileSlot {
         fd,
@@ -123,11 +124,11 @@ unsafe fn claim_dir_slot(
     dir: *mut libc::DIR,
     owner: crate::kernel::workload::owner::OwnerHandle,
 ) -> i32 {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     let mut files = LINUX_FILES.lock();
     let Some(slot_idx) = files.iter().position(|s| !s.in_use) else {
         libc::closedir(dir);
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     };
     files[slot_idx] = LinuxFileSlot {
         fd: -1,
@@ -166,7 +167,7 @@ pub unsafe fn release_owner_files(owner: crate::kernel::workload::owner::OwnerHa
 }
 
 /// Record the strongest `Fence` the provider just achieved for
-/// `slot`. The dispatcher's i32 return carries errno / count; the
+/// `slot`. The dispatcher's i32 return carries an answer / count; the
 /// fence is surfaced per-handle and read back via
 /// `provider_query(handle, query_key::LAST_FENCE, …)`. Every op
 /// writes its fence on success — `Volatile` reads overwrite a prior
@@ -181,7 +182,7 @@ unsafe fn record_slot_fence(slot: usize, fence: Fence) {
 
 /// Read back the fence advertised for `slot`'s most recent
 /// successful op. Returns `None` for unbound slots; the kernel
-/// introspection path treats that as `E_NOSYS`.
+/// introspection path treats that as `UNKNOWN_OP`.
 pub fn slot_fence(handle: i32) -> Option<Fence> {
     let slot = slot_index(handle);
     if slot >= MAX_OPEN_FILES {
@@ -197,7 +198,7 @@ pub fn slot_fence(handle: i32) -> Option<Fence> {
 /// Maximum FS path length the linux provider accepts. One byte
 /// reserved for the trailing NUL so libc's path-arg primitives
 /// can be called directly. Callers passing a longer path get
-/// `E2BIG` rather than a silently truncated open.
+/// `TOO_BIG` rather than a silently truncated open.
 pub(crate) const LINUX_FS_PATH_MAX: usize = 255;
 
 /// Decode the two-path argument `LINK`, `RENAME` and friends share:
@@ -235,24 +236,24 @@ fn two_paths(bytes: &[u8]) -> Option<([u8; 256], usize, [u8; 256], usize)> {
 /// Returns the path length in bytes (NOT counting the NUL) on
 /// success, or a negative errno:
 ///
-///   - `EINVAL` if the path is empty or contains an
+///   - `INVALID` if the path is empty or contains an
 ///     interior NUL byte (interior NULs let an attacker submit
 ///     `evil\0../etc/passwd` and have libc see `evil` while a
 ///     downstream policy check saw the longer string),
-///   - `E2BIG` if the path length exceeds `LINUX_FS_PATH_MAX`.
+///   - `TOO_BIG` if the path length exceeds `LINUX_FS_PATH_MAX`.
 ///
 /// Centralised so OPEN, OPEN_CREATE, and OPENDIR get identical path
 /// validation. Per-arm length handling is how one of them ends up
 /// truncating an overlong path where the others reject it, which turns a
 /// caller's mistake into a silently different file.
 fn validate_fs_path(bytes: &[u8], out: &mut [u8; 256]) -> Result<usize, i32> {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     let arg_len = bytes.len();
     if arg_len == 0 {
-        return Err(errno::EINVAL);
+        return Err(answer::INVALID);
     }
     if arg_len > LINUX_FS_PATH_MAX {
-        return Err(errno::E2BIG);
+        return Err(answer::TOO_BIG);
     }
     let mut i = 0;
     while i < arg_len {
@@ -261,7 +262,7 @@ fn validate_fs_path(bytes: &[u8], out: &mut [u8; 256]) -> Result<usize, i32> {
             // truncated path to libc. POSIX paths can't contain
             // NULs, so an interior NUL is always either a bug
             // or a path-splicing attack.
-            return Err(errno::EINVAL);
+            return Err(answer::INVALID);
         }
         i += 1;
     }
@@ -302,26 +303,26 @@ fn parent_of(path: &[u8]) -> [u8; 256] {
 /// `fsync(2)` the directory holding `path`, making the entry that names it
 /// durable. This is what turns a created, removed, or renamed name into a
 /// name a later mount can find; file `fsync` never does. Returns
-/// `errno::OK` or a negative errno.
+/// `answer::OK` or a negative answer.
 ///
 /// # Safety
 /// Calls libc directly; `path` must be a valid slice with no interior NUL
 /// (guaranteed by `validate_fs_path`).
 unsafe fn fsync_parent_dir(path: &[u8]) -> i32 {
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
     let dir = parent_of(path);
     let fd = libc::open(
         dir.as_ptr() as *const libc::c_char,
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
     );
     if fd < 0 {
-        return -*libc::__errno_location();
+        return fluxor_host_lane::answer::last_answer();
     }
     let rc = libc::fsync(fd);
     let err = if rc < 0 {
-        -*libc::__errno_location()
+        fluxor_host_lane::answer::last_answer()
     } else {
-        errno::OK
+        answer::OK
     };
     libc::close(fd);
     err
@@ -344,7 +345,7 @@ pub fn linux_fs_dispatch(handle: i32, opcode: u32, arg: &mut [u8], mut data: Use
 unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
     use crate::abi::contracts::storage::fs as dev_fs;
     use crate::abi::fence as dev_fence;
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
 
     let arg_len = arg.len();
 
@@ -354,15 +355,15 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
     // over the handle's route, so this dispatcher sees the slot's index.
     if opcode == dev_fence::QUERY_OP {
         if arg_len < dev_fence::WIRE_MAX_LEN {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         let Some(fence) = slot_fence(handle) else {
-            return errno::ENOSYS;
+            return answer::UNKNOWN_OP;
         };
         let buf = &mut arg[..];
         return match fence.encode(buf) {
             Some(n) => n as i32,
-            None => errno::EINVAL,
+            None => answer::INVALID,
         };
     }
 
@@ -399,10 +400,10 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
     match opcode {
         dev_fs::OPEN => {
             if arg_len == 0 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             if !slot_free() {
-                return errno::ENOMEM;
+                return answer::NO_MEMORY;
             }
 
             let mut path_buf = [0u8; 256];
@@ -415,7 +416,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // say "I need to write" versus "I'm just reading". Creating
             // on open would answer a missing file with an empty one
             // persisted on disk (a typo'd `GET /api/list/nope.png` would
-            // 200), so a missing file is ENOENT and the http handler
+            // 200), so a missing file is NOT_FOUND and the http handler
             // emits 404.
             let fd_raw = libc::open(
                 path_buf.as_ptr() as *const libc::c_char,
@@ -433,7 +434,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 if fd_raw < 0 {
                     // Preserve absence versus permission/I/O failure: storage consumers
                     // must not initialise a new world after a failed existing-file read.
-                    return -*libc::__errno_location();
+                    return fluxor_host_lane::answer::last_answer();
                 }
                 // FS handles carry their contract in the tag; the
                 // vtable wrapper strips it on re-entry.
@@ -447,7 +448,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 return e;
             }
             if !slot_free() {
-                return errno::ENOMEM;
+                return answer::NO_MEMORY;
             }
             // O_RDWR|O_CREAT, mode 0600. Distinct opcode from
             // OPEN — callers opt in to the create-on-missing
@@ -459,7 +460,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 0o600,
             );
             if fd_raw < 0 {
-                return errno::ENODEV;
+                return answer::NO_DEVICE;
             }
             claim_file_slot(fd_raw, owner)
         }
@@ -470,9 +471,9 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             }
             let rc = libc::unlink(path_buf.as_ptr() as *const libc::c_char);
             if rc < 0 {
-                -*libc::__errno_location()
+                fluxor_host_lane::answer::last_answer()
             } else {
-                errno::OK
+                answer::OK
             }
         }
         dev_fs::MKDIR => {
@@ -484,14 +485,12 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // level and may re-create; callers can `mkdir` the same path twice).
             let rc = libc::mkdir(path_buf.as_ptr() as *const libc::c_char, 0o755);
             if rc < 0 {
-                let raw = *libc::__errno_location();
-                if raw == libc::EEXIST {
-                    errno::OK
-                } else {
-                    -raw
+                match fluxor_host_lane::answer::last_answer() {
+                    answer::EXISTS => answer::OK,
+                    e => e,
                 }
             } else {
-                errno::OK
+                answer::OK
             }
         }
         dev_fs::RMDIR => {
@@ -504,7 +503,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // caller removing a path it believes it created wants to hear
             // that it was not there.
             if libc::rmdir(path_buf.as_ptr() as *const libc::c_char) < 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             // The removal is a change to the PARENT's directory entry, so
             // that is what has to reach media for the name to stay gone.
@@ -512,29 +511,29 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::LINK => {
             let Some((existing, existing_len, new, new_len)) = two_paths(arg) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             // A directory hard link is refused by the kernel too, but saying
-            // so here means the caller gets the contract's errno rather than
+            // so here means the caller gets the contract's answer rather than
             // whatever the platform happens to raise.
             let mut st: libc::stat = core::mem::zeroed();
             if libc::stat(existing.as_ptr() as *const libc::c_char, &mut st) == 0
                 && st.st_mode & libc::S_IFMT == libc::S_IFDIR
             {
-                return errno::EISDIR;
+                return answer::IS_DIRECTORY;
             }
             if libc::link(
                 existing.as_ptr() as *const libc::c_char,
                 new.as_ptr() as *const libc::c_char,
             ) < 0
             {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             let _ = existing_len;
             // Minted, not fenced — the contract's own rule. The caller
             // publishes with FSYNC_NAME on the new path.
             let _ = new_len;
-            errno::OK
+            answer::OK
         }
         dev_fs::READLINK => {
             // `[path_len: u16][path]`, with `arg_len` sizing the OUTPUT
@@ -542,11 +541,11 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // target through a short path would otherwise be told its own
             // path length is the limit.
             if arg_len < 2 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let path_len = usize::from(u16::from_le_bytes([arg[0], arg[1]]));
             if path_len == 0 || arg_len < 2 + path_len {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let mut path_buf = [0u8; 256];
             if let Err(e) = validate_fs_path(&arg[2..2 + path_len], &mut path_buf) {
@@ -559,17 +558,17 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 target.len(),
             );
             if n < 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             let n = n as usize;
             // `readlink(2)` truncates silently when the buffer is short, and
             // a truncated path is a different path. Refuse rather than hand
             // back a name that resolves somewhere else.
             if n == target.len() {
-                return errno::E2BIG;
+                return answer::TOO_BIG;
             }
             if n > arg_len {
-                return errno::E2BIG;
+                return answer::TOO_BIG;
             }
             arg[..n].copy_from_slice(&target[..n]);
             n as i32
@@ -577,12 +576,12 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         dev_fs::TRUNCATE => {
             // `[len: u64 LE][path]`.
             if arg_len < 9 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let a = &arg[..];
             let len = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
             if len > i64::MAX as u64 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let mut path_buf = [0u8; 256];
             if let Err(e) = validate_fs_path(&arg[8..], &mut path_buf) {
@@ -594,18 +593,18 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // never wrote as its contents.
             let mut st: libc::stat = core::mem::zeroed();
             if libc::stat(path_buf.as_ptr() as *const libc::c_char, &mut st) < 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
-                return -libc::EISDIR;
+                return answer::IS_DIRECTORY;
             }
             if len > st.st_size as u64 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             if libc::truncate(path_buf.as_ptr() as *const libc::c_char, len as i64) < 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
-            errno::OK
+            answer::OK
         }
         dev_fs::FSYNC_NAME => {
             let mut path_buf = [0u8; 256];
@@ -617,7 +616,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         }
         dev_fs::RENAME => {
             let Some((src_buf, src_len, dst_buf, dst_len)) = two_paths(arg) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             // `rename(2)` is atomic against a concurrent reader: the
             // destination name resolves to the old inode or the new one,
@@ -630,37 +629,37 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 dst_buf.as_ptr() as *const libc::c_char,
             ) < 0
             {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             let rc = fsync_parent_dir(&dst_buf[..dst_len]);
-            if rc != errno::OK {
+            if rc != answer::OK {
                 return rc;
             }
             let src_parent = parent_of(&src_buf[..src_len]);
             let dst_parent = parent_of(&dst_buf[..dst_len]);
             if src_parent != dst_parent {
                 let rc = fsync_parent_dir(&src_buf[..src_len]);
-                if rc != errno::OK {
+                if rc != answer::OK {
                     return rc;
                 }
             }
-            errno::OK
+            answer::OK
         }
         dev_fs::PREALLOCATE => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if arg_len < 4 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let capacity = u32::from_le_bytes([arg[0], arg[1], arg[2], arg[3]]);
             if capacity == 0 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let mut st = core::mem::zeroed::<libc::stat>();
             if libc::fstat(fd, &mut st) != 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             // Reserving never shrinks: a file already past the capacity keeps
             // its bytes.
@@ -670,13 +669,13 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             let err = if rc != 0 {
                 -rc
             } else {
-                -*libc::__errno_location()
+                fluxor_host_lane::answer::last_answer()
             };
             if !grew {
                 return err;
             }
             if libc::lseek(fd, 0, libc::SEEK_SET) < 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             // PREALLOCATE promises the capacity is physically backed and
             // crash-visible on success (see the contract in
@@ -685,7 +684,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             // metadata is flushed — fsync it so the fence matches fat32's
             // durable PREALLOCATE rather than reporting a false `Volatile`.
             if libc::fsync(fd) < 0 {
-                return -*libc::__errno_location();
+                return fluxor_host_lane::answer::last_answer();
             }
             record_slot_fence(
                 slot_idx,
@@ -693,19 +692,19 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                     device_id: LINUX_FS_DEVICE_ID,
                 },
             );
-            errno::OK
+            answer::OK
         }
         dev_fs::READ => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if data.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let n = libc::read(fd, data.as_mut_ptr() as *mut libc::c_void, data.len());
             if n < 0 {
-                errno::ERROR
+                answer::FAILED
             } else {
                 // Reads reflect the kernel page cache; no
                 // durability claim. Recording overwrites any prior
@@ -717,14 +716,14 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         dev_fs::WRITE => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if data.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let n = libc::write(fd, data.as_ptr() as *const libc::c_void, data.len());
             if n < 0 {
-                errno::ERROR
+                answer::FAILED
             } else {
                 // Page-cache hand-off; not durable until FSYNC.
                 record_slot_fence(slot_idx, Fence::Volatile);
@@ -734,28 +733,28 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         dev_fs::SEEK => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let Some(offset) = dev_fs::seek::parse(arg).and_then(|v| i64::try_from(v).ok()) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let pos = libc::lseek(fd, offset, libc::SEEK_SET);
             if pos < 0 {
-                errno::ERROR
+                answer::FAILED
             } else {
                 // Seek doesn't change durability, but it's a
                 // successful op on this handle — record Volatile so
                 // the slot fence describes the latest op.
                 record_slot_fence(slot_idx, Fence::Volatile);
-                errno::OK
+                answer::OK
             }
         }
         dev_fs::CLOSE => {
             let slot_idx = slot_index(handle);
             let mut files = LINUX_FILES.lock();
             if slot_idx >= MAX_OPEN_FILES || !owned(&files[slot_idx]) {
-                // The fs contract's CLOSE answers 0 or EBADF.
-                return -9; // EBADF
+                // The fs contract's CLOSE answers 0 or BAD_HANDLE.
+                return answer::BAD_HANDLE;
             }
             // Dispatch on whether this slot is a file (fd >= 0) or a
             // directory (dir_ptr != 0). They share the slot table so
@@ -768,20 +767,20 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
             }
             files[slot_idx].in_use = false;
             files[slot_idx].last_fence = Fence::Volatile;
-            errno::OK
+            answer::OK
         }
         dev_fs::STAT => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if arg_len != dev_fs::stat::LEN {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let mut stat: libc::stat = core::mem::zeroed();
             let ret = libc::fstat(fd, &mut stat);
             if ret < 0 {
-                return errno::ERROR;
+                return answer::FAILED;
             }
             // Metadata read; no durability claim.
             record_slot_fence(slot_idx, Fence::Volatile);
@@ -796,11 +795,11 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         dev_fs::FSYNC => {
             let slot_idx = slot_index(handle);
             let Some((fd, _)) = open_slot(slot_idx) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             let ret = libc::fsync(fd);
             if ret < 0 {
-                errno::ERROR
+                answer::FAILED
             } else {
                 // `fsync(2)` has flushed bytes + metadata to the
                 // host device, so the strongest honest fence is
@@ -813,7 +812,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                         device_id: LINUX_FS_DEVICE_ID,
                     },
                 );
-                errno::OK
+                answer::OK
             }
         }
         dev_fs::OPENDIR => {
@@ -822,21 +821,21 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 return e;
             }
             if !slot_free() {
-                return errno::ENOMEM;
+                return answer::NO_MEMORY;
             }
             let dir = libc::opendir(path_buf.as_ptr() as *const libc::c_char);
             if dir.is_null() {
-                return errno::ENODEV;
+                return answer::NO_DEVICE;
             }
             claim_dir_slot(dir, owner)
         }
         dev_fs::READDIR => {
             let slot_idx = slot_index(handle);
             let Some((_, dir_ptr)) = open_slot(slot_idx).filter(|&(_, d)| d != 0) else {
-                return errno::EINVAL;
+                return answer::INVALID;
             };
             if data.len() < 2 {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             let dir = dir_ptr as *mut libc::DIR;
 
@@ -874,12 +873,12 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 let need = 2 + nlen;
                 if out_pos + need > data.len() {
                     // Buffer full: put the entry back rather than drop it, so
-                    // it opens the next batch. Unconditionally — `E2BIG` tells
+                    // it opens the next batch. Unconditionally — `TOO_BIG` tells
                     // the caller to retry with a larger buffer, and an entry
                     // consumed on the way out is one the retry never sees.
                     libc::seekdir(dir, before);
                     if count == 0 {
-                        return errno::E2BIG;
+                        return answer::TOO_BIG;
                     }
                     break;
                 }
@@ -901,7 +900,7 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
                 out_pos as i32
             }
         }
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -909,44 +908,34 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
 // Commands the node runs itself (`host_process::PROC_*`)
 // ============================================================================
 //
-// The `host_process` provider (`workload::host_process_dispatch`) hands these
-// ops here. PROC_SPAWN (handle = -1) allocates a slot, spawns the command
-// through `ProcExecutor` (background reader thread → non-blocking
-// `poll_stdout`), and answers the slot's index, which the kernel mints a
-// `host_process` handle around. READ/STATUS/CLOSE arrive with that index.
-// Completion is the real process exit (STATUS=0 once exited AND drained) —
-// never a quiescence guess.
+// The platform's `host_process` provider (`workload::host_process_dispatch`)
+// hands these ops here. PROC_SPAWN (handle = -1) allocates a slot, starts the command
+// confined (`node_command`: no_new_privs, every capability set empty, the
+// default system-call filter) and answers the slot's index, which the kernel
+// mints a `host_process` handle around. READ/STATUS/CLOSE arrive with that
+// index. Completion is the real process exit (STATUS=0 once exited AND its
+// output read to its end) — never a quiescence guess.
 //
 // GRANT: an executable allowlist, working directory, environment allowlist
 // and timeout the operator configures for the runtime (`proc_grant`). The
-// allowlist is hygiene + accident-prevention, NOT a sandbox (any tool is
-// RCE-equivalent — the node is the boundary); no OS sandbox is applied.
+// allowlist is what the node runs; the confinement is what a command may do
+// once running: it holds no capability and gains none.
 //
 // OWNERS: a spawn acts with the node's authority, so only the node and an
-// owner acting with it spawn (a workload is refused EACCES). A child is its
+// owner acting with it spawn (a workload is refused DENIED). A child is its
 // spawner's: only that owner reads, polls or closes it, and the owner-release
 // hook shuts it down with the owner.
 
 use crate::abi::platform::linux::host_process::{PROC_CLOSE, PROC_READ, PROC_SPAWN, PROC_STATUS};
 
 /// Commands the node runs at once: their `host_process` indexes are
-/// `0..MAX_PROCS`, below the terminal sessions'.
+/// `0..MAX_PROCS`.
 pub const MAX_PROCS: usize = 8;
-const _: () = assert!(
-    (MAX_PROCS as i32) <= super::host_backend::TTY_HANDLE_BASE,
-    "a command's index stays below the terminal sessions'"
-);
 
 struct LinuxProcSlot {
-    exec: Option<crate::platform::linux::proc_executor::ProcExecutor>,
+    exec: Option<crate::platform::linux::node_command::NodeCommand>,
     in_use: bool,
     deadline: Option<std::time::Instant>,
-    /// Stdout is a byte stream carried in frames: a frame larger than a
-    /// caller's `PROC_READ` buffer is staged here and served across calls, so
-    /// no read size loses bytes.
-    staged: [u8; crate::platform::linux::proc_executor::READ_CHUNK],
-    staged_len: usize,
-    staged_off: usize,
     /// The owner that spawned the child: the slot is its alone, and the
     /// child goes with it.
     owner: crate::kernel::workload::owner::OwnerHandle,
@@ -959,9 +948,6 @@ static LINUX_PROCS: StateCell<[LinuxProcSlot; MAX_PROCS]> = StateCell::new(
             exec: None,
             in_use: false,
             deadline: None,
-            staged: [0; crate::platform::linux::proc_executor::READ_CHUNK],
-            staged_len: 0,
-            staged_off: 0,
             owner: crate::kernel::workload::owner::OWNER_NODE,
         }
     }; MAX_PROCS],
@@ -983,8 +969,6 @@ fn close_proc_slot(procs: &mut [LinuxProcSlot; MAX_PROCS], idx: usize, grace: st
     }
     slot.in_use = false;
     slot.deadline = None;
-    slot.staged_len = 0;
-    slot.staged_off = 0;
     slot.owner = crate::kernel::workload::owner::OWNER_NODE;
     crate::kernel::module::provider::retire_routes_naming(
         crate::abi::registry::host_process::ID,
@@ -1013,9 +997,9 @@ pub unsafe fn release_owner_procs(owner: crate::kernel::workload::owner::OwnerHa
 /// `[host_process] allow` declaration and nothing else), `--proc-root`
 /// (the working directory; the runtime's own when absent), `--proc-env` (the
 /// environment names passed through; `PATH HOME USER LANG LC_ALL TERM` when
-/// absent) and `--proc-timeout-ms` (120000 when absent). The allowlist is accident-prevention, NOT confinement (any tool
-/// is RCE-equivalent — the node is the boundary); `root`/`env`/`timeout` are
-/// hygiene + blast-radius bounds.
+/// absent) and `--proc-timeout-ms` (120000 when absent). The allowlist names
+/// what runs; every command runs confined (`node_command`); `root`/`env`/
+/// `timeout` bound where it runs, what it sees and how long.
 struct ProcGrant {
     root: Option<std::path::PathBuf>,
     allow: std::vec::Vec<String>,
@@ -1046,90 +1030,75 @@ fn proc_grant() -> &'static ProcGrant {
 /// `host_process` provider. SPAWN's command line is `data` in; READ answers
 /// into `arg`; the others take the index SPAWN answered.
 pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: UserSpan<'_>) -> i32 {
-    use crate::kernel::sys::errno;
-    use crate::kernel::workload::extbridge::OverloadPolicy;
-    use crate::platform::linux::proc_executor::{ProcExecutor, SpawnPolicy};
+    use crate::kernel::sys::answer;
+    use crate::platform::linux::node_command::{NodeCommand, SpawnPolicy};
 
     let mut procs = LINUX_PROCS.lock();
     match opcode {
         PROC_SPAWN => {
             let line = data.as_slice();
             if line.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             // A host process acts with the node's authority: the node and an
             // owner acting with it spawn one, a workload never does. The
             // child is the spawning owner's, and goes with it.
             let owner = crate::kernel::exec::scheduler::caller_owner();
             if !crate::kernel::exec::scheduler::caller_authority().is_node() {
-                return errno::EACCES;
+                return answer::DENIED;
             }
             let line = match core::str::from_utf8(line) {
                 Ok(s) => s.trim(),
-                Err(_) => return errno::EINVAL,
+                Err(_) => return answer::INVALID,
             };
             let mut parts = line.split_whitespace();
             let cmd = match parts.next() {
                 Some(c) => c,
-                None => return errno::EINVAL,
+                None => return answer::INVALID,
             };
             let grant = proc_grant();
             if !grant.allow.iter().any(|a| a == cmd) {
-                return errno::EACCES; // not in the node's allowlist
+                return answer::DENIED; // not in the node's allowlist
             }
             let args: std::vec::Vec<&str> = parts.collect();
             let slot = match procs.iter().position(|s| !s.in_use) {
                 Some(i) => i,
-                None => return errno::ENOMEM,
+                None => return answer::NO_MEMORY,
             };
-            // Scoped cwd + a declared (non-ambient) environment; Block policy →
-            // true end-to-end backpressure (a slow consumer throttles the child).
+            // Scoped cwd + a declared (non-ambient) environment; the pipe is
+            // the backpressure (a slow consumer throttles the child).
             let policy = SpawnPolicy {
                 cwd: grant.root.clone(),
                 env_allow: grant.env_allow.clone(),
             };
-            match ProcExecutor::spawn(owner, cmd, &args, OverloadPolicy::Block, &policy) {
+            match NodeCommand::spawn(cmd, &args, &policy) {
                 Ok(exec) => {
                     procs[slot].exec = Some(exec);
                     procs[slot].in_use = true;
                     procs[slot].owner = owner;
-                    procs[slot].staged_len = 0;
-                    procs[slot].staged_off = 0;
                     procs[slot].deadline = Some(
                         std::time::Instant::now()
                             + std::time::Duration::from_millis(grant.timeout_ms),
                     );
                     slot as i32
                 }
-                Err(_) => errno::ERROR,
+                Err(_) => answer::FAILED,
             }
         }
         PROC_READ => {
             let slot = usize::try_from(handle).unwrap_or(usize::MAX);
             if slot >= MAX_PROCS || !proc_owned(&procs[slot]) || arg.is_empty() {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
-            let out = arg;
-            let p = &mut procs[slot];
-            if p.staged_off >= p.staged_len {
-                // A whole frame into the stage, whatever the caller's size.
-                match p.exec.as_ref().and_then(|e| e.poll_stdout(&mut p.staged)) {
-                    Some(n) => {
-                        p.staged_len = n;
-                        p.staged_off = 0;
-                    }
-                    None => return 0, // nothing ready this step
-                }
+            match procs[slot].exec.as_mut().and_then(|e| e.read(arg)) {
+                Some(n) => n as i32,
+                None => 0, // nothing ready this step
             }
-            let n = (p.staged_len - p.staged_off).min(out.len());
-            out[..n].copy_from_slice(&p.staged[p.staged_off..p.staged_off + n]);
-            p.staged_off += n;
-            n as i32
         }
         PROC_STATUS => {
             let slot = usize::try_from(handle).unwrap_or(usize::MAX);
             if slot >= MAX_PROCS || !proc_owned(&procs[slot]) {
-                return errno::EINVAL;
+                return answer::INVALID;
             }
             // Past the deadline, kill the child — a runaway build can't wedge
             // the pipe (bounds the blast radius). The kill is reported through
@@ -1139,19 +1108,17 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
             let timed_out = procs[slot]
                 .deadline
                 .is_some_and(|dl| std::time::Instant::now() >= dl);
-            let staged = procs[slot].staged_off < procs[slot].staged_len;
             let e = match procs[slot].exec.as_mut() {
                 Some(e) => e,
-                None => return errno::EINVAL,
+                None => return answer::INVALID,
             };
             if timed_out {
                 e.shutdown(std::time::Duration::from_millis(50));
             }
-            // Done only when the child has exited AND both reader threads finished
-            // AND the inbound bridge and the read stage are drained — otherwise a
-            // final in-flight chunk would be lost. 1 = more may come; 0 = truly done.
-            let running = !timed_out
-                && (e.alive() || !e.reader_finished() || e.stdout_pending() > 0 || staged);
+            // Done only when the child has exited AND its output has been
+            // read to its end — otherwise a final chunk still in the pipe
+            // would be lost. 1 = more may come; 0 = truly done.
+            let running = !timed_out && (e.alive() || !e.output_over());
             // Every answer that says done carries how the command ended:
             // `arg` (LE i32) is its exit code, `128 + signal` when a signal
             // ended it, and -1 when the status could not be read at all. A
@@ -1169,6 +1136,6 @@ pub(crate) fn proc_dispatch(handle: i32, opcode: u32, arg: &mut [u8], data: User
             }
             0
         }
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }

@@ -3,10 +3,10 @@
 //!
 //! The writer (the node agent) sends `ADDR_ADD` on this provider's
 //! `addr_ctl` port after it creates the workload; `owner_tag` names the
-//! workload's owner slot. The runtime has told this provider, by owner
-//! facts, the owner's host process and a `NETLINK_ROUTE` socket it opened
-//! inside the process's network domain; the provider configures the inside
-//! through that socket and never enters the domain itself.
+//! workload's owner slot. The workload provider has told this provider, over the link the
+//! spawner made between them, the owner's host process and a `NETLINK_ROUTE`
+//! socket it opened inside the owner's own user and network namespaces; the
+//! provider configures the inside through that socket and never enters the domain itself.
 //!
 //! | Concept | Realization |
 //! |---|---|
@@ -109,9 +109,7 @@ fn unicast_v4(a: [u8; 4]) -> bool {
 /// Sixteen bytes from the kernel's entropy, or `None`.
 fn fresh_token() -> Option<[u8; 16]> {
     let mut t = [0u8; 16];
-    // SAFETY: `t` is writable for its length.
-    let n = unsafe { libc::getrandom(t.as_mut_ptr().cast(), t.len(), 0) };
-    (n == t.len() as isize).then_some(t)
+    fluxor_host_lane::fill_random(&mut t).then_some(t)
 }
 
 impl Identity {
@@ -382,7 +380,7 @@ fn index_on(fd: i32, name: &str) -> Result<i32, i32> {
         .into_iter()
         .find(|l| l.name == name)
         .map(|l| l.index)
-        .ok_or(fluxor_abi::errno::ENODEV)
+        .ok_or(fluxor_abi::answer::NO_DEVICE)
 }
 
 fn ok(rc: i32) -> Result<(), i32> {
@@ -416,7 +414,7 @@ fn realize(
         let l = nl::links()?
             .into_iter()
             .find(|l| l.name == host)
-            .ok_or(fluxor_abi::errno::ENODEV)?;
+            .ok_or(fluxor_abi::answer::NO_DEVICE)?;
         let mut up = nl::msg_link_up(l.index, None);
         ok(nl::nl_request(&mut up, nl::RTM_NEWLINK, 0))?;
         let lo = index_on(fd, "lo")?;
@@ -433,7 +431,7 @@ fn realize(
             }
             Some(s) => {
                 let gw = [s.gateway[0], s.gateway[1], s.gateway[2], s.gateway[3]];
-                let mac = l.mac.ok_or(fluxor_abi::errno::ENODEV)?;
+                let mac = l.mac.ok_or(fluxor_abi::answer::NO_DEVICE)?;
                 let mtu = (s.mtu != 0).then_some(u32::from(s.mtu));
                 let mut m = nl::msg_link_up(inner, mtu);
                 ok(nl::request_on(fd, &mut m, nl::RTM_NEWLINK, 0))?;

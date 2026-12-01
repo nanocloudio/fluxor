@@ -14,14 +14,7 @@
 // `conn_id` it does not hold.
 
 use super::net_proto::CONN_ID_LEN;
-
-fn u16_at(p: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([p[at], p[at + 1]])
-}
-
-fn u32_at(p: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]])
-}
+use crate::wire::le;
 
 /// The peer's cumulative acknowledgement moved. Payload: `[conn_id: u16
 /// LE][acked_seq: u32 LE][isn: u32 LE]` ([`ACK_LEN`]): everything before
@@ -41,7 +34,7 @@ pub fn ack_parts(p: &[u8]) -> Option<(u16, u32, u32)> {
     if p.len() != ACK_LEN {
         return None;
     }
-    Some((u16_at(p, 0), u32_at(p, 2), u32_at(p, 6)))
+    Some((le::read_u16(p, 0), le::read_u32(p, 2), le::read_u32(p, 6)))
 }
 
 /// A `MSG_RETX_ACK` payload.
@@ -71,7 +64,7 @@ pub fn request_parts(p: &[u8]) -> Option<(u16, u32)> {
     if p.len() != REQUEST_LEN {
         return None;
     }
-    Some((u16_at(p, 0), u32_at(p, 2)))
+    Some((le::read_u16(p, 0), le::read_u32(p, 2)))
 }
 
 /// A `MSG_RETX_REQUEST` payload.
@@ -101,5 +94,5 @@ pub fn resend_parts(p: &[u8]) -> Option<(u16, u32, &[u8])> {
     if p.len() <= RESEND_HEAD {
         return None;
     }
-    Some((u16_at(p, 0), u32_at(p, 2), &p[RESEND_HEAD..]))
+    Some((le::read_u16(p, 0), le::read_u32(p, 2), &p[RESEND_HEAD..]))
 }

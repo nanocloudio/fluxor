@@ -74,7 +74,7 @@ pub struct State {
     chars_len: usize,
     phase: u8,
     code: i32,
-    fd: i32,
+    file: i32,
     font: *mut u8,
     font_cap: usize,
     font_len: usize,
@@ -173,7 +173,7 @@ fn decimal(mut v: u32, buf: &mut [u8; 10]) -> &[u8] {
 /// Read the font, growing its buffer as it comes.
 fn step_read(s: &mut State) {
     let sys = unsafe { &*s.syscalls };
-    if s.fd < 0 {
+    if s.file < 0 {
         if s.input_len == 0 {
             error(s, b"no input font");
             s.phase = PH_WRITE;
@@ -181,7 +181,7 @@ fn step_read(s: &mut State) {
         }
         let mut p = [0u8; MAX_PATH + 1];
         p[..s.input_len].copy_from_slice(&s.input[..s.input_len]);
-        let fd = unsafe {
+        let file = unsafe {
             (sys.provider_call)(
                 -1,
                 fs::OPEN,
@@ -191,16 +191,16 @@ fn step_read(s: &mut State) {
                 0,
             )
         };
-        if fd < 0 {
+        if file < 0 {
             error(s, b"cannot open the font");
             s.phase = PH_WRITE;
             return;
         }
-        s.fd = fd;
+        s.file = file;
         let mut st = [0u8; fs::stat::LEN];
         let r = unsafe {
             (sys.provider_call)(
-                fd,
+                file,
                 fs::STAT,
                 st.as_mut_ptr(),
                 st.len(),
@@ -233,7 +233,7 @@ fn step_read(s: &mut State) {
     }
     let r = unsafe {
         (sys.provider_call)(
-            s.fd,
+            s.file,
             fs::READ,
             core::ptr::null_mut(),
             0,
@@ -245,14 +245,14 @@ fn step_read(s: &mut State) {
         s.font_len += r as usize;
         return;
     }
-    if r < 0 && r != abi::errno::EAGAIN {
+    if r < 0 && r != abi::answer::RETRY {
         error(s, b"cannot read the font");
         s.phase = PH_WRITE;
     }
     if r == 0 {
         unsafe {
             (sys.provider_call)(
-                s.fd,
+                s.file,
                 fs::CLOSE,
                 ptr::null_mut(),
                 0,
@@ -260,7 +260,7 @@ fn step_read(s: &mut State) {
                 0,
             )
         };
-        s.fd = -1;
+        s.file = -1;
         s.phase = PH_BAKE;
     }
 }
@@ -415,7 +415,6 @@ pub extern "C" fn module_init(_syscalls: *const c_void) {}
 /// of `state_size` bytes and `syscalls` the kernel's syscall table.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_new")]
-#[allow(clippy::too_many_arguments, reason = "fixed module_new ABI signature")]
 pub unsafe extern "C" fn module_new(
     _in_chan: i32,
     out_chan: i32,
@@ -427,7 +426,7 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() || state_size < core::mem::size_of::<State>() {
-        return -22;
+        return abi::answer::INVALID;
     }
     ptr::write_bytes(state, 0, core::mem::size_of::<State>());
     let s = &mut *(state as *mut State);
@@ -435,7 +434,7 @@ pub unsafe extern "C" fn module_new(
     s.output = out_chan;
     s.diagnostics = dev_channel_port(&*s.syscalls, 1, 1);
     s.exit = dev_channel_port(&*s.syscalls, 1, 2);
-    s.fd = -1;
+    s.file = -1;
     if !params.is_null() && params_len >= 4 && *params == 0xFE && *params.add(1) == 0x01 {
         params_def::parse_tlv(s, params, params_len);
     } else {
@@ -451,7 +450,7 @@ pub unsafe extern "C" fn module_new(
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_step")]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     if state.is_null() {
-        return StepReturn::error(-1);
+        return StepReturn::error(abi::answer::FAILED);
     }
     let s = &mut *(state as *mut State);
     let sys = &*s.syscalls;

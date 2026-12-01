@@ -14,7 +14,7 @@ Gesture PIC Module
 | `raw` | input | `OctetStream` | required |
 | `commands` | output | `FmpMessage` | required |
 
-Builds for: `rp2350`, `bcm2712`, `wasm`, `linux`, `rp2040`. [manifest.toml](manifest.toml) is the declaration.
+Builds for: `rp2350`, `bcm2712`, `wasm`, `process`, `rp2040`. [manifest.toml](manifest.toml) is the declaration.
 
 ## Parameters
 

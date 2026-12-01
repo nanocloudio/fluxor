@@ -29,7 +29,7 @@
 //     stdout/stderr drains, and rootfs bundles are one backend's
 //     implementation vocabulary. They live in a host platform's own
 //     host-process class, which takes this contract's handles in its
-//     handle slot — registered only where such a platform exists; an unregistered class returns ENOSYS. The
+//     handle slot — registered only where such a platform exists; an unregistered class returns UNKNOWN_OP. The
 //     `source_kind` byte here defines only the native artifacts
 //     (`SOURCE_FMOD_GRAPH = 0`, `SOURCE_FMOD_PACK = 2`); other kinds are
 //     backend-defined.
@@ -42,7 +42,7 @@
 //     hardening knobs with no portable meaning. fluxor defines only the
 //     envelope MECHANISM — it validates shape and routes a namespace to the
 //     matching backend, and never enumerates keys. So this contract names zero
-//     platform concepts (`seccomp`/`caps`/`selinux` are vocabulary in a host
+//     platform concepts (sandbox filters and process privileges are vocabulary in a host
 //     backend's own docs, not here).
 //
 // Load-bearing invariant: the header alone must fully establish the isolation
@@ -60,46 +60,63 @@
 // created it. Every op that takes its handle — START, WAIT, SIGNAL, PAUSE,
 // RESUME, DESTROY, LANE, and a host class's ops that carry the handle —
 // and LOOKUP and DESTROY by identity answer a caller of any other owner
-// `EACCES`. A caller acting with the node's authority (the node agent, or
+// `DENIED`. A caller acting with the node's authority (the node agent, or
 // an owner admitted with it) acts on every workload. The binding is the
 // owner's, not one module's, so a module of that owner that lost its handle
 // recovers it with LOOKUP; LOOKUP never moves it. A CREATE being staged is
 // the owner's that began it: only that owner (or the node's authority)
 // continues it, finds it with LOOKUP or abandons it with DESTROY by
-// identity — another owner is answered `EACCES` — and the workload it ends
+// identity — another owner is answered `DENIED` — and the workload it ends
 // in is that owner's, whichever caller sends the call that finishes it.
 
+use crate::wire::le;
+
 /// `CREATE` — admit and instantiate a workload from a spec (below); returns a
-/// tagged `WorkloadHandle` fd, or a negative errno. The caller must hold the
+/// tagged `WorkloadHandle` handle, or a negative answer. The caller must hold the
 /// `workload.create` grant.
 /// Identity in the spec is mapped to an owner before any backend mechanism
 /// runs. The null identity names no one and is refused
-/// (`EINVAL`). One identity is one workload: a `CREATE` for an identity that
-/// already has a live workload answers `EEXIST`.
+/// (`INVALID`). One identity is one workload: a `CREATE` for an identity that
+/// already has a live workload answers `EXISTS`.
 ///
 /// A graph backend stages a subgraph a few modules per call: `CREATE`
-/// answers `EINPROGRESS` until the last module is in, and the caller asks
+/// answers `IN_PROGRESS` until the last module is in, and the caller asks
 /// again each step with the same spec, byte for byte, until it gets the
 /// handle. The backend works from its own copy of the subgraph and never
 /// writes into the spec. While one `CREATE` is being staged, any other
-/// spec, for its identity or another, answers `EBUSY` — another owner's
-/// `CREATE` for the staged identity answers `EACCES`; [`LOOKUP`] finds the
+/// spec, for its identity or another, answers `BUSY` — another owner's
+/// `CREATE` for the staged identity answers `DENIED`; [`LOOKUP`] finds the
 /// staged identity and [`DESTROY`] by identity abandons it.
+///
+/// A provider other than the kernel's own (a host's workload provider)
+/// realises the workload asynchronously. Before the call reaches it, the
+/// kernel admits the workload's owner (the registry's `admits_owner`): the
+/// identity resolved to the owner the plan allocated, or a new owner in
+/// [`owners::STATE_CREATING`], its lease and the ledger checked. The
+/// provider checks the CREATE against its own policy and answers at once
+/// with the handle; the workload is being realised. [`WAIT`] answers
+/// [`STATE_CREATING`] and [`START`] `RETRY` until it is; then the owner is
+/// committed (active) — or, when it could not be, released through the
+/// normal path, [`WAIT`] answering [`STATE_FAILED`] with the reason and
+/// [`START`] the reason itself. No call stays outstanding meanwhile: every
+/// other op on every other workload is answered as ever.
 pub use super::super::registry::workload::CREATE;
 
 /// `START` — release the create/start barrier so the workload begins executing.
-/// `handle` = the `WorkloadHandle`. Returns `0` or a negative errno.
+/// `handle` = the `WorkloadHandle`. Returns `0` or a negative answer.
 pub use super::super::registry::workload::START;
 
 /// `WAIT` — poll terminal state. `out` (>= 5 bytes) = `[state:u8][code:i32 LE]`
-/// where `state` is [`STATE_RUNNING`]/[`STATE_EXITED`]/[`STATE_SIGNALLED`] and
-/// `code` is the exit code (EXITED) or terminating signal (SIGNALLED).
+/// where `state` is [`STATE_RUNNING`]/[`STATE_EXITED`]/[`STATE_SIGNALLED`]
+/// (or [`STATE_PAUSED`], [`STATE_CREATING`], [`STATE_FAILED`]) and `code` is
+/// the exit code (EXITED), terminating signal (SIGNALLED) or negative answer
+/// (FAILED).
 /// Non-blocking; repeat calls return the cached terminal state once observed.
 pub use super::super::registry::workload::WAIT;
 
 /// `SIGNAL` — deliver a signal/stop request. `arg` = `[signo:u32 LE]`
 /// (portable subset: `TERM`/`KILL`; a backend maps to its mechanism). Returns
-/// `0` or a negative errno.
+/// `0` or a negative answer.
 pub use super::super::registry::workload::SIGNAL;
 
 /// `DESTROY` — stop (graceful → forced), reap, release the owner and any
@@ -107,7 +124,7 @@ pub use super::super::registry::workload::SIGNAL;
 ///
 /// With `handle = -1` and `arg` = the 16-byte identity, destroys by identity:
 /// a live workload as above, or a `CREATE` still being staged, which is rolled
-/// back. `ENOENT` when nothing carries the identity.
+/// back. `NOT_FOUND` when nothing carries the identity.
 pub use super::super::registry::workload::DESTROY;
 
 // The host-process mechanics (exec, terminal sessions, read) are a host
@@ -120,7 +137,7 @@ pub use super::super::registry::workload::DESTROY;
 /// the edge's `Endpoint` key and [`lane::TO_CALLER`] (the channel the caller
 /// reads for the key's edge into it) or [`lane::FROM_CALLER`] (the one it
 /// writes for the key's edge out of it). Returns that channel's handle;
-/// `ENOENT` for a key or direction the graph does not have.
+/// `NOT_FOUND` for a key or direction the graph does not have.
 pub use super::super::registry::workload::LANE;
 
 /// [`LANE`]'s argument.
@@ -149,7 +166,7 @@ pub const MAX_CALLER_LANES: usize = 8;
 /// first `=`, never empty; the value may be empty), repeatable, a later
 /// entry for a name replacing an earlier one. A backend that realizes it
 /// lists it in [`OPTIONS`]; one that does not answers a required entry
-/// `ENOSYS`.
+/// `UNKNOWN_OP`.
 ///
 /// A host process takes the entries into its environment, over the source's
 /// own; the host-process backend lists the entry in [`OPTIONS`]. A graph
@@ -157,7 +174,7 @@ pub const MAX_CALLER_LANES: usize = 8;
 /// its own and the graph backend lists no options entry: its creator binds
 /// the values into the modules' params before `CREATE`
 /// (`fluxor_contracts::graph::env_bind`), and the backend refuses an add that
-/// still carries an env bind record (`EINVAL`).
+/// still carries an env bind record (`INVALID`).
 pub mod env {
     pub const NS: &[u8] = b"env";
     pub const KEY: &[u8] = b"var";
@@ -175,7 +192,7 @@ pub mod env {
 /// storage line, and the owner's release leaves it as it was. A graph
 /// workload is lent volumes by the node's workload `fs` layer, not by its
 /// `CREATE`: the graph backend does not list this entry in [`OPTIONS`] and
-/// answers a required one `ENOSYS`, so a consumer marks every volume
+/// answers a required one `UNKNOWN_OP`, so a consumer marks every volume
 /// required.
 pub mod volume {
     pub const NS: &[u8] = b"mount";
@@ -194,20 +211,20 @@ pub mod volume {
 /// The entries are the owner's `net.endpoint` grants (`OWNER_GRANTS`): a
 /// workload's lane listens on a port only where its owner holds one, so a
 /// graph workload created with none listens nowhere. The creator grants
-/// them, so only a creator acting with the node's authority may (`EACCES`
+/// them, so only a creator acting with the node's authority may (`DENIED`
 /// otherwise).
 ///
 /// An endpoint is leased on the addresses its owner can listen on. An
 /// owner created without [`own_address`] may listen on the node's shared
 /// addresses, so its endpoints are exclusive among all such owners: one
 /// that another live owner without [`own_address`] holds (by its admission
-/// or by the committed plan) is `EEXIST`. An owner created with
+/// or by the committed plan) is `EXISTS`. An owner created with
 /// [`own_address`] listens on its own addresses alone, so its endpoints
 /// collide with no other owner's.
 ///
 /// The graph backend lists the entry in [`OPTIONS`]; the host-process
 /// backend does not (a host process's sockets are the host's, not a lane's)
-/// and answers a required one `ENOSYS`, so a creator marks every endpoint
+/// and answers a required one `UNKNOWN_OP`, so a creator marks every endpoint
 /// required.
 pub mod endpoint {
     pub const NS: &[u8] = b"net";
@@ -224,11 +241,11 @@ pub mod endpoint {
 ///
 /// The owner's grants then carry `net_proto::grant::OWN_ADDRESS`. A network
 /// stack anchors its listens at the owner's own addresses and refuses
-/// (`EADDRNOTAVAIL`) a listen while it holds none, so its [`endpoint`]s are
+/// (`ADDRESS_UNAVAILABLE`) a listen while it holds none, so its [`endpoint`]s are
 /// no lease on the node's shared addresses. Only a creator acting with the
-/// node's authority may give it (`EACCES` otherwise). The graph backend
+/// node's authority may give it (`DENIED` otherwise). The graph backend
 /// lists the entry in [`OPTIONS`]; the host-process backend does not and
-/// answers a required one `ENOSYS`.
+/// answers a required one `UNKNOWN_OP`.
 pub mod own_address {
     pub const NS: &[u8] = b"net";
     pub const KEY: &[u8] = b"own_address";
@@ -236,7 +253,7 @@ pub mod own_address {
 
 /// `CAPS` — backend capability discovery. `handle = -1` (or a bound handle);
 /// `arg` out is exactly 4 bytes, the `u32` LE [`caps`] word; no `data`.
-/// Returns 0. Every backend implements it; `ENOSYS` from `CAPS` means there
+/// Returns 0. Every backend implements it; `UNKNOWN_OP` from `CAPS` means there
 /// is no backend.
 pub use super::super::registry::workload::CAPS;
 
@@ -245,14 +262,14 @@ pub use super::super::registry::workload::CAPS;
 /// -1`; no `arg`; `data` out receives the directory
 ///   `[ns_count:u16] then ns_count × ([ns_len:u8][ns bytes][key_count:u16]
 ///    then key_count × ([key_len:u8][key bytes]))`.
-/// Returns its length, or `ERANGE` when `data` cannot hold it.
+/// Returns its length, or `SHORT_BUFFER` when `data` cannot hold it.
 pub use super::super::registry::workload::OPTIONS;
 
 // ---- posture ladder — header `posture` field values ----
 
 // The posture is the isolation: a backend whose source also says whether
 // the workload is isolated (a backend-defined source kind may) refuses
-// (`EINVAL`) a source that disagrees with the posture — isolation asked for
+// (`INVALID`) a source that disagrees with the posture — isolation asked for
 // at `POSTURE_SHARED`, or none at `POSTURE_ISOLATED` or above — rather than
 // let either one decide alone.
 
@@ -277,7 +294,7 @@ pub const POSTURE_ISOLATED: u8 = 1;
 /// and privilege surface; metal: strongest isolation-region config). Backend refinements
 /// are options entries. A backend advertises it in [`CAPS`] only where it realizes
 /// it; a request that widens the reduced surface back out (an opt-out a
-/// backend's source offers for a privileged workload) is `EINVAL` at this
+/// backend's source offers for a privileged workload) is `INVALID` at this
 /// posture.
 pub const POSTURE_HARDENED: u8 = 2;
 
@@ -297,10 +314,10 @@ pub const SOURCE_FMOD_GRAPH: u8 = 0;
 /// call's `data`, copied during CREATE. Every module in it is admitted only
 /// when its full `.fmod` bytes hash to one of the pins — the digest an OCI
 /// layer is addressed by — or it carries a signature the node's signing root
-/// verifies; otherwise CREATE fails `EACCES`. A kernel built to enforce
+/// verifies; otherwise CREATE fails `DENIED`. A kernel built to enforce
 /// signatures requires a valid signature of every module it loads, a pinned
-/// one included. A node without code space for packs answers `ENOSYS`; a
-/// pack past it `E2BIG` or `ENOMEM`.
+/// one included. A node without code space for packs answers `UNKNOWN_OP`; a
+/// pack past it `TOO_BIG` or `NO_MEMORY`.
 pub const SOURCE_FMOD_PACK: u8 = 2;
 
 /// The head of a [`SOURCE_FMOD_PACK`] source section, little-endian:
@@ -320,16 +337,16 @@ pub mod pack_ref {
 /// `LOOKUP` — the workload an identity names, for a caller that lost its
 /// handle (a restart mid-`CREATE`, or after it). `handle = -1`; `arg` is the
 /// 16-byte identity, and on success it receives `[slot:u16 LE][generation:u32
-/// LE]` of the owner. Returns the tagged `WorkloadHandle`, `EINPROGRESS` when
+/// LE]` of the owner. Returns the tagged `WorkloadHandle`, `IN_PROGRESS` when
 /// the identity's `CREATE` is still being staged (continue it with the same
-/// spec, or abandon it with [`DESTROY`] by identity), or `ENOENT`.
+/// spec, or abandon it with [`DESTROY`] by identity), or `NOT_FOUND`.
 pub use super::super::registry::workload::LOOKUP;
 
 /// `OWNERS` — the node's owner facts: every workload owner the kernel holds
 /// and every drained one the applied owner plan still lists, as fixed binary
 /// records (layout in [`owners`]). `handle = -1`, no `arg`; `data` out =
-/// the answer. Returns its length, `ERANGE` when `data` cannot hold it,
-/// `EACCES` for a caller not acting with the node's authority. The same
+/// the answer. Returns its length, `SHORT_BUFFER` when `data` cannot hold it,
+/// `DENIED` for a caller not acting with the node's authority. The same
 /// read on every target: rendering, history and retention are the reader's.
 pub use super::super::registry::workload::OWNERS;
 
@@ -339,6 +356,8 @@ pub use super::super::registry::workload::OWNERS;
 /// slot. A reader takes `record_len` from the head and the fields it knows
 /// from each record's front.
 pub mod owners {
+    use crate::wire::le;
+
     /// Bytes of the answer's head.
     pub const HEADER_LEN: usize = 48;
     /// Bytes of one record.
@@ -399,6 +418,9 @@ pub mod owners {
     /// `STATE`: drained and freed; the record stays while the plan lists
     /// the revocation.
     pub const STATE_GONE: u8 = 3;
+    /// `STATE`: admitted for an asynchronous `CREATE` whose workload is
+    /// still being realised.
+    pub const STATE_CREATING: u8 = 4;
 
     /// `FAULT_KIND`: no module terminated.
     pub const FAULT_NONE: u8 = 0;
@@ -443,18 +465,6 @@ pub mod owners {
         pub drained_at: u64,
     }
 
-    fn u16_at(b: &[u8], o: usize) -> u16 {
-        u16::from_le_bytes([b[o], b[o + 1]])
-    }
-    fn u32_at(b: &[u8], o: usize) -> u32 {
-        u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-    }
-    fn u64_at(b: &[u8], o: usize) -> u64 {
-        let mut v = [0u8; 8];
-        v.copy_from_slice(&b[o..o + 8]);
-        u64::from_le_bytes(v)
-    }
-
     impl Record {
         /// Write the record into `out`'s first [`RECORD_LEN`] bytes; `false`
         /// when `out` is shorter.
@@ -496,20 +506,20 @@ pub mod owners {
             uid.copy_from_slice(&b[UID..UID + 16]);
             Some(Record {
                 uid,
-                slot: u16_at(b, SLOT),
+                slot: le::read_u16(b, SLOT),
                 state: b[STATE],
                 fault_kind: b[FAULT_KIND],
-                generation: u32_at(b, GENERATION),
-                modules: u16_at(b, MODULES),
-                loaded: u16_at(b, LOADED),
-                finished: u16_at(b, FINISHED),
-                terminated: u16_at(b, TERMINATED),
-                recovering: u16_at(b, RECOVERING),
+                generation: le::read_u32(b, GENERATION),
+                modules: le::read_u16(b, MODULES),
+                loaded: le::read_u16(b, LOADED),
+                finished: le::read_u16(b, FINISHED),
+                terminated: le::read_u16(b, TERMINATED),
+                recovering: le::read_u16(b, RECOVERING),
                 drain: b[DRAIN],
-                activations: u32_at(b, ACTIVATIONS),
-                fault_ms: u64_at(b, FAULT_MS),
-                drain_deadline: u64_at(b, DRAIN_DEADLINE),
-                drained_at: u64_at(b, DRAINED_AT),
+                activations: le::read_u32(b, ACTIVATIONS),
+                fault_ms: le::read_u64(b, FAULT_MS),
+                drain_deadline: le::read_u64(b, DRAIN_DEADLINE),
+                drained_at: le::read_u64(b, DRAINED_AT),
             })
         }
     }
@@ -519,14 +529,14 @@ pub mod owners {
     /// shorter than [`RECORD_LEN`], or the records overrun `b`.
     pub fn read_head(b: &[u8]) -> Option<(usize, usize, u64, [u8; 32])> {
         let h = b.get(..HEADER_LEN)?;
-        let count = usize::from(u16_at(h, H_COUNT));
-        let len = usize::from(u16_at(h, H_RECORD_LEN));
+        let count = usize::from(le::read_u16(h, H_COUNT));
+        let len = usize::from(le::read_u16(h, H_RECORD_LEN));
         if len < RECORD_LEN || HEADER_LEN + count * len > b.len() {
             return None;
         }
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&h[H_PLAN_DIGEST..H_PLAN_DIGEST + 32]);
-        Some((count, len, u64_at(h, H_PLAN_GENERATION), digest))
+        Some((count, len, le::read_u64(h, H_PLAN_GENERATION), digest))
     }
 
     /// Write the head into `out`'s first [`HEADER_LEN`] bytes.
@@ -550,6 +560,11 @@ pub const STATE_SIGNALLED: u8 = 2;
 /// treat it as live — only EXITED/SIGNALLED latch. After [`RESUME`], the
 /// next WAIT poll reflects RUNNING.
 pub const STATE_PAUSED: u8 = 3;
+/// Being realised after an asynchronous [`CREATE`]; not yet startable.
+pub const STATE_CREATING: u8 = 4;
+/// It could not be realised: `code` is the negative answer why, and its
+/// owner is released. Terminal.
+pub const STATE_FAILED: u8 = 5;
 
 // ---- portable signal subset (SIGNAL `signo`) ----
 /// Request graceful termination.
@@ -615,10 +630,7 @@ impl CreateHeader {
     /// options.
     pub fn parse(spec: &[u8]) -> Option<(Self, core::ops::Range<usize>, core::ops::Range<usize>)> {
         let h = spec.get(..CREATE_HEADER_SIZE)?;
-        let u16_at = |o: usize| u16::from_le_bytes([h[o], h[o + 1]]);
-        let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
-        let u64_at = |o: usize| u64::from(u32_at(o)) | (u64::from(u32_at(o + 4)) << 32);
-        if h[19] != 0 || u16_at(38) != 0 || u16_at(42) != 0 {
+        if h[19] != 0 || le::read_u16(h, 38) != 0 || le::read_u16(h, 42) != 0 {
             return None;
         }
         let mut identity = [0u8; 16];
@@ -628,13 +640,13 @@ impl CreateHeader {
             posture: h[16],
             source_kind: h[17],
             storage: h[18],
-            compute_milli: u32_at(20),
-            memory_bytes: u64_at(24),
-            max_tasks: u32_at(32),
-            io_weight: u16_at(36),
-            source_ref_len: u16_at(40),
-            options_len: u32_at(44),
-            storage_bytes: u64_at(48),
+            compute_milli: le::read_u32(h, 20),
+            memory_bytes: le::read_u64(h, 24),
+            max_tasks: le::read_u32(h, 32),
+            io_weight: le::read_u16(h, 36),
+            source_ref_len: le::read_u16(h, 40),
+            options_len: le::read_u32(h, 44),
+            storage_bytes: le::read_u64(h, 48),
         };
         let src = CREATE_HEADER_SIZE..CREATE_HEADER_SIZE + usize::from(hdr.source_ref_len);
         let opts = src.end..src.end.checked_add(hdr.options_len as usize)?;
@@ -665,12 +677,12 @@ impl CreateHeader {
 /// only through the node graph's workload-scoped `fs` layer (`owner_fs`), which
 /// roots it beneath a directory of its own and charges what it holds to the
 /// owner's storage line (`resource::OWNER_LINE_STORAGE`). Any other value is
-/// `EINVAL`.
+/// `INVALID`.
 ///
 /// A storage line installed, capped at `storage_bytes`. The default.
 pub const STORAGE_OWN_ROOT: u8 = 0;
 /// No storage line: the workload layer's every charge for the workload is
-/// refused (`EACCES`), so it makes no root. What it keeps, it keeps in a
+/// refused (`DENIED`), so it makes no root. What it keeps, it keeps in a
 /// provider of its own.
 pub const STORAGE_NONE: u8 = 1;
 
@@ -681,7 +693,7 @@ pub const STORAGE_NONE: u8 = 1;
 /// ```
 /// `flags` bit 0 = [`OPT_REQUIRED`]. A *required* entry whose (namespace, key)
 /// the target backend does not advertise via [`OPTIONS`] **fails admission**
-/// (`ENOSYS`) — never silently dropped. Advisory entries a
+/// (`UNKNOWN_OP`) — never silently dropped. Advisory entries a
 /// backend does not understand are ignored.
 pub mod opt {
     /// The entry is required: fail `CREATE` if the backend cannot honor it.
@@ -818,9 +830,9 @@ pub mod caps {
     pub const SIGNAL: u32 = 1 << 16;
     /// Backend implements the [`super::PAUSE`]/[`super::RESUME`] pair. The
     /// bit claims the backend can freeze AT ALL; a specific workload whose
-    /// freeze mechanism could not be set up may still return `ENOSYS`.
+    /// freeze mechanism could not be set up may still return `UNKNOWN_OP`.
     pub const PAUSE: u32 = 1 << 17;
     /// Backend answers [`super::LOOKUP`] and [`super::DESTROY`] by identity,
-    /// and its `CREATE` may answer `EINPROGRESS` between batches.
+    /// and its `CREATE` may answer `IN_PROGRESS` between batches.
     pub const LOOKUP: u32 = 1 << 18;
 }

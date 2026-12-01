@@ -1224,7 +1224,7 @@ mod tests {
         let entries = vec![
             entry("source", "wave", "wave-common", None),
             entry("module", "fluxor", "tls", Some("bcm2712")),
-            entry("module", "fluxor", "tls", Some("linux")),
+            entry("module", "fluxor", "tls", Some(crate::test_host::host())),
         ];
         let stamp = Catalog {
             digest: format!("sha256:{}", "ef".repeat(32)),
@@ -1376,10 +1376,10 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(root.join("examples")).unwrap();
         let graph = match include {
-            Some(name) => {
-                format!("target: linux\ninclude:\n  - stack: {name}\n    as: v\nmodules: []\n")
-            }
-            None => "target: linux\nmodules: []\n".to_string(),
+            Some(name) => crate::test_host::sub(&format!(
+                "target: $HOST\ninclude:\n  - stack: {name}\n    as: v\nmodules: []\n"
+            )),
+            None => crate::test_host::sub("target: $HOST\nmodules: []\n"),
         };
         std::fs::write(root.join("examples/g.yaml"), graph).unwrap();
         if !root.join(".git").is_dir() {
@@ -1453,8 +1453,8 @@ mod tests {
         consumer(&root, &[], None);
         std::fs::write(
             root.join("examples/w.yaml"),
-            "target: linux\nmodules: []\nworkloads:\n  - include:\n      - stack: wvol\n        \
-             as: v\n      - stack: ../w.yaml\n        as: p\n    modules: []\n",
+            crate::test_host::sub("target: $HOST\nmodules: []\nworkloads:\n  - include:\n      - stack: wvol\n        \
+             as: v\n      - stack: ../w.yaml\n        as: p\n    modules: []\n"),
         )
         .unwrap();
         git(&root, &["add", "-A"]);
@@ -1606,8 +1606,8 @@ mod tests {
         consumer(&root, &[], None);
         std::fs::write(
             root.join("examples/g.yaml"),
-            "target: linux\nassets:\n  - { name: page.doc, build: \"@packer\", from: page.html }\n\
-             modules: []\n",
+            crate::test_host::sub("target: $HOST\nassets:\n  - { name: page.doc, build: \"@packer\", from: page.html }\n\
+             modules: []\n"),
         )
         .unwrap();
         git(&root, &["add", "-A"]);
@@ -1764,7 +1764,9 @@ mod tests {
         std::fs::write(outer.join(".gitignore"), "/examples/app/\n").unwrap();
         std::fs::write(
             outer.join("outer.yaml"),
-            "target: linux\ninclude:\n  - stack: outer_stack\n    as: o\nmodules: []\n",
+            crate::test_host::sub(
+                "target: $HOST\ninclude:\n  - stack: outer_stack\n    as: o\nmodules: []\n",
+            ),
         )
         .unwrap();
         std::fs::write(app.join(".fluxor"), "").unwrap();
@@ -1774,8 +1776,10 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            app.join("packaging/service/svc/linux.yaml"),
-            "target: linux\ninclude:\n  - stack: vol\n    as: v\nmodules: []\n",
+            app.join(crate::test_host::sub("packaging/service/svc/$HOST.yaml")),
+            crate::test_host::sub(
+                "target: $HOST\ninclude:\n  - stack: vol\n    as: v\nmodules: []\n",
+            ),
         )
         .unwrap();
         git(&outer, &["init", "-q"]);

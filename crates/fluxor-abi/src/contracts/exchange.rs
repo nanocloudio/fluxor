@@ -93,7 +93,8 @@
 
 use core::marker::PhantomData;
 
-use crate::errno::EINVAL;
+use crate::answer::INVALID;
+use crate::wire::le;
 
 // ── Capabilities ──────────────────────────────────────────────────────────
 //
@@ -374,7 +375,7 @@ impl<'a> Iterator for MetaFields<'a> {
         let b = self.rest;
         let kl = usize::from(*b.first()?);
         let key = b.get(1..1 + kl)?;
-        let vl = u16_at(b, 1 + kl)?;
+        let vl = le::u16_at(b, 1 + kl).map(usize::from)?;
         let at = 1 + kl + 2;
         let val = b.get(at..at + vl)?;
         self.rest = b.get(at + vl..).unwrap_or(&[]);
@@ -393,7 +394,7 @@ pub fn meta_valid(meta: &[u8]) -> bool {
         if !meta_key_ok(key) {
             return false;
         }
-        let Some(vl) = u16_at(b, 1 + kl) else {
+        let Some(vl) = le::u16_at(b, 1 + kl).map(usize::from) else {
             return false;
         };
         match b.get(1 + kl + 2 + vl..) {
@@ -696,19 +697,6 @@ pub fn ends_direction(record: &[u8]) -> bool {
     }
 }
 
-fn u16_at(b: &[u8], at: usize) -> Option<usize> {
-    Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]) as usize)
-}
-
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes([
-        *b.get(at)?,
-        *b.get(at + 1)?,
-        *b.get(at + 2)?,
-        *b.get(at + 3)?,
-    ]))
-}
-
 fn prefix(k: u8, flags: u8, id: &ExchangeId, out: &mut [u8]) -> Option<()> {
     if out.len() < HDR {
         return None;
@@ -736,7 +724,7 @@ fn common<'a, H>(b: &'a [u8], id: ExchangeId) -> Option<Record<'a, H>> {
         }),
         kind::CREDIT if rest.len() == 4 => Some(Record::Credit {
             id,
-            bytes: u32_at(rest, 0)?,
+            bytes: le::u32_at(rest, 0)?,
         }),
         kind::DATAGRAM if rest.len() >= 8 => Some(Record::Datagram {
             id,
@@ -750,35 +738,37 @@ fn common<'a, H>(b: &'a [u8], id: ExchangeId) -> Option<Record<'a, H>> {
 }
 
 /// Decode one request-direction record as a party speaking binding `B`.
-/// `Err(EINVAL)` when it is malformed: a record is exactly one channel read,
+/// `Err(INVALID)` when it is malformed: a record is exactly one channel read,
 /// so a length that disagrees with it is refused rather than read past or
 /// short, and a HEAD whose `op`, `verb`, flags or meta break the rules is
 /// refused whole.
 pub fn parse_request<B: Binding>(b: &[u8]) -> Result<RequestRecord<'_>, i32> {
     if b.len() > RECORD_MAX {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
-    let id = record_id(b).ok_or(EINVAL)?;
+    let id = record_id(b).ok_or(INVALID)?;
     if b[0] != kind::HEAD {
-        return common(b, id).ok_or(EINVAL);
+        return common(b, id).ok_or(INVALID);
     }
     let p = HDR;
-    let op = *b.get(p).ok_or(EINVAL)?;
-    let verb = *b.get(p + 1).ok_or(EINVAL)?;
-    let target_len = u16_at(b, p + 2).ok_or(EINVAL)?;
-    let meta_len = u16_at(b, p + 4).ok_or(EINVAL)?;
-    let peer_len = u16_at(b, REQ_PEER_LEN_AT).ok_or(EINVAL)?;
-    let resp_credit = u32_at(b, p + 8).ok_or(EINVAL)?;
+    let op = *b.get(p).ok_or(INVALID)?;
+    let verb = *b.get(p + 1).ok_or(INVALID)?;
+    let target_len = le::u16_at(b, p + 2).map(usize::from).ok_or(INVALID)?;
+    let meta_len = le::u16_at(b, p + 4).map(usize::from).ok_or(INVALID)?;
+    let peer_len = le::u16_at(b, REQ_PEER_LEN_AT)
+        .map(usize::from)
+        .ok_or(INVALID)?;
+    let resp_credit = le::u32_at(b, p + 8).ok_or(INVALID)?;
     let target_at = p + REQ_HEAD_FIXED;
     let meta_at = target_at + target_len;
     let peer_at = meta_at + meta_len;
     let body_at = peer_at + peer_len;
     if body_at > b.len() || b[1] & !flag::REQUEST_HEAD != 0 || !request_admitted::<B>(op, verb) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let meta = &b[meta_at..peer_at];
     if !meta_valid(meta) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     Ok(Record::Head(RequestHead {
         id,
@@ -794,35 +784,35 @@ pub fn parse_request<B: Binding>(b: &[u8]) -> Result<RequestRecord<'_>, i32> {
 }
 
 /// Decode one response-direction record as a party speaking binding `B`.
-/// `Err(EINVAL)` when it is malformed, including a HEAD whose detail its
+/// `Err(INVALID)` when it is malformed, including a HEAD whose detail its
 /// binding puts in another class than its outcome.
 pub fn parse_response<B: Binding>(b: &[u8]) -> Result<ResponseRecord<'_>, i32> {
     if b.len() > RECORD_MAX {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
-    let id = record_id(b).ok_or(EINVAL)?;
+    let id = record_id(b).ok_or(INVALID)?;
     match b[0] {
         kind::HEAD => {}
         kind::LINK if b.len() == HDR + 1 && id == ExchangeId::NONE => {
             return Ok(Record::Link { state: b[HDR] });
         }
-        _ => return common(b, id).ok_or(EINVAL),
+        _ => return common(b, id).ok_or(INVALID),
     }
     let p = HDR;
-    let outcome = *b.get(p).ok_or(EINVAL)?;
-    let detail = u16_at(b, p + 1).ok_or(EINVAL)? as u16;
-    let meta_len = u16_at(b, p + 3).ok_or(EINVAL)?;
+    let outcome = *b.get(p).ok_or(INVALID)?;
+    let detail = le::u16_at(b, p + 1).map(usize::from).ok_or(INVALID)? as u16;
+    let meta_len = le::u16_at(b, p + 3).map(usize::from).ok_or(INVALID)?;
     let meta_at = p + RESP_HEAD_FIXED;
     let body_at = meta_at + meta_len;
     if body_at > b.len()
         || b[1] & !flag::RESPONSE_HEAD != 0
         || !answer_admitted::<B>(outcome, detail)
     {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     let meta = &b[meta_at..body_at];
     if !meta_valid(meta) {
-        return Err(EINVAL);
+        return Err(INVALID);
     }
     Ok(Record::Head(ResponseHead {
         id,

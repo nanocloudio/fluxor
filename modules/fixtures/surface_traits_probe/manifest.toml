@@ -1,5 +1,5 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "bcm2712", "linux", "wasm"]
+hardware_targets = ["rp2350", "bcm2712", "process", "wasm"]
 
 # A consumer of the Surface Traits surface for a test or a demo: reads
 # `input::surface_traits::MSG_TRAITS` records on `events` and logs the

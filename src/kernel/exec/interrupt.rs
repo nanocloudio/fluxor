@@ -62,10 +62,6 @@ use crate::kernel::module::loader::ModuleStepFn;
 /// Maximum number of bridge connections per interrupt-mode module.
 pub(super) const MAX_BRIDGES: usize = 4;
 
-/// Maximum bridge endpoints per interrupt-mode module (exposed for the
-/// module-facing `SELF_BRIDGES` ABI buffer sizing).
-pub const MODULE_MAX_BRIDGES: usize = MAX_BRIDGES;
-
 // ============================================================================
 // Metrics
 // ============================================================================
@@ -369,11 +365,6 @@ pub fn query_metrics(mode: ExecMode, slot: u8) -> Option<InterruptMetrics> {
     }
 }
 
-/// The number of registered `(timer, irq)` modules.
-pub fn module_counts() -> (u8, u8) {
-    (timer::count(), irq::count())
-}
-
 /// Look up the bridge slot indices wired for `module_index`, in either
 /// interrupt mode. Returns `(in_bridges, out_bridges)` — each a
 /// `[i8; MAX_BRIDGES]` of global bridge-table slot indices (as allocated by
@@ -485,15 +476,15 @@ pub fn take_faults(mine: impl Fn(ModuleId) -> bool) -> IsrFaults {
 ///   [1]: slot index
 ///
 /// On success, writes `InterruptMetrics` (24 bytes) to the arg buffer.
-/// Returns bytes written on success, or negative errno; a cooperative or
-/// unknown mode byte is `EINVAL`.
+/// Returns bytes written on success, or negative answer; a cooperative or
+/// unknown mode byte is `INVALID`.
 pub fn interrupt_metrics_dispatch(arg: &mut [u8]) -> i32 {
     let (mode, slot) = match *arg {
         [mode, slot, ..] => (mode, slot),
-        _ => return crate::kernel::sys::errno::EINVAL,
+        _ => return crate::kernel::sys::answer::INVALID,
     };
     let Some(mode) = ExecMode::from_u8(mode).filter(|m| m.is_interrupt()) else {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     };
     match query_metrics(mode, slot) {
         Some(metrics) => {
@@ -503,9 +494,9 @@ pub fn interrupt_metrics_dispatch(arg: &mut [u8]) -> i32 {
                     out.copy_from_slice(&bytes);
                     bytes.len() as i32
                 }
-                None => crate::kernel::sys::errno::EINVAL,
+                None => crate::kernel::sys::answer::INVALID,
             }
         }
-        None => crate::kernel::sys::errno::EINVAL,
+        None => crate::kernel::sys::answer::INVALID,
     }
 }

@@ -65,14 +65,15 @@ instantiation with a `LinkError` naming the import.
 
 A child module has its own linear memory, so the bridge copies every
 span through kernel scratch and back, and zero-copy channel lends answer
-`ENOTSUP` across it ([wasm_platform.md §6](wasm_platform.md#6-host-import-surface)).
+`WRONG_MODE` across it ([wasm_platform.md §6](wasm_platform.md#6-host-import-surface)).
 
 ### Serving
 
 `fluxor run` on a scenario with a `host:` block (a `kind: scenario` file,
 or a graph's inline `scenario:` block) writes every file the browser
 fetches into one document root, `target/scenarios/<name>/root` under the
-scenario's project, and runs a Linux host graph that serves it. Under each
+scenario's project, and runs a graph on the build's process host that
+serves it. Under each
 `serve:` binding's `prefix` (the root itself for `/`; a `serve:` names a
 wasm component) the root holds:
 
@@ -103,10 +104,12 @@ path, so the server needs no listing handler. Two `serve:` bindings need
 distinct prefixes, and nothing is placed through a linked directory: a
 prefix or path that would land in one is refused.
 
-The host graph is:
+The host graph targets the build's process host, takes the host net
+provider from `platform: { net: {} }` and wires `web.net_in` and
+`web.net_out` to it, one edge each way (each host's docs,
+[host docs](../hosts/), show the whole graph):
 
 ```yaml
-target: linux
 platform:
   net: {}
 scheduler:
@@ -117,11 +120,6 @@ include:
     params:
       port: 9876                   # the scenario's host.port
       root: /abs/path/target/scenarios/<name>/root
-wiring:
-  - from: linux_net.net_out
-    to: web.net_in
-  - from: web.net_out
-    to: linux_net.net_in
 ```
 
 `@file_server` is a bound name ([stacks.md](stacks.md#bound-names)): the
@@ -297,9 +295,9 @@ which in turn drives length-aware HTTP serving:
 | Return | Meaning                                                  | FS_STAT  | HTTP commits |
 |--------|----------------------------------------------------------|----------|--------------|
 | `>= 0` | Content-Length received                                  | `OK`     | `200 OK` with `Content-Length`          |
-| `-1`   | Headers received, no Content-Length (chunked / unknown)  | `ENOSYS` | streaming `200 OK` (body ends on close) |
-| `-2`   | Hard failure — `fetch()` rejected or response not OK     | `ENODEV` | `502 Bad Gateway`                       |
-| `-3`   | Headers not yet received (`fetch()` promise unresolved)  | `EAGAIN` | keep polling; never commit on this state |
+| `-1`   | Headers received, no Content-Length (chunked / unknown)  | `UNKNOWN_OP` | streaming `200 OK` (body ends on close) |
+| `-2`   | Hard failure — `fetch()` rejected or response not OK     | `NO_DEVICE` | `502 Bad Gateway`                       |
+| `-3`   | Headers not yet received (`fetch()` promise unresolved)  | `RETRY` | keep polling; never commit on this state |
 
 The four-way split lets an HTTP server wait for an outcome before
 committing a response code, so a slow `fetch()` failure surfaces as
@@ -383,8 +381,8 @@ The sink declares `capabilities = ["audio.sample",
 (`src/platform/wasm/stream_time.rs`) exposes the played-frame clock
 through `provider_query(-1, STREAM_TIME)` — a unit is one sample frame at
 the playback rate, as on every audio sink — so producers and presenters
-share one authoritative A/V clock exactly as with the Linux and
-rp2350 audio sinks.
+share one authoritative A/V clock exactly as with the process host's and
+rp2350's audio sinks.
 
 ### 4.2 `wasm_browser_canvas` — raster sink
 
@@ -426,7 +424,7 @@ declares `capabilities = ["video.raster", "display.scanout",
 
 Source: `modules/platform/wasm/wasm_browser_image_codec/mod.rs`.
 
-The wasm analogue of the Linux host image codec: `encoded` bytes in,
+The wasm analogue of the process host's image codec: `encoded` bytes in,
 `VideoRaster` out, with the decode delegated to the browser via
 `createImageBitmap` plus an `OffscreenCanvas`. Each image goes out as
 one region record covering the whole `width` × `height` surface in
@@ -472,7 +470,7 @@ successor; the raster surface initialises again, and refuses commands
 naming pipelines, targets or buffers until the app sends them again.
 
 The browser backend is WebGPU. The compute surface's contract is the
-same one the native (`linux_gpu`) and replay (`gpu_replay`)
+same one the native (the host's GPU provider) and replay (`gpu_replay`)
 providers implement, so a graph wired to it runs unchanged on any of
 them, shipping the program pack the target accepts. Application-specific
 GPU pipelines (a console rasteriser, a scientific kernel) are
@@ -518,7 +516,7 @@ Source: `modules/platform/wasm/host_browser_fetch/mod.rs`.
 
 Streams one URL's response body into a `bytes` output port via
 `host_fetch_open` / `host_fetch_recv`. The `host_*` prefix marks it as
-a host-provided capability in the same family as the Linux host
+a host-provided capability in the same family as a process host's
 modules. One in-flight request per module instance; for parallel
 fetches, instantiate one module per URL.
 
@@ -746,11 +744,11 @@ works on wasm unchanged.
 Fronts `fetch()` behind the FS contract (`FS_OPEN` / `FS_READ` /
 `FS_STAT` / `FS_CLOSE`), the wasm equivalent of `fat32` over NVMe on
 bare metal. `FS_OPEN` returns a slot immediately with the fetch in
-flight; `FS_READ` maps the shim's four-state return to bytes / EAGAIN
+flight; `FS_READ` maps the shim's four-state return to bytes / RETRY
 / EOF / error; `FS_STAT` maps `host_fetch_size` per the §3 table.
 `FS_WRITE` stages its `data` against the handle and publishes the bytes
 as one file at `FS_CLOSE`, in the persistent layer `storage.object` reads.
-`FS_SEEK` and `FS_FSYNC` return `ENOSYS`; the streaming fetch model has no
+`FS_SEEK` and `FS_FSYNC` return `UNKNOWN_OP`; the streaming fetch model has no
 equivalent.
 
 ### `storage.object` provider — `src/platform/wasm/object.rs`
@@ -773,7 +771,7 @@ layer:
   only (`host_object_delete`); a key served by the read layer is not the
   provider's to delete.
 
-`LIST` answers `ENOSYS`: the read layer falls through to `fetch()` against
+`LIST` answers `UNKNOWN_OP`: the read layer falls through to `fetch()` against
 the page origin, which cannot be enumerated, and a listing of the written
 layer alone would omit objects `GET` serves. Enumeration is the
 `storage.namespace` provider's.
@@ -796,7 +794,7 @@ fetches each hit via `storage.object` on the same key.
 
 `LIST` / `STAT` answer synchronously from the in-memory union index:
 a scanner treats a negative `LIST` as end-of-listing, so these never
-return `EAGAIN`. The index hydrates asynchronously at boot and mutates
+return `RETRY`. The index hydrates asynchronously at boot and mutates
 synchronously on object `PUT`; a scan that races boot sees a smaller
 tree, never a stall. `LIST` pages by name: the cursor is the last name
 the page returned, in UTF-8 byte order, and a write behind it never shifts
@@ -812,9 +810,9 @@ range the way the `storage.object` provider reads a key (the written store,
 then `asset://`, then a ranged `fetch()` of the origin), decodes it with
 `createImageBitmap`, scales it to the requested size on an
 `OffscreenCanvas` and packs it as RGB565. The encoded bytes never enter
-wasm memory. `RECV` answers `EAGAIN` until the pixels exist, then drains
+wasm memory. `RECV` answers `RETRY` until the pixels exist, then drains
 them; a missing or short range, or bytes the browser cannot decode, is
-`EIO`.
+`IO_FAILED`.
 
 `modules/foundation/object_bank` composes the two surfaces into a
 storage-backed asset bank: enumerate a prefix via `storage.namespace`

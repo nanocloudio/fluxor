@@ -15,54 +15,7 @@
 //
 // `no_std`, zero-alloc.
 
-// ── CRC32 (IEEE, incremental) ──────────────────────────────────────
-
-/// Incremental CRC32 (IEEE 802.3, reflected 0xEDB88320) over the
-/// concatenated export blob. Same polynomial as `genstore_wire::crc32`
-/// but incremental so chunked import never needs the whole blob
-/// resident before checking.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct HandoffCrc32 {
-    pub state: u32,
-}
-
-impl Default for HandoffCrc32 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HandoffCrc32 {
-    pub const fn new() -> Self {
-        HandoffCrc32 { state: 0xFFFF_FFFF }
-    }
-
-    pub fn update(&mut self, data: &[u8]) {
-        let mut crc = self.state;
-        for &b in data {
-            crc ^= b as u32;
-            let mut i = 0;
-            while i < 8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-                i += 1;
-            }
-        }
-        self.state = crc;
-    }
-
-    pub fn finish(&self) -> u32 {
-        !self.state
-    }
-}
-
-/// One-shot CRC32 of a full blob (exporter side, EXPORT_END).
-pub fn handoff_crc32(data: &[u8]) -> u32 {
-    let mut c = HandoffCrc32::new();
-    c.update(data);
-    c.finish()
-}
+use fluxor_abi::wire::Crc32;
 
 // ── Status codes (mirror session_ctrl::STATUS_*) ───────────────────
 
@@ -102,7 +55,7 @@ impl HandoffExport {
 
     /// The next chunk to send as `(offset, len)` into the caller's
     /// blob, capped at `max_chunk` bytes. `None` when the walk is
-    /// complete and CMD_SC_EXPORT_END (with `handoff_crc32(blob)`)
+    /// complete and CMD_SC_EXPORT_END (with `crc32(blob)`)
     /// should be sent instead. Call `advance` after the chunk is
     /// actually written to the channel.
     pub fn next_chunk(&self, max_chunk: u32) -> Option<(u32, u32)> {
@@ -150,7 +103,7 @@ pub struct HandoffImport {
     pub _pad: [u8; 3],
     pub total_len: u32,
     pub received: u32,
-    pub crc: HandoffCrc32,
+    pub crc: Crc32,
 }
 
 impl Default for HandoffImport {
@@ -166,7 +119,7 @@ impl HandoffImport {
             _pad: [0; 3],
             total_len: 0,
             received: 0,
-            crc: HandoffCrc32::new(),
+            crc: Crc32::new(),
         }
     }
 
@@ -181,7 +134,7 @@ impl HandoffImport {
         self.phase = ImportPhase::Receiving;
         self.total_len = total_len;
         self.received = 0;
-        self.crc = HandoffCrc32::new();
+        self.crc = Crc32::new();
         HANDOFF_OK
     }
 
@@ -256,7 +209,7 @@ impl HandoffImport {
         self.phase = ImportPhase::Idle;
         self.total_len = 0;
         self.received = 0;
-        self.crc = HandoffCrc32::new();
+        self.crc = Crc32::new();
     }
 }
 

@@ -213,15 +213,6 @@ pub fn is_unspecified(a: &[u8; 16]) -> bool {
     true
 }
 
-fn hex_digit(c: u8) -> Option<u16> {
-    match c {
-        b'0'..=b'9' => Some(u16::from(c - b'0')),
-        b'a'..=b'f' => Some(u16::from(c - b'a' + 10)),
-        b'A'..=b'F' => Some(u16::from(c - b'A' + 10)),
-        _ => None,
-    }
-}
-
 /// Parse a textual IPv6 address (RFC 4291 §2.2 forms 1 and 2: eight
 /// groups, or fewer with one `::`). The dotted-quad form 3 is refused: a
 /// seam address is named the one way.
@@ -244,7 +235,7 @@ pub fn parse_text(t: &[u8]) -> Option<[u8; 16]> {
         let mut v: u16 = 0;
         let mut digits = 0;
         while i < t.len() && t[i] != b':' {
-            let d = hex_digit(t[i])?;
+            let d = u16::from(fluxor_abi::wire::hex::nibble(t[i])?);
             digits += 1;
             if digits > 4 {
                 return None;

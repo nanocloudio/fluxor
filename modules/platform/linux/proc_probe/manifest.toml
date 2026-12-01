@@ -7,7 +7,7 @@ timer_class = "agnostic"
 # prints goes to stdout and its exit code is the applet's. A spawn the node
 # refuses prints
 #
-#   proc_probe: refused rc=<errno>
+#   proc_probe: refused rc=<answer>
 #
 # and exits 126, so a lane can tell a command that was not allowed from one
 # that ran and failed.

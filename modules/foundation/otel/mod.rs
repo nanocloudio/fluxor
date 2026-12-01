@@ -21,14 +21,6 @@
 //! builder and stamped into every FXTL batch envelope.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -46,10 +38,6 @@ use abi::contracts::telemetry as tlm;
 /// `encoding` param at `module_new` rather than silently falling back. Host
 /// tests always compile the full surface.
 #[cfg(any(feature = "otlp", feature = "host-test"))]
-#[allow(
-    dead_code,
-    reason = "the encoder core is held whole to its host tests; this module sends metrics documents, not spans"
-)]
 mod otlp {
     include!("otlp_json.rs");
 }
@@ -57,10 +45,6 @@ mod otlp {
 /// OTLP/protobuf encoder core — the binary sibling of `otlp`, for the
 /// `otlp-proto` encoding (a gRPC/HTTP client posts these bytes to `/v1/metrics`).
 #[cfg(any(feature = "otlp", feature = "host-test"))]
-#[allow(
-    dead_code,
-    reason = "the encoder core is held whole to its host tests; this module sends metrics documents, not spans"
-)]
 mod otlp_pb {
     include!("otlp_proto.rs");
 }
@@ -218,6 +202,7 @@ impl OtelState {
 
 mod params_def {
     use super::OtelState;
+    use fluxor_abi::wire::hex;
 
     use super::{p_u32, p_u8};
 
@@ -252,8 +237,8 @@ mod params_def {
             let mut rn = 0usize;
             let mut i = 0usize;
             while i + 1 < have + n {
-                let hi = super::hex_nibble(s.bounds_hex[i]);
-                let lo = super::hex_nibble(s.bounds_hex[i + 1]);
+                let hi = hex::nibble(s.bounds_hex[i]);
+                let lo = hex::nibble(s.bounds_hex[i + 1]);
                 let (Some(hi), Some(lo)) = (hi, lo) else { break };
                 raw[rn] = (hi << 4) | lo;
                 rn += 1;
@@ -261,16 +246,6 @@ mod params_def {
             }
             super::parse_bounds_blob(s, &raw[..rn]);
         };
-    }
-}
-
-/// One hex nibble, or `None` for a non-hex byte (stops the blob parse).
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -834,10 +809,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<OtelState>() {
-            return -5;
+            return abi::answer::INVALID;
         }
         let s = &mut *(state as *mut OtelState);
         s.init(syscalls as *const SyscallTable);
@@ -868,7 +843,7 @@ pub unsafe extern "C" fn module_new(
         if s.bounds_oversize {
             let why = b"[otel] refusing to construct: `bounds` is longer than its table";
             dev_log(sys, 1, why.as_ptr(), why.len());
-            return -22;
+            return abi::answer::INVALID;
         }
         // Variant fail-closed: a `min` build carries no OTLP encoder, so a
         // graph that selects an OTLP `encoding` against it must fault at
@@ -876,7 +851,7 @@ pub unsafe extern "C" fn module_new(
         // fxtl-compact bytes a JSON/protobuf sink cannot take.
         #[cfg(not(any(feature = "otlp", feature = "host-test")))]
         if s.encoding != tlm::ENCODING_FXTL_COMPACT {
-            return -7;
+            return abi::answer::TOO_BIG;
         }
         s.last_flush_micros = dev_micros(sys);
         0
@@ -888,11 +863,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut OtelState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         // Delivery acks first: release/resend a retained batch before draining
         // new records or flushing a new one. The timeout sweep follows, so a

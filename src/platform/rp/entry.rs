@@ -122,14 +122,14 @@ fn rp_setup_graph() -> i32 {
     if let Err(why) = crate::kernel::exec::domains::cross::bridge_edges() {
         crate::error!("[graph] {why}");
         scheduler::splice::abandon(staged);
-        return -1;
+        return crate::kernel::sys::answer::INVALID;
     }
 
     // Ownership must be live before any provider handle is opened.
     if let Err(e) = crate::kernel::exec::bare_metal::apply_owner_plan() {
         crate::error!("[owner] staged plan invalid ({e:?}); refusing the graph");
         scheduler::splice::abandon(staged);
-        return -1;
+        return crate::kernel::sys::answer::INVALID;
     }
 
     let mut wait = || {
@@ -174,7 +174,7 @@ fn rp_setup_graph() -> i32 {
                 "[graph] domain {d} has modules but core {} is not running; refusing the graph",
                 domains::domain_core(d)
             );
-            return -1;
+            return crate::kernel::sys::answer::NO_DEVICE;
         }
     }
     loaded

@@ -853,6 +853,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxor-provider-volume"
+version = "0.0.1"
+dependencies = [
+ "fluxor-abi",
+ "fluxor-contracts",
+ "fluxor-host-lane",
+ "libc",
+ "log",
+]
+
+[[package]]
 name = "fluxor-provider-window"
 version = "0.0.1"
 dependencies = [
@@ -863,6 +874,17 @@ dependencies = [
  "libc",
  "softbuffer",
  "winit",
+]
+
+[[package]]
+name = "fluxor-provider-workload"
+version = "0.0.1"
+dependencies = [
+ "fluxor-abi",
+ "fluxor-contracts",
+ "fluxor-host-lane",
+ "libc",
+ "log",
 ]
 
 [[package]]
@@ -883,6 +905,7 @@ name = "fluxor-rt"
 version = "0.0.1"
 dependencies = [
  "fluxor-abi",
+ "fluxor-contracts",
  "fluxor-sdk",
 ]
 
@@ -902,6 +925,7 @@ dependencies = [
  "fluxor-contracts",
  "fluxor-rt",
  "fluxor-sdk",
+ "fluxor-tools",
  "libc",
  "log",
  "proc-macro2",

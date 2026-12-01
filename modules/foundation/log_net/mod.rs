@@ -25,14 +25,6 @@
 //!   socat -u UDP-RECV:6666 -
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -181,13 +173,16 @@ mod params_def {
 /// channel accepted it. Caller must have observed `endpoint.is_ready()`.
 unsafe fn emit_datagram(s: &mut LogNetState, payload: *const u8, payload_len: usize) -> bool {
     let sys = &*s.syscalls;
+    let to = DgPeer::V4 {
+        ip: s.dst_ip,
+        port: s.dst_port,
+    };
+    let data = core::slice::from_raw_parts(payload, payload_len);
     let n = s.endpoint.send_to(
         sys,
         s.net_out_chan,
-        s.dst_ip,
-        s.dst_port,
-        payload,
-        payload_len,
+        to,
+        data,
         s.net_buf.as_mut_ptr(),
         NET_BUF_SIZE,
     );
@@ -312,13 +307,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<LogNetState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut LogNetState);
@@ -343,11 +338,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut LogNetState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let sys = &*s.syscalls;
@@ -359,8 +354,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             s.net_in_chan,
             s.bind_port,
             s.dst_ip,
-            s.net_buf.as_mut_ptr(),
-            NET_BUF_SIZE,
+            &mut s.net_buf,
         );
         if s.endpoint.is_disabled() && s.disabled_warned == 0 {
             let msg = if s.dst_ip == 0 {
@@ -445,11 +439,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 mark[pos] = prefix[pos];
                 pos += 1;
             }
-            let hex = b"0123456789abcdef";
             let mut shift: i32 = 12;
             while shift >= 0 {
-                let nib = ((dropped >> shift as u32) & 0xF) as usize;
-                mark[pos] = hex[nib];
+                mark[pos] = hex::digit(((dropped >> shift as u32) & 0xF) as u8);
                 pos += 1;
                 shift -= 4;
             }

@@ -177,7 +177,24 @@ struct ClipRows<'a, 's> {
     rect: Option<Reaches<'a>>,
 }
 
+/// What the clip leaves of one row, and whether the shape painted through
+/// it is already cut to the clip rectangle.
+#[derive(Clone, Copy)]
+struct ClipRow {
+    reach: Reach,
+    cut: bool,
+}
+
 impl ClipRows<'_, '_> {
+    /// Row `py` as a [`ClipRow`].
+    #[inline]
+    fn row(&mut self, py: i32) -> ClipRow {
+        ClipRow {
+            reach: self.at(py),
+            cut: self.rect.is_none(),
+        }
+    }
+
     #[inline]
     fn at(&mut self, py: i32) -> Reach {
         let rounded = if self.painter.rounded == 0 {
@@ -649,20 +666,16 @@ impl<'s> Painter<'s> {
 
     /// Paint one row of a solid shape: `reach` says which columns it
     /// touches and which it covers whole, `cover` answers the rest.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one row's whole description: where, what the shape and the clip reach, the paint"
-    )]
     fn solid_row<F: Fn(i32) -> u32>(
         &self,
         band: &mut Band<'_>,
         py: i32,
         reach: Reach,
-        clip: Reach,
-        cut: bool,
+        clip_row: ClipRow,
         colour: Colour,
         cover: F,
     ) {
+        let ClipRow { reach: clip, cut } = clip_row;
         if reach.is_empty() || colour[3] == 0 {
             return;
         }
@@ -713,7 +726,7 @@ impl<'s> Painter<'s> {
         let mut reaches = Reaches::of(&shape);
         let mut clips = self.clip_rows(true);
         for py in first..end {
-            self.solid_row(band, py, reaches.at(py), clips.at(py), true, colour, |px| {
+            self.solid_row(band, py, reaches.at(py), clips.row(py), colour, |px| {
                 shape.at(px, py)
             });
         }
@@ -734,15 +747,9 @@ impl<'s> Painter<'s> {
         let mut reaches = Reaches::of(&shape);
         let mut clips = self.clip_rows(false);
         for py in first..end {
-            self.solid_row(
-                band,
-                py,
-                reaches.at(py),
-                clips.at(py),
-                false,
-                colour,
-                |px| shape.at(px, py),
-            );
+            self.solid_row(band, py, reaches.at(py), clips.row(py), colour, |px| {
+                shape.at(px, py)
+            });
         }
     }
 
@@ -955,7 +962,7 @@ impl<'s> Painter<'s> {
                     }
                     continue;
                 }
-                self.solid_row(band, py, reach, clips.at(py), false, run.colour, |px| {
+                self.solid_row(band, py, reach, clips.row(py), run.colour, |px| {
                     glyph_coverage(format, row, (px - left) as usize)
                 });
             }
@@ -1092,28 +1099,31 @@ impl<'s> Painter<'s> {
             let c = coverage(sum, p.evenodd);
             if c != 0 && j > skip {
                 let from = i.max(skip) - skip;
-                self.path_span(run, py, x0 + from as i32, from..j - skip, c, clip, p.colour);
+                self.path_span(
+                    run,
+                    [x0 + from as i32, py],
+                    from..j - skip,
+                    c,
+                    clip,
+                    p.colour,
+                );
             }
             i = j;
         }
     }
 
-    /// Paint `span` of `run` (pixels from column `x`) at coverage `c`
-    /// through the clip.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one span's whole description: where, its coverage, the clip, the paint"
-    )]
+    /// Paint `span` of `run` at coverage `c` through the clip; `first` is
+    /// the device pixel `[x, y]` of the span's first column.
     fn path_span(
         &self,
         run: &mut [u8],
-        py: i32,
-        x: i32,
+        first: [i32; 2],
         span: core::ops::Range<usize>,
         c: u32,
         clip: Reach,
         colour: Colour,
     ) {
+        let [x, py] = first;
         let start = span.start;
         let px_of = |at: usize| x + (at - start) as i32;
         let mut at = span.start;

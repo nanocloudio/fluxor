@@ -10,6 +10,10 @@ id = "wasm"
 family = "wasm"
 description = "WASM (wasm32, host-instantiated)"
 runtime = "wasm"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x08
 module_abi = "wasm32"
 
 [build]
@@ -32,8 +36,8 @@ pio_state_machines = 0
 dma_channels = 0
 
 # Kernel capacity for the WASM target (arenas, module slots, heap segments,
-# the log ring) lives in `src/kernel/config.rs::profile_wasm`, selected
-# by the `host-wasm` feature. It is kernel capacity, not ABI.
+# the log ring) lives in `src/kernel/config.rs::profile_static`, selected
+# by `[kernel] profile = "static"` below. It is kernel capacity, not ABI.
 
 [memory]
 ram_base = "0x00000000"
@@ -77,17 +81,21 @@ cycles = "system"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 platform = ["fs", "storage.namespace", "storage.object"]
 
 [kernel]
+# The kernel capacity profile, by shape: planned at compile time: every table and arena a compiled array
+# (`kernel::config::profile_static`, `cfg(fluxor_profile)`).
+profile = "static"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
 # The kernel's tables are the profile's compiled arrays, whole from the
-# start, rather than sized at boot from the graph's plan.
+# start, rather than sized at boot from the graph's plan; and its zone is one
+# static of the profile's arenas.
 tables = "static"
 # The module state arena: two allocations per hosted module (its host
 # instance state and its scratch heap), and whatever a console-emulator graph

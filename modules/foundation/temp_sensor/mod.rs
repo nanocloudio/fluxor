@@ -11,14 +11,6 @@
 //!   e.g., 27000 = 27.000 C
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -43,7 +35,7 @@ struct TempState {
     syscalls: *const SyscallTable,
     out_chan: i32,
     adc_handle: i32,
-    timer_fd: i32,
+    timer_handle: i32,
     interval_ms: u32,
     /// Which sensor this is, stamped on every reading. A graph may place several
     /// of these against different ADC channels, and a consumer folding them into
@@ -120,17 +112,17 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<TempState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut TempState);
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
         s.adc_handle = -1;
-        s.timer_fd = -1;
+        s.timer_handle = -1;
         s.reading = false;
         s.initialized = false;
         s.sensor_id = 0;
@@ -155,11 +147,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut TempState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let sys = &*s.syscalls;
@@ -172,22 +164,22 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let mut ch = [TEMP_CHANNEL];
             let handle = (sys.provider_open)(HAL_ADC_CONTRACT, ADC_OPEN, ch.as_mut_ptr(), 1);
             if handle < 0 {
-                return StepReturn::error(-3);
+                return StepReturn::error(handle);
             }
             s.adc_handle = handle;
 
-            // Create timer fd
-            let timer_fd =
+            // Create timer handle
+            let timer_handle =
                 (sys.provider_open)(TIMER_CONTRACT, TIMER_CREATE, core::ptr::null_mut(), 0);
-            if timer_fd < 0 {
-                return StepReturn::error(-4);
+            if timer_handle < 0 {
+                return StepReturn::error(timer_handle);
             }
-            s.timer_fd = timer_fd;
+            s.timer_handle = timer_handle;
 
             // Arm timer for first read
             let mut delay = s.interval_ms.to_le_bytes();
             (sys.provider_call)(
-                s.timer_fd,
+                s.timer_handle,
                 TIMER_SET,
                 delay.as_mut_ptr(),
                 4,
@@ -201,7 +193,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
         // Not currently reading: wait for timer to expire
         if !s.reading {
-            let poll = dev_fd_poll(sys, s.timer_fd, POLL_IN);
+            let poll = dev_handle_poll(sys, s.timer_handle, POLL_IN);
             if poll <= 0 || ((poll as u32) & POLL_IN) == 0 {
                 return StepReturn::Continue;
             }
@@ -268,7 +260,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // Re-arm timer for next read
         let mut delay = s.interval_ms.to_le_bytes();
         (sys.provider_call)(
-            s.timer_fd,
+            s.timer_handle,
             TIMER_SET,
             delay.as_mut_ptr(),
             4,

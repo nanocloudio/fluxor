@@ -53,7 +53,7 @@ The loader path, implemented in `validate_module`:
 
 What a verified module may then call is its grant set, which comes only
 from its signed manifest: the kernel checks one grant per op and refuses
-the rest `EACCES` ([abi_layers.md](abi_layers.md#grants)).
+the rest `DENIED` ([abi_layers.md](abi_layers.md#grants)).
 
 The signing root is one 32-byte Ed25519 public key in a 40-byte item of
 the kernel image (`src/kernel/security/root.rs`, laid out by
@@ -62,11 +62,11 @@ no root: such an image verifies nothing and logs `signing: no root;
 modules unverified` at boot. The packager writes the key after link —
 `fluxor build` into every image it packs (`--root`, else the workspace
 signing key's public half), `fluxor image root set` into any kernel image,
-the Linux binary among them — so a build never bakes a key in, and one
+a process host's runtime binary among them — so a build never bakes a key in, and one
 binary serves a rootless and a rooted device. An image with a root logs
 `signing: root <id>`, the key's first four bytes. What binds the image to
 the device is the target's boot chain (RP2350 secure boot, Pi 5 signed
-boot, UEFI Secure Boot, the Linux binary's provenance), not this item.
+boot, UEFI Secure Boot, a process host's runtime binary's provenance), not this item.
 
 ### Load-source trust profiles
 
@@ -78,7 +78,7 @@ trust profiles:
 |---|---|---|---|---|
 | **Host provider** | A module the host realises (`[host_provider]`, flagged in the composed graph) through its host-provider hook | n/a — an executable beside the runtime | the binary pin its implementation record carries | The node's graph alone; refused in a workload's. The runtime refuses a provider binary whose digest is not the pin |
 | **Signed flash image** | RP / Pi 5 flash, packed `.fmod` table | `hal::verify_integrity` runs SHA-256 over code+data; mismatch → `IntegrityMismatch` | Under a signing root: a present signature must verify; an unsigned module runs gated or not at all | Production RP2350 + Pi 5 firmware images |
-| **Embedded blob** | WASM `EMBEDDED_MODULES_BLOB`, Linux `mmap`'d `.fmod` file | `hal::verify_integrity` byte-compares SHA-256 on every platform | Same as flash image when present | Linux dev runs, wasm bundles |
+| **Embedded blob** | WASM `EMBEDDED_MODULES_BLOB`, a process host's mapped `.fmod` file | `hal::verify_integrity` byte-compares SHA-256 on every platform | Same as flash image when present | process-host dev runs, wasm bundles |
 | **Network / staged** | TFTP / OTA delivered image into a staging area then promoted | Same as flash image once promoted | Same | See [reconfigure.md](reconfigure.md) and [network_boot.md](network_boot.md) for the staged-image model |
 
 Per-source signature policy (for example, always requiring a signature on
@@ -103,8 +103,8 @@ private key is a raw 32-byte seed on disk; `fluxor modules keygen --key
 Source: `src/kernel/security/image_signature.rs`.
 
 A node image — what an RP flash slot holds, what the Pi 5 stages in RAM,
-what a firmware image carries after the kernel and what a Linux runtime is
-given — can carry an Ed25519 signature over its header, which names the payload
+what a firmware image carries after the kernel and what a process host's
+runtime is given — can carry an Ed25519 signature over its header, which names the payload
 by its SHA-256. A kernel image with a signing root boots, stages and
 activates only images signed by that key whose payload matches the
 digest. It is the same root that verifies modules: one key vouches for
@@ -169,7 +169,7 @@ and how big each answer is. Opcodes:
 | `0x0514` | `AEAD_OPEN_UNITS` | Open one unit in place, checking the tag in `arg`; a unit that fails is zeroed. |
 | `0x0515` | `SHARE_SPLIT` | Split a 32-byte symmetric key 2-of-3 and seal each share to its own recipient. |
 | `0x0516` | `SHARE_REWRAP` | Open one share envelope and seal the share to a new recipient under a new grant, in place. |
-| `0x0517` | `SHARE_COMBINE` | One envelope per call: the first share is held (`EINPROGRESS`), the second reconstructs the key into a new, never-persisted handle. |
+| `0x0517` | `SHARE_COMBINE` | One envelope per call: the first share is held (`IN_PROGRESS`), the second reconstructs the key into a new, never-persisted handle. |
 | `0x0518` | `ATTEST_KEY` | The challenge-bound record of a key's suite, uses, owner and custody, and a commitment to it; the caller signs it. |
 
 Every op is one flat `arg` record and at most one `data` span; no field is
@@ -178,9 +178,9 @@ manifest (`[[resources]] requires_contract = "key_vault"`), which is also
 what grants it the contract's ops ([abi_layers.md](abi_layers.md#grants)),
 and a graph without a vault is refused when composed. `SIGN` for P-256, RSA and ML-DSA runs
 as a job the vault keeps against the key: the call that starts it answers
-`EAGAIN`, the caller repeats the identical call each step until the
+`RETRY`, the caller repeats the identical call each step until the
 signature comes back, and a different `SIGN` on the key meanwhile answers
-`EBUSY`.
+`BUSY`.
 
 `AEAD_SEAL` draws a random nonce per call, which suits a record now and then.
 The unit operations take the caller's nonces, which is what a storage device
@@ -208,12 +208,12 @@ never persisted. The operation refuses:
 
 | Refused | Answer |
 | --- | --- |
-| An envelope wrapped to another key | `EACCES` |
-| An envelope already used (the last 32 are remembered) | `EACCES` |
-| An expired envelope, or one with an expiry the platform clock cannot check | `EACCES` |
-| A resource or epoch other than the one the caller asked for | `EACCES` |
-| Shares of different sets, resources or epochs | `EINVAL` |
-| The same index twice | `EINVAL` |
+| An envelope wrapped to another key | `DENIED` |
+| An envelope already used (the last 32 are remembered) | `DENIED` |
+| An expired envelope, or one with an expiry the platform clock cannot check | `DENIED` |
+| A resource or epoch other than the one the caller asked for | `DENIED` |
+| Shares of different sets, resources or epochs | `INVALID` |
+| The same index twice | `INVALID` |
 
 Neither a share nor the key is ever written to a caller.
 
@@ -232,10 +232,10 @@ modules.
 
 - **Handles.** A handle names one key for one module. It carries its slot's
   generation, bumped when the key is destroyed, so a handle to a destroyed
-  key answers `ENOENT` rather than reaching the slot's next key.
+  key answers `NOT_FOUND` rather than reaching the slot's next key.
 - **Owners.** The slot records the module that created the key: its
   scheduler slot and that slot's occupancy. Any other module is refused
-  `EACCES`, including a later module in the same slot. A module's provider
+  `DENIED`, including a later module in the same slot. A module's provider
   dispatch runs as that module, so the handles it holds work there as in
   its step.
 - **Labels.** Labels live in their owner's module-type namespace within the
@@ -244,7 +244,7 @@ modules.
   running one module type, and a workload and the node, hold different keys
   under one label. A reopen must name the key's suite and may not widen its
   uses. A label open in another instance of the same type and realm is
-  refused `EBUSY`.
+  refused `BUSY`.
 
 ### Persisted keys
 
@@ -270,18 +270,18 @@ to persist is kept as a sealed record.
   the first 32 KiB of the NVMe's External backing space, which every arena
   leaves free: `start_sector: 2097152`, `sector_count: 64`, `image: 16384`.
 - **Waiting for the medium.** Until its image has loaded, every labelled op
-  answers `EAGAIN`. A key made with `PERSIST` is in the image at once and on
+  answers `RETRY`. A key made with `PERSIST` is in the image at once and on
   the medium only once its write has flushed; until then the open that made
-  it, and every open of it, answers `EAGAIN`; asked again, the same key is
-  answered. A destroy answers `EAGAIN` until the medium no longer holds the
+  it, and every open of it, answers `RETRY`; asked again, the same key is
+  answered. A destroy answers `RETRY` until the medium no longer holds the
   record; asked again after that, the label names nothing and the answer is
-  `ENOENT`. A write the medium refuses answers the waiting opens `ERROR`, and
+  `NOT_FOUND`. A write the medium refuses answers the waiting opens `FAILED`, and
   the vault retries.
 - **Sealing.** The vault's `seal` names it. `hardware` (the default): records
   are sealed under a key the vault derives from the platform's sealing key
   (`SEAL_KEY_DERIVE`: HKDF-SHA256 bound to the vault's module type; the
   platform key never leaves the kernel) — the Pi 5's OTP device key, the
-  RP2350's OTP seal key once provisioned, a Linux host's `FLUXOR_SEAL_KEY`.
+  RP2350's OTP seal key once provisioned, a process host's `FLUXOR_SEAL_KEY`.
   The composer refuses `hardware` on a target with no sealing key (RP2040,
   UEFI). `owner`: the record key is derived from a 32-byte key the node agent
   writes to the vault's `seal_in` port over the caller lane the composer
@@ -312,7 +312,7 @@ that it cannot import one here.
 The vault's slot table holds `slots` keys (a param; each open key is a
 routed handle, so the composer holds it to the node's `handles` pool), of up
 to 64 bytes each — a seed or a scalar, never an expanded key. With no free
-slot, generate, import, open, derive and unwrap are refused `ENOMEM`. A key
+slot, generate, import, open, derive and unwrap are refused `NO_MEMORY`. A key
 is zeroised by `DESTROY`, and once its owning module is gone: when the
 scheduler slot it was made in holds a new occupancy (restart, replacement or
 graph rebuild), the vault zeroises the key before it next allocates a slot
@@ -338,14 +338,14 @@ one of two entries with the Montgomery constants of its three moduli, and a
 slot names the entry it holds. `STORE` admits any DER up to the width's
 reported ceiling, checks `p·q = n` and the CRT fields, and prepares the
 moduli; `PUBLIC` answers the `RSAPublicKey` DER at its exact length;
-`GENERATE` is `ENOSYS` — the vault imports RSA keys and never mints them.
+`GENERATE` is `UNKNOWN_OP` — the vault imports RSA keys and never mints them.
 `SIGN` is RSASSA-PSS-SHA256 over a 32-byte digest with a 32-byte salt from
 the kernel's entropy, and it is resumable as P-256 and ML-DSA signing are: a
 private operation is milliseconds on the fastest target and the call runs
 inside the caller's step, so the first `SIGN` starts a job and answers
-`EAGAIN` after a bounded number of Montgomery rows, each further `SIGN` with
+`RETRY` after a bounded number of Montgomery rows, each further `SIGN` with
 the same digest advances it, and the last answers the signature; another
-slot or digest meanwhile is `EBUSY`. `VERIFY` is not extended to RSA: the tls
+slot or digest meanwhile is `BUSY`. `VERIFY` is not extended to RSA: the tls
 module verifies peers in-module and nothing calls the vault with a
 certificate key.
 
@@ -366,8 +366,8 @@ token, everything else stays in software.
 | `CUSTODY` | The token: the custody that holds identity keys |
 | `SHARE_REWRAP`, `SHARE_COMBINE`, `ATTEST_KEY` | The vault, reaching a token key through the token's `ECDH`, `PUBLIC` and `SIGN` |
 
-A token call is resumable: the provider answers `EAGAIN` until the token has
-answered, and the vault answers its caller `EAGAIN` meanwhile, keeping the
+A token call is resumable: the provider answers `RETRY` until the token has
+answered, and the vault answers its caller `RETRY` meanwhile, keeping the
 operation's state per key, so an operation that takes several token calls
 (an open by label, an agreement, an attestation) never blocks a step. A vault
 composed with a token never falls back to software for what the token
@@ -379,7 +379,7 @@ shares opened by a token recipient key is a software session key:
 - `DESCRIBE` and `ATTEST_KEY` report it `SOFTWARE`, never the token's custody.
 
 A share opener must permit `AGREE` and `EXPORT_PUBLIC`: the vault names the
-recipient by its public key. A token key cannot be split (`ENOSYS`), and its
+recipient by its public key. A token key cannot be split (`UNKNOWN_OP`), and its
 attestation carries its public thumbprint and no commitment.
 
 The vault reports `DEVICE_HW` only when the key it seals under derives from a
@@ -391,13 +391,13 @@ key `SOFTWARE`. See [abi_layers.md](abi_layers.md) for the custody rules.
 A `tls` or `quic` instance takes its certificate chain, key and trust
 anchors (`cert_file`, `key_file`, `trust`) from files it reads at
 runtime, through the `fs` contract, when they are given as absolute paths
-(modules/foundation/tls/cred_file.rs): on the Linux host a node graph
+(modules/foundation/tls/cred_file.rs): on a process host a node graph
 reads the host's paths and a workload reads through the node's workload
 `fs` layer (`owner_fs`), beneath its own root and the volumes lent to it, so a workload image carries no credential and takes
 its identity from a volume its node lends it. PEM or DER is accepted. Until every
 named file has been read and validated the instance is not ready: a server
 refuses each handshake before presenting anything, a client answers a dial
-`EAGAIN` on the requester's tag, and a `quic` server drops new Initials
+`RETRY` on the requester's tag, and a `quic` server drops new Initials
 unanswered. A file that cannot be opened is retried every second; one that
 is malformed — no PEM block of its kind, base64 that does not decode, an
 encrypted key, a certificate that does not parse, a key of a suite the
@@ -413,7 +413,7 @@ another key. A rotation that does not validate keeps the credentials in
 use. On Cortex-M targets the files are read once (there is no memory to
 stage a second set beside the first), and a change takes a restart. The
 build-time form, `${file:<path>}`, embeds the file instead, for targets
-with no file surface at runtime; a Linux image refuses it, and a
+with no file surface at runtime; a process host's image refuses it, and a
 credential named both ways refuses to construct.
 
 The TLS module claims the vault in its manifest whenever it has an
@@ -519,7 +519,7 @@ signer of its own, so on a target whose vault holds no RSA suite the
 instance refuses to construct, and the composer refuses the graph first
 from the target's `vault_suites` facts. The module reads the key in either
 PKCS#1 or PKCS#8 form and stores the PKCS#1 body; its CertificateVerify is
-`rsa_pss_rsae_sha256`, driven across steps by the vault's `EAGAIN`
+`rsa_pss_rsae_sha256`, driven across steps by the vault's `RETRY`
 protocol with the same digest each call.
 
 Peer verification is a stepped job in every transport (tls, dtls, quic):
@@ -581,7 +581,7 @@ incarnation, vault keys — comes from `hal::csprng_fill`. On every metal
 target that is the kernel's random pool (`kernel::security::rng`): a
 SHA-256 ratchet the platform's sources seed and every draw stirs, so no
 byte handed out is a source's raw output. A pool no source has seeded
-answers `EAGAIN` and hands out nothing; a module asks again on a later step,
+answers `RETRY` and hands out nothing; a module asks again on a later step,
 and never receives bytes no source stood behind. Every platform seeds the
 pool before any module is constructed, so a draw from `module_new` is
 answered: the Pi 5's and RP2350's TRNGs from 64 bytes (RP2350 at boot, the
@@ -692,7 +692,7 @@ rather than as new data — no re-encryption, just re-delivery of the
 ciphertext the peer is expecting. Because the window is the only copy, an
 anchored window that cannot take the next record holds the record back
 (`cipher_out` backpressure) rather than dropping bytes it retains. A
-connection without the grant (every `linux_net` connection, any `ip`
+connection without the grant (every connection of the host net provider, any `ip`
 connection on a channel shared with a plaintext consumer) holds no window
 and is never sent a `stream_retx` frame.
 

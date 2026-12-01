@@ -3,14 +3,15 @@
 One directory per platform, each declaring its children with plain `mod`
 (no `#[path]`, no `include!` of sibling source):
 
-- `rp/`, `bcm2712/`, `uefi/`, `linux/`, `wasm/`
+- `rp/`, `bcm2712/`, `uefi/`, `wasm/`, and one per process host
 
 Each holds `mod.rs` (the children), `chip.rs` (facts generated from the
 target TOML), `hal.rs` (the `HalOps` table) and its entry: `entry.rs` for the
 boot sequence where `mod.rs` is compiled on hosts for its pure children
-(`rp`, `bcm2712`, `uefi`), the `fluxor-linux` process's `main`, or the wasm
+(`rp`, `bcm2712`, `uefi`), a process host's `main`, or the wasm
 exports in `wasm/mod.rs`. `src/main.rs` links the selected platform into the
-firmware image; `src/bin/fluxor-linux.rs` calls `platform::linux::main`.
+firmware image; a process host's runtime binary (`src/bin/`) calls its
+platform's `main`.
 
 Within each platform subtree, prefer concern-based files such as
 `config.rs`, `flash.rs`, `io.rs`, `protection.rs`, `providers.rs`,

@@ -47,7 +47,7 @@
 //! a valid `hmac-sha256` TSIG under a key named in `update_allow`; the key
 //! lives in the kernel vault under the label `dns/tsig/<keyname>` and is
 //! opened — never generated — from the first steps, asked again while the
-//! vault answers `EAGAIN` (nothing is served meanwhile); a key the vault
+//! vault answers `RETRY` (nothing is served meanwhile); a key the vault
 //! refuses fails the step. Unsigned requests are REFUSED;
 //! a bad key, signature or time answers NOTAUTH with the RFC 8945 TSIG error
 //! (BADKEY / BADSIG / BADTIME). The time check uses the kernel's trusted
@@ -59,7 +59,7 @@
 //! candidate through the `fs` contract (temp → write → fsync → rename)
 //! before acknowledging and recovers the last complete committed generation
 //! at construct. Both run as step machines over the non-blocking `fs`
-//! contract: `EAGAIN` is asked again on a later step, `EINPROGRESS` is
+//! contract: `RETRY` is asked again on a later step, `IN_PROGRESS` is
 //! re-asked with the identical request, and a commit resumes at the call
 //! it stopped on. The response to a durable update is held until the
 //! commit is decided; another update arriving meanwhile is dropped
@@ -89,7 +89,7 @@
 //! What it does not cover:
 //!
 //! - **The dial.** A named authority is resolved by whichever provider
-//!   terminates the leg (the host resolver under `linux_net`, the stub
+//!   terminates the leg (the host resolver under the host net provider, the stub
 //!   resolver in `ip`), not here — in the clear on an ordinary graph. A
 //!   literal authority needs no such lookup and carries no SNI; either way
 //!   the destination address names the upstream to anyone watching.
@@ -169,14 +169,6 @@
 //! | 17  | dnssec_anchor | str | (none) | Trust anchor, `"<zone> <flags> <protocol> <algorithm> <base64 key>"` (repeatable, `MAX_ANCHORS`); the key must be the DNSKEY that signs the zone's answers |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -191,13 +183,7 @@ pub use fluxor_rt::datagram_endpoint::*;
 
 // RFC 6052 address embedding, shared with the NAT64 translator so the two
 // synthesise one address for one IPv4 address under one prefix.
-#[allow(
-    dead_code,
-    reason = "the core is mounted whole; DNS64 uses its RFC 6052 half"
-)]
-mod nat_core {
-    pub use fluxor_sdk::cores::nat::*;
-}
+use fluxor_sdk::cores::nat as nat_core;
 // The DNS message codec — header, names, question, resource records —
 // shared with the `ip` stub resolver.
 use dns_wire::*;
@@ -384,12 +370,12 @@ const ZONE_RECORD_MAX: usize = 1 + MAX_ZONE_NAME + 2 + 2 + 4 + 2 + MAX_ZONE_RDAT
 const MAX_ZONE_FILE: usize = 4 + 4 + 2 + MAX_ZONE_RRS * ZONE_RECORD_MAX + 4;
 
 /// `fs` calls one step may issue for the commit or the recovery. Each call
-/// is decided now or answers `EAGAIN`/`EINPROGRESS`, which ends the step's
+/// is decided now or answers `RETRY`/`IN_PROGRESS`, which ends the step's
 /// share; the bound keeps a run of short counts from monopolising a step.
 const MAX_ZIO_CALLS_PER_STEP: usize = 64;
 
 /// A commit not decided within this long is refused SERVFAIL, unless its
-/// `RENAME` was taken (`EINPROGRESS`): that one is awaited to its decision,
+/// `RENAME` was taken (`IN_PROGRESS`): that one is awaited to its decision,
 /// since abandoning it would answer SERVFAIL for a generation that lands.
 const COMMIT_DEADLINE_MS: u32 = 10_000;
 
@@ -823,6 +809,24 @@ struct Question {
     end: usize,
 }
 
+/// Who asked: the client's query id and the address the answer goes to.
+#[derive(Clone, Copy)]
+struct ClientQuery {
+    id: u16,
+    ip: u32,
+    port: u16,
+}
+
+/// An UPDATE's zone section (RFC 2136 §2.3): the zone's name, its type and
+/// class, and the offset of the first byte after it.
+#[derive(Clone, Copy)]
+struct ZoneSection<'a> {
+    name: &'a [u8],
+    qtype: u16,
+    qclass: u16,
+    end: usize,
+}
+
 /// True once `deadline_ms` has passed, wrap-safe over the 32-bit millisecond
 /// clock.
 #[inline(always)]
@@ -947,11 +951,11 @@ struct DnsState {
     zone_file: [u8; MAX_ZONE_FILE],
     /// The zone file I/O machine: phase, the `fs` handle it holds (-1 for
     /// none), bytes the file holds / has moved, and for the commit when it
-    /// began and whether its current call was taken (`EINPROGRESS`).
+    /// began and whether its current call was taken (`IN_PROGRESS`).
     zio_phase: u8,
     zio_taken: u8,
     _pad_z: [u8; 2],
-    zio_fd: i32,
+    zio_file: i32,
     zio_len: u32,
     zio_done: u32,
     zio_start_ms: u32,
@@ -1061,7 +1065,7 @@ impl DnsState {
         self.candidate = Zone::empty();
         self.zio_phase = ZIO_IDLE;
         self.zio_taken = 0;
-        self.zio_fd = -1;
+        self.zio_file = -1;
         self.zio_len = 0;
         self.zio_done = 0;
         self.zio_start_ms = 0;
@@ -1490,16 +1494,12 @@ unsafe fn dg_send_from(
     let sys = &*(*state).syscalls;
     let net_out = (*state).net_out_chan;
     let buf = (*state).net_buf.as_mut_ptr();
-    let n = ep.send_to(
-        sys,
-        net_out,
-        dst_ip,
-        dst_port,
-        dns_data,
-        dns_len,
-        buf,
-        NET_OUT_MAX_RECORD,
-    );
+    let to = DgPeer::V4 {
+        ip: dst_ip,
+        port: dst_port,
+    };
+    let data = core::slice::from_raw_parts(dns_data, dns_len);
+    let n = ep.send_to(sys, net_out, to, data, buf, NET_OUT_MAX_RECORD);
     if n > 0 {
         (*state).tlm.bytes_out = (*state).tlm.bytes_out.wrapping_add(dns_len as u32);
     }
@@ -1620,17 +1620,14 @@ unsafe fn emit_query_span(s: &DnsState, span: &QuerySpan) {
         parent_id: [0u8; 8], // dns is the ingress for this query → root span
         flags: span.flags,
     };
-    dev_telemetry_span(
-        sys,
-        -1,
-        me as u16,
-        0, // name_id 0 = dns.query
-        abi::contracts::telemetry::SPAN_SERVER,
-        abi::contracts::telemetry::STATUS_OK,
-        &ctx,
-        span.start_us,
-        end,
-    );
+    let span = abi::contracts::telemetry::Span {
+        name_id: 0, // dns.query
+        kind: abi::contracts::telemetry::SPAN_SERVER,
+        status: abi::contracts::telemetry::STATUS_OK,
+        start_micros: span.start_us,
+        end_micros: end,
+    };
+    dev_telemetry_span(sys, -1, me as u16, &span, &ctx);
 }
 
 /// Send a DNS reply from the server endpoint back to the original client.
@@ -2457,26 +2454,20 @@ unsafe fn alloc_upstream_id(s: &DnsState, now_ms: u32) -> Option<u16> {
 }
 
 /// Record a forwarded query in `slot`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the pending record is the correlation tuple; grouping it into a struct would move the argument list, not shorten it"
-)]
 unsafe fn store_pending(
     s: &mut DnsState,
     slot: usize,
     upstream_id: u16,
-    client_id: u16,
-    client_ip: u32,
-    client_port: u16,
+    client: ClientQuery,
     q: &Question,
     opcode: u8,
     now_ms: u32,
 ) {
     let e = &mut *s.pending.as_mut_ptr().add(slot);
     e.upstream_id = upstream_id;
-    e.client_id = client_id;
-    e.client_ip = client_ip;
-    e.client_port = client_port;
+    e.client_id = client.id;
+    e.client_ip = client.ip;
+    e.client_port = client.port;
     e.qname_hash = q.qname_hash;
     e.qtype = q.qtype;
     e.qclass = q.qclass;
@@ -2618,26 +2609,25 @@ unsafe fn handle_query(
     let question_end = question.end;
 
     if opcode == OPCODE_UPDATE {
-        handle_update(
-            s,
-            client_ip,
-            client_port,
-            pkt,
-            pkt_len,
-            wire_len,
-            question_end,
-            name_buf.as_ptr(),
-            name_len,
+        let zone = ZoneSection {
+            name: &name_buf[..name_len],
             qtype,
-            question.qclass,
-        );
+            qclass: question.qclass,
+            end: question_end,
+        };
+        handle_update(s, client_ip, client_port, pkt, pkt_len, wire_len, &zone);
         return;
     }
+    let client = ClientQuery {
+        id,
+        ip: client_ip,
+        port: client_port,
+    };
 
     // Only handle IN class
     if question.qclass != QCLASS_IN {
         // Forward unknown classes
-        forward_to_upstream(s, id, client_ip, client_port, &question, pkt, pkt_len);
+        forward_to_upstream(s, client, &question, pkt, pkt_len);
         return;
     }
 
@@ -2711,7 +2701,7 @@ unsafe fn handle_query(
                 }
                 None => {
                     // Forward to upstream
-                    forward_to_upstream(s, id, client_ip, client_port, &question, pkt, pkt_len);
+                    forward_to_upstream(s, client, &question, pkt, pkt_len);
                 }
             }
         }
@@ -2739,18 +2729,15 @@ unsafe fn handle_query(
             } else if dns64_query {
                 forward_dns64(
                     s,
-                    id,
+                    client,
                     flags,
-                    client_ip,
-                    client_port,
                     &question,
-                    name_buf.as_ptr(),
-                    name_len,
+                    &name_buf[..name_len],
                     pkt,
                     pkt_len,
                 );
             } else {
-                forward_to_upstream(s, id, client_ip, client_port, &question, pkt, pkt_len);
+                forward_to_upstream(s, client, &question, pkt, pkt_len);
             }
         }
         QTYPE_PTR => {
@@ -2773,13 +2760,13 @@ unsafe fn handle_query(
                     }
                 }
                 None => {
-                    forward_to_upstream(s, id, client_ip, client_port, &question, pkt, pkt_len);
+                    forward_to_upstream(s, client, &question, pkt, pkt_len);
                 }
             }
         }
         _ => {
             // Forward all other types to upstream
-            forward_to_upstream(s, id, client_ip, client_port, &question, pkt, pkt_len);
+            forward_to_upstream(s, client, &question, pkt, pkt_len);
         }
     }
 }
@@ -2822,13 +2809,12 @@ unsafe fn refuse_with_servfail(
 /// the query occupies.
 unsafe fn forward_to_upstream(
     s: &mut DnsState,
-    client_id: u16,
-    client_ip: u32,
-    client_port: u16,
+    client: ClientQuery,
     question: &Question,
     pkt: *const u8,
     pkt_len: usize,
 ) -> Option<usize> {
+    let (client_ip, client_port) = (client.ip, client.port);
     if !s.upstream_ep.is_ready() || pkt_len > DNS_MAX_PACKET {
         refuse_with_servfail(s, client_ip, client_port, pkt, question.end);
         return None;
@@ -2865,17 +2851,7 @@ unsafe fn forward_to_upstream(
 
     let opcode = ((u16::from_be_bytes([*pkt.add(2), *pkt.add(3)]) & FLAG_OPCODE_MASK)
         >> FLAG_OPCODE_SHIFT) as u8;
-    store_pending(
-        s,
-        slot,
-        upstream_id,
-        client_id,
-        client_ip,
-        client_port,
-        question,
-        opcode,
-        now,
-    );
+    store_pending(s, slot, upstream_id, client, question, opcode, now);
 
     // Ask for the signatures when this resolver validates. Without the DO
     // bit an upstream strips every RRSIG and the answer arrives unsigned,
@@ -2902,33 +2878,26 @@ unsafe fn forward_to_upstream(
 /// Forward a DNS64-eligible AAAA question: the plain forward, with the slot
 /// marked for the AAAA phase and carrying what the second phase needs — the
 /// question name, the client's flags and the generation.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the pending record is the correlation tuple plus the question name"
-)]
 unsafe fn forward_dns64(
     s: &mut DnsState,
-    client_id: u16,
+    client: ClientQuery,
     client_flags: u16,
-    client_ip: u32,
-    client_port: u16,
     question: &Question,
-    name: *const u8,
-    name_len: usize,
+    name: &[u8],
     pkt: *const u8,
     pkt_len: usize,
 ) {
-    let slot =
-        match forward_to_upstream(s, client_id, client_ip, client_port, question, pkt, pkt_len) {
-            Some(i) => i,
-            None => return,
-        };
+    let slot = match forward_to_upstream(s, client, question, pkt, pkt_len) {
+        Some(i) => i,
+        None => return,
+    };
+    let name_len = name.len();
     let e = &mut *s.pending.as_mut_ptr().add(slot);
     e.phase = PHASE_AAAA;
     e.client_flags = client_flags;
-    copy_bytes(e.qname.as_mut_ptr(), name, name_len);
+    copy_bytes(e.qname.as_mut_ptr(), name.as_ptr(), name_len);
     e.qname_len = name_len as u8;
-    copy_bytes(e.term.as_mut_ptr(), name, name_len);
+    copy_bytes(e.term.as_mut_ptr(), name.as_ptr(), name_len);
     e.term_len = name_len as u8;
 }
 
@@ -3094,17 +3063,13 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
         return Verdict::Bogus;
     }
     let mut signed = [0u8; DNSSEC_SIGNED_MAX];
-    let Some(n) = rrsig_signed_data(
-        pkt,
-        pkt_len,
-        sig_rdata_off,
-        &sig,
+    let rrset = Rrset {
         owner_off,
-        question.qtype,
-        question.qclass,
-        &members[..member_count],
-        &mut signed,
-    ) else {
+        rtype: question.qtype,
+        rclass: question.qclass,
+        members: &members[..member_count],
+    };
+    let Some(n) = rrsig_signed_data(pkt, pkt_len, sig_rdata_off, &sig, &rrset, &mut signed) else {
         return Verdict::Bogus;
     };
     let signature = core::slice::from_raw_parts(pkt.add(sig.signature_off), sig.signature_len);
@@ -3393,12 +3358,7 @@ unsafe fn parse_ipv6_prefix_text(data: *const u8, len: usize, out: &mut [u8; 16]
         let mut digits = 0usize;
         while pos < slash && *data.add(pos) != b':' {
             let c = *data.add(pos);
-            let d = match c {
-                b'0'..=b'9' => c - b'0',
-                b'a'..=b'f' => c - b'a' + 10,
-                b'A'..=b'F' => c - b'A' + 10,
-                _ => return None,
-            };
+            let d = hex::nibble(c)?;
             val = (val << 4) | d as u32;
             digits += 1;
             if digits > 4 {
@@ -4165,7 +4125,7 @@ const TSIG_PENDING: i32 = -2;
 /// Open every admitted key still pending by label (`dns/tsig/<keyname>`) —
 /// never generating one — from the step, since the vault may not answer at
 /// construction (its store still loading). `Ok(true)` once every key is
-/// open; `Ok(false)` while the vault answers `EAGAIN` for one, which is
+/// open; `Ok(false)` while the vault answers `RETRY` for one, which is
 /// asked again on the next step. A refusal (the vault holds no such key, or
 /// the label does not fit) fails the step and the key stays pending, so no
 /// UPDATE is answered as though the key were absent by choice.
@@ -4186,7 +4146,7 @@ unsafe fn tsig_keys_step(s: &mut DnsState) -> Result<bool, i32> {
                 s,
                 b"[dns] update key name too long for a vault label: requests under it are refused",
             );
-            return Err(abi::errno::EINVAL);
+            return Err(abi::answer::INVALID);
         }
         let mut label = [0u8; MAX_VAULT_LABEL];
         label[..TSIG_LABEL_PREFIX.len()].copy_from_slice(TSIG_LABEL_PREFIX);
@@ -4207,9 +4167,9 @@ unsafe fn tsig_keys_step(s: &mut DnsState) -> Result<bool, i32> {
             Some(n) => {
                 (sys.provider_call)(-1, kv::OPEN, arg.as_mut_ptr(), n, core::ptr::null_mut(), 0)
             }
-            None => abi::errno::EINVAL,
+            None => abi::answer::INVALID,
         };
-        if rc == abi::errno::EAGAIN {
+        if rc == abi::answer::RETRY {
             return Ok(false);
         }
         if rc < 0 {
@@ -4280,20 +4240,30 @@ unsafe fn trusted_now_secs(sys: &SyscallTable) -> u64 {
 
 /// Append the TSIG variables (RFC 8945 §4.3.3) for `key` to `buf[pos..]`.
 /// Returns the new position, or 0 when they do not fit.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the TSIG variables are the record's fields; a struct would move the list, not shorten it"
-)]
+/// The TSIG variables a MAC covers after the key name and algorithm
+/// (RFC 8945 §4.3.3): when it was signed, the fudge, the error, and the
+/// other data.
+#[derive(Clone, Copy)]
+struct TsigVars<'a> {
+    time_signed: u64,
+    fudge: u16,
+    error: u16,
+    other: &'a [u8],
+}
+
 unsafe fn put_tsig_vars(
     buf: *mut u8,
     cap: usize,
     pos: usize,
     key: &TsigKey,
-    time_signed: u64,
-    fudge: u16,
-    error: u16,
-    other: &[u8],
+    vars: &TsigVars<'_>,
 ) -> usize {
+    let TsigVars {
+        time_signed,
+        fudge,
+        error,
+        other,
+    } = *vars;
     let name_len = key.name_len as usize;
     let need = name_len + 2 + 6 + TSIG_ALG_HMAC_SHA256.len() + 2 + 6 + 2 + 2 + 2 + other.len();
     if pos + need > cap {
@@ -4437,16 +4407,13 @@ unsafe fn verify_tsig(
     put_u16(buf, info.orig_id);
     let arcount = u16::from_be_bytes([*pkt.add(10), *pkt.add(11)]);
     put_u16(buf.add(10), arcount - 1);
-    let end = put_tsig_vars(
-        buf,
-        MAC_INPUT_MAX,
-        msg_len,
-        &key,
-        info.time_signed,
-        info.fudge,
-        0,
-        &[],
-    );
+    let vars = TsigVars {
+        time_signed: info.time_signed,
+        fudge: info.fudge,
+        error: 0,
+        other: &[],
+    };
+    let end = put_tsig_vars(buf, MAC_INPUT_MAX, msg_len, &key, &vars);
     if end == 0 {
         return TsigVerdict::Malformed;
     }
@@ -4486,22 +4453,21 @@ unsafe fn verify_tsig(
 /// variables; without it (BADKEY / BADSIG) the record carries an empty MAC.
 /// Returns the new length, or 0 when the record does not fit or the vault
 /// refused.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the TSIG record is its fields; a struct would move the list, not shorten it"
-)]
 unsafe fn append_tsig(
     s: &mut DnsState,
     key_idx: usize,
     signed: bool,
     request_mac: &[u8; TSIG_MAC_LEN],
-    time_signed: u64,
-    fudge: u16,
-    error: u16,
-    other: &[u8],
+    vars: &TsigVars<'_>,
     tx: *mut u8,
     len: usize,
 ) -> usize {
+    let TsigVars {
+        time_signed,
+        fudge,
+        error,
+        other,
+    } = *vars;
     use abi::contracts::key_vault as kv;
     let key = *s.keys.as_ptr().add(key_idx);
     let mut mac = [0u8; TSIG_MAC_LEN];
@@ -4515,16 +4481,7 @@ unsafe fn append_tsig(
         }
         copy_bytes(buf.add(p), tx, len);
         p += len;
-        let end = put_tsig_vars(
-            buf,
-            MAC_INPUT_MAX,
-            p,
-            &key,
-            time_signed,
-            fudge,
-            error,
-            other,
-        );
+        let end = put_tsig_vars(buf, MAC_INPUT_MAX, p, &key, vars);
         if end == 0 {
             return 0;
         }
@@ -5102,7 +5059,7 @@ unsafe fn zone_paths(s: &DnsState, tmp: *mut u8) -> (usize, usize) {
 
 /// Build the `RENAME` argument, temp → final:
 /// `[src_len:u16][src][dst_len:u16][dst]`, little-endian lengths. The same
-/// paths give the same bytes, so a re-ask after `EINPROGRESS` is identical.
+/// paths give the same bytes, so a re-ask after `IN_PROGRESS` is identical.
 unsafe fn zone_rename_arg(s: &DnsState, arg: *mut u8) -> usize {
     let mut tmp = [0u8; MAX_ZONE_PATH + 4];
     let (path_len, tmp_len) = zone_paths(s, tmp.as_mut_ptr());
@@ -5117,11 +5074,11 @@ unsafe fn zone_rename_arg(s: &DnsState, arg: *mut u8) -> usize {
     p + path_len
 }
 
-/// Whether an `fs` answer means "not decided yet": `EAGAIN` (nothing was
-/// taken, ask again) or `EINPROGRESS` (taken, re-ask the same request).
+/// Whether an `fs` answer means "not decided yet": `RETRY` (nothing was
+/// taken, ask again) or `IN_PROGRESS` (taken, re-ask the same request).
 #[inline(always)]
 fn zio_pending(rc: i32) -> bool {
-    rc == abi::errno::EAGAIN || rc == abi::errno::EINPROGRESS
+    rc == abi::answer::RETRY || rc == abi::answer::IN_PROGRESS
 }
 
 /// Begin the durable commit of the candidate: temp → write → fsync → close
@@ -5129,7 +5086,7 @@ fn zio_pending(rc: i32) -> bool {
 unsafe fn zone_commit_begin(s: &mut DnsState) {
     s.zio_len = zone_serialize(s, true) as u32;
     s.zio_done = 0;
-    s.zio_fd = -1;
+    s.zio_file = -1;
     s.zio_taken = 0;
     s.zio_start_ms = dev_millis(s.sys()) as u32;
     s.zio_phase = ZIO_COM_UNLINK;
@@ -5139,22 +5096,22 @@ unsafe fn zone_commit_begin(s: &mut DnsState) {
 /// always releases the handle.
 unsafe fn zone_commit_release(s: &mut DnsState) {
     use abi::contracts::storage::fs;
-    if s.zio_fd >= 0 {
+    if s.zio_file >= 0 {
         let _ = (s.sys().provider_call)(
-            s.zio_fd,
+            s.zio_file,
             fs::CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.zio_fd = -1;
+        s.zio_file = -1;
     }
 }
 
 /// Advance the commit as far as the provider decides this step. Each call
-/// either decides (and the machine moves on), or answers `EAGAIN` /
-/// `EINPROGRESS` and the step ends with the machine parked on that call —
+/// either decides (and the machine moves on), or answers `RETRY` /
+/// `IN_PROGRESS` and the step ends with the machine parked on that call —
 /// it resumes there next step, never from the beginning. Returns true when
 /// the commit moved (a phase, a byte, or its decision); a machine parked on
 /// an undecided call reports no work.
@@ -5196,11 +5153,11 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
                 // behind; absent is as good as removed.
                 let rc = pc(-1, fs::UNLINK, tmp.as_mut_ptr(), tmp_len);
                 if zio_pending(rc) {
-                    s.zio_taken = u8::from(rc == abi::errno::EINPROGRESS);
+                    s.zio_taken = u8::from(rc == abi::answer::IN_PROGRESS);
                     return;
                 }
                 s.zio_taken = 0;
-                if rc < 0 && rc != abi::errno::ENOENT {
+                if rc < 0 && rc != abi::answer::NOT_FOUND {
                     zone_commit_finish(s, false);
                     return;
                 }
@@ -5209,7 +5166,7 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
             ZIO_COM_OPEN => {
                 let rc = pc(-1, fs::OPEN_CREATE, tmp.as_mut_ptr(), tmp_len);
                 if zio_pending(rc) {
-                    s.zio_taken = u8::from(rc == abi::errno::EINPROGRESS);
+                    s.zio_taken = u8::from(rc == abi::answer::IN_PROGRESS);
                     return;
                 }
                 s.zio_taken = 0;
@@ -5217,7 +5174,7 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
                     zone_commit_finish(s, false);
                     return;
                 }
-                s.zio_fd = rc;
+                s.zio_file = rc;
                 s.zio_phase = ZIO_COM_WRITE;
             }
             ZIO_COM_WRITE => {
@@ -5227,12 +5184,12 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
                 }
                 let done = s.zio_done as usize;
                 let n = bulk(
-                    s.zio_fd,
+                    s.zio_file,
                     fs::WRITE,
                     s.zone_file.as_mut_ptr().add(done),
                     s.zio_len as usize - done,
                 );
-                if n == abi::errno::EAGAIN {
+                if n == abi::answer::RETRY {
                     return;
                 }
                 if n <= 0 || n as usize > s.zio_len as usize - done {
@@ -5244,9 +5201,9 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
                 s.zio_done += n as u32;
             }
             ZIO_COM_FSYNC => {
-                let rc = pc(s.zio_fd, fs::FSYNC, core::ptr::null_mut(), 0);
+                let rc = pc(s.zio_file, fs::FSYNC, core::ptr::null_mut(), 0);
                 if zio_pending(rc) {
-                    s.zio_taken = u8::from(rc == abi::errno::EINPROGRESS);
+                    s.zio_taken = u8::from(rc == abi::answer::IN_PROGRESS);
                     return;
                 }
                 s.zio_taken = 0;
@@ -5258,8 +5215,8 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
                 s.zio_phase = ZIO_COM_CLOSE;
             }
             ZIO_COM_CLOSE => {
-                let rc = pc(s.zio_fd, fs::CLOSE, core::ptr::null_mut(), 0);
-                s.zio_fd = -1;
+                let rc = pc(s.zio_file, fs::CLOSE, core::ptr::null_mut(), 0);
+                s.zio_file = -1;
                 if rc < 0 {
                     zone_commit_finish(s, false);
                     return;
@@ -5273,7 +5230,7 @@ unsafe fn zone_commit_advance(s: &mut DnsState) {
                 if zio_pending(rc) {
                     // Once taken, the rename lands whether or not it is
                     // collected, so it is awaited past the deadline.
-                    if rc == abi::errno::EINPROGRESS {
+                    if rc == abi::answer::IN_PROGRESS {
                         s.zio_taken = 1;
                     }
                     return;
@@ -5309,18 +5266,13 @@ unsafe fn zone_commit_finish(s: &mut DnsState, committed: bool) {
     if n == 0 {
         return;
     }
-    let len = append_tsig(
-        s,
-        info.key_idx,
-        true,
-        &info.mac,
-        info.time_signed,
-        info.fudge,
-        0,
-        &[],
-        tx,
-        n,
-    );
+    let vars = TsigVars {
+        time_signed: info.time_signed,
+        fudge: info.fudge,
+        error: 0,
+        other: &[],
+    };
+    let len = append_tsig(s, info.key_idx, true, &info.mac, &vars, tx, n);
     if len == 0 {
         return;
     }
@@ -5330,13 +5282,13 @@ unsafe fn zone_commit_finish(s: &mut DnsState, committed: bool) {
 }
 
 /// Probe the storage provider's write surface. `None` while it has no answer
-/// yet (`EAGAIN`), `Some(false)` when it lacks a capability the commit
+/// yet (`RETRY`), `Some(false)` when it lacks a capability the commit
 /// needs.
 unsafe fn zone_storage_ready(s: &DnsState) -> Option<bool> {
     use abi::contracts::storage::fs;
     let mut caps = [0u8; 4];
     let rc = (s.sys().provider_call)(-1, fs::CAPS, caps.as_mut_ptr(), 4, core::ptr::null_mut(), 0);
-    if rc == abi::errno::EAGAIN {
+    if rc == abi::answer::RETRY {
         return None;
     }
     if rc < 0 {
@@ -5350,7 +5302,7 @@ unsafe fn zone_storage_ready(s: &DnsState) -> Option<bool> {
 /// Recover the last committed generation. An absent file is an empty zone;
 /// a file that does not verify is refused and logged, and the zone starts
 /// empty rather than from a partial read. A step machine like the commit:
-/// `EAGAIN` on the open is "not yet", never "absent", and the file is
+/// `RETRY` on the open is "not yet", never "absent", and the file is
 /// verified only once a `READ` answers 0 (end of file), so a short or
 /// deferred read is never taken for the whole generation. Returns true
 /// once recovery is decided.
@@ -5372,16 +5324,16 @@ unsafe fn zone_recover_drive(s: &mut DnsState) -> bool {
                 let mut path = [0u8; MAX_ZONE_PATH];
                 let n = s.update_path_len as usize;
                 copy_bytes(path.as_mut_ptr(), s.update_path.as_ptr(), n);
-                let fd = pc(-1, fs::OPEN, path.as_mut_ptr(), n);
-                if zio_pending(fd) {
+                let file = pc(-1, fs::OPEN, path.as_mut_ptr(), n);
+                if zio_pending(file) {
                     return false;
                 }
-                if fd == abi::errno::ENOENT {
+                if file == abi::answer::NOT_FOUND {
                     log_info(s, b"[dns] zone: no committed generation, starting empty");
                     s.zio_phase = ZIO_IDLE;
                     return true;
                 }
-                if fd < 0 {
+                if file < 0 {
                     log_info(
                         s,
                         b"[dns] zone: committed generation unreadable, starting empty",
@@ -5389,7 +5341,7 @@ unsafe fn zone_recover_drive(s: &mut DnsState) -> bool {
                     s.zio_phase = ZIO_IDLE;
                     return true;
                 }
-                s.zio_fd = fd;
+                s.zio_file = file;
                 s.zio_done = 0;
                 s.zio_phase = ZIO_REC_READ;
             }
@@ -5402,12 +5354,12 @@ unsafe fn zone_recover_drive(s: &mut DnsState) -> bool {
                     continue;
                 }
                 let r = bulk(
-                    s.zio_fd,
+                    s.zio_file,
                     fs::READ,
                     s.zone_file.as_mut_ptr().add(got),
                     MAX_ZONE_FILE - got,
                 );
-                if r == abi::errno::EAGAIN {
+                if r == abi::answer::RETRY {
                     return false;
                 }
                 if r < 0 || r as usize > MAX_ZONE_FILE - got {
@@ -5423,8 +5375,8 @@ unsafe fn zone_recover_drive(s: &mut DnsState) -> bool {
             }
             ZIO_REC_PROBE => {
                 let mut probe = [0u8; 1];
-                let r = bulk(s.zio_fd, fs::READ, probe.as_mut_ptr(), 1);
-                if r == abi::errno::EAGAIN {
+                let r = bulk(s.zio_file, fs::READ, probe.as_mut_ptr(), 1);
+                if r == abi::answer::RETRY {
                     return false;
                 }
                 let ok = r == 0 && zone_deserialize(s, s.zio_done as usize);
@@ -5443,16 +5395,16 @@ unsafe fn zone_recover_drive(s: &mut DnsState) -> bool {
 /// Recovery is decided: release the handle and log the outcome.
 unsafe fn zone_recover_finish(s: &mut DnsState, recovered: bool) {
     use abi::contracts::storage::fs;
-    if s.zio_fd >= 0 {
+    if s.zio_file >= 0 {
         let _ = (s.sys().provider_call)(
-            s.zio_fd,
+            s.zio_file,
             fs::CLOSE,
             core::ptr::null_mut(),
             0,
             core::ptr::null_mut(),
             0,
         );
-        s.zio_fd = -1;
+        s.zio_file = -1;
     }
     s.zio_phase = ZIO_IDLE;
     if recovered {
@@ -5540,10 +5492,6 @@ unsafe fn begin_update_response(
 /// Process an UPDATE (opcode 5). The order is RFC 2136 §3 with RFC 8945
 /// authentication first: TSIG, zone section, prerequisites, permissions and
 /// prescan, apply into the candidate, commit, publish, sign the response.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the client endpoint and the parsed zone section are passed as their fields"
-)]
 unsafe fn handle_update(
     s: &mut DnsState,
     client_ip: u32,
@@ -5551,12 +5499,9 @@ unsafe fn handle_update(
     pkt: *const u8,
     pkt_len: usize,
     wire_len: usize,
-    question_end: usize,
-    zone_name: *const u8,
-    zone_len: usize,
-    zone_qtype: u16,
-    zone_qclass: u16,
+    zone: &ZoneSection<'_>,
 ) {
+    let question_end = zone.end;
     let state = s as *mut DnsState;
     let tx = s.tx_buf.as_mut_ptr();
     if s.update_enabled == 0 || wire_len > DNS_MAX_PACKET {
@@ -5605,18 +5550,13 @@ unsafe fn handle_update(
             };
             let mut len = n;
             if find_key_named_in_request(s, pkt, pkt_len, &info).is_some() {
-                let m = append_tsig(
-                    s,
-                    info.key_idx,
-                    false,
-                    &info.mac,
-                    info.time_signed,
-                    info.fudge,
-                    err,
-                    &[],
-                    tx,
-                    n,
-                );
+                let vars = TsigVars {
+                    time_signed: info.time_signed,
+                    fudge: info.fudge,
+                    error: err,
+                    other: &[],
+                };
+                let m = append_tsig(s, info.key_idx, false, &info.mac, &vars, tx, n);
                 if m > 0 {
                     len = m;
                 }
@@ -5633,18 +5573,13 @@ unsafe fn handle_update(
             let t = now_secs.to_be_bytes();
             let mut other = [0u8; 6];
             copy_bytes(other.as_mut_ptr(), t.as_ptr().add(2), 6);
-            let len = append_tsig(
-                s,
-                info.key_idx,
-                true,
-                &info.mac,
-                info.time_signed,
-                info.fudge,
-                TSIG_ERR_BADTIME,
-                &other,
-                tx,
-                n,
-            );
+            let vars = TsigVars {
+                time_signed: info.time_signed,
+                fudge: info.fudge,
+                error: TSIG_ERR_BADTIME,
+                other: &other,
+            };
+            let len = append_tsig(s, info.key_idx, true, &info.mac, &vars, tx, n);
             if len > 0 {
                 send_server_reply(state, client_ip, client_port, tx as *const u8, len);
             }
@@ -5671,16 +5606,7 @@ unsafe fn handle_update(
         return;
     }
 
-    let rcode = evaluate_update(
-        s,
-        &info,
-        pkt,
-        question_end,
-        zone_name,
-        zone_len,
-        zone_qtype,
-        zone_qclass,
-    );
+    let rcode = evaluate_update(s, &info, pkt, zone);
     if rcode == RCODE_COMMIT_PENDING {
         // The response waits on the commit; keep what it needs.
         if question_end > PEND_Q_MAX {
@@ -5703,18 +5629,13 @@ unsafe fn handle_update(
     if n == 0 {
         return;
     }
-    let len = append_tsig(
-        s,
-        info.key_idx,
-        true,
-        &info.mac,
-        info.time_signed,
-        info.fudge,
-        0,
-        &[],
-        tx,
-        n,
-    );
+    let vars = TsigVars {
+        time_signed: info.time_signed,
+        fudge: info.fudge,
+        error: 0,
+        other: &[],
+    };
+    let len = append_tsig(s, info.key_idx, true, &info.mac, &vars, tx, n);
     if len == 0 {
         return;
     }
@@ -5742,20 +5663,15 @@ unsafe fn find_key_named_in_request(
 /// the rcode; the current generation changes only on NOERROR. In durable
 /// mode a ready candidate answers `RCODE_COMMIT_PENDING`: the commit runs
 /// across steps and publishes on its own decision.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the parsed zone section is passed as its fields"
-)]
 unsafe fn evaluate_update(
     s: &mut DnsState,
     info: &TsigInfo,
     pkt: *const u8,
-    question_end: usize,
-    zone_name: *const u8,
-    zone_len: usize,
-    zone_qtype: u16,
-    zone_qclass: u16,
+    zone: &ZoneSection<'_>,
 ) -> u16 {
+    let question_end = zone.end;
+    let (zone_name, zone_len) = (zone.name.as_ptr(), zone.name.len());
+    let (zone_qtype, zone_qclass) = (zone.qtype, zone.qclass);
     // The signed message ends where the TSIG record starts.
     let msg_len = info.tsig_off;
     if zone_qtype != QTYPE_SOA || zone_qclass != QCLASS_IN {
@@ -5852,13 +5768,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<DnsState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut DnsState);
@@ -5908,14 +5824,14 @@ pub unsafe extern "C" fn module_new(
                 s,
                 b"[dns] refusing to construct: the resolver variant serves no update zone and no DNSSEC (update_* / dnssec*); select the full variant",
             );
-            return -1;
+            return abi::answer::FAILED;
         }
         if s.dns64_bad != 0 {
             log_info(
                 s,
                 b"[dns] refusing to construct: dns64_prefix is not an RFC 6052 prefix (/32, /40, /48, /56, /64 or /96, no bits past its length, u octet zero)",
             );
-            return -1;
+            return abi::answer::FAILED;
         }
         if s.dns64_enabled != 0 {
             log_info(s, b"[dns] dns64: RFC 6052 synthesis on, non-validating profile (DO/CD forwarded unchanged)");
@@ -5940,7 +5856,7 @@ pub unsafe extern "C" fn module_new(
                 }
                 _ => {
                     log_info(s, b"[dns] refusing to construct: update_zone needs update_durability = volatile | durable");
-                    return -1;
+                    return abi::answer::FAILED;
                 }
             }
             if s.key_count == 0 {
@@ -5960,7 +5876,7 @@ pub unsafe extern "C" fn module_new(
                 s,
                 b"[dns] refusing to construct: update_durability / update_allow need update_zone",
             );
-            return -1;
+            return abi::answer::FAILED;
         }
 
         // DNS over TLS needs somewhere to dial and a leg to dial it on.
@@ -5974,7 +5890,7 @@ pub unsafe extern "C" fn module_new(
                 s,
                 b"[dns] refusing to construct: upstream_authority or upstream_path is longer than its field",
             );
-            return -1;
+            return abi::answer::FAILED;
         }
         if s.upstream_transport != TRANSPORT_UDP {
             if s.upstream_authority_len == 0 {
@@ -5982,14 +5898,14 @@ pub unsafe extern "C" fn module_new(
                     s,
                     b"[dns] refusing to construct: an encrypted upstream_transport needs upstream_authority (the host[:port] to dial)",
                 );
-                return -1;
+                return abi::answer::FAILED;
             }
             if s.tls_in_chan < 0 || s.tls_out_chan < 0 {
                 log_info(
                     s,
                     b"[dns] refusing to construct: an encrypted upstream_transport needs tls_in / tls_out wired to a client-mode tls",
                 );
-                return -1;
+                return abi::answer::FAILED;
             }
         }
 
@@ -6004,11 +5920,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut DnsState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // Module-scope metrics: cumulative byte counters, ~5s cadence, no-op
@@ -6079,11 +5995,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let mut did_work = commit_moved;
         if let Some(ev) = dg_recv(sys, net_in, buf, NET_BUF_SIZE) {
             match ev {
-                DgEvent::Bound { ep_id, .. } => {
-                    // Sequential binds: exactly one endpoint is in WaitBound, so
-                    // the completion routes unambiguously.
-                    s.server_ep.on_bound(ep_id);
-                    s.upstream_ep.on_bound(ep_id);
+                DgEvent::Bound {
+                    ep_id,
+                    local_port,
+                    requester_tag,
+                } => {
+                    // Sequential binds: exactly one endpoint is in WaitBound;
+                    // each claims only its own tag (and asked-for port).
+                    let _ = s.server_ep.on_bound(ep_id, local_port, requester_tag)
+                        || s.upstream_ep.on_bound(ep_id, local_port, requester_tag);
                     if s.server_ep.owns(ep_id) {
                         log_info(s, b"[dns] server bound");
                     } else if s.upstream_ep.owns(ep_id) {
@@ -6110,10 +6030,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         did_work = true;
                     }
                 }
-                DgEvent::Err { .. } => {
-                    // Bind failure — the endpoint in WaitBound backs off + retries.
-                    s.server_ep.on_error(sys);
-                    s.upstream_ep.on_error(sys);
+                DgEvent::Err {
+                    ep_id,
+                    requester_tag,
+                    ..
+                } => {
+                    // A refused bind on our tag — the endpoint in WaitBound
+                    // backs off + retries.
+                    let _ = s.server_ep.on_error(sys, ep_id, requester_tag)
+                        || s.upstream_ep.on_error(sys, ep_id, requester_tag);
                 }
                 DgEvent::Closed { .. } => {}
             }

@@ -79,12 +79,7 @@ fn hex(s: &[u8]) -> Option<u32> {
     }
     let mut v = 0u32;
     for &c in s {
-        let d = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return None,
-        };
+        let d = fluxor_abi::wire::hex::nibble(c)?;
         v = v << 4 | d as u32;
     }
     Some(v)

@@ -1,23 +1,15 @@
-/// Tie a spawned `fluxor-linux` to this process's lifetime: PR_SET_PDEATHSIG
-/// delivers SIGKILL to the child the moment its parent dies. Without this, a
-/// caller that kills (or `timeout`s) the `fluxor` CLI orphans the runtime,
-/// which then runs its scheduler loop forever holding its full state arena —
-/// the classic "endless memory-hungry fluxor-linux processes" leak. Graphs are
-/// servers by design and never exit on their own, so the parent's lifetime is
-/// the only lifetime they have.
-pub fn tie_to_parent(cmd: &mut std::process::Command) -> &mut std::process::Command {
-    use std::os::unix::process::CommandExt as _;
-    // SAFETY: the pre_exec closure runs post-fork in the child, where only
-    // async-signal-safe calls are permitted — prctl(PR_SET_PDEATHSIG) is one,
-    // touches no memory shared with the parent, and only affects the child
-    // being exec'd. The disposition survives the subsequent exec (the runtime
-    // binary is neither setuid nor file-capability'd, which would clear it).
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        })
-    }
+/// Tie a spawned runtime to this process's lifetime: the host binding
+/// (`crate::hosts::tie_to_parent`) delivers SIGKILL to the child the moment
+/// its parent dies. Without this, a caller that kills (or `timeout`s) the
+/// `fluxor` CLI orphans the runtime, which then runs its scheduler loop
+/// forever holding its full state arena. Graphs are servers by design and
+/// never exit on their own, so the parent's lifetime is the only lifetime they
+/// have. Where the tools have no host binding the spawn is refused.
+pub fn tie_to_parent(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<&mut std::process::Command> {
+    crate::hosts::tie_to_parent(cmd, libc::SIGKILL)?;
+    Ok(cmd)
 }
 
 /// The runtime a running [`run_tied`] waits on; 0 when none.
@@ -38,7 +30,7 @@ extern "C" fn forward_stop_signal(sig: i32) {
     }
 }
 
-/// Run a tied `fluxor-linux` (see [`tie_to_parent`]) to completion. A
+/// Run a tied runtime (see [`tie_to_parent`]) to completion. A
 /// SIGTERM or SIGINT this process receives meanwhile is passed on to the
 /// runtime rather than ending this process, which would SIGKILL the runtime
 /// through its death signal: the runtime drains its graph on a stop signal —
@@ -54,17 +46,19 @@ pub fn run_tied(cmd: &mut std::process::Command) -> std::io::Result<std::process
             libc::signal(libc::SIGTERM, forward_stop_signal as libc::sighandler_t),
         )
     };
-    let result = tie_to_parent(cmd).spawn().and_then(|mut child| {
-        STOP_FORWARD_PID.store(child.id() as i32, Ordering::Release);
-        let pending = STOP_PENDING.swap(0, Ordering::AcqRel);
-        if pending != 0 {
-            // SAFETY: signalling our own just-spawned child.
-            unsafe {
-                libc::kill(child.id() as i32, pending);
+    let result = tie_to_parent(cmd)
+        .and_then(|c| c.spawn())
+        .and_then(|mut child| {
+            STOP_FORWARD_PID.store(child.id() as i32, Ordering::Release);
+            let pending = STOP_PENDING.swap(0, Ordering::AcqRel);
+            if pending != 0 {
+                // SAFETY: signalling our own just-spawned child.
+                unsafe {
+                    libc::kill(child.id() as i32, pending);
+                }
             }
-        }
-        child.wait()
-    });
+            child.wait()
+        });
     STOP_FORWARD_PID.store(0, Ordering::Release);
     // SAFETY: reinstating the dispositions saved above.
     unsafe {
@@ -169,7 +163,7 @@ struct RunFlags {
     list: Option<PathBuf>,
     open: bool,
     /// `--ca <PEM>`: operator anchors for client-mode tls/quic instances.
-    /// A linux graph or a package only.
+    /// A process host's graph or a package only.
     ca: Option<PathBuf>,
     /// `--module-root <DIR>`: where the graph's `.fmod` modules are read
     /// from. A graph or a source manifest's build; a built package loads
@@ -178,7 +172,7 @@ struct RunFlags {
     module_root: Option<PathBuf>,
     /// `--param` / `--params`: a service workload package's run-time values.
     params: workload_src::RunParams,
-    /// `--runtime-flag`: flags for the `fluxor-linux` a graph run starts.
+    /// `--runtime-flag`: flags for the runtime a graph run starts.
     runtime_flags: Vec<String>,
     /// Program argv after `--`, forwarded to the graph's or package's `cli_in`.
     args: Vec<String>,
@@ -238,7 +232,7 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
         }
         if !flags.runtime_flags.is_empty() {
             return Err(Error::Config(
-                "fluxor run <package>: --runtime-flag applies to a linux graph, not a package"
+                "fluxor run <package>: --runtime-flag applies to a process host's graph, not a package"
                     .into(),
             ));
         }
@@ -286,7 +280,7 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
             || scenario::synthesize_from_graph(config_path)?.is_some())
     {
         return Err(Error::Config(
-            "fluxor run --runtime-flag applies to a linux graph, not a scenario".into(),
+            "fluxor run --runtime-flag applies to a process host's graph, not a scenario".into(),
         ));
     }
 
@@ -460,7 +454,7 @@ impl Drop for StdoutToStderr {
 
 /// Spawn a scenario: build every wasm component (passive — its wasm bundle is
 /// served from the document root) and every other component (active —
-/// one `fluxor-linux` process each), plus the synthesised host if
+/// one runtime process each), plus the synthesised host if
 /// `host:` is declared. Then:
 ///
 ///   - `sequential: true` runs active components one at a time in
@@ -471,7 +465,7 @@ impl Drop for StdoutToStderr {
 ///     SIGTERM the rest, and propagate the first exit.
 ///
 /// In both cases Ctrl-C in the terminal sends SIGINT to the
-/// foreground process group; each spawned `fluxor-linux` inherits it
+/// foreground process group; each spawned runtime inherits it
 /// and dies, and our `.wait()` returns the propagated exit status.
 fn spawn_scenario(
     scenario: &scenario::Scenario,
@@ -485,18 +479,11 @@ fn spawn_scenario(
         .parent()
         .ok_or_else(|| Error::Config("scenario path has no parent dir".into()))?;
 
-    // Anchor to the scenario's project root so `fluxor run <scenario>` finds the
-    // runtime binary regardless of the caller's cwd.
-    let linux_bin = crate::project::linux_runtime(&crate::project::root_for_config(scenario_path));
-    if !linux_bin.exists() {
-        return Err(Error::Config(format!(
-            "fluxor-linux binary not found at {}. Run `make build` first.",
-            linux_bin.display()
-        )));
-    }
-
     // --- 1: build every component, classified by effective target. ---
-    let images = RunImages::new(&crate::project::root_for_config(scenario_path))?;
+    let images = RunImages::new(
+        &crate::project::root_for_config(scenario_path),
+        crate::target::build_host()?.name,
+    )?;
     let mut actives: Vec<ActiveComponent> = Vec::new();
     for (comp_name, comp) in &scenario.components {
         let target = scenario::effective_target(scenario_path, comp);
@@ -530,20 +517,23 @@ fn spawn_scenario(
             target,
             merged_yaml.display()
         );
-        let image = (target == "linux").then(|| images.image(&format!("component/{comp_name}")));
+        let label = format!("component/{comp_name}");
+        let image = crate::target::is_process_target(&target).then(|| images.image(&label));
         let build = build_one(&merged_yaml, image.as_deref(), verbose)?;
-        if build.family != "linux" {
+        let Some(runtime) = build.runtime.clone() else {
             return Err(Error::Config(format!(
-                "scenario {}: component `{}` built for family {:?}; only linux components \
-                 are spawned (use `runtime_override: linux` for pi5 graphs).",
+                "scenario {}: component `{}` built for target {target:?}, which is no process \
+                 host; only a process host's components are spawned (a `runtime_override:` \
+                 naming one runs a silicon graph as a process).",
                 scenario_path.display(),
                 comp_name,
-                build.family
             )));
-        }
+        };
         let port = comp.port;
         actives.push(ActiveComponent {
             display: comp_name.clone(),
+            runtime: require_runtime(runtime)?,
+            facts: images.facts(&label),
             image: build.output_path.clone(),
             port,
             url: port.map(|p| format!("http://localhost:{p}/")),
@@ -561,15 +551,17 @@ fn spawn_scenario(
             host_yaml.display()
         );
         let host_build = build_one(&host_yaml, Some(&images.image("host")), verbose)?;
-        if host_build.family != "linux" {
+        let Some(runtime) = host_build.runtime.clone() else {
             return Err(Error::Config(format!(
-                "scenario {}: synthesised host built for family {:?}; expected linux",
+                "scenario {}: synthesised host built for family {:?}, which is no process host",
                 scenario_path.display(),
                 host_build.family
             )));
-        }
+        };
         actives.push(ActiveComponent {
             display: "host".into(),
+            runtime: require_runtime(runtime)?,
+            facts: images.facts("host"),
             image: host_build.output_path.clone(),
             port: scenario::synthesised_host_port(scenario),
             url: scenario::synthesised_host_url(scenario),
@@ -587,14 +579,26 @@ fn spawn_scenario(
 
     // --- 3: spawn — sequential or parallel. ---
     if scenario.sequential {
-        run_actives_sequential(&scenario.name, &linux_bin, actives, flags, scenario_path)
+        run_actives_sequential(&scenario.name, actives, flags, scenario_path)
     } else {
-        run_actives_parallel(&scenario.name, &linux_bin, actives, flags, scenario_path)
+        run_actives_parallel(&scenario.name, actives, flags, scenario_path)
     }
 }
 
+/// The runtime binary a process host's image runs on, which must have been
+/// built.
+fn require_runtime(runtime: PathBuf) -> Result<PathBuf> {
+    if !runtime.exists() {
+        return Err(Error::Config(format!(
+            "runtime binary not found at {}. Run `make build` first.",
+            runtime.display()
+        )));
+    }
+    Ok(runtime)
+}
+
 /// The node images one `fluxor run` builds and runs, in a directory of its
-/// own: `target/linux/runs/<pid>/` under the project. A runtime reads its
+/// own: `target/<host>/runs/<pid>/` under the project. A runtime reads its
 /// image for as long as it runs, so a run never shares one: another run of
 /// the same graph, or of a graph of the same name (every scenario's
 /// synthesised `host.yaml`), builds into its own directory and cannot
@@ -605,9 +609,12 @@ struct RunImages {
 }
 
 impl RunImages {
-    fn new(project_root: &Path) -> Result<Self> {
+    /// The run directory of a process host `host` (its target id).
+    fn new(project_root: &Path, host: &str) -> Result<Self> {
         let dir = project_root
-            .join("target/linux/runs")
+            .join("target")
+            .join(host)
+            .join("runs")
             .join(std::process::id().to_string());
         // A directory a run that died left under this process id holds
         // nothing this run reads.
@@ -620,6 +627,12 @@ impl RunImages {
     fn image(&self, label: &str) -> PathBuf {
         self.dir.join(label).join("node.img")
     }
+
+    /// The node facts directory of the runtime that runs `label`'s image:
+    /// `<label>/facts/`, where its net provider reports its bound endpoints.
+    fn facts(&self, label: &str) -> PathBuf {
+        self.dir.join(label).join("facts")
+    }
 }
 
 impl Drop for RunImages {
@@ -630,11 +643,16 @@ impl Drop for RunImages {
 
 /// One active (= spawned-as-a-kernel-process) component in a
 /// scenario. Built ahead of the spawn loop; the spawn loop just
-/// invokes `fluxor-linux` with the node image.
+/// invokes the component's runtime with the node image.
 struct ActiveComponent {
     /// Display name — the scenario component name, or `"host"` for
     /// the synthesised host.
     display: String,
+    /// The process host runtime binary the image runs on.
+    runtime: PathBuf,
+    /// The node facts directory the runtime is told (`facts_dir`), where
+    /// readiness is read ([`scenario_readiness_probe`]).
+    facts: PathBuf,
     /// The node image the component's build wrote.
     image: PathBuf,
     /// The port the component listens on: its scenario `port:`, or the
@@ -649,7 +667,6 @@ struct ActiveComponent {
 /// aborts the scenario.
 fn run_actives_sequential(
     name: &str,
-    linux_bin: &Path,
     actives: Vec<ActiveComponent>,
     flags: &RunFlags,
     scenario_path: &Path,
@@ -661,7 +678,7 @@ fn run_actives_sequential(
             i + 1,
             a.display
         );
-        let status = spawn_and_wait_one(name, linux_bin, &a, flags, scenario_path)?;
+        let status = spawn_and_wait_one(name, &a, flags, scenario_path)?;
         eprintln!(
             "[scenario] {}: [sequential {}/N] `{}` exit {}",
             name,
@@ -686,7 +703,6 @@ fn run_actives_sequential(
 /// after 2 s if they linger).
 fn run_actives_parallel(
     name: &str,
-    linux_bin: &Path,
     actives: Vec<ActiveComponent>,
     flags: &RunFlags,
     scenario_path: &Path,
@@ -699,7 +715,7 @@ fn run_actives_parallel(
             a.display,
             a.image.display()
         );
-        let s = spawn_one(linux_bin, &a, scenario_path)?;
+        let s = spawn_one(&a, scenario_path)?;
         spawned.push(s);
     }
 
@@ -776,12 +792,11 @@ fn run_actives_parallel(
 /// Spawn one active and wait for it, honouring `duration:` if set.
 fn spawn_and_wait_one(
     name: &str,
-    linux_bin: &Path,
     active: &ActiveComponent,
     flags: &RunFlags,
     scenario_path: &Path,
 ) -> Result<std::process::ExitStatus> {
-    let mut s = spawn_one(linux_bin, active, scenario_path)?;
+    let mut s = spawn_one(active, scenario_path)?;
     let outcome = race_probe(
         &mut s.child,
         &s.probe,
@@ -858,7 +873,7 @@ enum DurationOutcome {
 
 fn synthetic_success_exit_status() -> std::process::ExitStatus {
     // Build a "exit 0" ExitStatus.  Unix-only; the spawn paths are
-    // Linux/macOS only by construction.
+    // unix only by construction.
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -878,28 +893,37 @@ struct SpawnedActive {
     url: Option<String>,
 }
 
-fn spawn_one(
-    linux_bin: &Path,
-    active: &ActiveComponent,
-    _scenario_path: &Path,
-) -> Result<SpawnedActive> {
-    let mut cmd = std::process::Command::new(linux_bin);
+fn spawn_one(active: &ActiveComponent, _scenario_path: &Path) -> Result<SpawnedActive> {
+    std::fs::create_dir_all(&active.facts)?;
+    let mut cmd = std::process::Command::new(&active.runtime);
+    // The runtime names its node facts directory beside its `--plan`; no
+    // plan file is there, so none is staged.
     cmd.arg("--image")
         .arg(&active.image)
+        .arg("--plan")
+        .arg(active.facts.join("plan"))
         .stderr(std::process::Stdio::piped());
-    let mut child = tie_to_parent(&mut cmd).spawn().map_err(|e| {
-        Error::Config(format!(
-            "spawning fluxor-linux for `{}`: {}",
-            active.display, e
-        ))
-    })?;
+    let mut child = tie_to_parent(&mut cmd)
+        .and_then(|c| c.spawn())
+        .map_err(|e| {
+            Error::Config(format!(
+                "spawning {} for `{}`: {}",
+                active.runtime.display(),
+                active.display,
+                e
+            ))
+        })?;
     let stderr_pipe = child.stderr.take().ok_or_else(|| {
         Error::Config(format!(
-            "`{}`: fluxor-linux has no stderr pipe",
+            "`{}`: the runtime has no stderr pipe",
             active.display
         ))
     })?;
-    let probe = scenario_readiness_probe::Probe::start(stderr_pipe, active.port.unwrap_or(0));
+    let probe = scenario_readiness_probe::Probe::start(
+        stderr_pipe,
+        active.facts.clone(),
+        active.port.unwrap_or(0),
+    );
     Ok(SpawnedActive {
         display: active.display.clone(),
         child,
@@ -1013,7 +1037,7 @@ fn launch_browser(url: &str) {
 }
 
 /// Outcome of racing the readiness probe against the spawned
-/// fluxor-linux's exit status.  Used by
+/// runtime's exit status.  Used by
 /// [`spawn_single_component_scenario`].
 enum ReadyOutcome {
     Ready,
@@ -1021,85 +1045,66 @@ enum ReadyOutcome {
     Timeout,
 }
 
-/// Readiness-probe machinery for the scenario runner.  The probe
-/// runs one thread:
+/// Readiness-probe machinery for the scenario runner.
 ///
-///   - **stderr tee**: reads `fluxor-linux`'s stderr line-by-line,
-///     forwards each line to our own stderr (so the user still sees
-///     kernel logs in real time), and signals "ready" the first time
-///     it sees `[linux_net] listening on port <PORT>`.
+///   - **stderr tee**: a thread reads the runtime's stderr line-by-line and
+///     forwards each line to our own stderr, so the user still sees kernel
+///     logs in real time;
+///   - **readiness**: the component is ready once its node's net provider
+///     reports a bound endpoint on the component's port, in the node fact
+///     `bound_endpoints` (`fluxor_contracts::node_facts`) it writes in the
+///     facts directory the runtime names, from a writer that is still the
+///     process that wrote it.
 ///
-/// Readiness is taken from that log line alone, never from polling the
-/// port: a TCP connect succeeds against any other process already
-/// holding it (a stale `python3 -m http.server`, say), which reads as
-/// ready when the scenario has not even bound.  The kernel's
-/// `linux_net::cmd_bind` log line is reliable, so the stderr signal is
-/// sufficient on its own; a port poll would only be needed on a runtime
-/// where stderr is muted by default.
+/// Readiness is taken from that fact alone, never from polling the port: a
+/// TCP connect succeeds against any other process already holding it (a
+/// stale `python3 -m http.server`, say), which reads as ready when the
+/// scenario has not even bound.
 mod scenario_readiness_probe {
     use std::io::{BufRead, BufReader, Read};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     pub struct Probe {
-        ready: Arc<AtomicBool>,
+        facts: std::path::PathBuf,
+        port: u16,
         tee_handle: Option<std::thread::JoinHandle<()>>,
         stop: Arc<AtomicBool>,
     }
 
     impl Probe {
-        pub fn start<R: Read + Send + 'static>(stderr: R, _port: u16) -> Self {
-            let ready = Arc::new(AtomicBool::new(false));
+        pub fn start<R: Read + Send + 'static>(
+            stderr: R,
+            facts: std::path::PathBuf,
+            port: u16,
+        ) -> Self {
             let stop = Arc::new(AtomicBool::new(false));
-
-            let tee_ready = ready.clone();
             let tee_handle = std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines() {
                     let Ok(line) = line else { break };
                     // Tee: forward to our own stderr so users see logs.
                     eprintln!("{line}");
-                    if line.contains("[linux_net] listening on port") {
-                        tee_ready.store(true, Ordering::Release);
-                    }
                 }
             });
 
             Self {
-                ready,
+                facts,
+                port,
                 tee_handle: Some(tee_handle),
                 stop,
             }
         }
 
-        /// Block until the probe fires or `timeout` elapses.  Returns
-        /// `true` iff the probe fired.  Kept for the non-racing case;
-        /// the scenario runner usually polls [`ready`] in its own loop
-        /// alongside `child.try_wait()` so a child crash short-circuits
-        /// the 5 s wait.
-        #[allow(
-            dead_code,
-            reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-        )]
-        pub fn wait(&self, timeout: Duration) -> bool {
-            let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
-                if self.ready.load(Ordering::Acquire) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            self.ready.load(Ordering::Acquire)
-        }
-
-        /// Non-blocking: has the probe signalled "ready"?
+        /// Non-blocking: does the node's `bound_endpoints` fact list a
+        /// listener on the component's port?
         pub fn ready(&self) -> bool {
-            self.ready.load(Ordering::Acquire)
+            fluxor_tools::node_agent::read_bound_endpoints_at(&self.facts)
+                .is_some_and(|records| records.iter().any(|r| r.port == self.port))
         }
 
         /// Tear down the probe.  The stderr tee thread terminates on
-        /// EOF, which happens when fluxor-linux's stderr closes (i.e.
+        /// EOF, which happens when the runtime's stderr closes (i.e.
         /// when the child exits).
         pub fn join(mut self) {
             self.stop.store(true, Ordering::Release);
@@ -1124,15 +1129,16 @@ fn cmd_run(
     fluxor_tools::store_sync::ensure_synced(&project_root)
         .map_err(|e| Error::Config(e.to_string()))?;
 
-    // A linux run builds its node image into a directory of its own.
-    let family = resolve_target(
+    // A process host's run builds its node image into a directory of its
+    // own.
+    let target = resolve_target(
         &stack_expand::load_graph(config_path, &project_root)?,
         None,
         &project_root,
-    )?
-    .family;
-    let images = if family == "linux" {
-        Some(RunImages::new(&project_root)?)
+    )?;
+    let process = target.is_process();
+    let images = if process {
+        Some(RunImages::new(&project_root, &target.id)?)
     } else {
         None
     };
@@ -1141,26 +1147,26 @@ fn cmd_run(
         .and_then(|s| s.to_str())
         .unwrap_or("graph");
     let image_path = images.as_ref().map(|i| i.image(stem));
-    // A linux run's stdout is the graph's own (a `cli` graph writes its
-    // output there), so the build's report goes to stderr.
+    // A process host run's stdout is the graph's own (a `cli` graph writes
+    // its output there), so the build's report goes to stderr.
     let result = {
-        let _report = (family == "linux").then(StdoutToStderr::hold);
+        let _report = process.then(StdoutToStderr::hold);
         build_one_from(config_path, image_path.as_deref(), module_root, verbose)?
     };
 
-    if ca.is_some() && result.family != "linux" {
+    if ca.is_some() && result.runtime.is_none() {
         return Err(Error::Config(
-            "fluxor run --ca: operator anchors apply to linux runs only".into(),
+            "fluxor run --ca: operator anchors apply to a process host's runs only".into(),
         ));
     }
-    if !runtime_flags.is_empty() && result.family != "linux" {
+    if !runtime_flags.is_empty() && result.runtime.is_none() {
         return Err(Error::Config(
-            "fluxor run --runtime-flag: runtime flags apply to linux runs only".into(),
+            "fluxor run --runtime-flag: runtime flags apply to a process host's runs only".into(),
         ));
     }
 
     match result.family.as_str() {
-        "linux" => {
+        _ if result.runtime.is_some() => {
             let out_dir = result.output_path.parent().unwrap();
             let mut image = result.output_path.clone();
             // Operator anchors go into a copy of the built image, named for
@@ -1173,25 +1179,13 @@ fn cmd_run(
                 workload_src::write_widened_image(&image, &widened, pem, seed.as_ref())?;
                 image = widened;
             }
-            // Anchor to the resolved project root so `fluxor run <config>` finds
-            // the runtime binary regardless of the caller's cwd.
-            let linux_bin =
-                crate::project::linux_runtime(&crate::project::root_for_config(config_path));
+            // The runtime is the target's, under the resolved project root, so
+            // `fluxor run <config>` finds it regardless of the caller's cwd.
+            let runtime = require_runtime(result.runtime.clone().unwrap_or_default())?;
 
-            if !linux_bin.exists() {
-                return Err(Error::Config(format!(
-                    "Linux binary not found at {}. Run 'make build' first.",
-                    linux_bin.display()
-                )));
-            }
+            eprintln!("Running: {} --image {}", runtime.display(), image.display());
 
-            eprintln!(
-                "Running: {} --image {}",
-                linux_bin.display(),
-                image.display()
-            );
-
-            let mut cmd = std::process::Command::new(&linux_bin);
+            let mut cmd = std::process::Command::new(&runtime);
             cmd.arg("--image").arg(&image).args(runtime_flags);
             // Everything after `--` is the program's, passed on exactly as
             // `fluxor exec` passes an applet's. Without this a graph that
@@ -1211,7 +1205,8 @@ fn cmd_run(
 
             if !status.success() {
                 return Err(Error::Config(format!(
-                    "fluxor-linux exited with status {status}"
+                    "{} exited with status {status}",
+                    runtime.display()
                 )));
             }
         }
@@ -1356,9 +1351,9 @@ fn cmd_flash(config_path: &Path, module_root: Option<&Path>, verbose: bool) -> R
                 return Err(Error::Config("Only pi5 targets support flash.".into()));
             }
         }
-        "linux" => {
+        _ if result.runtime.is_some() => {
             return Err(Error::Config(
-                "Linux targets run directly. Use 'fluxor run' instead.".into(),
+                "A process host's targets run directly. Use 'fluxor run' instead.".into(),
             ));
         }
         _ => {
@@ -1385,7 +1380,7 @@ fn cmd_keygen(key_path: &PathBuf, force: bool) -> Result<()> {
 
     let exists = key_path.exists();
     if !exists || force {
-        // Exactly 32 bytes from the OS RNG (Linux build host). MUST use
+        // Exactly 32 bytes from the OS RNG (the build host). MUST use
         // read_exact, not fs::read — /dev/urandom is an endless stream and
         // reading it to EOF never returns (OOMs).
         use std::io::Read as _;

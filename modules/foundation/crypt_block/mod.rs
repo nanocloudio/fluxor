@@ -22,7 +22,7 @@
 //!
 //! Lower I/O is asynchronous. One lower request is in flight at a time:
 //! SUBMITted and REAPed on a source with `F_ASYNC`, otherwise an EXEC that
-//! is asked again after a step while it answers `EAGAIN`. Every operation
+//! is asked again after a step while it answers `RETRY`. Every operation
 //! — the mount, a unit read or write, a journal cycle, recovery, a rotation
 //! phase, an erase — is a resumable state machine that yields while its
 //! lower request is outstanding and resumes there, so a mount that waits
@@ -34,7 +34,7 @@
 //! the request and `REAP` returns its completion later; its buffer is lent
 //! until then (no `F_WRITE_COPIES`). An `EXEC` completes inside the call
 //! when its lower work completes inside the call; otherwise it answers
-//! `EAGAIN`, the request carries on in later steps, and the caller's next
+//! `RETRY`, the request carries on in later steps, and the caller's next
 //! `EXEC` of the same request (byte-identical, same tag) completes it. The
 //! caller's buffer is touched only inside those calls. An `EXEC` of another
 //! request, or a `SUBMIT`, drops an `EXEC` whose caller stopped asking.
@@ -83,7 +83,7 @@
 //! **Crypto-erase:** an `"FXER"` record on the control input destroys every
 //! master the volume has, then zeroes both superblocks. Keys go first: a
 //! crash after that already leaves nothing readable. The device goes offline
-//! (`ENODEV`).
+//! (`NO_DEVICE`).
 //!
 //! **Status:** the optional `status` output carries one fixed record,
 //! written whenever what it reports changes (and so once at ready), for
@@ -91,7 +91,7 @@
 //! state (opening, awaiting a share set, ready, rotating, failed, erased),
 //! the superblock's rotation state, two reserved bytes, epoch, previous
 //! epoch, the epoch a share set is awaited for (0 for none or unknown), an
-//! errno, and the volume id; little-endian. A full channel never holds the
+//! answer, and the volume id; little-endian. A full channel never holds the
 //! module up: a record not yet written waits for the next step, and only
 //! the latest is kept, so a slow reader loses intermediate states and never
 //! the latest.
@@ -150,6 +150,9 @@ pub const META_LEN: usize = 48;
 /// Longest master-key label.
 const KEY_LABEL_CAP: usize = 64;
 
+/// An optional output that is not wired.
+const NO_CHANNEL: i32 = -1;
+
 pub const SB_MAGIC: [u8; 8] = *b"FXCRYPTB";
 pub const JOURNAL_MAGIC: [u8; 4] = *b"FXCJ";
 pub const AAD_MAGIC: [u8; 4] = *b"FXCB";
@@ -160,9 +163,6 @@ pub const SB_LEN: usize = 256;
 pub const AAD_LEN: usize = 56;
 /// Unit flag: discarded, reads as zeros.
 pub const FLAG_DISCARDED: u32 = 1;
-
-/// A share set not for this volume, epoch or recipient.
-const E_ACCES: i32 = -13;
 
 pub const SUITE_CHACHA: u16 = 1;
 pub const SUITE_AES: u16 = 2;
@@ -184,7 +184,7 @@ pub const ROTATE_LEN: usize = 8;
 /// bytes. Control records are all this long.
 pub const ERASE_MAGIC: [u8; 4] = *b"FXER";
 /// The status record on the `status` output: `"FXST"`, state, rotation,
-/// two reserved bytes, epoch, previous epoch, awaited epoch, errno, volume
+/// two reserved bytes, epoch, previous epoch, awaited epoch, answer, volume
 /// id. Little-endian.
 pub const STATUS_MAGIC: [u8; 4] = *b"FXST";
 pub const STATUS_LEN: usize = 40;
@@ -204,7 +204,7 @@ pub const MIGRATE_BATCH: u64 = 8;
 pub const STEP_BUDGET: u32 = 4096;
 /// Deepest nesting of operations under way: a request, the unit write it
 /// makes, the journal cycle that write needs, the metadata write in it,
-/// and one to spare. A deeper call fails `EIO` rather than overrunning.
+/// and one to spare. A deeper call fails `IO_FAILED` rather than overrunning.
 pub const MAX_FRAMES: usize = 5;
 
 /// Rotation states, as the superblock records them.
@@ -742,7 +742,7 @@ unsafe fn vault_open_epoch(s: &CryptState, epoch: u32, create: bool) -> i32 {
     let mut label = [0u8; KEY_LABEL_CAP];
     let len = epoch_label(s, epoch, &mut label);
     if len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut arg = [0u8; kv::open::HEADER + KEY_LABEL_CAP];
     let req = kv::open::Request {
@@ -752,7 +752,7 @@ unsafe fn vault_open_epoch(s: &CryptState, epoch: u32, create: bool) -> i32 {
         label: &label[..len],
     };
     let Some(n) = kv::open::encode(&mut arg, &req) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     // A derivation master has no public half: no `data`.
     let op = if create {
@@ -768,11 +768,11 @@ unsafe fn vault_destroy_epoch(s: &CryptState, epoch: u32) -> i32 {
     let mut label = [0u8; KEY_LABEL_CAP];
     let len = epoch_label(s, epoch, &mut label);
     if len == 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let mut arg = [0u8; kv::destroy_by_label::MAX_ARG];
     let Some(n) = kv::destroy_by_label::encode(&mut arg, &label[..len]) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     (s.sys().provider_call)(
         -1,
@@ -812,7 +812,7 @@ unsafe fn vault_derive_from(
         context,
     };
     let Some(n) = kv::derive::encode(&mut arg, &req) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     (s.sys().provider_call)(
         master,
@@ -885,7 +885,7 @@ struct SealedUnit<'a> {
 
 /// Seal or open one buffer in place under the data key. Seal writes the tag;
 /// open checks it and zeroes the buffer when it does not verify, answered
-/// `E_IO` like any unreadable unit.
+/// `IO_FAILED` like any unreadable unit.
 unsafe fn vault_unit(s: &CryptState, key: i32, seal: bool, unit: &SealedUnit) -> i32 {
     use kv::units as u;
     let SealedUnit {
@@ -901,7 +901,7 @@ unsafe fn vault_unit(s: &CryptState, key: i32, seal: bool, unit: &SealedUnit) ->
     }
     let mut arg = [0u8; u::MAX_ARG];
     let Some(n) = u::encode(&mut arg, nonce, &t, aad) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let op = if seal {
         kv::AEAD_SEAL_UNITS
@@ -910,11 +910,11 @@ unsafe fn vault_unit(s: &CryptState, key: i32, seal: bool, unit: &SealedUnit) ->
     };
     let rc = (s.sys().provider_call)(key, op, arg.as_mut_ptr(), n, data, len);
     if rc < 0 {
-        return if seal { rc } else { E_IO };
+        return if seal { rc } else { answer::IO_FAILED };
     }
     if seal {
         let Some(t) = u::tag(&arg) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         core::ptr::copy_nonoverlapping(t.as_ptr(), tag, u::TAG_LEN);
     }
@@ -938,7 +938,7 @@ fn key_for_epoch(s: &CryptState, epoch: u32) -> Option<i32> {
 // Every lower read, write and flush goes through one engine that keeps one
 // lower request in flight. On a source with `F_ASYNC` the request is
 // SUBMITted and its completion REAPed, in the same step or a later one; on
-// a source without it the request is an EXEC, and an EXEC answered `EAGAIN`
+// a source without it the request is an EXEC, and an EXEC answered `RETRY`
 // is asked again, with the same tag, on a later pump. An EXEC that completes
 // is a request whose completion arrived at once: nothing above the engine
 // knows which kind of source it drives.
@@ -1015,7 +1015,7 @@ fn record_fence(s: &mut CryptState, c: &Cpl) {
 
 /// A piece finished with `status`.
 fn io_complete(s: &mut CryptState, status: i32, c: &Cpl) {
-    if status == E_AGAIN {
+    if status == answer::RETRY {
         s.io.state = IO_ISSUE;
         return;
     }
@@ -1057,7 +1057,7 @@ unsafe fn io_issue(s: &mut CryptState) -> bool {
             match s.lower.offset_of(at, len) {
                 Some(o) => o,
                 None => {
-                    s.io.status = E_INVAL;
+                    s.io.status = answer::INVALID;
                     s.io.state = IO_DONE;
                     return true;
                 }
@@ -1075,7 +1075,7 @@ unsafe fn io_issue(s: &mut CryptState) -> bool {
         let rc = s.lower.submit(sys, &r);
         match rc {
             0 => s.io.state = IO_WAIT,
-            E_AGAIN => return false,
+            answer::RETRY => return false,
             _ => {
                 s.io.status = rc;
                 s.io.state = IO_DONE;
@@ -1091,10 +1091,10 @@ unsafe fn io_issue(s: &mut CryptState) -> bool {
         len,
     );
     r.tag = s.io.tag;
-    let mut c = Cpl::bare(r.tag, E_IO);
+    let mut c = Cpl::bare(r.tag, answer::IO_FAILED);
     let data = if n == 0 { core::ptr::null_mut() } else { at };
     let rc = s.lower.exec_cpl(sys, &r, data, &mut c);
-    if rc == E_AGAIN {
+    if rc == answer::RETRY {
         return false;
     }
     io_complete(s, rc, &c);
@@ -1120,7 +1120,7 @@ unsafe fn io_advance(s: &mut CryptState, work: &mut u32) -> bool {
                     return false;
                 }
                 *work += 1;
-                let mut c = Cpl::bare(0, E_IO);
+                let mut c = Cpl::bare(0, answer::IO_FAILED);
                 let sys = &*s.syscalls;
                 let rc = s.lower.reap_one(sys, &mut c);
                 if rc == 0 {
@@ -1128,7 +1128,7 @@ unsafe fn io_advance(s: &mut CryptState, work: &mut u32) -> bool {
                 }
                 let decoded = if rc == 1 { Some(c) } else { None };
                 let Some(c) = decoded else {
-                    s.io.status = if rc < 0 { rc } else { E_IO };
+                    s.io.status = if rc < 0 { rc } else { answer::IO_FAILED };
                     s.io.state = IO_DONE;
                     continue;
                 };
@@ -1136,7 +1136,7 @@ unsafe fn io_advance(s: &mut CryptState, work: &mut u32) -> bool {
                     continue;
                 }
                 io_complete(s, c.status, &c);
-                if s.io.state == IO_ISSUE && c.status == E_AGAIN {
+                if s.io.state == IO_ISSUE && c.status == answer::RETRY {
                     return false;
                 }
             }
@@ -1294,7 +1294,7 @@ unsafe fn pump(s: &mut CryptState) {
             Act::Call(child) => {
                 s.frames[top] = f;
                 if !push_frame(s, child) {
-                    s.frames[top].rc = E_IO;
+                    s.frames[top].rc = answer::IO_FAILED;
                 }
             }
             Act::Done(rc) => {
@@ -1423,7 +1423,7 @@ unsafe fn run_frame(s: &mut CryptState, f: &mut Frame) -> Act {
         K_ROT_RETIRE => run_rot_retire(s, f),
         K_ERASE => run_erase(s, f),
         K_REQUEST => run_request(s, f),
-        _ => Act::Done(E_INVAL),
+        _ => Act::Done(answer::INVALID),
     }
 }
 
@@ -1493,7 +1493,7 @@ unsafe fn run_commit_sb(s: &mut CryptState, f: &mut Frame) -> Act {
             let mut body = [0u8; SB_MAC_OFF];
             sb.encode_body(&mut body);
             let Some(mac) = superblock_mac(s, &sb.volume_id, &body) else {
-                return Act::Done(E_IO);
+                return Act::Done(answer::IO_FAILED);
             };
             let lbs = s.lower.block_size() as usize;
             s.header[..lbs].fill(0);
@@ -1531,7 +1531,7 @@ unsafe fn run_commit_sb(s: &mut CryptState, f: &mut Frame) -> Act {
 unsafe fn run_take_seq(s: &mut CryptState, f: &mut Frame) -> Act {
     if f.pc == 0 && s.next_seq >= s.sb.reserved_seq {
         let Some(next) = s.sb.reserved_seq.checked_add(NONCE_STRIDE) else {
-            return Act::Done(E_IO);
+            return Act::Done(answer::IO_FAILED);
         };
         // `b` keeps the durable bound: a commit that fails leaves memory
         // naming it again, so no later call issues from a range that is not
@@ -1588,7 +1588,7 @@ unsafe fn run_read_unit(s: &mut CryptState, f: &mut Frame) -> Act {
             let mut tag = meta.tag;
             let Some(key) = key_for_epoch(s, meta.epoch) else {
                 s.plain[..unit].fill(0);
-                return Act::Done(E_IO);
+                return Act::Done(answer::IO_FAILED);
             };
             let sealed = SealedUnit {
                 nonce: &meta.nonce,
@@ -1987,7 +1987,7 @@ unsafe fn run_format(s: &mut CryptState, f: &mut Frame) -> Act {
             let journal = s.journal_param;
             let units = Layout::data_units_for(unit, lbs, journal, s.lower.block_count());
             if units == 0 {
-                return Act::Done(E_INVAL);
+                return Act::Done(answer::INVALID);
             }
             let mut sb = Superblock {
                 generation: 0,
@@ -2002,7 +2002,7 @@ unsafe fn run_format(s: &mut CryptState, f: &mut Frame) -> Act {
             };
             let mut rnd = [0u8; 20];
             if dev_csprng_fill(s.sys(), rnd.as_mut_ptr(), rnd.len()) != 0 {
-                return Act::Done(E_IO);
+                return Act::Done(answer::IO_FAILED);
             }
             if s.attach == 1 {
                 // The grant names the volume and its epoch; the container is
@@ -2104,7 +2104,7 @@ unsafe fn sb_read_or_skip(s: &mut CryptState, f: &mut Frame, slot: u8, next: u8)
     match sb_read(s, slot) {
         Some(act) => Some(act),
         None => {
-            f.rc = E_IO;
+            f.rc = answer::IO_FAILED;
             None
         }
     }
@@ -2128,7 +2128,7 @@ fn keep_a(s: &mut CryptState, a: Option<Superblock>) {
 /// Mount: find the master, verify the newest superblock (or format), open
 /// the data keys, reserve a fresh nonce range in one committed generation,
 /// then replay the journal. Only the wait for the lower source to attach and
-/// the waits for attachment share sets answer `EAGAIN` and start again; all
+/// the waits for attachment share sets answer `RETRY` and start again; all
 /// come before anything is written. Everything after resumes where it waited.
 ///
 /// An attached volume under a rotation needs two share sets: one for the epoch
@@ -2162,7 +2162,7 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
                     || s.journal_param as usize / 2 > MAX_JOURNAL_RECORDS
                     || s.lower.flags() & blk::describe::F_WRITE == 0
                 {
-                    return Act::Done(E_INVAL);
+                    return Act::Done(answer::INVALID);
                 }
                 f.pc = if s.attach == 1 && attach_wanting(s) {
                     ATTACH
@@ -2214,7 +2214,7 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
                     return Act::Done(rc);
                 }
                 if s.share_set[..4] != SHARE_SET_MAGIC || s.share_set[4] != 2 {
-                    return Act::Done(attach_finish(s, E_INVAL));
+                    return Act::Done(attach_finish(s, answer::INVALID));
                 }
                 if s.probe_blank != 0 && s.master < 0 {
                     let rc = attach_combine(s, None);
@@ -2235,7 +2235,7 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
                     return Act::Done(rc);
                 }
                 if attach_wanting(s) {
-                    return Act::Done(E_AGAIN);
+                    return Act::Done(answer::RETRY);
                 }
                 f.pc = VERIFY;
             }
@@ -2292,7 +2292,7 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
                 match chosen {
                     Some((sb, slot)) => {
                         if sb.lower_block != s.lower.block_size() || sb.unit_size != s.unit_param {
-                            return Act::Done(E_INVAL);
+                            return Act::Done(answer::INVALID);
                         }
                         s.sb = sb;
                         s.sb_slot = slot;
@@ -2303,7 +2303,7 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
                             sb.data_units,
                         );
                         if s.layout.total_blocks > s.lower.block_count() {
-                            return Act::Done(E_INVAL);
+                            return Act::Done(answer::INVALID);
                         }
                         f.pc = KEYS;
                     }
@@ -2314,7 +2314,7 @@ unsafe fn run_mount(s: &mut CryptState, f: &mut Frame) -> Act {
                         f.pc = 33;
                         return Act::Call(Frame::new(K_FORMAT, 0, 0));
                     }
-                    None => return Act::Done(-19), // ENODEV: no container here
+                    None => return Act::Done(abi::answer::NO_DEVICE), // no container here
                 }
             }
             33 => {
@@ -2390,17 +2390,17 @@ unsafe fn attach_recipient(s: &mut CryptState) -> i32 {
         rec[4..].copy_from_slice(&public);
         let n = (s.sys().channel_write)(s.recipient_out, rec.as_ptr(), RECIPIENT_LEN);
         if n != RECIPIENT_LEN as i32 {
-            return E_IO;
+            return answer::IO_FAILED;
         }
     }
     0
 }
 
-/// Announce the recipient and collect the attachment share set: `E_AGAIN`
+/// Announce the recipient and collect the attachment share set: `RETRY`
 /// until the whole share set has arrived.
 unsafe fn attach_gather(s: &mut CryptState) -> i32 {
     if s.ctrl_chan < 0 {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.recipient < 0 {
         let rc = attach_recipient(s);
@@ -2413,7 +2413,7 @@ unsafe fn attach_gather(s: &mut CryptState) -> i32 {
         let p = s.share_set.as_mut_ptr().add(have);
         let n = (s.sys().channel_read)(s.ctrl_chan, p, SHARE_SET_LEN - have);
         if n <= 0 {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         s.share_set_len += n as u32;
     }
@@ -2463,20 +2463,20 @@ fn attach_wanting(s: &CryptState) -> bool {
 }
 
 /// Reconstruct the master the share set holds, bound to `resource` and
-/// `epoch`, into a new handle (or a negative errno): the share set's two
+/// `epoch`, into a new handle (or a negative answer): the share set's two
 /// envelopes, one `SHARE_COMBINE` each, both opened by the recipient key.
 /// The recipient key and the share set are spent whatever the outcome.
 unsafe fn share_combine(s: &mut CryptState, resource: &[u8; 16], epoch: u32) -> i32 {
     use kv::share as sh;
     let arg = sh::combine::encode(kv::suite::KDF_KEY, kv::usage::DERIVE, resource, epoch);
     let mut h = if s.recipient >= 0 {
-        abi::errno::EINPROGRESS
+        abi::answer::IN_PROGRESS
     } else {
-        E_INVAL
+        answer::INVALID
     };
     let mut env = [0u8; sh::P256_LEN];
     let mut i = 0;
-    while i < 2 && h == abi::errno::EINPROGRESS {
+    while i < 2 && h == abi::answer::IN_PROGRESS {
         let at = 8 + i * sh::P256_LEN;
         env.copy_from_slice(&s.share_set[at..at + sh::P256_LEN]);
         let mut a = arg;
@@ -2491,8 +2491,8 @@ unsafe fn share_combine(s: &mut CryptState, resource: &[u8; 16], epoch: u32) -> 
         i += 1;
     }
     env.fill(0);
-    if h == abi::errno::EINPROGRESS {
-        h = E_INVAL;
+    if h == abi::answer::IN_PROGRESS {
+        h = answer::INVALID;
     }
     attach_finish(s, h)
 }
@@ -2502,7 +2502,7 @@ unsafe fn share_combine(s: &mut CryptState, resource: &[u8; 16], epoch: u32) -> 
 unsafe fn attach_combine(s: &mut CryptState, newest: Option<Superblock>) -> i32 {
     use kv::share as sh;
     if newest.is_some() || s.format != 1 {
-        return attach_finish(s, -19); // ENODEV: no container, and none to make
+        return attach_finish(s, abi::answer::NO_DEVICE); // no container, and none to make
     }
     let env_a = 8;
     s.attach_resource
@@ -2519,7 +2519,7 @@ unsafe fn attach_combine(s: &mut CryptState, newest: Option<Superblock>) -> i32 
 
 /// Take a mount's share set for the epoch it names: the superblock's own epoch
 /// (the master that verifies it) or the other epoch a rotation holds. A
-/// share set for any other epoch, or one already held, is refused `EAGAIN`:
+/// share set for any other epoch, or one already held, is refused `RETRY`:
 /// its recipient is destroyed, and the next attempt announces a fresh one.
 unsafe fn attach_take(s: &mut CryptState) -> i32 {
     let epoch = share_set_epoch(s);
@@ -2541,7 +2541,7 @@ unsafe fn attach_take(s: &mut CryptState) -> i32 {
         s.other_epoch = epoch;
         return 0;
     }
-    attach_finish(s, E_AGAIN)
+    attach_finish(s, answer::RETRY)
 }
 
 // ── Data-key rotation ───────────────────────────────────────────────────
@@ -2561,12 +2561,12 @@ fn data_suite(s: &CryptState) -> u16 {
 ///
 /// Attached, the other master is the one reconstructed from its own share set
 /// while mounting. When the verified superblock needs another epoch than
-/// the one gathered — or one when none was — the mount answers `EAGAIN` and
+/// the one gathered — or one when none was — the mount answers `RETRY` and
 /// goes back to wait for that epoch's share set.
 unsafe fn open_rotation_keys(s: &mut CryptState) -> i32 {
     if s.attach == 1 {
         if s.sb.rotation > ROT_RETIRING {
-            return E_INVAL;
+            return answer::INVALID;
         }
         s.attach_resource = s.sb.volume_id;
         let want = other_epoch_of(&s.sb);
@@ -2582,7 +2582,7 @@ unsafe fn open_rotation_keys(s: &mut CryptState) -> i32 {
             return 0;
         }
         if s.other_master < 0 {
-            return E_AGAIN;
+            return answer::RETRY;
         }
         if s.sb.rotation == ROT_PREPARED {
             return 0;
@@ -2633,7 +2633,7 @@ unsafe fn open_rotation_keys(s: &mut CryptState) -> i32 {
             s.other_data_key = k;
             0
         }
-        _ => E_INVAL,
+        _ => answer::INVALID,
     }
 }
 
@@ -2655,7 +2655,7 @@ unsafe fn run_rot_prepare(s: &mut CryptState, f: &mut Frame) -> Act {
             return Act::Done(0);
         }
         let Some(next) = s.sb.epoch.checked_add(1) else {
-            return Act::Done(E_INVAL);
+            return Act::Done(answer::INVALID);
         };
         let h = vault_open_epoch(s, next, true);
         if h < 0 {
@@ -2679,7 +2679,7 @@ unsafe fn run_rot_prepare(s: &mut CryptState, f: &mut Frame) -> Act {
 unsafe fn rot_ask_share_set(s: &mut CryptState) -> i32 {
     let Some(next) = s.sb.epoch.checked_add(1) else {
         s.rot_want = 0;
-        return E_INVAL;
+        return answer::INVALID;
     };
     let rc = attach_recipient(s);
     if rc != 0 {
@@ -2711,14 +2711,15 @@ unsafe fn rot_prepare_attached(s: &mut CryptState, f: &mut Frame) -> Act {
         }
         if s.rot_want == 0 || s.sb.rotation != ROT_STEADY {
             // No rotation waits for a share set.
-            return Act::Done(attach_finish(s, E_INVAL));
+            return Act::Done(attach_finish(s, answer::INVALID));
         }
         let want = s.rot_want;
         let h = if s.share_set[4] == 2 && share_set_epoch(s) == want {
             let resource = s.sb.volume_id;
             share_combine(s, &resource, want)
         } else {
-            attach_finish(s, E_ACCES)
+            // A share set not for this volume, epoch or recipient.
+            attach_finish(s, abi::answer::DENIED)
         };
         if h < 0 {
             let rc = rot_ask_share_set(s);
@@ -2773,7 +2774,7 @@ unsafe fn run_rot_activate(s: &mut CryptState, f: &mut Frame) -> Act {
             let mut rnd = [0u8; 4];
             if dev_csprng_fill(s.sys(), rnd.as_mut_ptr(), rnd.len()) != 0 {
                 vault_destroy(s, dk);
-                return Act::Done(E_IO);
+                return Act::Done(answer::IO_FAILED);
             }
             let old = s.sb;
             s.sb.prev_epoch = s.sb.epoch;
@@ -2998,15 +2999,15 @@ unsafe fn run_erase(s: &mut CryptState, f: &mut Frame) -> Act {
                 for e in epochs {
                     if e != 0 {
                         let rc = vault_destroy_epoch(s, e);
-                        // ENOENT: an epoch the volume never had a master for.
-                        if rc != 0 && rc != -2 {
+                        // An epoch the volume never had a master for.
+                        if rc != 0 && rc != abi::answer::NOT_FOUND {
                             return Act::Done(rc);
                         }
                     }
                 }
             }
             s.phase = PHASE_FAILED;
-            s.open_err = -19;
+            s.open_err = abi::answer::NO_DEVICE;
             for p in s.pending.iter_mut() {
                 p.live = false;
             }
@@ -3026,7 +3027,7 @@ unsafe fn run_erase(s: &mut CryptState, f: &mut Frame) -> Act {
 
 /// Read a record from the control input, if one has arrived, and start its
 /// work: the kind of background frame to run, 0 when there was nothing to
-/// do, or a negative errno for a record that is not one. Its magic says how
+/// do, or a negative answer for a record that is not one. Its magic says how
 /// long it is: a share set (`"FXSB"`, attach mode) is `BUNDLE_LEN` bytes,
 /// every control record `ROTATE_LEN`.
 unsafe fn poll_control(s: &mut CryptState) -> i32 {
@@ -3064,7 +3065,7 @@ unsafe fn poll_control(s: &mut CryptState) -> i32 {
         return i32::from(K_ERASE);
     }
     if magic != ROTATE_MAGIC {
-        return E_INVAL;
+        return answer::INVALID;
     }
     i32::from(K_ROT_PREPARE)
 }
@@ -3182,7 +3183,7 @@ unsafe fn run_request(s: &mut CryptState, f: &mut Frame) -> Act {
                     let err = if s.phase == PHASE_FAILED {
                         s.open_err
                     } else {
-                        E_AGAIN
+                        answer::RETRY
                     };
                     return finish(s, f, err, false);
                 }
@@ -3205,7 +3206,7 @@ unsafe fn run_request(s: &mut CryptState, f: &mut Frame) -> Act {
                         f.a = 0;
                         f.pc = 2;
                     }
-                    _ => return finish(s, f, E_INVAL, false),
+                    _ => return finish(s, f, answer::INVALID, false),
                 }
             }
             2 => {
@@ -3293,12 +3294,12 @@ unsafe fn admitted(s: &mut CryptState, body: &[u8]) -> Result<Req, i32> {
         return Err(if s.phase == PHASE_FAILED {
             s.open_err
         } else {
-            E_AGAIN
+            answer::RETRY
         });
     };
     match Req::decode(body) {
         Some(r) if caps.admits(&r) => Ok(r),
-        _ => Err(E_INVAL),
+        _ => Err(answer::INVALID),
     }
 }
 
@@ -3328,20 +3329,20 @@ pub unsafe extern "C" fn module_provider_dispatch(
 ) -> i32 {
     use abi::registry::storage_block as SB;
     if state.is_null() || arg.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut CryptState);
     let arg = core::slice::from_raw_parts_mut(arg, arg_len);
     match op {
         SB::DESCRIBE => match caps_of(s) {
             Some(c) if c.encode(arg) => 0,
-            Some(_) => E_INVAL,
+            Some(_) => answer::INVALID,
             None if s.phase == PHASE_FAILED => s.open_err,
-            None => E_AGAIN,
+            None => answer::RETRY,
         },
         SB::EXEC => {
             if arg.len() < blk::exec::ARG_LEN {
-                return E_INVAL;
+                return answer::INVALID;
             }
             let r = match admitted(s, arg) {
                 Ok(r) => r,
@@ -3353,14 +3354,14 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 0
             };
             if data_len != want || (want != 0 && data.is_null()) {
-                return E_INVAL;
+                return answer::INVALID;
             }
             if s.exec_state != EXEC_FREE && s.exec.req != r {
                 // Another request holds the slot. Its caller has moved on;
                 // it is dropped unless it owns a lower request in flight.
                 let running = s.exec_state == EXEC_RUNNING && s.parked == 0;
                 if running {
-                    return E_AGAIN;
+                    return answer::RETRY;
                 }
                 abandon_exec(s);
             }
@@ -3374,7 +3375,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
             s.exec_live = 0;
             s.exec_buf = 0;
             if s.exec_state != EXEC_DONE {
-                return E_AGAIN;
+                return answer::RETRY;
             }
             let c = s.exec_cpl;
             s.exec_state = EXEC_FREE;
@@ -3392,10 +3393,10 @@ pub unsafe extern "C" fn module_provider_dispatch(
                 abandon_exec(s);
             }
             if queued(s) >= QUEUE_DEPTH {
-                return E_AGAIN;
+                return answer::RETRY;
             }
             let Some(i) = s.reqs.iter().position(|q| q.used == 0) else {
-                return E_AGAIN;
+                return answer::RETRY;
             };
             let buf = if r.has_buffer() {
                 match blk_borrow(&*s.syscalls, handle, &r) {
@@ -3429,10 +3430,10 @@ pub unsafe extern "C" fn module_provider_dispatch(
             if c.encode(arg) {
                 1
             } else {
-                E_INVAL
+                answer::INVALID
             }
         }
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -3582,10 +3583,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<CryptState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         core::ptr::write_bytes(state, 0, core::mem::size_of::<CryptState>());
         let s = &mut *(state as *mut CryptState);
@@ -3611,7 +3612,7 @@ pub unsafe extern "C" fn module_new(
         s.recipient_out = if s.attach == 1 {
             dev_channel_port(&*s.syscalls, 1, 1)
         } else {
-            -1
+            NO_CHANNEL
         };
         // The `status` output, third of the outputs; optional.
         s.status_out = dev_channel_port(&*s.syscalls, 1, 2);
@@ -3624,7 +3625,7 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut CryptState);
         let rc = run_step(s);
@@ -3671,7 +3672,7 @@ unsafe fn run_step(s: &mut CryptState) -> StepReturn {
                 StepReturn::Ready
             }
             // Nothing read or written yet: the next step starts again.
-            E_AGAIN => StepReturn::Continue,
+            answer::RETRY => StepReturn::Continue,
             rc => {
                 s.phase = PHASE_FAILED;
                 s.open_err = rc;

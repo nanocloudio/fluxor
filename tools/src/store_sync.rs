@@ -457,7 +457,7 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
 ///
 /// Every layer is read through `read_blob`, which hashes it against its
 /// layer digest, and is then held to `workload.json`: the graph and the
-/// resource profile must be the bytes its linux implementation pins, and
+/// resource profile must be the bytes its process host implementation pins, and
 /// each module the bytes its module reference pins. A run launches from
 /// exactly these files, so a package is never paired with modules other than
 /// the ones it was published with. Skipped when the stamp names this
@@ -503,10 +503,10 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
     let imp = workload
         .implementations
         .iter()
-        .find(|i| i.target.family == "linux")
+        .find(|i| crate::target::is_process_family(&i.target.family))
         .ok_or_else(|| {
             Error::Config(format!(
-                "workload package '{}' has no linux implementation to materialise",
+                "workload package '{}' has no process host implementation to materialise",
                 e.name
             ))
         })?;
@@ -1446,7 +1446,7 @@ mod tests {
 
     /// Serialise every FLUXOR_STORE / FLUXOR_WORKSPACE-touching test
     /// (env vars are process-global; cargo runs tests threaded).
-    fn env_lock() -> crate::project::tests::EnvLockGuard {
+    fn env_lock() -> crate::project::test_env::EnvLockGuard {
         crate::oci_store::test_env_lock()
     }
 
@@ -1499,6 +1499,7 @@ mod tests {
         let fmod = b"router-fmod".to_vec();
         let resources = br#"{"modules":1,"edges":0,"stateBytes":1024,"bufferBytes":0}"#.to_vec();
         let graph = b"modules: []\n".to_vec();
+        let host_family = crate::test_host::family();
         let workload = format!(
             r#"{{
   "schemaVersion": 1,
@@ -1510,7 +1511,7 @@ mod tests {
     "update": {{ "drainTimeoutMs": 1000, "statePolicy": "discard" }}
   }},
   "implementations": [ {{
-    "target": {{ "family": "linux", "architecture": "aarch64", "fluxorAbi": 1 }},
+    "target": {{ "family": "{host_family}", "architecture": "aarch64", "fluxorAbi": 1 }},
     "graph": {{ "digest": "{graph_d}" }},
     "modules": [ {{ "name": "router", "digest": "{fmod_d}" }} ],
     "resources": {{ "digest": "{res_d}" }},
@@ -1597,7 +1598,7 @@ mod tests {
     /// path join: a package's module name is publisher-authored.
     #[test]
     fn path_components_refuse_separators_and_dots() {
-        for ok in ["tls", "bcm2712", "aarch64-unknown-linux-gnu", "a.b"] {
+        for ok in ["tls", "bcm2712", &crate::test_host::sub("$TRIPLE"), "a.b"] {
             assert!(path_component("name", ok).is_ok(), "{ok}");
         }
         for bad in ["", ".", "..", "../x", "a/b", "a\\b", "x\0y"] {
@@ -2008,13 +2009,13 @@ mod tests {
             "crates/fluxor-abi",
             "crates/fluxor-sdk",
             "crates/fluxor-rt",
-            "contracts/src",
+            "crates/fluxor-contracts/src",
         ] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
             std::fs::write(root.join(dir).join("lib.rs"), "pub fn f() {}\n").unwrap();
         }
         std::fs::write(
-            root.join("contracts/Cargo.toml"),
+            root.join("crates/fluxor-contracts/Cargo.toml"),
             "[package]\nname = \"fluxor-contracts\"\n",
         )
         .unwrap();
@@ -2025,7 +2026,7 @@ mod tests {
             let rel = "targets/silicon/rp2040.toml";
             std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
             std::fs::copy(repo.join(rel), root.join(rel)).unwrap();
-            let native = "modules/platform/linux/linux_net/manifest.toml";
+            let native = &crate::test_host::sub("modules/platform/$HOST/$NET/manifest.toml");
             std::fs::create_dir_all(root.join(native).parent().unwrap()).unwrap();
             std::fs::copy(repo.join(native), root.join(native)).unwrap();
         }
@@ -2069,7 +2070,9 @@ mod tests {
             .is_file());
         assert!(consumer
             .join(crate::project::SYNCED_CATALOG)
-            .join("modules/platform/linux/linux_net/manifest.toml")
+            .join(crate::test_host::sub(
+                "modules/platform/$HOST/$NET/manifest.toml"
+            ))
             .is_file());
     }
 

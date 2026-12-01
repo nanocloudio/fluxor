@@ -10,13 +10,6 @@
 //! - RX: NIC writes descriptors at head, driver reads at tail
 //! - TX: Driver writes descriptors at head, NIC reads at tail
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
-use crate::arch::atomic::Ordering;
-
 // ============================================================================
 // Constants
 // ============================================================================
@@ -124,18 +117,6 @@ pub struct NicRing {
     tx_desc_offset: usize,
     /// Offset into DMA arena for buffer pool.
     buf_pool_offset: usize,
-
-    /// RX ring head (written by NIC/driver).
-    rx_head: u32,
-    /// RX ring tail (read position).
-    rx_tail: u32,
-    /// TX ring head (written by driver).
-    tx_head: u32,
-    /// TX ring tail (completed by NIC).
-    tx_tail: u32,
-
-    /// Total bytes allocated from DMA arena.
-    total_alloc: usize,
 }
 
 impl NicRing {
@@ -149,11 +130,6 @@ impl NicRing {
             rx_desc_offset: 0,
             tx_desc_offset: 0,
             buf_pool_offset: 0,
-            rx_head: 0,
-            rx_tail: 0,
-            tx_head: 0,
-            tx_tail: 0,
-            total_alloc: 0,
         }
     }
 }
@@ -214,12 +190,9 @@ pub fn dma_arena_base() -> usize {
 // PCIe1 (external / NVMe HAT+) DMA arena
 // ----------------------------------------------------------------------------
 //
-// The BCM2712 PCIe1 inbound ATU — whether programmed by Linux or left at
-// VPU defaults — only covers PCI bus addresses `0..0xFFFFFFFF` (see
-// `nvme_trace/baseline/README.md`: Linux's userspace nvme_trace fails
-// with pagemap addresses above 4 GB, which is why baseline capture cuts
-// off mid-Identify). Any DMA target has to be reachable in that 4 GB
-// window with an identity PCI↔AXI mapping.
+// The BCM2712 PCIe1 inbound ATU covers PCI bus addresses `0..0xFFFFFFFF`
+// only, so every DMA target lies in that 4 GB window under an identity
+// PCI↔AXI mapping.
 //
 // This arena therefore lives in low DRAM as a BSS-backed static, the same
 // way `DMA_ARENA` above does. `init_page_tables` flips the enclosing 2 MB
@@ -340,7 +313,7 @@ pub fn dma_alloc_contig(size: usize, align: usize) -> usize {
 
 /// Create a NIC ring with the specified parameters.
 ///
-/// Returns ring handle (0..MAX_NIC_RINGS-1) on success, or negative errno.
+/// Returns ring handle (0..MAX_NIC_RINGS-1) on success, or negative answer.
 pub fn ring_create(rx_desc_count: u16, tx_desc_count: u16, buf_size: u16, buf_count: u16) -> i32 {
     // SAFETY: ring registry mutation runs on the scheduler thread during
     // NIC setup; bound checks below before any indexing.
@@ -351,14 +324,14 @@ pub fn ring_create(rx_desc_count: u16, tx_desc_count: u16, buf_size: u16, buf_co
             || buf_count as usize > MAX_BUFS
             || buf_size == 0
         {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
 
         // Find free slot
         let nic_rings_p = &raw const NIC_RINGS;
         let slot = match (*nic_rings_p).iter().position(|r| !r.active) {
             Some(s) => s,
-            None => return crate::kernel::sys::errno::ENOMEM,
+            None => return crate::kernel::sys::answer::NO_MEMORY,
         };
 
         // Calculate sizes
@@ -371,15 +344,15 @@ pub fn ring_create(rx_desc_count: u16, tx_desc_count: u16, buf_size: u16, buf_co
         // Allocate from DMA arena
         let rx_off = dma_alloc(rx_desc_bytes);
         if rx_off == usize::MAX {
-            return crate::kernel::sys::errno::ENOMEM;
+            return crate::kernel::sys::answer::NO_MEMORY;
         }
         let tx_off = dma_alloc(tx_desc_bytes);
         if tx_off == usize::MAX {
-            return crate::kernel::sys::errno::ENOMEM;
+            return crate::kernel::sys::answer::NO_MEMORY;
         }
         let buf_off = dma_alloc(buf_pool_bytes);
         if buf_off == usize::MAX {
-            return crate::kernel::sys::errno::ENOMEM;
+            return crate::kernel::sys::answer::NO_MEMORY;
         }
 
         // Zero the allocated regions
@@ -417,11 +390,6 @@ pub fn ring_create(rx_desc_count: u16, tx_desc_count: u16, buf_size: u16, buf_co
             rx_desc_offset: rx_off,
             tx_desc_offset: tx_off,
             buf_pool_offset: buf_off,
-            rx_head: 0,
-            rx_tail: 0,
-            tx_head: 0,
-            tx_tail: 0,
-            total_alloc: total,
         };
 
         crate::info!(
@@ -435,14 +403,14 @@ pub fn ring_create(rx_desc_count: u16, tx_desc_count: u16, buf_size: u16, buf_co
 /// slot, what `NIC_RING_CREATE` answered.
 pub fn ring_destroy(ring_handle: i32) -> i32 {
     if ring_handle < 0 || ring_handle as usize >= MAX_NIC_RINGS {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     // SAFETY: NIC_RINGS is scheduler-thread-owned ring registry;
     // `ring_handle` bounds-checked above.
     unsafe {
         let ring = &mut NIC_RINGS[ring_handle as usize];
         if !ring.active {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         ring.active = false;
         // Note: DMA arena is bump-allocated; we don't reclaim space.
@@ -459,10 +427,10 @@ pub fn ring_destroy(ring_handle: i32) -> i32 {
 pub fn ring_info(ring_handle: i32, out: &mut [u8]) -> i32 {
     use crate::abi::platform::bcm2712::nic_ring::info;
     if ring_handle < 0 || ring_handle as usize >= MAX_NIC_RINGS {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let Some(out) = out.get_mut(..info::LEN) else {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     };
 
     {
@@ -470,14 +438,14 @@ pub fn ring_info(ring_handle: i32, out: &mut [u8]) -> i32 {
         // bounds-checked above.
         let ring = unsafe { &(*core::ptr::addr_of!(NIC_RINGS))[ring_handle as usize] };
         if !ring.active {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         let desc = core::mem::size_of::<NicRingDescriptor>() as u16;
         let (offset, count, size) = match out[0] {
             info::RX_DESC => (ring.rx_desc_offset, ring.rx_desc_count, desc),
             info::TX_DESC => (ring.tx_desc_offset, ring.tx_desc_count, desc),
             info::BUFFERS => (ring.buf_pool_offset, ring.buf_count, ring.buf_size),
-            _ => return crate::kernel::sys::errno::EINVAL,
+            _ => return crate::kernel::sys::answer::INVALID,
         };
         let addr = dma_arena_ptr(offset) as u64;
         let len = u32::from(count) * u32::from(size);
@@ -490,199 +458,13 @@ pub fn ring_info(ring_handle: i32, out: &mut [u8]) -> i32 {
 }
 
 // ============================================================================
-// NicRing buffer acquire/release (for EdgeClass::NicRing)
-// ============================================================================
-
-/// Acquire an RX buffer: returns (buffer pointer, length) for the next
-/// completed RX descriptor. Returns (null, 0) if no packets available.
-pub fn nic_ring_acquire_rx(ring_handle: i32) -> (*mut u8, usize) {
-    if ring_handle < 0 || ring_handle as usize >= MAX_NIC_RINGS {
-        return (core::ptr::null_mut(), 0);
-    }
-    // SAFETY: NIC_RINGS is scheduler-thread-owned; ring_handle bounds-checked above.
-    // Descriptor pointer lives in the DMA arena mapped by ring_create; idx is
-    // taken modulo rx_desc_count so stays within the allocated descriptor range.
-    unsafe {
-        let ring = &mut NIC_RINGS[ring_handle as usize];
-        if !ring.active || ring.rx_desc_count == 0 {
-            return (core::ptr::null_mut(), 0);
-        }
-
-        let desc_size = core::mem::size_of::<NicRingDescriptor>();
-        let idx = (ring.rx_tail % ring.rx_desc_count as u32) as usize;
-        let desc = dma_arena_ptr(ring.rx_desc_offset + idx * desc_size) as *const NicRingDescriptor;
-
-        // Check if NIC has completed this descriptor
-        let status = core::ptr::read_volatile(&(*desc).status);
-        if status & DESC_OWNED_BY_NIC != 0 {
-            return (core::ptr::null_mut(), 0);
-        }
-
-        let len = core::ptr::read_volatile(&(*desc).length) as usize;
-        let buf_off = ring.buf_pool_offset + idx * ring.buf_size as usize;
-        let buf_ptr = dma_arena_ptr(buf_off);
-
-        // Cache maintenance: invalidate before CPU reads
-        #[cfg(target_arch = "aarch64")]
-        cache_invalidate(buf_ptr, len);
-
-        (buf_ptr, len)
-    }
-}
-
-/// Release an RX buffer back to NIC ownership.
-pub fn nic_ring_release_rx(ring_handle: i32) {
-    if ring_handle < 0 || ring_handle as usize >= MAX_NIC_RINGS {
-        return;
-    }
-    // SAFETY: NIC_RINGS is scheduler-thread-owned; ring_handle bounds-checked above.
-    // Descriptor pointer indexed modulo rx_desc_count stays within the DMA arena
-    // allocation made by ring_create.
-    unsafe {
-        let ring = &mut NIC_RINGS[ring_handle as usize];
-        if !ring.active || ring.rx_desc_count == 0 {
-            return;
-        }
-
-        let desc_size = core::mem::size_of::<NicRingDescriptor>();
-        let idx = (ring.rx_tail % ring.rx_desc_count as u32) as usize;
-        let desc = dma_arena_ptr(ring.rx_desc_offset + idx * desc_size) as *mut NicRingDescriptor;
-
-        // Reset descriptor
-        (*desc).length = ring.buf_size as u32;
-        let mut new_status = DESC_OWNED_BY_NIC;
-        if idx == (ring.rx_desc_count - 1) as usize {
-            new_status |= DESC_WRAP;
-        }
-        core::ptr::write_volatile(&mut (*desc).status, new_status);
-
-        ring.rx_tail = ring.rx_tail.wrapping_add(1);
-    }
-}
-
-/// Acquire an empty TX buffer. Returns (buffer pointer, max_len).
-pub fn nic_ring_acquire_tx(ring_handle: i32) -> (*mut u8, usize) {
-    if ring_handle < 0 || ring_handle as usize >= MAX_NIC_RINGS {
-        return (core::ptr::null_mut(), 0);
-    }
-    // SAFETY: NIC_RINGS is scheduler-thread-owned; ring_handle bounds-checked above.
-    // Buffer index is range-checked against buf_count below before pointer use.
-    unsafe {
-        let ring = &mut NIC_RINGS[ring_handle as usize];
-        if !ring.active || ring.tx_desc_count == 0 {
-            return (core::ptr::null_mut(), 0);
-        }
-
-        // Check if there's a free TX descriptor
-        let used = ring.tx_head.wrapping_sub(ring.tx_tail);
-        if used >= ring.tx_desc_count as u32 {
-            return (core::ptr::null_mut(), 0);
-        }
-
-        let idx = (ring.tx_head % ring.tx_desc_count as u32) as usize;
-        // TX buffers come from the second half of the buffer pool
-        let buf_idx = ring.rx_desc_count as usize + idx;
-        if buf_idx >= ring.buf_count as usize {
-            return (core::ptr::null_mut(), 0);
-        }
-        let buf_off = ring.buf_pool_offset + buf_idx * ring.buf_size as usize;
-        (dma_arena_ptr(buf_off), ring.buf_size as usize)
-    }
-}
-
-/// Submit a TX buffer to the NIC.
-pub fn nic_ring_submit_tx(ring_handle: i32, len: usize) {
-    if ring_handle < 0 || ring_handle as usize >= MAX_NIC_RINGS || len == 0 {
-        return;
-    }
-    // SAFETY: NIC_RINGS is scheduler-thread-owned; ring_handle bounds-checked above.
-    // Descriptor pointer indexed modulo tx_desc_count stays within the DMA arena
-    // allocation made by ring_create. The Release fence ensures the NIC sees the
-    // descriptor payload writes before observing DESC_OWNED_BY_NIC in status.
-    unsafe {
-        let ring = &mut NIC_RINGS[ring_handle as usize];
-        if !ring.active || ring.tx_desc_count == 0 {
-            return;
-        }
-
-        let desc_size = core::mem::size_of::<NicRingDescriptor>();
-        let idx = (ring.tx_head % ring.tx_desc_count as u32) as usize;
-        let desc = dma_arena_ptr(ring.tx_desc_offset + idx * desc_size) as *mut NicRingDescriptor;
-
-        let buf_idx = ring.rx_desc_count as usize + idx;
-        let buf_phys = dma_arena_phys(ring.buf_pool_offset + buf_idx * ring.buf_size as usize);
-
-        (*desc).set_phys_addr(buf_phys);
-        (*desc).length = len as u32;
-
-        // Cache maintenance: clean before NIC reads
-        let buf_ptr = dma_arena_ptr(ring.buf_pool_offset + buf_idx * ring.buf_size as usize);
-        #[cfg(target_arch = "aarch64")]
-        cache_clean(buf_ptr, len);
-
-        let mut new_status = DESC_OWNED_BY_NIC | DESC_SOP | DESC_EOP;
-        if idx == (ring.tx_desc_count - 1) as usize {
-            new_status |= DESC_WRAP;
-        }
-        // Write status last (memory barrier before NIC sees it)
-        crate::arch::atomic::fence(Ordering::Release);
-        core::ptr::write_volatile(&mut (*desc).status, new_status);
-
-        ring.tx_head = ring.tx_head.wrapping_add(1);
-    }
-}
-
-// ============================================================================
-// Cache maintenance
-// ============================================================================
-
-/// Clean data cache by virtual address range (write-back dirty lines).
-///
-/// # Safety
-/// Caller-supplied `[addr, addr+size)` must lie in the mapped DMA arena.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn cache_clean(addr: *mut u8, size: usize) {
-    let mut ptr = addr as usize & !63; // align to cache line
-    let end = (addr as usize + size + 63) & !63;
-    while ptr < end {
-        // SAFETY: DC CIVAC is cache maintenance over a virtual address;
-        // `ptr` walks cache-line-aligned positions in the caller's range.
-        unsafe { core::arch::asm!("dc civac, {}", in(reg) ptr, options(nostack)) };
-        ptr += 64;
-    }
-    // SAFETY: DSB is an unconditional system barrier; no operands.
-    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
-}
-
-/// Invalidate data cache by virtual address range.
-///
-/// # Safety
-/// Caller-supplied `[addr, addr+size)` must lie in the mapped DMA arena.
-/// Any unwritten dirty lines in the range are discarded.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn cache_invalidate(addr: *mut u8, size: usize) {
-    let mut ptr = addr as usize & !63;
-    let end = (addr as usize + size + 63) & !63;
-    while ptr < end {
-        // SAFETY: DC IVAC is cache maintenance over a virtual address;
-        // `ptr` walks cache-line-aligned positions in the caller's range.
-        unsafe { core::arch::asm!("dc ivac, {}", in(reg) ptr, options(nostack)) };
-        ptr += 64;
-    }
-    // SAFETY: DSB is an unconditional system barrier; no operands.
-    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
-}
-
-// ============================================================================
 // Syscall handlers
 // ============================================================================
 
 /// NIC_RING_CREATE: arg=[rx_desc_count:u16, tx_desc_count:u16, buf_size:u16, buf_count:u16] (8 bytes).
 pub fn syscall_ring_create(arg: &[u8]) -> i32 {
     if arg.len() < 8 {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let rx_desc = u16::from_le_bytes([arg[0], arg[1]]);
     let tx_desc = u16::from_le_bytes([arg[2], arg[3]]);
@@ -700,65 +482,4 @@ pub fn syscall_ring_destroy(handle: i32) -> i32 {
 /// record out.
 pub fn syscall_ring_info(handle: i32, arg: &mut [u8]) -> i32 {
     ring_info(handle, arg)
-}
-
-// ============================================================================
-// RSS (Receive-Side Scaling) — per-queue ring steering
-// ============================================================================
-
-/// Maximum number of RSS queues (one per core).
-pub const MAX_RSS_QUEUES: usize = 4;
-
-/// RSS queue-to-ring mapping.
-/// Each entry maps a queue index to a NIC ring handle.
-static mut RSS_QUEUE_MAP: [i32; MAX_RSS_QUEUES] = [-1; MAX_RSS_QUEUES];
-static mut RSS_QUEUE_COUNT: usize = 0;
-
-/// Register a NIC ring as an RSS queue.
-///
-/// Returns queue index (0..MAX_RSS_QUEUES-1) on success, or -1 if full.
-pub fn rss_register_queue(ring_handle: i32) -> i32 {
-    // SAFETY: RSS_QUEUE_MAP / RSS_QUEUE_COUNT are scheduler-thread-only
-    // and only mutated here (registration) at boot/configure time;
-    // `idx` is range-checked against MAX_RSS_QUEUES above.
-    unsafe {
-        if RSS_QUEUE_COUNT >= MAX_RSS_QUEUES {
-            return -1;
-        }
-        let idx = RSS_QUEUE_COUNT;
-        RSS_QUEUE_MAP[idx] = ring_handle;
-        RSS_QUEUE_COUNT += 1;
-        idx as i32
-    }
-}
-
-/// Steer a packet to a queue based on its RSS hash.
-///
-/// Uses the Toeplitz hash (or any u32 hash) to select a queue/ring.
-/// Returns the ring handle for the selected queue, or -1 if no queues registered.
-pub fn nic_ring_steer(hash: u32) -> i32 {
-    // SAFETY: RSS_QUEUE_MAP / RSS_QUEUE_COUNT are scheduler-thread-only;
-    // `idx` is reduced mod RSS_QUEUE_COUNT.
-    unsafe {
-        if RSS_QUEUE_COUNT == 0 {
-            return -1;
-        }
-        let idx = (hash as usize) % RSS_QUEUE_COUNT;
-        RSS_QUEUE_MAP[idx]
-    }
-}
-
-/// Simple RSS hash computation (XOR-fold of IP 5-tuple fields).
-///
-/// This is a simplified hash for initial implementation. A full Toeplitz
-/// hash would be programmed into the NIC hardware for RSS.
-pub fn rss_hash(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, proto: u8) -> u32 {
-    let mut h = src_ip ^ dst_ip;
-    h ^= ((src_port as u32) << 16) | dst_port as u32;
-    h ^= proto as u32;
-    // Mix
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x45d9f3b);
-    h ^= h >> 16;
-    h
 }

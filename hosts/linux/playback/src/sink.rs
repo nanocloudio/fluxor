@@ -319,7 +319,7 @@ pub fn format_record(args: &Args) -> [u8; surface_traits::EVENT_SIZE] {
         audio_channels: args.channels.min(255) as u8,
         audio_rate_hz: args.sample_rate,
         epoch: 1,
-        authority: surface_traits::AUTHORITY_LINUX,
+        authority: surface_traits::AUTHORITY_HOST,
         display_count: 0,
         dpr_eighths: surface_traits::DPR_UNREPORTED,
     })

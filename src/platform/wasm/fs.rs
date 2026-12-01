@@ -1,7 +1,7 @@
 //! WASM FS provider — browser `fetch()` behind FS_CONTRACT.
 //!
 //! The wasm-target equivalent of `fat32` over NVMe (bare metal) and
-//! `linux_fs_dispatch` (Linux host). Any module that already speaks
+//! the host filesystem (a process host). Any module that already speaks
 //! the FS contract — `media_loader` opening ROM/snapshot, `foundation/http`
 //! serving routes via HANDLER_FS_FILE — works on wasm without channel
 //! plumbing for asset ingest, because the kernel routes
@@ -13,10 +13,10 @@
 //! flight but no bytes are guaranteed yet. FS_READ translates the
 //! shim's four-state return into FS-contract semantics:
 //!
-//!   shim n  > 0  → return n               (bytes delivered)
-//!   shim n == 0  → return EAGAIN          (response pending; retry)
-//!   shim n == -1 → return 0               (response complete; EOF)
-//!   shim n  < -1 → return ERROR           (404, network error, …)
+//!   shim n  > 0      → return n           (bytes delivered)
+//!   shim n == RETRY → return RETRY      (response pending; retry)
+//!   shim n == 0      → return 0           (response complete; EOF)
+//!   shim other n < 0 → return FAILED       (no such handle, …)
 //!
 //! The `arg` byte slice is forwarded to the host shim verbatim and
 //! resolved as a URL relative to the page origin, so `/assets/foo.bin`
@@ -27,17 +27,17 @@
 //!
 //!   shim size >= 0 → OK; write the 32-byte `fs::Stat` record with
 //!                   `size` and every other field 0
-//!   shim size == -1 → ENOSYS  (headers in, no Content-Length —
+//!   shim size == UNKNOWN_OP → UNKNOWN_OP  (headers in, no Content-Length —
 //!                    chunked / identity-of-unknown-length; consumer
 //!                    can safely commit a streaming response)
-//!   shim size == -2 → ENODEV  (hard fetch failure)
-//!   shim size == -3 → EAGAIN  (headers not yet received; consumer
+//!   shim size == RETRY → RETRY  (headers not yet received; consumer
 //!                    should keep polling before committing)
+//!   any other size < 0 → NO_DEVICE  (hard fetch failure, IO_FAILED)
 //!
 //! mtime = 0 because `fetch()` doesn't reliably surface modification
 //! time.
 //!
-//! FS_SEEK and FS_FSYNC return ENOSYS — the streaming fetch model has no
+//! FS_SEEK and FS_FSYNC return UNKNOWN_OP — the streaming fetch model has no
 //! equivalent.
 //!
 //! FS_WRITE is served, and not by fetch: writes stage against the handle
@@ -54,7 +54,7 @@
 
 use crate::abi::contracts::storage::fs as dev_fs;
 use crate::abi::fence as dev_fence;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 pub(super) const MAX_OPEN_FILES: usize = 16;
 
@@ -74,26 +74,26 @@ static mut FETCH_FILES: [FetchSlot; MAX_OPEN_FILES] = [const {
 extern "C" {
     /// Issue an HTTP GET to `url_ptr[..url_len]` (UTF-8 path or absolute
     /// URL, resolved against the page origin by the host shim). Returns
-    /// a non-negative handle for `host_fetch_recv`, or negative errno.
-    /// The shim opens the request asynchronously; recvs return 0 until
-    /// the first chunk arrives.
+    /// a non-negative handle for `host_fetch_recv`, or negative answer.
+    /// The shim opens the request asynchronously; recvs answer `RETRY`
+    /// until the first chunk arrives.
     fn host_fetch_open(url_ptr: *const u8, url_len: usize) -> i32;
 
     /// Drain bytes from the response body into `buf`. Return shape:
-    ///   `> 0`  bytes written
-    ///   `= 0`  no chunk yet, more may come
-    ///   `= -1` EOF (response complete)
-    ///   `< -1` error
+    ///   `> 0`     bytes written
+    ///   `RETRY`  no chunk yet, more may come
+    ///   `= 0`     EOF (response complete)
+    ///   other `< 0` error (`BAD_HANDLE`: not a fetch handle)
     fn host_fetch_recv(handle: i32, buf: *mut u8, len: usize) -> i32;
 
     /// Cancel any in-flight body reader and release the host-side
     /// handle. Idempotent — closing an already-closed or unknown
-    /// handle returns 0. Returns negative errno only on a hard host
+    /// handle returns 0. Returns negative answer only on a hard host
     /// failure (no expected callers act on the value).
     fn host_fetch_close(handle: i32) -> i32;
 
     /// Append `len` bytes at `buf` to the handle's staged content.
-    /// Returns bytes taken, or a negative errno. The bytes are joined
+    /// Returns bytes taken, or a negative answer. The bytes are joined
     /// and published as one file when the handle is closed, so a reader
     /// never observes a partially-written file — and so a sequence of
     /// writes is one file rather than a race between them.
@@ -104,11 +104,11 @@ extern "C" {
     /// length" from "headers haven't arrived yet" lets length-aware
     /// consumers wait for an outcome before committing a response:
     ///   `>= 0`  Content-Length received in bytes
-    ///   `= -1`  headers received, no Content-Length (chunked,
+    ///   `UNKNOWN_OP` headers received, no Content-Length (chunked,
     ///          identity-of-unknown-length); fetch is committed-OK
-    ///   `= -2`  hard failure (rejected fetch, non-OK status, or
+    ///   `IO_FAILED`   hard failure (rejected fetch, non-OK status, or
     ///          exception before body)
-    ///   `= -3`  headers not yet received; outcome unknown
+    ///   `RETRY` headers not yet received; outcome unknown
     /// Idempotent: reads cached state, does not drive the fetch.
     fn host_fetch_size(handle: i32) -> i32;
 }
@@ -138,31 +138,31 @@ fn wasm_fs_dispatch(
 /// # Safety
 /// Scheduler thread only (FETCH_FILES).
 unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: &mut [u8]) -> i32 {
-    // `fs_open` answers the FETCH_FILES slot's index, and every per-FD op
+    // `fs_open` answers the FETCH_FILES slot's index, and every per-file op
     // (QUERY/READ/STAT/CLOSE) below is handed it back.
     // The wasm fetch model has no fsync path and no replication, so
-    // every successful op is `Fence::Volatile`. Contract errno rule
-    // (see `fence.rs::QUERY_OP`): `EINVAL` for malformed buffer,
-    // `ENOSYS` for handles this provider does not own — closed,
-    // stale, or out-of-range slots fall in the ENOSYS bucket.
+    // every successful op is `Fence::Volatile`. Contract answer rule
+    // (see `fence.rs::QUERY_OP`): `INVALID` for malformed buffer,
+    // `UNKNOWN_OP` for handles this provider does not own — closed,
+    // stale, or out-of-range slots fall in the UNKNOWN_OP bucket.
     if opcode == dev_fence::QUERY_OP {
         if arg.len() < dev_fence::WIRE_MAX_LEN {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         let slot_idx = handle as usize;
         let files = &*core::ptr::addr_of!(FETCH_FILES);
         if slot_idx >= MAX_OPEN_FILES || !files[slot_idx].in_use {
-            return errno::ENOSYS;
+            return answer::UNKNOWN_OP;
         }
         return match dev_fence::Fence::Volatile.encode(arg) {
             Some(n) => n as i32,
-            None => errno::EINVAL,
+            None => answer::INVALID,
         };
     }
     // FS capability bitmap (crates/fluxor-abi/src/contracts/storage/fs.rs::CAPS).
     // Reports handle-acquisition / write-layer capability only;
-    // per-FD ops (READ, STAT, CLOSE) are always supported on any
-    // FD this provider hands back and aren't represented in the
+    // per-file ops (READ, STAT, CLOSE) are always supported on any
+    // file this provider hands back and aren't represented in the
     // bitmap. The wasm backend offers OPEN against asset URLs and
     // WRITE against the persistent layer. OPENDIR is not advertised
     // (browsers expose no generic list-files primitive for arbitrary
@@ -184,22 +184,22 @@ unsafe fn fs_dispatch_on_thread(handle: i32, opcode: u32, arg: &mut [u8], data: 
         dev_fs::CLOSE => fs_close(handle),
         dev_fs::STAT => fs_stat(handle, arg),
         dev_fs::WRITE => fs_write(handle, data),
-        _ => errno::ENOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
 unsafe fn fs_open(path: &[u8]) -> i32 {
     if path.is_empty() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let files = &mut *core::ptr::addr_of_mut!(FETCH_FILES);
     let slot_idx = match files.iter().position(|s| !s.in_use) {
         Some(i) => i,
-        None => return errno::ENOMEM,
+        None => return answer::NO_MEMORY,
     };
     let host_handle = host_fetch_open(path.as_ptr(), path.len());
     if host_handle < 0 {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     }
     files[slot_idx].host_handle = host_handle;
     files[slot_idx].in_use = true;
@@ -210,46 +210,36 @@ unsafe fn fs_open(path: &[u8]) -> i32 {
 
 unsafe fn fs_read(handle: i32, buf: &mut [u8]) -> i32 {
     if buf.is_empty() {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let slot_idx = handle as usize;
     let files = &*core::ptr::addr_of!(FETCH_FILES);
     if slot_idx >= MAX_OPEN_FILES || !files[slot_idx].in_use {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let n = host_fetch_recv(files[slot_idx].host_handle, buf.as_mut_ptr(), buf.len());
-    if n > 0 {
+    if n >= 0 || n == answer::RETRY {
         n
-    } else if n == 0 {
-        errno::EAGAIN
-    } else if n == -1 {
-        errno::OK
     } else {
-        errno::ERROR
+        answer::FAILED
     }
 }
 
 unsafe fn fs_stat(handle: i32, arg: &mut [u8]) -> i32 {
     if arg.len() != dev_fs::stat::LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let slot_idx = handle as usize;
     let files = &*core::ptr::addr_of!(FETCH_FILES);
     if slot_idx >= MAX_OPEN_FILES || !files[slot_idx].in_use {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let size = host_fetch_size(files[slot_idx].host_handle);
-    if size == -3 {
-        return errno::EAGAIN;
-    }
-    if size == -2 {
-        return errno::ENODEV;
-    }
-    if size == -1 {
-        return errno::ENOSYS;
+    if size == answer::RETRY || size == answer::UNKNOWN_OP {
+        return size;
     }
     if size < 0 {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     }
     // This backing has no mtime (a fetched resource carries none it can
     // vouch for), no file identity and no name count, so each is reported
@@ -273,11 +263,11 @@ unsafe fn fs_write(handle: i32, data: &[u8]) -> i32 {
     let slot_idx = handle as usize;
     let files = &*core::ptr::addr_of!(FETCH_FILES);
     if slot_idx >= MAX_OPEN_FILES || !files[slot_idx].in_use {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let n = host_fetch_write(files[slot_idx].host_handle, data.as_ptr(), data.len());
     if n < 0 {
-        return errno::ENODEV;
+        return answer::NO_DEVICE;
     }
     n
 }
@@ -286,7 +276,7 @@ unsafe fn fs_close(handle: i32) -> i32 {
     let slot_idx = handle as usize;
     let files = &mut *core::ptr::addr_of_mut!(FETCH_FILES);
     if slot_idx >= MAX_OPEN_FILES || !files[slot_idx].in_use {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let host_handle = files[slot_idx].host_handle;
     files[slot_idx].host_handle = -1;
@@ -294,5 +284,5 @@ unsafe fn fs_close(handle: i32) -> i32 {
     if host_handle >= 0 {
         host_fetch_close(host_handle);
     }
-    errno::OK
+    answer::OK
 }

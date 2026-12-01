@@ -477,7 +477,7 @@ pub fn module_is_interrupt_mode(module_idx: usize) -> bool {
 /// Reject syscall `op` when the calling module sits in an interrupt-mode
 /// (`timer` or `irq`) domain. Emits a single `MON_PERM_DENIED` log line per
 /// rejection and returns `true` so the caller can bail with the standard
-/// `errno::EACCES`. Cooperative callers (`tick`, `poll`, pre-pass) and
+/// `answer::DENIED`. Cooperative callers (`tick`, `poll`, pre-pass) and
 /// out-of-bounds `module_idx` return `false`.
 ///
 /// The runtime gate is defense in depth — the build-time validator
@@ -528,12 +528,12 @@ pub fn syscall_caller() -> SyscallCaller {
 }
 
 /// Refuse syscall `op` to `caller`, an interrupt-mode module: the
-/// `MON_PERM_DENIED` line of [`deny_interrupt_mode_syscall`], and `EACCES`.
+/// `MON_PERM_DENIED` line of [`deny_interrupt_mode_syscall`], and `DENIED`.
 #[cold]
 #[inline(never)]
 pub fn refuse_interrupt_mode_syscall(caller: &SyscallCaller, op: &'static str) -> i32 {
     report_interrupt_mode_denial(caller.idx, op);
-    crate::kernel::sys::errno::EACCES
+    crate::kernel::sys::answer::DENIED
 }
 
 /// The `MON_PERM_DENIED` line of [`deny_interrupt_mode_syscall`]: out of the
@@ -550,7 +550,7 @@ fn report_interrupt_mode_denial(module_idx: usize, op: &'static str) {
 }
 
 /// The module making a channel call: its id (`NO_MODULE` in kernel context),
-/// or `EACCES` for an interrupt-mode module, which reads and writes bridge rings
+/// or `DENIED` for an interrupt-mode module, which reads and writes bridge rings
 /// and never a channel (`op` names the call for the log). One lookup of the
 /// stepping module serves both questions on the channel's hot path.
 #[inline(never)]
@@ -560,7 +560,7 @@ pub fn channel_caller(op: &'static str) -> Result<ModuleId, i32> {
         return Ok(NO_MODULE);
     }
     if deny_interrupt_mode_syscall(op) {
-        return Err(crate::kernel::sys::errno::EACCES);
+        return Err(crate::kernel::sys::answer::DENIED);
     }
     Ok(module_idx as ModuleId)
 }
@@ -685,10 +685,10 @@ pub fn record_step_time(module_idx: usize, elapsed_us: u32) {
 
 /// Query step histogram. `module_idx == usize::MAX` returns the global
 /// histogram; otherwise a per-module histogram. Writes 8 u32 LE to
-/// `out[..32]`; `EINVAL` when `out` is shorter.
+/// `out[..32]`; `INVALID` when `out` is shorter.
 pub fn query_step_histogram(module_idx: usize, out: &mut [u8]) -> i32 {
     let Some(out) = out.get_mut(..32) else {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     };
     // SAFETY: scheduler-thread-only read of the histogram tables.
     let sched = unsafe { &*core::ptr::addr_of!(SCHED) };
@@ -697,7 +697,7 @@ pub fn query_step_histogram(module_idx: usize, out: &mut [u8]) -> i32 {
     } else if module_idx < module_slots() {
         &sched.step_hist[module_idx]
     } else {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     };
     for (chunk, v) in out.chunks_exact_mut(4).zip(hist.iter()) {
         chunk.copy_from_slice(&v.to_le_bytes());
@@ -723,7 +723,7 @@ pub fn query_module_state(module_idx: usize, out: &mut [u8]) -> i32 {
     };
 
     if module_idx >= module_slots() || out_cap < MODULE_STATE_LEN {
-        return crate::kernel::sys::errno::EINVAL;
+        return crate::kernel::sys::answer::INVALID;
     }
     let s = module_state_snapshot(module_idx);
 
@@ -886,10 +886,10 @@ pub fn channel_port_lookup(port_type: u8, index: u8) -> i32 {
     let idx = index as usize;
     let cm = current_module_index();
     // Guard the "no module" sentinel (== MAX_MODULES): a live-added module can reach
-    // a port lookup before CURRENT_MODULE_PER_CORE is set to its slot. Return -1
-    // (port not resolvable yet) rather than index a fixed [_; MAX_MODULES] array OOB.
+    // a port lookup before CURRENT_MODULE_PER_CORE is set to its slot. Return
+    // NO_CHANNEL (port not resolvable yet) rather than index a fixed [_; MAX_MODULES] array OOB.
     if cm >= module_slots() {
-        return -1;
+        return NO_CHANNEL;
     }
     // SAFETY: cm bounded above; scheduler-thread-only read.
     let ports = unsafe { &SCHED.ports[cm] };
@@ -898,24 +898,24 @@ pub fn channel_port_lookup(port_type: u8, index: u8) -> i32 {
             if idx < ports.in_count as usize {
                 ports.in_chans[idx]
             } else {
-                -1
+                NO_CHANNEL
             }
         }
         1 => {
             if idx < ports.out_count as usize {
                 ports.out_chans[idx]
             } else {
-                -1
+                NO_CHANNEL
             }
         }
         2 => {
             if idx < ports.ctrl_count as usize {
                 ports.ctrl_chans[idx]
             } else {
-                -1
+                NO_CHANNEL
             }
         }
-        _ => -1,
+        _ => NO_CHANNEL,
     }
 }
 

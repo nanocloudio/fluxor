@@ -123,11 +123,11 @@ verbs, and admission rollback) are covered by the same edge.
 
 Each subscriber is called once per released owner, whatever number of contracts
 it serves. The return value is ignored: a provider with nothing to release may
-answer `-ENOSYS`.
+answer `-UNKNOWN_OP`.
 
 After the module subscribers, every platform provider registered to observe
 releases (`provider::observe_owner_release`) is called through its dispatch
-with the same opcode and record. On Linux that is the `workload` provider: it
+with the same opcode and record. On a process host that is the `workload` provider: it
 closes the owner's network endpoints, its host-process workloads and the
 terminals opened into them, and the host files and processes an owner acting
 with the node's authority opened. The kernel keeps no table of storage
@@ -158,17 +158,17 @@ several stores.
 In each PSTATUS round (`resource_ledger::emit_all`) the kernel calls each such
 provider that samples the pool through its `module_provider_dispatch` with `resource::POOL_SAMPLE` (`0x1125`),
 `handle = -1`, `arg = [pool: u16 LE]`. Answer the pool's in-use figure in its
-own unit (`>= 0`), or a negative errno when you cannot say. The pool reads the
+own unit (`>= 0`), or a negative answer when you cannot say. The pool reads the
 sum of the answers; with none, it reads from its kernel table until a later
 round. The handler runs on
 the scheduler thread in a provider frame and must be bounded — answer a count
 you keep. The ledger keeps the answer until the next round, so a refusal or a
 stats read between rounds never calls back into the provider.
 
-Count each refusal of the pool (a request answered `ENOMEM` for want of
+Count each refusal of the pool (a request answered `NO_MEMORY` for want of
 capacity) with `provider_call(-1, resource::LEDGER_DENY, [pool: u16 LE])`
 (`0x1124`). The kernel admits it only from one of the pool's servers
-(`EACCES` from anyone else, `EINVAL` for a pool no module provides); it counts
+(`DENIED` from anyone else, `INVALID` for a pool no module provides); it counts
 the denial and pushes the pool's `POOL` record like one of its own.
 
 ## Adding a Subgraph with the Node's Authority
@@ -191,7 +191,7 @@ its own behalf (an operator shell running a user's commands) sets
 `flags` (`fluxor_contracts::graph::FLAG_CREATOR_AUTHORITY`: bytes 4..6,
 little-endian). The owner then acts with the node's authority: it
 reaches the node's provider layers and the platform's storage as the node
-does and, on Linux, spawns host processes and binds ports as the node does,
+does and, on a process host, spawns host processes and binds ports as the node does,
 outside the lease plan, while everything it opens is still stamped with its
 own owner and goes with it.
 It gains nothing an add cannot carry: node param tags are refused on every
@@ -202,12 +202,12 @@ The rule, enforced by the decoder and the add:
 - Only `APPLY_ADD` from a module honours the flag; the calling module is the
   add's creator. The creator must itself act with the node's authority (a
   node module, or a module of an owner admitted this way); a workload creator
-  is refused `EACCES` before anything is allocated, so a workload can neither
+  is refused `DENIED` before anything is allocated, so a workload can neither
   pass on what it does not hold nor gain it through an add of its own.
 - Every other path that admits a composed graph names no creator and refuses
-  the flag `EINVAL`: a workload `CREATE` (whose blob comes from off the node)
+  the flag `INVALID`: a workload `CREATE` (whose blob comes from off the node)
   and the node graph's resident workloads.
-- Every undefined flag bit is refused `EINVAL` on every path.
+- Every undefined flag bit is refused `INVALID` on every path.
 
 The owner holds no storage grant (no root is ever made for it), and its
 authority is recorded on the owner table entry (`Authority::Node`), read

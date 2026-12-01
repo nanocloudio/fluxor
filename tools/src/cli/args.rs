@@ -117,7 +117,7 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Build and run a config (Linux or QEMU targets), or run a
+    /// Build and run a config (process host or QEMU targets), or run a
     /// deployment scenario (`kind: scenario`), or — with `--replicas`
     /// — render a `__KEY__` template N times and spawn N processes
     /// side-by-side (local multi-replica bring-up: Raft clusters,
@@ -165,7 +165,7 @@ enum Commands {
         #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = ".")]
         list: Option<PathBuf>,
         /// Scenario only: after the readiness probe fires, launch the
-        /// system browser (`xdg-open` on linux, `open` on macOS) on
+        /// system browser (`xdg-open`, or `open` on macOS) on
         /// the synthesised-host URL.
         #[arg(long)]
         open: bool,
@@ -198,7 +198,7 @@ enum Commands {
         /// of every CLIENT-MODE `tls` / `quic` instance for this run. A
         /// server instance is never widened, whether or not it verifies
         /// its clients. Under `trust: system` they add to the platform's
-        /// store. A linux graph or a package only — not a scenario and not
+        /// store. A process host's graph or a package only — not a scenario and not
         /// `--replicas`; there is no environment-variable form.
         #[arg(long, value_name = "PEM")]
         ca: Option<PathBuf>,
@@ -210,17 +210,17 @@ enum Commands {
         /// at least one `.fmod`; it is never silently replaced.
         #[arg(long, value_name = "DIR")]
         module_root: Option<PathBuf>,
-        /// One flag for the `fluxor-linux` this run starts, as the runtime
+        /// One flag for the runtime this run starts, as the runtime
         /// takes it (`--runtime-flag=--plan=<path>`, `--runtime-flag
         /// --drain-ms=300`): the plan, state and registry directories, the
-        /// node's command grant (`fluxor-linux --help`). Repeatable. A
-        /// linux graph only.
+        /// node's command grant (the runtime's `--help`). Repeatable. A
+        /// process host's graph only.
         #[arg(long = "runtime-flag", value_name = "FLAG", allow_hyphen_values = true)]
         runtime_flags: Vec<String>,
         /// Program argv, after `--`. Forwarded to the graph's or package's
         /// `cli_in` exactly as `fluxor exec` forwards an applet's, so a
         /// program that takes arguments can be run from its source as well
-        /// as installed. Linux graphs and packages only: nothing else has
+        /// as installed. A process host's graphs and packages only: nothing else has
         /// an argv.
         #[arg(last = true)]
         args: Vec<String>,
@@ -264,7 +264,7 @@ enum Commands {
         /// manifest: the only modules the graph resolves besides native ones.
         #[arg(long, value_name = "DIR")]
         package_modules: PathBuf,
-        /// The Linux runtime the launch runs; its providers are pinned.
+        /// The process host runtime the launch runs; its providers are pinned.
         #[arg(long)]
         runtime: PathBuf,
         /// The applet whose graph this is, for an applet package.
@@ -468,7 +468,7 @@ enum Commands {
     /// A built kernel image's signing root: the public key its loader
     /// verifies modules and node images against. `fluxor build` writes it
     /// into the bare-metal images it packs; these verbs read and write it in
-    /// any kernel image, the Linux runtime binary among them.
+    /// any kernel image, a process host's runtime binary among them.
     Image {
         #[command(subcommand)]
         action: ImageAction,
@@ -510,7 +510,7 @@ enum Commands {
     /// Subprocess phases run against THIS `fluxor`, not whichever one is
     /// installed: their PATH begins with a directory whose `fluxor` is the
     /// running binary, and `$FLUXOR_BIN` names it. The modules and the
-    /// host runtime `fluxor-linux` are built ahead of every test suite and
+    /// process host's runtime are built ahead of every test suite and
     /// e2e script (incrementally, so a no-op when current), so no test runs
     /// against an artefact built from another tree, and a failed build fails
     /// the run.

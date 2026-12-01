@@ -71,7 +71,7 @@ pub fn is_scenario_file(path: &Path) -> bool {
 //
 //   scenario:
 //     name: image_viewer_pi5
-//     runtime_override: linux
+//     runtime_override: <process host>
 //     port: 8080             # `main` is the graph itself
 //     companions:
 //       viewer: ../wasm/image_viewer_thin.yaml
@@ -95,7 +95,7 @@ pub fn is_scenario_file(path: &Path) -> bool {
 //   * `host`             — same shape as the scenario-file `host:`
 //   * `sequential`       — same as the scenario-file flag
 //   * `runtime_override` — applied to `main`; the dev-iteration knob for
-//                          running a silicon-target graph as a linux process
+//                          running a silicon-target graph as a process
 //   * `port`             — applied to `main`, as a component's `port:`
 
 #[derive(Debug, Deserialize)]
@@ -112,7 +112,7 @@ struct InlineScenarioBlock {
     pub sequential: bool,
     /// `runtime_override:` applied to the host graph (the `main`
     /// component). Same semantics as `ComponentSpec::runtime_override`
-    /// in an explicit scenario: typically `linux` or `qemu` so a
+    /// in an explicit scenario: typically a process host so a
     /// silicon-target graph can be exercised end-to-end on a
     /// workstation. Untouched silicon (no override) is the production
     /// flash path; the rig harness builds via `build_one`, which does
@@ -196,7 +196,7 @@ pub fn synthesize_from_graph(graph_path: &Path) -> Result<Option<Scenario>> {
                 host_page: None,
                 duration: None,
                 port: None,
-                },
+            },
         );
     }
 

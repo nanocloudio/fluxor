@@ -11,9 +11,9 @@ questions.
   set and a CPU-feature floor. It names the artefact shelf, the store
   tag and the `fluxor.lock` pin.
 
-Runtimes that share an ABI share module bytes. The hosted Linux runtime
+Runtimes that share an ABI share module bytes. A process host's runtime
 on aarch64 loads the same `.fmod`s bare-metal Pi 5 runs, yet a module
-built only for bare metal is not placed under Linux: sharing bytes is
+built only for bare metal is not placed under it: sharing bytes is
 not sharing contracts.
 
 Source: `tools/src/runtime_abi.rs` (the table),
@@ -29,7 +29,7 @@ Source: `tools/src/runtime_abi.rs` (the table),
 | `rp2040` | `0x02` | `thumbv6m` | built |
 | `bcm2712` | `0x04` | `aarch64` | built |
 | `wasm` | `0x08` | `wasm32` | built |
-| `linux` | `0x10` | `aarch64`, `x86_64` | built on aarch64 |
+| the first process host ([host docs](../hosts/)) | `0x10` | `aarch64`, `x86_64` | built on aarch64 |
 | `macos` | `0x20` | `aarch64`, `x86_64` | name reserved |
 | `windows` | `0x40` | `aarch64`, `x86_64` | name reserved |
 | `esp32` | `0x80` | `xtensa-lx6` | target validation only |
@@ -40,8 +40,8 @@ instance, or QEMU with UEFI firmware. The fluxor loader
 (`crates/fluxor-uefi-loader`), a firmware application on the boot disk,
 reads the machine from UEFI and ACPI, places the kernel image at the
 address its header names and hands it a `BootInfo`
-(`contracts/src/boot.rs`) with the MMU off; the kernel then runs with no
-firmware service and no knowledge of UEFI. As with `linux`, one host
+(`crates/fluxor-contracts/src/boot.rs`) with the MMU off; the kernel then runs with no
+firmware service and no knowledge of UEFI. As with a process host, one host
 target (`targets/host/uefi.toml`, built for aarch64) stands for the
 runtime, and boards stand on it with `[board] host = "uefi"`
 (`qemu-uefi-arm64`, `ec2-arm64`). `fluxor build` for a `uefi` target
@@ -74,9 +74,9 @@ it does not.
 | `wasm32` | WebAssembly 1.0 (MVP) | yes |
 | `xtensa-lx6` | Xtensa LX6 with single-precision FPU (ESP32) | no |
 
-The hosted Linux runtime checks the `aarch64` floor at start and refuses
-to run on a CPU without it. Its runtime binary, built on Debian 13,
-needs glibc 2.39 or newer.
+A process host's runtime checks the `aarch64` floor at start and refuses
+to run on a CPU without it; its host docs state what its runtime binary
+needs of the host.
 
 ## Where each name is used
 

@@ -28,9 +28,9 @@
 
 pub use fluxor_sdk::hash_index::*;
 
-/// As [`lookup`], also reporting how many entries were probed — so a
-/// harness can hold the cost of a lookup against the table's size rather
-/// than take it on trust.
+/// As [`lookup`], also reporting how many entries were probed — so the
+/// cost of a lookup can be held against the table's size rather than taken
+/// on trust.
 ///
 /// # Safety
 /// `index` must be a power-of-two length, or empty.

@@ -20,14 +20,6 @@
 //! Declares `deferred_ready` — gates downstream until link up.
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 use core::ptr::{read_volatile, write_volatile};
@@ -282,11 +274,7 @@ unsafe fn append_hex32_field(p: *mut u8, pos: &mut usize, tag: &[u8], val: u32) 
     let mut n = 0u32;
     while n < 8 {
         let nib = ((val >> (28 - n * 4)) & 0xF) as u8;
-        *p.add(*pos) = if nib < 10 {
-            b'0' + nib
-        } else {
-            b'a' + nib - 10
-        };
+        *p.add(*pos) = hex::digit(nib);
         *pos += 1;
         n += 1;
     }
@@ -1043,7 +1031,7 @@ pub unsafe extern "C" fn module_new(
 /// Serves the edge contract `net_tx_drain` on the frames input (the edge
 /// `ip` writes): `DRAINED` answers `0` with the completed transmit count in
 /// `arg` once no frame is unread on the edge and every submitted descriptor
-/// has been used by the GEM, and `EAGAIN` until then. A fence upstream
+/// has been used by the GEM, and `RETRY` until then. A fence upstream
 /// learns from it when the wire is quiet.
 ///
 /// # Safety
@@ -1061,17 +1049,14 @@ pub unsafe extern "C" fn module_provider_dispatch(
     _data: *mut u8,
     _data_len: usize,
 ) -> i32 {
-    const E_NOSYS: i32 = -38;
-    const E_AGAIN: i32 = -11;
-    const E_INVAL: i32 = -22;
     if state.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if op != abi::registry::net_tx_drain::DRAINED {
-        return E_NOSYS;
+        return answer::UNKNOWN_OP;
     }
     if arg.is_null() || arg_len < abi::contracts::net::identity::tx_drain::ARG_LEN {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut GemState);
     let sys = &*s.syscalls;
@@ -1089,7 +1074,7 @@ pub unsafe extern "C" fn module_provider_dispatch(
     core::slice::from_raw_parts_mut(arg, 4).copy_from_slice(&s.tx_completed.to_le_bytes());
     let unread = (sys.channel_poll)(s.in_chan, POLL_IN);
     if (unread > 0 && (unread as u32 & POLL_IN) != 0) || s.tx_tail != s.tx_head {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     0
 }

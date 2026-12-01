@@ -8,7 +8,7 @@
 //! 1. `txn_write`/`txn_read`: CS assert (GPIO low), then one `CMD_TRANSFER`
 //!    starts the whole frame (command word, payload out or in, status) on
 //!    `pio_rp`'s DMA channels, leaving txn_step = WaitPio
-//! 2. `txn_poll` on a later step: one `CMD_POLL`, `EAGAIN` while the frame
+//! 2. `txn_poll` on a later step: one `CMD_POLL`, `RETRY` while the frame
 //!    moves; once done the response is in `rxn_buf` and CS is deasserted
 //!
 //! One transaction is in flight at a time; every path that starts one owns
@@ -50,25 +50,6 @@ pub fn make_cmd(write: bool, function: u32, address: u32, size: u32) -> u32 {
     cmd
 }
 
-/// Build a gSPI command word for a bus register read/write (function 0).
-/// Bus registers are 8-bit, 16-bit, or 32-bit depending on address.
-#[inline]
-pub fn bus_cmd(write: bool, addr: u32, size: u32) -> u32 {
-    make_cmd(write, FUNC_BUS, addr, size)
-}
-
-/// Build a gSPI command word for a backplane register access (function 1).
-#[inline]
-pub fn bp_cmd(write: bool, addr: u32, size: u32) -> u32 {
-    make_cmd(write, FUNC_BACKPLANE, addr & BP_WIN_MASK, size)
-}
-
-/// Build a gSPI command word for WLAN data (function 2).
-#[inline]
-pub fn wlan_cmd(write: bool, size: u32) -> u32 {
-    make_cmd(write, FUNC_WLAN, 0, size)
-}
-
 // ============================================================================
 // Transaction State Machine
 // ============================================================================
@@ -98,7 +79,7 @@ pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &
     let sys = &*s.syscalls;
 
     if s.txn_step != TxnStep::Idle {
-        return -1; // Transaction already in progress
+        return super::abi::answer::FAILED; // Transaction already in progress
     }
 
     let size = data.len();
@@ -106,7 +87,7 @@ pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &
     // must fit the transaction buffer.
     let data_padded = (size + 3) & !3;
     if size > MAX_FRAME_SIZE || data_padded + 12 > s.txn_buf.len() {
-        return -2;
+        return super::abi::answer::NOT_FOUND;
     }
 
     // Build command word
@@ -225,11 +206,11 @@ pub unsafe fn txn_read(s: &mut Cyw43State, function: u32, address: u32, read_len
     let sys = &*s.syscalls;
 
     if s.txn_step != TxnStep::Idle {
-        return -1;
+        return super::abi::answer::FAILED;
     }
 
     if read_len > MAX_FRAME_SIZE {
-        return -2;
+        return super::abi::answer::NOT_FOUND;
     }
 
     // Build command word
@@ -251,7 +232,7 @@ pub unsafe fn txn_read(s: &mut Cyw43State, function: u32, address: u32, read_len
     // The response lands in the transaction buffer whole: skip words,
     // payload and status.
     if rx_words as usize * 4 > s.rxn_buf.len() {
-        return -2;
+        return super::abi::answer::NOT_FOUND;
     }
 
     // TX buffer: [tx_words(4)] [cmd(4)] [rx_words(4)]
@@ -337,9 +318,9 @@ pub unsafe fn txn_read(s: &mut Cyw43State, function: u32, address: u32, read_len
 /// transaction ends when CS rises; releasing it before the DMA has finished
 /// ends the transaction with data still in flight.
 pub unsafe fn txn_poll(s: &mut Cyw43State) -> i32 {
-    const EAGAIN: i32 = -11;
+    use super::abi::answer::RETRY;
     if s.txn_step != TxnStep::WaitPio {
-        return -1;
+        return super::abi::answer::FAILED;
     }
     let sys = &*s.syscalls;
     // The received words land in `rxn_buf` once the transfer is done.
@@ -351,7 +332,7 @@ pub unsafe fn txn_poll(s: &mut Cyw43State) -> i32 {
         s.rxn_buf.as_mut_ptr(),
         s.rxn_buf.len(),
     );
-    if rc == EAGAIN {
+    if rc == RETRY {
         return 0;
     }
     s.bus_used = true;
@@ -387,25 +368,6 @@ pub unsafe fn txn_poll(s: &mut Cyw43State) -> i32 {
     s.txn_len as i32
 }
 
-/// Reset transaction state (e.g., after error).
-pub unsafe fn txn_reset(s: &mut Cyw43State) {
-    let sys = &*s.syscalls;
-    // Ensure CS is high
-    {
-        let mut _l = [1u8];
-        (sys.provider_call)(
-            s.cs_handle,
-            dev_gpio::SET_LEVEL,
-            _l.as_mut_ptr(),
-            1,
-            core::ptr::null_mut(),
-            0,
-        );
-    }
-    s.txn_step = TxnStep::Idle;
-    s.txn_len = 0;
-}
-
 // ============================================================================
 // Higher-Level Bus Operations
 // ============================================================================
@@ -422,11 +384,6 @@ pub unsafe fn bus_write32_start(s: &mut Cyw43State, addr: u32, value: u32) -> i3
     txn_write(s, FUNC_BUS, addr, &data)
 }
 
-/// Read an 8-bit bus register.
-pub unsafe fn bus_read8_start(s: &mut Cyw43State, addr: u32) -> i32 {
-    txn_read(s, FUNC_BUS, addr, 1)
-}
-
 /// Write an 8-bit bus register.
 pub unsafe fn bus_write8_start(s: &mut Cyw43State, addr: u32, value: u8) -> i32 {
     txn_write(s, FUNC_BUS, addr, &[value])
@@ -438,7 +395,7 @@ pub unsafe fn bus_write32_swapped_start(s: &mut Cyw43State, addr: u32, value: u3
     let sys = &*s.syscalls;
 
     if s.txn_step != TxnStep::Idle {
-        return -1;
+        return super::abi::answer::FAILED;
     }
 
     let cmd = swap16(make_cmd(true, FUNC_BUS, addr, 4));
@@ -522,7 +479,7 @@ pub unsafe fn bus_read32_swapped_start(s: &mut Cyw43State, addr: u32) -> i32 {
     let sys = &*s.syscalls;
 
     if s.txn_step != TxnStep::Idle {
-        return -1;
+        return super::abi::answer::FAILED;
     }
 
     let cmd = swap16(make_cmd(false, FUNC_BUS, addr, 4));
@@ -631,17 +588,6 @@ pub fn rxn_u8(s: &Cyw43State) -> u8 {
     unsafe { *p }
 }
 
-/// Read raw u32 word at index from rxn_buf (post-swap, no skip).
-/// Used for debugging to inspect response/pad words.
-pub fn rxn_raw_u32(s: &Cyw43State, word_idx: usize) -> u32 {
-    let off = word_idx * 4;
-    if off + 3 >= s.rxn_buf.len() {
-        return 0;
-    }
-    let p = unsafe { s.rxn_buf.as_ptr().add(off) };
-    unsafe { u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]) }
-}
-
 // ============================================================================
 // Backplane Operations
 // ============================================================================
@@ -699,12 +645,6 @@ pub unsafe fn wrapper_write8_start(s: &mut Cyw43State, addr: u32, value: u8) -> 
     txn_write(s, FUNC_BACKPLANE, addr, &[value])
 }
 
-/// Start a backplane read (32-bit).
-/// BP_32BIT_FLAG (0x8000) is ORed into the address for 32-bit backplane reads.
-pub unsafe fn bp_read32_start(s: &mut Cyw43State, addr: u32) -> i32 {
-    txn_read(s, FUNC_BACKPLANE, (addr & BP_WIN_MASK) | BP_32BIT_FLAG, 4)
-}
-
 /// Start a backplane write (32-bit).
 /// BP_32BIT_FLAG (0x8000) is ORed into the address for 32-bit backplane writes.
 pub unsafe fn bp_write32_start(s: &mut Cyw43State, addr: u32, value: u32) -> i32 {
@@ -736,7 +676,7 @@ pub unsafe fn bp_write_block_start(
 /// Start a WLAN frame write (function 2).
 pub unsafe fn wlan_write_start(s: &mut Cyw43State, data: *const u8, len: usize) -> i32 {
     if len > MAX_FRAME_SIZE {
-        return -2;
+        return super::abi::answer::NOT_FOUND;
     }
     let slice = core::slice::from_raw_parts(data, len);
     txn_write(s, FUNC_WLAN, 0, slice)
@@ -752,15 +692,6 @@ pub unsafe fn wlan_read_start(s: &mut Cyw43State, len: usize) -> i32 {
 // BT (Function 3) Operations
 // ============================================================================
 
-/// Start a BT frame write (function 3, HCI commands to chip).
-pub unsafe fn bt_write_start(s: &mut Cyw43State, data: *const u8, len: usize) -> i32 {
-    if len > MAX_FRAME_SIZE {
-        return -2;
-    }
-    let slice = core::slice::from_raw_parts(data, len);
-    txn_write(s, FUNC_BT, 0, slice)
-}
-
 /// Start a BT frame read (function 3, HCI events/data from chip).
 /// Read len is determined from status register F3 packet length.
 pub unsafe fn bt_read_start(s: &mut Cyw43State, len: usize) -> i32 {
@@ -771,10 +702,10 @@ pub unsafe fn bt_read_start(s: &mut Cyw43State, len: usize) -> i32 {
 // SDPCM Framing
 // ============================================================================
 
-/// Build an SDPCM + CDC ioctl header in the given buffer.
+/// Build an SDPCM + CDC command header in the given buffer.
 ///
 /// Returns the total header length (SDPCM + CDC).
-/// The caller must append the ioctl payload data after this header.
+/// The caller must append the CDC command payload data after this header.
 ///
 /// # Safety
 /// `buf` must point to at least `SDPCM_HEADER_LEN + CDC_HEADER_LEN` writable bytes.
@@ -820,7 +751,7 @@ pub unsafe fn build_ioctl_header(
     let flags: u16 = 0x02 | ((iface as u16 & 0x07) << 12);
     *p.add(c + 8) = (flags & 0xFF) as u8;
     *p.add(c + 9) = ((flags >> 8) & 0xFF) as u8;
-    // id: u16 LE [10..12] — unique per ioctl for response matching
+    // id: u16 LE [10..12] — unique per CDC command for response matching
     *p.add(c + 10) = sdpcm_seq;
     *p.add(c + 11) = 0;
     // status: u32 LE [12..16] = 0
@@ -832,7 +763,7 @@ pub unsafe fn build_ioctl_header(
     SDPCM_HEADER_LEN + CDC_HEADER_LEN
 }
 
-/// Build an SDPCM + CDC header for a GET ioctl.
+/// Build an SDPCM + CDC header for a CDC GET command.
 /// Same as build_ioctl_header but with SET flag cleared (flags bit 1 = 0).
 /// For GET_VAR, payload is the variable name (null-terminated), and the firmware
 /// returns the value in the response frame at the same CDC offset.
@@ -922,15 +853,19 @@ pub unsafe fn build_data_header(
     SDPCM_HEADER_LEN + BDC_HEADER_LEN
 }
 
+/// The channel of a frame that is not a valid SDPCM frame.
+pub const NO_CHANNEL: i8 = -1;
+
 /// Parse an SDPCM header from received data.
 ///
-/// Returns (channel, data_offset, data_len) or (-1, 0, 0) if invalid.
+/// Returns (channel, data_offset, data_len), or `NO_CHANNEL` and zeros if
+/// invalid.
 ///
 /// # Safety
 /// `data` must point to at least `len` valid bytes.
 pub unsafe fn parse_sdpcm_header(data: *const u8, len: usize) -> (i8, usize, usize) {
     if len < SDPCM_HEADER_LEN {
-        return (-1, 0, 0);
+        return (NO_CHANNEL, 0, 0);
     }
 
     let frame_len = (*data as u16 | ((*data.add(1) as u16) << 8)) as usize;
@@ -938,18 +873,18 @@ pub unsafe fn parse_sdpcm_header(data: *const u8, len: usize) -> (i8, usize, usi
 
     // Validate checksum (~length)
     if (frame_len ^ check) != 0xFFFF {
-        return (-1, 0, 0);
+        return (NO_CHANNEL, 0, 0);
     }
 
     if frame_len > len || frame_len < SDPCM_HEADER_LEN {
-        return (-1, 0, 0);
+        return (NO_CHANNEL, 0, 0);
     }
 
     let channel = *data.add(5) & 0x0F;
     let data_offset = *data.add(7) as usize;
 
     if data_offset < SDPCM_HEADER_LEN || data_offset > frame_len {
-        return (-1, 0, 0);
+        return (NO_CHANNEL, 0, 0);
     }
 
     let data_len = frame_len - data_offset;

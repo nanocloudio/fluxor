@@ -692,7 +692,6 @@ impl<'a, 'c> Stroke<'a, 'c> {
     /// `b` (offset `to`): through the vertex on the inner side, the join on
     /// the outer. `turn` is the way round an arc goes when the two offsets
     /// are opposite.
-    #[allow(clippy::too_many_arguments, reason = "one side of one join, whole")]
     fn side(
         &mut self,
         p: [i32; 2],

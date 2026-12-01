@@ -12,11 +12,12 @@ use std::collections::VecDeque;
 use std::os::fd::{OwnedFd, RawFd};
 use std::time::Duration;
 
-use fluxor_abi::registry::gate::Dir;
 use fluxor_contracts::channel_table::{self, Entry};
+use fluxor_contracts::host_lane::call::Span;
 
 use crate::control::{
-    self, dir, handles, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerFact, Recv,
+    self, dir, handles, wants, Control, Gate, Hello, LaneEntry, LaneMsg, OwnerEvent, OwnerFact,
+    Recv,
 };
 use crate::frame::{self, moves_in, moves_out, CallHead, Caller};
 use crate::privilege;
@@ -57,8 +58,8 @@ pub struct Identity<'a> {
     /// The port table, `content_type:framing:max_record;…`; empty for none.
     pub ports: &'a str,
     /// The named privileges it cannot serve without
-    /// (`host_lane::privilege` bits).
-    pub requires: u8,
+    /// (`host_provider::privilege` bits).
+    pub requires: u16,
     /// What it takes beyond calls and port records ([`wants`]).
     pub wants: u8,
 }
@@ -69,9 +70,13 @@ pub struct Call<'a> {
     pub opcode: u32,
     pub handle: i32,
     pub caller: Caller,
+    /// The owner the kernel admitted for the call, `(slot, generation)`,
+    /// for an op that admits one: the provider reports it realised or
+    /// failed by [`Outbox::owner_event`].
+    pub admitted: Option<(u16, u32)>,
     pub arg: &'a [u8],
     /// Which way the op's `data` span moves.
-    pub data_dir: Dir,
+    pub data_dir: Span,
     /// The span's length as the caller holds it.
     pub data_len: usize,
     /// The span's bytes when it moves in; empty otherwise.
@@ -84,7 +89,7 @@ pub struct Reply {
     pub rc: i32,
     /// Bytes of `out` that are the answer.
     pub out_len: usize,
-    /// Bytes of the span's room that are the answer; with `rc` = `ERANGE`
+    /// Bytes of the span's room that are the answer; with `rc` = `SHORT_BUFFER`
     /// it may exceed the room — the length the answer needs.
     pub data_len: usize,
 }
@@ -154,6 +159,23 @@ impl Outbox<'_> {
             .iter()
             .find(|l| l.key == key)
             .map_or(View::NONE, |l| l.up.view())
+    }
+
+    /// Report the owner a call admitted (`Call::admitted`) realised
+    /// (`rc == 0`) or failed (`rc` a negative answer): the runtime commits it
+    /// or releases it.
+    pub fn owner_event(&mut self, slot: u16, generation: u32, rc: i32) {
+        let ev = OwnerEvent {
+            slot,
+            generation,
+            event: if rc == 0 {
+                control::owner_event::READY
+            } else {
+                control::owner_event::FAILED
+            },
+            rc: rc.min(0),
+        };
+        let _ = self.ctl.send(&ev.encode(), &[]);
     }
 
     /// Commit `rec` to the runtime on dynamic lane `key`.
@@ -242,12 +264,12 @@ pub trait Handler {
     /// The caller `(slot, generation)` is gone: free what it holds.
     fn released(&mut self, _slot: u16, _generation: u32) {}
 
-    /// An owner's host process ([`wants::OWNERS`]): its facts, and a
-    /// `NETLINK_ROUTE` socket inside its network namespace when the runtime
-    /// could open one.
+    /// An owner's host process, from the peer on this provider's link
+    /// ([`Provider::receive_link`]): its facts, and a `NETLINK_ROUTE` socket
+    /// inside its network namespace when the peer could open one.
     fn owner(&mut self, _fact: OwnerFact, _netlink: Option<OwnedFd>) {}
 
-    /// That owner's process is gone.
+    /// That owner's process is gone (the link's peer says so).
     fn owner_gone(&mut self, _slot: u16, _generation: u32) {}
 
     /// A dynamic lane changed ([`wants::LANES`]): `op` is a
@@ -328,6 +350,16 @@ pub struct Provider {
     ending: Vec<bool>,
     /// `READY` has been said.
     ready: bool,
+    /// The provider-to-provider link this provider receives owner facts
+    /// on, when the spawner gave it one.
+    link: Option<crate::link::Link>,
+    /// The owners the link's peer has told and not yet said gone: gone
+    /// with the link, when its peer's end closes or the spawner hands a
+    /// fresh one.
+    link_owners: Vec<(u16, u32)>,
+    /// The runtime said `STOP`: the lane ended by its ordered stop, not by
+    /// the runtime vanishing.
+    stop_asked: bool,
 }
 
 /// The provider's own parameter string: its first argument, without the
@@ -446,6 +478,16 @@ pub fn lane_given() -> bool {
     })
 }
 
+/// This provider holds a secret: it becomes non-dumpable (no core file,
+/// and no process without privilege over it, its runtime's identity
+/// included, may trace it or read its memory or environment). The spawner
+/// already starts a secret holder so; this keeps it so whatever started
+/// it. Call first in `main`, before the secret is read.
+pub fn hold_secret() {
+    // SAFETY: integer arguments only.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+}
+
 /// Name this process after its binary (`argv[0]`'s last component, as
 /// much as the kernel keeps): the runtime executes a sealed copy of the
 /// binary by descriptor, whose name would otherwise be the descriptor's.
@@ -470,9 +512,7 @@ fn name_process() {
 /// Sixteen fresh bytes for this start.
 fn fresh_incarnation() -> [u8; 16] {
     let mut b = [0u8; 16];
-    // SAFETY: `b` is writable for its length.
-    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
-    if n != b.len() as isize {
+    if !crate::fill_random(&mut b) {
         // The clock and pid still differ between starts.
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -502,9 +542,17 @@ pub fn unable(why: &str) -> ServeError {
 }
 
 impl Provider {
-    /// Connect on descriptor 3 as `id`, built against `digest`, and wait for
-    /// the runtime to accept.
-    pub fn connect(id: &Identity<'_>, digest: [u8; 32]) -> Result<Provider, ServeError> {
+    /// Connect on descriptor 3 as `id`, speaking this build's lane protocol,
+    /// and wait for the runtime to accept.
+    pub fn connect(id: &Identity<'_>) -> Result<Provider, ServeError> {
+        Provider::connect_speaking(id, crate::PROTOCOL_DIGEST)
+    }
+
+    /// As [`Provider::connect`], stating the lane protocol `digest` in
+    /// `HELLO`: what a provider built from other lane sources says.
+    pub fn connect_speaking(id: &Identity<'_>, digest: [u8; 32]) -> Result<Provider, ServeError> {
+        // The attestation the composer reads stays in every provider binary.
+        std::hint::black_box(&crate::ABI_SURFACE_ATTESTATION);
         if !lane_given() {
             return Err(ServeError::NoLane(std::io::Error::from_raw_os_error(
                 libc::EBADF,
@@ -530,7 +578,8 @@ impl Provider {
         Provider::connect_on(ctl, &id, digest)
     }
 
-    /// As [`Provider::connect`], over a socket already in hand.
+    /// As [`Provider::connect`], over a socket already in hand, stating the
+    /// lane protocol `digest` in `HELLO`.
     pub fn connect_on(
         ctl: Control,
         id: &Identity<'_>,
@@ -642,6 +691,9 @@ impl Provider {
             incarnation,
             ending: vec![false; n],
             ready: false,
+            link: None,
+            link_owners: Vec::new(),
+            stop_asked: false,
         })
     }
 
@@ -659,11 +711,14 @@ impl Provider {
     fn on_control(
         &mut self,
         pkt: &[u8],
-        mut fds: Vec<OwnedFd>,
+        fds: Vec<OwnedFd>,
         h: &mut impl Handler,
     ) -> Result<bool, ServeError> {
         match pkt.first() {
-            Some(&control::STOP) => return Ok(false),
+            Some(&control::STOP) => {
+                self.stop_asked = true;
+                return Ok(false);
+            }
             Some(&control::RELEASED) => {
                 let (s, g) = control::parse_slot_gen(control::RELEASED, pkt)
                     .ok_or(ServeError::Protocol("a malformed RELEASED"))?;
@@ -679,19 +734,6 @@ impl Provider {
                     return Err(ServeError::Protocol("an END for no input"));
                 }
                 self.ending[i] = true;
-            }
-            Some(&control::OWNER) if self.wants & wants::OWNERS != 0 => {
-                let fact =
-                    OwnerFact::parse(pkt).ok_or(ServeError::Protocol("a malformed OWNER"))?;
-                if fds.len() > handles::OWNER_MAX {
-                    return Err(ServeError::Protocol("OWNER carries one descriptor at most"));
-                }
-                h.owner(fact, fds.pop());
-            }
-            Some(&control::OWNER_GONE) if self.wants & wants::OWNERS != 0 => {
-                let (s, g) = control::parse_slot_gen(control::OWNER_GONE, pkt)
-                    .ok_or(ServeError::Protocol("a malformed OWNER_GONE"))?;
-                h.owner_gone(s, g);
             }
             Some(&control::GATE) => {
                 let g = Gate::parse(pkt).ok_or(ServeError::Protocol("a malformed GATE"))?;
@@ -795,6 +837,7 @@ impl Provider {
                     Err(_) => return Err(ServeError::Protocol("the control socket failed")),
                 }
             }
+            progressed |= self.take_link(h);
             progressed |= self.flush_owed()?;
             // Port records, then calls.
             for i in 0..self.table.len() {
@@ -978,7 +1021,15 @@ impl Provider {
                 } else {
                     wake.within
                 };
-                control::wait_either(self.ctl.raw(), wake.fd, beat);
+                control::wait_any(
+                    &[
+                        Some(self.ctl.raw()),
+                        wake.fd,
+                        self.link.as_ref().map(crate::link::Link::channel_fd),
+                        self.link.as_ref().and_then(crate::link::Link::peer_fd),
+                    ],
+                    beat,
+                );
             }
             for c in self.down.iter().flatten() {
                 c.clear_waiting();
@@ -1048,7 +1099,7 @@ impl Provider {
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or(ServeError::Protocol("a malformed call"))?;
         let span = sc.span(opcode);
-        let d = span.map_or(Dir::None, |(d, _)| d);
+        let d = span.map_or(Span::None, |(d, _)| d);
         let Some(c) = CallHead::parse(rec, d) else {
             return Err(ServeError::Protocol("a malformed call"));
         };
@@ -1060,6 +1111,7 @@ impl Provider {
                     opcode: head.opcode,
                     handle: head.handle,
                     caller: head.caller,
+                    admitted: head.admitted,
                     arg: c.arg,
                     data_dir: d,
                     data_len: c.data_len,
@@ -1074,7 +1126,7 @@ impl Provider {
                         room.copy_from_slice(c.data);
                     }
                 }
-                let r = if matches!(d, Dir::None) {
+                let r = if matches!(d, Span::None) {
                     let (rc, len) = h.call(&call, out);
                     Reply {
                         rc,
@@ -1084,7 +1136,7 @@ impl Provider {
                 } else {
                     h.call_data(&call, out, room)
                 };
-                let erange = r.rc == fluxor_abi::errno::ERANGE;
+                let erange = r.rc == fluxor_abi::answer::SHORT_BUFFER;
                 Reply {
                     rc: r.rc,
                     out_len: r.out_len.min(c.arg.len()),
@@ -1098,12 +1150,12 @@ impl Provider {
                 }
             }
             Some(_) => Reply {
-                rc: fluxor_abi::errno::EINVAL,
+                rc: fluxor_abi::answer::INVALID,
                 out_len: 0,
                 data_len: 0,
             },
             None => Reply {
-                rc: fluxor_abi::errno::ENOSYS,
+                rc: fluxor_abi::answer::UNKNOWN_OP,
                 out_len: 0,
                 data_len: 0,
             },
@@ -1143,6 +1195,100 @@ impl Provider {
             }
         }
         Ok(any)
+    }
+
+    /// Whether the lane ended by the runtime's ordered stop (`STOP`). A lane
+    /// that ends otherwise — its runtime gone at once, killed or crashed —
+    /// is the provider's to treat as a crash: what it holds on the host is
+    /// left for its next start (or another instance's) to reconcile, as it
+    /// would be had the provider been killed with the runtime.
+    pub fn stop_asked(&self) -> bool {
+        self.stop_asked
+    }
+
+    /// Receive owner facts on `link`, the provider-to-provider link the
+    /// spawner hands this provider ([`crate::link::Link::given`]): its
+    /// peer's `OWNER` and `OWNER_GONE` reach [`Handler::owner`] and
+    /// [`Handler::owner_gone`]. A link that ends — its peer's end closed,
+    /// or the spawner handed a fresh one because the peer started again —
+    /// takes every owner its peer told with it: each reaches
+    /// [`Handler::owner_gone`].
+    pub fn receive_link(&mut self, link: crate::link::Link) {
+        self.link = Some(link);
+    }
+
+    /// Every owner the ended link's peer told is gone.
+    fn link_ended(&mut self, h: &mut impl Handler) {
+        for (s, g) in std::mem::take(&mut self.link_owners) {
+            h.owner_gone(s, g);
+        }
+    }
+
+    /// Take what the spawner and the link's peer have sent. A malformed
+    /// message is dropped with a log line (the peer's word is checked like
+    /// any other). `true` when anything arrived.
+    fn take_link(&mut self, h: &mut impl Handler) -> bool {
+        use fluxor_contracts::host_lane::link;
+        let Some(l) = self.link.as_mut() else {
+            return false;
+        };
+        let mut any = false;
+        let held = l.peer().is_some() || !self.link_owners.is_empty();
+        if l.renew() {
+            any = true;
+            if held {
+                crate::info!("[link] the spawner handed a fresh link: the peer started again");
+            } else {
+                crate::info!("[link] linked to its peer");
+            }
+            self.link_ended(h);
+        }
+        let mut buf = [0u8; control::PACKET_MAX];
+        loop {
+            let Some(peer) = self.link.as_ref().and_then(crate::link::Link::peer) else {
+                return any;
+            };
+            match peer.try_recv(&mut buf) {
+                Ok(Recv::Packet(n, mut fds)) => {
+                    any = true;
+                    let pkt = &buf[..n];
+                    match pkt.first() {
+                        Some(&link::OWNER) if fds.len() <= link::OWNER_HANDLES_MAX => {
+                            match OwnerFact::parse(pkt) {
+                                Some(fact) => {
+                                    let key = (fact.slot, fact.generation);
+                                    if !self.link_owners.contains(&key) {
+                                        self.link_owners.push(key);
+                                    }
+                                    h.owner(fact, fds.pop());
+                                }
+                                None => crate::warn!("[link] a malformed OWNER dropped"),
+                            }
+                        }
+                        Some(&link::OWNER_GONE) => match link::parse_owner_gone(pkt) {
+                            Some((s, g)) => {
+                                self.link_owners.retain(|o| *o != (s, g));
+                                h.owner_gone(s, g);
+                            }
+                            None => crate::warn!("[link] a malformed OWNER_GONE dropped"),
+                        },
+                        _ => crate::warn!("[link] an unexpected message dropped"),
+                    }
+                }
+                Ok(Recv::Empty) => return any,
+                Ok(Recv::Closed) | Err(_) => {
+                    crate::warn!(
+                        "[link] the peer is gone: the owners it told are gone with it until the \
+                         spawner links it again"
+                    );
+                    if let Some(l) = self.link.as_mut() {
+                        l.drop_peer();
+                    }
+                    self.link_ended(h);
+                    return true;
+                }
+            }
+        }
     }
 
     /// Send records to the runtime outside a handler.

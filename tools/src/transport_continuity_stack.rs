@@ -8,12 +8,9 @@
 //! standby's import into a shadow, ARM and ACTIVATE — over FXTC and CT_TLS
 //! records laid out as `ip` and `tls` write them. The graph-level migration
 //! over the real modules is `tests/host/transport_continuity_move.sh`.
-#![allow(
-    dead_code,
-    reason = "the contract and core are mounted whole; the bridge reaches a part"
-)]
 
 use fluxor_abi::contracts::net::session_ctrl as sc;
+use fluxor_abi::wire::{crc32, le};
 
 pub use fluxor_sdk::cores::session_handoff::*;
 pub use fluxor_sdk::cores::transport_continuity::*;
@@ -994,7 +991,7 @@ mod tests {
                     let mut b = flow.to_vec();
                     b.extend_from_slice(&epoch.to_le_bytes());
                     b.extend_from_slice(&1u32.to_le_bytes());
-                    b.extend_from_slice(&handoff_crc32(&rec).to_le_bytes());
+                    b.extend_from_slice(&crc32(&rec).to_le_bytes());
                     self.sent
                         .push_back(sc_frame(sc::CMD_SC_CHECKPOINT_COMMIT, &b));
                     self.reply(flow, epoch, sc::CR_CUT, sc::STATUS_OK, &[0; 43]);
@@ -1008,7 +1005,7 @@ mod tests {
                     self.reply(flow, epoch, sc::CR_CHECKPOINT_ACK, sc::STATUS_OK, &[0; 8]);
                 }
                 sc::CMD_SC_CHECKPOINT_COMMIT => {
-                    let ok = handoff_crc32(&self.shadow).to_le_bytes() == p[24..28];
+                    let ok = crc32(&self.shadow).to_le_bytes() == p[24..28];
                     self.imported = ok.then(|| self.shadow.clone());
                     let st = if ok {
                         sc::STATUS_OK
@@ -1102,7 +1099,7 @@ mod tests {
     /// tests below hold to it.
     #[expect(
         clippy::unnecessary_box_returns,
-        reason = "the value is built in heap memory: it is larger than a test thread's stack"
+        reason = "a `TcStack` is larger than a test thread's stack, so it is zeroed in the heap"
     )]
     unsafe fn zeroed<T>() -> Box<T> {
         // SAFETY: the caller's.

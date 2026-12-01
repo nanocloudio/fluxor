@@ -8,7 +8,7 @@ use crate::*;
 /// `tag`: params TLV tag number for this module's param.
 /// `value`: pointer to raw value bytes.
 /// `len`: value byte count (max 250).
-/// Returns 0 on success, negative errno on error.
+/// Returns 0 on success, negative answer on error.
 #[inline(always)]
 pub unsafe fn dev_param_store(sys: &SyscallTable, tag: u8, value: *const u8, len: usize) -> i32 {
     let mut buf = [0u8; 252]; // 1 tag + 250 max value + 1 spare

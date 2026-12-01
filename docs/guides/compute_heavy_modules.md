@@ -60,7 +60,7 @@ The scheduler arms the step guard with the step deadline before
 `Continue` after its deadline has passed is a timeout fault. The deadline is
 a fault threshold: it is not the time a step is expected to take, and it
 does not stop the step. An ungated module that runs on is not interrupted
-on any target, and the Linux and wasm hosts do not observe the overrun at
+on any target, and the process host and wasm do not observe the overrun at
 all; a gated (`contained` or `isolated`) module is forced out at its
 deadline. The table in
 [scheduler.md](../architecture/scheduler.md#deadline-enforcement) says how
@@ -108,7 +108,7 @@ lets the step deadline rise towards the ceiling without the multiplier
 carrying the burst past it. For a module of a workload the kernel applies
 the same two bounds, to the step deadline as well as the burst, against
 the node's own ticks when the workload is admitted, and refuses the
-workload with `ERANGE`. A module that declares neither deadline runs on
+workload with `SHORT_BUFFER`. A module that declares neither deadline runs on
 the defaults and is not measured against the cap.
 
 The build also warns when the step deadlines declared in one domain sum to

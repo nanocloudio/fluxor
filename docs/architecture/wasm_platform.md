@@ -1,8 +1,8 @@
 # WASM Platform Target
 
 The WASM target is one of Fluxor's platforms, alongside the bare-metal
-silicon (`rp2040`, `rp2350`, `bcm2712`), `uefi`, and `linux` (a Linux
-user process). One binary runs on any host environment that provides the
+silicon (`rp2040`, `rp2350`, `bcm2712`), `uefi`, and the process hosts
+(a kernel running as a user process of a host OS). One binary runs on any host environment that provides the
 fixed host import surface, without the kernel or modules changing. The
 browser is the host Fluxor ships ([wasm_browser_host.md](wasm_browser_host.md));
 the import surface is host-neutral so other embeddings (a standalone
@@ -43,7 +43,7 @@ It does not define:
 | `rp2350`  | thumbv8m PIC ELF      | `.fmod`       | `.uf2`        |
 | `bcm2712` | aarch64 PIC ELF       | `.fmod`       | `.img`        |
 | `uefi`    | aarch64 PIC ELF       | `.fmod`       | `.img`        |
-| `linux`   | aarch64 PIC ELF       | `.fmod`       | `node.img`    |
+| process host | aarch64 PIC ELF    | `.fmod`       | `node.img`    |
 | `wasm`    | wasm32 module         | `.fmod`       | `.wasm`       |
 
 Three rules carry across:
@@ -56,7 +56,7 @@ Three rules carry across:
    code inside the envelope changes.
 3. The `fluxor build` tool selects modules and packages them with the
    kernel into the target's image format: a firmware image, a node
-   image (`node.img`) on Linux, a wasm bundle on wasm.
+   image (`node.img`) on a process host, a wasm bundle on wasm.
 
 The WASM target follows all three: one envelope, one manifest, one
 build tool.
@@ -186,7 +186,7 @@ The time and log imports fill the role the platform timer and UART
 logging fill on rp2350. `host_csprng_fill` fills a buffer with
 cryptographically secure random bytes (browser hosts delegate to
 `crypto.getRandomValues`); hosts that cannot provide a CSPRNG must
-return a negative errno, because TLS and key generation treat this as
+return a negative answer, because TLS and key generation treat this as
 cryptographic entropy. A successful fill returns 0, not the byte count —
 the value is propagated unchanged to callers that test it against 0.
 
@@ -210,7 +210,7 @@ host_instantiate_module(
     bytes_len: usize,
     name_ptr: *const u8,           // the module's image name, UTF-8
     name_len: usize,
-) -> i32           // module_handle, or negative errno
+) -> i32           // module_handle, or negative answer
 
 host_invoke_module(
     handle: i32,
@@ -220,7 +220,7 @@ host_invoke_module(
     args_len: usize,
     ret_ptr: *mut u8,              // host writes the i32 return value here
     ret_cap: usize,
-) -> i32                           // bytes written to ret_ptr, or negative errno
+) -> i32                           // bytes written to ret_ptr, or negative answer
 
 host_destroy_module(handle: i32) -> i32
 
@@ -264,7 +264,7 @@ copies every pointer argument through kernel scratch
 the result back: both spans of a `provider_call` (`arg` and `data`), a
 read's or peek's buffer, a query's answer. A zero-copy channel lend
 names kernel memory the module cannot address, so `ACQUIRE_WRITE`,
-`ACQUIRE_READ` and `ACQUIRE_INPLACE` answer `ENOTSUP` across the bridge
+`ACQUIRE_READ` and `ACQUIRE_INPLACE` answer `WRONG_MODE` across the bridge
 and the module uses `channel_read` / `channel_write`.
 
 Heap functions live module-side (§4), so they are not in the import
@@ -287,12 +287,12 @@ used by surface modules: each is a module the graph places, whose own
 The kernel exports its entry points:
 
 ```text
-kernel_init() -> i32      // 0, or a negative errno
+kernel_init() -> i32      // 0, or a negative answer
 kernel_step() -> u32      // one tick pass; a wait hint in ms (16, about 60 Hz)
 ```
 
 `kernel_step` runs one pass of the pass engine, the same one RP and
-Linux run ([scheduler.md](scheduler.md#passes)), so step outcomes, fault
+the process host run ([scheduler.md](scheduler.md#passes)), so step outcomes, fault
 transitions and step-period gating behave identically. The host calls it
 in a loop appropriate to its environment; the browser host calls it from
 `requestAnimationFrame` in bounded synchronous bursts, or from a Web

@@ -12,6 +12,7 @@
 //! state, so the state arena needs no lock; other cores read only the
 //! word-sized occupancy figures. See `docs/architecture/concurrency.md`.
 use crate::abi::wire::fmod::{signing_envelope, ManifestLayout, MANIFEST_MAGIC};
+use crate::abi::wire::le;
 use crate::abi::SyscallTable;
 use crate::kernel::boot::config::read_layout;
 use crate::kernel::exec::scheduler::ModuleId;
@@ -29,14 +30,9 @@ pub const MODULE_TABLE_MAGIC: u32 = 0x544D5846;
 /// Module magic: "FXMD"
 pub const MODULE_MAGIC: u32 = 0x444D5846;
 
-/// Hard ceiling on the size of the on-disk modules blob (the FXMT
-/// module table + every module payload concatenated). Used by
-/// `init_from_blob` to reject a tampered table header that claims
-/// more than this. Set to 8 MiB — comfortably above the largest
-/// realistic firmware bundle (largest protocol modules sit at ~300
-/// KB; even a hundred of those + the table would not exceed 4 MB).
-/// Bumping this requires re-validating the platform's mapped modules
-/// region against the new ceiling.
+/// Ceiling on the size of the on-disk modules blob (the FXMT module table
+/// and every module payload concatenated): `init_from_blob` refuses a table
+/// header that claims more. Each platform's mapped modules region holds it.
 pub const MAX_MODULES_BLOB_SIZE: usize = 8 * 1024 * 1024;
 // Module params are never copied into a loader buffer: a module, pending or
 // not, holds a pointer to its params in the resident config blob (or the
@@ -106,7 +102,7 @@ pub enum LoaderError {
     /// ungated.
     Unattested,
     /// The module attests an ABI surface other than this kernel's: its
-    /// hardcoded opcode, errno and flag numbers are another substrate's.
+    /// hardcoded opcode, answer and flag numbers are another substrate's.
     SurfaceMismatch,
     /// The module asked for `protection: isolated` on a target whose kernel
     /// does not isolate modules.
@@ -134,7 +130,7 @@ pub enum LoaderError {
     /// The module serves lanes and the kernel cannot hold them: a workload
     /// module (only a node module serves lanes), another target under its
     /// name, or more lanes or targets than the kernel holds
-    /// (`lanes::declare`'s errno).
+    /// (`lanes::declare`'s answer).
     LanesRefused(i32),
 }
 impl LoaderError {
@@ -221,14 +217,12 @@ impl LoaderError {
 #[inline]
 unsafe fn read_table_header(ptr: *const u8) -> ModuleTableHeader {
     let h = core::slice::from_raw_parts(ptr, fmod_table::HEADER_SIZE);
-    let u16_at = |at: usize| u16::from_le_bytes([h[at], h[at + 1]]);
-    let u32_at = |at: usize| u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
     ModuleTableHeader {
-        magic: u32_at(fmod_table::MAGIC),
-        version: u16_at(fmod_table::VERSION),
-        module_count: u16_at(fmod_table::MODULE_COUNT),
-        total_size: u32_at(fmod_table::TOTAL_SIZE),
-        program_section_offset: u32_at(fmod_table::PROGRAM_SECTION_OFFSET),
+        magic: le::read_u32(h, fmod_table::MAGIC),
+        version: le::read_u16(h, fmod_table::VERSION),
+        module_count: le::read_u16(h, fmod_table::MODULE_COUNT),
+        total_size: le::read_u32(h, fmod_table::TOTAL_SIZE),
+        program_section_offset: le::read_u32(h, fmod_table::PROGRAM_SECTION_OFFSET),
     }
 }
 /// Read a ModuleTableEntry from flash at the given index.
@@ -242,11 +236,10 @@ unsafe fn read_table_entry(base: *const u8, index: usize) -> ModuleTableEntry {
         base.add(index * fmod_table::ENTRY_SIZE),
         fmod_table::ENTRY_SIZE,
     );
-    let u32_at = |at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]);
     ModuleTableEntry {
-        name_hash: u32_at(fmod_table::ENTRY_NAME_HASH),
-        offset: u32_at(fmod_table::ENTRY_OFFSET),
-        size: u32_at(fmod_table::ENTRY_SIZE_AT),
+        name_hash: le::read_u32(e, fmod_table::ENTRY_NAME_HASH),
+        offset: le::read_u32(e, fmod_table::ENTRY_OFFSET),
+        size: le::read_u32(e, fmod_table::ENTRY_SIZE_AT),
     }
 }
 /// Read a ModuleHeader from flash.
@@ -337,7 +330,7 @@ struct ProviderAutoRegister {
 }
 /// Declare the lanes a module serves as its construction succeeds, before
 /// it is committed: a node module only, since a workload's modules are
-/// reached by lanes, never serve them. 0, or the errno that refuses the
+/// reached by lanes, never serve them. 0, or the answer that refuses the
 /// module ([`LoaderError::LanesRefused`]), so a graph never runs with lanes
 /// nothing serves.
 #[inline(never)]
@@ -347,7 +340,7 @@ fn declare_lanes(idx: usize, name: &str, lanes: Option<usize>) -> i32 {
     };
     if !crate::kernel::exec::scheduler::module_owner(idx).is_node() {
         crate::error!("[inst] {name} declares lanes, which only a node module serves");
-        return crate::kernel::sys::errno::EACCES;
+        return crate::kernel::sys::answer::DENIED;
     }
     let rc = crate::kernel::workload::lanes::declare(
         idx,
@@ -1713,7 +1706,7 @@ fn check_attestation(
     let manifest_size = manifest_data.len();
     // ABI-surface attestation, for EVERY module, signed or not:
     // a module built against a different surface than this
-    // kernel's carries another substrate's opcode, errno and
+    // kernel's carries another substrate's opcode, answer and
     // flag numbers, and signing it does not make them right.
     // The attestation sits at its CANONICAL offset — after the
     // integrity hash and the signature block, each where
@@ -1793,14 +1786,11 @@ fn check_integrity(
     let stored_hash = &manifest_data[hash_offset..hash_offset + 32];
     use crate::kernel::security::crypto::sha256::Sha256;
     let mut hasher = Sha256::new();
-    // The stored integrity hash covers code||data — a corruption
-    // check (recomputable by anyone, so no authenticity on its
-    // own). AUTHENTICITY over the full security envelope (header,
-    // export table, schema, manifest capability metadata) is the
-    // SIGNATURE's job — see the `signing_envelope` hash in
-    // the signature-verification block below, which the Ed25519
-    // signature is taken over. Keeping integrity as code||data
-    // keeps unsigned/dev modules loadable (pack stamps the same).
+    // The stored integrity hash covers code||data: a corruption check
+    // anyone can recompute, so no authenticity of its own. Authenticity
+    // over the whole envelope (header, export table, schema, manifest
+    // metadata) is the Ed25519 signature's, over `signing_envelope` below;
+    // an unsigned module is checked for integrity alone.
     let code_ptr = module.code_base();
     // SAFETY: code section is `code_size` bytes from code_base(),
     // inside the validated entry footprint.
@@ -2048,7 +2038,7 @@ fn invoke_init_protected(module: &LoadedModule, module_idx: usize) -> Result<(),
 /// carries.
 fn construction_outcome(rc: i32) -> i32 {
     if crate::kernel::exec::step_guard::check_and_clear_timeout() {
-        crate::kernel::sys::errno::ETIMEDOUT
+        crate::kernel::sys::answer::TIMED_OUT
     } else {
         rc
     }
@@ -2328,7 +2318,7 @@ impl DynamicModule {
             // A gated module drains unprivileged, like every other entry.
             Some(f) if self.level.is_gated() => gated_entry(f as usize, self.state_ptr),
             Some(f) => call_drain(f, self.state_ptr),
-            None => -1,
+            None => crate::kernel::sys::answer::UNKNOWN_OP,
         }
     }
     /// Returns true if this module exports module_drain.
@@ -2700,15 +2690,15 @@ impl DynamicModule {
                 gateway::register(inst_idx, code, heap, &[state, heap]);
             }
             built.gateway = true;
-            if !crate::kernel::sys::hal::protection_register_module(
-                inst_idx,
-                module.code_base() as usize,
-                module.header.code_size as usize,
+            let regions = crate::kernel::sys::hal::ModuleRegions {
+                code_base: module.code_base() as usize,
+                code_size: module.header.code_size as usize,
                 state_ptr,
-                state_map_size,
-                iso_heap_ptr,
-                iso_heap_map_size,
-            ) {
+                state_size: state_map_size,
+                heap_ptr: iso_heap_ptr,
+                heap_size: iso_heap_map_size,
+            };
+            if !crate::kernel::sys::hal::protection_register_module(inst_idx, &regions) {
                 return Err(LoaderError::ProtectionUnavailable);
             }
             built.protection = true;

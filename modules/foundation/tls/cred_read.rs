@@ -232,20 +232,6 @@ fn marker<'a>(t: &'a [u8], head: &[u8]) -> Option<&'a [u8]> {
     Some(&t[head.len()..t.len() - 5])
 }
 
-/// Whether `b` occurs in `t`. A loop rather than `<[u8]>::contains`, whose
-/// byte specialisation calls into `core`'s `memchr`, which a module image
-/// does not link.
-fn has_byte(t: &[u8], b: u8) -> bool {
-    let mut i = 0;
-    while i < t.len() {
-        if t[i] == b {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// A base64 digit's value, or 255.
 fn b64_value(c: u8) -> u8 {
     match c {
@@ -264,7 +250,7 @@ struct CredFile {
     path_len: u8,
     /// The path was longer than `CRED_PATH_MAX`, or not absolute.
     bad_path: bool,
-    fd: i32,
+    handle: i32,
     raw: usize,
     out_len: usize,
     dec: PemDec,
@@ -273,7 +259,7 @@ struct CredFile {
     digest: [u8; 32],
     len: usize,
     /// The last unreadable answer.
-    errno: i32,
+    answer: i32,
 }
 
 impl CredFile {
@@ -299,16 +285,16 @@ impl CredFile {
 
     /// Drop a read in progress.
     unsafe fn abandon(&mut self, sys: &SyscallTable) {
-        if self.fd >= 0 {
+        if self.handle >= 0 {
             let _ = (sys.provider_call)(
-                self.fd,
+                self.handle,
                 abi::contracts::storage::fs::CLOSE,
                 core::ptr::null_mut(),
                 0,
                 core::ptr::null_mut(),
                 0,
             );
-            self.fd = -1;
+            self.handle = -1;
         }
     }
 
@@ -316,19 +302,19 @@ impl CredFile {
     /// file of more than `raw_max` raw bytes is refused as malformed.
     unsafe fn pump(&mut self, sys: &SyscallTable, out: *mut u8, cap: usize, raw_max: usize) -> u8 {
         use abi::contracts::storage::fs;
-        if self.fd < 0 {
+        if self.handle < 0 {
             let mut p = [0u8; CRED_PATH_MAX + 1];
             let n = self.path_len as usize;
             p[..n].copy_from_slice(&self.path[..n]);
             let rc = (sys.provider_call)(-1, fs::OPEN, p.as_mut_ptr(), n, core::ptr::null_mut(), 0);
-            if rc == abi::errno::EAGAIN || rc == abi::errno::EINPROGRESS {
+            if rc == abi::answer::RETRY || rc == abi::answer::IN_PROGRESS {
                 return CF_PENDING;
             }
             if rc < 0 {
-                self.errno = rc;
+                self.answer = rc;
                 return CF_UNREADABLE;
             }
-            self.fd = rc;
+            self.handle = rc;
             self.raw = 0;
             self.out_len = 0;
             self.dec = PemDec::new(self.dec.key);
@@ -339,18 +325,18 @@ impl CredFile {
         while reads < CRED_READS_PER_STEP {
             reads += 1;
             let r = (sys.provider_call)(
-                self.fd,
+                self.handle,
                 fs::READ,
                 core::ptr::null_mut(),
                 0,
                 chunk.as_mut_ptr(),
                 CRED_CHUNK,
             );
-            if r == abi::errno::EAGAIN {
+            if r == abi::answer::RETRY {
                 return CF_PENDING;
             }
             if r < 0 || r as usize > CRED_CHUNK {
-                self.errno = if r < 0 { r } else { abi::errno::EINVAL };
+                self.answer = if r < 0 { r } else { abi::answer::INVALID };
                 self.abandon(sys);
                 return CF_UNREADABLE;
             }

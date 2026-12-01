@@ -3,7 +3,7 @@
 // Layer: contracts/storage (public, stable).
 //
 // The kernel only routes; a provider module (`fat32` on bare metal,
-// `linux_fs_dispatch` on the host) implements the opcodes. For
+// the host filesystem on a process host) implements the opcodes. For
 // streaming workloads, channel-based file transport (producer
 // publishes bytes, consumer reads; seek/eof via channel IOCTL
 // sideband) is usually the better shape — this contract is for
@@ -17,14 +17,14 @@
 // a call: a call does only bounded CPU work and answers in one of three
 // ways.
 //
-//   - **A result** — 0, a count, a handle, or a real errno — decided now.
-//   - **`EAGAIN` (-11): not now, ask again.** Nothing was consumed and no
+//   - **A result** — 0, a count, a handle, or a real answer — decided now.
+//   - **`RETRY` (-11): not now, ask again.** Nothing was consumed and no
 //     state moved: no cursor, no file offset, no directory change. The
 //     caller may re-ask later with any arguments. Causes include the mount
 //     not being up, a bounded resource being exhausted, the device being
 //     busy, the data not yet being in the provider's cache, or another
 //     operation holding the provider's slot for taken operations.
-//   - **`EINPROGRESS` (-36): taken, not yet decided.** Only for the
+//   - **`IN_PROGRESS` (-36): taken, not yet decided.** Only for the
 //     multi-step operations listed below, with the wording of
 //     `storage/object.rs`. The provider has started the operation. The
 //     caller re-asks with **byte-identical** (opcode, handle, arg bytes);
@@ -33,41 +33,41 @@
 //     operation still completes, in order. An uncollected decision is
 //     dropped once a different operation needs the slot after the first has
 //     finished. A provider that decides inside the call never answers
-//     `EINPROGRESS`. A provider recognises a re-ask by the request's bytes
+//     `IN_PROGRESS`. A provider recognises a re-ask by the request's bytes
 //     in full; one whose argument is longer than it can keep whole refuses
-//     it at once (`E2BIG`) rather than risk handing it another request's
+//     it at once (`TOO_BIG`) rather than risk handing it another request's
 //     decision.
 //
 // Per operation:
 //
 //   - `READ` and `WRITE` (and `WRITE_ASYNC`) answer the number of bytes
-//     moved, which may be short. They answer `EAGAIN` only when zero bytes
+//     moved, which may be short. They answer `RETRY` only when zero bytes
 //     moved; once any byte has moved they answer the short count, never
-//     `EAGAIN`. A written prefix belongs to the provider from then on: it
+//     `RETRY`. A written prefix belongs to the provider from then on: it
 //     holds it and writes it back in the background. A `READ` whose sectors
-//     are not cached starts fetching them and answers `EAGAIN` (or the short
+//     are not cached starts fetching them and answers `RETRY` (or the short
 //     count of what was already cached). A provider never keeps a pointer
 //     into a caller's buffer past the call.
 //   - `SEEK`, `STAT`, `OPEN`, `OPENDIR`, `READDIR` and `READLINK` answer the
-//     result or `EAGAIN`, with the data they need being fetched meanwhile.
+//     result or `RETRY`, with the data they need being fetched meanwhile.
 //     Directory walks keep resumable cursors.
 //   - `FSYNC`, `FSYNC_NAME`, `RENAME`, `MKDIR`, `RMDIR`, `UNLINK`, `LINK`,
-//     `TRUNCATE`, `PREALLOCATE` and `OPEN_CREATE` may answer `EINPROGRESS`
+//     `TRUNCATE`, `PREALLOCATE` and `OPEN_CREATE` may answer `IN_PROGRESS`
 //     and decide on a later ask. Every durability and ordering guarantee
 //     stated for them below holds **on the final 0 answer**.
 //   - `FSYNC_SUBMIT` / `FSYNC_POLL` keep their pipelined-ticket semantics.
-//     `FSYNC_SUBMIT` does no synchronous device work: it answers `EAGAIN`
+//     `FSYNC_SUBMIT` does no synchronous device work: it answers `RETRY`
 //     when it cannot open a fence without waiting.
 //   - `CLOSE` never waits and always releases the handle (the kernel's
 //     `provider_close` releases it whatever the provider answers). Dirty
 //     data and metadata are written back in the provider's step after the
-//     close. It answers 0 or `EBADF`, and does not report write-back
+//     close. It answers 0 or `BAD_HANDLE`, and does not report write-back
 //     failures: durability comes only from `FSYNC`, `FSYNC_SUBMIT`/`POLL` or
 //     `FSYNC_NAME`, so a caller that needs it fences before closing.
 //
-// A consumer never treats `EAGAIN` or `EINPROGRESS` as a failure, as the
-// end of the data, or as absence (see `errno_classes`). On `EINPROGRESS`
-// it keeps the exact request and re-asks on a later step; on `EAGAIN` it
+// A consumer never treats `RETRY` or `IN_PROGRESS` as a failure, as the
+// end of the data, or as absence (see `answer_classes`). On `IN_PROGRESS`
+// it keeps the exact request and re-asks on a later step; on `RETRY` it
 // retries on a later step. A multi-call sequence (write a file, fsync,
 // rename) is a step machine that resumes where it stopped, never restarting
 // from the beginning. `READ`/`WRITE` callers advance by what moved. A
@@ -95,7 +95,7 @@
 //     as part of `RENAME`.
 //
 // File `FSYNC` is not name publication on any provider. A consumer that
-// creates a recovery artefact and fsyncs only its FD can crash into a
+// creates a recovery artefact and fsyncs only its file can crash into a
 // state where durable bytes have no discoverable name. Durable
 // publication is one of two shapes:
 //
@@ -135,43 +135,43 @@
 // the same fence as `BIND` and `RENAME` there.
 
 /// Release a handle. Never waits and always releases: the handle is gone
-/// whatever the answer. Returns 0, or `EBADF` for a handle that is not open.
+/// whatever the answer. Returns 0, or `BAD_HANDLE` for a handle that is not open.
 /// Unwritten data and size metadata are written back by the provider's step
 /// after the close; their failure is not reported here. A caller that needs
 /// durability fences (`FSYNC`, `FSYNC_SUBMIT`/`FSYNC_POLL`, `FSYNC_NAME`)
 /// before closing.
 pub use super::super::super::registry::fs::CLOSE;
 /// Open a file by path. `handle = -1`; `arg` is the UTF-8 path. Returns a
-/// tagged FD, a negative errno, or `EAGAIN` while what the walk needs is
+/// tagged file, a negative answer, or `RETRY` while what the walk needs is
 /// still being fetched.
 pub use super::super::super::registry::fs::OPEN;
-/// Read from the FD's offset. `handle=file`; `arg` is empty and the bytes
-/// land in `data`, as many as it holds. Returns the bytes read — possibly short — 0 at end of file, or `EAGAIN`
+/// Read from the file's offset. `handle=file`; `arg` is empty and the bytes
+/// land in `data`, as many as it holds. Returns the bytes read — possibly short — 0 at end of file, or `RETRY`
 /// when no byte could be read yet (the data is being fetched). Once a byte
-/// has moved the answer is the short count, never `EAGAIN`; the offset
+/// has moved the answer is the short count, never `RETRY`; the offset
 /// advances by exactly what was answered.
 pub use super::super::super::registry::fs::READ;
 /// Set the absolute read/write offset. `handle=file`.
 ///
 /// `arg` in is exactly [`seek::ARG_LEN`] bytes, `[offset: u64 LE]`
-/// ([`seek::encode`] / [`seek::parse`]); any other length is `EINVAL`.
+/// ([`seek::encode`] / [`seek::parse`]); any other length is `INVALID`.
 ///
-/// Returns 0 or a negative errno. A provider whose backing format cannot
-/// address the requested offset returns `EINVAL`; `fat32` does so past
+/// Returns 0 or a negative answer. A provider whose backing format cannot
+/// address the requested offset returns `INVALID`; `fat32` does so past
 /// 4 GiB, which is the format's own file-size ceiling.
 ///
-/// `EAGAIN` while the chain walk to the offset needs data still being
+/// `RETRY` while the chain walk to the offset needs data still being
 /// fetched; the offset has not moved.
 pub use super::super::super::registry::fs::SEEK;
 
 /// Byte-durability fence: commit this file's contents and its own recorded
 /// size past the device's volatile cache. `handle=file`.
 ///
-/// May answer `EINPROGRESS`: the fence is taken and the caller re-asks with
-/// the same request until it is decided. The final 0 means the FD's bytes
+/// May answer `IN_PROGRESS`: the fence is taken and the caller re-asks with
+/// the same request until it is decided. The final 0 means the file's bytes
 /// written before the fence was taken, and size metadata covering them, are
 /// durable — data reaching media before the size that describes it — and the
-/// achieved fence is `LocalDurable { device_id }`. A negative errno is a
+/// achieved fence is `LocalDurable { device_id }`. A negative answer is a
 /// failed fence.
 ///
 /// It does NOT publish the name that finds the file — see [`FSYNC_NAME`]
@@ -181,7 +181,7 @@ pub use super::super::super::registry::fs::FSYNC;
 ///
 /// `arg` out is exactly [`stat::LEN`] bytes, one [`Stat`] record:
 /// `[size: u64 LE][mtime: u64 LE][ino: u64 LE][nlink: u32 LE][0: u32]`.
-/// Any other length is `EINVAL`. Returns 0 or a negative errno. `mtime` is
+/// Any other length is `INVALID`. Returns 0 or a negative answer. `mtime` is
 /// seconds since the Unix epoch, 0 when the volume carries no stamp.
 ///
 /// # The object-model fields
@@ -208,7 +208,7 @@ pub use super::super::super::registry::fs::FSYNC;
 ///     true.
 pub use super::super::super::registry::fs::STAT;
 /// Write data. `handle=file`; `arg` is empty and `data` holds the bytes.
-/// Returns the bytes taken, which may be short; `EAGAIN` only when none were. The caller
+/// Returns the bytes taken, which may be short; `RETRY` only when none were. The caller
 /// advances by the answer. Taken bytes belong to the provider, which writes
 /// them back in the background; they are volatile until a fence.
 pub use super::super::super::registry::fs::WRITE;
@@ -216,10 +216,10 @@ pub use super::super::super::registry::fs::WRITE;
 /// Open a directory for enumeration.
 ///
 /// `handle = -1`; `arg` points at the directory path (UTF-8, no null
-/// terminator), `arg_len` is the path length. Returns a directory FD
+/// terminator), `arg_len` is the path length. Returns a directory file
 /// (non-negative) that shares the same handle pool as files — so
-/// `CLOSE` works uniformly on both — or a negative errno
-/// (`-2 ENOENT`, `-20 ENOTDIR`, `-23 ENFILE` etc.).
+/// `CLOSE` works uniformly on both — or a negative answer
+/// (`-2 NOT_FOUND`, `-20 NOT_DIRECTORY`, `-23 TOO_MANY_OPEN` etc.).
 ///
 /// The directory is positioned at its first entry; successive
 /// `READDIR` calls advance through the chain.
@@ -227,7 +227,7 @@ pub use super::super::super::registry::fs::OPENDIR;
 
 /// Read the next batch of directory entries from a `OPENDIR` handle.
 ///
-/// `handle` is the dir FD; `arg` is empty and `data` is the output
+/// `handle` is the dir file; `arg` is empty and `data` is the output
 /// buffer. The provider fills as many whole entries as fit, advances its internal cursor, and returns the number of
 /// bytes written (positive) or `0` once the directory is fully
 /// drained. The caller iterates by calling `READDIR` until it gets
@@ -249,20 +249,19 @@ pub use super::super::super::registry::fs::OPENDIR;
 /// callers don't see them.
 ///
 /// If `data` is too small to hold even one entry, the provider
-/// returns `-7 E2BIG` without advancing the cursor so the caller can
+/// returns `-7 TOO_BIG` without advancing the cursor so the caller can
 /// retry with a larger one.
 pub use super::super::super::registry::fs::READDIR;
 
 /// Open a file with create-on-missing semantics. Same arg layout as
 /// `OPEN` — `handle = -1`, `arg` is the UTF-8 path, `arg_len` is
 /// its length — but providers create the file with O_RDWR|O_CREAT
-/// when it doesn't exist. Returns a tagged FD or a negative errno.
+/// when it doesn't exist. Returns a tagged file or a negative answer.
 ///
-/// Distinct from `OPEN` so the existing "no auto-create" policy on
-/// `OPEN` stays loud about typo'd paths (`OPEN /api/nope.png`
-/// should 404, not 200-create-empty). Callers that legitimately
-/// need to create a file on first boot (a per-PIC write-ahead log,
-/// content-addressed body files) opt into `OPEN_CREATE` explicitly.
+/// Distinct from `OPEN`, which never creates, so a mistyped path is
+/// an error (`OPEN /api/nope.png` is a 404, not an empty file).
+/// Callers that create a file on first boot (a write-ahead log,
+/// content-addressed body files) ask for `OPEN_CREATE`.
 ///
 /// # Capability discovery — query `CAPS` first
 ///
@@ -272,7 +271,7 @@ pub use super::super::super::registry::fs::READDIR;
 /// branch on `caps::OPEN_CREATE` before invoking this opcode if they
 /// want a portable result.
 ///
-/// Providers without write support return `ENOSYS` (`-38`) here,
+/// Providers without write support return `UNKNOWN_OP` (`-38`) here,
 /// so callers that skip the `CAPS` check still get a clean error
 /// — they just won't know up-front whether the call would
 /// succeed.
@@ -285,25 +284,25 @@ pub use super::super::super::registry::fs::OPEN_CREATE;
 /// Remove a filesystem entry by path.
 ///
 /// `handle = -1`; `arg` points at the UTF-8 path without a NUL terminator and
-/// `arg_len` is its byte length. Returns `0` on success or a negative errno.
-/// Providers that do not support mutation return `ENOSYS` and leave
+/// `arg_len` is its byte length. Returns `0` on success or a negative answer.
+/// Providers that do not support mutation return `UNKNOWN_OP` and leave
 /// [`caps::UNLINK`] clear.
 pub use super::super::super::registry::fs::UNLINK;
 
 /// Create a single directory by path. The parent must already exist (this is
-/// `mkdir`, not `mkdir -p`); a missing parent returns `ENOENT`. An existing
+/// `mkdir`, not `mkdir -p`); a missing parent returns `NOT_FOUND`. An existing
 /// directory at the path is success, so callers that create each level
 /// top-down (e.g. `scp -r`, which sends one `D` per level) can re-issue safely.
 /// Normatively `storage.namespace::BIND(kind=namespace)` — see
 /// `namespace.rs::BIND` for the fused/split equivalence.
 ///
 /// `handle = -1`; `arg` points at the UTF-8 path without a NUL terminator and
-/// `arg_len` is its byte length. Returns `0` on success or a negative errno.
-/// Providers that do not support mutation return `ENOSYS` and leave
+/// `arg_len` is its byte length. Returns `0` on success or a negative answer.
+/// Providers that do not support mutation return `UNKNOWN_OP` and leave
 /// [`caps::MKDIR`] clear.
 pub use super::super::super::registry::fs::MKDIR;
 
-/// Reserve a fixed-capacity file through an existing writable FD.
+/// Reserve a fixed-capacity file through an existing writable file.
 ///
 /// `arg` is `[capacity: u32 LE]`. Providers allocate enough physical storage
 /// for `capacity`, persist the file's directory/inode size once, and leave the
@@ -311,11 +310,11 @@ pub use super::super::super::registry::fs::MKDIR;
 /// do not change file size, allowing append logs to use an in-band terminator
 /// without rewriting size metadata at every durability fence.
 ///
-/// Returns `0` on success or a negative errno, and may answer `EINPROGRESS`
+/// Returns `0` on success or a negative answer, and may answer `IN_PROGRESS`
 /// first: reserving a large capacity takes many steps. The operation is
 /// deliberately distinct from sparse truncate: the final 0 promises that the
 /// capacity is physically backed and crash-visible. Providers without that guarantee
-/// return `ENOSYS` and leave [`caps::PREALLOCATE`] clear.
+/// return `UNKNOWN_OP` and leave [`caps::PREALLOCATE`] clear.
 pub use super::super::super::registry::fs::PREALLOCATE;
 
 /// Shrink an existing file to `len` bytes, releasing the storage past the
@@ -324,20 +323,20 @@ pub use super::super::super::registry::fs::PREALLOCATE;
 /// `handle = -1`; `arg` is `[len: u64 LE][path]` — eight length bytes
 /// followed by the UTF-8 path, with `arg_len` covering both.
 ///
-/// Shrink only. A `len` greater than the current size returns `EINVAL`:
+/// Shrink only. A `len` greater than the current size returns `INVALID`:
 /// growing a file by moving its size field would publish storage the file
 /// never wrote as its contents, which on a recycled volume is whatever used
 /// to live there. A caller that wants capacity asks for [`PREALLOCATE`],
 /// which allocates it.
 ///
 /// The new size is durable on the final 0 answer (the call may answer
-/// `EINPROGRESS` first); releasing the storage behind it may be deferred, so a crash can leave a correct shorter file
-/// with storage still attached. Returns `EBUSY` when a writable handle is
-/// open on the file, `EISDIR` for a directory. Providers that do not
-/// support it return `ENOSYS` and leave [`caps::TRUNCATE`] clear.
+/// `IN_PROGRESS` first); releasing the storage behind it may be deferred, so a crash can leave a correct shorter file
+/// with storage still attached. Returns `BUSY` when a writable handle is
+/// open on the file, `IS_DIRECTORY` for a directory. Providers that do not
+/// support it return `UNKNOWN_OP` and leave [`caps::TRUNCATE`] clear.
 pub use super::super::super::registry::fs::TRUNCATE;
 
-/// Write data through an FD that submits now and proves durability
+/// Write data through a file that submits now and proves durability
 /// later — the provider hands the sectors to the block source's async
 /// ring (multiple in flight) and returns. Like plain [`WRITE`], the
 /// bytes are submitted but volatile; the caller establishes durability
@@ -345,7 +344,7 @@ pub use super::super::super::registry::fs::TRUNCATE;
 /// [`FSYNC`]. Same shape as [`WRITE`] (`handle=file`, empty `arg`, the
 /// bytes in `data`). Lets a durable append log (the WAL) pipeline its
 /// writes instead of spin-polling each, the single biggest write-
-/// throughput lever. Providers without the async surface return `ENOSYS`
+/// throughput lever. Providers without the async surface return `UNKNOWN_OP`
 /// and leave [`caps::FSYNC_ASYNC`] clear; callers fall back to `WRITE`.
 ///
 /// A short return is backpressure, not an error: the provider accepted
@@ -354,8 +353,8 @@ pub use super::super::super::registry::fs::TRUNCATE;
 pub use super::super::super::registry::fs::WRITE_ASYNC;
 
 /// Open a non-blocking durability fence over every write issued on this
-/// FD so far. `handle=file`; `arg` is a ≥8-byte output buffer that
-/// receives an opaque `u64` LE ticket. Returns 0, or `EAGAIN` — nothing
+/// file so far. `handle=file`; `arg` is a ≥8-byte output buffer that
+/// receives an opaque `u64` LE ticket. Returns 0, or `RETRY` — nothing
 /// consumed — when the provider cannot open a fence without waiting: no
 /// free fence slot (bounded pipelining depth), or the pending data cannot
 /// be submitted yet. Retry the submit on a later step. The caller polls the
@@ -369,27 +368,27 @@ pub use super::super::super::registry::fs::WRITE_ASYNC;
 /// its byte range **and** its file-size metadata. Callers may keep
 /// writing, growing the file, while the ticket is outstanding; those
 /// later bytes are not attributed to it. Tickets may be polled in any
-/// order and several may be outstanding on one FD.
+/// order and several may be outstanding on one file.
 ///
 /// The provider, not the caller, owns the directory/inode metadata that
 /// records the frontier. A caller never publishes size itself, and no
 /// provider may publish a frontier newer than the polled ticket's.
 ///
-/// The ticket is opaque and provider-scoped: it is valid only on the FD
-/// that produced it, and only until that FD is closed. Presenting it on
-/// another FD, or after `CLOSE`, returns `EINVAL` — never a false
+/// The ticket is opaque and provider-scoped: it is valid only on the file
+/// that produced it, and only until that file is closed. Presenting it on
+/// another file, or after `CLOSE`, returns `INVALID` — never a false
 /// durable.
 pub use super::super::super::registry::fs::FSYNC_SUBMIT;
 
 /// Non-blocking poll of a fence ticket from [`FSYNC_SUBMIT`].
 /// `handle=file`; `arg` holds the `u64` LE ticket. Returns 0 = durable,
-/// 1 = pending, or a negative errno if a fenced write failed or the
-/// ticket is not live on this FD. The caller (WAL) must withhold its
+/// 1 = pending, or a negative answer if a fenced write failed or the
+/// ticket is not live on this file. The caller (WAL) must withhold its
 /// durable acknowledgement until this returns 0.
 ///
 /// ## Exact meaning of a successful poll
 ///
-/// A 0 return proves that every byte written to this FD before the
+/// A 0 return proves that every byte written to this file before the
 /// ticket's [`FSYNC_SUBMIT`], and file-size metadata recording at least
 /// that frontier, are on non-volatile media — the device write cache
 /// included. Data reaches media before the metadata that describes it,
@@ -402,7 +401,7 @@ pub use super::super::super::registry::fs::FSYNC_SUBMIT;
 ///
 /// ## Failure and backpressure
 ///
-/// A negative return latches: the covered writes are unprovable, the FD
+/// A negative return latches: the covered writes are unprovable, the file
 /// does not become `LocalDurable`, and the caller must treat the fence
 /// as failed and recover through checked [`WRITE`] + [`FSYNC`]. A `1`
 /// return may mean either "device writes outstanding" or "metadata
@@ -419,16 +418,16 @@ pub use super::super::super::registry::fs::FSYNC_POLL;
 /// Durably publish the parent-directory entry naming `path`.
 ///
 /// `handle = -1`; `arg` points at the UTF-8 path (no NUL terminator),
-/// `arg_len` is its length. Returns `0` on success or a negative errno, and
-/// may answer `EINPROGRESS` first: 0 means the parent entry is durable.
+/// `arg_len` is its length. Returns `0` on success or a negative answer, and
+/// may answer `IN_PROGRESS` first: 0 means the parent entry is durable.
 ///
 /// ## Why the byte surface needs this opcode
 ///
 /// [`FSYNC`] and [`FSYNC_POLL`] fence a file's *bytes and its own size
-/// metadata* through an open FD. Neither publishes the directory entry
+/// metadata* through an open file. Neither publishes the directory entry
 /// that lets a later mount find the file by name. A consumer that
 /// creates a recovery artefact with [`OPEN_CREATE`], writes it, and
-/// fsyncs the FD has durable bytes reachable by no durable name: after
+/// fsyncs the file has durable bytes reachable by no durable name: after
 /// a power cut the file may be absent, or present with its old contents.
 /// `FSYNC_NAME` is the fence that closes that gap for the operations
 /// this contract already mints names with — [`OPEN_CREATE`], [`MKDIR`],
@@ -444,7 +443,7 @@ pub use super::super::super::registry::fs::FSYNC_POLL;
 /// bytes is legal but pointless: the fence proves only what its own
 /// call covers.
 ///
-/// Providers without durable name publication return `ENOSYS` and leave
+/// Providers without durable name publication return `UNKNOWN_OP` and leave
 /// [`caps::FSYNC_NAME`] clear. A consumer that needs crash-safe
 /// publication MUST check the bit and fail closed when it is absent
 /// rather than treating file [`FSYNC`] as name publication — it is not.
@@ -452,16 +451,16 @@ pub use super::super::super::registry::fs::FSYNC_NAME;
 
 /// Remove an empty directory by path.
 ///
-/// `handle = -1`; `arg` is the path. Returns `0`, or `ENOTDIR` when the path
-/// is not a directory, `ENOTEMPTY` when it still holds entries, `EBUSY`
-/// while an FD references it, `ENOENT`, or `ENOSYS` where [`caps::RMDIR`]
+/// `handle = -1`; `arg` is the path. Returns `0`, or `NOT_DIRECTORY` when the path
+/// is not a directory, `NOT_EMPTY` when it still holds entries, `BUSY`
+/// while a file references it, `NOT_FOUND`, or `UNKNOWN_OP` where [`caps::RMDIR`]
 /// is clear.
 ///
 /// Emptiness is the provider's check, not the caller's: a caller that
 /// enumerated the directory and found it empty has a fact that was true when
 /// it looked. Recursive removal is deliberately not offered — a provider
 /// walking an unbounded tree inside one `provider_call` is exactly the
-/// unbounded-work shape this contract's `EAGAIN` rule exists to prevent, and
+/// unbounded-work shape this contract's `RETRY` rule exists to prevent, and
 /// a caller that wants it can drive the walk and see each step's outcome.
 ///
 /// As with [`UNLINK`], the removal is minted here and published by
@@ -479,9 +478,9 @@ pub use super::super::super::registry::fs::RMDIR;
 ///   [new: new_len bytes UTF-8]
 /// ```
 ///
-/// Returns `0`, or a negative errno: `EEXIST` if the new name is taken,
-/// `ENOENT` if the existing one is not there, `EISDIR` if it is a directory,
-/// `EXDEV` if the two paths are on different volumes, `ENOSYS` where
+/// Returns `0`, or a negative answer: `EXISTS` if the new name is taken,
+/// `NOT_FOUND` if the existing one is not there, `IS_DIRECTORY` if it is a directory,
+/// `CROSS_DEVICE` if the two paths are on different volumes, `UNKNOWN_OP` where
 /// [`caps::LINK`] is clear.
 ///
 /// The name is minted, not fenced. As with [`OPEN_CREATE`], durable
@@ -490,7 +489,7 @@ pub use super::super::super::registry::fs::RMDIR;
 /// byte durability from name durability to prevent.
 ///
 /// A provider whose format has no second-name concept leaves the bit clear
-/// and returns `ENOSYS`. It does NOT emulate one by copying: two names for
+/// and returns `UNKNOWN_OP`. It does NOT emulate one by copying: two names for
 /// one file and two files with equal contents differ under mutation, and a
 /// consumer that asked for the first would silently get the second.
 pub use super::super::super::registry::fs::LINK;
@@ -506,8 +505,8 @@ pub use super::super::super::registry::fs::LINK;
 /// `arg_len` is the size of the WRITABLE buffer, not the path's length —
 /// they are different numbers and a single `arg_len` cannot be both. On
 /// success the target is written at offset 0 and its byte length returned;
-/// `E2BIG` when the buffer cannot hold it (retry with a larger one),
-/// `EINVAL` when the path is not a symlink, `ENOSYS` where
+/// `TOO_BIG` when the buffer cannot hold it (retry with a larger one),
+/// `INVALID` when the path is not a symlink, `UNKNOWN_OP` where
 /// [`caps::SYMLINK`] is clear.
 ///
 /// Resolution stays with the caller, and that is the point of having this
@@ -529,8 +528,8 @@ pub use super::super::super::registry::fs::READLINK;
 ///   [dst: dst_len bytes UTF-8]
 /// ```
 ///
-/// Returns `0` on success or a negative errno, and may answer
-/// `EINPROGRESS` first. Normatively `storage.namespace::RENAME` fused into
+/// Returns `0` on success or a negative answer, and may answer
+/// `IN_PROGRESS` first. Normatively `storage.namespace::RENAME` fused into
 /// the byte surface — see `namespace.rs::RENAME`.
 ///
 /// ## Guarantee
@@ -549,7 +548,7 @@ pub use super::super::super::registry::fs::READLINK;
 ///
 /// An existing destination is replaced atomically where the backend
 /// supports it. Providers that cannot offer atomic replacement return
-/// `ENOSYS` and leave [`caps::RENAME`] clear — a consumer must then use
+/// `UNKNOWN_OP` and leave [`caps::RENAME`] clear — a consumer must then use
 /// [`OPEN_CREATE`] + [`FSYNC_NAME`] and tolerate a partially written
 /// final name, or refuse to run on that backend.
 ///
@@ -585,16 +584,16 @@ pub use super::super::super::registry::fs::RENAME;
 ///
 /// The bitmap describes **handle-acquisition + write-surface**
 /// capabilities — the entry-point opcodes a caller invokes with
-/// `handle = -1` to obtain a new FD, plus the future mutation
-/// opcodes (`WRITE`, `FSYNC`, …) that target an FD.
+/// `handle = -1` to obtain a new file, plus the mutation opcodes
+/// (`WRITE`, `FSYNC`, …) that target a file.
 ///
-/// Per-FD read-side ops (`READ`, `STAT`, `SEEK`, `CLOSE`,
+/// Per-file read-side ops (`READ`, `STAT`, `SEEK`, `CLOSE`,
 /// `READDIR`) are NOT in the bitmap. Those aren't separable
-/// capabilities — they're the per-FD operation surface a
+/// capabilities — they're the per-file operation surface a
 /// provider necessarily implements as the consequence of
-/// returning a usable FD from `OPEN` / `OPENDIR`. A provider
+/// returning a usable file from `OPEN` / `OPENDIR`. A provider
 /// that returns a `READDIR`-incompatible handle from `OPENDIR`
-/// is broken; we don't define a bit for "does the FD this
+/// is broken; we don't define a bit for "does the file this
 /// `OPENDIR` just gave me actually support `READDIR`".
 ///
 /// Concretely, a provider declares a capability surface like:
@@ -610,19 +609,19 @@ pub use super::super::super::registry::fs::RENAME;
 ///
 /// # Provider obligation
 ///
-/// All FS providers MUST implement `CAPS`; `ENOSYS` from it means no
+/// All FS providers MUST implement `CAPS`; `UNKNOWN_OP` from it means no
 /// provider. Bits not listed in [`caps`] are reserved and MUST be
 /// returned as 0.
 ///
-/// # `EAGAIN` and the probe rule
+/// # `RETRY` and the probe rule
 ///
 /// A capability can depend on the backing volume, not only on the
 /// provider: `fat32` derives [`RENAME`] from the mounted volume's
 /// reserved-sector geometry. A provider whose backing store has not
 /// finished attaching therefore has no answer to give, and MUST return
-/// `EAGAIN` rather than a pessimistic bitmap.
+/// `RETRY` rather than a pessimistic bitmap.
 ///
-/// Consumers accordingly MUST treat `EAGAIN` as "ask again", never as
+/// Consumers accordingly MUST treat `RETRY` as "ask again", never as
 /// "capability absent", and MUST NOT latch a bitmap they have not
 /// successfully read. The failure this prevents is silent and
 /// permanent: a consumer probing during boot latches a clear bit,
@@ -631,49 +630,49 @@ pub use super::super::super::registry::fs::RENAME;
 /// cannot support the capability.
 pub use super::super::super::registry::fs::CAPS;
 
-/// # Errno taxonomy
+/// # Answer taxonomy
 ///
 /// Three failure classes are distinguished across EVERY opcode in this
 /// contract, because a consumer's correct response differs for each and
 /// collapsing them silently downgrades durability:
 ///
-///   - **`ENOSYS` — the provider does not implement this opcode.** A
+///   - **`UNKNOWN_OP` — the provider does not implement this opcode.** A
 ///     permanent, structural answer about the provider, and the ONLY
-///     errno that permits a consumer to select a compatibility
+///     answer that permits a consumer to select a compatibility
 ///     fallback. Always accompanied by a clear [`CAPS`] bit, so a
 ///     consumer that probes CAPS should never see it.
-///   - **`EAGAIN` — not yet, ask again.** Transient: the mount has not
+///   - **`RETRY` — not yet, ask again.** Transient: the mount has not
 ///     resolved, a bounded internal resource (fence slots, submission
 ///     ring, the provider's operation slots) is momentarily exhausted, the
 ///     device is busy, or the data is not cached yet. Nothing was consumed.
 ///     Retry on a later step, with any arguments. Never a fallback trigger
 ///     and never an error to report upward.
-///   - **`EINPROGRESS` — taken, not yet decided: ask again with the same
+///   - **`IN_PROGRESS` — taken, not yet decided: ask again with the same
 ///     request.** The operation was started; the caller re-asks with
 ///     byte-identical (opcode, handle, arg bytes) on a later step and the
 ///     answer to that ask is the decision. Never a failure, never
 ///     "capability absent", never permission to issue a different request
 ///     in its place.
-///   - **Everything else (`EIO`, `ENODEV`, `ENOSPC`, `ENOENT`,
-///     `EBUSY`, …) — a real failure of this call.** In particular
-///     `ENODEV` means the provider or its device is *gone*, which is a
+///   - **Everything else (`IO_FAILED`, `NO_DEVICE`, `NO_SPACE`, `NOT_FOUND`,
+///     `BUSY`, …) — a real failure of this call.** In particular
+///     `NO_DEVICE` means the provider or its device is *gone*, which is a
 ///     failure, NOT permission to proceed in a weaker mode. A consumer
-///     that treats `ENODEV` like `ENOSYS` converts a dead device into
+///     that treats `NO_DEVICE` like `UNKNOWN_OP` converts a dead device into
 ///     a silent durability downgrade.
 ///
 /// The distinction is load-bearing on [`PREALLOCATE`] specifically,
-/// where all of them are reachable: `ENOSYS` selects a dynamically
-/// growing file, `EAGAIN` means retry, `EINPROGRESS` means re-ask the same
-/// request, and `ENODEV`/`ENOSPC`/`EIO` MUST fail whatever admission the
+/// where all of them are reachable: `UNKNOWN_OP` selects a dynamically
+/// growing file, `RETRY` means retry, `IN_PROGRESS` means re-ask the same
+/// request, and `NO_DEVICE`/`NO_SPACE`/`IO_FAILED` MUST fail whatever admission the
 /// preallocation was gating.
-pub mod errno_classes {
+pub mod answer_classes {
     /// Opcode not implemented by this provider. The only fallback trigger.
-    pub const UNSUPPORTED: i32 = -38;
+    pub const UNSUPPORTED: i32 = crate::registry::answer::UNKNOWN_OP;
     /// Not yet — retry on a later step. Never a fallback trigger.
-    pub const TRANSIENT: i32 = -11;
+    pub const TRANSIENT: i32 = crate::registry::answer::RETRY;
     /// Taken, not yet decided — re-ask with the same request on a later
     /// step. Never a failure and never a fallback trigger.
-    pub const IN_PROGRESS: i32 = -36;
+    pub const IN_PROGRESS: i32 = crate::registry::answer::IN_PROGRESS;
 
     /// True when `rc` permits a consumer to select a compatibility
     /// fallback for the opcode that returned it. Deliberately narrow:
@@ -683,20 +682,20 @@ pub mod errno_classes {
         rc == UNSUPPORTED
     }
 
-    /// True when `rc` means the call should simply be retried (`EAGAIN`).
+    /// True when `rc` means the call should simply be retried (`RETRY`).
     #[must_use]
     pub const fn is_transient(rc: i32) -> bool {
         rc == TRANSIENT
     }
 
     /// True when `rc` means the request was taken and must be re-asked with
-    /// byte-identical arguments (`EINPROGRESS`).
+    /// byte-identical arguments (`IN_PROGRESS`).
     #[must_use]
     pub const fn is_reask(rc: i32) -> bool {
         rc == IN_PROGRESS
     }
 
-    /// True when `rc` is not an answer yet — `EAGAIN` or `EINPROGRESS` — so
+    /// True when `rc` is not an answer yet — `RETRY` or `IN_PROGRESS` — so
     /// it is neither a failure, nor the end of the data, nor absence.
     #[must_use]
     pub const fn is_pending(rc: i32) -> bool {
@@ -707,24 +706,24 @@ pub mod errno_classes {
 /// Capability bits returned by the [`CAPS`] opcode. A provider
 /// sets bit B iff calling the corresponding entry-point or
 /// mutation opcode would succeed for valid input (rather than
-/// returning `ENOSYS`).
+/// returning `UNKNOWN_OP`).
 ///
 pub mod caps {
     // ── Handle-acquisition surface ───────────────────────────
-    // Opcodes called with handle = -1 that return a new FD.
+    // Opcodes called with handle = -1 that return a new file.
     /// [`OPEN`] (`fs::OPEN`) — read-only file open by path.
     pub const OPEN: u32 = 1 << 0;
     /// [`OPENDIR`] (`fs::OPENDIR`) — open a directory for iteration.
-    /// Implies the returned FD supports `READDIR`.
+    /// Implies the returned file supports `READDIR`.
     pub const OPENDIR: u32 = 1 << 1;
     /// [`OPEN_CREATE`] (`fs::OPEN_CREATE`) — open with O_CREAT semantics.
     pub const OPEN_CREATE: u32 = 1 << 2;
 
-    // ── Write surface (mutate state through an existing FD) ────
-    /// [`WRITE`] — write bytes through an FD. Clear on a read-only
+    // ── Write surface (mutate state through an existing file) ────
+    /// [`WRITE`] — write bytes through a file. Clear on a read-only
     /// provider (a wasm fetch backend).
     pub const WRITE: u32 = 1 << 3;
-    /// [`FSYNC`] — durability fence on an FD.
+    /// [`FSYNC`] — durability fence on a file.
     pub const FSYNC: u32 = 1 << 4;
 
     /// [`UNLINK`] — remove a file by path.
@@ -817,10 +816,10 @@ impl Stat {
     }
 
     /// Write the record into `arg`, which must be exactly [`stat::LEN`]
-    /// bytes. Returns 0, or `EINVAL` for any other length.
+    /// bytes. Returns 0, or `INVALID` for any other length.
     pub fn answer(&self, arg: &mut [u8]) -> i32 {
         if arg.len() != stat::LEN {
-            return super::super::super::kernel_abi::errno::EINVAL;
+            return super::super::super::kernel_abi::answer::INVALID;
         }
         arg.copy_from_slice(&self.encode());
         0
@@ -831,12 +830,11 @@ impl Stat {
         if b.len() != stat::LEN {
             return None;
         }
-        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
         Some(Stat {
-            size: u64_at(stat::SIZE),
-            mtime: u64_at(stat::MTIME),
-            ino: u64_at(stat::INO),
-            nlink: u32::from_le_bytes(b[stat::NLINK..stat::NLINK + 4].try_into().unwrap_or([0; 4])),
+            size: crate::wire::le::read_u64(b, stat::SIZE),
+            mtime: crate::wire::le::read_u64(b, stat::MTIME),
+            ino: crate::wire::le::read_u64(b, stat::INO),
+            nlink: crate::wire::le::read_u32(b, stat::NLINK),
         })
     }
 }

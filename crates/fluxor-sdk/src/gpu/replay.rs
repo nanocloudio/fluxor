@@ -405,16 +405,15 @@ pub fn execute(
             queue,
             items_offset,
             items_len,
-        } => run_submission(
-            dev,
-            store,
-            owner,
-            record,
-            fence,
-            queue,
-            items_offset,
-            items_len,
-        ),
+        } => {
+            let sub = Submission {
+                fence,
+                queue,
+                items_offset,
+                items_len,
+            };
+            run_submission(dev, store, owner, record, sub)
+        }
 
         Work::Cancel { fence, .. } => {
             // The device already decided and reported the disposition; there
@@ -491,21 +490,29 @@ pub fn push_readback(
     Executed::Done
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the parameters are the Work::Submit variant destructured; \
-              re-boxing them into a struct would add a type to unpack twice"
-)]
+/// One validated submission, as [`Work::Submit`] names it: its fence, the
+/// queue it runs on, and where its items lie in the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Submission {
+    pub fence: u16,
+    pub queue: u8,
+    pub items_offset: usize,
+    pub items_len: usize,
+}
+
 pub fn run_submission(
     dev: &mut GpuDevice<'_>,
     store: &mut ReplayStore<'_>,
     owner: u16,
     record: &[u8],
-    fence: u16,
-    queue: u8,
-    items_offset: usize,
-    items_len: usize,
+    sub: Submission,
 ) -> Executed {
+    let Submission {
+        fence,
+        queue,
+        items_offset,
+        items_len,
+    } = sub;
     if queue == QUEUE_RASTER {
         dev.fail(fence, REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER);
         return Executed::Failed(REASON_UNSUPPORTED_FEATURE);
@@ -603,8 +610,8 @@ pub fn plan_dispatch(
     let mut len = u64::MAX;
     for i in 0..bind_count {
         let e = binds_offset + i * BIND_ENTRY_LEN;
-        let slot = get_u16(items, e)?;
-        let view = get_u64(items, e + 4)?;
+        let slot = le::u16_at(items, e)?;
+        let view = le::u64_at(items, e + 4)?;
         let decl = (0..prog.binding_count as usize)
             .map(|j| prog.bindings[j])
             .find(|b| b.slot == slot)?;

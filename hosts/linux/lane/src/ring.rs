@@ -14,50 +14,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 pub use fluxor_contracts::host_lane::ring::{
-    capacity_for, footprint, HEADER, MAGIC, OFF_CAP, OFF_CONS, OFF_MAX, OFF_PROD, OFF_WAIT, PAD,
+    capacity_for, capacity_ok, capacity_with, footprint, CAPACITY_MAX, HEADER, MAGIC, OFF_CAP,
+    OFF_CONS, OFF_MAX, OFF_PROD, OFF_ROOM, OFF_WAIT, PAD,
 };
-
-// What this binding adds to the contract's ring, until the `host_lane`
-// contract takes it at the next epoch. Neither changes what a module sees:
-// modules never see a lane.
-
-/// `[36..40) room: u32, atomic` — the producer, refused for want of room,
-/// is asleep until the consumer releases a record, and the consumer then
-/// rings `RING`/`LANE_RING` once. In the header's unassigned bytes.
-pub const OFF_ROOM: usize = 36;
-const _: () = assert!(OFF_ROOM >= OFF_WAIT + 4 && OFF_ROOM + 4 <= HEADER);
-
-/// The most data area a ring takes beyond [`capacity_for`]: what one
-/// direction of a lane holds in flight at most.
-pub const CAPACITY_MAX: usize = 16 << 20;
-
-/// The data area of a ring for a channel of `max_record` that should hold
-/// `want` bytes (the graph edge's buffer behind it): `want` rounded up to
-/// 4, at least [`capacity_for`] and at most [`CAPACITY_MAX`] unless that
-/// least is more. The side that makes a ring chooses its capacity, stated
-/// in its header, so a bulk stream crosses an edge's worth per exchange.
-pub const fn capacity_with(max_record: u32, want: usize) -> usize {
-    let least = capacity_for(max_record);
-    let want = if want > CAPACITY_MAX {
-        CAPACITY_MAX
-    } else {
-        (want + 3) & !3
-    };
-    if want > least {
-        want
-    } else {
-        least
-    }
-}
-
-/// Whether `cap` is a data area a ring for a channel of `max_record` may
-/// have: a multiple of 4, at least [`capacity_for`], and no more than
-/// [`capacity_with`] gives.
-pub const fn capacity_ok(max_record: u32, cap: usize) -> bool {
-    cap.is_multiple_of(4)
-        && cap >= capacity_for(max_record)
-        && cap <= capacity_with(max_record, CAPACITY_MAX)
-}
 
 /// The seals a ring's `memfd` carries before the peer sees it: its size is
 /// fixed and the seals themselves are.
@@ -136,9 +95,7 @@ impl Mapping {
 }
 
 fn errno() -> i32 {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO)
+    crate::answer::last_host_errno()
 }
 
 /// Make a ring for a channel of `max_record` holding `want` bytes

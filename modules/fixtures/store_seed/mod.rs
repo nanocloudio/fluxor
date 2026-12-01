@@ -1,7 +1,7 @@
-//! Write one store object at boot — the bare-metal counterpart of the Linux
-//! runtime's `FLUXOR_STORE_DIR` log.
+//! Write one store object at boot — the bare-metal counterpart of a process
+//! host's `FLUXOR_STORE_DIR` log.
 //!
-//! On Linux an E2E seeds the store by appending to its log before the runtime
+//! On a process host an E2E seeds the store by appending to its log before the runtime
 //! starts: single writer, runtime down. Bare metal has no log and no
 //! filesystem, so a graph that wants to exercise a store-driven chain has
 //! nothing to react to — the store comes up empty and every source sits idle,
@@ -16,7 +16,7 @@
 //! that is not text (a key frame, a binary record). Both are chunked, so a body
 //! may be longer than one parameter entry (up to 1 KiB).
 //!
-//! A store that is not ready yet (`EAGAIN` — a disk-backed store still
+//! A store that is not ready yet (`RETRY` — a disk-backed store still
 //! mounting its volume) is asked again on later steps, like a write still in
 //! progress; any other answer is final.
 //!
@@ -25,14 +25,6 @@
 //! look busy.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -113,7 +105,7 @@ mod params_def {
                 // an oversized value.
                 let mut i = 0usize;
                 while i < len {
-                    let Some(n) = super::hex_nibble(*d.add(i)) else {
+                    let Some(n) = fluxor_abi::wire::hex::nibble(*d.add(i)) else {
                         s.too_long = 1;
                         return;
                     };
@@ -143,15 +135,6 @@ mod params_def {
 
 const NO_NIBBLE: u8 = 0xFF;
 
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[inline(always)]
 unsafe fn ptr_copy(dst: *mut u8, src: *const u8, n: usize) {
     core::ptr::copy_nonoverlapping(src, dst, n);
@@ -179,10 +162,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<State>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut State);
         s.syscalls = syscalls as *const SyscallTable;
@@ -279,9 +262,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             WriteAnswer::Pending => return StepReturn::Continue,
             // Not ready yet (a disk-backed store mounting its volume): ask
             // again, saying so on the heartbeat's cadence.
-            WriteAnswer::Decided(rc) if rc == abi::kernel_abi::errno::EAGAIN => {
+            WriteAnswer::Decided(rc) if rc == abi::kernel_abi::answer::RETRY => {
                 if s.ticks % 1000 == 1 {
-                    let m = b"[seed] store not ready (EAGAIN), retrying";
+                    let m = b"[seed] store not ready (RETRY), retrying";
                     dev_log(sys, 3, m.as_ptr(), m.len());
                 }
                 return StepReturn::Continue;

@@ -12,20 +12,13 @@ use crate::*;
 
 pub const MSG_HDR_SIZE: usize = 6;
 
-/// FNV-1a 32-bit hash. Const-evaluable for compile-time message type IDs.
-pub const fn fnv1a(s: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c9dc5;
-    let mut i = 0;
-    while i < s.len() {
-        h ^= s[i] as u32;
-        h = h.wrapping_mul(0x01000193);
-        i += 1;
-    }
-    h
-}
+/// FNV-1a 32-bit hash, const-evaluable for compile-time message type IDs.
+pub use fluxor_abi::wire::fnv1a32 as fnv1a;
 
 /// Write a typed message to a channel.
-/// Returns 0 on success, -1 if the write failed.
+/// Returns 0, or a negative answer: `TOO_BIG` for a message past the channel
+/// buffer, `RETRY` when the channel took less than all of it, or the
+/// write's own refusal.
 ///
 /// Composes header + payload into a single stack buffer and emits one
 /// `channel_write` so the channel lock spans the whole message. Two
@@ -48,7 +41,7 @@ pub unsafe fn msg_write(
     const MAX_MSG: usize = self::abi::CHANNEL_BUFFER_SIZE;
     let total = MSG_HDR_SIZE + payload_len as usize;
     if total > MAX_MSG {
-        return -1;
+        return self::abi::answer::TOO_BIG;
     }
     let mut buf = [0u8; MAX_MSG];
     let tb = msg_type.to_le_bytes();
@@ -67,8 +60,11 @@ pub unsafe fn msg_write(
         );
     }
     let w = (sys.channel_write)(chan, buf.as_ptr(), total);
+    if w < 0 {
+        return w;
+    }
     if w < total as i32 {
-        return -1;
+        return self::abi::answer::RETRY;
     }
     0
 }

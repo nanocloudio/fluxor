@@ -33,7 +33,7 @@ crate-type = ["rlib"]
 [dependencies]
 # Shared, dependency-free contracts: the storage-surface vocabulary and the
 # per-owner log ring format/algorithm (no_std, no serde in this build).
-fluxor-contracts = { path = "contracts", default-features = false }
+fluxor-contracts = { path = "crates/fluxor-contracts", default-features = false }
 # The ABI the kernel and every module share, and the library code (crypto)
 # both link.
 fluxor-abi = { path = "crates/fluxor-abi" }
@@ -113,7 +113,7 @@ host-uefi = ["aarch64-metal", "smp"]
 [build-dependencies]
 # The domain-to-core map's rules, which the build script holds a target's
 # `[smp]` to.
-fluxor-contracts = { path = "contracts", default-features = false }
+fluxor-contracts = { path = "crates/fluxor-contracts", default-features = false }
 toml = "1.1.2"
 serde = { version = "1.0.228", features = ["derive"] }
 
@@ -157,7 +157,7 @@ split-debuginfo = "unpacked"
 opt-level = 1
 
 [workspace]
-members = ["contracts", "crates/fluxor-abi", "crates/fluxor-launcher", "crates/fluxor-rt", "crates/fluxor-sdk", "crates/fluxor-uefi-loader", "hosts/linux/eth", "hosts/linux/evdev", "hosts/linux/gpu", "hosts/linux/hsm", "hosts/linux/lane", "hosts/linux/net", "hosts/linux/playback", "hosts/linux/terminal", "hosts/linux/window", "tools", "tools/rig-observers"]
+members = ["crates/fluxor-abi", "crates/fluxor-contracts", "crates/fluxor-launcher", "crates/fluxor-rt", "crates/fluxor-sdk", "crates/fluxor-uefi-loader", "hosts/linux/eth", "hosts/linux/evdev", "hosts/linux/gpu", "hosts/linux/hsm", "hosts/linux/lane", "hosts/linux/net", "hosts/linux/playback", "hosts/linux/terminal", "hosts/linux/volume", "hosts/linux/window", "hosts/linux/workload", "tools", "tools/rig-observers"]
 # `tests/harness` is a self-contained sub-workspace (its Cargo.toml
 # declares its own `[workspace]`) that depends on the crates above
 # via path. It is intentionally not a member here — host integration

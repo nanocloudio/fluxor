@@ -256,10 +256,6 @@ struct StackFile {
 #[derive(Deserialize)]
 struct StackMeta {
     name: String,
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
     provides: Option<Vec<String>>,
 }
 
@@ -1768,29 +1764,32 @@ mod tests {
     fn an_included_member_does_not_stand_in_for_a_platform_module() {
         let mut config = json!({
             "modules": [
-                { "name": "lane_net", "type": "linux_net", "_stack_member": true },
+                { "name": "lane_net", "type": crate::test_host::host_net(), "_stack_member": true },
                 { "name": "front", "type": "http" },
             ],
             "wiring": [
-                { "from": "front.net_out", "to": "linux_net.net_in" },
+                { "from": "front.net_out", "to": format!("{}.net_in", crate::test_host::host_net()) },
             ],
         });
         let mut skipped = std::collections::HashSet::new();
         let added = inject_injection(
             &mut config,
-            &make_injection(vec![make_module("linux_net", None)], vec![]),
+            &make_injection(
+                vec![make_module(crate::test_host::host_net(), None)],
+                vec![],
+            ),
             &HashMap::new(),
             &dummy_host(),
             &empty_meta(),
             &mut skipped,
         )
         .unwrap();
-        assert_eq!(added, vec!["linux_net".to_string()]);
+        assert_eq!(added, vec![crate::test_host::host_net().to_string()]);
         assert!(skipped.is_empty(), "{skipped:?}");
         assert!(
             collect_module_names(&config)
                 .iter()
-                .any(|n| n == "linux_net"),
+                .any(|n| n == crate::test_host::host_net()),
             "the wire the graph wrote has its module"
         );
 
@@ -1805,13 +1804,16 @@ mod tests {
     #[test]
     fn a_graph_declared_module_still_satisfies_a_platform_module_of_its_type() {
         let mut config = json!({
-            "modules": [{ "name": "api_net", "type": "linux_net" }],
+            "modules": [{ "name": "api_net", "type": crate::test_host::host_net() }],
             "wiring": [],
         });
         let mut skipped = std::collections::HashSet::new();
         let added = inject_injection(
             &mut config,
-            &make_injection(vec![make_module("linux_net", None)], vec![]),
+            &make_injection(
+                vec![make_module(crate::test_host::host_net(), None)],
+                vec![],
+            ),
             &HashMap::new(),
             &dummy_host(),
             &empty_meta(),
@@ -1819,18 +1821,21 @@ mod tests {
         )
         .unwrap();
         assert!(added.is_empty(), "{added:?}");
-        assert!(skipped.contains("linux_net"));
+        assert!(skipped.contains(crate::test_host::host_net()));
     }
 
     #[test]
     fn a_platform_module_named_like_an_included_member_is_refused() {
         let mut config = json!({
-            "modules": [{ "name": "linux_net", "type": "linux_net", "_stack_member": true }],
+            "modules": [{ "name": crate::test_host::host_net(), "type": crate::test_host::host_net(), "_stack_member": true }],
             "wiring": [],
         });
         let e = inject_injection(
             &mut config,
-            &make_injection(vec![make_module("linux_net", None)], vec![]),
+            &make_injection(
+                vec![make_module(crate::test_host::host_net(), None)],
+                vec![],
+            ),
             &HashMap::new(),
             &dummy_host(),
             &empty_meta(),

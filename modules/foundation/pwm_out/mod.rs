@@ -9,14 +9,6 @@
 //! **Input:** single brightness byte per message (0=off, 255=full on)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -79,10 +71,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<PwmOutState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut PwmOutState);
@@ -111,11 +103,11 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut PwmOutState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         let sys = &*s.syscalls;
@@ -127,7 +119,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let mut pin_arg = [s.pin];
             let handle = (sys.provider_open)(HAL_PWM_CONTRACT, PWM_OPEN, pin_arg.as_mut_ptr(), 1);
             if handle < 0 {
-                return StepReturn::error(-3); // PWM open failed
+                return StepReturn::error(handle); // PWM open failed
             }
             s.pwm_handle = handle;
             s.initialized = true;

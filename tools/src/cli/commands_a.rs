@@ -410,7 +410,7 @@ fn cmd_generate(
     Ok(())
 }
 
-/// The boot config a hosted build (Linux, wasm) compiles from the graph at
+/// The boot config a hosted build (a process host, wasm) compiles from the graph at
 /// `config_path`, admitted against the target's arenas.
 fn generate_config_bytes(
     config_path: &Path,
@@ -457,7 +457,7 @@ fn generate_config_bytes(
         Some(&target_desc.id),
     )?;
 
-    // The hosted builds (Linux, wasm) compile their config here: admit it
+    // The hosted builds (a process host, wasm) compile their config here: admit it
     // against the target's arenas, as an image build does.
     check_arenas_unbuilt(&config, &binary_data, &r, &target_desc, false)?;
 
@@ -1710,7 +1710,7 @@ fn build_packaged_blobs(
 ///
 /// The workload's modules and `wiring:` are written as a node graph's:
 /// `module.port` ends resolved against the manifests, and the platform's
-/// `linux_net` (undeclared) for the node's network, each module wired to it
+/// `node_net` (undeclared) for the node's network, each module wired to it
 /// a lane of its own (`config::workload_edges`). A graph's modules and
 /// wiring move under `workloads:` as they are, but for the platform's entry.
 ///
@@ -2122,9 +2122,10 @@ mod state_budget_tests {
         .expect_err("two instances do not");
     }
 
-    fn linux() -> crate::target::TargetDescriptor {
+    fn host_target() -> crate::target::TargetDescriptor {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        crate::target::load_target("linux", &root).expect("linux target")
+        crate::target::load_target(crate::test_host::host(), &root)
+            .expect("the process host target")
     }
 
     fn program(owner: &str, label: &str, len: usize) -> crate::modules::ProgramBlob {
@@ -2469,12 +2470,12 @@ mod state_budget_tests {
     #[test]
     fn host_providers_and_modules_are_charged_what_the_kernel_carves() {
         use fluxor_contracts::host_provider::STATE_BYTES;
-        let target = linux();
+        let target = host_target();
         let mods = [module("sensor", 320)];
         let graph = image_of(&[("pointer_provider", true, &[]), ("sensor", false, &[])]);
         let carves = carve(STATE_BYTES) + carve(320);
         assert_eq!(carves, 72 + 328);
-        let need = carves + elastic("linux");
+        let need = carves + elastic(crate::test_host::host());
         let cfg = json!({
             "modules": [{"name": "pointer", "type": "pointer_provider"}, {"name": "sensor"}],
             "capacity": {"state_arena": need},
@@ -2524,7 +2525,7 @@ mod state_budget_tests {
     /// realises is refused by name: the kernel would refuse it at load.
     #[test]
     fn an_unknown_instance_is_refused() {
-        let target = linux();
+        let target = host_target();
         let cfg = json!({"modules": [{"name": "no_such_module"}]});
         let e = check_state_budget(
             &[module("a", 64)],
@@ -2545,7 +2546,7 @@ mod state_budget_tests {
     /// 0xEE) is committed, and charged, its whole cap.
     #[test]
     fn an_elastic_heap_is_charged_its_declared_arena() {
-        let target = linux();
+        let target = host_target();
         let declared: u32 = 147_488;
         let cap: u32 = 1024 * 1024;
         let mods = [module_with_heap("a", 128, declared)];
@@ -2563,7 +2564,7 @@ mod state_budget_tests {
             (&granted, carve(128) + carve(declared)),
             (&raw, carve(128) + carve(cap)),
         ] {
-            let need = need + elastic("linux");
+            let need = need + elastic(crate::test_host::host());
             let fits = json!({"capacity": {"state_arena": need}});
             check_state_budget(&mods, &fits, graph, &target).expect("fits its carves");
             let short = json!({"capacity": {"state_arena": need - 1}});
@@ -2614,7 +2615,7 @@ mod state_budget_tests {
     #[test]
     fn a_heap_per_param_module_is_charged_its_whole_cap() {
         use crate::manifest::{HeapParamTerm, HeapPerParam};
-        let target = linux();
+        let target = host_target();
         let manifest = Manifest {
             state_bytes_64: 2,
             arena_bytes: 64,
@@ -2656,7 +2657,7 @@ mod state_budget_tests {
             data: Vec::new(),
         }];
         let graph = image(&[("tc", &params)]);
-        let need = carve(128) + carve(cap & !7) + elastic("linux");
+        let need = carve(128) + carve(cap & !7) + elastic(crate::test_host::host());
         let fits = json!({"capacity": {"state_arena": need}});
         check_state_budget(&mods, &fits, &graph, &target).expect("the whole cap fits");
         let short = json!({"capacity": {"state_arena": need - 1}});
@@ -2863,8 +2864,7 @@ fn resolve_target(
     cli_override: Option<&str>,
     project_root: &Path,
 ) -> Result<target::TargetDescriptor> {
-    let name = cli_override
-        .or_else(|| config.get("target").and_then(|t| t.as_str()))
-        .unwrap_or("pico2w");
-    target::load_target(name, project_root)
+    let declared = cli_override.or_else(|| config.get("target").and_then(|t| t.as_str()));
+    let name = crate::project::graph_target(declared, project_root)?;
+    target::load_target(&name, project_root)
 }

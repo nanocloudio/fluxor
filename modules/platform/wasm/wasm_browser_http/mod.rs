@@ -74,17 +74,17 @@ extern "C" {
         body_len: usize,
     ) -> i32;
 
-    /// The response status: `>= 0` once the head has arrived, `-3` while the
-    /// request is still in flight, `-2` when the transport failed.
+    /// The response status: `>= 0` once the head has arrived, `RETRY` while
+    /// the request is still in flight, `IO_FAILED` when the transport failed.
     fn host_http_status(handle: i32) -> i32;
 
     /// Copy the response's header block — each field a line ending CRLF —
-    /// into `buf`. Returns its length, or `-2` when `len` cannot hold it.
+    /// into `buf`. Returns its length, or `SHORT_BUFFER` when `len` cannot hold it.
     fn host_http_head(handle: i32, buf: *mut u8, len: usize) -> i32;
 
     /// Copy the next response-body bytes into `buf`. Returns the count,
-    /// `0` while nothing has arrived, `-1` at the end of the body, `-2` on a
-    /// transport failure.
+    /// `RETRY` while nothing more has arrived, `0` at the end of the body,
+    /// `IO_FAILED` on a transport failure.
     fn host_http_recv(handle: i32, buf: *mut u8, len: usize) -> i32;
 
     /// Release the handle, cancelling any body still arriving.
@@ -406,7 +406,8 @@ unsafe fn compose_head(st: &mut HttpState, code: u16) {
 
 /// Pull body bytes from the page into `out` behind `body_at`, as far as the
 /// record and the requester's credit allow. Returns the page's last answer:
-/// `0` nothing more right now (or no room), `-1` the body ended, `-2` failed.
+/// `RETRY` nothing more right now (or no room), `0` the body ended, any other
+/// negative failed.
 /// With no room left the page is still asked, for nothing: an empty read
 /// takes no bytes and still says whether the body has ended, so a requester
 /// out of credit learns of an end it needs no credit for.
@@ -456,7 +457,7 @@ unsafe fn advance(st: &mut HttpState) {
     }
     if st.phase == PHASE_PERFORMING {
         let code = host_http_status(st.handle);
-        if code == -3 {
+        if code == abi::answer::RETRY {
             return;
         }
         if code < 0 {
@@ -473,10 +474,10 @@ unsafe fn advance(st: &mut HttpState) {
     let got = gather(st);
     match st.phase {
         PHASE_HEAD => {
-            if got == -1 {
+            if got == 0 {
                 seal(st, false);
                 finish(st);
-            } else if got < -1 {
+            } else if got < 0 && got != abi::answer::RETRY {
                 // The head never left: the requester has heard nothing, so
                 // the failure is still a status.
                 let id = st.id;
@@ -493,10 +494,10 @@ unsafe fn advance(st: &mut HttpState) {
             }
         }
         PHASE_BODY => {
-            if got == -1 {
+            if got == 0 {
                 seal_body(st, false);
                 finish(st);
-            } else if got < -1 {
+            } else if got < 0 && got != abi::answer::RETRY {
                 // Part of the body is with the requester already; what it
                 // holds is not the whole answer.
                 let id = st.id;
@@ -562,8 +563,11 @@ pub unsafe extern "C" fn module_new(
     state_size: usize,
     syscalls: *const c_void,
 ) -> i32 {
-    if state.is_null() || syscalls.is_null() || state_size < core::mem::size_of::<HttpState>() {
-        return -1;
+    if state.is_null() || syscalls.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<HttpState>() {
+        return abi::answer::NO_MEMORY;
     }
     // SAFETY: the caller's contract: `state` is `state_size` writable bytes
     // and `params` is `params_len` readable bytes when it is not null. The

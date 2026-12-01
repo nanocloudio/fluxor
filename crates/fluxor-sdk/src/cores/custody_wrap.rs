@@ -93,27 +93,35 @@ pub fn kw_kek(shared: &[u8; 32], attest: &[u8; 32], dest_pub: &[u8]) -> [u8; 32]
     okm
 }
 
-/// Seal `key` (of `suite`, permitted `usage`) into `out` as an object for
-/// the holder of `dest_pub`'s private half, under the composition `attest`.
+/// A key as it goes into a wrapped object: its suite, the usage it is
+/// permitted, and its bytes.
+#[derive(Clone, Copy)]
+pub struct KwKey<'a> {
+    pub suite: u16,
+    pub usage: u32,
+    pub bytes: &'a [u8],
+}
+
+/// Seal `key` into `out` as an object for the holder of `dest_pub`'s
+/// private half, under the composition `attest`.
 /// `shared` is the ECDH secret of the ephemeral scalar behind `eph_pub` and
 /// `dest_pub`; `nonce` must never repeat under one KEK (a fresh ephemeral
 /// key per wrap makes every KEK fresh). The object's length, or `None` when
 /// `key` is too long or `out` too short.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the wrap is a function of its inputs; a struct of them would be built and taken apart at its one call site in the vault"
-)]
 pub fn kw_seal(
     shared: &[u8; 32],
     eph_pub: &[u8; KW_PUB_LEN],
     dest_pub: &[u8],
     attest: &[u8; 32],
     nonce: &[u8; 12],
-    suite: u16,
-    usage: u32,
-    key: &[u8],
+    key: &KwKey<'_>,
     out: &mut [u8],
 ) -> Option<usize> {
+    let KwKey {
+        suite,
+        usage,
+        bytes: key,
+    } = *key;
     let key_len = key.len();
     let need = kw_wrapped_len(key_len);
     if key_len > KW_KEY_MAX || out.len() < need {

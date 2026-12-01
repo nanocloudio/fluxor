@@ -45,7 +45,7 @@
 //!
 //! `LIST`/`STAT` answer *synchronously* from the in-memory index — a
 //! consumer treats a negative/empty `LIST` as "end of listing" and does
-//! not retry, so EAGAIN is not an option here. The index has two sources,
+//! not retry, so RETRY is not an option here. The index has two sources,
 //! both in `host_shims.js`: a one-shot OPFS walk + shipped-manifest fetch
 //! at boot, and synchronous mutation on object `PUT`. Because an empty
 //! `LIST` is terminal, a consumer must never observe the index mid-
@@ -59,7 +59,7 @@
 use crate::abi::contracts::storage::namespace as dev_ns;
 use crate::abi::fence as dev_fence;
 use crate::kernel::module::user_span::UserSpan;
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 /// Handles open at once.
 pub const MAX_OPEN: usize = 16;
@@ -85,7 +85,7 @@ static mut SLOTS: [NsSlot; MAX_OPEN] = [EMPTY_SLOT; MAX_OPEN];
 pub struct Index {
     /// Write a `STAT` record for the exact key `key` into `out`:
     /// `[size:u64 LE][mtime:u64 LE][kind:u8][etag_len:u8][etag]`. Returns
-    /// the number of bytes written, or a negative errno (`ENOENT` when the
+    /// the number of bytes written, or a negative answer (`NOT_FOUND` when the
     /// key names neither an object nor a prefix).
     pub stat: fn(key: &[u8], out: &mut [u8]) -> i32,
     /// Write one `LIST` page for `prefix`, resuming strictly after the name
@@ -93,7 +93,7 @@ pub struct Index {
     /// `[name_len:u8][kind:u8][name]` entries followed by a trailing
     /// `[0xFF][0xFF][cursor_len:u8][cursor]` record whose cursor is the last
     /// name written when more remain, or empty at end of listing. Returns
-    /// bytes written, or a negative errno.
+    /// bytes written, or a negative answer.
     pub list: fn(prefix: &[u8], cursor: &[u8], out: &mut [u8]) -> i32,
 }
 
@@ -128,11 +128,11 @@ fn ns_dispatch(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>)
         if opcode == dev_fence::QUERY_OP {
             let slots = &*core::ptr::addr_of!(SLOTS);
             if !slots.get(raw as usize).is_some_and(|s| s.in_use) {
-                return errno::ENOSYS;
+                return answer::UNKNOWN_OP;
             }
             return match dev_fence::Fence::Volatile.encode(arg) {
                 Some(n) => n as i32,
-                None => errno::EINVAL,
+                None => answer::INVALID,
             };
         }
         match opcode {
@@ -145,24 +145,24 @@ fn ns_dispatch(handle: i32, opcode: u32, arg: &mut [u8], mut data: UserSpan<'_>)
             dev_ns::CAPS => {
                 crate::abi::kernel_abi::caps_word::answer(arg, dev_ns::caps::CHILD_NAMES)
             }
-            _ => errno::ENOSYS,
+            _ => answer::UNKNOWN_OP,
         }
     }
 }
 
 /// `LOOKUP` — `arg` is the UTF-8 path; bind a handle to it. Resolution
 /// is lenient: the handle is allocated for any non-empty path and the
-/// real existence check happens in `STAT` (the index's ENOENT),
+/// real existence check happens in `STAT` (the index's NOT_FOUND),
 /// which is exactly how `truffle_scanner` uses the pair (LOOKUP then
 /// STAT, skipping entries whose STAT fails).
 unsafe fn ns_lookup(path: &[u8]) -> i32 {
     if path.is_empty() || path.len() > MAX_PATH_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let slots = &mut *core::ptr::addr_of_mut!(SLOTS);
     let idx = match slots.iter().position(|s| !s.in_use) {
         Some(i) => i,
-        None => return errno::ENOMEM,
+        None => return answer::NO_MEMORY,
     };
     let slot = &mut slots[idx];
     slot.path[..path.len()].copy_from_slice(path);
@@ -176,14 +176,14 @@ unsafe fn ns_lookup(path: &[u8]) -> i32 {
 unsafe fn ns_stat(raw: i32, out: &mut [u8]) -> i32 {
     let slots = &*core::ptr::addr_of!(SLOTS);
     let Some(slot) = slots.get(raw as usize).filter(|s| s.in_use) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     if out.len() < dev_ns::stat::FIXED_LEN {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     match index() {
         Some(ix) => (ix.stat)(&slot.path[..slot.path_len], out),
-        None => errno::ENOSYS,
+        None => answer::UNKNOWN_OP,
     }
 }
 
@@ -193,16 +193,16 @@ unsafe fn ns_stat(raw: i32, out: &mut [u8]) -> i32 {
 /// host renders the page in the contract's wire format.
 fn ns_list(arg: &mut [u8], out: &mut [u8]) -> i32 {
     let Some(req) = dev_ns::list::parse_request(arg) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // Names are UTF-8 and, directory-shaped, never hold a `/`: a prefix or
     // cursor that breaks either was not issued here.
     let cursor_ok = matches!(core::str::from_utf8(req.cursor), Ok(c) if !c.contains('/'));
     if core::str::from_utf8(req.prefix).is_err() || !cursor_ok {
-        return errno::EINVAL;
+        return answer::INVALID;
     }
     let Some(ix) = index() else {
-        return errno::ENOSYS;
+        return answer::UNKNOWN_OP;
     };
     let written = (ix.list)(req.prefix, req.cursor, out);
     if written < 0 {
@@ -216,9 +216,9 @@ fn ns_list(arg: &mut [u8], out: &mut [u8]) -> i32 {
 unsafe fn ns_close(raw: i32) -> i32 {
     let slots = &mut *core::ptr::addr_of_mut!(SLOTS);
     let Some(slot) = slots.get_mut(raw as usize).filter(|s| s.in_use) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     slot.in_use = false;
     slot.path_len = 0;
-    errno::OK
+    answer::OK
 }

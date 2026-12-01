@@ -25,11 +25,6 @@
 //! an emulator's monitor to read. Which core is running is
 //! [`super::cpu`]'s answer.
 
-#![allow(
-    dead_code,
-    reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-)]
-
 use crate::arch::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::arch::global_asm;
 
@@ -396,10 +391,9 @@ fn dump_frames(elr: u64, sp: u64) {
 /// Hex dump for the exception handler, through the raw sink — see
 /// `exception_dump` for why nothing buffered is used here.
 pub fn exception_dump_hex64(val: u64) {
-    let hex = b"0123456789abcdef";
     let mut out = [0u8; 16];
     for (k, slot) in out.iter_mut().enumerate() {
-        *slot = hex[((val >> (60 - 4 * k as u64)) & 0xf) as usize];
+        *slot = crate::abi::wire::hex::digit(((val >> (60 - 4 * k as u64)) & 0xf) as u8);
     }
     dump(&out);
 }

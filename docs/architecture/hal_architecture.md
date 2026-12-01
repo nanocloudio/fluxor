@@ -289,7 +289,7 @@ property.
 The rp1_gem driver calls this via a kernel-primitive syscall
 (`GET_HW_ETHERNET_MAC`, `0x003D`) and programs the returned MAC into
 the GEM's SA1 register. On silicon without DTB plumbing the syscall
-returns `ENODEV`, and drivers fall back to a locally-administered
+returns `NO_DEVICE`, and drivers fall back to a locally-administered
 default.
 
 ## Syscall Table
@@ -427,10 +427,10 @@ with the union of every supported peripheral.
 | Loader | `src/kernel/module/loader.rs` |
 | Scheduler | `src/kernel/exec/scheduler/` |
 | HalOps table | `src/kernel/sys/hal.rs` |
-| Chip abstraction | `src/platform/{rp,bcm2712,linux,wasm,uefi}/chip.rs` (RP includes the generated `chip_generated.rs`) |
+| Chip abstraction | `src/platform/<platform>/chip.rs` for RP, bcm2712, wasm, uefi and each process host (RP includes the generated `chip_generated.rs`) |
 | RP HAL | `src/platform/rp.rs`, `src/platform/rp/` |
 | BCM2712 HAL | `src/platform/bcm2712.rs`, `src/platform/bcm2712/` |
-| UEFI HAL | `src/platform/uefi.rs`, `src/platform/uefi/`; the loader is `crates/fluxor-uefi-loader`, the handoff `contracts/src/boot.rs` |
+| UEFI HAL | `src/platform/uefi.rs`, `src/platform/uefi/`; the loader is `crates/fluxor-uefi-loader`, the handoff `crates/fluxor-contracts/src/boot.rs` |
 | AArch64 architecture | `src/arch/aarch64/` — exception vectors and IRQ dispatch, GICv2 and GICv3, generic timer, cores and the EL2 drop, PSCI, the boot identity map, EL0 isolation; each configured by the platform at boot |
 | Cortex-M architecture | `src/arch/` — vector table, NVIC, instruction primitives |
 | Silicon definitions | `targets/silicon/*.toml` |
@@ -478,7 +478,7 @@ bridged by a ring the two cores pump. A platform name appears in `src/kernel`
 only for what is that platform's own: its capacity profile
 (`kernel::config`), its runtime bit (`loader::OWN_RUNTIME_BIT`), the bcm2712
 control-plane store's tables and memory-map report, and OTA RAM staging,
-which bcm2712 and Linux implement.
+which bcm2712 and the process host implement.
 
 Anything a kernel file wants from a platform beyond these two seams is a
 boundary bug: add a `HalOps` op (behaviour), a `chip` constant (fact via
@@ -511,7 +511,7 @@ Applied:
   associated DMA belong under `crates/fluxor-abi/src/platform/rp/pio.rs`; RP drivers
   (cyw43, i2s_pio, mic_pio) consume them. The one truly platform-independent
   piece, the audio/media clock query, is the portable
-  `contracts/stream_clock.rs` capability (class 0x001C); linux/wasm register
+  `contracts/stream_clock.rs` capability (class 0x001C); the process host and wasm register
   a real STREAM_CLOCK provider. `STREAM_TIME` remains on RP as the PIO
   backend's per-stream clock, and the kernel falls back to it when no
   STREAM_CLOCK provider is registered (on RP the clock genuinely is the PIO

@@ -13,7 +13,7 @@ grants = ["rp_raw"]
 #   [scan_list] pos=<entries sent> late=<entries sent as fill since the last
 #   report> armed=<arms made> busy=<arms refused> hz=<entries a second>
 #   want=<the rate the baud sets> ok=<1 when hz is within 2 % of want>
-# and a failure to start is `[scan_list] start rc=<errno> at=<step>`.
+# and a failure to start is `[scan_list] start rc=<answer> at=<step>`.
 timer_class = "wall_clock"
 
 [[resources]]
@@ -21,7 +21,7 @@ requires_contract = "timer"
 access = "read"
 
 [[resources]]
-requires_contract = "platform_dma_fd"
+requires_contract = "platform_dma_handle"
 access = "write"
 
 [observability]

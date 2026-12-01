@@ -13,13 +13,13 @@
 //! running hash, and only when they are credited with [`SEED_BITS`] of
 //! entropy is that hash folded into the pool, so the pool never moves on a
 //! guessable handful of bits. Until a source has seeded it the pool hands out
-//! nothing: [`Pool::fill`] answers `EAGAIN`, and a caller asks again later.
+//! nothing: [`Pool::fill`] answers `RETRY`, and a caller asks again later.
 
 use core::cell::UnsafeCell;
 
 use super::crypto::sha256::{wipe_bytes, Sha256};
 use crate::arch::atomic::{AtomicBool, Ordering};
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 /// The entropy a slow source's samples must be credited with before they are
 /// folded into the pool: the first fold seeds it, and each later one reseeds.
@@ -123,11 +123,11 @@ impl Pool {
 
     /// Fill `buf` from the pool, stirred with `fresh` (a draw's own source
     /// bytes, empty where the platform has none to give per draw). Returns 0,
-    /// or `EAGAIN` while no source has seeded the pool: the
+    /// or `RETRY` while no source has seeded the pool: the
     /// `HalOps::csprng_fill` contract.
     pub fn fill(&self, buf: &mut [u8], fresh: &[u8]) -> i32 {
         if !self.seeded() {
-            return errno::EAGAIN;
+            return answer::RETRY;
         }
         self.with_state(|state, _| {
             for (block, chunk) in (0u64..).zip(buf.chunks_mut(32)) {

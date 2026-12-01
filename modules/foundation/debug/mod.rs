@@ -11,14 +11,6 @@
 //! **Pipeline:** sd -> debug  (replaces sd -> digest -> logger)
 
 #![no_std]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 
@@ -33,8 +25,6 @@ use fluxor_rt::*;
 
 /// Input size: 2 blocks (1024 bytes) to match fluxor.test
 const INPUT_SIZE: usize = 1024;
-
-const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
 
 // ============================================================================
 // Module State
@@ -118,10 +108,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() || state_size < core::mem::size_of::<DebugState>() {
-            return -3;
+            return abi::answer::INVALID;
         }
 
         let s = &mut *(state as *mut DebugState);
@@ -151,12 +141,12 @@ pub unsafe extern "C" fn module_new(
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut DebugState);
 
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         // An unwired input is a supported way to run this module (see the
         // manifest): the smoke test that the runtime loads and steps a
@@ -176,12 +166,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let dst = s.input_buf.as_mut_ptr().add(s.input_accum);
         let bytes_read = (s.sys().channel_read)(s.in_chan, dst, remaining);
 
-        if bytes_read == E_AGAIN {
+        if bytes_read == answer::RETRY {
             return StepReturn::Continue;
         }
 
         if bytes_read < 0 {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         if bytes_read == 0 {
@@ -217,8 +207,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             msg[12] = b'0' + (n % 10) as u8;
 
             for i in 0..8 {
-                let nibble = ((hash >> (28 - i * 4)) & 0xF) as usize;
-                msg[22 + i] = HEX_CHARS[nibble];
+                msg[22 + i] = hex::digit(((hash >> (28 - i * 4)) & 0xF) as u8);
             }
 
             dev_log(s.sys(), s.log_level, msg.as_ptr(), 30);

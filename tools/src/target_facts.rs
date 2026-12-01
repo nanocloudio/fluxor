@@ -94,7 +94,8 @@ pub mod seal_provenance {
 pub struct NetCeilings {
     /// Locally terminated TCP connections (`MAX_TCP_CONNS`).
     pub tcp_connections: u32,
-    /// Datagram endpoints (`MAX_DG_ENDPOINTS`; the u8 `ep_id` window).
+    /// Datagram endpoints (`MAX_DG_ENDPOINTS`; the u8 `ep_id` window below
+    /// `datagram::NO_ENDPOINT`).
     pub datagram_endpoints: u32,
     /// Local addresses, primary included (`MAX_LOCAL_ADDRS`).
     pub local_addresses: u32,
@@ -104,17 +105,17 @@ pub struct NetCeilings {
     pub packet_hold: u32,
 }
 
-/// The aarch64 host profile: linux and the bcm2712 boards.
+/// The aarch64 host profile: a process host and the bcm2712 boards.
 const NET_HOST: NetCeilings = NetCeilings {
     tcp_connections: 65536,
-    datagram_endpoints: 256,
+    datagram_endpoints: 255,
     local_addresses: 4096,
     packet_hold: 32,
 };
 /// The wasm32 profile.
 const NET_WASM: NetCeilings = NetCeilings {
     tcp_connections: 256,
-    datagram_endpoints: 256,
+    datagram_endpoints: 255,
     local_addresses: 8,
     packet_hold: 8,
 };
@@ -146,14 +147,14 @@ pub struct TargetFacts {
     pub time_wall_source: Option<&'static str>,
     /// Whether a graph here can have the host's public root store answer
     /// `trust = "system"` — the `trust_store` module the composer adds,
-    /// over the `trust` contract. Only the Linux host holds a root store;
+    /// over the `trust` contract. Only a host that declares it holds a root store;
     /// bare metal and wasm hold no public root set and a graph asking for
     /// one there is refused at compose rather than discovering it at the
     /// first handshake.
     pub trust_system: bool,
     /// Where the platform's sealing key comes from
     /// ([`seal_provenance`]), or `None` when the platform has none
-    /// (`SEAL_KEY_DERIVE` answers `ENOSYS`): a `key_vault` there cannot
+    /// (`SEAL_KEY_DERIVE` answers `UNKNOWN_OP`): a `key_vault` there cannot
     /// seal its records under it (`seal = hardware`).
     pub seal_provenance: Option<&'static str>,
     /// The highest custody a key vault can report here: the custody
@@ -180,6 +181,20 @@ pub struct TargetFacts {
     pub counters: crate::target::CounterFacts,
 }
 
+/// The table of a target TOML that declares its row of facts
+/// ([`TargetFacts::for_runtime`]).
+pub const FACTS_TABLE: &str = "facts";
+
+/// The catalog target whose facts `name` (a target, or a runtime) reads: the
+/// target of that name, else the host or silicon TOML naming that runtime.
+fn facts_target(name: &str) -> Option<&'static crate::target::CatalogTarget> {
+    crate::target::catalog_target(name).or_else(|| {
+        crate::target::catalog()
+            .iter()
+            .find(|t| !t.is_board() && t.runtime() == Some(name))
+    })
+}
+
 /// A row that has read no target file.
 const NO_COUNTERS: crate::target::CounterFacts = crate::target::CounterFacts {
     cycles: None,
@@ -200,19 +215,10 @@ impl TargetFacts {
     /// row — no clock, no sealing key, software custody — so a requirement on an
     /// unregistered target fails closed.
     pub fn for_runtime(name: &str) -> Self {
+        if let Some(row) = Self::declared(name) {
+            return row;
+        }
         match name {
-            // Hosted on an operating system that runs a time protocol:
-            // `adjtimex(2)` says whether the clock is disciplined.
-            "linux" => Self {
-                time_wall_source: Some("network_sync"),
-                trust_system: true,
-                seal_provenance: Some(seal_provenance::HOST_READABLE),
-                vault_custody_ceiling: vault_custody::SOFTWARE,
-                net: NET_HOST,
-                step_budget_us: STEP_BUDGET_DEFAULT_TICK_US,
-                nic_tx_drain: false,
-                counters: NO_COUNTERS,
-            },
             // Bare metal with no RTC: the kernel vouches for wall time once
             // a time-sync module (`sntp`) anchors it from a quorum of
             // servers. An OTP-read device-unique sealing key when
@@ -292,6 +298,62 @@ impl TargetFacts {
         }
     }
 
+    /// The row a target's TOML declares in its `[facts]` table
+    /// ([`FACTS_TABLE`]), for the runtime or target `name`; `None` where the
+    /// catalog target declares none. A key it leaves out takes the weakest
+    /// value.
+    ///
+    /// ```toml
+    /// [facts]
+    /// trust_system = true             # a host root store answers trust = "system"
+    /// seal_provenance = "host_readable"  # or "device_unique"; absent: none
+    /// vault_custody_ceiling = "software" # or "device_hw"
+    /// net = "host"                    # the ip ceilings profile: host | wasm | embedded
+    /// step_budget_us = 1000
+    /// nic_tx_drain = false
+    /// owns_transport = false          # the host kernel holds TCP
+    /// host_scheduler = true           # the host scheduler owns the latency tail
+    /// ```
+    ///
+    /// `time.wall` `source` is the TOML's `[clock] wall`.
+    fn declared(name: &str) -> Option<Self> {
+        let t = facts_target(name)?;
+        t.table(FACTS_TABLE)?;
+        let b = |k: &str| t.bool(FACTS_TABLE, k).unwrap_or(false);
+        let seal = match t.str(FACTS_TABLE, "seal_provenance") {
+            Some(v) if v == seal_provenance::DEVICE_UNIQUE => Some(seal_provenance::DEVICE_UNIQUE),
+            Some(v) if v == seal_provenance::HOST_READABLE => Some(seal_provenance::HOST_READABLE),
+            _ => None,
+        };
+        let custody = match t.str(FACTS_TABLE, "vault_custody_ceiling") {
+            Some("device_hw") => vault_custody::DEVICE_HW,
+            _ => vault_custody::SOFTWARE,
+        };
+        let net = match t.str(FACTS_TABLE, "net") {
+            Some("host") => NET_HOST,
+            Some("wasm") => NET_WASM,
+            _ => NET_EMBEDDED,
+        };
+        let wall = match t.str("clock", "wall") {
+            Some("network_sync") => Some("network_sync"),
+            _ => None,
+        };
+        Some(Self {
+            time_wall_source: wall,
+            trust_system: b("trust_system"),
+            seal_provenance: seal,
+            vault_custody_ceiling: custody,
+            net,
+            step_budget_us: t
+                .value(FACTS_TABLE, "step_budget_us")
+                .and_then(toml::Value::as_integer)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(STEP_BUDGET_DEFAULT_TICK_US),
+            nic_tx_drain: b("nic_tx_drain"),
+            counters: NO_COUNTERS,
+        })
+    }
+
     /// The value of `fact` under target-provided `capability`, or `None`
     /// when this target does not provide the capability. Facts are the
     /// ones `CAPABILITY_FACTS` admits for the capability.
@@ -320,7 +382,20 @@ impl TargetFacts {
     /// claim continuity across a host loss. A hosted stack's TCP lives in
     /// the host kernel and cannot be checkpointed.
     pub fn owns_transport(silicon: &str) -> bool {
-        !matches!(silicon, "linux" | "wasm")
+        match facts_target(silicon).and_then(|t| t.bool(FACTS_TABLE, "owns_transport")) {
+            Some(owns) => owns,
+            None => silicon != "wasm",
+        }
+    }
+
+    /// Whether a host scheduler, not the module, owns the latency tail on
+    /// `target` (`[facts] host_scheduler`): the browser's, or a process
+    /// host's.
+    pub fn host_scheduler(target: &str) -> bool {
+        match facts_target(target).and_then(|t| t.bool(FACTS_TABLE, "host_scheduler")) {
+            Some(h) => h,
+            None => target == "wasm",
+        }
     }
 
     /// Whether this target provides `capability` at all: a target-provided
@@ -475,7 +550,7 @@ pub fn check_requires_when(
 ///   * `analytical_bound` — every module must carry `[execution]` with
 ///     `profile = "analytical_bound"`, and the target must be bare metal.
 ///     A hosted runtime's tail belongs to the host scheduler, not to the
-///     module, so Linux and wasm publish the measured profile only; a graph
+///     module, so a process host and wasm publish the measured profile only; a graph
 ///     resolved against no known target cannot show the evidence either.
 ///   * `measured_envelope` — every module must carry `[execution]` at all.
 ///     A measured module beside an unmeasured one is an envelope with a
@@ -511,7 +586,7 @@ pub fn admit_execution_profile<S: std::hash::BuildHasher>(
         ))
     })?;
 
-    let hosted = matches!(target, Some("linux") | Some("wasm"));
+    let hosted = target.is_some_and(TargetFacts::host_scheduler);
     if claimed == ExecutionProfile::AnalyticalBound {
         match target {
             None => {

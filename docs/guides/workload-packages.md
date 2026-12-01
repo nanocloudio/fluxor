@@ -36,8 +36,8 @@ version = "0.1.0"
 role = "service"
 
 [[implementation]]
-target = "linux"
-graph = "linux.yaml"
+target = "<target>"     # a target name
+graph = "service.yaml"
 ```
 
 The workload name is ASCII letters, digits, `.`, `_` and `-`, starting
@@ -71,7 +71,10 @@ its spawns are refused. A declaration in a package none of whose modules
 holds `host_process.exec` is refused when the package is built, and again
 when it is launched. The working directory a command runs in is the
 directory the run was started in, and how long it may run is the runtime's
-(120 s); neither is the package's to declare.
+(120 s); neither is the package's to declare. A command runs confined: it
+holds no capability and gains none (`no_new_privs`), under the default
+system-call filter, with an empty standard input and none of the runtime's
+descriptors.
 
 ## The graph and its params
 
@@ -79,8 +82,6 @@ The graph declares its params under `params:`, with the schema every graph
 and stack uses, and names a value as `${param:<name>}`:
 
 ```yaml
-target: linux
-
 params:
   port:
     type: integer          # string | integer | boolean | file
@@ -117,7 +118,7 @@ and the checks build with that sample. It renders as the file's absolute
 path and goes where a module takes a path (`cert_file: ${param:cert}`,
 `trust: ${param:ca}`; on a target that embeds credentials at build,
 `trust: "${file:${param:ca}}"`). A `file` param is checked on the build host
-that renders the graph; a credential a Linux module reads where it runs —
+that renders the graph; a credential a module on a process host reads where it runs —
 from a volume lent to a workload, say — is a `string` param holding its absolute path, or
 an `{env: NAME}` binding in a workload image.
 
@@ -141,9 +142,9 @@ is carried with its includes expanded, its `params:` kept and every
 placeholder it forwards into an include left for a run to render, so its
 module references and state sum cover the stacks' modules
 ([stacks.md](../architecture/stacks.md#workload-packages)). A built-in the
-graph names (`cli_in`, `cli_out`, `linux_net`, …) is part of every runtime
-— a host provider beside the runtime (`cli_in`'s and `cli_out`'s
-`fluxor-provider-terminal`, `linux_net`'s `fluxor-provider-net`): the package
+graph names (`cli_in`, `cli_out`, the host net provider, …) is part of every
+runtime — a host provider beside the runtime (`cli_in`'s and `cli_out`'s
+`fluxor-provider-terminal`, the host net provider's `fluxor-provider-net`): the package
 pins no `.fmod` for it, and the project that runs it pins the provider in its
 `fluxor.lock`.
 
@@ -257,7 +258,7 @@ with its default, else its example, and takes no values.
 ## The ci gate
 
 `fluxor ci`'s `packaging` phase checks every package where the publish finds
-it: its whole source manifest and its place, and each linux graph read as
+it: its whole source manifest and its place, and each process-host implementation's graph read as
 the publish reads it — includes expanded, rendered with its params' defaults and examples —
 through `fluxor build --check`. A project shipping services can list a
 service e2e script in `[ci.test] scripts` that publishes, references, syncs

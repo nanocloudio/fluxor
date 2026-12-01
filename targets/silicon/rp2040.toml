@@ -5,6 +5,10 @@ id = "rp2040"
 family = "rp2"
 description = "RP2040 (Dual Cortex-M0+, 30 GPIO)"
 runtime = "rp2040"
+# The runtime's bit in a module manifest's signed runtime mask (manifest
+# bytes 10..12): the loader admits a module whose mask holds it. Fixed once:
+# a bit is never reassigned (`runtime_bits_are_fixed` pins every pair).
+runtime_bit = 0x02
 module_abi = "thumbv6m"
 
 [build]
@@ -210,9 +214,16 @@ ram_size = "0x40000"
 rom_size = "0x4000"
 
 [kernel]
+# The kernel capacity profile, by shape: one static pool, split per graph between tables and arenas
+# (`kernel::config::profile_mcu`, `cfg(fluxor_profile)`).
+profile = "mcu"
 # The kernel log facade's compile-time floor: a record below it contributes
 # no format string to the image.
 log_level = "info"
+# A slow raw noise source the kernel's random pool is seeded from (the ring
+# oscillator's RANDOMBIT, no TRNG): the kernel serves it raw to an operator's
+# re-validation, `diag::ENTROPY_RAW`. A target without it answers UNKNOWN_OP.
+raw_noise = true
 watchdog_ctrl = "0x40058000"
 # PSM watchdog-select register and the mask that puts every block but the
 # oscillators under the watchdog, so a watchdog trigger is a whole-chip reset.
@@ -395,9 +406,9 @@ icache = "node"
 # `requires_contract` names them. The composer refuses a graph whose module
 # requires a contract that neither the kernel (`channel`, `timer`, `event`,
 # `buffer`), this list, nor a module in the graph provides: the call would
-# otherwise answer ENOSYS at run time. `workload`, where present, is what the
+# otherwise answer UNKNOWN_OP at run time. `workload`, where present, is what the
 # platform answers a workload's modules; absent, the same as `platform`.
 [providers]
 # `pio` is not the platform's: the `pio_rp` module answers it (cyw43's
 # gSPI commands and PIO program streams alike).
-platform = ["gpio", "platform_dma", "platform_dma_fd"]
+platform = ["gpio", "platform_dma", "platform_dma_handle"]

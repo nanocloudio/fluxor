@@ -31,7 +31,7 @@
 //! Nothing else is read: no working directory, no sibling checkout.
 
 use crate::error::{Error, Result};
-use crate::manifest::{Manifest, MODULE_LAYERS};
+use crate::manifest::{module_layers, Manifest};
 use crate::modules::ModuleInfo;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -542,7 +542,8 @@ impl ModuleResolver {
             }
             return out;
         }
-        let layers: Vec<&str> = MODULE_LAYERS
+        let all = module_layers(&self.spec.project_root);
+        let layers: Vec<&str> = all
             .iter()
             .map(|l| l.trim_start_matches("modules/"))
             .collect();
@@ -642,7 +643,9 @@ impl ModuleResolver {
     /// The directories of the project's tree holding `T`.
     fn tree_dirs(&self, type_name: &str) -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = Vec::new();
-        let layers = MODULE_LAYERS.iter().map(|l| self.spec.project_root.join(l));
+        let layers = module_layers(&self.spec.project_root)
+            .into_iter()
+            .map(|l| self.spec.project_root.join(l));
         for root in layers.chain(self.spec.search_paths.iter().cloned()) {
             let dir = root.join(type_name);
             if dir.join("manifest.toml").is_file() {
@@ -658,8 +661,8 @@ impl ModuleResolver {
     /// `T` in Fluxor's catalog, host provider or code.
     fn catalog_dir(&self, type_name: &str) -> Option<PathBuf> {
         let install = self.spec.install_root.as_ref()?;
-        MODULE_LAYERS
-            .iter()
+        module_layers(install)
+            .into_iter()
             .map(|l| install.join(l).join(type_name))
             .find(|d| d.join("manifest.toml").is_file())
     }

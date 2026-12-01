@@ -16,7 +16,7 @@
 // op takes a `data` span. Inputs sit at the head of `arg` and the answer is
 // written back over `arg` from byte 0, so a caller sizes `arg` to the
 // larger of the two (each layout's `ARG_LEN`). Lengths are in-band: a
-// variable input carries its own length byte. A short `arg` is `ERANGE`
+// variable input carries its own length byte. A short `arg` is `SHORT_BUFFER`
 // and nothing is made or consumed.
 //
 // | op | handle | arg in | arg out | returns |
@@ -42,7 +42,7 @@
 // itself and comes back to `FIND` from any later provider process; one
 // without it lives as long as the provider process and is found only by
 // that process. An unlabelled key is never persisted. `GENERATE` of a
-// label that already names a key is `EEXIST`: "find it, else make it" is
+// label that already names a key is `EXISTS`: "find it, else make it" is
 // two calls, and the caller holds the order.
 //
 // `DESTROY` frees a handle: an unpersisted key goes with it, a persisted
@@ -54,20 +54,20 @@
 //
 // ## Callers
 //
-// A handle is its minting caller's: another caller naming it is `EACCES`.
+// A handle is its minting caller's: another caller naming it is `DENIED`.
 // The provider frees the keys of a caller that is gone when the lane tells
 // it so. Signatures are random-k on a token: verify them, do not
 // byte-compare.
 //
 // ## Errors
 //
-// `EINVAL` a malformed record (a label over [`MAX_LABEL`], a usage outside
+// `INVALID` a malformed record (a label over [`MAX_LABEL`], a usage outside
 // [`USAGE`], `PERSIST` without a label, a digest of 0 or over
-// [`DIGEST_MAX`] bytes, a peer key that is not a point); `EACCES` a use the
-// key was not born with, or another caller's handle; `ENOENT` a handle or
-// name that holds nothing; `EEXIST` a `GENERATE` of a name in use;
-// `ENOMEM` every slot the provider holds is in use; `ERANGE` a short
-// `arg`; `ERROR` the token refused.
+// [`DIGEST_MAX`] bytes, a peer key that is not a point); `DENIED` a use the
+// key was not born with, or another caller's handle; `NOT_FOUND` a handle or
+// name that holds nothing; `EXISTS` a `GENERATE` of a name in use;
+// `NO_MEMORY` every slot the provider holds is in use; `SHORT_BUFFER` a short
+// `arg`; `FAILED` the token refused.
 //
 // ## On a host lane
 //
@@ -75,7 +75,7 @@
 // back as a `KeyCustodyAnswer` record ([`CALL_CONTENT_TYPE`],
 // [`ANSWER_CONTENT_TYPE`]); a provider states both in its `HELLO`. Every
 // call is resumable by the key-vault rule: a call that is not answered
-// within the lane's short wait answers `EAGAIN`, and the identical repeat
+// within the lane's short wait answers `RETRY`, and the identical repeat
 // collects the answer.
 
 use super::key_vault::usage as kv_usage;
@@ -120,13 +120,6 @@ pub const CALL_CONTENT_TYPE: &[u8] = b"KeyCustodyCall";
 /// The lane channel an answer crosses on.
 pub const ANSWER_CONTENT_TYPE: &[u8] = b"KeyCustodyAnswer";
 
-fn rd32(b: &[u8], at: usize) -> Option<u32> {
-    match b.get(at..at.checked_add(4)?)? {
-        &[a, b2, c, d] => Some(u32::from_le_bytes([a, b2, c, d])),
-        _ => None,
-    }
-}
-
 /// [`DESTROY`]: in `[flags:u8]`; an empty `arg` is no flags.
 pub mod destroy {
     pub const ARG_LEN: usize = 1;
@@ -151,7 +144,7 @@ pub mod name {
     /// `(ns, label)`; `None` for a short record or a label over
     /// [`super::MAX_LABEL`].
     pub fn parse(arg: &[u8]) -> Option<(u32, &[u8])> {
-        let ns = super::rd32(arg, 0)?;
+        let ns = crate::wire::le::u32_at(arg, 0)?;
         let n = *arg.get(4)? as usize;
         if n > super::MAX_LABEL {
             return None;
@@ -199,8 +192,8 @@ pub mod generate {
     }
 
     pub fn parse(arg: &[u8]) -> Option<Request<'_>> {
-        let ns = super::rd32(arg, 0)?;
-        let usage = super::rd32(arg, 4)?;
+        let ns = crate::wire::le::u32_at(arg, 0)?;
+        let usage = crate::wire::le::u32_at(arg, 4)?;
         let n = *arg.get(8)? as usize;
         if n > super::MAX_LABEL {
             return None;
@@ -334,7 +327,7 @@ pub mod find {
     }
 
     pub fn parse_found(arg: &[u8]) -> Option<Found> {
-        let usage = super::rd32(arg, 0)?;
+        let usage = crate::wire::le::u32_at(arg, 0)?;
         let persisted = *arg.get(4)? != 0;
         let mut public = [0u8; super::PUB_LEN];
         public.copy_from_slice(arg.get(5..OUT_LEN)?);

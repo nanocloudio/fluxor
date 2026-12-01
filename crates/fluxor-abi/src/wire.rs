@@ -13,23 +13,10 @@ pub const ABI_VERSION: u8 = 1;
 /// capacity section: `[buffer_size u32 LE][max_record u32 LE]`.
 pub const CHANNEL_HINT_WIRE_BYTES: usize = 8;
 
-/// Runtime bits in a module manifest's `hardware_targets` mask (manifest
-/// bytes 10..12, u16 LE): the runtimes a module may run under. A loader
-/// refuses a module whose mask lacks its own runtime's bit. The tools'
-/// runtime table (`tools/src/runtime_abi.rs`) names these same values.
-pub mod runtime_bit {
-    pub const RP2350: u16 = 0x01;
-    pub const RP2040: u16 = 0x02;
-    pub const BCM2712: u16 = 0x04;
-    pub const WASM: u16 = 0x08;
-    pub const LINUX: u16 = 0x10;
-    pub const MACOS: u16 = 0x20;
-    pub const WINDOWS: u16 = 0x40;
-    pub const ESP32: u16 = 0x80;
-    /// Bare metal booted by UEFI firmware — a cloud instance or an emulated
-    /// machine — its hardware described by ACPI rather than known at build.
-    pub const UEFI: u16 = 0x100;
-}
+// A module manifest's runtime mask (manifest bytes 10..12, u16 LE) holds one
+// bit per runtime, each declared by its target TOML's `[target] runtime_bit`:
+// the kernel admits modules by its own (`platform::chip::RUNTIME_BIT`) and the
+// tools' runtime table is generated from the same keys.
 
 /// FNV-1a 32-bit hash. Identifies modules and exports by name (string
 /// → u32 lookup key) at both runtime and compile time. `const fn` so
@@ -46,6 +33,49 @@ pub const fn fnv1a32(data: &[u8]) -> u32 {
     h
 }
 
+/// CRC-32 (IEEE 802.3, reflected, polynomial `0xEDB88320`) of `data`,
+/// bitwise with no table.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut c = Crc32::new();
+    c.update(data);
+    c.finish()
+}
+
+/// CRC-32 over data that arrives in pieces; `crc32` of the concatenation.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+pub struct Crc32(u32);
+
+impl Default for Crc32 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Crc32 {
+    pub const fn new() -> Self {
+        Crc32(0xFFFF_FFFF)
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        let mut crc = self.0;
+        for &b in data {
+            crc ^= b as u32;
+            let mut i = 0;
+            while i < 8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                i += 1;
+            }
+        }
+        self.0 = crc;
+    }
+
+    pub const fn finish(&self) -> u32 {
+        !self.0
+    }
+}
+
 /// The `.fmod` container's signed region: manifest block layout and the
 /// signing envelope shared by the signer and the loader.
 pub mod fmod;
@@ -53,6 +83,10 @@ pub mod fmod;
 pub mod genstore_wire;
 /// The GPU execution records a provider exchanges with its backend.
 pub mod gpu_exec_wire;
+/// Lowercase hexadecimal encoding and its decoding.
+pub mod hex;
+/// Little-endian integers at byte offsets of a record.
+pub mod le;
 /// The header every node image opens with, and its codec.
 pub mod node_image;
 /// A module's parameter schema: names, types, defaults and bounds.

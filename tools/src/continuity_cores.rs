@@ -5,10 +5,6 @@
 pub use fluxor_sdk::cores::nonce_reservation;
 pub use fluxor_sdk::cores::session_handoff;
 
-#[allow(
-    dead_code,
-    reason = "host tests reach a subset; device consumers use the rest"
-)]
 pub mod protocol_timer;
 
 #[cfg(test)]
@@ -16,9 +12,10 @@ mod tests {
     use super::nonce_reservation::{NonceReservation, ReservationError};
     use super::protocol_timer::ProtocolTimers;
     use super::session_handoff::{
-        handoff_crc32, HandoffExport, HandoffImport, HANDOFF_CORRUPT, HANDOFF_NOT_READY,
-        HANDOFF_NO_CAPACITY, HANDOFF_OK,
+        HandoffExport, HandoffImport, HANDOFF_CORRUPT, HANDOFF_NOT_READY, HANDOFF_NO_CAPACITY,
+        HANDOFF_OK,
     };
+    use fluxor_abi::wire::crc32;
 
     // ── nonce_reservation: base emit discipline ──────────────────
 
@@ -170,7 +167,7 @@ mod tests {
     #[test]
     fn handoff_roundtrip_export_import_ok() {
         let blob: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
-        let crc = handoff_crc32(&blob);
+        let crc = crc32(&blob);
 
         let mut dest = vec![0u8; 4096];
         let mut imp = HandoffImport::new();
@@ -209,7 +206,7 @@ mod tests {
         let mut imp = HandoffImport::new();
         assert_eq!(imp.begin(300, 512), HANDOFF_OK);
         assert_eq!(imp.chunk(0, &blob[..300], &mut dest), HANDOFF_OK);
-        assert_eq!(imp.end(handoff_crc32(&blob) ^ 1), HANDOFF_CORRUPT);
+        assert_eq!(imp.end(crc32(&blob) ^ 1), HANDOFF_CORRUPT);
     }
 
     #[test]
@@ -221,9 +218,28 @@ mod tests {
     }
 
     #[test]
-    fn handoff_crc32_matches_ieee_vector() {
+    fn crc32_matches_ieee_vector() {
         // Standard IEEE 802.3 check value for "123456789".
-        assert_eq!(handoff_crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// The ABI's CRC-32 and the contracts' are one function: the two leaf
+    /// crates cannot depend on each other, so this holds them equal.
+    #[test]
+    fn abi_and_contracts_crc32_agree() {
+        let long: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let inputs: [&[u8]; 5] = [b"", b"a", b"123456789", &[0xFF; 37], &long];
+        for data in inputs {
+            assert_eq!(crc32(data), fluxor_contracts::checksum::crc32(data));
+            let mut abi = fluxor_abi::wire::Crc32::new();
+            let mut con = fluxor_contracts::checksum::Crc32::new();
+            for piece in data.chunks(7) {
+                abi.update(piece);
+                con.update(piece);
+            }
+            assert_eq!(abi.finish(), con.finish());
+            assert_eq!(abi.finish(), crc32(data));
+        }
     }
 
     // ── protocol_timer ───────────────────────────────────────────

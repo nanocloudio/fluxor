@@ -42,7 +42,7 @@
 //     (`fence::trailer`): the last `fence::trailer::LEN` bytes, which the
 //     provider writes as `[fence_len u16][Fence::encode bytes]` atomically
 //     with returning the op's i32 result. An `arg` too short to hold its
-//     record and the trailer is `EINVAL`, refused before the op acts: an
+//     record and the trailer is `INVALID`, refused before the op acts: an
 //     answer whose fence cannot be delivered is not an answer.
 //
 // Typical advertisements:
@@ -72,10 +72,10 @@
 // give, and the two halves of this surface say so differently — the
 // read path has a code for it, the write path deliberately does not.
 //
-// ### Reads: `EAGAIN` means ask again
+// ### Reads: `RETRY` means ask again
 //
-// `GET`, `HEAD` and `RANGE_GET` MAY return `EAGAIN` while the backing
-// fetch has not landed. Consumers accordingly MUST treat `EAGAIN` from
+// `GET`, `HEAD` and `RANGE_GET` MAY return `RETRY` while the backing
+// fetch has not landed. Consumers accordingly MUST treat `RETRY` from
 // a read as "ask again", never as "capability absent" or "object
 // absent", and MUST hold the handle and the request that produced it
 // rather than re-issuing a new one — a retry that opens a second
@@ -85,17 +85,17 @@
 // This mirrors `storage.fs`, which states the same MUST for the same
 // reason, and it is what the wasm provider does.
 //
-// ### Writes: `EINPROGRESS` means ask again with the same request
+// ### Writes: `IN_PROGRESS` means ask again with the same request
 //
-// `PUT`, `PUT_STREAMED_COMMIT`, `DELETE` and `RETAIN` MAY return `EINPROGRESS` when
+// `PUT`, `PUT_STREAMED_COMMIT`, `DELETE` and `RETAIN` MAY return `IN_PROGRESS` when
 // the provider cannot decide the write inside the call. A replicated
 // provider is the case: a write and its precondition are decided where
 // the entry lands in the group's log, which is the linearization point
 // `precondition` requires, and that takes a consensus round.
 //
-// `EINPROGRESS` means the write is taken and not yet decided. The caller
+// `IN_PROGRESS` means the write is taken and not yet decided. The caller
 // MUST ask again later with byte-identical arguments, and MUST NOT change
-// them; the answer to a later ask is the decision (0, `EEXIST`, `EAGAIN`
+// them; the answer to a later ask is the decision (0, `EXISTS`, `RETRY`
 // for a lost etag, …) with its fence. The provider keys an undecided write
 // by the calling module and the request's record (the `arg` bytes before
 // the fence trailer), so asking again is a second look at the same write,
@@ -105,27 +105,27 @@
 // that stops asking does not undo the write: it was decided in the log, and
 // only the answer is uncollected.
 //
-// `EAGAIN` keeps its single meaning on the write path: `precondition::ETAG`
+// `RETRY` keeps its single meaning on the write path: `precondition::ETAG`
 // answers it when the etag moved, and the caller re-reads and retries with
 // the new etag. "Not yet" has its own code, so a lost update and a pending
 // write are never confused.
 //
-// A provider that decides inside the call never answers `EINPROGRESS`.
+// A provider that decides inside the call never answers `IN_PROGRESS`.
 // "Taken but not yet durable" is a success carrying `Fence::Volatile`.
 //
-// ### Streamed writes: `EAGAIN` is backpressure
+// ### Streamed writes: `RETRY` is backpressure
 //
-// `PUT_STREAMED_OPEN` and `PUT_STREAMED_WRITE` MAY return `EAGAIN` when the
+// `PUT_STREAMED_OPEN` and `PUT_STREAMED_WRITE` MAY return `RETRY` when the
 // provider cannot take the request now without waiting: no stream slot is
 // free yet (one is still being released), or the chunk fits neither the
-// staging area nor the provider's bounded spill. `EAGAIN` here means
+// staging area nor the provider's bounded spill. `RETRY` here means
 // nothing was taken and no state moved: no handle was opened, and no byte
 // of the chunk was consumed, so the stream's length, its digest and its
 // order are as they were before the call.
 //
 // The caller MUST keep the chunk and send the same chunk again on a later
 // step, ahead of any byte that follows it in the body, and MUST NOT treat
-// `EAGAIN` as a failure, an end of stream or a reason to abort. It MUST
+// `RETRY` as a failure, an end of stream or a reason to abort. It MUST
 // NOT re-send within the same step: the provider frees room only between
 // steps, so asking again inside a step spins. A caller fed by a flow (an
 // HTTP body, a socket) holds the flow while the chunk waits — it stops
@@ -133,8 +133,8 @@
 // without bound. A `PUT_STREAMED_WRITE` is all or nothing: 0 means the
 // whole chunk was taken, and there is no short count.
 //
-// `PUT_STREAMED_COMMIT` keeps the write path's meanings: `EINPROGRESS` is
-// "taken, ask again byte-identical" and `EAGAIN` is the decision that a
+// `PUT_STREAMED_COMMIT` keeps the write path's meanings: `IN_PROGRESS` is
+// "taken, ask again byte-identical" and `RETRY` is the decision that a
 // `precondition::ETAG` lost. `PUT_STREAMED_ABORT` and `CLOSE` decide inside
 // the call and release the handle whatever they answer.
 
@@ -149,17 +149,17 @@
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteAnswer {
-    /// The provider's decision: 0, or a negative errno (`EEXIST` for a
-    /// lost `ABSENT`, `EAGAIN` for a lost `ETAG`, …).
+    /// The provider's decision: 0, or a negative answer (`EXISTS` for a
+    /// lost `ABSENT`, `RETRY` for a lost `ETAG`, …).
     Decided(i32),
-    /// `EINPROGRESS`: taken, not yet decided. Ask again later with
+    /// `IN_PROGRESS`: taken, not yet decided. Ask again later with
     /// byte-identical arguments.
     Pending,
 }
 
 /// Classify a write's return code.
 pub const fn write_answer(rc: i32) -> WriteAnswer {
-    if rc == super::super::super::kernel_abi::errno::EINPROGRESS {
+    if rc == super::super::super::kernel_abi::answer::IN_PROGRESS {
         WriteAnswer::Pending
     } else {
         WriteAnswer::Decided(rc)
@@ -187,11 +187,11 @@ pub const fn write_answer(rc: i32) -> WriteAnswer {
 ///
 /// `data` (in) is the body, the whole blob.
 ///
-/// Returns 0 or negative errno, `ERETAINED` over a retained or held object
+/// Returns 0 or negative answer, `RETAINED` over a retained or held object
 /// (see [`Kept`]). On success the provider writes the encoded fence into the
 /// trailer. The body must fit a single in-memory blob; large bodies use the
 /// `PUT_STREAMED_*` sequence below. A provider that enumerates its keys
-/// refuses (`EINVAL`) a key it could not list: the empty key, and one longer
+/// refuses (`INVALID`) a key it could not list: the empty key, and one longer
 /// than the listing surfaces it serves can carry.
 pub use super::super::super::registry::storage_object::PUT;
 
@@ -224,20 +224,20 @@ pub use super::super::super::registry::storage_object::PUT;
 /// write, which is the race conditional writes exist to prevent.
 ///
 /// A provider that cannot offer a condition MUST refuse it with
-/// `ENOSYS` rather than ignore it. Silently downgrading a conditional
+/// `UNKNOWN_OP` rather than ignore it. Silently downgrading a conditional
 /// write to an unconditional one turns a refusal into a lost update.
 ///
 /// The same rule holds for [`Kept`]: a provider that cannot keep a field MUST
 /// refuse a non-empty `key_ref`, a non-zero `retain_until_ms`, a `legal_hold`
-/// and [`RETAIN`] with `ENOSYS`. Ignoring one turns a write the caller asked
+/// and [`RETAIN`] with `UNKNOWN_OP`. Ignoring one turns a write the caller asked
 /// to be immutable into a deletable one, and the caller is told it succeeded.
 pub mod precondition {
     /// Apply unconditionally.
     pub const ANY: u8 = 0;
-    /// Apply only if the key does not exist. `EEXIST` if it does.
+    /// Apply only if the key does not exist. `EXISTS` if it does.
     pub const ABSENT: u8 = 1;
     /// Apply only if the key's current etag equals the supplied one.
-    /// `EAGAIN` if it does not — re-read and retry.
+    /// `RETRY` if it does not — re-read and retry.
     pub const ETAG: u8 = 2;
 }
 
@@ -263,7 +263,7 @@ pub const KEPT_FIXED_LEN: usize = 1 + 8 + 1;
 /// ## Retained and held objects
 ///
 /// While an object is retained or held, a `DELETE` of it and a `PUT` or
-/// `PUT_STREAMED_COMMIT` over it are refused with `ERETAINED`. The decision
+/// `PUT_STREAMED_COMMIT` over it are refused with `RETAINED`. The decision
 /// is the store's, at the write's linearization point, in the same log order
 /// as every other write ([`precondition`]'s atomicity rule), so a write and a
 /// [`RETAIN`] are ordered one way for every observer. A streamed write states
@@ -303,7 +303,7 @@ impl<'a> Kept<'a> {
     }
 
     /// Parse the block at `at` in `a`, with the offset just past it. `None`,
-    /// which a provider answers `EINVAL`, when it is cut short, its `key_ref`
+    /// which a provider answers `INVALID`, when it is cut short, its `key_ref`
     /// is past [`KEY_REF_MAX`], or `legal_hold` is neither 0 nor 1.
     pub fn parse(a: &'a [u8], at: usize) -> Option<(Self, usize)> {
         let len = *a.get(at)? as usize;
@@ -352,7 +352,7 @@ impl<'a> Kept<'a> {
 /// `handle = -1` (or a grant); `arg` (in, [`key`] is the codec) is
 /// `[key_len: u16 LE][key]`.
 /// Returns a non-negative handle (used with `RANGE_GET` / `CLOSE`)
-/// or negative errno. The handle's fence is read via
+/// or negative answer. The handle's fence is read via
 /// `provider_query(handle, query_key::LAST_FENCE, …)`.
 pub use super::super::super::registry::storage_object::GET;
 
@@ -385,9 +385,9 @@ pub use super::super::super::registry::storage_object::GET;
 /// ```
 ///
 /// and the encoded fence into the trailer. Returns the record's length, or
-/// negative errno: `ENXIO` for an absent key, `ENOMEM` when the bytes before
+/// negative answer: `NOT_FOUND` for an absent key, `NO_MEMORY` when the bytes before
 /// the trailer cannot hold the record ([`head::ARG_LEN`] always can),
-/// `EINVAL` for a malformed request.
+/// `INVALID` for a malformed request.
 pub use super::super::super::registry::storage_object::HEAD;
 
 /// Read a byte range from an open object handle.
@@ -397,7 +397,7 @@ pub use super::super::super::registry::storage_object::HEAD;
 ///
 /// Reads up to `data`'s length starting at `offset` into `data`. Returns the
 /// number of bytes actually read (which may be less near the tail, 0 at or
-/// past the end) or negative errno. Fence is advertised per-handle via
+/// past the end) or negative answer. Fence is advertised per-handle via
 /// `query_key::LAST_FENCE`.
 pub use super::super::super::registry::storage_object::RANGE_GET;
 
@@ -414,7 +414,7 @@ pub use super::super::super::registry::storage_object::RANGE_GET;
 ///   [fence trailer: fence::trailer::LEN]      — written by the provider
 /// ```
 ///
-/// Returns 0 or negative errno, `ERETAINED` for a retained or held object
+/// Returns 0 or negative answer, `RETAINED` for a retained or held object
 /// (see [`Kept`]). The provider writes the encoded fence into the trailer
 /// atomically with returning success.
 pub use super::super::super::registry::storage_object::DELETE;
@@ -458,9 +458,9 @@ pub use super::super::super::registry::storage_object::CLOSE;
 ///   [legal_hold: u8]                          — 0 or 1
 /// ```
 ///
-/// Returns a non-negative streaming-write handle or negative errno.
-/// `EAGAIN` means no handle was opened yet — ask again on a later step
-/// (see "Streamed writes: `EAGAIN` is backpressure" above); `ENOMEM` means
+/// Returns a non-negative streaming-write handle or negative answer.
+/// `RETRY` means no handle was opened yet — ask again on a later step
+/// (see "Streamed writes: `RETRY` is backpressure" above); `NO_MEMORY` means
 /// every stream slot is open. The handle's fence is `Fence::Volatile`
 /// until `PUT_STREAMED_COMMIT` succeeds.
 ///
@@ -477,13 +477,13 @@ pub use super::super::super::registry::storage_object::PUT_STREAMED_OPEN;
 ///
 /// `handle` is a `PUT_STREAMED_OPEN`-returned handle; there is no `arg`, and
 /// `data` (in) is the chunk. Returns 0 (the whole
-/// chunk was taken) or negative errno. Each successful WRITE corresponds
+/// chunk was taken) or negative answer. Each successful WRITE corresponds
 /// to one Event appended on the provider's staging event-log stream. Fence
 /// on the handle remains `Volatile`.
 ///
-/// `EAGAIN` is backpressure: nothing of this chunk was consumed, and the
+/// `RETRY` is backpressure: nothing of this chunk was consumed, and the
 /// caller sends the same chunk again on a later step, before any later
-/// byte, never within the same step (see "Streamed writes: `EAGAIN` is
+/// byte, never within the same step (see "Streamed writes: `RETRY` is
 /// backpressure" above). Any other negative answer is a failure of the
 /// stream, which the caller aborts.
 pub use super::super::super::registry::storage_object::PUT_STREAMED_WRITE;
@@ -493,7 +493,7 @@ pub use super::super::super::registry::storage_object::PUT_STREAMED_WRITE;
 /// `handle` is a `PUT_STREAMED_OPEN`-returned handle; `arg` (out) is the
 /// fence trailer alone, [`COMMIT_ARG_LEN`] bytes.
 ///
-/// Returns 0 or negative errno, `ERETAINED` over a retained or held object
+/// Returns 0 or negative answer, `RETAINED` over a retained or held object
 /// (see [`Kept`]). On success the staged event-log
 /// stream is committed under the object key, the handle's
 /// per-handle fence is updated to the strongest fence the commit
@@ -507,7 +507,7 @@ pub const COMMIT_ARG_LEN: usize = super::super::super::fence::trailer::LEN;
 /// Discard a streaming-write handle without committing.
 ///
 /// `handle` is a `PUT_STREAMED_OPEN`-returned handle; no `arg`, no `data`.
-/// Returns 0 or negative errno. The provider drops
+/// Returns 0 or negative answer. The provider drops
 /// the staged event-log stream; subsequent reads under `key` do
 /// not observe any appended chunks. After ABORT the handle is
 /// released — callers do not need to `CLOSE`.
@@ -530,17 +530,17 @@ pub use super::super::super::registry::storage_object::PUT_STREAMED_ABORT;
 /// [`retain`] is the codec for both sides.
 ///
 /// `retain_until_ms` only extends: a value earlier than the one held is
-/// refused `ERETAINED` and changes nothing, the hold included, and the value
+/// refused `RETAINED` and changes nothing, the hold included, and the value
 /// already held is a success that moves nothing. A hold can be set and cleared
 /// ([`hold`]), and clearing one leaves any retention standing. The object's
 /// bytes, etag, mtime and `key_ref` do not change.
 ///
 /// The store decides at its linearization point, in the same log order as
-/// writes ([`Kept`]), so a `RETAIN` is a write: it MAY answer `EINPROGRESS`,
+/// writes ([`Kept`]), so a `RETAIN` is a write: it MAY answer `IN_PROGRESS`,
 /// and a caller passes its answer to [`write_answer`].
 ///
-/// Returns 0 or negative errno: `ENXIO` for an absent key, `EINVAL` for a
-/// malformed request or one that changes neither field, `ENOSYS` from a
+/// Returns 0 or negative answer: `NOT_FOUND` for an absent key, `INVALID` for a
+/// malformed request or one that changes neither field, `UNKNOWN_OP` from a
 /// provider that cannot keep these. On success the provider writes the encoded
 /// fence into the trailer. A grant authorizes it with the store's write
 /// permission ([`grant::access_of`]): it changes what later writes may do, as
@@ -583,7 +583,7 @@ pub mod retain {
     }
 
     /// Parse and validate the request in `arg` (trailer included). `None`,
-    /// which the provider answers `EINVAL`, when the bytes before the
+    /// which the provider answers `INVALID`, when the bytes before the
     /// trailer are not exactly one request, the key is empty or past
     /// `STORAGE_KEY_MAX`, `hold` is not one of [`super::hold`], or the
     /// request changes neither field.
@@ -721,7 +721,7 @@ pub mod put {
         }
     }
 
-    /// Parse exactly one record. `None` — `EINVAL` — when the bytes are not
+    /// Parse exactly one record. `None` — `INVALID` — when the bytes are not
     /// one record, the key is past `STORAGE_KEY_MAX`, or the `Kept` block is
     /// malformed. Key and precondition checks beyond the shape are the
     /// provider's.
@@ -858,7 +858,7 @@ pub mod delete {
         pub etag: &'a [u8],
     }
 
-    /// Parse the request in `arg` (trailer included); `None` — `EINVAL` —
+    /// Parse the request in `arg` (trailer included); `None` — `INVALID` —
     /// unless the bytes before the trailer are exactly one request.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let rec = trailer::record(arg)?;
@@ -919,7 +919,7 @@ pub mod delete {
 /// ```
 ///
 /// and the encoded fence into the trailer. Returns the number of bytes
-/// written to `data`, or negative errno. [`list`] is the codec
+/// written to `data`, or negative answer. [`list`] is the codec
 /// for both sides; providers and consumers use it rather than spelling
 /// the offsets themselves.
 ///
@@ -935,7 +935,7 @@ pub mod delete {
 /// cursor, which is the last key returned, so a page can always be
 /// terminated. A page MUST make progress: when
 /// not even one entry plus the trailer fits, the provider refuses with
-/// `ENOMEM` rather than return an empty page that is not the last. A
+/// `NO_MEMORY` rather than return an empty page that is not the last. A
 /// prefix with nothing under it answers `count = 0, cursor_len = 0`.
 ///
 /// ## Cursor
@@ -954,7 +954,7 @@ pub mod delete {
 /// A key is at most [`STORAGE_KEY_MAX`](super::handle::STORAGE_KEY_MAX) bytes, which is also the
 /// longest prefix and cursor, so a provider that enumerates its keys refuses
 /// to create a longer one ([`PUT`]). A provider that meets one anyway in the
-/// range it is listing refuses the call with `EOVERFLOW` rather than skip it:
+/// range it is listing refuses the call with `OVERFLOW` rather than skip it:
 /// a listing a caller believes is complete and is not is a silent loss.
 ///
 /// [`list::ARG_MAX`] carries a prefix and a cursor of `STORAGE_KEY_MAX` bytes
@@ -962,12 +962,12 @@ pub mod delete {
 ///
 /// ## Errors
 ///
-///   - `EINVAL` — malformed request (one with no room for the fence
+///   - `INVALID` — malformed request (one with no room for the fence
 ///     trailer included), `max_keys` of 0 or above [`LIST_PAGE_MAX`], or
 ///     a cursor this provider did not issue for this prefix.
-///   - `ENOMEM` — `data` cannot hold one entry plus the page trailer.
-///   - `EOVERFLOW` — a key in range exceeds `STORAGE_KEY_MAX`.
-///   - `ENOSYS` — the provider cannot enumerate its keys (an HTTP origin
+///   - `NO_MEMORY` — `data` cannot hold one entry plus the page trailer.
+///   - `OVERFLOW` — a key in range exceeds `STORAGE_KEY_MAX`.
+///   - `UNKNOWN_OP` — the provider cannot enumerate its keys (an HTTP origin
 ///     offers no listing).
 pub use super::super::super::registry::storage_object::LIST;
 
@@ -1027,31 +1027,19 @@ pub mod list {
         pub max_keys: u16,
     }
 
-    fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-        let s = b.get(at..at.checked_add(2)?)?;
-        Some(u16::from_le_bytes([s[0], s[1]]))
-    }
-
-    fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-        let s = b.get(at..at.checked_add(8)?)?;
-        Some(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    }
-
     /// Parse and validate the request in `arg` (trailer included). `None` —
-    /// the provider answers `EINVAL` — when the bytes before the trailer are
+    /// the provider answers `INVALID` — when the bytes before the trailer are
     /// not exactly one request, `max_keys` is outside `1..=LIST_PAGE_MAX`,
     /// or the prefix or cursor is longer than `STORAGE_KEY_MAX`.
     pub fn parse_request(arg: &[u8]) -> Option<Request<'_>> {
         let arg = trailer::record(arg)?;
-        let prefix_len = u16_at(arg, 0)? as usize;
+        let prefix_len = crate::wire::le::u16_at(arg, 0)? as usize;
         if prefix_len > STORAGE_KEY_MAX {
             return None;
         }
         let prefix = arg.get(2..2 + prefix_len)?;
         let mut p = 2 + prefix_len;
-        let cursor_len = u16_at(arg, p)? as usize;
+        let cursor_len = crate::wire::le::u16_at(arg, p)? as usize;
         if cursor_len > STORAGE_KEY_MAX {
             return None;
         }
@@ -1063,7 +1051,7 @@ pub mod list {
         let req = Request {
             prefix,
             cursor,
-            max_keys: u16_at(arg, p)?,
+            max_keys: crate::wire::le::u16_at(arg, p)?,
         };
         if req.max_keys == 0 || req.max_keys > LIST_PAGE_MAX {
             return None;
@@ -1158,7 +1146,7 @@ pub mod list {
 
         /// Write the header and the trailing cursor (empty = end of
         /// listing). Returns the page length, or `None` when the buffer
-        /// cannot hold the page — the provider answers `ENOMEM`.
+        /// cannot hold the page — the provider answers `NO_MEMORY`.
         pub fn finish(self, cursor: &[u8]) -> Option<usize> {
             if cursor.len() > STORAGE_KEY_MAX {
                 return None;
@@ -1192,11 +1180,11 @@ pub mod list {
     }
 
     fn entry_at(b: &[u8], at: usize) -> Option<(Entry<'_>, usize)> {
-        let key_len = u16_at(b, at)? as usize;
+        let key_len = crate::wire::le::u16_at(b, at)? as usize;
         let key = b.get(at + 2..at + 2 + key_len)?;
         let p = at + 2 + key_len;
-        let size = u64_at(b, p)?;
-        let mtime = u64_at(b, p + 8)?;
+        let size = crate::wire::le::u64_at(b, p)?;
+        let mtime = crate::wire::le::u64_at(b, p + 8)?;
         let etag_len = *b.get(p + 16)? as usize;
         let etag = b.get(p + 17..p + 17 + etag_len)?;
         Some((
@@ -1213,12 +1201,12 @@ pub mod list {
     /// Decode exactly one page — the `n` bytes a successful call reported.
     /// `None` when the bytes are not one well-formed page.
     pub fn decode_page(page: &[u8]) -> Option<Page<'_>> {
-        let count = u16_at(page, 0)?;
+        let count = crate::wire::le::u16_at(page, 0)?;
         let mut p = PAGE_HEADER_LEN;
         for _ in 0..count {
             p = entry_at(page, p)?.1;
         }
-        let cursor_len = u16_at(page, p)? as usize;
+        let cursor_len = crate::wire::le::u16_at(page, p)? as usize;
         if cursor_len > STORAGE_KEY_MAX || page.len() != p + TRAILER_HEADER_LEN + cursor_len {
             return None;
         }
@@ -1286,14 +1274,14 @@ pub mod list {
 //     ([`grant::access_of`] → `StorageAccess::permission`);
 //   - the grant's window has not closed, by the provider's trusted clock.
 //
-// A refusal is `EACCES`. A handle minted under a grant (a `GET`'s read
+// A refusal is `DENIED`. A handle minted under a grant (a `GET`'s read
 // handle) dies with it. `CLOSE` on a grant drops it. The grant belongs to the
 // module occupancy that presented it; another module, or a later occupancy
-// of the same scheduler slot, is refused `EACCES`.
+// of the same scheduler slot, is refused `DENIED`.
 //
 // A provider with no roots is an unguarded local store: it answers
-// `PRESENT` with `ENOSYS` and serves `handle = -1` ops as before. A provider
-// with roots answers every `handle = -1` op with `EACCES`, and refuses its
+// `PRESENT` with `UNKNOWN_OP` and serves `handle = -1` ops as before. A provider
+// with roots answers every `handle = -1` op with `DENIED`, and refuses its
 // namespace surface the same way, because that surface has no way to carry a
 // grant and would otherwise list what the scope hides.
 
@@ -1304,27 +1292,27 @@ pub mod list {
 ///
 /// ```text
 ///   [refusal: u8]                                 — written: the `Refusal`
-///                                                   byte on EACCES, else 0
+///                                                   byte on DENIED, else 0
 ///   [scope_len: u16 LE][scope: scope_len bytes]   — a key prefix ending `/`
 /// ```
 ///
 /// and `data` (in) is the `mesh::capability` chain, so a chain of any
 /// length is presented without growing the record.
 ///
-/// Returns a grant handle (tagged like a `GET` handle), `EACCES` when the
-/// chain is refused (its reason in byte 0), `EINVAL` when the request or
-/// scope is malformed, `ENOSYS` from a provider with no roots, or `ENOMEM`
+/// Returns a grant handle (tagged like a `GET` handle), `DENIED` when the
+/// chain is refused (its reason in byte 0), `INVALID` when the request or
+/// scope is malformed, `UNKNOWN_OP` from a provider with no roots, or `NO_MEMORY`
 /// when no grant slot is free.
 pub use super::super::super::registry::storage_object::PRESENT;
 
 /// Capability bits: which optional parts of this contract the provider
 /// serves. `handle = -1` (or a bound handle); `arg` out is exactly 4 bytes,
 /// the `u32` LE [`caps`] word; no `data`. Returns 0. Every provider
-/// implements it; `ENOSYS` from `CAPS` means there is no provider.
+/// implements it; `UNKNOWN_OP` from `CAPS` means there is no provider.
 ///
 /// A consumer that needs a part reads the word once and fails closed when
 /// its bit is clear, before it writes anything. The ops keep their own
-/// refusals: a provider still answers `ENOSYS` to a request whose part its
+/// refusals: a provider still answers `UNKNOWN_OP` to a request whose part its
 /// word does not carry, so a consumer that skipped `CAPS` is refused, never
 /// silently served less. `GET`, `HEAD`, `RANGE_GET` and `CLOSE` are the
 /// mandatory surface and have no bit.
@@ -1348,7 +1336,7 @@ pub mod caps {
     /// [`super::RETAIN`].
     pub const KEEP: u32 = 1 << 5;
     /// [`super::PRESENT`]: the store has roots, and every `handle = -1` op
-    /// but `CAPS` is refused `EACCES`.
+    /// but `CAPS` is refused `DENIED`.
     pub const GRANTS: u32 = 1 << 6;
 }
 
@@ -1449,10 +1437,10 @@ pub mod grant {
 
 /// Host-neutral helpers shared by the platform `storage.object`
 /// adapters that back `HEAD` / `RANGE_GET` with browser `fetch()`
-/// (wasm) and `Range:` requests (linux). The four browser host
+/// (wasm) and `Range:` requests (a process host). The four browser host
 /// bindings — `host_object_head`,
 /// `host_object_range_open`, `host_object_recv`, `host_object_close`
-/// — and their Linux peers all reduce to the same three concerns:
+/// — and their process-host peers all reduce to the same three concerns:
 /// clamping a requested window against the object size, encoding the
 /// `HEAD` metadata record, and formatting an HTTP byte-range. Keeping
 /// that logic here (no_std, no alloc, no host calls) is what lets it
@@ -1637,8 +1625,8 @@ pub mod range {
     }
 
     /// Format an HTTP `Range` header *value* for a resolved window into
-    /// `out` (e.g. `bytes=100-199`). Used by the Linux adapter to issue
-    /// a ranged `GET` through `linux_net`. Returns the byte length
+    /// `out` (e.g. `bytes=100-199`). Used by the process-host adapter to
+    /// issue a ranged `GET` through the host net provider. Returns the byte length
     /// written, or `None` if `out` is too small or `count == 0` (an
     /// empty window has no range to request — the caller issues a HEAD
     /// instead). The end byte is inclusive per RFC 9110 §14.1.

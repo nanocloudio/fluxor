@@ -11,6 +11,10 @@ const STAGE_CHUNK: usize = 4096;
 const CHUNK_LINK: usize = core::mem::size_of::<usize>();
 
 /// A `GET` read: the block it reads (held), and the revision it read at.
+/// A slot's `grant` when no grant covers it: a handle's own ops, `CLOSE`,
+/// or a store that takes no grants.
+const NO_GRANT: i16 = -1;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ReadSlot {
@@ -20,7 +24,7 @@ struct ReadSlot {
     val_len: u32,
     key_len: u16,
     in_use: u8,
-    /// The grant it was opened under, or -1.
+    /// The grant it was opened under, or [`NO_GRANT`].
     grant: i16,
 }
 
@@ -168,7 +172,7 @@ fn drop_write(s: &mut State, i: usize) {
     free_chunks(s, i);
     writes_mut(s)[i].in_use = 0;
     writes_mut(s)[i].committed = 0;
-    writes_mut(s)[i].grant = -1;
+    writes_mut(s)[i].grant = NO_GRANT;
     if s.inflight.live != 0 && s.inflight.stream == i as i16 {
         s.inflight.stream = -1;
     }
@@ -187,7 +191,7 @@ fn stage(s: &mut State, i: usize, bytes: &[u8]) -> i32 {
     let need = (bytes.len() as u32).saturating_sub(have);
     let chunks = need.div_ceil(room) as u64;
     if s.value_used + chunks * (STAGE_CHUNK as u64 + ALLOC_OVERHEAD) > u64::from(s.value_bytes) {
-        return ENOSPC;
+        return NO_SPACE;
     }
     let mut done = 0usize;
     while done < bytes.len() {
@@ -196,7 +200,7 @@ fn stage(s: &mut State, i: usize, bytes: &[u8]) -> i32 {
         if w.tail.is_null() || (off == 0 && w.staged > 0) {
             let c = heap_take(s, STAGE_CHUNK);
             if c.is_null() {
-                return ENOSPC;
+                return NO_SPACE;
             }
             s.value_used += STAGE_CHUNK as u64 + ALLOC_OVERHEAD;
             let w = &mut writes_mut(s)[i];
@@ -252,18 +256,18 @@ fn object_caps(s: &State, a: &mut [u8]) -> i32 {
 /// Per-handle fence introspection: a `GET` read's view.
 fn read_fence(s: &State, handle: i32, a: &mut [u8]) -> i32 {
     if a.len() < abi::fence::WIRE_MAX_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let owner = caller_owner(s);
     let Some(i) = read_of(s, handle, &owner) else {
-        return ENOSYS;
+        return UNKNOWN_OP;
     };
     (Fence::ViewConsistent {
         source: STORE_SOURCE,
         revision: reads(s)[i].rev,
     })
     .encode(a)
-    .map_or(EINVAL, |n| n as i32)
+    .map_or(INVALID, |n| n as i32)
 }
 
 // ── grants ────────────────────────────────────────────────────────────
@@ -299,13 +303,13 @@ fn grant_live(s: &State, i: usize) -> bool {
 /// mint a grant. The first byte of `arg` receives the refusal.
 fn present(s: &mut State, arg: &mut [u8], chain: &[u8]) -> i32 {
     let Some(scope) = obj_op::grant::parse_present(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let mut sc = [0u8; obj_op::grant::SCOPE_MAX];
     let sl = scope.len().min(sc.len());
     sc[..sl].copy_from_slice(&scope[..sl]);
     let Some(object) = obj_op::grant::scope_object(&Crypto, &sc[..sl]) else {
-        return EINVAL;
+        return INVALID;
     };
     let roots = &s.roots[..usize::from(s.n_roots)];
     let verdict = cap::verify(&Crypto, chain, roots, trusted_clock(s), None).and_then(|g| {
@@ -319,7 +323,7 @@ fn present(s: &mut State, arg: &mut [u8], chain: &[u8]) -> i32 {
         Ok(g) => g,
         Err(r) => {
             arg[obj_op::grant::REFUSAL_AT] = r as u8;
-            return EACCES;
+            return DENIED;
         }
     };
     let i = match grants(s).iter().position(|g| g.in_use == 0) {
@@ -336,7 +340,7 @@ fn present(s: &mut State, arg: &mut [u8], chain: &[u8]) -> i32 {
                 Some(i) => i,
                 None => {
                     log(s, 2, b"[store] every grant slot is held; PRESENT refused");
-                    return ENOMEM;
+                    return NO_MEMORY;
                 }
             }
         }
@@ -382,16 +386,16 @@ fn op_key(opcode: u32, a: &[u8]) -> Option<&[u8]> {
 }
 
 /// Admit an op on a guarded store: `Ok(grant)` for an op run under a grant
-/// (-1 for one no grant covers: a handle's own ops, `CLOSE`), `Err(errno)`
+/// ([`NO_GRANT`] for one no grant covers: a handle's own ops, `CLOSE`), `Err(answer)`
 /// to refuse it.
 fn admit(s: &State, handle: i32, opcode: u32, a: &[u8], owner: &[u8; 8]) -> Result<i16, i32> {
     let Some(access) = obj_op::grant::access_of(opcode) else {
-        return Ok(-1);
+        return Ok(NO_GRANT);
     };
     if opcode == obj_op::RANGE_GET {
         return match read_of(s, handle, owner).map(|i| reads(s)[i].grant) {
-            Some(g) if g >= 0 && grant_live(s, g as usize) => Ok(-1),
-            _ => Err(EACCES),
+            Some(g) if g >= 0 && grant_live(s, g as usize) => Ok(NO_GRANT),
+            _ => Err(DENIED),
         };
     }
     if matches!(
@@ -399,22 +403,22 @@ fn admit(s: &State, handle: i32, opcode: u32, a: &[u8], owner: &[u8; 8]) -> Resu
         obj_op::PUT_STREAMED_WRITE | obj_op::PUT_STREAMED_COMMIT | obj_op::PUT_STREAMED_ABORT
     ) {
         return match write_of(s, handle, owner).map(|i| writes(s)[i].grant) {
-            Some(g) if g >= 0 && grant_live(s, g as usize) => Ok(-1),
-            _ => Err(EACCES),
+            Some(g) if g >= 0 && grant_live(s, g as usize) => Ok(NO_GRANT),
+            _ => Err(DENIED),
         };
     }
-    let i = grant_of(s, handle).ok_or(EACCES)?;
+    let i = grant_of(s, handle).ok_or(DENIED)?;
     if !grant_live(s, i) {
-        return Err(EACCES);
+        return Err(DENIED);
     }
     let g = &grants(s)[i];
     let need = access.permission();
     if g.permissions & need != need {
-        return Err(EACCES);
+        return Err(DENIED);
     }
-    let key = op_key(opcode, a).ok_or(EINVAL)?;
+    let key = op_key(opcode, a).ok_or(INVALID)?;
     if !obj_op::grant::in_scope(&g.scope[..usize::from(g.scope_len)], key) {
-        return Err(EACCES);
+        return Err(DENIED);
     }
     Ok(i as i16)
 }
@@ -423,13 +427,13 @@ fn object_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u
     let owner = caller_owner(s);
     if opcode == obj_op::PRESENT {
         if !s.guarded() {
-            return ENOSYS;
+            return UNKNOWN_OP;
         }
         return present(s, a, d);
     }
     if opcode == obj_op::CLOSE && handle >= GRANT_SLOT_BASE {
         let Some(i) = grant_of(s, handle) else {
-            return EACCES;
+            return DENIED;
         };
         release_grant(s, i);
         return 0;
@@ -440,42 +444,42 @@ fn object_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u
             Err(e) => return e,
         }
     } else {
-        -1
+        NO_GRANT
     };
     match opcode {
         obj_op::PUT => obj_put(s, opcode, a, d),
         obj_op::PUT_STREAMED_OPEN => obj_stream_open(s, a, owner, grant),
         obj_op::PUT_STREAMED_WRITE => {
             let Some(i) = write_of(s, handle, &owner) else {
-                return EINVAL;
+                return INVALID;
             };
             if writes(s)[i].committed != 0 || s.inflight.live != 0 && s.inflight.stream == i as i16
             {
-                return EINVAL;
+                return INVALID;
             }
             if u64::from(writes(s)[i].staged) + d.len() as u64 > u64::from(s.stage_max) {
-                return ENOSPC;
+                return NO_SPACE;
             }
             stage(s, i, d)
         }
         obj_op::PUT_STREAMED_COMMIT => obj_stream_commit(s, opcode, handle, a, &owner),
         obj_op::PUT_STREAMED_ABORT => {
             let Some(i) = write_of(s, handle, &owner) else {
-                return EINVAL;
+                return INVALID;
             };
             drop_write(s, i);
             0
         }
         obj_op::GET => {
             let Some(key) = obj_op::key::parse(a) else {
-                return EINVAL;
+                return INVALID;
             };
             let Some(slot) = live_slot(s, key) else {
-                return ENXIO;
+                return NOT_FOUND;
             };
             let Some(i) = reads(s).iter().position(|r| r.in_use == 0) else {
                 log(s, 2, b"[store] every read slot is open; GET refused");
-                return ENOMEM;
+                return NO_MEMORY;
             };
             let e = entries(s)[slot as usize];
             block_hold(e.block);
@@ -492,10 +496,10 @@ fn object_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u
         }
         obj_op::RANGE_GET => {
             let Some(i) = read_of(s, handle, &owner) else {
-                return ENOSYS;
+                return UNKNOWN_OP;
             };
             let Some(offset) = obj_op::range_get::parse(a) else {
-                return EINVAL;
+                return INVALID;
             };
             let r = reads(s)[i];
             let val = block_val(r.block, r.key_len, r.val_len);
@@ -508,13 +512,13 @@ fn object_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u
         }
         obj_op::HEAD => {
             let Some(key) = obj_op::head::parse_request(a) else {
-                return EINVAL;
+                return INVALID;
             };
             let Some((size, rev)) = get(s, key).map(|(v, r)| (v.len() as u64, r)) else {
-                return ENXIO;
+                return NOT_FOUND;
             };
             let Some(area) = obj_op::head::answer_area(a) else {
-                return EINVAL;
+                return INVALID;
             };
             // mtime 0: the store keeps no clock, and no kept field.
             let Some(n) = obj_op::range::encode_head(
@@ -525,7 +529,7 @@ fn object_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u
                 &etag_from_rev(rev),
                 obj_op::Kept::none(),
             ) else {
-                return ENOMEM;
+                return NO_MEMORY;
             };
             write_fence(view_fence(s), a);
             n as i32
@@ -540,7 +544,7 @@ fn object_call(s: &mut State, handle: i32, opcode: u32, a: &mut [u8], d: &mut [u
             }
             0
         }
-        _ => ENOSYS,
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -551,16 +555,16 @@ fn obj_put(s: &mut State, opcode: u32, a: &mut [u8], d: &[u8]) -> i32 {
         return rc;
     }
     let Some(req) = obj_op::put::parse(a) else {
-        return EINVAL;
+        return INVALID;
     };
     if !writable_key(req.key) {
-        return EINVAL;
+        return INVALID;
     }
     let Some(pre) = Precondition::read(req.precondition, req.etag) else {
-        return EINVAL;
+        return INVALID;
     };
     if !req.kept.is_none() {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let mut key = [0u8; STORAGE_KEY_MAX];
     let kl = req.key.len();
@@ -570,10 +574,6 @@ fn obj_put(s: &mut State, opcode: u32, a: &mut [u8], d: &[u8]) -> i32 {
 
 /// Write `value` under `key` if `pre` passes: the answer of a `PUT` or a
 /// streamed commit.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "a value's write: its ask, key, precondition, bytes, stream and the request to answer"
-)]
 fn put_value(
     s: &mut State,
     ask: [u8; 32],
@@ -588,51 +588,49 @@ fn put_value(
         // Two answers, because they ask two different things: a create-only
         // caller has lost the key; a compare-and-swap caller re-reads.
         return if pre == Precondition::Absent {
-            EEXIST
+            EXISTS
         } else {
-            EAGAIN
+            RETRY
         };
     }
     let Ok(vl) = u32::try_from(value.len()) else {
-        return ENOSPC;
+        return NO_SPACE;
     };
     let block = block_alloc(s, key, vl);
     if block.is_null() {
-        return ENOSPC;
+        return NO_SPACE;
     }
     block_val(block, key.len() as u16, vl).copy_from_slice(value);
     let Some((slot, at)) = slot_for(s, key) else {
         block_release(s, block);
         log(s, 2, b"[store] every object slot is held; write refused");
-        return ENOMEM;
+        return NO_MEMORY;
     };
-    let started = begin_write(
-        s,
-        ask,
-        OP_PUT,
+    let write = LogWrite {
+        op: OP_PUT,
         slot,
         at,
         block,
-        key.len() as u16,
+        kl: key.len() as u16,
         vl,
-        stream,
-    );
+    };
+    let started = begin_write(s, ask, write, stream);
     answer_write(s, started, a)
 }
 
 fn obj_stream_open(s: &mut State, a: &[u8], owner: [u8; 8], grant: i16) -> i32 {
     let Some(req) = obj_op::put::parse_record(a) else {
-        return EINVAL;
+        return INVALID;
     };
     if !writable_key(req.key) {
-        return EINVAL;
+        return INVALID;
     }
     // Held, not evaluated: the commit is the linearization point.
     let Some(pre) = Precondition::read(req.precondition, req.etag) else {
-        return EINVAL;
+        return INVALID;
     };
     if !req.kept.is_none() {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     let Some(i) = writes(s).iter().position(|w| w.in_use == 0) else {
         log(
@@ -640,7 +638,7 @@ fn obj_stream_open(s: &mut State, a: &[u8], owner: [u8; 8], grant: i16) -> i32 {
             2,
             b"[store] every streamed-write slot is open; PUT_STREAMED_OPEN refused",
         );
-        return ENOMEM;
+        return NO_MEMORY;
     };
     let (kind, rev) = pre.encode();
     let w = &mut writes_mut(s)[i];
@@ -668,10 +666,10 @@ fn obj_stream_commit(
     owner: &[u8; 8],
 ) -> i32 {
     let Some(i) = write_of(s, handle, owner) else {
-        return EINVAL;
+        return INVALID;
     };
     if a.len() != obj_op::COMMIT_ARG_LEN {
-        return EINVAL;
+        return INVALID;
     }
     let mut id = [0u8; 4];
     id.copy_from_slice(&handle.to_le_bytes());
@@ -680,7 +678,7 @@ fn obj_stream_commit(
         return rc;
     }
     if writes(s)[i].committed != 0 {
-        return EINVAL;
+        return INVALID;
     }
     let w = writes(s)[i];
     let key = &w.key[..usize::from(w.key_len)];
@@ -690,33 +688,31 @@ fn obj_stream_commit(
         // The stream is finished either way; a retry is a new one.
         free_chunks(s, i);
         return if pre == Precondition::Absent {
-            EEXIST
+            EXISTS
         } else {
-            EAGAIN
+            RETRY
         };
     }
     let block = block_alloc(s, key, w.staged);
     if block.is_null() {
         // Still staged: the caller may abort, or commit once room is made.
-        return ENOSPC;
+        return NO_SPACE;
     }
     unstage(s, i, block_val(block, w.key_len.into(), w.staged));
     free_chunks(s, i);
     let Some((slot, at)) = slot_for(s, key) else {
         block_release(s, block);
-        return ENOMEM;
+        return NO_MEMORY;
     };
-    let started = begin_write(
-        s,
-        ask,
-        OP_PUT,
+    let write = LogWrite {
+        op: OP_PUT,
         slot,
         at,
         block,
-        u16::from(w.key_len),
-        w.staged,
-        i as i16,
-    );
+        kl: u16::from(w.key_len),
+        vl: w.staged,
+    };
+    let started = begin_write(s, ask, write, i as i16);
     if started == Some(0) {
         writes_mut(s)[i].committed = 1;
     }
@@ -730,20 +726,20 @@ fn obj_delete(s: &mut State, opcode: u32, a: &mut [u8]) -> i32 {
         return rc;
     }
     let Some(req) = obj_op::delete::parse_request(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let Some(pre) = Precondition::read(req.precondition, req.etag) else {
-        return EINVAL;
+        return INVALID;
     };
     let mut key = [0u8; STORAGE_KEY_MAX];
     if req.key.len() > STORAGE_KEY_MAX {
-        return EINVAL;
+        return INVALID;
     }
     let kl = req.key.len();
     key[..kl].copy_from_slice(req.key);
     let existing = get(s, &key[..kl]).map(|(_, r)| r);
     if !pre.passes(existing) {
-        return EAGAIN;
+        return RETRY;
     }
     let Some(slot) = live_slot(s, &key[..kl]) else {
         // An unconditional delete of an absent key changes nothing, at the
@@ -752,23 +748,21 @@ fn obj_delete(s: &mut State, opcode: u32, a: &mut [u8]) -> i32 {
         write_fence(write_fence_of(s, rev), a);
         return 0;
     };
-    let started = begin_write(
-        s,
-        ask,
-        OP_DELETE,
+    let write = LogWrite {
+        op: OP_DELETE,
         slot,
-        None,
-        core::ptr::null_mut(),
-        kl as u16,
-        0,
-        -1,
-    );
+        at: None,
+        block: core::ptr::null_mut(),
+        kl: kl as u16,
+        vl: 0,
+    };
+    let started = begin_write(s, ask, write, -1);
     answer_write(s, started, a)
 }
 
 fn obj_list(s: &mut State, a: &mut [u8], d: &mut [u8]) -> i32 {
     let Some(req) = obj_op::list::parse_request(a) else {
-        return EINVAL;
+        return INVALID;
     };
     let after = match list_cursor(req.cursor, req.prefix) {
         Ok(after) => after,
@@ -796,7 +790,7 @@ fn obj_list(s: &mut State, a: &mut [u8], d: &mut [u8]) -> i32 {
         // A key no cursor can carry refuses the listing rather than vanish
         // from it (only a hand-seeded log holds one).
         if key.len() > STORAGE_KEY_MAX {
-            return EOVERFLOW;
+            return OVERFLOW;
         }
         if !page.push(key, u64::from(e.val_len), 0, &etag_from_rev(e.rev)) {
             more = true;
@@ -806,11 +800,11 @@ fn obj_list(s: &mut State, a: &mut [u8], d: &mut [u8]) -> i32 {
     }
     let cursor: &[u8] = match last {
         Some(slot) if more => key_of(s, slot),
-        None if more => return ENOMEM,
+        None if more => return NO_MEMORY,
         _ => &[],
     };
     let Some(n) = page.finish(cursor) else {
-        return ENOMEM;
+        return NO_MEMORY;
     };
     write_fence(view_fence(s), a);
     n as i32

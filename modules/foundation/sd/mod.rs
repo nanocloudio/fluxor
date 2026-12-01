@@ -32,14 +32,6 @@
 //! - All syscalls through function pointer table
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    unreachable_patterns,
-    reason = "defensive `_ => Error` arms in enum state-machine matches. The match is \
-              exhaustive, which is why the lint fires; the arm exists so that adding a \
-              variant cannot silently bypass the error path. #[expect] is not the \
-              alternative — it fails the build in the configurations where the lint \
-              does not fire"
-)]
 
 use core::ffi::c_void;
 use core::ptr;
@@ -112,22 +104,6 @@ const R1_ILLEGAL_COMMAND: u8 = 1 << 2;
 
 /// SD block size (always 512 bytes)
 const BLOCK_SIZE: usize = 512;
-
-// ============================================================================
-// Error Codes
-// ============================================================================
-//
-// Module-specific error codes returned by module_step().
-// Negative values indicate errors; the magnitude indicates the error type.
-
-/// Initialization failed
-const E_INIT_FAILED: i32 = -20;
-
-/// Block read failed
-const E_READ_FAILED: i32 = -21;
-
-/// Channel write failed
-const E_WRITE_FAILED: i32 = -22;
 
 // ============================================================================
 // State Machine Enums
@@ -336,7 +312,9 @@ struct SdState {
     /// Landing buffer of the data block read in flight.
     rd_buf: *mut u8,
     crc_buf: [u8; 2],
-    _pad4: [u8; 2],
+    /// The card's R1 byte of the last read it refused, for the log.
+    rb_r1: u8,
+    _pad4: u8,
 
     // Block read state
     rb_state: BlockReadState,
@@ -375,8 +353,8 @@ struct SdState {
     /// A `READ_STREAM` is waiting for the stream to take it.
     seek_pending: u8,
     _pad5: [u8; 2],
-    /// Timer fd for init retry delays (fd-based timer API)
-    timer_fd: i32,
+    /// Timer handle for init retry delays (handle-based timer API)
+    timer_handle: i32,
 
     /// The `storage.block` request in flight (queue depth 1).
     req_state: ReqState,
@@ -451,7 +429,8 @@ impl SdState {
         self._pad3 = 0;
         self.rd_buf = ptr::null_mut();
         self.crc_buf = [0xFF; 2];
-        self._pad4 = [0; 2];
+        self.rb_r1 = 0;
+        self._pad4 = 0;
         self.rb_state = BlockReadState::Idle;
         self.rb_attempts = 0;
         self.rb_addr = 0;
@@ -483,7 +462,7 @@ impl SdState {
         self.cs_pin = 5; // default CS pin
         self.seek_pending = 0;
         self._pad5 = [0; 2];
-        self.timer_fd = -1;
+        self.timer_handle = -1;
         self.out_chan = -1;
         self.blocks_read = 0;
         self.obs_step = 0;
@@ -541,7 +520,7 @@ macro_rules! wait_cmd {
         let res = send_cmd_poll($s);
         if res < 0 {
             $s.init_state = SdInitPhase::Idle;
-            return -1;
+            return abi::answer::FAILED;
         }
         if res > 0 {
             $on_done
@@ -557,7 +536,7 @@ macro_rules! wait_cmd_then {
         let res = send_cmd_poll($s);
         if res < 0 {
             $s.init_state = SdInitPhase::Idle;
-            return -1;
+            return abi::answer::FAILED;
         }
         if res > 0 {
             $s.init_state = $next;
@@ -576,7 +555,7 @@ macro_rules! wait_xfer {
         let res = spi_transfer_poll($s);
         if res < 0 {
             $s.init_state = SdInitPhase::Idle;
-            return -1;
+            return abi::answer::FAILED;
         }
         if res > 0 {
             $on_done
@@ -585,11 +564,11 @@ macro_rules! wait_xfer {
     }};
 }
 
-/// Wait for timer fd, then increment retry counter and go to retry state.
+/// Wait for timer handle, then increment retry counter and go to retry state.
 macro_rules! wait_timer {
     ($s:expr, $retry_state:expr) => {{
-        // fd_poll returns POLL_IN (0x01) when timer expired, 0 when pending
-        if dev_fd_poll($s.sys(), $s.timer_fd, 0x01) == 0 {
+        // handle_poll returns POLL_IN (0x01) when timer expired, 0 when pending
+        if dev_handle_poll($s.sys(), $s.timer_handle, 0x01) == 0 {
             return 0;
         }
         $s.init_retry += 1;
@@ -598,13 +577,13 @@ macro_rules! wait_timer {
     }};
 }
 
-/// Set timer fd delay. If successful, transition to timer state.
+/// Set timer handle delay. If successful, transition to timer state.
 /// If timer_set fails, increment retry and go to retry state.
 macro_rules! try_start_timer {
     ($s:expr, $delay_ms:expr, $timer_state:expr, $retry_state:expr) => {{
         let mut ms_buf = ($delay_ms as u32).to_le_bytes();
         if ($s.sys().provider_call)(
-            $s.timer_fd,
+            $s.timer_handle,
             abi::registry::timer::SET,
             ms_buf.as_mut_ptr(),
             4,
@@ -634,7 +613,7 @@ macro_rules! start_cmd {
 macro_rules! fail {
     ($s:expr) => {{
         $s.init_state = SdInitPhase::Idle;
-        return -1;
+        return abi::answer::FAILED;
     }};
 }
 
@@ -710,7 +689,7 @@ unsafe fn claim_begin_select(s: &mut SdState, start_ms: u64) -> i32 {
             0,
         ) < 0
         {
-            return -1;
+            return abi::answer::FAILED;
         }
         let mut lvl = [0u8];
         (s.sys().provider_call)(
@@ -724,7 +703,7 @@ unsafe fn claim_begin_select(s: &mut SdState, start_ms: u64) -> i32 {
         return 1;
     }
     if millis(s).wrapping_sub(start_ms) >= CLAIM_TIMEOUT_MS {
-        return -1;
+        return abi::answer::FAILED;
     }
     0
 }
@@ -774,7 +753,7 @@ unsafe fn spi_transfer_start(s: &mut SdState, tx: *const u8, rx: *mut u8, len: u
 /// that the buffer was modified by DMA.
 unsafe fn spi_transfer_poll(s: &mut SdState) -> i32 {
     if s.spi_state == SpiXfer::Idle {
-        return -1;
+        return abi::answer::FAILED;
     }
     // Bounded tight polling
     for _ in 0..8 {
@@ -788,7 +767,7 @@ unsafe fn spi_transfer_poll(s: &mut SdState) -> i32 {
         );
         if res < 0 {
             s.spi_state = SpiXfer::Idle;
-            return -1;
+            return abi::answer::FAILED;
         }
         if res > 0 {
             compiler_fence(Ordering::Acquire);
@@ -803,7 +782,7 @@ unsafe fn spi_transfer_poll(s: &mut SdState) -> i32 {
 /// Returns: <0 = error, 0 = pending, 0x100..0x1FF = done + byte value
 unsafe fn spi_poll_byte(s: &mut SdState) -> i32 {
     if s.spi_state == SpiXfer::Idle {
-        return -1;
+        return abi::answer::FAILED;
     }
     for _ in 0..8 {
         let res = (s.sys().provider_call)(
@@ -834,7 +813,7 @@ unsafe fn poll_or_start_byte(s: &mut SdState) -> i32 {
     }
     let r1_ptr = s.r1_buf.as_mut_ptr();
     if !spi_transfer_start(s, ptr::null(), r1_ptr, 1) {
-        return -1;
+        return abi::answer::FAILED;
     }
     0
 }
@@ -875,7 +854,7 @@ unsafe fn send_cmd_start(
 unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
     loop {
         match s.cmd_state {
-            CmdState::Idle => return -1,
+            CmdState::Idle => return abi::answer::FAILED,
 
             CmdState::Selecting => {
                 let start_ms = load_ms(s.cmd_start_ms_lo, s.cmd_start_ms_hi);
@@ -884,14 +863,14 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                     let cmd_ptr = s.cmd_buf.as_ptr();
                     if !spi_transfer_start(s, cmd_ptr, ptr::null_mut(), 6) {
                         s.cmd_state = CmdState::Idle;
-                        return -1;
+                        return abi::answer::FAILED;
                     }
                     s.cmd_state = CmdState::SendingCmd;
                     continue;
                 }
                 if claim_res < 0 {
                     s.cmd_state = CmdState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 return 0;
             }
@@ -900,7 +879,7 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.cmd_state = CmdState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res > 0 {
                     s.cmd_attempts = 0;
@@ -914,7 +893,7 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
                     s.cmd_state = CmdState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res >= 0x100 {
                     s.cmd_response = (res & 0xFF) as u8;
@@ -929,7 +908,7 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                             deselect(s);
                             if !spi_transfer_start(s, ptr::null(), ptr::null_mut(), 1) {
                                 s.cmd_state = CmdState::Idle;
-                                return -1;
+                                return abi::answer::FAILED;
                             }
                             s.cmd_state = CmdState::SendingDummy;
                             continue;
@@ -942,7 +921,7 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                         deselect(s);
                         release(s);
                         s.cmd_state = CmdState::Idle;
-                        return -1;
+                        return abi::answer::FAILED;
                     }
                     s.cmd_attempts += 1;
                 }
@@ -953,7 +932,7 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
                     s.cmd_state = CmdState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res >= 0x100 {
                     let idx = s.cmd_extra_idx as usize;
@@ -965,7 +944,7 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                         deselect(s);
                         if !spi_transfer_start(s, ptr::null(), ptr::null_mut(), 1) {
                             s.cmd_state = CmdState::Idle;
-                            return -1;
+                            return abi::answer::FAILED;
                         }
                         s.cmd_state = CmdState::SendingDummy;
                         continue;
@@ -978,20 +957,18 @@ unsafe fn send_cmd_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.cmd_state = CmdState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res > 0 {
                     release(s);
                     s.cmd_state = CmdState::Idle;
                     if s.cmd_response == 0xFF {
-                        return -1;
+                        return abi::answer::FAILED;
                     }
                     return 1;
                 }
                 return 0;
             }
-
-            _ => return -1,
         }
     }
 }
@@ -1035,7 +1012,7 @@ fn set_rd_attempts(s: &mut SdState, v: u16) {
 unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
     loop {
         match s.rd_state {
-            DataReadState::Idle => return -1,
+            DataReadState::Idle => return abi::answer::FAILED,
 
             DataReadState::Selecting => {
                 let start_ms = load_ms(s.cmd_start_ms_lo, s.cmd_start_ms_hi);
@@ -1047,7 +1024,7 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                 }
                 if claim_res < 0 {
                     s.rd_state = DataReadState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 return 0;
             }
@@ -1056,14 +1033,14 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
                     s.rd_state = DataReadState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res >= 0x100 {
                     if (res & 0xFF) as u8 == TOKEN_DATA {
                         let buf = get_rd_buf(s);
                         if !spi_transfer_start(s, ptr::null(), buf, BLOCK_SIZE) {
                             s.rd_state = DataReadState::Idle;
-                            return -1;
+                            return abi::answer::FAILED;
                         }
                         s.rd_state = DataReadState::ReadingData;
                         return 0;
@@ -1073,7 +1050,7 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                         deselect(s);
                         release(s);
                         s.rd_state = DataReadState::Idle;
-                        return -1;
+                        return abi::answer::FAILED;
                     }
                     set_rd_attempts(s, attempts + 1);
                 }
@@ -1084,13 +1061,13 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.rd_state = DataReadState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res > 0 {
                     let crc_ptr = s.crc_buf.as_mut_ptr();
                     if !spi_transfer_start(s, ptr::null(), crc_ptr, 2) {
                         s.rd_state = DataReadState::Idle;
-                        return -1;
+                        return abi::answer::FAILED;
                     }
                     s.rd_state = DataReadState::ReadingCrc;
                     return 0;
@@ -1102,13 +1079,13 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.rd_state = DataReadState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res > 0 {
                     deselect(s);
                     if !spi_transfer_start(s, ptr::null(), ptr::null_mut(), 1) {
                         s.rd_state = DataReadState::Idle;
-                        return -1;
+                        return abi::answer::FAILED;
                     }
                     s.rd_state = DataReadState::SendingDummy;
                     return 0;
@@ -1120,7 +1097,7 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.rd_state = DataReadState::Idle;
-                    return -1;
+                    return abi::answer::FAILED;
                 }
                 if res > 0 {
                     release(s);
@@ -1129,8 +1106,6 @@ unsafe fn read_data_block_poll(s: &mut SdState) -> i32 {
                 }
                 return 0;
             }
-
-            _ => return -1,
         }
     }
 }
@@ -1159,6 +1134,7 @@ unsafe fn read_block_start(s: &mut SdState, block: u64, buf: *mut u8) -> bool {
 }
 
 unsafe fn read_addr_start(s: &mut SdState, addr: u32, buf: *mut u8) {
+    s.rb_r1 = 0;
     s.rb_buf = buf;
     s.rb_addr = addr;
     s.cmd_buf = [
@@ -1180,9 +1156,6 @@ fn get_rb_buf(s: &SdState) -> *mut u8 {
     s.rb_buf
 }
 
-/// Result of a read the card cannot address (never started).
-const E_UNREACHABLE: i32 = -10;
-
 /// Signal end-of-stream on `blocks`: the channel reports `POLL_HUP` once its
 /// data drains, which is what a finished module's channels report. The
 /// source itself keeps running.
@@ -1194,13 +1167,14 @@ unsafe fn end_stream(s: &SdState) {
 
 /// Poll block read.
 /// Returns: 0 = pending, 1 = done, negative = error
-/// Error codes: -1=idle, -2=claim_xfer, -3=claim_timeout, -4=cmd_xfer,
-///   -5=r1_poll, -6=r1_error(response in rb_attempts), -7=r1_timeout,
-///   -8=data_block, -9=unknown, -10=unreachable block
+/// Errors: `TIMED_OUT` when the bus claim or the card's R1 never came,
+///   `IO_FAILED` when a transfer failed or the card answered an error (its R1 in
+///   `rb_r1`), `INVALID` for a block the card cannot address, `FAILED` when
+///   no read is in flight.
 unsafe fn read_block_poll(s: &mut SdState) -> i32 {
     loop {
         match s.rb_state {
-            BlockReadState::Idle => return -1,
+            BlockReadState::Idle => return abi::answer::FAILED,
 
             BlockReadState::Selecting => {
                 let start_ms = load_ms(s.cmd_start_ms_lo, s.cmd_start_ms_hi);
@@ -1209,14 +1183,14 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                     let cmd_ptr = s.cmd_buf.as_ptr();
                     if !spi_transfer_start(s, cmd_ptr, ptr::null_mut(), 6) {
                         s.rb_state = BlockReadState::Idle;
-                        return -2; // claim ok but CMD17 transfer start failed
+                        return abi::answer::IO_FAILED; // claim ok but CMD17 transfer start failed
                     }
                     s.rb_state = BlockReadState::SendingCmd;
                     continue;
                 }
                 if claim_res < 0 {
                     s.rb_state = BlockReadState::Idle;
-                    return -3; // SPI claim timeout
+                    return abi::answer::TIMED_OUT; // SPI claim timeout
                 }
                 return 0;
             }
@@ -1225,7 +1199,7 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.rb_state = BlockReadState::Idle;
-                    return -4; // CMD17 SPI transfer error
+                    return abi::answer::IO_FAILED; // CMD17 SPI transfer error
                 }
                 if res > 0 {
                     s.rb_attempts = 0;
@@ -1239,7 +1213,7 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
                     s.rb_state = BlockReadState::Idle;
-                    return -5; // R1 poll byte error
+                    return abi::answer::IO_FAILED; // R1 poll byte error
                 }
                 if res >= 0x100 {
                     s.cmd_response = (res & 0xFF) as u8;
@@ -1248,8 +1222,8 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                             deselect(s);
                             release(s);
                             s.rb_state = BlockReadState::Idle;
-                            s.rb_attempts = s.cmd_response; // stash R1 for logging
-                            return -6; // R1 error (non-zero response)
+                            s.rb_r1 = s.cmd_response; // stash R1 for logging
+                            return abi::answer::IO_FAILED; // R1 error (non-zero response)
                         }
                         let buf = get_rb_buf(s);
                         read_data_block_start(s, buf, true);
@@ -1260,7 +1234,7 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                         deselect(s);
                         release(s);
                         s.rb_state = BlockReadState::Idle;
-                        return -7; // R1 timeout (100 attempts)
+                        return abi::answer::TIMED_OUT; // R1 timeout (100 attempts)
                     }
                     s.rb_attempts += 1;
                 }
@@ -1271,7 +1245,7 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                 let res = read_data_block_poll(s);
                 if res < 0 {
                     s.rb_state = BlockReadState::Idle;
-                    return -8; // data block read error
+                    return abi::answer::IO_FAILED; // data block read error
                 }
                 if res > 0 {
                     s.rb_state = BlockReadState::Idle;
@@ -1279,8 +1253,6 @@ unsafe fn read_block_poll(s: &mut SdState) -> i32 {
                 }
                 return 0;
             }
-
-            _ => return -9,
         }
     }
 }
@@ -1318,7 +1290,7 @@ unsafe fn write_abort(s: &mut SdState, rc: i32) -> i32 {
 unsafe fn write_block_poll(s: &mut SdState) -> i32 {
     loop {
         match s.wb_state {
-            BlockWriteState::Idle => return -1,
+            BlockWriteState::Idle => return abi::answer::FAILED,
 
             BlockWriteState::Selecting => {
                 let start_ms = load_ms(s.cmd_start_ms_lo, s.cmd_start_ms_hi);
@@ -1326,14 +1298,14 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
                 if claim > 0 {
                     let cmd = s.cmd_buf.as_ptr();
                     if !spi_transfer_start(s, cmd, ptr::null_mut(), 6) {
-                        return write_abort(s, -2);
+                        return write_abort(s, abi::answer::IO_FAILED);
                     }
                     s.wb_state = BlockWriteState::SendingCmd;
                     continue;
                 }
                 if claim < 0 {
                     s.wb_state = BlockWriteState::Idle;
-                    return -3;
+                    return abi::answer::TIMED_OUT;
                 }
                 return 0;
             }
@@ -1341,7 +1313,7 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::SendingCmd => {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
-                    return write_abort(s, -4);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res > 0 {
                     s.wb_attempts = 0;
@@ -1354,24 +1326,24 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::WaitingR1 => {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
-                    return write_abort(s, -5);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res >= 0x100 {
                     let r1 = (res & 0xFF) as u8;
                     if r1 & 0x80 == 0 {
                         if r1 != 0 {
-                            return write_abort(s, -6);
+                            return write_abort(s, abi::answer::IO_FAILED);
                         }
                         // One byte of gap, then the start token.
                         let tok = s.wb_token.as_ptr();
                         if !spi_transfer_start(s, tok, ptr::null_mut(), 2) {
-                            return write_abort(s, -4);
+                            return write_abort(s, abi::answer::IO_FAILED);
                         }
                         s.wb_state = BlockWriteState::SendingToken;
                         return 0;
                     }
                     if s.wb_attempts >= CMD_TIMEOUT as u16 {
-                        return write_abort(s, -7);
+                        return write_abort(s, abi::answer::TIMED_OUT);
                     }
                     s.wb_attempts += 1;
                 }
@@ -1381,12 +1353,12 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::SendingToken => {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
-                    return write_abort(s, -4);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res > 0 {
                     let data = s.req_data.as_ptr();
                     if !spi_transfer_start(s, data, ptr::null_mut(), BLOCK_SIZE) {
-                        return write_abort(s, -4);
+                        return write_abort(s, abi::answer::IO_FAILED);
                     }
                     s.wb_state = BlockWriteState::SendingData;
                 }
@@ -1396,12 +1368,12 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::SendingData => {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
-                    return write_abort(s, -4);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res > 0 {
                     let crc = s.wb_crc.as_ptr();
                     if !spi_transfer_start(s, crc, ptr::null_mut(), 2) {
-                        return write_abort(s, -4);
+                        return write_abort(s, abi::answer::IO_FAILED);
                     }
                     s.wb_state = BlockWriteState::SendingCrc;
                 }
@@ -1411,7 +1383,7 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::SendingCrc => {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
-                    return write_abort(s, -4);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res > 0 {
                     s.wb_attempts = 0;
@@ -1424,14 +1396,14 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::WaitingResponse => {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
-                    return write_abort(s, -5);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res >= 0x100 {
                     let b = (res & 0xFF) as u8;
                     // A data response token is `xxx0sss1`; `010` accepted.
                     if b & 0x11 == 0x01 {
                         if b & 0x1F != 0x05 {
-                            return write_abort(s, -8);
+                            return write_abort(s, abi::answer::IO_FAILED);
                         }
                         let ms = millis(s);
                         store_ms(&mut s.cmd_start_ms_lo, &mut s.cmd_start_ms_hi, ms);
@@ -1439,7 +1411,7 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
                         continue;
                     }
                     if s.wb_attempts >= CMD_TIMEOUT as u16 {
-                        return write_abort(s, -7);
+                        return write_abort(s, abi::answer::TIMED_OUT);
                     }
                     s.wb_attempts += 1;
                 }
@@ -1449,21 +1421,21 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
             BlockWriteState::WaitingBusy => {
                 let res = poll_or_start_byte(s);
                 if res < 0 {
-                    return write_abort(s, -5);
+                    return write_abort(s, abi::answer::IO_FAILED);
                 }
                 if res >= 0x100 {
                     if res & 0xFF != 0 {
                         // The card let go of the line: the block is written.
                         deselect(s);
                         if !spi_transfer_start(s, ptr::null(), ptr::null_mut(), 1) {
-                            return write_abort(s, -4);
+                            return write_abort(s, abi::answer::IO_FAILED);
                         }
                         s.wb_state = BlockWriteState::SendingDummy;
                         return 0;
                     }
                     let start_ms = load_ms(s.cmd_start_ms_lo, s.cmd_start_ms_hi);
                     if millis(s).wrapping_sub(start_ms) >= WRITE_BUSY_MS {
-                        return write_abort(s, -9);
+                        return write_abort(s, abi::answer::TIMED_OUT);
                     }
                 }
                 return 0;
@@ -1473,7 +1445,7 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
                 let res = spi_transfer_poll(s);
                 if res < 0 {
                     s.wb_state = BlockWriteState::Idle;
-                    return -4;
+                    return abi::answer::IO_FAILED;
                 }
                 if res > 0 {
                     release(s);
@@ -1482,8 +1454,6 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
                 }
                 return 0;
             }
-
-            _ => return -1,
         }
     }
 }
@@ -1504,7 +1474,7 @@ unsafe fn write_block_poll(s: &mut SdState) -> i32 {
 // There is no `EXEC`. It must finish inside the call, and a card transfer
 // takes as long as the card takes; a call that waits for it holds the whole
 // scheduler step. The contract gives `EXEC` no retryable answer, so the
-// source answers it `ENOSYS`, as a source that cannot queue answers `SUBMIT`.
+// source answers it `UNKNOWN_OP`, as a source that cannot queue answers `SUBMIT`.
 // Every step advances the request by one bounded poll of the read machine.
 
 use abi::contracts::storage::block::{self as blk, Cpl, Description, Req};
@@ -1577,7 +1547,7 @@ fn sd_caps(s: &SdState) -> Option<Description> {
 /// result, positive for a block read whole.
 unsafe fn request_finish(s: &mut SdState, res: i32) {
     if s.req_op == blk::op::WRITE {
-        s.req_status = if res > 0 { 0 } else { E_IO };
+        s.req_status = if res > 0 { 0 } else { answer::IO_FAILED };
         s.req_state = ReqState::Done;
         return;
     }
@@ -1591,7 +1561,7 @@ unsafe fn request_finish(s: &mut SdState, res: i32) {
         s.blocks_read = s.blocks_read.wrapping_add(1);
         s.req_status = 0;
     } else {
-        s.req_status = E_IO;
+        s.req_status = answer::IO_FAILED;
     }
     // The borrow goes back before the completion is reapable.
     if !s.req_buf.is_null() {
@@ -1633,28 +1603,28 @@ unsafe fn request_step(s: &mut SdState) -> bool {
 }
 
 /// `SUBMIT`: take one request, its buffer in the lend its consumer opened
-/// on `handle`. 0 when queued, `EAGAIN` while the card is not attached or the
-/// slot is taken, `EINVAL` when the request is refused. A write is copied
+/// on `handle`. 0 when queued, `RETRY` while the card is not attached or the
+/// slot is taken, `INVALID` when the request is refused. A write is copied
 /// now and its borrow given back before this returns (`F_WRITE_COPIES`); a
 /// read's buffer stays borrowed until the block has landed in it.
 unsafe fn request_submit(s: &mut SdState, handle: i32, arg: &[u8]) -> i32 {
     let Some(r) = Req::decode(arg) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let Some(c) = sd_caps(s) else {
-        return E_AGAIN;
+        return answer::RETRY;
     };
     if !c.admits(&r) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     if s.req_state != ReqState::Empty {
-        return E_AGAIN;
+        return answer::RETRY;
     }
     let mut addr = 0u32;
     let mut buf = ptr::null_mut();
     if r.op == blk::op::WRITE {
         let Some(a) = card_address(r.lba, s.cdv) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         let src = match blk_borrow(s.sys(), handle, &r) {
             Ok(p) => p as *const u8,
@@ -1673,7 +1643,7 @@ unsafe fn request_submit(s: &mut SdState, handle: i32, arg: &[u8]) -> i32 {
         // A block the card's command argument cannot name is out of range
         // however large the card claims to be.
         let Some(a) = card_address(r.lba, s.cdv) else {
-            return E_INVAL;
+            return answer::INVALID;
         };
         buf = match blk_borrow(s.sys(), handle, &r) {
             Ok(p) => p,
@@ -1719,7 +1689,7 @@ unsafe fn request_reap(s: &mut SdState, arg: &mut [u8]) -> i32 {
         }
     }
     if !cpl.encode(arg) {
-        return E_INVAL;
+        return answer::INVALID;
     }
     s.req_state = ReqState::Empty;
     1
@@ -1746,20 +1716,20 @@ pub unsafe extern "C" fn module_provider_dispatch(
 ) -> i32 {
     use abi::registry::storage_block as SB;
     if state.is_null() || arg.is_null() {
-        return E_INVAL;
+        return answer::INVALID;
     }
     let s = &mut *(state as *mut SdState);
     let arg = core::slice::from_raw_parts_mut(arg, arg_len);
     match op {
         SB::DESCRIBE => match sd_caps(s) {
             Some(c) if c.encode(arg) => 0,
-            Some(_) => E_INVAL,
-            None => E_AGAIN,
+            Some(_) => answer::INVALID,
+            None => answer::RETRY,
         },
         SB::SUBMIT => request_submit(s, handle, arg),
         SB::REAP => request_reap(s, arg),
         SB::READ_STREAM => stream_request(s, arg),
-        _ => E_NOSYS,
+        _ => answer::UNKNOWN_OP,
     }
 }
 
@@ -1782,7 +1752,7 @@ unsafe fn init_poll(s: &mut SdState) -> i32 {
             // Error state
             // ----------------------------------------------------------------
             SdInitPhase::Idle => {
-                return -1;
+                return abi::answer::FAILED;
             }
 
             // ----------------------------------------------------------------
@@ -2104,8 +2074,6 @@ unsafe fn init_poll(s: &mut SdState) -> i32 {
             }
 
             SdInitPhase::Done => return 1,
-
-            _ => return -1,
         }
     }
 }
@@ -2138,13 +2106,13 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() {
-            return -2;
+            return abi::answer::INVALID;
         }
         if state.is_null() {
-            return -5;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<SdState>() {
-            return -6;
+            return abi::answer::NO_MEMORY;
         }
 
         let s = &mut *(state as *mut SdState);
@@ -2185,7 +2153,7 @@ pub unsafe extern "C" fn module_new(
             spi_args.len(),
         );
         if s.spi_handle < 0 {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
         // Every transfer's bytes lie in this state: lend it on the SPI
         // handle once each way.
@@ -2194,18 +2162,18 @@ pub unsafe extern "C" fn module_new(
         if dev_lend_open(s.sys(), s.spi_handle, LEND_IN, SPI_LEND_TX, state, size) < 0
             || dev_lend_open(s.sys(), s.spi_handle, LEND_OUT, SPI_LEND_RX, state, size) < 0
         {
-            return -12;
+            return abi::answer::NO_MEMORY;
         }
 
-        // Open a timer fd for init retry delays (`timer::CREATE`).
-        s.timer_fd = (s.sys().provider_open)(
+        // Open a timer handle for init retry delays (`timer::CREATE`).
+        s.timer_handle = (s.sys().provider_open)(
             TIMER_CONTRACT,
             abi::registry::timer::CREATE,
             core::ptr::null_mut(),
             0,
         );
-        if s.timer_fd < 0 {
-            return -13;
+        if s.timer_handle < 0 {
+            return abi::answer::DENIED;
         }
 
         s.init_state = SdInitPhase::Idle;
@@ -2240,10 +2208,10 @@ unsafe fn try_write_block(s: &mut SdState) -> WriteResult {
     let written = (s.sys().channel_write)(s.out_chan, s.block_buf.as_ptr().add(offset), remaining);
 
     if written < 0 {
-        if written == E_AGAIN {
+        if written == answer::RETRY {
             return WriteResult::WouldBlock;
         }
-        return WriteResult::Error(E_WRITE_FAILED);
+        return WriteResult::Error(abi::answer::IO_FAILED);
     }
 
     let w = written as usize;
@@ -2267,10 +2235,10 @@ unsafe fn try_write_block(s: &mut SdState) -> WriteResult {
 /// old position is dropped when it lands.
 fn stream_request(s: &mut SdState, arg: &[u8]) -> i32 {
     let Some(r) = Req::decode_stream(arg) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     let Ok(lba) = u32::try_from(r.lba) else {
-        return E_INVAL;
+        return answer::INVALID;
     };
     s.seek_block = lba;
     s.seek_pending = 1;
@@ -2292,11 +2260,11 @@ fn take_seek(s: &mut SdState) -> Option<u32> {
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         if state.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
         let s = &mut *(state as *mut SdState);
         if s.syscalls.is_null() {
-            return StepReturn::error(-1);
+            return StepReturn::error(abi::answer::FAILED);
         }
 
         // Module-scope telemetry: emit cumulative blocks delivered on a slow
@@ -2326,7 +2294,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let res = init_poll(s);
             if res < 0 {
                 log_info(s, b"[sd] init failed");
-                return StepReturn::error(E_INIT_FAILED);
+                return StepReturn::error(abi::answer::IO_FAILED);
             }
             if res == 0 {
                 return StepReturn::Continue;
@@ -2371,7 +2339,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     }
                     let buf = s.block_buf.as_mut_ptr();
                     if !read_block_start(s, u64::from(s.current_block), buf) {
-                        res = E_UNREACHABLE;
+                        res = abi::answer::INVALID; // a block the card cannot address
                     }
                 }
 
@@ -2401,7 +2369,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         t += 1;
                     }
                     p += fmt_u32_raw(lb.as_mut_ptr().add(p), s.current_block);
-                    if res == -6 {
+                    if s.rb_r1 != 0 {
                         // Also log R1 response byte
                         let r1t = b" R1=";
                         t = 0;
@@ -2413,7 +2381,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         p += fmt_u32_raw(lb.as_mut_ptr().add(p), s.rb_attempts as u32);
                     }
                     dev_log(s.sys(), 3, lb.as_ptr(), p);
-                    return StepReturn::error(E_READ_FAILED);
+                    return StepReturn::error(abi::answer::IO_FAILED);
                 }
                 if res > 0 {
                     // Block read complete — a restart that arrived during
@@ -2467,8 +2435,6 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // The stream is over but the source stays alive: a finished module
             // is no longer stepped, and requests are served from the step.
             SdModPhase::Done => StepReturn::Continue,
-
-            _ => StepReturn::error(-1),
         }
     }
 }

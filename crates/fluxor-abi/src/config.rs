@@ -23,8 +23,8 @@
 // workspace republish, though no module reads it. A module that
 // needs one of those figures asks the kernel at runtime (the module
 // slot count is `internal::reconfigure::SLOT_CAPACITY`) or keys on
-// `TARGET_CLASS`. `tools/tests/kernel_capacity_gate.rs` fails CI if a
-// kernel capacity constant appears in the SDK or in module source.
+// `TARGET_CLASS`. CI fails if a kernel capacity constant appears in the SDK
+// or in module source.
 //
 // Module-private opcodes, RFC values, internal struct offsets and
 // per-chip register layouts stay in the module that owns them.
@@ -50,7 +50,7 @@ pub mod target_class {
     /// An MCU, but not the smallest: a state arena of 512 KiB or less
     /// (RP2350).
     pub const SMALL: u8 = 1;
-    /// Host class: Linux, bcm2712 and wasm, with arenas of tens of MiB or
+    /// Host class: the process hosts, bcm2712 and wasm, with arenas of tens of MiB or
     /// more.
     pub const HOST: u8 = 2;
 }
@@ -127,7 +127,7 @@ pub use self::profile_embedded::*;
 // for any given target, and adding a profile only means adding one
 // more `mod profile_X` + matching `pub use` arm above.
 
-// ── aarch64 host (Pi 5, Linux host) ────────────────────────────────────────
+// ── aarch64 host (Pi 5, a process host) ───────────────────────────────────
 //
 // 8 GiB physical RAM, no allocator pressure. Sized for genuinely
 // concurrent serving — slot tables match what the IP layer exposes,
@@ -208,7 +208,7 @@ mod profile_host {
         /// realistic absolute paths like
         /// `/home/<user>/Development/<project>/examples/.../viewer.html` that
         /// the scenario synthesiser emits; a shorter budget truncates the path,
-        /// so `linux_fs_dispatch` OPENs the wrong filename (creating an empty
+        /// so the host filesystem provider OPENs the wrong filename (creating an empty
         /// file via the `O_CREAT` fallback) and FS_STAT returns `st_size = 0` —
         /// surfacing as 200-OK-with-0-byte-body responses for `fs_path:`
         /// routes. Embedded/wasm profiles keep 64 — their fs_path values are
@@ -217,7 +217,7 @@ mod profile_host {
         pub const MAX_VARS: usize = 16;
         pub const MAX_VAR_VALUE: usize = 16;
         pub const MAX_CACHE: usize = 4;
-        // Host profile (aarch64: linux orchestrator, pi5) serves
+        // Host profile (aarch64: a process-host node, pi5) serves
         // synthesised wasm-scenario hosts that inline the canonical browser
         // shell as `body:` routes — runtime.html (~83 KiB after scenario
         // substitution) + host_shims.js (~56 KiB) + scenario.json. 256 KiB
@@ -244,7 +244,8 @@ mod profile_host {
         /// Datagram endpoints carry a u8 `ep_id` on the wire, so they are
         /// allocated only from the first `MAX_DG_ENDPOINTS` connection
         /// slots — the id space binds the endpoint count, not the table.
-        pub const MAX_DG_ENDPOINTS: usize = 256;
+        /// 255, not 256: `0xFF` is `datagram::NO_ENDPOINT`, never an id.
+        pub const MAX_DG_ENDPOINTS: usize = 255;
         /// Connections a transport-continuity pair may hold in flight at
         /// once: shadows staged for import plus flows being mirrored out.
         /// A shadow is one connection record plus its checkpoint bytes.
@@ -323,7 +324,7 @@ mod profile_host {
 
 // ── wasm32 (browser, wasmtime, edge runtimes) ──────────────────────────────
 //
-// User-space-class memory but tighter budgets than Linux host —
+// User-space-class memory but tighter budgets than a process host —
 // browser tabs are squeezed; edge runtimes have memory ceilings.
 
 #[cfg(target_arch = "wasm32")]
@@ -353,7 +354,7 @@ mod profile_wasm {
     pub mod ip {
         pub const MAX_TCP_CONNS: usize = 256;
         /// Datagram endpoints; see profile_host.
-        pub const MAX_DG_ENDPOINTS: usize = 256;
+        pub const MAX_DG_ENDPOINTS: usize = 255;
         /// Transport-continuity shadows; see profile_host.
         pub const MAX_TCP_SHADOWS: usize = 2;
         /// Multi-homing address-table size.
@@ -516,8 +517,10 @@ const _: () = assert!(
     "http::MAX_CONCURRENT_CONNS must not exceed ip::MAX_TCP_CONNS"
 );
 const _: () = assert!(
-    ip::MAX_DG_ENDPOINTS <= ip::MAX_TCP_CONNS && ip::MAX_DG_ENDPOINTS <= 256,
-    "ip::MAX_DG_ENDPOINTS is bounded by the connection table and by the u8 ep_id"
+    ip::MAX_DG_ENDPOINTS <= ip::MAX_TCP_CONNS
+        && ip::MAX_DG_ENDPOINTS <= crate::contracts::net::datagram::NO_ENDPOINT as usize,
+    "ip::MAX_DG_ENDPOINTS is bounded by the connection table and by the u8 ep_id below \
+     datagram::NO_ENDPOINT"
 );
 const _: () = assert!(
     ip::MAX_TCP_CONNS <= 65536 && ip::MAX_TCP_CONNS.is_power_of_two(),

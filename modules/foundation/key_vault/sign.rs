@@ -2,7 +2,7 @@
 //
 // A suite whose signature is not cheap inside one caller step signs as a
 // job kept against the key (`key_vault` contract, "Resumable SIGN"): the
-// call that starts it answers EAGAIN, each identical call advances it, and
+// call that starts it answers RETRY, each identical call advances it, and
 // the last writes the signature. A job is identified by its key's handle and
 // the SHA-256 of `mode ‖ input`, so a repeat is recognised without keeping
 // the input.
@@ -89,11 +89,11 @@ fn rsa_job_drop_if(s: &mut State, slot: i32) {
 /// `SIGN` on slot `idx`.
 fn sign(s: &mut State, idx: usize, handle: i32, arg: &mut [u8], buf: &mut [u8]) -> i32 {
     let Some((mode, input_len)) = kv::sign::parse(arg) else {
-        return EINVAL;
+        return INVALID;
     };
     let sl = slots(s)[idx];
     if !sl.permits(kv::usage::SIGN) {
-        return EACCES;
+        return DENIED;
     }
     #[cfg(not(target_arch = "arm"))]
     if sl.flags & FLAG_TOKEN != 0 {
@@ -101,22 +101,22 @@ fn sign(s: &mut State, idx: usize, handle: i32, arg: &mut [u8], buf: &mut [u8]) 
     }
     let sig_len = suite_signature_len(sl.suite);
     let Some(want_mode) = sign_mode_of(sl.suite) else {
-        return ENOSYS;
+        return UNKNOWN_OP;
     };
     if sig_len == 0 {
-        return ENOSYS;
+        return UNKNOWN_OP;
     }
     if mode != want_mode || input_len == 0 || input_len > buf.len() {
-        return EINVAL;
+        return INVALID;
     }
     if (sl.suite == kv::suite::P256 && input_len > kv::sign::DIGEST_MAX)
         || (is_rsa_suite(sl.suite) && input_len != 32)
     {
-        return EINVAL;
+        return INVALID;
     }
     if buf.len() < sig_len {
         kv::sign::set_len(arg, sig_len);
-        return ERANGE;
+        return SHORT_BUFFER;
     }
     if signs_resumably(sl.suite) {
         return sign_job(s, idx, handle, mode, input_len, buf, sig_len);
@@ -137,15 +137,15 @@ fn sign(s: &mut State, idx: usize, handle: i32, arg: &mut [u8], buf: &mut [u8]) 
         }
         _ => {
             zeroize(&mut priv_key);
-            return ENOSYS;
+            return UNKNOWN_OP;
         }
     };
     zeroize(&mut priv_key);
     n
 }
 
-/// Run `SIGN` on slot `idx` as a job: start it (EAGAIN), advance it
-/// (EAGAIN), or finish it (the signature over `buf`, its length).
+/// Run `SIGN` on slot `idx` as a job: start it (RETRY), advance it
+/// (RETRY), or finish it (the signature over `buf`, its length).
 fn sign_job(
     s: &mut State,
     idx: usize,
@@ -173,7 +173,7 @@ fn sign_job(
         // Another signature on this key is under way; one left alone past
         // the idle bound was abandoned and gives way.
         if !jobs(s)[j].idle(now) {
-            return EBUSY;
+            return BUSY;
         }
         #[cfg(feature = "rsa")]
         if is_rsa_suite(suite) {
@@ -187,7 +187,7 @@ fn sign_job(
         let rsa_slot = rsa_scratch(s).job_slot;
         if let Some(j) = jobs(s).iter().position(|j| j.slot == rsa_slot) {
             if !jobs(s)[j].idle(now) {
-                return EBUSY;
+                return BUSY;
             }
             jobs(s)[j].clear();
         }
@@ -206,7 +206,7 @@ fn sign_job(
                 jobs(s)[stale].clear();
                 stale
             }
-            None => return EBUSY,
+            None => return BUSY,
         },
     };
     let started = start_job(s, free, idx, &buf[..input_len]);
@@ -218,7 +218,7 @@ fn sign_job(
     job.handle = handle;
     job.fingerprint = fingerprint;
     job.touched = now;
-    EAGAIN
+    RETRY
 }
 
 /// Set up job `j` for slot `idx` over `input`: 0, or the refusal.
@@ -235,18 +235,18 @@ fn start_job(s: &mut State, j: usize, idx: usize, input: &[u8]) -> i32 {
                     jobs(s)[j].p256 = st;
                     0
                 }
-                None => EINVAL,
+                None => INVALID,
             }
         }
         #[cfg(feature = "rsa")]
         su if is_rsa_suite(su) => {
             let entry = usize::from(sl.data[0]);
             if sl.key_len != 1 || entry >= RSA_ENTRIES {
-                return EINVAL;
+                return INVALID;
             }
             let mut salt = [0u8; 32];
             if !random(s, &mut salt) {
-                return ERROR;
+                return FAILED;
             }
             let r = rsa_scratch(s);
             let key = &r.keys[entry];
@@ -260,7 +260,7 @@ fn start_job(s: &mut State, j: usize, idx: usize, input: &[u8]) -> i32 {
                 key.n.bits(),
             ) || !r.job.start(key, &em[..k])
             {
-                return ERROR;
+                return FAILED;
             }
             r.job_slot = idx as i32;
             0
@@ -270,7 +270,7 @@ fn start_job(s: &mut State, j: usize, idx: usize, input: &[u8]) -> i32 {
     }
 }
 
-/// Advance job `j` by one call's budget: EAGAIN, or the signature written
+/// Advance job `j` by one call's budget: RETRY, or the signature written
 /// over `buf` and its length.
 fn advance_job(
     s: &mut State,
@@ -285,7 +285,7 @@ fn advance_job(
         kv::suite::P256 => {
             let st = &mut jobs(s)[j].p256;
             if !st.scalar_mul.complete() && !st.scalar_mul.step() {
-                return EAGAIN;
+                return RETRY;
             }
             let st = core::mem::replace(&mut jobs(s)[j].p256, p256::EcdsaSignState::empty());
             let sig = p256::ecdsa_sign_finalise(st);
@@ -298,7 +298,7 @@ fn advance_job(
             let r = rsa_scratch(s);
             let key = &r.keys[entry];
             if r.job.step(key, rsa_sign_rows_per_call(key)) == rsa::RsaStep::Pending {
-                return EAGAIN;
+                return RETRY;
             }
             let signature = r.job.signature();
             let n = signature.len();
@@ -309,7 +309,7 @@ fn advance_job(
         }
         _ => match ml_dsa_sign(s, idx, buf, input_len, sig_len) {
             Some(n) => n as i32,
-            None => ERROR,
+            None => FAILED,
         },
     };
     jobs(s)[j].clear();
@@ -372,7 +372,7 @@ fn sign_bytes(s: &mut State, idx: usize, msg: &[u8], out: &mut [u8]) -> Option<u
             let mut h = Sha256::new();
             h.update(msg);
             let digest = h.finalize();
-            p256::ecdsa_sign(&priv_key, &digest, &[0u8; 32])
+            p256::ecdsa_sign(&priv_key, &digest)
         }
         kv::suite::ED25519 => Some(ed25519::ed25519_sign(&priv_key, msg)),
         _ => None,

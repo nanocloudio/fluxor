@@ -231,26 +231,26 @@ pub fn setup() -> bool {
 /// before any module runs (an owner plan, cross-domain bridging), then
 /// [`instantiate_graph`] instantiates and publishes it.
 ///
-/// The negative errno on refusal; the graph is then idle until the next
+/// The negative answer on refusal; the graph is then idle until the next
 /// preparation succeeds.
 pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // SAFETY: prepare_graph runs single-threaded during graph bring-up.
     let config: &'static Config = unsafe { &*core::ptr::addr_of!(STATIC_CONFIG) };
     let Some(composed) = config.composed() else {
         crate::error!("[graph] no composed graph");
-        return Err(crate::kernel::sys::errno::EINVAL);
+        return Err(crate::kernel::sys::answer::INVALID);
     };
     let module_count = usize::from(composed.module_count());
     let edge_count = usize::from(composed.edge_count());
     if module_count == 0 {
         crate::error!("[graph] no modules");
-        return Err(crate::kernel::sys::errno::EINVAL);
+        return Err(crate::kernel::sys::answer::INVALID);
     }
     if module_count > MAX_MODULES || edge_count > MAX_CHANNELS {
         crate::error!(
             "[graph] {module_count} modules / {edge_count} edges past the kernel's domain"
         );
-        return Err(crate::kernel::sys::errno::E2BIG);
+        return Err(crate::kernel::sys::answer::TOO_BIG);
     }
 
     // The loader's table may change under this graph: no blob digest the
@@ -294,7 +294,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
     // reference into a kernel table: the cooperative domains are parked or
     // not yet started, and interrupt-mode dispatch is closed above.
     if unsafe { size_kernel_tables(config) }.is_err() {
-        return Err(crate::kernel::sys::errno::ENOSPC);
+        return Err(crate::kernel::sys::answer::NO_SPACE);
     }
 
     // Reset all scheduler state, state arena, and name arena. Channel
@@ -408,7 +408,7 @@ pub fn prepare_graph() -> Result<super::splice::StagedAdd, i32> {
 /// (`splice::instantiate_batch`, `splice::finish`, as a live add): a module
 /// at a time, `each(slot)` after each one; `wait()` between polls of a load
 /// that completes later, within the shared poll budget. The module count,
-/// or the negative errno that refused the graph, which is then idle.
+/// or the negative answer that refused the graph, which is then idle.
 pub fn instantiate_graph(
     mut st: super::splice::StagedAdd,
     wait: &mut dyn FnMut(),
@@ -427,7 +427,7 @@ pub fn instantiate_graph(
                         walk.polls()
                     );
                     super::splice::abandon(st);
-                    return Err(crate::kernel::sys::errno::ETIMEDOUT);
+                    return Err(crate::kernel::sys::answer::TIMED_OUT);
                 }
                 wait();
             }
@@ -679,7 +679,7 @@ pub fn pump_isr_bridges() {
         // **Backpressure contract:** popping before writing would
         // discard the element on `channel_write` backpressure.
         // Peek-then-commit holds the element in the ring head until
-        // the PIPE accepts the write; on EAGAIN the element stays
+        // the PIPE accepts the write; on RETRY the element stays
         // put for the next pump pass.
         if from_isr && !to_isr && edge.channel >= 0 {
             for _ in 0..MAX_DRAINS_PER_TICK {
@@ -709,7 +709,7 @@ pub fn pump_isr_bridges() {
 /// Collect the bridge slots whose interrupt-mode endpoint is `module_idx`,
 /// partitioning into (`in_bridges`, `out_bridges`) for the
 /// `interrupt::register_*` calls. Each return slice carries at most 4
-/// entries (matching `interrupt::MODULE_MAX_BRIDGES`).
+/// entries (the interrupt-mode bridge maximum).
 fn collect_isr_bridges_for_module(
     sched: &SchedulerState,
     module_idx: usize,

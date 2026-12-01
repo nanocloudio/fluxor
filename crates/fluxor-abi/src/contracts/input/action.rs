@@ -25,20 +25,7 @@
 // `makeHostSinks`, byte-identically to `fnv1a32` here), so the action
 // strings never ship and the two sides agree without a shared table.
 
-/// Compile-time FNV-1a 32-bit hash — the single hash both the JS overlay
-/// and the kernel-side consumer use to turn an action id into its wire
-/// command. Kept local (as in `graph_slot.rs`) so this contract compiles
-/// identically in the kernel and PIC build contexts without depending on
-/// a crate-relative path to the shared `wire::fnv1a32`. Byte-identical to
-/// it (offset 0x811c_9dc5, prime 0x0100_0193) and to `runtime.rs::fnv1a`,
-/// so e.g. `fnv1a32(b"next") == MSG_NEXT` that `bank` matches on.
-pub const fn fnv1a32(data: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    let mut i = 0;
-    while i < data.len() {
-        h ^= data[i] as u32;
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    h
-}
+/// The hash that turns an action id into its wire command, in the browser
+/// overlay and in the kernel-side consumer alike (`fnv1a32(b"next") ==
+/// MSG_NEXT`, which `bank` matches on).
+pub use crate::wire::fnv1a32;

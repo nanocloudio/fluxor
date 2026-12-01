@@ -79,16 +79,16 @@ module controls. Before dispatch it checks every call three ways:
 
 | Check | Rule | Refusal |
 |---|---|---|
-| Pointers | Every buffer lies inside the caller's writable private region, or its readable code | `EFAULT` |
-| Channels | Every channel handle is one of the caller's own ports | `EACCES` |
-| Handles | Every provider handle is one the gateway minted for this caller | `EACCES` |
+| Pointers | Every buffer lies inside the caller's writable private region, or its readable code | `BAD_ADDRESS` |
+| Channels | Every channel handle is one of the caller's own ports | `DENIED` |
+| Handles | Every provider handle is one the gateway minted for this caller | `DENIED` |
 
 Provider opcodes pass through a default-deny rule table:
 - The time, entropy, log, telemetry, report, event, arena, flash partition
   (`FLASH_LAYOUT`), program (`PROGRAM_INFO`, `PROGRAM_READ`), slot
   (`SIGNING_ROOT`, `SLOT_ADMITTED`) and `storage.object` opcodes are
   listed, each with its direction and handle kind.
-- An opcode the table does not name is refused with `EACCES`.
+- An opcode the table does not name is refused with `DENIED`.
 - A struct that carries pointers (the `storage.object` `PUT`, `HEAD`,
   `RANGE_GET`, `DELETE` and `LIST` requests) is copied into kernel memory,
   and every embedded pointer is checked before dispatch. The gateway copies

@@ -1,7 +1,7 @@
 //! Chip abstraction layer — BCM2712 (aarch64) target.
 //!
-//! Kernel capacity is stated per kernel platform in `kernel::config`
-//! (`profile_bcm2712`); its arena sizes are the silicon TOML's `[kernel]`
+//! Kernel capacity is stated per kernel profile in `kernel::config`
+//! (`profile_soc`, the silicon TOML's `[kernel] profile`); its arena sizes are the silicon TOML's `[kernel]`
 //! section, generated here by build.rs.
 
 /// Default step deadline: the silicon TOML's, or the board's own.

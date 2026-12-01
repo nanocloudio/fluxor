@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use fluxor_abi::errno;
+use fluxor_abi::answer;
 
 /// Whether the tool works: 0 not yet probed, 1 works, 2 absent or refused.
 static WORKS: AtomicU8 = AtomicU8::new(0);
@@ -70,8 +70,8 @@ pub fn works() -> bool {
     }
 }
 
-/// Apply `script` as one transaction. `ENOSYS` when the tool cannot be run,
-/// `EACCES` when it refused the script (logged with its reason, as `what`).
+/// Apply `script` as one transaction. `UNKNOWN_OP` when the tool cannot be run,
+/// `DENIED` when it refused the script (logged with its reason, as `what`).
 pub fn apply(script: &str, what: &str) -> Result<(), i32> {
     let child = command()
         .args(["-f", "-"])
@@ -84,7 +84,7 @@ pub fn apply(script: &str, what: &str) -> Result<(), i32> {
         Err(e) => {
             log::warn!("[nft] cannot run nft: {e}");
             WORKS.store(0, Ordering::Relaxed);
-            return Err(errno::ENOSYS);
+            return Err(answer::UNKNOWN_OP);
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -99,11 +99,11 @@ pub fn apply(script: &str, what: &str) -> Result<(), i32> {
             );
             // Re-probe: the tool may have gone, or lost its permission.
             WORKS.store(0, Ordering::Relaxed);
-            Err(errno::EACCES)
+            Err(answer::DENIED)
         }
         Err(e) => {
             log::warn!("[nft] {what}: {e}");
-            Err(errno::ERROR)
+            Err(answer::FAILED)
         }
     }
 }
@@ -121,14 +121,14 @@ pub fn tables() -> Result<Vec<String>, i32> {
     {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(errno::ERROR),
+        Err(_) => return Err(answer::FAILED),
     };
     if !out.status.success() {
         log::warn!(
             "[nft] cannot list tables: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
-        return Err(errno::EACCES);
+        return Err(answer::DENIED);
     }
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()

@@ -8,7 +8,7 @@
 //! ```text
 //! [fs_clean] files=<n> <name> <name> ...      (one or more lines)
 //! [fs_clean] census krn=<n> kmn=<n> klg=<n> wal=<n> snp=<n> other=<n>
-//! [fs_clean] removed=<k> failed=<f> last_rc=-<errno>
+//! [fs_clean] removed=<k> failed=<f> last_rc=-<answer>
 //! ```
 //!
 //! The census counts every file by name ending, past the names the listing
@@ -34,8 +34,8 @@ const FS_CLOSE: u32 = abi::contracts::storage::fs::CLOSE;
 const FS_OPENDIR: u32 = abi::contracts::storage::fs::OPENDIR;
 const FS_READDIR: u32 = abi::contracts::storage::fs::READDIR;
 const FS_UNLINK: u32 = abi::contracts::storage::fs::UNLINK;
-const EAGAIN: i32 = abi::kernel_abi::errno::EAGAIN;
-const ENOENT: i32 = abi::kernel_abi::errno::ENOENT;
+const RETRY: i32 = abi::kernel_abi::answer::RETRY;
+const NOT_FOUND: i32 = abi::kernel_abi::answer::NOT_FOUND;
 
 /// Names kept from the listing, and the longest one.
 const MAX_NAMES: usize = 64;
@@ -266,10 +266,10 @@ pub unsafe extern "C" fn module_new(
 ) -> i32 {
     unsafe {
         if syscalls.is_null() || state.is_null() {
-            return -1;
+            return abi::answer::INVALID;
         }
         if state_size < core::mem::size_of::<CleanState>() {
-            return -2;
+            return abi::answer::NO_MEMORY;
         }
         let s = &mut *(state as *mut CleanState);
         core::ptr::write_bytes(
@@ -320,7 +320,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 core::ptr::null_mut(),
                 0,
             );
-            if rc == EAGAIN {
+            if rc == RETRY {
                 return StepReturn::Continue; // the volume is not mounted yet
             }
             if rc < 0 {
@@ -341,7 +341,7 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 s.buf.as_mut_ptr(),
                 s.buf.len(),
             );
-            if rc == EAGAIN {
+            if rc == RETRY {
                 return StepReturn::Continue;
             }
             if rc > 0 {
@@ -390,11 +390,11 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 );
                 // Not yet, or taken and not yet decided: the same name, with
                 // the same bytes, on the next step.
-                if rc == EAGAIN || rc == abi::kernel_abi::errno::EINPROGRESS {
+                if rc == RETRY || rc == abi::kernel_abi::answer::IN_PROGRESS {
                     s.cursor -= 1; // the same name, next step
                     return StepReturn::Continue;
                 }
-                if rc == ENOENT || rc >= 0 {
+                if rc == NOT_FOUND || rc >= 0 {
                     // Removed, or already gone.
                     s.removed += u32::from(rc >= 0);
                     s.tries = 0;

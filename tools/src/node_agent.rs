@@ -52,10 +52,8 @@ pub fn reconcile_and_commit<S: Storage>(
         cap,
         prior,
         gen_id,
-        &[],
-        0,
-        &policy.reserved_ports,
-        policy.system_modules,
+        Revocations::NONE,
+        &policy,
     )?;
     store.commit(gen_id).map_err(AgentError::Store)?;
     Ok(plan)
@@ -66,29 +64,39 @@ pub fn reconcile_and_commit<S: Storage>(
 /// agent can order its own bookkeeping writes before the final commit — the
 /// commit must be the last durable write so it never becomes visible ahead of a
 /// failed bookkeeping write.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "mirrors compose()'s parameter list plus the staging identifiers; bundling them into a struct would add a type used at exactly one call site"
-)]
+/// The revocations a recompose stamps: each revoked owner's grace, and the
+/// wall-clock second the graces count from.
+#[derive(Clone, Copy)]
+struct Revocations<'a> {
+    graces: &'a [([u8; 16], u16)],
+    now_unix: u64,
+}
+
+impl Revocations<'_> {
+    /// No owner is being revoked.
+    const NONE: Revocations<'static> = Revocations {
+        graces: &[],
+        now_unix: 0,
+    };
+}
+
 fn stage_candidate<S: Storage>(
     store: &mut GenStore<S>,
     desired: &DeviceDesiredState,
     cap: &NodeCapacity,
     prior: &OwnerSnapshot,
     gen_id: u64,
-    revoke_graces: &[([u8; 16], u16)],
-    now_unix: u64,
-    reserved_ports: &[u16],
-    system_modules: u16,
+    revocations: Revocations<'_>,
+    policy: &NodePolicy,
 ) -> Result<CompositionPlan, AgentError> {
     let plan = compose(
         desired,
         cap,
         prior,
-        revoke_graces,
-        now_unix,
-        reserved_ports,
-        system_modules,
+        revocations.graces,
+        revocations.now_unix,
+        &policy.reserved_ports,
+        policy.system_modules,
     )
     .map_err(AgentError::Compose)?;
     let blob = encode_plan(&plan).map_err(AgentError::Compose)?;
@@ -112,7 +120,7 @@ pub fn load_committed_plan<S: Storage>(store: &GenStore<S>) -> Option<Compositio
 }
 
 /// Publish the committed generation's plan blob to `path` (temp + atomic
-/// rename), for a kernel that stages its plan from a file — the Linux runtime's
+/// rename), for a kernel that stages its plan from a file — a process host's
 /// `--plan` delivery. Returns the number of bytes published, or `None`
 /// when nothing is committed.
 pub fn publish_committed_plan<S: Storage>(
@@ -172,7 +180,7 @@ pub struct NodePolicy {
     #[serde(default)]
     pub reserved_ports: Vec<u16>,
     /// The node substrate's platform-module prefix: platform stacks PREPEND
-    /// their modules (linux_net et al.), so compiled indices [0, N) are
+    /// their modules (the host's net provider et al.), so compiled indices [0, N) are
     /// system infrastructure and workload module ranges must start past them
     /// — the node's own system services are not ownable by a workload.
     /// 0 = no platform modules (a substrate
@@ -922,6 +930,17 @@ fn parse_bound_endpoints(
     Some((w.writer, w.writer_start, records))
 }
 
+/// The network provider's bound-endpoint report in the facts directory
+/// `dir` the runtime named (`facts_dir`), liveness-gated: `None` when absent,
+/// unreadable, or written by a process that is gone.
+pub fn read_bound_endpoints_at(
+    dir: &std::path::Path,
+) -> Option<Vec<fluxor_contracts::node_facts::bound_endpoints::Record>> {
+    let path = dir.join(fluxor_contracts::node_facts::bound_endpoints::FILE_NAME);
+    let (pid, ticks, records) = parse_bound_endpoints(&std::fs::read(path).ok()?)?;
+    writer_alive(pid, ticks).then_some(records)
+}
+
 /// Load + parse + liveness-gate the network provider's bound-endpoint
 /// report, beside the owner facts. `None` on any failure (absent = no
 /// provider reporting).
@@ -935,24 +954,11 @@ fn read_bound_endpoints<S: Storage>(
 }
 
 /// Is the writer of a node fact file still running, and is it the process
-/// that wrote it (`node_facts` writer head)? Asked of the host's binding:
-/// the Linux binding (`abi::platform::linux::writer`) compares the pid's
-/// start ticks; a host without its `/proc` cannot be asked, and the agent
-/// takes the file as written there.
+/// that wrote it (`node_facts` writer head)? Asked of the host binding
+/// (`crate::hosts::writer_alive`); a host that cannot be asked takes the file
+/// as written.
 fn writer_alive(writer: u32, writer_start: u64) -> bool {
-    if !std::path::Path::new(fluxor_abi::platform::linux::writer::STAT_DIR).exists() {
-        return true;
-    }
-    proc_start_ticks(writer) == Some(writer_start)
-}
-
-/// The Linux binding's start stamp of `pid` (`abi::platform::linux::writer`):
-/// `None` when the process is gone or a zombie.
-fn proc_start_ticks(pid: u32) -> Option<u64> {
-    use fluxor_abi::platform::linux::writer;
-    let stat =
-        std::fs::read_to_string(format!("{}{pid}{}", writer::STAT_DIR, writer::STAT_FILE)).ok()?;
-    writer::start_from_stat(&stat)
+    crate::hosts::writer_alive(writer, writer_start)
 }
 
 /// What a package directory says of the workload once it has passed admission.
@@ -981,7 +987,7 @@ fn verify_artifact(bytes: &[u8], declared: &str, what: &str) -> Result<(), Strin
 
 /// Validate a package dir and extract the workload's resource profile + workload
 /// digest from it. Admission-gates the manifest: a package that fails
-/// validation, lacks a linux implementation, or whose artifacts don't match the
+/// validation, lacks an implementation for this host, or whose artifacts don't match the
 /// manifest's pinned digests is rejected before anything is committed. The
 /// error is the diagnostic, verbatim.
 ///
@@ -990,9 +996,7 @@ fn verify_artifact(bytes: &[u8], declared: &str, what: &str) -> Result<(), Strin
 /// a modified artifact fails. A signature over the manifest itself is not part
 /// of this format.
 pub fn resolve_package(dir: &std::path::Path) -> Result<ResolvedPackage, String> {
-    use crate::workload::{
-        parse_manifest, parse_resource_profile, select_implementation, validate,
-    };
+    use crate::workload::{parse_manifest, parse_resource_profile, validate};
 
     let manifest_json = std::fs::read_to_string(dir.join("workload.json"))
         .map_err(|e| format!("package {}: workload.json: {e}", dir.display()))?;
@@ -1005,12 +1009,7 @@ pub fn resolve_package(dir: &std::path::Path) -> Result<ResolvedPackage, String>
             report.errors.join("; ")
         ));
     }
-    let imp = select_implementation(&manifest, "linux", "aarch64", 1).ok_or_else(|| {
-        format!(
-            "workload package '{}' has no linux/aarch64/abi-1 implementation",
-            manifest.name
-        )
-    })?;
+    let imp = crate::workload::select_for_build_host(&manifest)?;
 
     // Verify the package's artifacts against the digests the manifest pins.
     let resources_json = std::fs::read(dir.join("resources.json"))
@@ -1110,10 +1109,11 @@ fn recompose<S: Storage>(
         cap,
         &prior,
         gen_id,
-        revoke_graces,
-        now_unix,
-        &policy.reserved_ports,
-        policy.system_modules,
+        Revocations {
+            graces: revoke_graces,
+            now_unix,
+        },
+        &policy,
     )?;
     // Persist the node bookkeeping (desired set + slot high-water generations)
     // BEFORE the commit. The commit (pointer flip) is the LAST durable write, so
@@ -1310,7 +1310,7 @@ mod tests {
 
     #[test]
     fn node_policy_system_modules_offset_workload_ranges() {
-        // A substrate whose platform stack prepends one module (linux_net at
+        // A substrate whose platform stack prepends one module (the net provider at
         // compiled index 0): workload ranges must start past the prefix, and a
         // policy set AFTER a commit applies from the next recompose.
         let mut store = GenStore::new(MemStorage::default());
@@ -1573,7 +1573,7 @@ mod tests {
         pid: u32,
         records: &[fluxor_abi::contracts::workload::owners::Record],
     ) -> Vec<u8> {
-        let ticks = proc_start_ticks(std::process::id()).unwrap_or(0);
+        let ticks = crate::hosts::process_start(std::process::id()).unwrap_or(0);
         owner_facts_at(pid, ticks, 1, records)
     }
 
@@ -1890,7 +1890,7 @@ mod tests {
             },
         ];
         let (store, dir) = store_with_published("endpoints", w);
-        let ticks = proc_start_ticks(std::process::id()).unwrap_or(0);
+        let ticks = crate::hosts::process_start(std::process::id()).unwrap_or(0);
         let path = dir.join(fluxor_contracts::node_facts::bound_endpoints::FILE_NAME);
         std::fs::write(
             &path,
@@ -1966,7 +1966,7 @@ mod tests {
         let (store, dir) = store_with_published_workload("recycled");
         // The writer's PID is alive (it's ours) but the recorded start time
         // belongs to a different, earlier process: the PID was recycled.
-        let wrong_ticks = proc_start_ticks(std::process::id()).unwrap_or(0) + 1;
+        let wrong_ticks = crate::hosts::process_start(std::process::id()).unwrap_or(0) + 1;
         std::fs::write(
             facts_path(&dir),
             owner_facts_at(std::process::id(), wrong_ticks, 1, &[running_owner()]),
@@ -1987,7 +1987,7 @@ mod tests {
         // Live state read under a different plan generation (runtime not
         // yet rebuilt onto the current commit) must not attach to the new
         // durable records — same PID, same owner uid, wrong generation.
-        let ticks = proc_start_ticks(std::process::id()).unwrap_or(0);
+        let ticks = crate::hosts::process_start(std::process::id()).unwrap_or(0);
         std::fs::write(
             facts_path(&dir),
             owner_facts_at(std::process::id(), ticks, 999, &[running_owner()]),
@@ -2004,7 +2004,7 @@ mod tests {
 
     #[test]
     fn slot_or_owner_generation_mismatch_drops_the_runtime_join() {
-        let ticks = proc_start_ticks(std::process::id()).unwrap_or(0);
+        let ticks = crate::hosts::process_start(std::process::id()).unwrap_or(0);
         let at = |slot, generation| {
             let rec = fluxor_abi::contracts::workload::owners::Record {
                 slot,

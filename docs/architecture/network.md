@@ -37,9 +37,9 @@ contracts without ambiguity.
    connection tracking: all of it is internal to the IP module. The
    kernel cannot observe a TCP connection because the kernel does not
    have a concept of TCP. This makes the network provider replaceable:
-   the in-tree IP module on bare-metal targets, or the `linux_net`
-   platform module bridging to host sockets on Linux, exposes the same
-   channel surface.
+   the in-tree IP module on bare-metal targets, or the host net provider
+   bridging to host sockets on a process host, exposes the same channel
+   surface.
 
 4. **Consumer modules speak net_proto, not sockets.** HTTP, DNS, MQTT,
    and TLS modules exchange typed framed messages (`CMD_BIND`,
@@ -74,7 +74,7 @@ contracts without ambiguity.
 +------------------------------------------------------------------+
 |                     Network Provider                             |
 |   IP module (bare metal): TCP / UDP / IPv4 / ARP / ICMP / DHCP   |
-|   linux_net (hosted): bridge to host sockets                     |
+|   host net provider (process host): bridge to host sockets       |
 |                                                                  |
 |  Owns connection state, port table, conn_id allocation.          |
 +------------------------------------------------------------------+
@@ -145,8 +145,8 @@ than reading a field out of an adjacent byte.
 `AF_NAME` (1, `[len: u8][name: len bytes]` — a DNS name of 1..=253 ASCII
 bytes, resolved by the provider). It accepts only `SOCK_TYPE_STREAM`
 (1); any other `sock_type`, a flag bit outside the requestable ones, a
-malformed name, or a family the provider does not serve fails with EINVAL
-on the requester tag, and a name that does not resolve fails with ENOENT.
+malformed name, or a family the provider does not serve fails with INVALID
+on the requester tag, and a name that does not resolve fails with NOT_FOUND.
 The `requester_tag` is always present (0 for a consumer that does not
 filter) and is echoed back in `MSG_CONNECTED`; see §Fan-out and
 filtering. See §Connecting by name for the parameter that feeds this
@@ -161,8 +161,20 @@ record.
 | `0x03` | `MSG_CLOSED` | `[conn_id: u16 LE][kind: u8]` — `kind` 1 (`CLOSED_PEER_FIN`): the peer finished sending, the connection is still writable and its id held; 2 (`CLOSED_GONE`): the connection is gone (reset, aborted, timed out or released) |
 | `0x04` | `MSG_BOUND` | `[conn_id: u16 LE][local_port: u16 LE][flags_granted: u8]` — listener ready |
 | `0x05` | `MSG_CONNECTED` | `[conn_id: u16 LE][requester_tag: u16 LE][flags_granted: u8][generation: u16 LE][alpn_len: u8][alpn…]` — outbound connection established |
-| `0x06` | `MSG_ERROR` | `[conn_id: u16 LE][errno: i8][requester_tag: u16 LE]` — tag 0 for an established connection's or a bind's error |
+| `0x06` | `MSG_ERROR` | `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE]` — tag 0 for an established connection's or a bind's error |
 | `0x07` | `MSG_PEER` | `[conn_id: u16 LE][family: u8][addr: 16][port: u16 LE]` — who is at the other end, sent once before the stream's first `MSG_DATA` |
+
+An error's `answer` is the Fluxor answer itself, negative (`DENIED` is
+`-13`), never its magnitude, on this surface and on the datagram one.
+The datagram surface attributes a bind's outcome the way this one
+attributes a dial's: `CMD_DG_BIND` carries a `requester_tag`, echoed in
+`MSG_DG_BOUND` `[ep_id][local_port][requester_tag]` and in a refusal's
+`MSG_DG_ERROR` `[ep_id][answer: i8][requester_tag]`, built with
+`datagram::error` and read with `datagram::error_parts`. A refused bind
+allocated no endpoint: it names `datagram::NO_ENDPOINT` (`0xFF`, never
+0, which is a valid endpoint) and is attributed by its tag alone; every
+other datagram error names its endpoint with tag 0. `rt`'s
+`DatagramEndpoint` tags its binds and claims only its own outcome.
 
 `generation` and `alpn` are a session stage's facts: a transport writes 0
 and an empty name. A stage that numbers sessions (`tls`) writes the
@@ -177,10 +189,10 @@ order (server) with `alpn` — a name or a list, `h2,http/1.1` when unset
 
 `tls` holds a dial's `MSG_CONNECTED` until the handshake completes, so a
 dial that never completes one is answered as a failed connect — a tagged
-`MSG_ERROR` `ECONNREFUSED` — never a `MSG_CLOSED` under an id the
+`MSG_ERROR` `REFUSED` — never a `MSG_CLOSED` under an id the
 requester was not told. A client whose `identity_label` is not certified
 yet (and so, under `trust_issuer`, has no anchor) does not dial: its
-`CMD_CONNECT_TO` is answered `EAGAIN` on the requester's tag, and the
+`CMD_CONNECT_TO` is answered `RETRY` on the requester's tag, and the
 requester's backoff dials again. `MSG_PEER`'s
 `family` is `AF_INET` (the address in the first four bytes, the rest zero)
 or `AF_INET6`; for a dial to a service address it names that address, not
@@ -205,7 +217,7 @@ accepts, and a provider grants only what it serves.
 | `CURSORS` 0x02 | `stream_cursor` | `0xD4` `MSG_CURSOR_HORIZON` `[conn_id][bytes_through: u64]`; `0xD5` `MSG_CURSOR_RESUMED` `[conn_id][consumer_cursor: u64][in_bytes: u64][out_bytes: u64]`; `0xD6` `CMD_CURSOR_DELIVERED` `[conn_id][consumer_cursor: u64][in_bytes: u64]` |
 | `RETX` 0x04 (granted, never asked) | `stream_retx` | `0xD0` `MSG_RETX_ACK` `[conn_id][acked_seq: u32][isn: u32]`; `0xD1` `MSG_RETX_REQUEST` `[conn_id][from_seq: u32]`; `0xD2` `CMD_RETX_RESEND` `[conn_id][seq: u32][data…]` |
 
-An undefined bit in a request is refused EINVAL. Every consumer on a
+An undefined bit in a request is refused INVALID. Every consumer on a
 fanned channel skips a message type it does not know and a `conn_id` it
 does not hold: another consumer's connection, its data and its sidebands
 are not its business.
@@ -262,7 +274,7 @@ always after the acknowledgement that places it); the consumer answers
 with `CMD_RETX_RESEND`, which `ip` sends at its own sequence numbers — the
 part in `[SND.UNA, SND.NXT)`, up to one segment — without allocating it as
 new data. A connection without the grant is never sent a `stream_retx`
-frame, and its consumer keeps nothing. `linux_net` never grants `RETX`:
+frame, and its consumer keeps nothing. The host net provider never grants `RETX`:
 the host's TCP retains. A workload's lanes are not marked; `ip` retains
 for them.
 
@@ -292,7 +304,7 @@ wiring edge — each consumer of a fan separately — whose producer may write
 more than its consumer accepts. The transports write `net_out` records of
 at most 1483 bytes (a `MSG_DATA` of one 1460-byte MSS, an IPv4
 `MSG_DG_RX_FROM` of 1472); `ip.net_in` accepts 1603 on the RPs and 8195
-on aarch64, `linux_net`'s 49155.
+on aarch64, the host net provider's 49155.
 
 ### Connection identity
 
@@ -378,23 +390,23 @@ The wire record is `CMD_CONNECT_TO` (0x13) in the table above:
 and its port, recognising literals as literals, and `write_connect_to`
 composes the record.
 
-Who resolves: the provider that receives the record. `linux_net` calls
+Who resolves: the provider that receives the record. The host net provider calls
 the host's `getaddrinfo` on a resolver thread and keeps a 60 s positive
 cache; `ip` runs a stub resolver over UDP/53 against the `resolver`
 parameter when set and otherwise the nameserver DHCP handed it. In the
 browser there is no stream provider at all — the wasm host answers HTTP
 requests as a provider of the exchange contract (`wasm_browser_http`,
 `exchange.md`), and the browser resolves the URL's host. A
-provider that cannot resolve answers an `AF_NAME` target with EINVAL,
+provider that cannot resolve answers an `AF_NAME` target with INVALID,
 and one with no IPv6 stack answers an `AF_INET6` literal the same way;
 `ip` dials an `AF_INET6` literal from an IPv6 address of the dialler's
 own — a workload's own, or for the node its first armed one no workload
-owns (`ENETUNREACH` with none, or on a build without IPv6). An IPv4 literal is
+owns (`UNREACHABLE` with none, or on a build without IPv6). An IPv4 literal is
 the only target every provider dials.
 
 Errors are synchronous or tagged, never a timeout: a name over 253 bytes,
-a malformed record, or a family the provider does not serve is EINVAL at
-the connect; a name that does not resolve is ENOENT on the requester
+a malformed record, or a family the provider does not serve is INVALID at
+the connect; a name that does not resolve is NOT_FOUND on the requester
 tag. The `ip` stub resolver
 holds names whole up to the contract's 253 bytes. A misconfigured graph
 fails its first dial with a reason.
@@ -524,7 +536,7 @@ interoperability constraints, not gaps awaiting opportunistic patching:
   MTU; the stack does not implement Path MTU Discovery either, so there
   is no ICMP "Fragmentation Needed" signal to observe.
 - **One subnet, one default gateway.** An off-subnet destination with no
-  configured gateway is unreachable and returns `ENETUNREACH`. There is
+  configured gateway is unreachable and returns `UNREACHABLE`. There is
   no route table to populate and no on-link exception.
 - **ARP mappings are created only by ARP.** Ordinary IPv4 traffic may
   refresh an existing mapping whose MAC is unchanged; installing a new
@@ -533,7 +545,7 @@ interoperability constraints, not gaps awaiting opportunistic patching:
   trip even when that peer has just sent traffic.
 - **One transmit frame per datagram.** There is no transmit-side
   fragmentation: a UDP payload whose packet would pass the 1500-byte link
-  MTU (1472 bytes over IPv4, 1452 over IPv6) is refused with `EMSGSIZE`
+  MTU (1472 bytes over IPv4, 1452 over IPv6) is refused with `MESSAGE_TOO_LONG`
   rather than truncated, split or sent oversize.
 - **IPv6: TCP and UDP through the one transport** (`v6t.rs`). An IPv6
   address the stack terminates — `ip6` (up to four), a `seam_v6` address a
@@ -667,14 +679,12 @@ the module log per connection: the `[ip] hb` and `[ip] drop` lines carry
 the counts, and a line per handshake at 8,192 handshakes a second is a
 log storm through the same NIC the handshakes need.
 
-## Hosted Linux: linux_net
+## The host net provider
 
-Source: `modules/platform/linux/linux_net/`.
-
-On the Linux target there is ordinarily no IP module in the graph. The
-`linux_net` platform module presents the same lanes over the net_proto
+On a process host there is ordinarily no IP module in the graph. The host
+net provider, a platform module, presents the same lanes over the net_proto
 surface and bridges them to host sockets, so the same consumer modules run
-unchanged. The Linux variant of `stacks/net.toml` instantiates it. A host
+unchanged. The host's variant of `stacks/net.toml` instantiates it. A host
 provider serves it out of the runtime's process: the build realises the
 instance as `fluxor-provider-net`, which also serves
 `net_route` and `net_policy` and takes address control on the lane's one
@@ -688,12 +698,11 @@ carry is closed, its events ending in error.
 
 A graph that needs the stack itself — the transport-continuity surfaces
 checkpoint connections `ip` owns, which a host socket is not — runs `ip`
-over `linux_eth` instead: an Ethernet frame driver on a Linux interface,
-either an `AF_PACKET` socket bound to an existing one (with no address of its
-own, in a network namespace the runtime owns) or a TAP. It is the host
-provider `fluxor-provider-eth`, the one process that
-keeps `CAP_NET_RAW` for it; frames cross the lane as `[len:u16 LE][frame]`
-records.
+over the host's frame driver instead: an Ethernet frame driver on a host
+interface, served by the host provider `fluxor-provider-eth`, the one
+process that keeps raw frame access for it; frames cross the lane as
+`[len:u16 LE][frame]` records. The host docs ([host docs](../hosts/)) name
+each host's modules and how its frame driver reaches an interface.
 
 ### Lanes for a workload staged at runtime
 
@@ -707,12 +716,13 @@ owner.
 A workload's `wiring:` is written as a graph's: ends are `module.port`
 (resolved against the module's manifest; a bare `module` is its first
 output in `from:`, its first input in `to:`), and the node's network is
-the platform provider the node graph names — `linux_net` (or `ip`), which
-the workload does not declare among its modules. `fluxor build` gives
-every module wired to it a lane of its own (endpoint kind 3), keyed
-in the order the wiring first names the module, and refuses a module
-that is not wired to it exactly once each way — `linux_net.net_out` into
-one of its inputs, one of its outputs into `linux_net.net_in`. The
+the role `node_net`, which the workload does not declare among its
+modules: the composer binds it to the net module the node's target names
+(the host net provider on a process host, `ip` on bare metal). `fluxor
+build` gives every module wired to it a lane of its own (endpoint kind 3),
+keyed in the order the wiring first names the module, and refuses a module
+that is not wired to it exactly once each way — `node_net.net_out` into
+one of its inputs, one of its outputs into `node_net.net_in`. The
 network's other ports are not a workload's to reach. So a graph's
 modules and wiring move under `workloads:` unchanged, but for the
 platform's own entry:
@@ -728,10 +738,10 @@ workloads:
       - name: link
         type: remote_channel
     wiring:
-      - from: linux_net.net_out   # the lane's events (accepts, data) into tls
+      - from: node_net.net_out    # the lane's events (accepts, data) into tls
         to: front.cipher_in
       - from: front.cipher_out    # tls's net commands out to its lane
-        to: linux_net.net_in
+        to: node_net.net_in
       - from: front.clear_out
         to: link.transport_in
       - from: link.transport_out
@@ -756,20 +766,20 @@ address listen on the node's shared addresses; an owner holding one
 listens on its own addresses alone. A `CREATE` that gives its workload an
 address of its own says so with the `net`/`own_address` option: that
 owner is confined to its own addresses, and listens nowhere
-(`EADDRNOTAVAIL`) while it holds none. An endpoint is leased on the
+(`ADDRESS_UNAVAILABLE`) while it holds none. An endpoint is leased on the
 addresses its owner can reach. Among owners that may listen on the
 node's shared addresses (every owner not confined, plan owners among
 them) it is one live owner's at a time, and an admission naming one such
-an owner holds is refused `EEXIST`. A confined owner's endpoints collide
+an owner holds is refused `EXISTS`. A confined owner's endpoints collide
 with no other owner's, so the replicas of one workload, each on an
 address of its own, may all hold the same port. The node owner's lanes
-are not gated: they listen on the node's addresses, any port. `linux_net`
-and `ip` apply one rule; `linux_net` gives a lane's owner no address of
-its own, so a confined owner listens nowhere there.
+are not gated: they listen on the node's addresses, any port. The host net
+provider and `ip` apply one rule; the host net provider gives a lane's owner
+no address of its own, so a confined owner listens nowhere there.
 
-Two providers implement lanes. On Linux, `linux_net` is the provider (the
-lane target `linux_net`, which carries each lane to the host network
-provider); it serves both surfaces on a lane, each endpoint the
+Two providers implement lanes. On a process host, the host net provider is
+the provider (the lane target, which carries each lane to the host's network
+provider process); it serves both surfaces on a lane, each endpoint the
 lane's own. On bare metal, `ip` is: it
 claims the provider role from the kernel's workload backend
 (`workload::NET_PROVIDE`) and takes each lane change the kernel queues for
@@ -781,15 +791,15 @@ both surfaces on a lane:
   IPv4 and IPv6 alike, when it has any, on the node's shared addresses
   otherwise, never as an owner a command names. It is refused while the
   owner drains or is gone, and a listen (a nonzero port) is refused
-  `EACCES` unless the owner holds a `net.endpoint` grant for that
+  `DENIED` unless the owner holds a `net.endpoint` grant for that
   protocol and port. Port 0, an ephemeral source, is no claim.
 - A port another lane listens on at an overlapping address is
-  `EADDRINUSE`, stream and datagram alike, so no two lanes are offered the
+  `ADDRESS_IN_USE`, stream and datagram alike, so no two lanes are offered the
   same traffic. The node's wildcard never overlaps an owned address.
 - A workload that holds addresses sources only from them, per family: its
   IPv4 address for IPv4 (the node's primary for an IPv4 destination
   outside its cluster prefixes), its IPv6 address for IPv6. A family it
-  holds no address of is refused `ENETUNREACH`, never sourced from the
+  holds no address of is refused `UNREACHABLE`, never sourced from the
   node's or another workload's address.
 - Control frames wait in an event queue per lane (`lane_events`, default
   8, at least 4), each drained to its own channel: a lane that stops
@@ -810,16 +820,16 @@ names `Net(key)` edges like any other; the splice hands each lane to `ip`
 as a lane of that same owner, and `ip` sources the lane's traffic from the
 address the owner holds. The net-identity provider and the lane provider
 are one module, whichever registers first (`NET_IDENT_PROVIDER` and
-`workload::NET_PROVIDE` from different modules: the second is `EACCES`).
+`workload::NET_PROVIDE` from different modules: the second is `DENIED`).
 DESTROY detaches the owner's lanes and removes its address
 (`IP_ADDR_DEL`).
 
 Lanes are a shared, bounded resource: `ip` states its capacity when it
 claims the provider role (its `lanes` parameter: 16 by default on aarch64,
-0 on the RPs, which have no workload backend) and `linux_net` its own
-`lanes` parameter (32 by default). A
+0 on the RPs, which have no workload backend) and the host net provider its
+own `lanes` parameter (32 by default). A
 workload takes as many lanes as its graph has `Net` keys, and a CREATE
-whose lanes the provider cannot all take is refused `EBUSY` with no owner,
+whose lanes the provider cannot all take is refused `BUSY` with no owner,
 address or lane left behind. Placing workloads so that each finds its
 lanes is the node agent's capacity planning; the node offers no read of the
 provider's capacity or free lanes, so the agent learns it from the node's
@@ -828,7 +838,7 @@ graph (`ip`'s `lanes`) or from that refusal.
 A workload acting with its own authority reaches the node's modules only
 through `Net`, `Caller` and
 `Tap` ends: an edge that names a module of the node's graph as an
-existing end of its own is refused `EACCES` at admission, since such an
+existing end of its own is refused `DENIED` at admission, since such an
 end would rebuild that module's ports
 ([scheduler.md](scheduler.md) covers admission).
 
@@ -943,7 +953,7 @@ UPDATE must carry an `hmac-sha256` TSIG under a key named in
 `update_allow` (`"keyname=name-suffix,TYPE,..."`); the key is a vault
 `HMAC_SHA256` key under the label `dns/tsig/<keyname>`, opened — never
 generated — from the first steps (asked again while the vault answers
-`EAGAIN`, nothing served meanwhile; a key the vault refuses fails the step),
+`RETRY`, nothing served meanwhile; a key the vault refuses fails the step),
 and the MAC is checked inside the vault. Unsigned
 requests are REFUSED; a bad key, signature or time is NOTAUTH with the TSIG
 error (BADKEY / BADSIG / BADTIME), and the time check reads the kernel's
@@ -1104,10 +1114,12 @@ platform:
 The build tool selects a stack variant by board: `virtio_net` + `ip` on
 QEMU virt and QEMU UEFI, `ena` + `ip` on EC2, `cyw43` + `wifi` + `ip` on Pico W / Pico 2 W (WiFi
 credentials from the `WIFI_SSID` / `WIFI_PASSWORD` / `WIFI_SECURITY`
-environment), `rp1_gem` + `conn_guard` + `ip` on Pi 5, and `linux_net`
-on Linux. The variant supplies the driver↔IP frame wiring; the app
-config wires consumers to `ip.net_out` / `ip.net_in` (or `linux_net.*`
-on Linux).
+environment), `rp1_gem` + `conn_guard` + `ip` on Pi 5, and the host net
+provider on a process host. The variant supplies the driver↔IP frame
+wiring; a node graph wires consumers to the module the variant brings
+(`ip.net_out` / `ip.net_in`, or the host net provider's ports), and a
+workload's wiring names the role `node_net`, which the composer binds to
+it.
 
 ## Readiness and Lifecycle
 
@@ -1182,7 +1194,7 @@ reports the cutoff index and what the boundary is worth. After closing
 the gate the module asks the frame channel's reader — the NIC driver —
 to drain, through the `net_tx_drain` edge contract's `DRAINED` op, bound
 through the frame port (`net::identity::tx_drain`):
-a driver that owns its transmit ring answers `EAGAIN` while any frame
+a driver that owns its transmit ring answers `RETRY` while any frame
 handed over is unread on the channel or unused by the hardware, then `0`
 with its completed transmit count, and the event goes out with
 `cutoff::WIRE` and that count. The event is held while the driver drains,

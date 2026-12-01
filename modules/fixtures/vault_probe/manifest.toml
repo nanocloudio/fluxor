@@ -1,15 +1,15 @@
 name = "vault_probe"
 version = "1.0.0"
-hardware_targets = ["bcm2712", "linux"]
+hardware_targets = ["bcm2712", "process"]
 
 # Does a node keep its keys? Opens one persistent Ed25519 key by label
 # (OPEN_OR_GENERATE, SIGN|EXPORT_PUBLIC|PERSIST) the way a node's CA is
-# opened, asking again while the vault answers EAGAIN (its store not loaded
+# opened, asking again while the vault answers RETRY (its store not loaded
 # yet, or the key not on the store's medium yet), then reports, and repeats the report every 5 s:
 #
-#   [vault_probe] key waits=<EAGAIN answers> pub=<first 8 bytes, hex>
+#   [vault_probe] key waits=<RETRY answers> pub=<first 8 bytes, hex>
 #                 custody=<vault custody> persisted=<0|1|2>
-#   [vault_probe] FAIL rc=-<errno>
+#   [vault_probe] FAIL rc=-<answer>
 #
 # Two boots of one node logging the same `pub=` prove the key outlived the
 # reboot; `persisted=` is `DESCRIBE`'s answer (0 not kept, 1 kept sealed, 2

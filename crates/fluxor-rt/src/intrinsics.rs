@@ -4,7 +4,7 @@
 //
 // Everything in `_pic_intrinsics` below exists to resolve symbols the
 // compiler emits in PIC builds where libcore's panic / EABI runtime
-// is not linked. On a hosted target (Linux, macOS) the compiler
+// is not linked. On a hosted target (a process host) the compiler
 // emits calls into libcore / libc directly, and emitting these
 // `#[no_mangle]` symbols ourselves would either collide with libc
 // (`memset` / `memcpy`) or be unused dead code.
@@ -19,18 +19,6 @@
     reason = "libcore's panic entry points, which a module reaches only by panicking: they park, as the panic handler does"
 )]
 mod _pic_intrinsics {
-
-    #[allow(
-        dead_code,
-        reason = "target-conditional or kept for diagnostic use; the cfg-gated build path doesn't always reach it"
-    )]
-    mod core_stubs {
-        #[inline(never)]
-        pub fn slice_index_trap() -> ! {
-            loop {}
-        }
-    }
-
     // The compiler emits mangled calls into core::slice::index and core::panicking.
     // Hash suffixes are toolchain-dependent. If a toolchain upgrade changes them,
     // extract new hashes: readelf -Ws module.o | grep UND
@@ -67,7 +55,7 @@ mod _pic_intrinsics {
     ) -> ! {
         loop {}
     }
-    // aarch64 (BCM2712/Linux):
+    // aarch64 (BCM2712 and the aarch64 process hosts):
     #[no_mangle]
     pub extern "C" fn _ZN4core5slice5index16slice_index_fail17hf6dd4a5d97b8b298E(
         _: usize,

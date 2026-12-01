@@ -118,7 +118,7 @@ pub struct RtState {
     cell_key: i32,
     /// `key_label`'s key is still to be opened: from the first step (the
     /// vault is a provider of the graph, reachable once the graph is
-    /// instantiated), and again each step while the vault answers `EAGAIN`.
+    /// instantiated), and again each step while the vault answers `RETRY`.
     /// Nothing is sealed or opened until it is.
     cell_key_pending: bool,
     host_id: [u8; 8],
@@ -147,15 +147,6 @@ pub struct RtState {
     tx: [u8; DG_RECORD],
 }
 
-fn hexv(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Exactly `out.len()` bytes of hex.
 pub fn parse_hex(t: &[u8], out: &mut [u8]) -> bool {
     let t = t.split(|&b| b == 0).next().unwrap_or(&[]);
@@ -163,7 +154,7 @@ pub fn parse_hex(t: &[u8], out: &mut [u8]) -> bool {
         return false;
     }
     for (i, o) in out.iter_mut().enumerate() {
-        match (hexv(t[2 * i]), hexv(t[2 * i + 1])) {
+        match (hex::nibble(t[2 * i]), hex::nibble(t[2 * i + 1])) {
             (Some(a), Some(b)) => *o = (a << 4) | b,
             _ => return false,
         }
@@ -224,7 +215,7 @@ pub fn parse_ipv6(t: &[u8]) -> Option<[u8; 16]> {
         }
         let mut v = 0u16;
         for &b in g {
-            v = (v << 4) | u16::from(hexv(b)?);
+            v = (v << 4) | u16::from(hex::nibble(b)?);
         }
         Some(v)
     };
@@ -327,7 +318,7 @@ unsafe fn text<'a>(d: *const u8, len: usize) -> Option<&'a [u8]> {
 /// Open the cell's provisioned HMAC-SHA256 key `label` in this host's
 /// vault (imported there, the same key on every host of the cell; never
 /// made here): a handle that answers tags (`SIGN`), or the vault's refusal
-/// (`EAGAIN` while it cannot answer yet).
+/// (`RETRY` while it cannot answer yet).
 unsafe fn open_cell_key(sys: &SyscallTable, label: &[u8]) -> i32 {
     let mut arg = [0u8; kv::open::MAX_ARG];
     let req = kv::open::Request {
@@ -337,14 +328,14 @@ unsafe fn open_cell_key(sys: &SyscallTable, label: &[u8]) -> i32 {
         label,
     };
     let Some(n) = kv::open::encode(&mut arg, &req) else {
-        return abi::errno::EINVAL;
+        return abi::answer::INVALID;
     };
     // An HMAC key has no public half: nothing comes back in `data`.
     (sys.provider_call)(-1, kv::OPEN, arg.as_mut_ptr(), n, core::ptr::null_mut(), 0)
 }
 
 /// Open `key_label`'s key while it waits for the vault. True once it is
-/// open (or none is named); false while the vault answers `EAGAIN`. A
+/// open (or none is named); false while the vault answers `RETRY`. A
 /// refusal leaves the tunnel no key: the step answers an error, and the key
 /// stays pending, so nothing is sealed or opened without it.
 unsafe fn cell_key_step(s: &mut RtState) -> Result<bool, i32> {
@@ -353,7 +344,7 @@ unsafe fn cell_key_step(s: &mut RtState) -> Result<bool, i32> {
     }
     let sys = &*s.syscalls;
     let h = open_cell_key(sys, &s.key_label[..usize::from(s.key_label_len)]);
-    if h == abi::errno::EAGAIN {
+    if h == abi::answer::RETRY {
         return Ok(false);
     }
     if h < 0 {
@@ -491,7 +482,14 @@ unsafe fn bind(s: &mut RtState) {
     }
     let sys = &*s.syscalls;
     let mut f = [0u8; 16];
-    if write_frame(sys, s.dg_out, CMD_DG_BIND, &[&dg::bind(RT_PORT, 0)], &mut f) {
+    let tag = dev_requester_tag(sys);
+    if write_frame(
+        sys,
+        s.dg_out,
+        CMD_DG_BIND,
+        &[&dg::bind(RT_PORT, 0, tag)],
+        &mut f,
+    ) {
         s.bind_sent = true;
     }
 }
@@ -639,9 +637,12 @@ unsafe fn anchor(s: &mut RtState) {
         }
         match kind {
             MSG_DG_BOUND => {
-                if let Some((ep_id, RT_PORT)) = dg::dg_bound_parts(&s.rx[HDR..total]) {
-                    s.ep_id = ep_id;
-                    s.bound = true;
+                // Ours: this module's tag, on the tunnel's port.
+                if let Some((ep_id, RT_PORT, tag)) = dg::dg_bound_parts(&s.rx[HDR..total]) {
+                    if tag == dev_requester_tag(&*s.syscalls) {
+                        s.ep_id = ep_id;
+                        s.bound = true;
+                    }
                 }
             }
             // [ep_id][af=4][src 4][src_port 2][data], or af=6 with 16
@@ -707,10 +708,20 @@ unsafe fn anchor(s: &mut RtState) {
                 }
             }
             MSG_DG_RX_FROM => s.stats.unbound = s.stats.unbound.wrapping_add(1),
-            // `[ep_id][errno]`: a sealed datagram `ip` would not send.
-            MSG_DG_ERROR if total == HDR + dg::ERROR_LEN && s.bound && s.rx[3] == s.ep_id => {
-                s.stats.send_refused = s.stats.send_refused.wrapping_add(1);
-            }
+            // `[ep_id][answer][tag]`: a sealed datagram `ip` would not send,
+            // on our endpoint, or our own bind refused (on our tag), which
+            // is sent again on the next step.
+            MSG_DG_ERROR => match dg::error_parts(&s.rx[HDR..total]) {
+                Some((ep, _, dg::REQUESTER_TAG_NONE)) if s.bound && ep == s.ep_id => {
+                    s.stats.send_refused = s.stats.send_refused.wrapping_add(1);
+                }
+                Some((dg::NO_ENDPOINT, _, tag))
+                    if !s.bound && tag == dev_requester_tag(&*s.syscalls) =>
+                {
+                    s.bind_sent = false;
+                }
+                _ => {}
+            },
             _ => {}
         }
         (sys.channel_discard)(s.dg_in, total);
@@ -778,10 +789,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<RtState>() {
-        return -6;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<RtState>());
     let s = &mut *(state as *mut RtState);
@@ -810,14 +821,14 @@ pub unsafe extern "C" fn module_new(
         let at = m.len() - 15;
         m[at] = b'0' + s.bad_param % 10;
         dev_log(sys, 1, m.as_ptr(), m.len());
-        return -22;
+        return abi::answer::INVALID;
     }
     if s.anchors != 0 && s.host_id == [0; 8] {
         // The anchor keeps one window per ingress host: two ingress hosts
         // under one identity would refuse each other's packets as replays.
         let m = b"[rescue_tunnel] refusing to construct: an ingress (anchors) needs its host_id";
         dev_log(sys, 1, m.as_ptr(), m.len());
-        return -22;
+        return abi::answer::INVALID;
     }
     // Above anything an earlier run of this host can have sent (see the
     // module docs): wall-clock milliseconds, 2^20 sequence numbers each.

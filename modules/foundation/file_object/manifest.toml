@@ -1,11 +1,11 @@
 version = "1.0.0"
-hardware_targets = ["rp2350", "bcm2712", "linux"]
+hardware_targets = ["rp2350", "bcm2712", "process"]
 
 # A read-only `storage.object` over `fs`: an object is a file beneath the
 # `root` param, its key the file's path relative to `root`, as
 # `fs_namespace` keys its entries -- so a graph composes the two side by
 # side and opens through one what it LISTs through the other. HEAD, GET,
-# RANGE_GET and CLOSE are served; PUT and DELETE are refused EACCES, and
+# RANGE_GET and CLOSE are served; PUT and DELETE are refused DENIED, and
 # CAPS says neither write nor listing.
 provides = ["storage.object"]
 provider_contracts = ["storage.object"]

@@ -9,7 +9,7 @@
 //!
 //! The table is sized from a resource pool like every other boot table
 //! (`boot_table!`); a claim past its ceiling is `None`, and the caller
-//! refuses with `ENOSPC`.
+//! refuses with `NO_SPACE`.
 
 use crate::arch::atomic::{AtomicUsize, Ordering};
 

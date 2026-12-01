@@ -2,10 +2,9 @@
 //!
 //! A trapped access reaches the hypervisor with the faulting instruction decoded
 //! in its syndrome only if that instruction is a plain load or store: a
-//! writeback or pair form carries none, and Nitro answers it with an external
-//! abort. `read_volatile`/`write_volatile` leave the form to the compiler, which
-//! folds address arithmetic into `str w, [x, #imm]!` when it can, and no emulator
-//! objects, so the fault first shows on the cloud machine. Every register a
+//! writeback or pair form carries none, and a hypervisor may answer it with an
+//! external abort. `read_volatile`/`write_volatile` leave the form to the compiler, which
+//! folds address arithmetic into `str w, [x, #imm]!` when it can. Every register a
 //! hypervisor may emulate (the GIC, a console UART, PCI configuration space) goes
 //! through these instead.
 

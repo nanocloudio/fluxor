@@ -28,8 +28,7 @@ pub mod store {
     const ENTRY_HEADER_SIZE: usize = 4; // module_id + tag + flags + value_len
     const PAGE_SIZE: usize = 256;
 
-    /// Maximum number of active override entries tracked at boot.
-    /// 16 modules x 2 params each = 32 entries max in practice.
+    /// Most override entries tracked at boot.
     const MAX_OVERRIDES: usize = 32;
 
     /// Arena for copying override values from XIP into RAM.
@@ -408,17 +407,17 @@ pub mod store {
     /// within a known writable region (`is_writable_sector`).
     pub fn raw_erase(offset: u32) -> i32 {
         if offset & (SECTOR_SIZE as u32 - 1) != 0 {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         if !is_writable_sector(offset, SECTOR_SIZE as u32) {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         // Resolve the bootrom entry points while flash is still up. Walking
         // the ROM table needs no flash, but doing it here means a bootrom
         // that does not publish one of these fails before anything is
         // disconnected, rather than after.
         let (Some(rom), Some(erase)) = (bootrom::FlashRom::resolve(), bootrom::erase_fn()) else {
-            return crate::kernel::sys::errno::ENOSYS;
+            return crate::kernel::sys::answer::UNKNOWN_OP;
         };
         // SAFETY: offset alignment + writable-region check above;
         // `with_xip_detached` masks interrupts, parks the other core and
@@ -435,12 +434,12 @@ pub mod store {
     /// writable region (`is_writable_sector`).
     pub fn raw_program(offset: u32, page: &[u8]) -> i32 {
         if page.len() != PAGE_SIZE || !is_writable_sector(offset, PAGE_SIZE as u32) {
-            return crate::kernel::sys::errno::EINVAL;
+            return crate::kernel::sys::answer::INVALID;
         }
         // As `raw_erase`: resolved before anything is disconnected.
         let (Some(rom), Some(program)) = (bootrom::FlashRom::resolve(), bootrom::program_fn())
         else {
-            return crate::kernel::sys::errno::ENOSYS;
+            return crate::kernel::sys::answer::UNKNOWN_OP;
         };
         // SAFETY: writable-region check above; `with_xip_detached` masks
         // interrupts, parks the other core and quiesces flash readers.
@@ -475,8 +474,8 @@ pub mod store {
     /// handed to core 0 and the caller waits for it, parked in RAM while
     /// core 0 runs it.
     ///
-    /// Refused, with nothing detached: `ENOTSUP` from an interrupt handler;
-    /// `EBUSY` when the other core did not reach a park point within its
+    /// Refused, with nothing detached: `WRONG_MODE` from an interrupt handler;
+    /// `BUSY` when the other core did not reach a park point within its
     /// step's deadline, or a DMA channel reading flash did not finish within
     /// the quiesce limit. Each bound is a refusal the caller sees, never a
     /// wait without end.
@@ -501,7 +500,7 @@ pub mod store {
                 answer = op.take().map(|run| run());
             })
         }?;
-        answer.ok_or(crate::kernel::sys::errno::EBUSY)
+        answer.ok_or(crate::kernel::sys::answer::BUSY)
     }
 
     /// [`with_xip_detached`] for an operation that answers nothing: the one
@@ -511,12 +510,12 @@ pub mod store {
     /// As [`with_xip_detached`].
     #[inline(never)]
     unsafe fn detached(flushes_cache: bool, op: &mut dyn FnMut()) -> Result<(), i32> {
-        use crate::kernel::sys::errno;
+        use crate::kernel::sys::answer;
         use crate::platform::rp::dma::{quiesce_flash_readers, QUIESCE_LIMIT};
 
         // An interrupt handler would wait on a pass.
         if crate::arch::cortex_m::in_handler_mode() {
-            return Err(errno::ENOTSUP);
+            return Err(answer::WRONG_MODE);
         }
         // Only core 0 takes execute-in-place away: another core hands it
         // the detach and waits for it, parking in RAM for it like any core
@@ -590,7 +589,7 @@ pub mod store {
                     crate::warn!("[flash] a DMA channel is still reading flash; XIP detach refused")
                 }
             }
-            errno::EBUSY
+            answer::BUSY
         })
     }
 
@@ -709,7 +708,7 @@ pub mod xip_lock {
 
     use crate::arch::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
     use crate::kernel::exec::scheduler::{ModuleId, MAX_MODULES, NO_MODULE};
-    use crate::kernel::sys::errno;
+    use crate::kernel::sys::answer;
 
     /// Maximum number of lockable resources.
     const MAX_RESOURCES: usize = 4;
@@ -747,11 +746,11 @@ pub mod xip_lock {
     // Public API
     // ============================================================================
 
-    /// Attempt to lock a resource. Returns lock handle (= resource_id) or EBUSY.
+    /// Attempt to lock a resource. Returns lock handle (= resource_id) or BUSY.
     pub fn try_lock(resource_id: u8) -> i32 {
         let idx = resource_id as usize;
         if idx >= MAX_RESOURCES {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         let owner = lock_owner();
         match RESOURCE_SLOTS[idx].owner.compare_exchange(
@@ -761,14 +760,14 @@ pub mod xip_lock {
             Ordering::Acquire,
         ) {
             Ok(_) => idx as i32,
-            Err(_) => errno::EBUSY,
+            Err(_) => answer::BUSY,
         }
     }
 
     /// Unlock a resource. handle = resource_id returned from try_lock.
     pub fn unlock(handle: i32) -> i32 {
         if handle < 0 || handle as usize >= MAX_RESOURCES {
-            return errno::EINVAL;
+            return answer::INVALID;
         }
         let slot = &RESOURCE_SLOTS[handle as usize];
         let owner = lock_owner();
@@ -777,7 +776,7 @@ pub mod xip_lock {
             .compare_exchange(owner, OWNER_FREE, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => 0,
-            Err(_) => errno::EINVAL, // Not the owner
+            Err(_) => answer::INVALID, // Not the owner
         }
     }
 
@@ -798,7 +797,7 @@ pub mod xip_lock {
     /// cached result. This prevents rapid QMI direct-mode cycling from
     /// disrupting XIP cache coherence during CYW43 firmware loading.
     ///
-    /// Returns 0 (not pressed) or 1 (pressed), or EAGAIN if resource busy.
+    /// Returns 0 (not pressed) or 1 (pressed), or RETRY if resource busy.
     pub fn flash_sideband_read_cs() -> i32 {
         // Rate-limit: only do the expensive QMI read every N calls.
         // At 1ms tick rate, 20 calls ≈ 20ms — plenty fast for button debounce.
@@ -815,7 +814,7 @@ pub mod xip_lock {
         let slot = &RESOURCE_SLOTS[RESOURCE_FLASH_XIP];
 
         // Atomic short-term lock: try-lock, do the read, then unlock.
-        // If already locked by someone else, return EAGAIN.
+        // If already locked by someone else, return RETRY.
         let prev =
             slot.owner
                 .compare_exchange(OWNER_FREE, owner, Ordering::AcqRel, Ordering::Acquire);
@@ -823,7 +822,7 @@ pub mod xip_lock {
         let already_ours = prev == Err(owner);
 
         if !was_free && !already_ours {
-            return errno::EAGAIN;
+            return answer::RETRY;
         }
 
         let result = read_bootsel();
@@ -850,7 +849,7 @@ pub mod xip_lock {
     /// Temporarily disconnects flash and samples the QSPI SS pad as a GPIO
     /// input, from RAM, through `store::with_xip_detached`.
     ///
-    /// Returns 0 (not pressed) or 1 (pressed), or the errno of a refused
+    /// Returns 0 (not pressed) or 1 (pressed), or the answer of a refused
     /// detach: a read that never ran samples nothing.
     fn read_bootsel() -> i32 {
         use crate::platform::chip;

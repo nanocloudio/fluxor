@@ -41,8 +41,8 @@ pub static UART_READY: AtomicU32 = AtomicU32::new(0);
 /// Initialise PL011 UART for Pi 5 (RP1 UART0 at 0x1c_0003_0000).
 ///
 /// Depends on `rp1_clocks_init()` having run first to ungate the PL011
-/// reference clock. Values are the ones a running Linux kernel programs
-/// (captured via devmem) for 115200 baud at RP1's 50 MHz UART ref clock.
+/// reference clock. The divisors give 115200 baud from RP1's 50 MHz UART
+/// reference clock.
 ///
 ///   +0x24 IBRD = 0x1B  (27)     -> 50 MHz ref / (16 * (27 + 8/64)) = 115200 baud
 ///   +0x28 FBRD = 0x08  (8)

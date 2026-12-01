@@ -35,20 +35,16 @@
 // before envelope rates that depend on it), because set_defaults applies
 // them in declaration order.
 
-/// TLV magic byte
-pub const TLV_MAGIC: u8 = 0xFE;
-
-/// TLV version byte
-pub const TLV_VERSION: u8 = 0x01;
-
-/// TLV end marker tag
-pub const TLV_END: u8 = 0xFF;
+/// The params blob layout and its one walk, shared with the kernel and the
+/// tools: `params_tlv::entries` yields the basic section's `(tag, value)`
+/// entries in order, up to the terminator.
+pub use fluxor_contracts::params_tlv::{self, TLV_END, TLV_MAGIC, TLV_VERSION};
 
 // Textually scoped, not `#[macro_export]`: every consumer `include!`s
 // this file before invoking the macro, so definition-order visibility
 // covers all of them — and a crate-root export would collide the
-// moment one crate mounts more than one module core (the test-harness
-// and multi-module host builds do exactly that). `allow(unused_macros)`
+// moment one crate mounts more than one module core (multi-module host
+// builds do exactly that). `allow(unused_macros)`
 // because modules without config params still include this file.
 #[macro_export]
 macro_rules! define_params {
@@ -78,10 +74,9 @@ macro_rules! define_params {
         /// module's state struct (initialised by `module_new`).
         #[allow(
             unused_variables,
-            private_interfaces,
-            reason = "unused_variables: when no `$tag => |s, d, len| { … }` entries are supplied (rare, valid for mesh) the function args have no readers. private_interfaces: PIC modules invoke this macro at their crate root with a private $state_type — there is no namespace `pub` could refer to anyway, so the visibility/type mismatch warning is structural rather than real."
+            reason = "when no `$tag => |s, d, len| { … }` entries are supplied (rare, valid for mesh) the function args have no readers"
         )]
-        pub unsafe fn dispatch_param(
+        pub(crate) unsafe fn dispatch_param(
             s: &mut $state_type,
             tag: u8,
             d: *const u8,
@@ -115,10 +110,9 @@ macro_rules! define_params {
         /// `module_new`); only its parameter fields are written.
         #[allow(
             unused_variables,
-            private_interfaces,
-            reason = "see dispatch_param above"
+            reason = "with no `$tag` entries there is no default to set, and `s` has no reader"
         )]
-        pub unsafe fn set_defaults(s: &mut $state_type) {
+        pub(crate) unsafe fn set_defaults(s: &mut $state_type) {
             $(
                 {
                     let size = $crate::define_params!(@type_size $ptype);
@@ -139,28 +133,13 @@ macro_rules! define_params {
         /// # Safety
         /// `p` must be valid for reads of `total_len` bytes (the
         /// kernel sizes this from the module's params section).
-        #[allow(
-            private_interfaces,
-            reason = "see dispatch_param above"
-        )]
-        pub unsafe fn parse_tlv(s: &mut $state_type, p: *const u8, total_len: usize) {
+        pub(crate) unsafe fn parse_tlv(s: &mut $state_type, p: *const u8, total_len: usize) {
             set_defaults(s);
             if total_len < 4 { return; }
-            // `payload_len` at bytes 2-3 is a u16 that writers saturate
-            // at 65535 for a blob past 64 KiB, so it is advisory: the
-            // walk is bounded by `total_len` (the kernel sizes it from
-            // the u32 entry length) and ends at the `$crate::TLV_END` tag.
-            let end = total_len;
-            let mut off = 4usize;
-            while off + 2 <= end {
-                let tag = *p.add(off);
-                let elen = *p.add(off + 1) as usize;
-                off += 2;
-                if tag == 0xFF { break; }
-                if off + elen <= total_len {
-                    dispatch_param(s, tag, p.add(off), elen);
-                }
-                off += elen;
+            // The kernel sizes `total_len` from the u32 entry length.
+            let blob = core::slice::from_raw_parts(p, total_len);
+            for (tag, value) in $crate::params_tlv::entries(blob) {
+                dispatch_param(s, tag, value.as_ptr(), value.len());
             }
         }
 

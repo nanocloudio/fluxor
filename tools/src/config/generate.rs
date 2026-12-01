@@ -15,9 +15,10 @@ pub struct ModuleCaps {
 /// `target::load_target`. When `Some`, it overrides any literal
 /// `target:` field in the YAML config — that's what makes the
 /// `[requires]` hardware-capability check honour the actual build
-/// target rather than a stale YAML default. `None` means fall back to
-/// the YAML's literal value, which is the documented opt-in behaviour
-/// for configs and fixtures that declare no target.
+/// target rather than a stale YAML default. `None` means the YAML's
+/// `target:`, else the project default (`[build] target` in
+/// `fluxor.toml`); with neither the build is refused
+/// ([`crate::project::graph_target`]).
 pub fn generate_config_ext(
     config: &Value,
     _template: &ConfigBuilder,
@@ -27,9 +28,12 @@ pub fn generate_config_ext(
     pio_count: u8,
     resolved_target: Option<&str>,
 ) -> Result<Vec<u8>> {
+    // The target: the CLI's, else the graph's `target:`, else the project
+    // default (`[build] target`); with none the build is refused.
+    let declared = resolved_target.or_else(|| config.get("target").and_then(|t| t.as_str()));
+    let target = crate::project::graph_target(declared, r.project_root())?;
     // The node the image is for decides which host providers it pins.
-    let target = resolved_target.or_else(|| config.get("target").and_then(|t| t.as_str()));
-    for_target(target, r.project_root(), || {
+    for_target(Some(&target), r.project_root(), || {
         generate_config_impl(
             config,
             _template,
@@ -37,7 +41,7 @@ pub fn generate_config_ext(
             r,
             max_gpio,
             pio_count,
-            resolved_target,
+            &target,
         )
     })
 }
@@ -49,8 +53,9 @@ fn generate_config_impl(
     r: &ModuleResolver,
     max_gpio: u8,
     pio_count: u8,
-    resolved_target: Option<&str>,
+    target_name: &str,
 ) -> Result<Vec<u8>> {
+    let resolved_target = Some(target_name);
     // The kernel constructs a graph's modules in the order they are listed,
     // on every target, so the list is put in construction order first and
     // everything after it reads the reordered graph.
@@ -335,13 +340,7 @@ fn generate_config_impl(
                     derive_send_pools(&mut list, &edges, &names, &manifests, &default_of)?;
                     let lanes = assign_node_lanes(config, &edges, &names, &types, &manifests)?;
                     add_node_lanes(&mut list, &lanes, &names, &manifests, &default_of, r)?;
-                    check_lane_capacity(
-                        &list,
-                        &names,
-                        &manifests,
-                        resolved_target.unwrap_or("linux"),
-                        r,
-                    )?;
+                    check_lane_capacity(&list, &names, &manifests, target_name, r)?;
                     modules_with_pools = Value::Array(list);
                     &modules_with_pools
                 }
@@ -356,12 +355,15 @@ fn generate_config_impl(
 
     // Adaptive-tick validation (range checks + timer-class gate), against
     // the resolved manifests.
+    let domains = TickDomains {
+        tick_us,
+        names: &domain_names,
+        ticks: &domain_tick_us,
+    };
     validate_adaptive_tick(
         config,
         validation_list,
-        tick_us,
-        &domain_names,
-        &domain_tick_us,
+        &domains,
         &manifests,
         resolved_target,
         project_root,
@@ -369,12 +371,11 @@ fn generate_config_impl(
 
     // Module-count ceiling for the target's kernel profile
     // (`capacity::kernel_max_modules`, read from the kernel's profile).
-    // Configs with no resolved target build for the Linux profile.
-    let max_modules = crate::capacity::kernel_max_modules(resolved_target.unwrap_or("linux"));
+    let max_modules = crate::capacity::kernel_max_modules(target_name);
     // The edge ceiling follows the same profile (`capacity::kernel_max_edges`):
     // a static profile's compiled slot count, or the format's bound where the
     // graph section is laid out for the graph.
-    let max_edges = crate::capacity::kernel_max_edges(resolved_target.unwrap_or("linux"));
+    let max_edges = crate::capacity::kernel_max_edges(target_name);
     // The target's isolation facts: each module's protection tag carries the
     // level the target provides rather than what was asked, and a device
     // window the block the target resolves its name to.
@@ -387,21 +388,21 @@ fn generate_config_impl(
     // is packed once under a counting plan, and the planned caps are written
     // over the placeholders it leaves (`apply_heap_plan`).
     let counting = HeapPlan::counting();
-    let (mut module_entries, module_names) = parse_modules_map(
-        modules_ref,
+    let graph = GraphContext {
         data_section,
         config,
-        r,
-        &manifests,
+        resolver: r,
+        manifests: &manifests,
         max_modules,
-        &isolation,
-        &counting,
-    )?;
+        isolation: &isolation,
+        plan: &counting,
+    };
+    let (mut module_entries, module_names) = parse_modules_map(modules_ref, &graph)?;
     // YAML `target:` carries a board, silicon or host token; capabilities,
     // facts and placement are all properties of the RUNTIME it resolves to
     // (`crate::runtime_abi`). Falls back to the raw token (which then fails
     // closed in `for_runtime`) when the registry doesn't know the name.
-    let target_opt = resolved_target.or_else(|| config.get("target").and_then(|t| t.as_str()));
+    let target_opt = resolved_target;
     let target_desc = target_opt.and_then(|t| crate::target::load_target(t, project_root).ok());
     let runtime_owned = target_opt.map(|t| {
         target_desc
@@ -409,13 +410,13 @@ fn generate_config_impl(
             .map_or_else(|| t.to_string(), |d| d.runtime().to_string())
     });
     let (mut workloads, workload_demand, workload_heaps) =
-        build_workloads_counted(config, r, runtime_owned.as_deref())?;
+        build_workloads_counted(config, r, runtime_owned.as_deref().unwrap_or(target_name))?;
     let mut demand = base_demand(modules_ref, &module_entries, &module_names, &manifests, r)?;
     refuse_restart_of_subscribers(modules_ref, &demand)?;
     demand.extend(workload_demand);
     let mut heaps = base_planned_heaps(modules_ref, &module_names, &manifests);
     heaps.extend(workload_heaps);
-    let plan = heap_plan(resolved_target.unwrap_or("linux"), config, &demand);
+    let plan = heap_plan(target_name, config, &demand);
     apply_heap_plan(&plan, &heaps, &mut module_entries, &mut workloads)?;
     let module_entries = module_entries;
 
@@ -696,17 +697,12 @@ fn generate_config_impl(
         &module_names,
         &manifests,
         runtime_owned.as_deref(),
-        resolved_target.unwrap_or("linux"),
+        target_name,
     )?;
     // A module provider and the modules it serves share a domain (provider
     // code runs on the caller's core); one live-added workloads may reach
     // sits in the primary domain.
-    validate_provider_domains(
-        config,
-        validation_list,
-        &manifests,
-        resolved_target.unwrap_or("linux"),
-    )?;
+    validate_provider_domains(config, validation_list, &manifests, target_name)?;
     // An edge contract's client and server meet across one edge, in one
     // domain.
     validate_edge_contracts(config, validation_list, &manifests)?;
@@ -912,13 +908,15 @@ fn generate_config_impl(
         &module_names,
         &module_types,
         &manifests,
-        &edges,
-        &is_lane,
+        &Wiring {
+            edges: &edges,
+            is_lane: &is_lane,
+        },
         // A graph naming no target the composer can load is held to the
         // fact where it runs: the kernel refuses a host-provider module its
         // platform has no hook for.
         (
-            target_opt.unwrap_or_default(),
+            target_name,
             target_desc.as_ref().is_none_or(|d| d.host_providers),
         ),
         r,
@@ -980,7 +978,7 @@ fn generate_config_impl(
 
     // The composed graph: the declared modules are nodes `0..n` in config
     // order (a module's index is its id), its fans after them.
-    let runtime = runtime_owned.as_deref().unwrap_or("linux");
+    let runtime = runtime_owned.as_deref().unwrap_or(target_name);
     let graph_modules: Vec<crate::add_subgraph::GraphModule> = realized_entries
         .iter()
         .zip(&module_names)
@@ -1051,7 +1049,7 @@ fn generate_config_impl(
         return Err(Error::Config(format!(
             "`hardware:` configures buses or pins, but the {} runtime has no hardware \
              section: its drivers claim what they use at runtime",
-            runtime_owned.as_deref().unwrap_or("linux")
+            runtime_owned.as_deref().unwrap_or(target_name)
         )));
     } else {
         None
@@ -1078,7 +1076,7 @@ fn generate_config_impl(
     // The capacity envelope: the optional top-level `capacity:` map, each
     // entry a pool's live-add reserve (an arena's size). Absent `capacity:`
     // writes no section, and every pool takes the profile's default reserve.
-    let target = resolved_target.unwrap_or("linux");
+    let target = target_name;
     let envelope = envelope_entries(config, target)?;
     let envelope_records = envelope_pool_entries(&envelope);
     // Declared demand: what the graph's modules declare of the kernel pools,
@@ -1233,11 +1231,8 @@ const HARDWARE_HEADER_LEN: usize = 6;
 /// [`envelope_entries`] as the codec's records. Empty without a `capacity:`
 /// block.
 #[cfg(test)]
-fn build_capacity_envelope(
-    config: &Value,
-    resolved_target: Option<&str>,
-) -> Result<Vec<boot_config::PoolEntry>> {
-    let entries = envelope_entries(config, resolved_target.unwrap_or("linux"))?;
+fn build_capacity_envelope(config: &Value, target: &str) -> Result<Vec<boot_config::PoolEntry>> {
+    let entries = envelope_entries(config, target)?;
     Ok(envelope_pool_entries(&entries))
 }
 
@@ -1302,7 +1297,7 @@ fn envelope_entries(config: &Value, target: &str) -> Result<Vec<(&'static str, u
         // An arena the zone places holds nothing at 0 bytes. `elastic_region`
         // is a ceiling on grants inside the state arena, not memory of its
         // own: 0 declares that the graph takes no elastic grants, which the
-        // kernel refuses `ENOSPC`, and the state arena is charged nothing for
+        // kernel refuses `NO_SPACE`, and the state arena is charged nothing for
         // them.
         let zero_ok = !sized || pool == "elastic_region";
         let n = val.as_u64().filter(|&n| n > 0 || zero_ok).ok_or_else(|| {
@@ -1693,11 +1688,11 @@ fn heap_per_demand_report(
 /// (FNV-1a of type) with inline-TLV params (the same
 /// `build_params_from_schema` packing node-graph modules use), and optional
 /// intra-workload `wiring:` (`module.port` ends among the workload's modules,
-/// the node's network as `linux_net`, see [`workload_edges`]). Cross-workload
+/// the node's network as `node_net`, see [`workload_edges`]). Cross-workload
 /// edges are refused (strict isolation). Empty with no workloads.
 #[cfg(test)]
 fn build_workload_section(config: &Value, r: &ModuleResolver) -> Result<Vec<Vec<u8>>> {
-    build_workloads(config, r, "linux")?
+    build_workloads(config, r, crate::test_host::host())?
         .iter()
         .map(|w| crate::add_subgraph::encode_workload(w).map_err(Error::Config))
         .collect()
@@ -2081,7 +2076,8 @@ pub fn build_workloads(
     let runtime = crate::target::load_target(target, r.project_root())
         .map(|d| d.runtime().to_string())
         .ok();
-    let (mut workloads, demand, heaps) = build_workloads_counted(config, r, runtime.as_deref())?;
+    let (mut workloads, demand, heaps) =
+        build_workloads_counted(config, r, runtime.as_deref().unwrap_or(target))?;
     let plan = heap_plan(target, config, &demand);
     apply_heap_plan(&plan, &heaps, &mut [], &mut workloads)?;
     Ok(workloads)
@@ -2090,7 +2086,8 @@ pub fn build_workloads(
 /// How a node of `runtime` runs a workload's modules.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WorkloadGating {
-    /// In the runtime's own process (Linux): the isolation is the process.
+    /// In the runtime's own process (a process host): the isolation is the
+    /// process.
     Host,
     /// Unprivileged, each under the strongest level the target implements.
     Gated,
@@ -2101,7 +2098,8 @@ pub(crate) enum WorkloadGating {
 /// [`WorkloadGating`] for `runtime` (none known: the host's).
 pub(crate) fn workload_gating(runtime: Option<&str>, project: &Path) -> WorkloadGating {
     match runtime {
-        None | Some("linux") => WorkloadGating::Host,
+        None => WorkloadGating::Host,
+        Some(rt) if crate::target::is_process_target(rt) => WorkloadGating::Host,
         Some(rt) => match crate::target::load_target(rt, project) {
             Ok(t) if !t.isolation.levels.is_empty() => WorkloadGating::Gated,
             Ok(_) => WorkloadGating::Unavailable,
@@ -2119,7 +2117,7 @@ fn fs_reachable(runtime: &str, caller: ProviderCaller, project: &Path) -> bool {
 /// Refuse a credential form the instance could not use where it runs.
 ///
 /// `cert_file`, `key_file` and `trust` written `${file:<path>}` are embedded
-/// at build. An image for the Linux runtime refuses that form: there the
+/// at build. An image for a process host refuses that form: there the
 /// module reads its credentials at runtime from the file surface it is
 /// given (the host's paths for a node graph, a workload's root and lent
 /// volumes), so the image carries no credential and no deployment's trust,
@@ -2141,7 +2139,7 @@ pub(crate) fn refuse_credential_forms(
             continue;
         };
         if let Some(path) = crate::trust_anchors::file_source(spec) {
-            if runtime == "linux" {
+            if crate::target::is_process_target(runtime) {
                 // A runtime path must be absolute (`validate` refuses a relative one), so the
                 // suggestion is too.
                 let abs = if path.starts_with('/') {
@@ -2150,7 +2148,7 @@ pub(crate) fn refuse_credential_forms(
                     format!("/…/{path}")
                 };
                 return Err(Error::Config(format!(
-                    "{label}: {key} \"{spec}\" embeds a build-host file, and a Linux image takes \
+                    "{label}: {key} \"{spec}\" embeds a build-host file, and a process host's image takes \
                      its credentials at runtime: name the absolute path the module reads where it \
                      runs (`{key}: {abs}`, or `{key}: ${{param:NAME}}` so each run supplies it), \
                      or bind it in a workload (`{key}: {{env: NAME}}`)"
@@ -2177,12 +2175,13 @@ pub(crate) fn refuse_credential_forms(
 fn build_workloads_counted(
     config: &Value,
     r: &ModuleResolver,
-    runtime: Option<&str>,
+    runtime_id: &str,
 ) -> Result<(
     Vec<crate::add_subgraph::Workload>,
     Vec<InstanceDemand>,
     Vec<PlannedHeap>,
 )> {
+    let runtime = Some(runtime_id);
     let plan = HeapPlan::counting();
     let mut demand = Vec::new();
     let mut heaps = Vec::new();
@@ -2206,9 +2205,8 @@ fn build_workloads_counted(
     let gating = workload_gating(runtime, r.project_root());
     if gating == WorkloadGating::Unavailable {
         return Err(Error::Config(format!(
-            "workloads: {} has no protection backend, and a metal node runs a workload's \
-             modules only unprivileged — it admits no workload (CREATE answers ENOSYS)",
-            runtime.unwrap_or("?")
+            "workloads: {runtime_id} has no protection backend, and a metal node runs a \
+             workload's modules only unprivileged — it admits no workload (CREATE answers UNKNOWN_OP)"
         )));
     }
     let mut workloads = Vec::new();
@@ -2267,11 +2265,11 @@ fn build_workloads_counted(
             // name_hash, and a workload graph never carries a host-provider
             // module (the kernel refuses one at splice).
             if resolved.is_host_provider() {
-                if WORKLOAD_NET_ENDS.contains(&mtype) {
+                if crate::target::node_net_modules().contains(&mtype) {
                     return Err(Error::Config(format!(
                         "workload {pi} module '{mname}': `{mtype}` is the node's network, not a \
-                         module of the workload — drop the entry; the workload's wires to \
-                         `{mtype}.net_in` and from `{mtype}.net_out` are its lanes"
+                         module of the workload — drop the entry; the workload wires \
+                         `{NODE_NET}.net_in` and `{NODE_NET}.net_out` for its lanes"
                     )));
                 }
                 return Err(Error::Config(format!(
@@ -2284,7 +2282,7 @@ fn build_workloads_counted(
             // provider other modules call into cannot be: one runs in a
             // workload only as a type the node vouches for
             // (`workload_instantiable`, which a module holding grants cannot
-            // declare). The kernel refuses the rest at CREATE (`EACCES`).
+            // declare). The kernel refuses the rest at CREATE (`DENIED`).
             if gating == WorkloadGating::Gated
                 && !resolved.manifest.provider_contracts.is_empty()
                 && !resolved.manifest.workload_instantiable
@@ -2463,12 +2461,13 @@ fn build_workloads_counted(
         )?;
         // `wiring:` is the graph syntax: `module.port` (a bare `module` is
         // its first output in `from:`, its first input in `to:`), resolved
-        // against the module's manifest. The node's network is the platform
-        // provider a node graph names, `linux_net` (or `ip`), which a
-        // workload does not declare: each module wired to it gets a lane of
-        // its own, keyed in the order the wiring first names the module —
-        // its edge from `linux_net.net_out` is the lane's events, its edge
-        // to `linux_net.net_in` the lane's commands.
+        // against the module's manifest. The node's network is the role
+        // `node_net`, which a workload does not declare: the composer maps it
+        // to the node's net module (the runtime's `[platform.net] module`).
+        // Each module wired to it gets a lane of its own, keyed in the order
+        // the wiring first names the module — its edge from
+        // `node_net.net_out` is the lane's events, its edge to
+        // `node_net.net_in` the lane's commands.
         let wiring = match workload_yaml.get("wiring") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(w)) => w.clone(),
@@ -2478,8 +2477,15 @@ fn build_workloads_counted(
                 )))
             }
         };
-        let mut edges =
-            workload_edges(pi, &wiring, &name_to_local, &local_names, &local_manifests)?;
+        let net_module = crate::target::net_module_of(runtime_id);
+        let mut edges = workload_edges(
+            pi,
+            &wiring,
+            &name_to_local,
+            &local_names,
+            &local_manifests,
+            net_module,
+        )?;
         edges.extend(owner_key_lanes(
             pi,
             &local_entries,
@@ -2540,21 +2546,13 @@ fn build_workloads_counted(
             &modules,
             &edges,
             crate::add_subgraph::Placement {
-                platform: crate::ring_demand::platform_of(
-                    runtime.unwrap_or("linux"),
-                    r.project_root(),
-                ),
+                platform: crate::ring_demand::platform_of(runtime_id, r.project_root()),
                 accept_cycles: true,
                 domain_names: &[],
             },
             &crate::add_subgraph::Composer {
                 describe: &|e| {
-                    crate::ring_demand::refusal(
-                        e,
-                        &local_names,
-                        &local_manifests,
-                        runtime.unwrap_or("linux"),
-                    )
+                    crate::ring_demand::refusal(e, &local_names, &local_manifests, runtime_id)
                 },
                 fan_params: &|fan, scratch| fan_module_params(fan, scratch, r),
             },
@@ -2586,7 +2584,7 @@ fn build_workloads_counted(
 /// `{protocol: tcp|udp, port: 1..=65535}` (an optional `name` says what it
 /// serves), as `[protocol u8][port u16 LE]`. Its owner is granted these and
 /// no others: a workload that declares none listens nowhere, and a listen
-/// on an undeclared port is refused (`EACCES`) where it runs. At most
+/// on an undeclared port is refused (`DENIED`) where it runs. At most
 /// `net_proto::grant::MAX_ADMITTED_ENDPOINTS`, each once.
 fn workload_endpoints(workload_yaml: &Value, pi: usize) -> Result<Vec<[u8; 3]>> {
     use fluxor_abi::contracts::net::net_proto::grant;
@@ -2641,9 +2639,9 @@ fn workload_endpoints(workload_yaml: &Value, pi: usize) -> Result<Vec<[u8; 3]>> 
 }
 
 /// The node's network as a workload's `wiring:` names it
-/// ([`fluxor_tools::stack::WORKLOAD_NET_ENDS`]). A workload never declares
-/// it: its modules reach the network through lanes of their own.
-const WORKLOAD_NET_ENDS: &[&str] = fluxor_tools::stack::WORKLOAD_NET_ENDS;
+/// ([`crate::target::NODE_NET`]). A workload never declares it: its modules
+/// reach the network through lanes of their own.
+const NODE_NET: &str = crate::target::NODE_NET;
 
 /// One end of a workload wire as written.
 enum WireEnd {
@@ -2658,17 +2656,20 @@ enum WireEnd {
 /// A workload's `wiring:` as the edges its graph carries. Ends are written as a
 /// graph writes them — `module.port`, resolved against the module's
 /// manifest, or a bare `module` (its first output in `from:`, first input
-/// in `to:`). An end naming the node's network ([`WORKLOAD_NET_ENDS`]) is a
-/// lane: every module wired to it gets one of its own, keyed in the order
-/// the wiring first names the module, and is wired to it exactly once each
-/// way — `linux_net.net_out -> <module>.<port>` (the lane's events) and
-/// `<module>.<port> -> linux_net.net_in` (its commands).
+/// in `to:`). An end naming the node's network ([`NODE_NET`]) is a lane to
+/// `net_module`, the node's net module: every module wired to it gets one of
+/// its own, keyed in the order the wiring first names the module, and is
+/// wired to it exactly once each way — `node_net.net_out -> <module>.<port>`
+/// (the lane's events) and `<module>.<port> -> node_net.net_in` (its
+/// commands). An end naming a net module itself is refused: a workload is
+/// portable across hosts, so it names the role.
 fn workload_edges(
     pi: usize,
     wiring: &[Value],
     name_to_local: &HashMap<String, u8>,
     local_names: &[String],
     manifests: &HashMap<String, Manifest>,
+    net_module: &str,
 ) -> Result<Vec<graph::EdgeRecord>> {
     let mut lanes: Vec<(u8, u32)> = Vec::new();
     let mut edges = Vec::new();
@@ -2702,9 +2703,9 @@ fn workload_edges(
                 .ok_or_else(|| at(format!("`{key}` must be `<module>.<port>` or `<module>`")))?;
             if spec.starts_with("net:") {
                 return Err(at(format!(
-                    "`{spec}`: the node's network is the platform's `linux_net` — wire \
-                     `linux_net.net_out` to the module's input and its output to \
-                     `linux_net.net_in`; each module wired so gets a lane of its own"
+                    "`{spec}`: the node's network is `{NODE_NET}` — wire \
+                     `{NODE_NET}.net_out` to the module's input and its output to \
+                     `{NODE_NET}.net_in`; each module wired so gets a lane of its own"
                 )));
             }
             let module = spec.split('.').next().unwrap_or(spec).trim();
@@ -2719,23 +2720,32 @@ fn workload_edges(
                 }
                 return Ok(WireEnd::Module(local, index, !is_from && direction == 2));
             }
-            if WORKLOAD_NET_ENDS.contains(&module) {
+            if module == NODE_NET {
                 let port = spec.split_once('.').map(|(_, p)| p.trim());
                 let lane_port = if is_from { "net_out" } else { "net_in" };
                 if port.is_some_and(|p| p != lane_port) {
                     return Err(at(format!(
                         "{key} `{spec}`: a workload reaches the node's network through its lane \
-                         alone — `{module}.net_out` in `from:`, `{module}.net_in` in `to:`"
+                         alone — `{NODE_NET}.net_out` in `from:`, `{NODE_NET}.net_in` in `to:`"
                     )));
                 }
-                return Ok(WireEnd::Net(fluxor_abi::wire::fnv1a32(module.as_bytes())));
+                return Ok(WireEnd::Net(fluxor_abi::wire::fnv1a32(
+                    net_module.as_bytes(),
+                )));
+            }
+            if module == net_module || crate::target::node_net_modules().contains(&module) {
+                return Err(at(format!(
+                    "{key} `{spec}`: `{module}` is a node's net module, which a workload does not \
+                     name — wire the role `{NODE_NET}` (`{NODE_NET}.net_out` in `from:`, \
+                     `{NODE_NET}.net_in` in `to:`), which the node maps to its own"
+                )));
             }
             let hint = crate::target::closest_match(module, local_names, 3)
                 .map(|s| format!(" Did you mean '{s}'?"))
                 .unwrap_or_default();
             Err(at(format!(
                 "{key} `{spec}`: unknown module `{module}`.{hint} A workload's wiring names \
-                 its own modules, and the node's network as `linux_net` (cross-workload \
+                 its own modules, and the node's network as `{NODE_NET}` (cross-workload \
                  edges are not supported — workloads are self-contained)"
             )))
         };
@@ -2790,7 +2800,7 @@ fn workload_edges(
             return Err(Error::Config(format!(
                 "workload {pi}: `{m}` is wired to the node's network {into} time(s) toward it and \
                  {out} time(s) from it; a module's lane is exactly one of each \
-                 (`{m}.<port> -> linux_net.net_in`, `linux_net.net_out -> {m}.<port>`)"
+                 (`{m}.<port> -> {NODE_NET}.net_in`, `{NODE_NET}.net_out -> {m}.<port>`)"
             )));
         }
     }

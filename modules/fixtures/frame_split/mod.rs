@@ -55,15 +55,6 @@ pub struct SplitState {
     buf: [u8; FRAME_MAX],
 }
 
-fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// `c3,c5` → the types' bits; `None` when an item is not one hex byte.
 pub fn parse_types(text: &[u8]) -> Option<[u32; 8]> {
     let mut bits = [0u32; 8];
@@ -86,8 +77,8 @@ pub fn parse_types(text: &[u8]) -> Option<[u32; 8]> {
             .or_else(|| item.strip_prefix(b"0X"))
             .unwrap_or(item);
         let v = match item {
-            [a] => hex(*a)?,
-            [a, b] => (hex(*a)? << 4) | hex(*b)?,
+            [a] => hex::nibble(*a)?,
+            [a, b] => (hex::nibble(*a)? << 4) | hex::nibble(*b)?,
             _ => return None,
         };
         bits[v as usize / 32] |= 1 << (v % 32);
@@ -230,10 +221,10 @@ pub unsafe extern "C" fn module_new(
     syscalls: *const c_void,
 ) -> i32 {
     if syscalls.is_null() || state.is_null() {
-        return -22;
+        return abi::answer::INVALID;
     }
     if state_size < core::mem::size_of::<SplitState>() {
-        return -6;
+        return abi::answer::NO_MEMORY;
     }
     core::ptr::write_bytes(state, 0, core::mem::size_of::<SplitState>());
     let s = &mut *(state as *mut SplitState);
@@ -251,7 +242,7 @@ pub unsafe extern "C" fn module_new(
         let m =
             b"[frame_split] refusing to construct: a type list is not comma-separated hex bytes";
         dev_log(sys, 1, m.as_ptr(), m.len());
-        return -22;
+        return abi::answer::INVALID;
     }
     0
 }

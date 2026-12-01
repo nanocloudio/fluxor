@@ -12,7 +12,7 @@ use super::{
 use crate::abi::wire::fmod::header::{self as fmod_header, flag};
 use crate::kernel::exec::scheduler::{self, NativeInit, NativeVtable};
 use crate::kernel::module::loader::{LoadedModule, ModuleHeader};
-use crate::kernel::sys::errno;
+use crate::kernel::sys::answer;
 
 /// Kernel-side scratch heap each hosted module gets (the profile's
 /// `MODULE_HOST_SCRATCH_BYTES`).
@@ -64,22 +64,22 @@ unsafe fn module_at(code: *const u8) -> Option<LoadedModule> {
 unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
     let slot = init.slot;
     let Some((code, code_size)) = init.code else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     // SAFETY: `init.code` is the payload of the module the kernel resolved.
     let Some(module) = (unsafe { module_at(code) }) else {
-        return errno::EINVAL;
+        return answer::INVALID;
     };
     if module.header.flags & flag::WASM_PAYLOAD == 0 {
         crate::error!("[wasm-kernel] module {slot}: .fmod is not a wasm payload");
-        return errno::ENOEXEC;
+        return answer::NOT_EXECUTABLE;
     }
 
     let Some(scratch) = crate::kernel::mem::arena::STATE
         .alloc_guarded(KERNEL_SCRATCH_BYTES, crate::kernel::mem::arena::STATE_ALIGN)
     else {
         crate::error!("[wasm-kernel] module {slot}: no state arena for its scratch heap");
-        return errno::ENOMEM;
+        return answer::NO_MEMORY;
     };
     crate::kernel::mem::heap::init_module_heap(slot, scratch, KERNEL_SCRATCH_BYTES);
     // Everything after this point that refuses the module returns its
@@ -160,7 +160,7 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
     let rc = if n >= 4 { i32::from_le_bytes(ret) } else { 0 };
     if rc != 0 {
         crate::error!("[wasm-kernel] module {slot}: module_init_wasm returned {rc}");
-        return refuse(handle, if rc < 0 { rc } else { errno::EINVAL });
+        return refuse(handle, if rc < 0 { rc } else { answer::INVALID });
     }
 
     // SAFETY: the caller's contract: `state` holds a `Hosted`, 8-byte
@@ -183,7 +183,7 @@ unsafe fn new(state: *mut u8, init: &NativeInit<'_>) -> i32 {
     };
     if provides.is_err() {
         crate::error!("[wasm-kernel] module {slot}: its manifest's provides are malformed");
-        return refuse(handle, errno::EINVAL);
+        return refuse(handle, answer::INVALID);
     }
     0
 }

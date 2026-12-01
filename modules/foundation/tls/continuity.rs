@@ -1246,7 +1246,7 @@ const CONT_VAULT_MS: u64 = 5_000;
 /// op, challenge, evidence).
 const VAULT_HELD_MAX: usize = sc::FLOW_HEADER_LEN + 1 + 32 + sc::custody::EVIDENCE_MAX;
 
-/// A command whose flow key the vault cannot answer yet (`EAGAIN`) is held
+/// A command whose flow key the vault cannot answer yet (`RETRY`) is held
 /// whole and handled again at the next step, the commands behind it unread.
 /// False once it has waited `CONT_VAULT_MS`: it is answered as refused.
 unsafe fn hold_for_vault(s: &mut TlsState, msg_type: u8, p: &[u8]) -> bool {
@@ -1264,7 +1264,7 @@ unsafe fn hold_for_vault(s: &mut TlsState, msg_type: u8, p: &[u8]) -> bool {
 }
 
 /// `OPEN_OR_GENERATE` a key under `label`; the handle, or the vault's
-/// negative errno (`EAGAIN` while a key it just made is not yet durable).
+/// negative answer (`RETRY` while a key it just made is not yet durable).
 /// `pub_out` receives the public half when the suite has one.
 unsafe fn cont_vault_open_or_generate(
     sys: &SyscallTable,
@@ -1281,7 +1281,7 @@ unsafe fn cont_vault_open_or_generate(
         label,
     };
     let Some(n) = kv::open::encode(&mut arg, &req) else {
-        return -1;
+        return abi::answer::FAILED;
     };
     (sys.provider_call)(
         -1,
@@ -1393,8 +1393,8 @@ unsafe fn cont_vault_destroy(sys: &SyscallTable, handle: i32) {
 }
 
 /// The continuity master's handle, opening (or generating) it on first
-/// use; the vault's negative errno when it cannot answer: continuity that
-/// cannot be sealed is not offered, and `EAGAIN` is asked again.
+/// use; the vault's negative answer when it cannot answer: continuity that
+/// cannot be sealed is not offered, and `RETRY` is asked again.
 unsafe fn cont_vault_handle(s: &mut TlsState) -> i32 {
     if s.cont_vault_handle >= 0 {
         return s.cont_vault_handle;
@@ -1440,7 +1440,7 @@ unsafe fn cont_derive_key(s: &mut TlsState, flow: &[u8; sc::FLOW_ID_BYTES], epoc
         0,
     );
     if rc < 0 {
-        -1
+        abi::answer::FAILED
     } else {
         rc
     }
@@ -1530,7 +1530,7 @@ unsafe fn cont_key_put(
 
 /// The sealing key of `(flow, epoch)`: one a custody transfer brought, else
 /// this vault's derivation from its master. Negative when neither is
-/// possible: `EAGAIN` while the master is not yet durable, else -1.
+/// possible: `RETRY` while the master is not yet durable, else -1.
 unsafe fn cont_flow_key(s: &mut TlsState, flow: &[u8; sc::FLOW_ID_BYTES], epoch: u32) -> i32 {
     if let Some(i) = cont_key_find(s, &[KEY_IMPORTED], flow, epoch) {
         s.cont_keys[i].used = true;
@@ -1540,11 +1540,15 @@ unsafe fn cont_flow_key(s: &mut TlsState, flow: &[u8; sc::FLOW_ID_BYTES], epoch:
         return s.cont_keys[i].handle;
     }
     let Some(i) = cont_key_alloc(s) else {
-        return -1;
+        return abi::answer::FAILED;
     };
     let h = cont_derive_key(s, flow, epoch);
     if h < 0 {
-        return if h == abi::errno::EAGAIN { h } else { -1 };
+        return if h == abi::answer::RETRY {
+            h
+        } else {
+            abi::answer::FAILED
+        };
     }
     cont_key_put(s, i, KEY_DERIVED, flow, epoch, h);
     h
@@ -2139,7 +2143,7 @@ unsafe fn decode_into(
 /// connection id in bytes 0..2.
 fn find_session_by_flow(s: &TlsState, flow: &[u8]) -> i32 {
     if flow.len() != sc::FLOW_ID_BYTES {
-        return -1;
+        return NO_SESSION;
     }
     let mut i = 0;
     while i < s.sessions.len() {
@@ -2155,7 +2159,7 @@ fn find_session_by_flow(s: &TlsState, flow: &[u8]) -> i32 {
     let mut k = 2;
     while k < sc::FLOW_ID_BYTES {
         if flow[k] != 0 {
-            return -1;
+            return NO_SESSION;
         }
         k += 1;
     }
@@ -2164,7 +2168,7 @@ fn find_session_by_flow(s: &TlsState, flow: &[u8]) -> i32 {
     if si >= 0 && !s.sessions[si as usize].cont.flow_bound {
         si
     } else {
-        -1
+        NO_SESSION
     }
 }
 
@@ -3744,7 +3748,7 @@ unsafe fn handle_cut_export(s: &mut TlsState, p: &[u8]) {
     // The sealing key first: a master the vault has just made is not
     // handed out until it is durable, and the cut waits for it.
     let (kflow, kepoch) = (s.sessions[idx].cont.flow_id, s.sessions[idx].cont.epoch);
-    if cont_flow_key(s, &kflow, kepoch) == abi::errno::EAGAIN
+    if cont_flow_key(s, &kflow, kepoch) == abi::answer::RETRY
         && hold_for_vault(s, sc::CMD_SC_CUT_EXPORT, p)
     {
         return;
@@ -3757,7 +3761,7 @@ unsafe fn handle_cut_export(s: &mut TlsState, p: &[u8]) {
     let mut h = Sha256::new();
     h.update(&s.cont_record[..len]);
     let digest = h.finalize();
-    let crc = handoff_crc32(&s.cont_record[..len]);
+    let crc = crc32(&s.cont_record[..len]);
     let gen = s.sessions[idx].cont.ckpt_gen.wrapping_add(1);
 
     // CHECKPOINT_BEGIN
@@ -5044,7 +5048,7 @@ unsafe fn custody_signer(s: &mut TlsState) -> i32 {
         &mut pubk,
     );
     if h < 0 {
-        return -1;
+        return abi::answer::FAILED;
     }
     s.custody_signer = h;
     s.custody_signer_pub = pubk;
@@ -5176,7 +5180,7 @@ unsafe fn custody_attest_step(s: &mut TlsState) -> bool {
         sig.as_mut_ptr(),
         sig.len(),
     );
-    let sig_len = if rc == abi::errno::EAGAIN || rc == abi::errno::EBUSY {
+    let sig_len = if rc == abi::answer::RETRY || rc == abi::answer::BUSY {
         if dev_millis(sys).wrapping_sub(job.since_ms) <= CUSTODY_SIGN_MS {
             return true;
         }
@@ -5308,7 +5312,7 @@ unsafe fn custody_wrap(
     }
     let (kf, ke) = (s.sessions[idx].cont.flow_id, s.sessions[idx].cont.epoch);
     let key = cont_flow_key(s, &kf, ke);
-    if key == abi::errno::EAGAIN {
+    if key == abi::answer::RETRY {
         return Err(VAULT_PENDING);
     }
     if key < 0 {

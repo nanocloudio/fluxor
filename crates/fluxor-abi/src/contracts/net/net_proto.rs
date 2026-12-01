@@ -36,6 +36,8 @@
 // a sideband granted to another consumer's connection, or that connection's
 // data, is not its business.
 
+use crate::wire::le;
+
 /// Frame header size (msg_type + len).
 ///
 /// No surface assigns message type 0: a frame reader answers 0 for "no
@@ -112,16 +114,12 @@ pub fn conn_id_of(payload: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([p[0], p[1]]))
 }
 
-fn u16_at(p: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes([p[at], p[at + 1]])
-}
-
 /// Per-connection sidebands, asked for in `CMD_BIND` / `CMD_CONNECT_TO`'s
 /// `flags` and answered in `MSG_BOUND` / `MSG_ACCEPTED` / `MSG_CONNECTED`'s
 /// `flags_granted`. A sideband frame for a connection is emitted only when
 /// its bit was granted on it; a bit the provider does not serve is left
 /// clear in the grant, and an undefined bit in a request is refused
-/// `EINVAL`. A listener's grant carries to every connection it accepts.
+/// `INVALID`. A listener's grant carries to every connection it accepts.
 pub mod flag {
     /// `stream_trace`: the transport hands the connection's trace context
     /// (`MSG_TRACE_CTX`) up before its first data.
@@ -234,8 +232,8 @@ pub fn accepted_parts(p: &[u8]) -> Option<Accepted<'_>> {
         return None;
     }
     Some(Accepted {
-        conn_id: u16_at(p, 0),
-        local_port: u16_at(p, 2),
+        conn_id: le::read_u16(p, 0),
+        local_port: le::read_u16(p, 2),
         opening: read_opening(p, 4)?,
     })
 }
@@ -265,7 +263,7 @@ pub fn data_parts(p: &[u8]) -> Option<(u16, &[u8])> {
     if p.len() <= DATA_HEAD {
         return None;
     }
-    Some((u16_at(p, 0), &p[DATA_HEAD..]))
+    Some((le::read_u16(p, 0), &p[DATA_HEAD..]))
 }
 
 /// The largest data a frame of `record` bytes (header included) carries on
@@ -294,7 +292,7 @@ pub const fn data_capacity(record: usize) -> usize {
 /// with `CMD_CLOSE` and never hit a newcomer, and a consumer that never
 /// answers cannot leak the id for good. Both transports implement it: the
 /// bare-metal `ip` (which holds the TCP slot in CloseWait until the close,
-/// then times it out) and the Linux host adapter (which holds the freed
+/// then times it out) and the process host's adapter (which holds the freed
 /// slot's id for the grace interval).
 pub use super::super::super::registry::msg::net_proto::MSG_CLOSED;
 /// How long a transport keeps a closed connection's id reserved for the
@@ -322,7 +320,7 @@ pub fn closed_parts(payload: &[u8]) -> Option<(u16, u8)> {
     if kind != CLOSED_PEER_FIN && kind != CLOSED_GONE {
         return None;
     }
-    Some((u16_at(payload, 0), kind))
+    Some((le::read_u16(payload, 0), kind))
 }
 
 /// Bind/listen completed. Payload: `[conn_id: u16 LE][local_port: u16 LE]
@@ -341,7 +339,7 @@ pub fn bound_parts(p: &[u8]) -> Option<(u16, u16, u8)> {
     if p.len() != BOUND_LEN || p[4] & !flag::GRANTABLE != 0 {
         return None;
     }
-    Some((u16_at(p, 0), u16_at(p, 2), p[4]))
+    Some((le::read_u16(p, 0), le::read_u16(p, 2), p[4]))
 }
 
 /// A `MSG_BOUND` payload.
@@ -378,8 +376,8 @@ pub fn connected_parts(p: &[u8]) -> Option<Connected<'_>> {
         return None;
     }
     Some(Connected {
-        conn_id: u16_at(p, 0),
-        requester_tag: u16_at(p, 2),
+        conn_id: le::read_u16(p, 0),
+        requester_tag: le::read_u16(p, 2),
         opening: read_opening(p, 4)?,
     })
 }
@@ -394,8 +392,9 @@ pub fn put_connected(buf: &mut [u8], c: &Connected<'_>) -> Option<usize> {
     put_opening(buf, 4, &c.opening)
 }
 
-/// Error. Payload: `[conn_id: u16 LE][errno: i8][requester_tag: u16 LE]`
-/// ([`ERROR_LEN`] bytes). An error with tag [`REQUESTER_TAG_NONE`] is an
+/// Error. Payload: `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE]`
+/// ([`ERROR_LEN`] bytes); `answer` is the Fluxor answer itself, negative,
+/// never its magnitude. An error with tag [`REQUESTER_TAG_NONE`] is an
 /// established connection's (or a bind's) and routes by `conn_id`. An error
 /// with a tag is a connect-phase failure and is attributed by tag ALONE:
 /// its `conn_id` is meaningless on that path — the id already allocated if
@@ -407,7 +406,7 @@ pub use super::super::super::registry::msg::net_proto::MSG_ERROR;
 /// `MSG_ERROR` payload length.
 pub const ERROR_LEN: usize = CONN_ID_LEN + 1 + REQUESTER_TAG_LEN;
 
-/// `(conn_id, errno, requester_tag)` of a `MSG_ERROR` payload, or `None`
+/// `(conn_id, answer, requester_tag)` of a `MSG_ERROR` payload, or `None`
 /// unless it is exactly one. This accessor exists so no consumer re-derives
 /// the tag/conn_id discriminator from literal offsets — mis-reading it is
 /// exactly how a module claims another module's connect failure.
@@ -416,16 +415,16 @@ pub fn error_parts(p: &[u8]) -> Option<(u16, i8, RequesterTag)> {
     if p.len() != ERROR_LEN {
         return None;
     }
-    Some((u16_at(p, 0), p[2] as i8, u16_at(p, 3)))
+    Some((le::read_u16(p, 0), p[2] as i8, le::read_u16(p, 3)))
 }
 
 /// A `MSG_ERROR` payload.
 #[inline]
 #[must_use]
-pub fn error(conn_id: u16, errno: i8, tag: RequesterTag) -> [u8; ERROR_LEN] {
+pub fn error(conn_id: u16, answer: i8, tag: RequesterTag) -> [u8; ERROR_LEN] {
     let c = conn_id.to_le_bytes();
     let t = tag.to_le_bytes();
-    [c[0], c[1], errno as u8, t[0], t[1]]
+    [c[0], c[1], answer as u8, t[0], t[1]]
 }
 
 /// The stream's peer: who is at the other end of `conn_id`. Payload:
@@ -488,7 +487,7 @@ pub fn peer_parts(payload: &[u8]) -> Option<(u16, u8, [u8; 16], u16)> {
     for (i, a) in addr.iter_mut().enumerate() {
         *a = *p.get(3 + i)?;
     }
-    Some((u16_at(p, 0), p[2], addr, u16_at(p, 19)))
+    Some((le::read_u16(p, 0), p[2], addr, le::read_u16(p, 19)))
 }
 
 // ─── Upstream: consumer → provider ───────────────────────────────────
@@ -496,7 +495,7 @@ pub fn peer_parts(payload: &[u8]) -> Option<(u16, u8, [u8; 16], u16)> {
 /// Bind to a port and listen. Payload: `[port: u16 LE][flags: u8]`
 /// ([`BIND_LEN`] bytes); `flags` asks for sidebands ([`flag`]) on every
 /// connection the listener accepts. Answered `MSG_BOUND` with the grant, or
-/// `MSG_ERROR` (`EINVAL` for an undefined flag bit). The bind is made as the
+/// `MSG_ERROR` (`INVALID` for an undefined flag bit). The bind is made as the
 /// owner the kernel attests for the channel it arrived on, never as one the
 /// record names.
 pub use super::super::super::registry::msg::net_proto::CMD_BIND;
@@ -511,7 +510,7 @@ pub fn bind_parts(p: &[u8]) -> Option<(u16, u8)> {
     if p.len() != BIND_LEN {
         return None;
     }
-    Some((u16_at(p, 0), p[2]))
+    Some((le::read_u16(p, 0), p[2]))
 }
 
 /// A `CMD_BIND` payload.
@@ -555,8 +554,8 @@ pub fn close_parts(p: &[u8]) -> Option<(u16, bool)> {
         return None;
     }
     match p[2] {
-        CLOSE_ORDERLY => Some((u16_at(p, 0), false)),
-        CLOSE_ABORT => Some((u16_at(p, 0), true)),
+        CLOSE_ORDERLY => Some((le::read_u16(p, 0), false)),
+        CLOSE_ABORT => Some((le::read_u16(p, 0), true)),
         _ => None,
     }
 }
@@ -577,18 +576,18 @@ pub fn close(conn_id: u16, abort: bool) -> [u8; CLOSE_LEN] {
 /// - `af = AF_INET6 (6)`: `addr` is 16 bytes, network order.
 /// - `af = AF_NAME (1)`: `addr` is `[len: u8][name: len bytes]`, a DNS name
 ///   of 1..=[`MAX_NAME_LEN`] ASCII bytes with no NUL, resolved by the
-///   provider that receives the record: `linux_net` through the host's
+///   provider that receives the record: the host net provider through the host's
 ///   resolver, `ip` through its stub resolver. A provider may hold a
 ///   narrower name ceiling than this one and refuse a longer name
-///   `EINVAL`.
+///   `INVALID`.
 ///
 /// `flags` asks for sidebands on the connection ([`flag`]); the grant comes
 /// back in `MSG_CONNECTED`. `AF_INET` / `AF_INET6` are the datagram
 /// surface's values, so the two surfaces spell an address the same way. Only
 /// `SOCK_TYPE_STREAM` is accepted; any other `sock_type`, an undefined flag
 /// bit, a name outside 1..=253 bytes, or an `af` the provider does not serve
-/// fails `EINVAL` synchronously on the requester tag. A failed resolution is
-/// `ENOENT` on the tag. The `requester_tag` is echoed in `MSG_CONNECTED` /
+/// fails `INVALID` synchronously on the requester tag. A failed resolution is
+/// `NOT_FOUND` on the tag. The `requester_tag` is echoed in `MSG_CONNECTED` /
 /// `MSG_ERROR`; it carries the requesting module's index **+ 1**
 /// (`dev_requester_tag`), never the raw index, or [`REQUESTER_TAG_NONE`].
 ///
@@ -770,22 +769,13 @@ pub fn parse_v4(text: &[u8]) -> Option<[u8; 4]> {
     }
 }
 
-fn hex_val(c: u8) -> Option<u16> {
-    match c {
-        b'0'..=b'9' => Some(u16::from(c - b'0')),
-        b'a'..=b'f' => Some(u16::from(c - b'a') + 10),
-        b'A'..=b'F' => Some(u16::from(c - b'A') + 10),
-        _ => None,
-    }
-}
-
 fn parse_hextet(text: &[u8]) -> Option<u16> {
     if text.is_empty() || text.len() > 4 {
         return None;
     }
     let mut v: u16 = 0;
     for &c in text {
-        v = (v << 4) | hex_val(c)?;
+        v = (v << 4) | u16::from(crate::wire::hex::nibble(c)?);
     }
     Some(v)
 }
@@ -974,7 +964,7 @@ pub fn write_connect_to(buf: &mut [u8], c: &ConnectTo<'_>) -> usize {
 /// Read a `CMD_CONNECT_TO` payload. `None` for a malformed record — a
 /// truncated address, an unknown `af`, a name of 0 or over 253 bytes or
 /// holding a NUL or a non-ASCII byte, or a length other than the head, the
-/// address and the tag exactly — which the provider answers `EINVAL` on the
+/// address and the tag exactly — which the provider answers `INVALID` on the
 /// record's last two bytes read as a tag ([`malformed_connect_to_tag`]):
 /// the emitter is broken either way, and those bytes are the closest thing
 /// to its name. The flags are returned as sent; a provider refuses bits
@@ -986,7 +976,7 @@ pub fn read_connect_to(payload: &[u8]) -> Option<ConnectTo<'_>> {
     let sock_type = payload[0];
     let flags = payload[1];
     let af = payload[2];
-    let port = u16_at(payload, 3);
+    let port = le::read_u16(payload, 3);
     let rest = &payload[CONNECT_TO_HEAD..];
     let (target, used) = match af {
         AF_INET => {
@@ -1020,7 +1010,7 @@ pub fn read_connect_to(payload: &[u8]) -> Option<ConnectTo<'_>> {
         flags,
         port,
         target,
-        requester_tag: u16_at(rest, used),
+        requester_tag: le::read_u16(rest, used),
     })
 }
 
@@ -1029,14 +1019,14 @@ pub fn read_connect_to(payload: &[u8]) -> Option<ConnectTo<'_>> {
 /// `REQUESTER_TAG_NONE` when the record is shorter than a tag.
 pub fn malformed_connect_to_tag(payload: &[u8]) -> RequesterTag {
     match payload.len().checked_sub(REQUESTER_TAG_LEN) {
-        Some(at) => u16_at(payload, at),
+        Some(at) => le::read_u16(payload, at),
         None => REQUESTER_TAG_NONE,
     }
 }
 
 /// Only socket type accepted by `CMD_CONNECT_TO` — this is a STREAM-only
 /// surface. Datagram traffic uses the `datagram` surface (`CMD_DG_BIND` /
-/// `CMD_DG_SEND_TO`); a dial with any other `sock_type` fails EINVAL.
+/// `CMD_DG_SEND_TO`); a dial with any other `sock_type` fails INVALID.
 pub const SOCK_TYPE_STREAM: u8 = 1;
 
 /// A requester tag: the requesting module's index **+ 1**, carried as
@@ -1069,13 +1059,13 @@ pub const REQUESTER_TAG_NONE: RequesterTag = 0;
 ///
 /// A workload owner's lane listens (binds a nonzero port) only where the
 /// owner holds an [`ENDPOINT`] grant for that protocol and port: an owner
-/// with none listens nowhere (`EACCES`). Where it listens is the owner's
+/// with none listens nowhere (`DENIED`). Where it listens is the owner's
 /// reach:
 /// - an owner holding an address of its own listens on its own addresses
 ///   alone;
 /// - an owner holding none listens on the node's shared addresses, unless
 ///   its grants carry [`OWN_ADDRESS`]: then it listens nowhere
-///   (`EADDRNOTAVAIL`) until it holds one.
+///   (`ADDRESS_UNAVAILABLE`) until it holds one.
 ///
 /// Port 0 (an ephemeral source) is never a claim and never gated. The node
 /// owner's lanes are not gated: they listen on the node's addresses, any
