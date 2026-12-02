@@ -4,6 +4,7 @@
 use super::paint::Painter;
 use super::replay::Index;
 use super::resources::Store;
+use super::source::Resources;
 use fluxor_abi::contracts::video_draw::{
     parse, resync, Admitted, Fault, Parse, Record, Sequence, HEADER, RES_PATH, RES_PATH_PACK,
 };
@@ -13,6 +14,12 @@ fn is_path(sequence: &Sequence<'_>, id: u16) -> bool {
     sequence
         .resource(id)
         .is_some_and(|r| r.kind() == RES_PATH || r.kind() == RES_PATH_PACK)
+}
+
+/// Whether live resource `id` of `sequence` is drawn through a picture
+/// pack: a picture pack, or a glyph pack of format `picture`.
+fn is_picture(sequence: &Sequence<'_>, id: u16) -> bool {
+    sequence.resource(id).is_some_and(|r| r.is_pictures())
 }
 
 /// What `Ingest::advance` reached.
@@ -98,7 +105,10 @@ fn file(
             }
         }
         (Admitted::ResourceReferenced { id }, Record::ResRef(r)) => {
-            if is_path(sequence, id) {
+            if is_picture(sequence, id) {
+                let summary = store.reference_picture(r);
+                sequence.resolve_picture(id, summary)?;
+            } else if is_path(sequence, id) {
                 let header = store.reference_path(r);
                 sequence.resolve_path(id, header)?;
             } else {
@@ -109,6 +119,15 @@ fn file(
         (Admitted::ResourceComplete { id } | Admitted::ResourceReferenced { id }, _) => {
             sequence.resolve(id, None)?;
         }
+        (Admitted::Picture { id, entry }, Record::Picture { dst, .. }) => {
+            let view_box = store
+                .picture(id)
+                .and_then(|p| p.entry(entry))
+                .map(|e| e.view_box);
+            sequence.place_picture(dst, view_box)?;
+            retain(false)?;
+        }
+        (Admitted::Picture { .. }, _) => return Err(Fault::ResourceUnusable),
         (Admitted::Commit, _) => retain(false)?,
         (Admitted::Record, Record::ResDef(def)) => {
             if !store.define(def) {
@@ -345,13 +364,14 @@ impl<'m> Ingest<'m> {
 
 /// What each fault is called in a diagnostic, in the order `fault_text`
 /// numbers them, each ended by a NUL.
-static FAULT_TEXT: [u8; 471] = *b"unknown kind\0flags\0length\0reserved byte\0\
+static FAULT_TEXT: [u8; 485] = *b"unknown kind\0flags\0length\0reserved byte\0\
 record larger than the read buffer\0value\0geometry\0resource definition\0\
 record out of position\0stream past this instance's limits\0generation\0revision\0\
 damage\0damage is not the whole surface\0band\0RESTORE on an empty stack\0\
 SAVE past max_depth\0rounded clips past max_depth\0fx overflow\0\
 operation or format not admitted\0resource limit\0resource data\0resource not usable\0\
-glyph index\0pixmap source\0surface input\0frame larger than frame_bytes\0";
+glyph index\0pixmap source\0surface input\0frame larger than frame_bytes\0\
+picture entry\0";
 
 /// A fault's name for the one diagnostic a consumer emits when it refuses
 /// a stream.
@@ -385,6 +405,7 @@ pub fn fault_text(fault: Fault) -> &'static [u8] {
         F::PixmapSource => 24,
         F::SurfaceInput => 25,
         F::FrameTooLarge => 26,
+        F::PictureEntry => 27,
     };
     let mut start = 0usize;
     let mut seen = 0usize;

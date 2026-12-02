@@ -2215,6 +2215,45 @@ fn closest_param_name<'a>(key: &str, schema: &'a schema::ParamSchema) -> Option<
     })
 }
 
+/// The most DER bytes a provisioned credential resolves to: a full anchor
+/// table (`trust_anchors::MAX_ANCHORS` of `MAX_ANCHOR_DER`). The module
+/// holds its own, smaller limits to its own rule.
+const PROVISIONED_CREDENTIAL_MAX: u32 =
+    (crate::trust_anchors::MAX_ANCHORS * crate::trust_anchors::MAX_ANCHOR_DER) as u32;
+
+/// The provisioning references of an instance's credentials given as
+/// `${provision:<key>}`: `cert_file` as extended tag 10 and `trust` as
+/// extended tag 12, each from PEM certificates, `(entry value, key)`.
+fn provision_credential_refs(name: &str, sources: &CredentialSources) -> Vec<(Vec<u8>, String)> {
+    let mut out = Vec::new();
+    for (param, tag, spec) in [
+        ("cert_file", 10u8, sources.cert.as_deref()),
+        (
+            "trust",
+            crate::trust_anchors::TAG_TRUST,
+            sources.trust.as_deref(),
+        ),
+    ] {
+        let Some(key) = spec.and_then(schema::provision::placeholder_key) else {
+            continue;
+        };
+        let label = format!("{name}.{param}");
+        if let Some(rec) = (schema::provision::Ref {
+            target: tag,
+            kind: schema::provision::KIND_PEM_CERTS,
+            min: 1,
+            max: PROVISIONED_CREDENTIAL_MAX,
+            key: key.as_bytes(),
+            label: label.as_bytes(),
+        })
+        .encode()
+        {
+            out.push((rec, key.to_string()));
+        }
+    }
+    out
+}
+
 /// The build-time sources of a tls / quic instance's credentials: what
 /// [`lift_credential_sources`] took out of the packed module.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2276,6 +2315,24 @@ pub(crate) fn lift_credential_sources(
             }
         };
         let lifted = if key == "trust" && spec == crate::trust_anchors::SYSTEM_SPEC {
+            true
+        } else if let Some(k) = schema::provision::placeholder_key(&spec) {
+            // Resolved on the board from its provisioning record: PEM
+            // certificates, written as the same extended tag a `${file:}`
+            // source embeds (`provision_credential_refs`). A private key
+            // is the vault's, never a provisioned value.
+            if key == "key_file" {
+                return Err(Error::Config(format!(
+                    "module '{name}': key_file cannot be provisioned: a device key is made \
+                     and kept in the key vault (`identity_label`)"
+                )));
+            }
+            if !schema::provision::valid_key(k.as_bytes()) {
+                return Err(Error::Config(format!(
+                    "module '{name}': {key} '{spec}': a key is 1..={} of [a-z0-9._-]",
+                    schema::provision::MAX_KEY
+                )));
+            }
             true
         } else if spec.starts_with("${") {
             if crate::trust_anchors::file_source(&spec).is_none() {
@@ -2341,6 +2398,14 @@ pub(crate) fn normalize_peer_names(
             continue;
         };
         if v.as_object().is_some_and(|o| o.contains_key("env")) {
+            continue;
+        }
+        // `${provision:<key>}`: the value arrives on the board, where the
+        // param's own bounds hold it and the module its own rule.
+        if v.as_str()
+            .and_then(schema::provision::placeholder_key)
+            .is_some()
+        {
             continue;
         }
         let packed = match key {
@@ -2755,13 +2820,14 @@ fn build_module_entry_in(
         params_len = if param_schema.params.is_empty() {
             0
         } else {
-            schema::build_params_from_schema(
+            schema::build_instance_params(
                 packed_module,
                 &param_schema,
                 &mut entry,
                 0,
                 data_section,
                 type_name,
+                name,
             )
             .map_err(|e| out_of_room_or(out_of_room, e))?
         };
@@ -2777,13 +2843,14 @@ fn build_module_entry_in(
         params_len = if param_schema.params.is_empty() {
             0
         } else {
-            schema::build_params_from_schema(
+            schema::build_instance_params(
                 &module_with_defaults,
                 &param_schema,
                 &mut entry,
                 0,
                 data_section,
                 type_name,
+                name,
             )
             .map_err(|e| out_of_room_or(out_of_room, e))?
         };
@@ -3179,6 +3246,22 @@ fn build_module_entry_in(
         }
     }
 
+    // Credentials given as `${provision:<key>}`: a reference each, in the
+    // basic section, which the kernel writes out at boot as the extended
+    // entry a `${file:}` source is embedded as here.
+    for (rec, key) in provision_credential_refs(name, &sources) {
+        match schema::put_provision_ref(&rec, &mut entry, base + extra_len) {
+            Some(end) => extra_len = end - base,
+            None => {
+                *out_of_room = true;
+                return Err(Error::Config(format!(
+                    "module '{name}': the provisioning reference to `{key}` does not fit in \
+                     the module entry"
+                )));
+            }
+        }
+    }
+
     // Emit the schema-section end marker `0xFF 0x00` here, after the
     // protection tags (0xF2-0xFA) but BEFORE any extended cert/key
     // blobs. The schema SDK parser walks until it hits 0xFF and
@@ -3286,7 +3369,10 @@ fn build_module_entry_in(
         entry[base + extra_len..base + extra_len + blob.len()].copy_from_slice(&blob);
         extra_len += blob.len();
         eprintln!("  trust: the platform's own store (verified by contract)");
-    } else if let Some(spec) = trust_spec.as_deref() {
+    } else if let Some(spec) = trust_spec
+        .as_deref()
+        .filter(|s| schema::provision::placeholder_key(s).is_none())
+    {
         let path = crate::trust_anchors::file_source(spec).ok_or_else(|| {
             Error::Config(format!(
                 "module '{name}': trust must be `system` or a `${{file:<path>}}` source spec, got '{spec}'"

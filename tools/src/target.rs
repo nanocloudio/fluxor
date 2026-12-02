@@ -1765,10 +1765,10 @@ mod tests {
     fn rp_boards_partition_their_own_flash() {
         let root = repo_root();
         for (target, flash, slot_a, slot_size) in [
-            ("pico2w", 0x40_0000u32, 0x1B_F000u32, 0x11_E000u32),
-            ("rp2350", 0x40_0000, 0x1B_F000, 0x11_E000),
-            ("picow", 0x20_0000, 0x10_1000, 0x7_D000),
-            ("pico", 0x20_0000, 0x10_1000, 0x7_D000),
+            ("pico2w", 0x40_0000u32, 0x1B_E000u32, 0x11_E000u32),
+            ("rp2350", 0x40_0000, 0x1B_E000, 0x11_E000),
+            ("picow", 0x20_0000, 0x10_2000, 0x7_C000),
+            ("pico", 0x20_0000, 0x10_2000, 0x7_C000),
         ] {
             let g = super::load_target(target, &root)
                 .expect("target loads")
@@ -1783,7 +1783,19 @@ mod tests {
                 g.param_store,
                 "`{target}` data store"
             );
-            assert_eq!(g.slot_b + g.slot_size, g.data_store, "`{target}` slot B");
+            assert_eq!(
+                g.provision + 4096,
+                g.data_store,
+                "`{target}` provisioning record"
+            );
+            assert_eq!(g.slot_b + g.slot_size, g.provision, "`{target}` slot B");
+            let encoded = g.encode();
+            assert_eq!(encoded.len(), 28, "`{target}` FLASH_LAYOUT answer");
+            assert_eq!(
+                crate::modules::sdk_layout::flash_layout::GraphFlash::decode(&encoded),
+                Some(g),
+                "`{target}` FLASH_LAYOUT round trip"
+            );
         }
         for target in [crate::test_host::host(), "pi5", "wasm"] {
             let desc = super::load_target(target, &root).expect("target loads");

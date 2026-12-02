@@ -337,6 +337,7 @@ CONT_OUT_NEED <= 64 * 1024 | modules/foundation/tls/continuity.rs
 | Graph parameters | `MAX_PARAMS` | tools/src/params.rs | 64 | Policy: parameters one graph, stack or workload package may declare. A graph needing more is being configured through its internals rather than its run surface; the bound also bounds the checks every launch makes |
 | Parameter value | `MAX_PARAM_STRING_BYTES` | tools/src/params.rs | 4096 | Policy: the longest string value from `--param` or `--params`; content belongs in a file the value names |
 | Parameter name | `MAX_PARAM_NAME_BYTES` | tools/src/params.rs | 64 | Sanity bound on a declared parameter name |
+| Parameter enumeration | `MAX_PARAM_VALUES` | tools/src/params.rs | 64 | Policy: the values a string param's `values` may list; a choice among more is a free string a module checks |
 | Object key reference | `KEY_REF_MAX` | crates/fluxor-abi/src/contracts/storage/object.rs | 64 | Policy: the longest opaque name of a sealing key a `PUT`, `PUT_STREAMED_OPEN` or `HEAD` record carries. A longer one is `INVALID`, and `object_exchange` refuses it `400` rather than cut it, since a cut name names nothing. Contract surface, under the ABI digest |
 | Grant scope | `SCOPE_MAX` | crates/fluxor-abi/src/contracts/storage/object.rs | 255 | Derived, not chosen: a scope is a key prefix, so it is bounded as keys are (`STORAGE_KEY_MAX`), held equal by a const assert. A longer scope is refused at `PRESENT` |
 | Grants on a guarded store | `grants` (param) | modules/foundation/store/mod.rs | — | Declared input, default 16: capability grants presented to one `store` instance at once, each slot taken from the instance's heap (`heap_per_param`). A presentation past it is `NO_MEMORY`; none is evicted, because an evicted grant is a caller whose next operation silently starts failing |
@@ -934,6 +935,7 @@ RETAIN_FLOOR_MS | modules/foundation/remote_channel/mod.rs | 3 * SETUP_TIMEOUT_M
 MAX_PARAMS | tools/src/params.rs | 64 | *
 MAX_PARAM_STRING_BYTES | tools/src/params.rs | 4096 | *
 MAX_PARAM_NAME_BYTES | tools/src/params.rs | 64 | *
+MAX_PARAM_VALUES | tools/src/params.rs | 64 | *
 SCOPE_MAX | crates/fluxor-abi/src/contracts/storage/object.rs | 255 | *
 MAX_ADMITTED_ENDPOINTS | crates/fluxor-abi/src/contracts/net/net_proto.rs | 8 | *
 DTLS_FLIGHT_MAX | modules/foundation/tls/mod.rs | 2 * 1600 | *

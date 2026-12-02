@@ -1,13 +1,58 @@
-//! Baking a TrueType font into a glyph pack (`abi::contracts::glyph_pack`).
+//! Baking a font (TrueType or CFF outlines) into a glyph pack (`abi::contracts::glyph_pack`).
 //!
 //! Pure: a font's bytes and the options in, the pack's bytes out, into a
 //! buffer the caller provides. The module around it reads the file, hashes
 //! it, and writes the pack to its output.
+//!
+//! `a1` and `a8` strikes are rasterised from the outlines. `rgba8` strikes
+//! are the font's colour bitmaps (`bitmaps.rs`), decoded (`png.rs`) and
+//! resampled to each strike's ppem. A `picture` pack holds the font's
+//! colour outlines (`colr.rs`) as a picture pack (`picture.rs`) instead of
+//! strikes. A colour glyph the baker does not draw exactly is left out and
+//! listed in `Scratch::refused`.
 
+use fluxor_sdk::archive::inflate::Inflate;
+
+use super::bitmaps::{self, Bitmaps};
 use super::closure::{self, GlyphSet};
+use super::colr::Colr;
 use super::gp;
+use super::picture;
+use super::png;
 use super::raster::{ceil, floor, Bounds, Raster};
 use super::ttf::{self, be16, be32, bei16, Font, FontError, Point};
+
+/// Why a colour bitmap is left out (after `picture`'s refusals).
+pub const R_IMAGE: u8 = 5;
+pub const R_PNG: u8 = 6;
+pub const R_LARGE: u8 = 7;
+
+/// Glyphs left out of a colour pack, each with why (`picture::R_*`,
+/// `R_*`): the first `list.len()`, and how many there were.
+pub struct Refused<'a> {
+    pub list: &'a mut [(u16, u8)],
+    pub len: usize,
+}
+
+impl Refused<'_> {
+    /// Whether glyph `g` is listed.
+    pub fn has(&self, g: u16) -> bool {
+        self.list[..self.len.min(self.list.len())]
+            .iter()
+            .any(|&(x, _)| x == g)
+    }
+
+    /// List glyph `g` (once).
+    pub fn push(&mut self, g: u16, why: u8) {
+        if self.has(g) {
+            return;
+        }
+        if let Some(slot) = self.list.get_mut(self.len) {
+            *slot = (g, why);
+        }
+        self.len += 1;
+    }
+}
 
 /// What to bake.
 pub struct Options<'a> {
@@ -28,6 +73,13 @@ pub struct Scratch<'a> {
     pub points: &'a mut [Point],
     /// Rasterising accumulation; the largest glyph bitmap plus a row.
     pub acc: &'a mut [f32],
+    /// A word per glyph: `picture`'s path map.
+    pub map: &'a mut [u32],
+    /// A colour bitmap's PNG data, its rows and its pixels.
+    pub image: &'a mut [u8],
+    pub inflate: &'a mut Inflate,
+    /// Colour glyphs left out.
+    pub refused: Refused<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +94,11 @@ pub enum BakeError {
         glyph: u16,
         ppem: u16,
     },
+    /// The font has no colour drawings for the format (`picture`: no
+    /// `COLR`; `rgba8`: no `CBDT` or `sbix`).
+    NoColour(u8),
+    /// The picture pack written fails its own contract: a baker fault.
+    Picture,
 }
 
 impl From<FontError> for BakeError {
@@ -402,7 +459,97 @@ fn metrics(font: &Font) -> gp::Metrics {
     }
 }
 
+/// What an rgba8 strike is made with.
+struct ColourWork<'b, 's, 'r> {
+    bitmaps: &'s Bitmaps<'b>,
+    image: &'s mut [u8],
+    inflate: &'s mut Inflate,
+    refused: &'s mut Refused<'r>,
+}
+
+/// One rgba8 strike's bitmaps, after its ids and its reserved entries at
+/// `entries`: each glyph's colour bitmap from the font's strike nearest
+/// above `ppem`, resampled to it. A glyph without one, or whose bitmap is
+/// refused (and listed), has a 0 × 0 entry.
+fn write_colour_strike(
+    ppem: u16,
+    set: &GlyphSet,
+    c: &mut ColourWork<'_, '_, '_>,
+    entries: usize,
+    out: &mut Out,
+) -> Result<(), BakeError> {
+    let bits0 = out.len;
+    let strike = c.bitmaps.pick(ppem);
+    let mut k = 0;
+    for g in 0..set.glyphs {
+        if !set.has(g) {
+            continue;
+        }
+        let e = entries + k * gp::STRIKE_ENTRY;
+        k += 1;
+        out.put_u32(e + 8, (out.len - bits0) as u32);
+        let Some(strike) = strike else {
+            continue;
+        };
+        let source = match c.bitmaps.glyph(strike, g) {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
+            Err(bitmaps::Refuse::Image) => {
+                c.refused.push(g, R_IMAGE);
+                continue;
+            }
+        };
+        let image = match png::decode(source.png, c.image, c.inflate) {
+            Ok(i) => i,
+            Err(png::PngError::Room) => {
+                c.refused.push(g, R_LARGE);
+                continue;
+            }
+            Err(_) => {
+                c.refused.push(g, R_PNG);
+                continue;
+            }
+        };
+        let (left, top, w, h) =
+            bitmaps::placement(image.w, image.h, source.left, source.top, source.ppem, ppem);
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let fits = |v: i32| i16::try_from(v).is_ok();
+        if w > 0xFFFF || h > 0xFFFF || !fits(left) || !fits(top) {
+            c.refused.push(g, R_LARGE);
+            continue;
+        }
+        let size = w as usize * h as usize * 4;
+        let at = out.reserve(size);
+        if out.full {
+            return Err(BakeError::Room);
+        }
+        let pixels = &c.image[image.at..image.at + image.w as usize * image.h as usize * 4];
+        bitmaps::resample(
+            pixels,
+            image.w,
+            image.h,
+            source.left,
+            source.top,
+            source.ppem,
+            ppem,
+            &mut out.buf[at..at + size],
+        );
+        out.put_u16(e, w as u16);
+        out.put_u16(e + 2, h as u16);
+        out.put_u16(e + 4, left as i16 as u16);
+        out.put_u16(e + 6, top as i16 as u16);
+    }
+    out.align4();
+    Ok(())
+}
+
 /// One strike: every glyph in `set` at `ppem`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a strike's font, glyphs and buffers"
+)]
 fn write_strike(
     font: &Font,
     o: &Options,
@@ -410,6 +557,7 @@ fn write_strike(
     set: &GlyphSet,
     points: &mut [Point],
     acc: &mut [f32],
+    colour: Option<&mut ColourWork<'_, '_, '_>>,
     out: &mut Out,
 ) -> Result<(), BakeError> {
     let scale = ppem as f32 / font.units_per_em as f32;
@@ -425,13 +573,16 @@ fn write_strike(
     out.align4();
     let entries = out.reserve(count * gp::STRIKE_ENTRY);
     let bits0 = out.len;
+    if let Some(c) = colour {
+        return write_colour_strike(ppem, set, c, entries, out);
+    }
     let mut k = 0;
     for g in 0..set.glyphs {
         if !set.has(g) {
             continue;
         }
         let mut b = Bounds::new();
-        font.outline(g, points, &mut b);
+        font.outline(g, points, &mut b)?;
         let e = entries + k * gp::STRIKE_ENTRY;
         k += 1;
         out.put_u32(e + 8, (out.len - bits0) as u32);
@@ -451,7 +602,7 @@ fn write_strike(
             return Err(BakeError::GlyphTooLarge { glyph: g, ppem });
         }
         let mut r = Raster::new(acc, w, h, scale, left, top);
-        font.outline(g, points, &mut r);
+        font.outline(g, points, &mut r)?;
         let size = gp::row_bytes(o.format, w as u16) * h;
         let at = out.reserve(size);
         if out.full {
@@ -494,9 +645,23 @@ pub fn bake(
 ) -> Result<usize, BakeError> {
     let font = Font::parse(data)?;
     let words = (font.glyphs as usize).div_ceil(8);
-    if scratch.set.len() < words {
+    if scratch.set.len() < words || scratch.map.len() < usize::from(font.glyphs) {
         return Err(BakeError::Scratch);
     }
+    let colr = if o.format == gp::FORMAT_PICTURE {
+        match Colr::parse(&font) {
+            Ok(c) => Some(c),
+            Err(FontError::Missing(ttf::T_COLR)) => return Err(BakeError::NoColour(o.format)),
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        None
+    };
+    let bitmaps = if o.format == gp::FORMAT_RGBA8 {
+        Some(Bitmaps::parse(&font)?.ok_or(BakeError::NoColour(o.format))?)
+    } else {
+        None
+    };
     scratch.set[..words].fill(0);
     let mut set = GlyphSet {
         bits: &mut scratch.set[..words],
@@ -504,13 +669,22 @@ pub fn bake(
     };
     set.add(0);
 
-    let mut tags: [(u32, Option<&[u8]>); 10] = [
+    let picture = colr.is_some();
+    let mut tags: [(u32, Option<&[u8]>); 11] = [
         (gp::TAG_NAME, None),
         (gp::TAG_METRICS, None),
         (gp::TAG_CMAP, None),
         (gp::TAG_HMTX, None),
         (gp::TAG_SOURCE_DIGEST, None),
-        (gp::TAG_STRIKES, None),
+        (
+            if picture {
+                gp::TAG_PICTURES
+            } else {
+                gp::TAG_STRIKES
+            },
+            None,
+        ),
+        (if picture { gp::TAG_COLOUR_GLYPHS } else { 0 }, None),
         (gp::TAG_GDEF, font.table(b"GDEF")),
         (gp::TAG_GSUB, font.table(b"GSUB")),
         (gp::TAG_GPOS, font.table(b"GPOS")),
@@ -519,11 +693,12 @@ pub fn bake(
     let n = tags
         .iter()
         .filter(|(t, v)| {
-            v.is_some()
-                || !matches!(
-                    *t,
-                    gp::TAG_GDEF | gp::TAG_GSUB | gp::TAG_GPOS | gp::TAG_KERN
-                )
+            *t != 0
+                && (v.is_some()
+                    || !matches!(
+                        *t,
+                        gp::TAG_GDEF | gp::TAG_GSUB | gp::TAG_GPOS | gp::TAG_KERN
+                    ))
         })
         .count();
     sort_by_tag(&mut tags, |t| t.0);
@@ -538,7 +713,7 @@ pub fn bake(
     out.u32(0);
     let dir = out.reserve(n * gp::DIR_ENTRY);
     // cmap first: it fills the glyph set the strikes need, after the closure.
-    let mut placed: [(u32, usize, usize); 10] = [(0, 0, 0); 10];
+    let mut placed: [(u32, usize, usize); 11] = [(0, 0, 0); 11];
     let mut np = 0;
     let mut place = |out: &mut Out, tag: u32, start: usize, np: &mut usize| {
         placed[*np] = (tag, start, out.len - start);
@@ -552,12 +727,36 @@ pub fn bake(
     if let Some(gsub) = font.table(b"GSUB") {
         closure::close(gsub, &mut set);
     }
+    // pict next: it marks the colour glyphs `cglf` lists.
+    if let Some(colr) = &colr {
+        out.align4();
+        let s = out.len;
+        picture::write_pictures(
+            &font,
+            colr,
+            &set,
+            scratch.points,
+            scratch.map,
+            &mut scratch.refused,
+            &mut out,
+        )?;
+        place(&mut out, gp::TAG_PICTURES, s, &mut np);
+    }
+    let mut colour = bitmaps.as_ref().map(|bitmaps| ColourWork {
+        bitmaps,
+        image: &mut *scratch.image,
+        inflate: &mut *scratch.inflate,
+        refused: &mut scratch.refused,
+    });
 
     for &(tag, table) in tags.iter() {
         out.align4();
         let s = out.len;
         match tag {
-            gp::TAG_CMAP => continue,
+            gp::TAG_CMAP | gp::TAG_PICTURES | 0 => continue,
+            gp::TAG_COLOUR_GLYPHS => {
+                picture::write_colour_glyphs(font.glyphs, scratch.map, &mut out)
+            }
             gp::TAG_NAME => write_name(&font, &mut out),
             gp::TAG_METRICS => out.bytes(&metrics(&font).to_bytes()),
             gp::TAG_HMTX => {
@@ -573,7 +772,16 @@ pub fn bake(
                     out.align4();
                     out.put_u16(table + i * 8, ppem);
                     out.put_u32(table + i * 8 + 4, (out.len - s) as u32);
-                    write_strike(&font, o, ppem, &set, scratch.points, scratch.acc, &mut out)?;
+                    write_strike(
+                        &font,
+                        o,
+                        ppem,
+                        &set,
+                        scratch.points,
+                        scratch.acc,
+                        colour.as_mut(),
+                        &mut out,
+                    )?;
                 }
             }
             _ => match table {

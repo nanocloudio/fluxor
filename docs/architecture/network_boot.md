@@ -305,20 +305,21 @@ the board TOML, the silicon's `[memory] flash_size` when a board names
 none) and the flash the silicon reserves for the kernel (`[memory]
 kernel_flash_reserve`). From the top: the last 4 KiB sector is the
 runtime parameter store; below it the 16 KiB data store (the key vault's
-image slots, served by `flash_rp`); below that slot B and then slot A,
+image slots, served by `flash_rp`); below that the 4 KiB provisioning
+record ([provisioning.md](provisioning.md)); below that slot B and then slot A,
 equal in size; from offset 0 up to slot A lies the firmware region, the
 kernel and the graph it was deployed with. Each slot is a third of what
-the data store and the kernel's reserve leave, sector-aligned, so the
+the regions above it and the kernel's reserve leave, sector-aligned, so the
 firmware region holds the kernel and a graph as large as a slot: any
 graph a board can be deployed with can also be sent over the air, and
-the reverse. A 4 MB Pico 2 W has two 1,144 KiB slots at `0x1BF000` and
-`0x2DD000`; a 2 MB Pico W two of 500 KiB at `0x101000` and `0x17E000`; a
+the reverse. A 4 MB Pico 2 W has two 1,144 KiB slots at `0x1BE000` and
+`0x2DC000`; a 2 MB Pico W two of 496 KiB at `0x102000` and `0x17E000`; a
 16 MB board two of some 5 MiB. A flash too small to leave two slots has
 none, and every OTA request on such a board is refused.
 
 The kernel is built for one board and computes its partition from that
 board's size, so it is the one authority: `FLASH_LAYOUT` answers it to a
-module as `[flash_size][slot_a][slot_b][slot_size][param_store][data_store]`,
+module as `[flash_size][slot_a][slot_b][slot_size][param_store][data_store][provision]`,
 each a `u32` LE offset from the XIP base, and `graph_slot`, `ota_ingest` and
 `flash_rp` ask rather than compile a geometry in, so one module build
 serves every board of a silicon. The tool computes the same partition

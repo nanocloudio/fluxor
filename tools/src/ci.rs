@@ -79,6 +79,9 @@ impl SkipSet {
 /// Drive the full pipeline. Returns the phase results in order plus
 /// the aggregate exit status (`ok()` is true iff every non-skipped
 /// phase passed).
+/// The variable that sets the asset cache's mode (`graph_assets::cache`).
+pub const ASSET_CACHE_ENV: &str = "FLUXOR_ASSET_CACHE";
+
 pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<PhaseResult>> {
     let _cli = RunningCli::hold();
     let in_ci = std::env::var_os("CI").is_some();
@@ -93,6 +96,12 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
         return Err(Error::Config(
             "`--skip` is rejected when $CI is set; CI must run the full pipeline".to_string(),
         ));
+    }
+    // Every asset step a phase reaches runs and is held to its cached bytes
+    // (`graph_assets::cache`, mode `verify`): ci never lets the cache stand
+    // in for a step, and a step that is not deterministic fails here.
+    if std::env::var_os(ASSET_CACHE_ENV).is_none() {
+        std::env::set_var(ASSET_CACHE_ENV, "verify");
     }
     let mut results = Vec::new();
 

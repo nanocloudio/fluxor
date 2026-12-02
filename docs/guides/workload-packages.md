@@ -5,10 +5,12 @@ A workload package is the source form of a workload, published from
 workload: a graph, the `.fmod` of every module it loads, and the graph's
 typed params. A consumer references it by name, and runs it with values,
 without wiring or reading its graph. An applet package (`role = "cli"`) is the same artifact for a
-program that takes argv instead of params.
+program that takes argv instead of params; it may declare verbs, whose
+options the fluxor CLI turns into its graph's params before composing it.
 
 Source: `tools/src/packaging.rs`, `tools/src/params.rs`,
-`tools/src/workload_src.rs`, `tools/src/store_sync.rs`.
+`tools/src/applet_verbs.rs`, `tools/src/workload_src.rs`,
+`tools/src/store_sync.rs`.
 
 ## Where a package lives
 
@@ -49,7 +51,8 @@ graph and names its directory with the `store` instance's `dir` param (a
 the graph cannot: an endpoint's binding, a capacity override, the health
 signals, the host commands its modules run. Unknown keys anywhere in the
 manifest are refused. A `[params]` table is refused too: a package's params
-are its graph's.
+are its graph's. An applet's `[[verb]]` tables are the one exception to
+"identity only" ([Verbs and options](#verbs-and-options)).
 
 ## Host commands
 
@@ -108,6 +111,7 @@ modules:
 | `required` | a caller must supply it; it then declares no `default` and declares an `example` |
 | `default` | the value of an optional param; every optional param has one |
 | `min`, `max` | inclusive bounds, integers only |
+| `values` | a string's enumeration: the only values it takes, at most 64 |
 | `description` | shown when a required value is missing |
 | `example` | the value a check renders with |
 
@@ -123,9 +127,10 @@ from a volume lent to a workload, say — is a `string` param holding its absolu
 an `{env: NAME}` binding in a workload image.
 
 Param names are `[a-z][a-z0-9_]*`, at most 64 bytes. A default or example
-of the wrong type or outside `min`/`max`, bounds on a non-integer,
-`min > max`, more than 64 params, and strings over 4096 bytes or holding a
-NUL byte are refused. Every placeholder is declared and every declared
+of the wrong type or outside `min`/`max` or `values`, bounds on a
+non-integer, `values` on a non-string, `min > max`, more than 64 params,
+and strings over 4096 bytes or holding a NUL byte are refused. A value
+outside a param's `values` is refused, naming them. Every placeholder is declared and every declared
 param is referenced. Placeholders in mapping keys are refused.
 
 Substitution runs on the parsed graph, never on its text. A scalar that is
@@ -135,7 +140,8 @@ A value cannot add YAML structure, and a value is substituted once and
 never rescanned. A graph is never read against the environment: a
 `${VAR}` or `${VAR:-default}` in a graph is refused, naming `params:`.
 
-An applet's graph declares no params: an applet takes argv.
+An applet's graph declares no params unless the applet declares verbs:
+its values are its argv.
 
 `workload.json` carries `role` and the params. A graph that includes stacks
 is carried with its includes expanded, its `params:` kept and every
@@ -147,6 +153,140 @@ runtime — a host provider beside the runtime (`cli_in`'s and `cli_out`'s
 `fluxor-provider-terminal`, the host net provider's `fluxor-provider-net`): the package
 pins no `.fmod` for it, and the project that runs it pins the provider in its
 `fluxor.lock`.
+
+## Verbs and options
+
+An applet may declare verbs: one graph topology per first argument, with
+typed options and operands that become the chosen graph's params, and
+selecting options that choose among whole graphs.
+
+```toml
+[workload]
+name = "spectra"
+version = "0.2.0"
+role = "cli"
+default_verb = "convert"
+
+[[verb]]
+name = "convert"
+summary = "Convert a media file to another codec or container"
+operand = [{ name = "input", type = "file", required = true, example = "in.mkv", param = "input" }]
+option = [
+  { long = "output", short = "o", type = "string", required = true, example = "out.mp4", param = "output" },
+  { long = "format", short = "f", type = "string", values = ["mp4", "webm"], default_from = { option = "output", by = "extension" }, selects = true },
+  { long = "codec", type = "string", values = ["h264", "vp8"], default = "h264", selects = true, param = "codec" },
+  { long = "crf", type = "integer", default = 23, min = 0, max = 51, param = "quality" },
+]
+
+[[implementation]]
+target = "<target>"
+verb = "convert"
+when = { format = "mp4", codec = "h264" }
+graph = "convert_mp4.yaml"
+
+[[implementation]]
+target = "<target>"
+verb = "convert"
+when = { format = "webm", codec = "vp8" }
+graph = "convert_webm.yaml"
+```
+
+- **Verbs** are an applet's alone, `[a-z][a-z0-9-]*` of at most 32 bytes,
+  at most 32 of them. In a verb package every process host `[[implementation]]`
+  names its `verb`; one for another target is named, not emitted, and may
+  omit it. `default_verb` is the verb an argv whose first token names none
+  runs. `forward = "all"` on a verb gives every token after it to the
+  program as it is, for a module that parses its own argv; such a verb
+  declares no options.
+- **Options** have a `long` (`[a-z][a-z0-9-]*`), an optional one-character
+  `short` and at most 4 `aliases`; **operands** have a `name` and are taken
+  in order, required ones first. Every name is unique within a verb;
+  `--help` and `--print-graph` are reserved, `-h` is not; a long `no-<x>`
+  is refused where `<x>` is a boolean, whose `--no-<x>` sets it false.
+  `type`, `required`, `default`, `min`, `max`, `values`, `description` and
+  `example` mean what they mean for a param, with its checks; a `file` is
+  required and has no default. At most 64 options and operands per verb.
+- **`param`** names the graph param an option binds. Every param a verb's
+  graph declares is bound by exactly one option or operand of that verb,
+  every binding names a param one of the verb's graphs declares, and a
+  binding obeys the forward rule: the same type, an integer's range and a
+  string's `values` inside the param's. A param name has one declaration
+  across the package's graphs; graphs of one verb may declare different
+  subsets of them.
+- **Selecting options** (`selects = true`, a boolean or a string with
+  `values`, at most 4 per verb) choose the implementation: its `when` names
+  the value of each it is for, and a key it omits matches any value. Two
+  implementations of one target and verb that no `when` key both name
+  tells apart overlap, and are refused, as is a `when` key that is not a
+  selecting option or a value outside its `values`. At most 128
+  implementations per package. A selection is a whole literal graph, its
+  includes expanded and its modules pinned at emit: an option never picks a
+  stack. Where one graph serves every value, prefer a param to a selection.
+- **`default_from`** `{ option = "<long>", by = "extension" }` gives an
+  option without a value on argv the extension of another option's value:
+  the text after the last `.` of its final path component, lowercased,
+  which must be one of the option's `values`. `-o out.mp4` chooses the mp4
+  graph; `-o -` has none, and the refusal names `-f`.
+
+**Who parses argv.** In a verb package the fluxor CLI owns every applet
+token before the first `--`, and the program's `cli_in` gets only the tokens
+after it, later `--` included; options reach the graph as params, never as
+argv. `--help` and `--print-graph` are taken anywhere before the first `--`;
+the verb is the first other token, and one that names no verb starts the
+default verb's parse at that token (`spectra -o x.mp4 in.mkv`). Then
+`--long=v`, `--long v`, `-s v` and `-sv` set an option, and a value-taking
+option takes the next token whatever it is (`-o -`, `--crf -1`); `-abc` is
+a bundle of boolean flags only; longs match exactly, never by prefix; every
+other token, a lone `-` included, is the next operand. An unknown option, a
+missing value, a surplus or missing operand, a repeated option, a value
+outside its type, bounds or `values`, a missing combination
+(`no implementation for --format=webm --codec=h264 (have: …)`), an option
+given for a graph that does not declare its param, and a `file` value naming
+no readable file are usage errors; a defaulted option a graph does not
+declare is ignored. The parse reads only the argv and the package: never the
+environment, a directory or a file's content, so one argv, package,
+runtime, installing project and working directory compose one graph (a
+relative `file` value becomes absolute). A package without verbs is
+unchanged: its whole argv, `--` and `--help` included, goes to `cli_in`.
+
+**Help and `--print-graph`.** `<applet> --help` lists the verbs, their
+summaries and the default; `<applet> <verb> --help` lists each option's
+type, values, default, `default_from`, bounds and description, and the
+combinations implemented. Help goes to stdout, exits 0, composes nothing,
+and wins over every usage error in the same argv. `--print-graph` prints the
+graph the argv runs — selected, rendered and expanded — on stdout and exits
+0 without composing; `${applet:data_dir}` stays as written, so `<applet>
+--print-graph … | fluxor run - -- <tail>` runs the same graph within the
+installing project unless the graph names it.
+
+**Exit codes**, for busybox dispatch, `fluxor exec` and `fluxor run` of
+any applet, verbs or none:
+
+| Code | Meaning |
+|---|---|
+| the run's | the applet ran; its status, verbatim |
+| 2 | usage: the launcher refused the argv (`<applet> <verb>: <message>` and a `--help` hint on stderr) |
+| 69 | the applet could not be composed or launched: unknown, a missing runtime, a pin mismatch, a composition or build-step error |
+
+`--param` and `--params` are refused for any applet (2): its values are its
+argv.
+
+**The package.** `workload.json` carries `verbs` and `defaultVerb`, each
+implementation's `verb`, `when` and `params` (the names its graph declares),
+and every declared param in the top-level `params`, one declaration per
+name. A CLI that predates verbs refuses a `cli` package with params, so it
+refuses a verb package rather than running its first graph. A target with
+more than one implementation carries each one's graph and resource profile
+as `graph.<i>.yaml` and `resources.<i>.json`, `<i>` its index in
+`workload.json`, and one layer each in the store, each held to its pin when
+the package is published, materialised and launched; a target with one
+implementation keeps `graph.yaml` and `resources.json`, byte for byte.
+
+A graph's build steps (`assets:` `build:`) run in the launch's composition,
+with the stack the installing project binds to their name, and write the
+assets they build under the launch's private directory, never the
+installing project's `target/assets/`: concurrent runs with different
+inputs each get their own.
 
 ## Publish, reference, run
 
@@ -260,7 +400,9 @@ with its default, else its example, and takes no values.
 `fluxor ci`'s `packaging` phase checks every package where the publish finds
 it: its whole source manifest and its place, and each process-host implementation's graph read as
 the publish reads it — includes expanded, rendered with its params' defaults and examples —
-through `fluxor build --check`. A project shipping services can list a
+through `fluxor build --check`. A verb package is checked whole: its verbs,
+every `(verb, when)` implementation's graph, and each binding of a param by
+an option. A project shipping services can list a
 service e2e script in `[ci.test] scripts` that publishes, references, syncs
 and runs the package against an isolated store and asserts the refusals;
 `fluxor ci` hands every such script the CLI under test as `$FLUXOR_BIN`.

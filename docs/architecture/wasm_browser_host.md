@@ -266,6 +266,8 @@ host_ns_stat / host_ns_list
 host_image_decode_open / host_image_decode_object /
 host_image_decode_size / host_image_decode_recv /
 host_image_decode_close
+host_image_request_open / host_image_request_push /   // the codec's
+host_image_request_decode / host_image_request_extent // exchange half
 
 // Generic GPU surfaces (§4.4). One adapter and one device serve both.
 host_gpu_raster_*                          // pipelines, buffers, passes, draw, frame
@@ -340,7 +342,7 @@ Media, transport, and diagnostics:
 |--------|-------|-------|
 | `wasm_browser_audio`    | `audio` in (`AudioSample`) | §4.1 |
 | `wasm_browser_canvas`   | `pixels` in (`VideoRaster`) | §4.2 |
-| `wasm_browser_image_codec` | `encoded` in (`OctetStream`) → `pixels` out (`VideoRaster`) | §4.3 |
+| `wasm_browser_image_codec` | `encoded` in (`OctetStream`) → `pixels` out (`VideoRaster`); `request_in` (`ExchangeRequest`) → `response_out` (`ExchangeResponse`) | §4.3 |
 | `wasm_browser_gpu`      | `commands` in (`OctetStream`); params `width`, `height` (default 800 × 600) | §4.4 |
 | `wasm_browser_compute`  | `commands` in (`GpuCommand`), `outcomes` out (`GpuOutcome`) | §4.4 |
 | `wasm_browser_websocket`| `tx` in / `rx` out (`OctetStream`) | §4.5 |
@@ -420,16 +422,38 @@ to RGBA in JS and paints with Canvas 2D `putImageData`. The module
 declares `capabilities = ["video.raster", "display.scanout",
 "presentation.clock"]`.
 
-### 4.3 `wasm_browser_image_codec` — encoded image → RGB565
+### 4.3 `wasm_browser_image_codec` — encoded image → pixels
 
-Source: `modules/platform/wasm/wasm_browser_image_codec/mod.rs`.
+Source: `modules/platform/wasm/wasm_browser_image_codec/mod.rs` (ports),
+`serve.rs` (exchange).
 
-The wasm analogue of the process host's image codec: `encoded` bytes in,
-`VideoRaster` out, with the decode delegated to the browser via
-`createImageBitmap` plus an `OffscreenCanvas`. Each image goes out as
-one region record covering the whole `width` × `height` surface in
-RGB565; the module writes the header. Params: `width`, `height`
-(required), `max_bytes` (default 16 MiB).
+The browser's decoder (`createImageBitmap` plus an `OffscreenCanvas`)
+behind two surfaces; a graph wires either or both.
+
+- **Ports.** `encoded` bytes in, `VideoRaster` out. Each image goes out
+  as one region record covering the whole `width` × `height` surface in
+  RGB565; the module writes the header. `width` and `height` must be set
+  when the ports are wired.
+- **Exchange.** A provider on `request_in` / `response_out`. A request
+  is a `CALL` with verb 0, its body one encoded image and its
+  `content-type` the image's type; the target is not read. The answer
+  is one `VideoRaster` record at the image's natural size, typed
+  `video_raster::MEDIA_TYPE`, in the format the request's `accept`
+  names (`rgba8` or `rgb565`; `rgba8` when it names none). Outcomes:
+  `REFUSED` for a type the page does not decode (PNG, JPEG, GIF, WebP,
+  BMP, AVIF are taken; a request naming no type is refused rather than
+  sniffed), for an `accept` naming no format it writes, and for an op
+  other than `CALL`; `TOO_LARGE` for a body past `max_bytes`, a
+  picture past `max_pixels` or a side past 65 535; `FAILED` for bytes
+  that do not decode; `BUSY` when eight exchanges are already in
+  hand. Bodies go to the page as they arrive, under request credit a
+  64 KiB window at a time, so no image is held in wasm memory and the
+  exchanges decode concurrently, each answered when done. The pixel cap
+  bounds what crosses the edge; the browser has already decoded a
+  picture it then refuses.
+
+Params: `width`, `height`, `max_bytes` (default 16 MiB, both halves),
+`max_pixels` (default 4096 × 4096).
 
 ### 4.4 `wasm_browser_gpu` / `wasm_browser_compute` — generic GPU surfaces
 

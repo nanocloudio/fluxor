@@ -419,13 +419,16 @@ pub fn params_raw_arena(params: &[u8]) -> bool {
 ///   module's faults to another owner's module.
 /// - 0xFB, 0xFC: ISR cycle budget and hardware IRQ.
 /// - 0xFD: device window, a register block mapped into the module's domain.
+/// - 0xEC: a provisioning reference (`fluxor_contracts::provision`). It
+///   reads a value from the node's provisioning record — a Wi-Fi password, a
+///   claim token — which no other owner may see.
 ///
 /// The heap tags 0xF8–0xFA (zero on free, fault on alloc failure, canary),
 /// 0xEF (the instance's heap cap) and 0xEE (raw arena use) are not node tags. They change how
 /// the module's own heap behaves and how large it may grow, and that heap is
 /// charged, at its cap, to its owner's state cap.
 pub const fn is_node_param_tag(tag: u8) -> bool {
-    matches!(tag, 0xF2..=0xF5 | 0xF7 | 0xFB..=0xFD)
+    matches!(tag, 0xF2..=0xF5 | 0xF7 | 0xFB..=0xFD) || tag == fluxor_contracts::provision::REF_TAG
 }
 
 /// The first node tag ([`is_node_param_tag`]) in a params TLV, found by

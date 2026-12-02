@@ -202,6 +202,12 @@ enum Commands {
         /// `--replicas`; there is no environment-variable form.
         #[arg(long, value_name = "PEM")]
         ca: Option<PathBuf>,
+        /// The provisioning record the graph's `${provision:<key>}` params
+        /// resolve from: a record or a UF2 writing one, as `fluxor
+        /// provision` writes them. A process host's graph only: the run is
+        /// a virtual board with that record.
+        #[arg(long, value_name = "FILE")]
+        provision: Option<PathBuf>,
         /// Directory holding the `.fmod` modules to use (graph, scenario or
         /// `--replicas` runs; every replica gets the same root), instead of the
         /// project's `target/fluxor/<abi>/modules`. Falls back to
@@ -227,7 +233,10 @@ enum Commands {
     },
     /// Run an installed applet: resolve <NAME> through the applet catalogue
     /// (or the project's `target/fluxor/<NAME>/` package) and exec its
-    /// cached package, passing everything after `--` to the app.
+    /// cached package, passing everything after `--` to the app — to its
+    /// verbs and options first when the package declares verbs. Exits with
+    /// the app's status, 2 for an argv the launcher refuses and 69 for an
+    /// applet that could not be composed or launched.
     Exec {
         /// Applet name.
         name: String,
@@ -270,6 +279,10 @@ enum Commands {
         /// The applet whose graph this is, for an applet package.
         #[arg(long)]
         applet: Option<String>,
+        /// Where the graph's build steps write the assets they build: the
+        /// launch's own directory.
+        #[arg(long, value_name = "DIR")]
+        assets_dir: Option<PathBuf>,
     },
     /// Register an applet: map a name to a workload package. Accepts
     /// an applet name (the project's own `packaging/applet/<name>/`,
@@ -303,6 +316,48 @@ enum Commands {
         /// at least one `.fmod`; it is never silently replaced.
         #[arg(long, value_name = "DIR")]
         module_root: Option<PathBuf>,
+    },
+    /// Write a board's provisioning record: the values an image's
+    /// `${provision:<key>}` params take on the board.
+    ///
+    /// `--values` takes a JSON document's `provision` object (key to
+    /// string); `--set k=v` and `--set-file k=path` add or override one key,
+    /// a later source overriding an earlier one and `--set`/`--set-file`
+    /// overriding every `--values`. A `--set-file` value is a secret (a
+    /// Wi-Fi password): nothing printed names more of any value than its
+    /// key.
+    ///
+    /// With `--image`, every key the image requires must be given, or the
+    /// command fails naming each missing one; the output is ONE UF2 holding
+    /// the image and the record, so a first flash is a single copy. Its
+    /// board is the silicon the UF2 is for, at that silicon's flash size;
+    /// `--target` names a board with another. With `--target` alone the
+    /// output is the record alone: a UF2 of the provisioning sector when
+    /// `-o` ends in `.uf2`, else the record's bytes (what `fluxor run
+    /// --provision` takes on a process host).
+    Provision {
+        /// The board the record is for.
+        #[arg(long)]
+        target: Option<String>,
+        /// The application UF2 (`fluxor build`) the record goes with.
+        #[arg(long, value_name = "APP.UF2")]
+        image: Option<PathBuf>,
+        /// A JSON document whose `provision` object holds values.
+        /// Repeatable, later files overriding earlier ones.
+        #[arg(long = "values", value_name = "FILE.JSON")]
+        values: Vec<PathBuf>,
+        /// One value, `KEY=VALUE`. Repeatable.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// One value read from a file, `KEY=PATH`: a secret. Repeatable.
+        #[arg(long = "set-file", value_name = "KEY=PATH")]
+        set_file: Vec<String>,
+        /// Where to write the UF2 (or the raw record).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Write it to a board attached in BOOTSEL, through picotool.
+        #[arg(long)]
+        flash: bool,
     },
     /// Render a YAML config template by substituting `__KEY__`
     /// placeholders with `--var KEY=VALUE` pairs. Writes the

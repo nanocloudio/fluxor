@@ -30,8 +30,15 @@
 //! `host_image_decode_recv(handle, buf, len)` copies decoded bytes,
 //! answering the count, 0 when drained, negative on error;
 //! `host_image_decode_close(handle)` releases the job.
+//!
+//! Beside the ports, the codec is an `exchange` provider on `request_in` /
+//! `response_out` (`serve.rs`): a request's body is an encoded image, and its
+//! answer one `VideoRaster` record at the image's natural size. A graph wires
+//! either half or both; `width` and `height` are the ports' alone.
 
 #![no_std]
+
+mod serve;
 
 use core::ffi::c_void;
 
@@ -62,6 +69,9 @@ const ARENA_BASE: usize = 256;
 /// `max_bytes` when the graph sets none.
 const MAX_BYTES_DEFAULT: u32 = 16 * 1024 * 1024;
 
+/// `max_pixels` when the graph sets none: a 4096 × 4096 picture.
+const MAX_PIXELS_DEFAULT: u32 = 16 * 1024 * 1024;
+
 const PHASE_COLLECTING: u8 = 0;
 const PHASE_DECODING: u8 = 1;
 const PHASE_OUTPUTTING: u8 = 2;
@@ -86,10 +96,13 @@ struct State {
     rx: [u8; RX_CHUNK_BYTES],
     pending_pos: u32,
     pending_len: u32,
+    /// The largest picture `request_in` answers, in pixels.
+    max_pixels: u32,
+    serve: serve::Serve,
 }
 
 mod params_def {
-    use super::{p_u16, p_u32, State, MAX_BYTES_DEFAULT};
+    use super::{p_u16, p_u32, State, MAX_BYTES_DEFAULT, MAX_PIXELS_DEFAULT};
 
     fluxor_rt::define_params! {
         State;
@@ -102,6 +115,9 @@ mod params_def {
 
         3, max_bytes, u32, MAX_BYTES_DEFAULT, range 1024..=67108864
             => |s, d, len| { s.max_bytes = p_u32(d, len, 0, MAX_BYTES_DEFAULT); };
+
+        4, max_pixels, u32, MAX_PIXELS_DEFAULT, range 1..=268435456
+            => |s, d, len| { s.max_pixels = p_u32(d, len, 0, MAX_PIXELS_DEFAULT); };
     }
 }
 
@@ -152,11 +168,24 @@ pub unsafe extern "C" fn module_new(
         } else {
             params_def::set_defaults(s);
         }
-        // The surface the decode is scaled to: an instance must name it.
+        let sys = &*s.syscalls;
+        s.serve.init(
+            dev_channel_port(sys, 0, 1),
+            dev_channel_port(sys, 1, 1),
+            s.max_bytes,
+            s.max_pixels,
+        );
+        if in_chan < 0 && out_chan < 0 {
+            // The exchange half alone: no surface and no ingest block.
+            s.phase = PHASE_DONE;
+            return 0;
+        }
+        // The surface the ports' decode is scaled to: an instance wiring
+        // them must name it.
         if s.width == 0 || s.height == 0 {
             return abi::answer::INVALID;
         }
-        s.encoded = ((*s.syscalls).heap_alloc)(s.max_bytes);
+        s.encoded = (sys.heap_alloc)(s.max_bytes);
         if s.encoded.is_null() {
             return abi::answer::NO_MEMORY;
         }
@@ -294,6 +323,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             PHASE_OUTPUTTING => outputting(s, sys),
             _ => {}
         }
+        s.serve.step(sys);
     }
     StepReturn::Continue
 }

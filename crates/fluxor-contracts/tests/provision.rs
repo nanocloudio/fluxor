@@ -1,0 +1,488 @@
+//! The provisioning record and the references a module's params carry.
+
+use fluxor_contracts::graph::env_bind::{KIND_STR, KIND_STR_CHUNKED, KIND_U16, KIND_U8};
+use fluxor_contracts::params_tlv::{self, TLV_END, TLV_MAGIC, TLV_VERSION};
+use fluxor_contracts::provision::{
+    encode, encode_into, has_refs, pem_certs_to_der, placeholder_key, resolve, resolved_bound,
+    valid_key, Record, RecordError, Ref, Unresolved, CRC_LEN, HEAD_LEN, KIND_PEM_CERTS, MAX_KEY,
+    MAX_RECORD, REF_TAG,
+};
+
+fn record(entries: &[(&str, &str)]) -> Vec<u8> {
+    let e: Vec<(&[u8], &[u8])> = entries
+        .iter()
+        .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+        .collect();
+    encode(&e).expect("encodes")
+}
+
+#[test]
+fn a_record_round_trips() {
+    let bytes = record(&[("wifi.ssid", "Workshop"), ("mqtt.server_name", "mqtt.t1")]);
+    assert_eq!(&bytes[..4], b"FXPV");
+    assert_eq!(bytes[4], 1);
+    let r = Record::decode(&bytes).expect("decodes");
+    assert_eq!(r.len(), 2);
+    assert_eq!(r.get(b"wifi.ssid"), Some(&b"Workshop"[..]));
+    assert_eq!(r.get(b"mqtt.server_name"), Some(&b"mqtt.t1"[..]));
+    assert_eq!(r.get(b"absent"), None);
+    let keys: Vec<&[u8]> = r.entries().map(|(k, _)| k).collect();
+    assert_eq!(keys, vec![&b"wifi.ssid"[..], &b"mqtt.server_name"[..]]);
+}
+
+#[test]
+fn an_empty_record_round_trips() {
+    let bytes = record(&[]);
+    assert_eq!(bytes.len(), HEAD_LEN + CRC_LEN);
+    let r = Record::decode(&bytes).expect("decodes");
+    assert!(r.is_empty());
+}
+
+#[test]
+fn a_record_reads_from_an_erased_sector() {
+    let mut sector = vec![0xFFu8; 4096];
+    let bytes = record(&[("device.name", "sensor-1")]);
+    sector[..bytes.len()].copy_from_slice(&bytes);
+    let r = Record::decode(&sector).expect("decodes ahead of the erased tail");
+    assert_eq!(r.get(b"device.name"), Some(&b"sensor-1"[..]));
+    assert!(
+        Record::decode(&[0xFF; 4096]).is_none(),
+        "an erased sector holds none"
+    );
+}
+
+#[test]
+fn a_bad_crc_is_no_record() {
+    let mut bytes = record(&[("wifi.psk", "secret")]);
+    let n = bytes.len();
+    bytes[HEAD_LEN + 3] ^= 0x01; // a body byte
+    assert!(Record::decode(&bytes).is_none());
+    bytes[HEAD_LEN + 3] ^= 0x01;
+    bytes[n - 1] ^= 0x80; // the CRC itself
+    assert!(Record::decode(&bytes).is_none());
+}
+
+#[test]
+fn a_truncated_record_is_no_record() {
+    let bytes = record(&[("wifi.ssid", "Workshop")]);
+    for cut in 0..bytes.len() {
+        assert!(Record::decode(&bytes[..cut]).is_none(), "cut at {cut}");
+    }
+}
+
+#[test]
+fn a_record_whose_count_disagrees_is_no_record() {
+    let mut bytes = record(&[("a", "1"), ("b", "2")]);
+    bytes[6] = 1; // count 1, body of two
+    let n = bytes.len() - CRC_LEN;
+    let crc = fluxor_contracts::checksum::crc32(&bytes[..n]);
+    bytes[n..].copy_from_slice(&crc.to_le_bytes());
+    assert!(Record::decode(&bytes).is_none());
+}
+
+#[test]
+fn keys_are_lowercase_names_of_at_most_48() {
+    assert!(valid_key(b"mqtt.ca"));
+    assert!(valid_key(b"a-b_c.0"));
+    assert!(valid_key(&[b'k'; MAX_KEY]));
+    assert!(!valid_key(&[b'k'; MAX_KEY + 1]));
+    assert!(!valid_key(b""));
+    assert!(!valid_key(b"Wifi.ssid"));
+    assert!(!valid_key(b"wifi ssid"));
+    assert!(!valid_key(b"wifi/ssid"));
+}
+
+#[test]
+fn the_encoder_refuses_what_the_decoder_would() {
+    let long = "k".repeat(MAX_KEY + 1);
+    assert_eq!(encode(&[(long.as_bytes(), b"v")]), Err(RecordError::BadKey));
+    assert_eq!(
+        encode(&[(&b"a"[..], &b"1"[..]), (&b"a"[..], &b"2"[..])]),
+        Err(RecordError::BadKey),
+        "a key named twice"
+    );
+    assert_eq!(
+        encode(&[(&b"a"[..], &[0xFF, 0xFE][..])]),
+        Err(RecordError::BadValue),
+        "a value that is not UTF-8"
+    );
+    let big = "x".repeat(MAX_RECORD);
+    assert_eq!(
+        encode(&[(&b"a"[..], big.as_bytes())]),
+        Err(RecordError::TooBig),
+        "past the sector"
+    );
+    let fits = "x".repeat(MAX_RECORD - HEAD_LEN - CRC_LEN - 1 - 1 - 2);
+    let bytes = encode(&[(&b"a"[..], fits.as_bytes())]).expect("exactly a sector");
+    assert_eq!(bytes.len(), MAX_RECORD);
+    assert!(Record::decode(&bytes).is_some());
+    let mut small = [0u8; 16];
+    assert_eq!(
+        encode_into(&[(&b"a"[..], &b"0123456789"[..])], &mut small),
+        Err(RecordError::TooBig)
+    );
+}
+
+#[test]
+fn a_placeholder_names_its_key() {
+    assert_eq!(placeholder_key("${provision:mqtt.ca}"), Some("mqtt.ca"));
+    assert_eq!(placeholder_key("${file:mqtt.ca}"), None);
+    assert_eq!(placeholder_key("x${provision:mqtt.ca}"), None);
+    assert_eq!(placeholder_key("${provision:mqtt.ca"), None);
+}
+
+// ── References ──────────────────────────────────────────────────────────
+
+fn reference(target: u8, kind: u8, min: u32, max: u32, key: &str, label: &str) -> Vec<u8> {
+    Ref {
+        target,
+        kind,
+        min,
+        max,
+        key: key.as_bytes(),
+        label: label.as_bytes(),
+    }
+    .encode()
+    .expect("a reference")
+}
+
+/// A v1 params blob: `basic` entries, the terminator, then `extended` bytes.
+fn params(basic: &[(u8, Vec<u8>)], extended: &[u8]) -> Vec<u8> {
+    let mut p = vec![TLV_MAGIC, TLV_VERSION, 0, 0];
+    for (tag, v) in basic {
+        p.push(*tag);
+        p.push(v.len() as u8);
+        p.extend_from_slice(v);
+    }
+    p.extend_from_slice(&[TLV_END, 0]);
+    let n = (p.len() - 4) as u16;
+    p[2..4].copy_from_slice(&n.to_le_bytes());
+    p.extend_from_slice(extended);
+    p
+}
+
+fn basic(blob: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    params_tlv::entries(blob)
+        .map(|(t, v)| (t, v.to_vec()))
+        .collect()
+}
+
+fn resolved<'p>(p: &'p [u8], rec: Option<&Record<'_>>) -> Result<Vec<u8>, Unresolved<'p>> {
+    let mut out = vec![0u8; resolved_bound(p, rec)];
+    let n = resolve(p, rec, &mut out)?;
+    out.truncate(n);
+    Ok(out)
+}
+
+#[test]
+fn a_reference_round_trips_and_cuts_its_label() {
+    let v = reference(
+        5,
+        KIND_STR,
+        0,
+        63,
+        "mqtt.server_name",
+        "tls_mqtt.verify_hostname",
+    );
+    let r = Ref::decode(&v).expect("decodes");
+    assert_eq!(r.target, 5);
+    assert_eq!(r.key, b"mqtt.server_name");
+    assert_eq!(r.label, b"tls_mqtt.verify_hostname");
+    let long = "m".repeat(400);
+    let v = reference(5, KIND_STR, 0, 63, "k", &long);
+    assert_eq!(v.len(), 255, "one basic entry");
+    assert!(Ref::decode(&v).is_some());
+    let mut bad = reference(5, 99, 0, 1, "k", "m.p");
+    assert!(Ref::decode(&bad).is_none(), "an unknown kind");
+    bad = reference(5, KIND_STR, 0, 1, "k", "m.p");
+    bad[0] = REF_TAG;
+    assert!(Ref::decode(&bad).is_none(), "a reserved target");
+}
+
+#[test]
+fn references_resolve_to_their_params_entries() {
+    let rec = record(&[("wifi.ssid", "Workshop"), ("port", "8883"), ("mode", "0x2")]);
+    let rec = Record::decode(&rec).unwrap();
+    let p = params(
+        &[
+            (1, vec![7]),
+            (
+                REF_TAG,
+                reference(2, KIND_STR, 0, 32, "wifi.ssid", "wifi.ssid"),
+            ),
+            (
+                REF_TAG,
+                reference(3, KIND_U16, 1, 65535, "port", "mqtt.port"),
+            ),
+            (REF_TAG, reference(4, KIND_U8, 0, 3, "mode", "tls.mode")),
+        ],
+        &[10, 0, 0, 2, 0xAA, 0xBB],
+    );
+    assert!(has_refs(&p));
+    let out = resolved(&p, Some(&rec)).expect("resolves");
+    assert_eq!(
+        basic(&out),
+        vec![
+            (1, vec![7]),
+            (2, b"Workshop".to_vec()),
+            (3, 8883u16.to_le_bytes().to_vec()),
+            (4, vec![2]),
+        ]
+    );
+    assert!(!has_refs(&out));
+    // The terminator and the extended section after it are kept whole, and
+    // the header's advisory length runs through the terminator.
+    assert_eq!(&out[out.len() - 6..], &[10, 0, 0, 2, 0xAA, 0xBB]);
+    let term = params_tlv::terminator_at(&out, out.len()).unwrap();
+    assert_eq!(
+        usize::from(u16::from_le_bytes([out[2], out[3]])),
+        term + 2 - 4
+    );
+}
+
+#[test]
+fn a_long_value_is_chunked_for_a_chunked_param_and_refused_for_a_plain_one() {
+    let long = "t".repeat(600);
+    let rec = record(&[("enroll.token", &long)]);
+    let rec = Record::decode(&rec).unwrap();
+    let chunked = params(
+        &[(
+            REF_TAG,
+            reference(9, KIND_STR_CHUNKED, 0, 4096, "enroll.token", "dev.token"),
+        )],
+        &[],
+    );
+    let out = resolved(&chunked, Some(&rec)).expect("resolves");
+    let parts = basic(&out);
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|(t, _)| *t == 9));
+    let joined: Vec<u8> = parts.into_iter().flat_map(|(_, v)| v).collect();
+    assert_eq!(joined, long.as_bytes());
+
+    let plain = params(
+        &[(
+            REF_TAG,
+            reference(9, KIND_STR, 0, 4096, "enroll.token", "dev.token"),
+        )],
+        &[],
+    );
+    assert_eq!(
+        resolved(&plain, Some(&rec)),
+        Err(Unresolved::Malformed {
+            key: b"enroll.token",
+            label: b"dev.token"
+        })
+    );
+}
+
+#[test]
+fn a_missing_key_or_record_names_the_key_and_the_param() {
+    let p = params(
+        &[(
+            REF_TAG,
+            reference(2, KIND_STR, 0, 32, "wifi.psk", "wifi.password"),
+        )],
+        &[],
+    );
+    let want = Err(Unresolved::Missing {
+        key: &b"wifi.psk"[..],
+        label: &b"wifi.password"[..],
+    });
+    assert_eq!(resolved(&p, None), want);
+    let rec = record(&[("wifi.ssid", "x")]);
+    assert_eq!(resolved(&p, Record::decode(&rec).as_ref()), want);
+}
+
+#[test]
+fn a_value_outside_its_param_is_malformed() {
+    let rec = record(&[("n", "300"), ("s", "toolong"), ("x", "nope")]);
+    let rec = Record::decode(&rec).unwrap();
+    for (kind, max, key) in [
+        (KIND_U8, 255, "n"),  // past a u8
+        (KIND_U16, 200, "n"), // past its bound
+        (KIND_STR, 3, "s"),   // longer than its bound
+        (KIND_U16, 9, "x"),   // not a number
+    ] {
+        let p = params(&[(REF_TAG, reference(2, kind, 0, max, key, "m.p"))], &[]);
+        assert!(
+            matches!(resolved(&p, Some(&rec)), Err(Unresolved::Malformed { .. })),
+            "kind {kind} max {max} key {key}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_string_writes_no_entry() {
+    let rec = record(&[("wifi.psk", "")]);
+    let rec = Record::decode(&rec).unwrap();
+    let p = params(
+        &[(
+            REF_TAG,
+            reference(2, KIND_STR, 0, 63, "wifi.psk", "wifi.password"),
+        )],
+        &[],
+    );
+    let out = resolved(&p, Some(&rec)).expect("resolves");
+    assert!(basic(&out).is_empty());
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                s.push(A[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+fn pem(der: &[u8]) -> String {
+    let body = b64(der);
+    let lines: Vec<&str> = body
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        lines.join("\n")
+    )
+}
+
+#[test]
+fn pem_certificates_decode_to_concatenated_der() {
+    let a: Vec<u8> = (0..=255u8).cycle().take(700).collect();
+    let b = vec![0x30, 0x03, 1, 2, 3];
+    let text = format!("subject=CN x\n{}{}", pem(&a), pem(&b));
+    let mut out = vec![0u8; 1024];
+    let n = pem_certs_to_der(text.as_bytes(), &mut out).expect("decodes");
+    assert_eq!(&out[..n], [a.clone(), b].concat().as_slice());
+    assert_eq!(pem_certs_to_der(b"no certificate", &mut out), None);
+    assert_eq!(
+        pem_certs_to_der(b"-----BEGIN CERTIFICATE-----\nAAAA\n", &mut out),
+        None,
+        "an unclosed block"
+    );
+    assert_eq!(
+        pem_certs_to_der(
+            b"-----BEGIN CERTIFICATE-----\nA!AA\n-----END CERTIFICATE-----",
+            &mut out
+        ),
+        None,
+        "not base64"
+    );
+}
+
+#[test]
+fn an_800_byte_pem_ca_resolves_to_an_extended_entry_after_the_terminator() {
+    // A P-256 CA certificate is some 550 bytes of DER, 800 of PEM.
+    let der: Vec<u8> = std::iter::once(0x30)
+        .chain((0..560u32).map(|i| i as u8))
+        .collect();
+    let ca = pem(&der);
+    assert!(ca.len() >= 750, "{} bytes of PEM", ca.len());
+    let rec = record(&[("mqtt.ca", &ca), ("mqtt.server_name", "mqtt.t1")]);
+    let rec = Record::decode(&rec).unwrap();
+    let p = params(
+        &[
+            (1, vec![0]),
+            (
+                REF_TAG,
+                reference(12, KIND_PEM_CERTS, 1, 16 * 1024, "mqtt.ca", "tls.trust"),
+            ),
+            (
+                REF_TAG,
+                reference(
+                    24,
+                    KIND_STR,
+                    0,
+                    64,
+                    "mqtt.server_name",
+                    "tls.verify_hostname",
+                ),
+            ),
+        ],
+        &[17, 0, 0, 1, 1],
+    );
+    let out = resolved(&p, Some(&rec)).expect("resolves");
+    assert_eq!(basic(&out), vec![(1, vec![0]), (24, b"mqtt.t1".to_vec())]);
+    let term = params_tlv::terminator_at(&out, out.len()).unwrap();
+    let ext = &out[term + 2..];
+    // What the params carried after the terminator, then the anchors.
+    assert_eq!(&ext[..5], &[17, 0, 0, 1, 1]);
+    assert_eq!(ext[5], 12);
+    assert_eq!(ext[6], 0);
+    assert_eq!(usize::from(u16::from_be_bytes([ext[7], ext[8]])), der.len());
+    assert_eq!(&ext[9..], der.as_slice());
+    assert!(out.len() <= resolved_bound(&p, Some(&rec)));
+}
+
+#[test]
+fn one_record_serves_params_in_any_module_order() {
+    // Two graphs place the same modules at different indexes; the record
+    // names keys, so each module's params resolve the same wherever it sits.
+    let rec = record(&[("wifi.ssid", "Workshop"), ("mqtt.server_name", "mqtt.t1")]);
+    let rec = Record::decode(&rec).unwrap();
+    let wifi = params(
+        &[(
+            REF_TAG,
+            reference(1, KIND_STR, 0, 32, "wifi.ssid", "wifi.ssid"),
+        )],
+        &[],
+    );
+    let tls = params(
+        &[(
+            REF_TAG,
+            reference(
+                24,
+                KIND_STR,
+                0,
+                64,
+                "mqtt.server_name",
+                "tls.verify_hostname",
+            ),
+        )],
+        &[],
+    );
+    let graph_a = [&wifi, &tls];
+    let graph_b = [&tls, &wifi];
+    let a: Vec<Vec<u8>> = graph_a
+        .iter()
+        .map(|p| resolved(p, Some(&rec)).unwrap())
+        .collect();
+    let b: Vec<Vec<u8>> = graph_b
+        .iter()
+        .map(|p| resolved(p, Some(&rec)).unwrap())
+        .collect();
+    assert_eq!(a[0], b[1]);
+    assert_eq!(a[1], b[0]);
+    assert_eq!(basic(&a[0]), vec![(1, b"Workshop".to_vec())]);
+}
+
+#[test]
+fn params_without_references_are_copied() {
+    let p = params(&[(1, vec![2])], &[3]);
+    assert!(!has_refs(&p));
+    assert_eq!(resolved(&p, None).unwrap(), p);
+}
+
+#[test]
+fn a_reference_that_breaks_its_layout_is_refused() {
+    let p = params(&[(REF_TAG, vec![1, 2, 3])], &[]);
+    assert_eq!(resolved(&p, None), Err(Unresolved::BadReference));
+    let mut out = [0u8; 4];
+    let ok = params(&[(REF_TAG, reference(1, KIND_STR, 0, 8, "k", "m.p"))], &[]);
+    let rec = record(&[("k", "v")]);
+    assert_eq!(
+        resolve(&ok, Record::decode(&rec).as_ref(), &mut out),
+        Err(Unresolved::TooBig)
+    );
+}

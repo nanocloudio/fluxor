@@ -136,6 +136,8 @@ pub fn parse<'a>(
     let format = match trim(format) {
         b"" | b"a8" => gp::FORMAT_A8,
         b"a1" => gp::FORMAT_A1,
+        b"picture" => gp::FORMAT_PICTURE,
+        b"rgba8" => gp::FORMAT_RGBA8,
         other => return Err(refuse(E_FORMAT, other)),
     };
     let sizes = if trim(sizes).is_empty() {

@@ -1,56 +1,74 @@
 version = "1.0.0"
 hardware_targets = ["wasm"]
 
-# Browser image decoder. Reads an entire encoded image (JPEG, PNG,
-# WebP, BMP, GIF — whatever the browser's createImageBitmap can
-# decode) from `encoded`, hands it to the host shim's
-# `host_image_decode_*` imports, and emits it on `pixels` as one
-# `VideoRaster` record: a region header
-# (`abi::contracts::video_raster`) covering the configured
-# width x height surface, then its RGB565 little-endian pixels.
+# Browser image decoder, in two halves a graph wires either or both of.
 #
-# Browser-side decode delegates to `createImageBitmap` + an
-# `OffscreenCanvas` for the resize/RGB565 conversion; the module
-# never parses the encoded bytes. This is the browser's
-# decoder standing in for a PIC image codec module — the same surface
-# contract on another host.
+# Ports: reads an entire encoded image (JPEG, PNG, WebP, BMP, GIF — whatever
+# the browser's createImageBitmap can decode) from `encoded`, hands it to the
+# host shim's `host_image_decode_*` imports, and emits it on `pixels` as one
+# `VideoRaster` record: a region header (`abi::contracts::video_raster`)
+# covering the configured width x height surface, then its RGB565
+# little-endian pixels. The `pixels` port matches `wasm_browser_canvas`'s
+# input, so source → codec → canvas is a two-edge graph.
 #
-# The `pixels` port matches `wasm_browser_canvas`'s input, so
-# wiring source → codec → canvas is a trivial 2-edge graph.
+# Exchange: a provider of the exchange contract on `request_in` /
+# `response_out`. A request is a CALL with verb 0 whose body is one encoded
+# image and whose `content-type` is its type; the answer is one `VideoRaster`
+# record at the image's natural size (`video_raster::MEDIA_TYPE`), in the
+# format `accept` names (`rgba8` or `rgb565`; `rgba8` without one). Types the
+# page does not decode are REFUSED before their body moves; a body past
+# `max_bytes` or a picture past `max_pixels` is TOO_LARGE; bytes that do not
+# decode are FAILED. Up to eight exchanges are collected and decoded at once,
+# each answered when done.
+#
+# The page's decoder (`createImageBitmap` + `OffscreenCanvas`) stands in for
+# a PIC image codec module — the same surface contracts on another host. The
+# module never parses the encoded bytes.
 
 [[ports]]
 name = "encoded"
 direction = "input"
 content_type = "OctetStream"
-required = true
 
 [[ports]]
 name = "pixels"
 direction = "output"
 content_type = "VideoRaster"
-required = true
 # What the codec sends: RGB565, each image the whole surface in one region.
 [ports.facts]
 formats = ["rgb565"]
 regions = ["bands"]
+
+# `max_record` is one exchange record (`RECORD_MAX`). The requests speak no
+# binding: verb 0.
+[[ports]]
+name = "request_in"
+index = 1
+direction = "input"
+content_type = "ExchangeRequest"
+buffer_size = 16384
+max_record = 8192
+
+[[ports]]
+name = "response_out"
+index = 1
+direction = "output"
+content_type = "ExchangeResponse"
+buffer_size = 16384
+max_record = 8192
 
 # Module-scope observability — exempt.
 [observability]
 exempt = "browser-API shim (wasm) — observed via browser devtools; carries input events / media samples / canvas rasters / WS frames, not a measurable on-device byte stream"
 
 [capacities]
-# One heap block of `max_bytes` (param 3, default 16 MiB) for the encoded
-# image, on the module's own heap; `base` is its `module_facts!` arena.
-# Params: `width`, `height` (the surface the decode is scaled to; an
-# instance must set both), `max_bytes` (the encoded ingest cap, 1 KiB to
-# 64 MiB; the default holds the test harness's 6.2 MB top-down BMP).
+# One heap block of `max_bytes` (param 3, default 16 MiB) for the ports'
+# encoded image, on the module's own heap; `base` is its `module_facts!`
+# arena. The exchange half holds no image: its bodies go to the page as they
+# arrive.
+# Params: `width`, `height` (the surface the ports' decode is scaled to; an
+# instance wiring the ports must set both), `max_bytes` (the encoded ingest
+# cap, 1 KiB to 64 MiB, for either half; the default holds the test
+# harness's 6.2 MB top-down BMP), `max_pixels` (the largest picture an
+# exchange answers, default 4096 × 4096).
 heap_per_param = { base = 256, params = [{ tag = 3, default = 16777216, bytes_each = 1 }] }
-
-# The params a graph must give: the composer refuses an instance without one.
-[[params]]
-name = "width"
-required = true
-
-[[params]]
-name = "height"
-required = true

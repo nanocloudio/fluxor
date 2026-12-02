@@ -249,11 +249,8 @@ fn rp_release_module_handles(module_idx: crate::kernel::exec::scheduler::ModuleI
 
 fn rp_runtime_params(module_id: u16, compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
     // The flash store addresses a module by a one-byte id; a module past it
-    // has no stored override.
-    match u8::try_from(module_id) {
-        Ok(id) => crate::platform::rp::flash::store::runtime_params(id, compiled),
-        Err(_) => crate::kernel::sys::hal::RuntimeParams::Compiled,
-    }
+    // has no stored override, though its provisioned params still resolve.
+    crate::platform::rp::flash::store::runtime_params(u8::try_from(module_id).ok(), compiled)
 }
 
 /// The platform's sealing key: the RP2350's OTP seal key, or none.

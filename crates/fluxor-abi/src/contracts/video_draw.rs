@@ -52,8 +52,8 @@
 //   0x13 RES_REF   len 40  [id u16][kind u8][format u8][selector u32]
 //                          [digest 32]
 //
-//   kind 1 GLYPH_STRIKE  format: a `glyph_pack` FORMAT_* byte. No kind
-//          header (RES_DEF len 40). Data: one strike, byte for byte as
+//   kind 1 GLYPH_STRIKE  format: a `glyph_pack` FORMAT_* byte other than
+//          GLYPH_PICTURE, which has no strikes. No kind header (RES_DEF len 40). Data: one strike, byte for byte as
 //          `glyph_pack` lays a strike out; it must parse as a
 //          `glyph_pack::Strike` covering exactly `total_len` bytes.
 //   kind 2 PIXMAP        format: PIXMAP_RGBA8 | PIXMAP_RGB565. Kind header
@@ -61,22 +61,27 @@
 //          bottom, tightly packed; `total_len` is width × height × bytes
 //          per pixel.
 //   kind 3 GLYPH_PACK    RES_REF only: a whole glyph pack the consumer
-//          holds; `selector` is the ppem of the strike used.
+//          holds; `selector` is the ppem of the strike used, or for a pack
+//          of format GLYPH_PICTURE any ppem, which its glyphs are drawn at
+//          (see COLOUR GLYPHS).
 //   kind 4 PATH          format: PATH_FX. No kind header (RES_DEF len 40):
 //          the path's header is the first bytes of its data (see PATHS),
 //          so a defined and a referenced path read the same way.
 //   kind 5 PATH_PACK     RES_REF only: a path pack the consumer holds;
 //          `selector` is the 1-based index of the path used (see PATHS).
+//   kind 6 PICTURE_PACK  RES_REF only, format PICTURE_PPK1, `selector` 0: a
+//          whole `picture_pack` the consumer holds (see PICTURES).
 //
 // A defined resource is filled by RES_DATA chunks at explicit offsets and
 // becomes usable only when all `total_len` bytes have arrived and their
 // SHA-256 equals `digest`. RES_REF names bytes the consumer already holds
 // in place, found by `digest`; one it cannot resolve is a fault. A RES_REF
-// names a GLYPH_STRIKE or a PATH (`selector` 0), a GLYPH_PACK or a
-// PATH_PACK; a pixmap has no place for its extent in the record and is
-// always defined. A path, defined or referenced, becomes usable only when
-// it is also a valid path within the consumer's `path_commands` and
-// `path_edges` (see PATHS). `id` is below
+// names a GLYPH_STRIKE, a PATH or a PICTURE_PACK (`selector` 0), a
+// GLYPH_PACK or a PATH_PACK; a pixmap has no place for its extent in the
+// record and is always defined. A path, defined or referenced, becomes
+// usable only when it is also a valid path within the consumer's
+// `path_commands` and `path_edges` (see PATHS); a picture pack only when
+// every path and layer in it is (see PICTURES). `id` is below
 // the stream's `max_resources`; the sum of live `total_len` of defined
 // resources stays within `resource_bytes` (a referenced resource costs
 // nothing against it); redefining a live id is a fault. RES_DROP takes
@@ -124,9 +129,10 @@
 // current colour; SAVE pushes the whole state and RESTORE pops it. Every
 // fx sum is computed in i64 and is a fault if it leaves i32.
 //
-// CURRENT COLOUR. Flag 0x01 on FILL_RECT, FILL_RRECT, GLYPHS, FILL_PATH or
-// STROKE_PATH paints in the current colour instead of the record's own
-// colour field; on BORDER it replaces all four side colours. The colour
+// CURRENT COLOUR. Flag 0x01 on FILL_RECT, FILL_RRECT, GLYPHS, FILL_PATH,
+// STROKE_PATH or PICTURE paints in the current colour instead of the
+// record's own colour field (on PICTURE, in the layers that take the
+// record's colour); on BORDER it replaces all four side colours. The colour
 // bytes it replaces are zero. The flag on any other kind is a fault. A
 // retained frame changes the colour of every flagged record with one
 // record, and an icon resource takes the colour of where it is drawn.
@@ -141,6 +147,7 @@
 //                            then n × [glyph u16][dx i16][dy i16]
 //   0x45 SURFACE     len 28  [input u8][filter u8][0 u16][src prect]
 //                            [dst rect]
+//   0x46 PICTURE     len 28  [res u16][0 u16][entry u32][dst rect][colour]
 //   0x50 FILL_PATH   len 32  [path u16][rule u8][0 u8][colour][transform]
 //   0x51 STROKE_PATH len 40  [path u16][join u8][cap u8][colour][transform]
 //                            [width fx][miter_limit u16][0 u16]
@@ -157,9 +164,15 @@
 // (the first entry's `dx` is normally 0), and `dy` offsets that glyph alone
 // from the baseline; `res` is a GLYPH_STRIKE or a GLYPH_PACK reference; a
 // run too long for one record is split, each record with its own origin.
+// A glyph of an a1 or a8 strike is a coverage bitmap painted in the run's
+// colour; of an rgba8 strike, a colour bitmap composited source-over at its
+// entry's `left` and `top` from the origin rounded to a whole pixel, as
+// PIXMAP nearest at one texel a pixel would, and the run's colour is not
+// read. A picture pack's glyphs are drawn as COLOUR GLYPHS says.
 // SURFACE places the latest committed frame of the consumer's raster input
 // `input`, `src` of it scaled into `dst`; a surface that has committed no
-// frame paints nothing.
+// frame paints nothing. PICTURE draws entry `entry` of the picture pack
+// `res` into `dst` (see PICTURES).
 //
 // Every drawing operation is translated, then clipped, then composited.
 //
@@ -267,6 +280,44 @@
 // 16) + 2 fx in y (|a| + |c| in x), with r = width × max(miter_limit when
 // the join is a miter, 1.5 as 384) >> 9 and r' = r + (r >> 10) + 4.
 //
+// PICTURES. A picture pack (`picture_pack`, RES_REF kind PICTURE_PACK) holds
+// pictures: each a view box and an ordered list of layers, each a path of
+// the pack and a paint, filled by a rule or stroked. PICTURE draws entry
+// `entry`, which is below the pack's entries, with its view box `vb` mapped
+// onto `dst`. The transform is computed in integers, in i64, dividing
+// toward zero and shifting arithmetically:
+//
+//   a  = (dst.w << 16) / vb.w     d  = (dst.h << 16) / vb.h     b = c = 0
+//   tx = dst.x − ((a × vb.x) >> 16)     ty = dst.y − ((d × vb.y) >> 16)
+//
+// and is held to MATRIX_MAX and PLACE_MAX as a path's is (so a view box
+// more than 32 times smaller than its `dst` is a fault). The layers draw
+// in order, each exactly as the FILL_PATH (mode 0 or 1, the rule) or
+// STROKE_PATH (mode 2, with the layer's join, cap, width and miter limit)
+// of that path with this transform would, clipped to `dst` within the
+// current clip as CLIP_RECT clips: the record draws as SAVE, CLIP_RECT
+// `dst`, the layers, RESTORE. A layer of paint 0 takes its own colour; one
+// of paint 1 takes the record's `colour`, or the current colour under the
+// flag. A `dst` with `w` or `h` 0 draws nothing. A consumer that draws
+// pictures draws fills; a pack whose flags say a layer strokes needs
+// `stroke_path` as well, and is refused at its RES_REF without it.
+//
+// COLOUR GLYPHS. A glyph pack of format GLYPH_PICTURE holds a picture pack
+// (`glyph_pack` `pict`, its paths in font units of 64 fx, y down, the origin
+// at the pen) and the entry each glyph draws (`cglf`). A run's glyph is its
+// position in `cglf`. Referenced with `selector` p (any ppem), each glyph
+// draws its entry as the layers of a PICTURE would, with the transform
+//
+//   a = d = (p << 16) / units_per_em (truncated)    b = c = 0
+//   (tx, ty) = the glyph's origin, exactly (not rounded to a pixel)
+//
+// and no clip of its own. A layer of paint 1 takes the run's `colour`, or
+// the current colour under the flag. The pack is usable only when its
+// picture pack is valid within the consumer's path limits, with flags the
+// consumer draws (as for PICTURE_PACK), and `a` is within MATRIX_MAX; each
+// glyph's origin plus the translation is within PLACE_MAX. A consumer takes
+// the format only with `picture` and `fill_path` among its operations.
+//
 // FAULTS. On any fault the consumer discards the current frame, keeps its
 // last committed output, counts the fault, and skips records by their
 // `len` until the next STREAM (`resync`). Faults are never repaired.
@@ -278,6 +329,7 @@
 // split. A consumer keeps a carry buffer, appends what it reads, and calls
 // `parse` until it answers `NeedMore`.
 
+use super::picture_pack;
 use crate::wire::le;
 
 /// Bytes of every record's header.
@@ -308,6 +360,7 @@ pub const KIND_BORDER: u8 = 0x42;
 pub const KIND_PIXMAP: u8 = 0x43;
 pub const KIND_GLYPHS: u8 = 0x44;
 pub const KIND_SURFACE: u8 = 0x45;
+pub const KIND_PICTURE: u8 = 0x46;
 pub const KIND_FILL_PATH: u8 = 0x50;
 pub const KIND_STROKE_PATH: u8 = 0x51;
 
@@ -324,6 +377,7 @@ pub const fn takes_current_color(kind: u8) -> bool {
             | KIND_GLYPHS
             | KIND_FILL_PATH
             | KIND_STROKE_PATH
+            | KIND_PICTURE
     )
 }
 
@@ -352,6 +406,7 @@ pub const CURRENT_COLOR_LEN: usize = 4;
 pub const TRANSFORM_LEN: usize = 24;
 pub const FILL_PATH_LEN: usize = 32;
 pub const STROKE_PATH_LEN: usize = 40;
+pub const PICTURE_LEN: usize = 28;
 
 /// 1.0 in a transform's 16.16 matrix entries.
 pub const MATRIX_ONE: i32 = 1 << 16;
@@ -487,6 +542,12 @@ pub mod off {
     pub const STROKE_WIDTH: usize = 32;
     pub const STROKE_MITER: usize = 36;
     pub const STROKE_RESERVED: usize = 38;
+
+    pub const PICTURE_RES: usize = 0;
+    pub const PICTURE_RESERVED: usize = 2;
+    pub const PICTURE_ENTRY: usize = 4;
+    pub const PICTURE_DST: usize = 8;
+    pub const PICTURE_COLOUR: usize = 24;
 }
 
 /// Resource kinds.
@@ -495,9 +556,12 @@ pub const RES_PIXMAP: u8 = 2;
 pub const RES_GLYPH_PACK: u8 = 3;
 pub const RES_PATH: u8 = 4;
 pub const RES_PATH_PACK: u8 = 5;
+pub const RES_PICTURE_PACK: u8 = 6;
 
 /// The path format byte: commands in i32 fx.
 pub const PATH_FX: u8 = 0;
+/// The picture pack format byte: `picture_pack`'s layout.
+pub const PICTURE_PPK1: u8 = 0;
 
 /// Pixmap format bytes: positions in `vocabulary::PIXMAP_FORMATS`.
 /// `PIXMAP_RGBA8`: bytes red, green, blue, alpha, not premultiplied.
@@ -510,6 +574,7 @@ pub const PIXMAP_FORMAT_COUNT: u8 = 2;
 /// Glyph format bytes are `glyph_pack`'s.
 pub use super::glyph_pack::{
     FORMAT_A1 as GLYPH_A1, FORMAT_A8 as GLYPH_A8, FORMAT_COUNT as GLYPH_FORMAT_COUNT,
+    FORMAT_PICTURE as GLYPH_PICTURE, FORMAT_RGBA8 as GLYPH_RGBA8,
 };
 
 /// Sampling filters.
@@ -532,8 +597,9 @@ pub const OP_RES_REF: u32 = 1 << 9;
 pub const OP_FILL_PATH: u32 = 1 << 10;
 pub const OP_STROKE_PATH: u32 = 1 << 11;
 pub const OP_CURRENT_COLOR: u32 = 1 << 12;
+pub const OP_PICTURE: u32 = 1 << 13;
 /// Number of allocated operation bits.
-pub const OP_COUNT: u8 = 13;
+pub const OP_COUNT: u8 = 14;
 /// Every allocated operation bit.
 pub const OPS_ALL: u32 = (1 << OP_COUNT) - 1;
 
@@ -630,12 +696,12 @@ pub struct ResDef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResRef {
     pub id: u16,
-    /// `RES_GLYPH_STRIKE`, `RES_GLYPH_PACK`, `RES_PATH` or
-    /// `RES_PATH_PACK`.
+    /// `RES_GLYPH_STRIKE`, `RES_GLYPH_PACK`, `RES_PATH`, `RES_PATH_PACK`
+    /// or `RES_PICTURE_PACK`.
     pub kind: u8,
     pub format: u8,
     /// A glyph pack's strike, by ppem; a path pack's path, from 1; zero
-    /// for a strike or a path.
+    /// for a strike, a path or a picture pack.
     pub selector: u32,
     pub digest: [u8; 32],
 }
@@ -806,6 +872,16 @@ pub enum Record<'a> {
         /// 8.8 fixed point.
         miter_limit: u16,
     },
+    Picture {
+        /// A picture pack.
+        res: u16,
+        /// The picture, from 0.
+        entry: u32,
+        dst: Rect,
+        /// What layers of paint 1 take; zero under `current`.
+        colour: Colour,
+        current: bool,
+    },
 }
 
 /// Why a stream is refused. Every fault ends the frame in progress; the
@@ -865,19 +941,20 @@ pub enum Fault {
     /// An fx sum leaving i32, or a path placed past `PLACE_MAX`.
     FxOverflow,
     /// An operation, pixmap format or glyph format the consumer does not
-    /// admit.
+    /// admit, or a picture pack whose flags need one.
     NotAdmitted,
     /// A resource id past `max_resources`, a definition past
-    /// `resource_bytes`, a redefinition of a live id, or a path past the
-    /// consumer's `path_commands` or `path_edges`.
+    /// `resource_bytes`, a redefinition of a live id, or a path (alone or
+    /// in a picture pack) past the consumer's `path_commands` or
+    /// `path_edges`.
     ResourceLimit,
     /// RES_DATA for a resource that is not being filled, or reaching past
     /// its `total_len`.
     ResourceData,
     /// A record naming a resource that is not live, not usable, or of the
     /// wrong kind; a resource whose bytes failed their digest, or are not
-    /// the strike or path they are defined as; a reference the consumer
-    /// could not resolve.
+    /// the strike, path or picture pack they are defined or referenced as;
+    /// a reference the consumer could not resolve.
     ResourceUnusable,
     /// A glyph index past its strike.
     GlyphIndex,
@@ -887,6 +964,8 @@ pub enum Fault {
     SurfaceInput,
     /// A frame larger than the consumer retains.
     FrameTooLarge,
+    /// A picture entry past its pack.
+    PictureEntry,
 }
 
 /// The outcome of `parse`.
@@ -969,6 +1048,7 @@ const fn fixed_len(kind: u8) -> Option<usize> {
         KIND_CURRENT_COLOR => CURRENT_COLOR_LEN,
         KIND_FILL_PATH => FILL_PATH_LEN,
         KIND_STROKE_PATH => STROKE_PATH_LEN,
+        KIND_PICTURE => PICTURE_LEN,
         _ => return None,
     })
 }
@@ -1048,7 +1128,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             };
             match d.kind {
                 RES_GLYPH_STRIKE => {
-                    if d.format >= GLYPH_FORMAT_COUNT {
+                    if d.format >= GLYPH_FORMAT_COUNT || d.format == GLYPH_PICTURE {
                         return Err(Fault::BadValue);
                     }
                     if p.len() != RES_DEF_FIXED {
@@ -1112,13 +1192,17 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 digest: digest_at(p, off::RES_DIGEST),
             };
             let (selector_ok, format_ok) = match r.kind {
-                RES_GLYPH_STRIKE => (r.selector == 0, r.format < GLYPH_FORMAT_COUNT),
+                RES_GLYPH_STRIKE => (
+                    r.selector == 0,
+                    r.format < GLYPH_FORMAT_COUNT && r.format != GLYPH_PICTURE,
+                ),
                 RES_GLYPH_PACK => (
                     r.selector >= 1 && r.selector <= u16::MAX as u32,
                     r.format < GLYPH_FORMAT_COUNT,
                 ),
                 RES_PATH => (r.selector == 0, r.format == PATH_FX),
                 RES_PATH_PACK => (r.selector >= 1, r.format == PATH_FX),
+                RES_PICTURE_PACK => (r.selector == 0, r.format == PICTURE_PPK1),
                 _ => return Err(Fault::BadValue),
             };
             if !selector_ok || !format_ok {
@@ -1263,6 +1347,18 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 transform: transform_at(p, off::PATH_TRANSFORM)?,
                 width,
                 miter_limit,
+            }
+        }
+        KIND_PICTURE => {
+            if le::read_u16(p, off::PICTURE_RESERVED) != 0 {
+                return Err(Fault::Reserved);
+            }
+            Record::Picture {
+                res: le::read_u16(p, off::PICTURE_RES),
+                entry: le::read_u32(p, off::PICTURE_ENTRY),
+                dst: rect_at(p, off::PICTURE_DST)?,
+                colour: paint_at(p, off::PICTURE_COLOUR, current)?,
+                current,
             }
         }
         _ => return Err(Fault::UnknownKind),
@@ -1412,6 +1508,7 @@ fn payload_len(record: &Record<'_>) -> usize {
         Record::CurrentColor(_) => CURRENT_COLOR_LEN,
         Record::FillPath { .. } => FILL_PATH_LEN,
         Record::StrokePath { .. } => STROKE_PATH_LEN,
+        Record::Picture { .. } => PICTURE_LEN,
     }
 }
 
@@ -1613,6 +1710,19 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             le::put_u32(p, off::STROKE_WIDTH, *width as u32);
             le::put_u16(p, off::STROKE_MITER, *miter_limit);
         }
+        Record::Picture {
+            res,
+            entry,
+            dst,
+            colour,
+            current,
+        } => {
+            put_flagged(head, KIND_PICTURE, *current, len);
+            le::put_u16(p, off::PICTURE_RES, *res);
+            le::put_u32(p, off::PICTURE_ENTRY, *entry);
+            put_rect(p, off::PICTURE_DST, dst);
+            p[off::PICTURE_COLOUR..off::PICTURE_COLOUR + 4].copy_from_slice(colour);
+        }
     }
     match parse(out, total) {
         Parse::Record { consumed, .. } if consumed == total => Some(total),
@@ -1751,8 +1861,21 @@ impl Resource {
         self.selector
     }
 
-    /// Glyphs in a usable strike.
+    /// A picture pack, or a glyph pack of format GLYPH_PICTURE: drawn
+    /// through a picture pack's layers.
+    pub const fn is_pictures(&self) -> bool {
+        self.kind == RES_PICTURE_PACK
+            || (self.kind == RES_GLYPH_PACK && self.format == GLYPH_PICTURE)
+    }
+
+    /// Glyphs in a usable strike or colour glyphs in a usable picture glyph
+    /// pack.
     pub const fn glyphs(&self) -> u32 {
+        self.glyphs
+    }
+
+    /// Entries in a usable picture pack.
+    pub const fn entries(&self) -> u32 {
         self.glyphs
     }
 }
@@ -1789,6 +1912,10 @@ pub enum Admitted {
     /// Resource `id` names bytes the consumer holds. The caller finds them
     /// by digest and answers with `Sequence::resolve`.
     ResourceReferenced { id: u16 },
+    /// A PICTURE of entry `entry` of picture pack `id` was admitted. The
+    /// caller reads the entry's view box and answers with
+    /// `Sequence::place_picture`, which holds its transform to the bounds.
+    Picture { id: u16, entry: u32 },
     /// A frame committed. Dropped resources the frame does not name are
     /// released: `Sequence::resource` answers `None` for them.
     Commit,
@@ -1843,6 +1970,32 @@ const NO_STREAM: Stream = Stream {
 
 fn fx_sum(a: i64, b: i64) -> Result<i32, Fault> {
     i32::try_from(a + b).map_err(|_| Fault::FxOverflow)
+}
+
+/// The transform a PICTURE maps its entry's view box `view_box` onto `dst`
+/// by (see PICTURES): `BadGeometry` for an empty view box or a scale past
+/// `MATRIX_MAX`, `FxOverflow` for a translation past i32. The placement
+/// bound, which takes the paint state's translation in, is
+/// `Sequence::place_picture`'s.
+pub fn picture_transform(view_box: &Rect, dst: &Rect) -> Result<Transform, Fault> {
+    if view_box.w <= 0 || view_box.h <= 0 {
+        return Err(Fault::BadGeometry);
+    }
+    let a = (i64::from(dst.w) << 16) / i64::from(view_box.w);
+    let d = (i64::from(dst.h) << 16) / i64::from(view_box.h);
+    if a.unsigned_abs() > MATRIX_MAX as u64 || d.unsigned_abs() > MATRIX_MAX as u64 {
+        return Err(Fault::BadGeometry);
+    }
+    let tx = i64::from(dst.x) - ((a * i64::from(view_box.x)) >> 16);
+    let ty = i64::from(dst.y) - ((d * i64::from(view_box.y)) >> 16);
+    Ok(Transform {
+        a: a as i32,
+        b: 0,
+        c: 0,
+        d: d as i32,
+        tx: i32::try_from(tx).map_err(|_| Fault::FxOverflow)?,
+        ty: i32::try_from(ty).map_err(|_| Fault::FxOverflow)?,
+    })
 }
 
 impl<'t> Sequence<'t> {
@@ -1943,7 +2096,8 @@ impl<'t> Sequence<'t> {
             (Some(r), Some(glyphs))
                 if r.state == ResourceState::Unresolved
                     && r.kind != RES_PATH
-                    && r.kind != RES_PATH_PACK =>
+                    && r.kind != RES_PATH_PACK
+                    && !r.is_pictures() =>
             {
                 r.state = ResourceState::Usable;
                 r.glyphs = glyphs;
@@ -1977,6 +2131,60 @@ impl<'t> Sequence<'t> {
                 }
             }
             _ => Err(Fault::ResourceUnusable),
+        };
+        if result.is_err() {
+            self.at = Position::Closed;
+        }
+        result
+    }
+
+    /// The caller's verdict on a picture pack `admit` reported referenced:
+    /// `Some(summary)` when bytes it holds hash to the reference's digest
+    /// and `picture_pack::Pack::parse` passes them, `None` when not. A pack
+    /// with a path past the consumer's `path_commands` or `path_edges`
+    /// faults `ResourceLimit`; one whose flags need an operation the
+    /// consumer lacks (strokes without `stroke_path`, any other flag)
+    /// faults `NotAdmitted`. For a glyph pack of format GLYPH_PICTURE the
+    /// summary is of its picture pack with `entries` its colour glyphs
+    /// (`cglf`), and the caller has checked its scale against MATRIX_MAX.
+    pub fn resolve_picture(
+        &mut self,
+        id: u16,
+        summary: Option<picture_pack::Summary>,
+    ) -> Result<(), Fault> {
+        let limits = self.limits;
+        let result = match (self.resources.get_mut(id as usize), summary) {
+            (Some(r), Some(s)) if r.state == ResourceState::Unresolved && r.is_pictures() => {
+                let strokes = s.flags & picture_pack::FLAG_STROKES != 0;
+                if s.flags & !picture_pack::FLAG_STROKES != 0
+                    || strokes && limits.ops & OP_STROKE_PATH == 0
+                {
+                    Err(Fault::NotAdmitted)
+                } else if s.commands > limits.path_commands || s.edges > limits.path_edges {
+                    Err(Fault::ResourceLimit)
+                } else {
+                    r.state = ResourceState::Usable;
+                    r.glyphs = s.entries;
+                    Ok(())
+                }
+            }
+            _ => Err(Fault::ResourceUnusable),
+        };
+        if result.is_err() {
+            self.at = Position::Closed;
+        }
+        result
+    }
+
+    /// The caller's answer to `Admitted::Picture`: the view box of the
+    /// entry the PICTURE names, read from the pack (`None` when it could
+    /// not be). The transform it gives onto `dst` (`picture_transform`)
+    /// must be within `MATRIX_MAX`, and its translation plus the paint
+    /// state's within `PLACE_MAX`.
+    pub fn place_picture(&mut self, dst: &Rect, view_box: Option<Rect>) -> Result<(), Fault> {
+        let result = match view_box {
+            Some(vb) => picture_transform(&vb, dst).and_then(|t| self.placement(&t)),
+            None => Err(Fault::ResourceUnusable),
         };
         if result.is_err() {
             self.at = Position::Closed;
@@ -2056,15 +2264,22 @@ impl<'t> Sequence<'t> {
         Ok(())
     }
 
-    /// A path placed at `(tx, ty)` plus the translation stays inside
-    /// `PLACE_MAX`, and names a usable path.
-    fn path(&mut self, path: u16, t: &Transform) -> Result<(), Fault> {
+    /// A transform's `(tx, ty)` plus the translation stays inside
+    /// `PLACE_MAX`.
+    fn placement(&self, t: &Transform) -> Result<(), Fault> {
         let within = |v: i64| v.unsigned_abs() <= PLACE_MAX as u64;
         if !within(i64::from(t.tx) + i64::from(self.tx))
             || !within(i64::from(t.ty) + i64::from(self.ty))
         {
             return Err(Fault::FxOverflow);
         }
+        Ok(())
+    }
+
+    /// A path placed at `(tx, ty)` plus the translation stays inside
+    /// `PLACE_MAX`, and names a usable path.
+    fn path(&mut self, path: u16, t: &Transform) -> Result<(), Fault> {
+        self.placement(t)?;
         let r = self.named(path)?;
         if r.kind != RES_PATH && r.kind != RES_PATH_PACK {
             return Err(Fault::ResourceUnusable);
@@ -2186,8 +2401,14 @@ impl<'t> Sequence<'t> {
                 self.op(OP_RES_REF)?;
                 if r.kind == RES_PATH || r.kind == RES_PATH_PACK {
                     self.op_path()?;
+                } else if r.kind == RES_PICTURE_PACK {
+                    self.op(OP_PICTURE)?;
+                    self.op(OP_FILL_PATH)?;
                 } else if self.limits.glyph_formats & (1 << r.format) == 0 {
                     return Err(Fault::NotAdmitted);
+                } else if r.format == GLYPH_PICTURE {
+                    self.op(OP_PICTURE)?;
+                    self.op(OP_FILL_PATH)?;
                 }
                 let slot = self.free_slot(r.id)?;
                 *slot = Resource {
@@ -2363,6 +2584,8 @@ impl<'t> Sequence<'t> {
                 if r.kind != RES_GLYPH_STRIKE && r.kind != RES_GLYPH_PACK {
                     return Err(Fault::ResourceUnusable);
                 }
+                let pictures = r.is_pictures();
+                let within = |v: i64| v.unsigned_abs() <= PLACE_MAX as u64;
                 let mut x = i64::from(fx_sum(i64::from(g.x), i64::from(self.tx))?);
                 let y = i64::from(fx_sum(i64::from(g.y), i64::from(self.ty))?);
                 for (glyph, dx, dy) in g.iter() {
@@ -2370,7 +2593,10 @@ impl<'t> Sequence<'t> {
                         return Err(Fault::GlyphIndex);
                     }
                     x = i64::from(fx_sum(x, i64::from(dx))?);
-                    fx_sum(y, i64::from(dy))?;
+                    let gy = i64::from(fx_sum(y, i64::from(dy))?);
+                    if pictures && (!within(x) || !within(gy)) {
+                        return Err(Fault::FxOverflow);
+                    }
                 }
             }
             Record::Surface { input, dst, .. } => {
@@ -2402,6 +2628,29 @@ impl<'t> Sequence<'t> {
                 self.op(OP_STROKE_PATH)?;
                 self.paint(*current)?;
                 self.path(*path, transform)?;
+            }
+            Record::Picture {
+                res,
+                entry,
+                dst,
+                current,
+                ..
+            } => {
+                self.drawing(consumed)?;
+                self.op(OP_PICTURE)?;
+                self.paint(*current)?;
+                self.placed(dst)?;
+                let r = self.named(*res)?;
+                if r.kind != RES_PICTURE_PACK {
+                    return Err(Fault::ResourceUnusable);
+                }
+                if *entry >= r.glyphs {
+                    return Err(Fault::PictureEntry);
+                }
+                return Ok(Admitted::Picture {
+                    id: *res,
+                    entry: *entry,
+                });
             }
         }
         Ok(Admitted::Record)
@@ -2955,6 +3204,11 @@ const _: () = assert!(FILL_PATH_LEN == off::STROKE_WIDTH);
 const _: () = assert!(off::STROKE_WIDTH + 4 == off::STROKE_MITER);
 const _: () = assert!(off::STROKE_MITER + 2 == off::STROKE_RESERVED);
 const _: () = assert!(off::STROKE_RESERVED + 2 == STROKE_PATH_LEN);
+const _: () = assert!(off::PICTURE_RES + 2 == off::PICTURE_RESERVED);
+const _: () = assert!(off::PICTURE_RESERVED + 2 == off::PICTURE_ENTRY);
+const _: () = assert!(off::PICTURE_ENTRY + 4 == off::PICTURE_DST);
+const _: () = assert!(off::PICTURE_DST + 16 == off::PICTURE_COLOUR);
+const _: () = assert!(off::PICTURE_COLOUR + 4 == PICTURE_LEN);
 const _: () = assert!(path::OFF_Y1 + 4 == path::OFF_COMMANDS);
 const _: () = assert!(path::OFF_EDGES + 4 == path::HEADER);
 const _: () = assert!((OP_COUNT as u32) <= u32::BITS);

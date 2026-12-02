@@ -814,7 +814,8 @@ pub fn cmd_update(project_root: &Path, from_snapshot: Option<&str>) -> Result<()
                 &store,
                 &BTreeMap::new(),
                 &via,
-                "publish the project at the older epoch again, then `fluxor update`",
+                "the project whose artefact is behind publishes it again, built from its \
+                 current tree (`fluxor publish` there), then `fluxor update`",
             )?;
             out
         }

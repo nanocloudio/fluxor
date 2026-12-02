@@ -164,6 +164,13 @@ pub const KEY_MAX: usize = 512;
 
 /// The meta key a body's content type travels under, in either direction.
 pub const META_CONTENT_TYPE: &[u8] = b"content-type";
+/// The meta key a request names the content types it takes an answer in
+/// under: a comma-separated list of media types, most wanted first, as
+/// HTTP's `Accept` field spells them. A provider answers in the first it
+/// produces, in its own choice when the field is absent, and REFUSED when
+/// it produces none named. A contract whose bodies take parameters says
+/// what they select (`video_raster::MEDIA_TYPE`'s `format`).
+pub const META_ACCEPT: &[u8] = b"accept";
 
 // ── Vocabulary ────────────────────────────────────────────────────────────
 

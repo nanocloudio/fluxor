@@ -79,20 +79,272 @@ fn inputs_key(binding: &str, from: &Path, params: &BTreeMap<String, Value>) -> S
         .collect()
 }
 
+/// Where this process writes the assets it builds when not under its
+/// project: a package launch's own directory ([`set_assets_root`]).
+static ASSETS_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Build every asset this process builds under `dir` instead of the
+/// project's `target/assets/`: a package launch composes in its own
+/// directory, so concurrent launches never share an output and the
+/// installing project's tree is never written. Set once, before any graph
+/// is read.
+pub fn set_assets_root(dir: &Path) {
+    let _ = ASSETS_ROOT.set(dir.to_path_buf());
+}
+
+/// The directory built assets go under: [`set_assets_root`]'s, else the
+/// project's `target/assets/`.
+fn assets_root(project_root: &Path) -> PathBuf {
+    ASSETS_ROOT
+        .get()
+        .cloned()
+        .unwrap_or_else(|| project_root.join("target/assets"))
+}
+
 /// Where a built asset's bytes land: `target/assets/<key>/<name>`, `<key>`
 /// its [`inputs_key`].
 pub fn output_path(project_root: &Path, key: &str, name: &str) -> PathBuf {
-    project_root.join("target/assets").join(key).join(name)
+    assets_root(project_root).join(key).join(name)
 }
 
 /// Where a built asset's build-step graph and its image are written:
 /// `target/assets/.build/<key>/<name>/`, beside the outputs and never one of
 /// them.
 pub fn work_dir(project_root: &Path, key: &str, name: &str) -> PathBuf {
-    project_root
-        .join("target/assets/.build")
+    assets_root(project_root)
+        .join(".build")
         .join(key)
         .join(name)
+}
+
+/// The per-user cache of built assets, keyed by content: a step whose
+/// inputs have not changed is not run again.
+///
+/// A step's key is SHA-256 over its composed image (which holds the bound
+/// stack as resolved, its modules and pins, and every param), the runtime
+/// that runs it, the content of its `from`, and the keys of the assets its
+/// params name. The cache holds one file per key under
+/// `$XDG_CACHE_HOME/fluxor/assets/` (else `~/.cache/fluxor/assets/`).
+pub mod cache {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    use sha2::{Digest, Sha256};
+
+    /// The environment variable that chooses how a build uses the cache:
+    /// `use` (the default), `refresh` (run every step and replace its
+    /// entry) or `verify` (run every step and refuse one whose bytes differ
+    /// from its entry). `fluxor ci` runs with `verify`.
+    pub const MODE_ENV: &str = crate::ci::ASSET_CACHE_ENV;
+
+    /// The bytes the cache keeps before the least recently used entries
+    /// go.
+    pub const LIMIT_BYTES: u64 = 2 << 30;
+
+    /// How a build uses the cache.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Use,
+        Refresh,
+        Verify,
+    }
+
+    /// The mode [`MODE_ENV`] names.
+    pub fn mode() -> Result<Mode, String> {
+        match std::env::var(MODE_ENV).as_deref() {
+            Err(_) | Ok("") | Ok("use") => Ok(Mode::Use),
+            Ok("refresh") => Ok(Mode::Refresh),
+            Ok("verify") => Ok(Mode::Verify),
+            Ok(other) => Err(format!(
+                "{MODE_ENV}={other}: the asset cache mode is `use`, `refresh` or `verify`"
+            )),
+        }
+    }
+
+    /// The cache directory, or `None` where there is no home to put it in.
+    pub fn root() -> Option<PathBuf> {
+        if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(x).join("fluxor/assets"));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache/fluxor/assets"))
+    }
+
+    fn hex(d: &[u8]) -> String {
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// SHA-256 of a file's bytes.
+    pub fn file_digest(path: &Path) -> std::io::Result<[u8; 32]> {
+        use std::io::Read;
+        let mut h = Sha256::new();
+        let mut f = std::fs::File::open(path)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+        }
+        Ok(h.finalize().into())
+    }
+
+    /// A runtime binary's digest, read once per process: one build runs
+    /// many steps on the same runtime.
+    pub fn runtime_digest(path: &Path) -> std::io::Result<[u8; 32]> {
+        static SEEN: OnceLock<Mutex<BTreeMap<PathBuf, [u8; 32]>>> = OnceLock::new();
+        let seen = SEEN.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(d) = seen.lock().ok().and_then(|m| m.get(path).copied()) {
+            return Ok(d);
+        }
+        let d = file_digest(path)?;
+        if let Ok(mut m) = seen.lock() {
+            m.insert(path.to_path_buf(), d);
+        }
+        Ok(d)
+    }
+
+    /// The content digest of a `from`: a file's bytes, or a directory's
+    /// tree. A tree is every entry below it in byte order of its relative
+    /// path, each `(path, kind, executable bit, content digest)` for a file
+    /// and `(path, kind)` for a directory; times and owners are not read. A
+    /// symbolic link is refused: its target is not part of the tree.
+    pub fn source_digest(path: &Path) -> Result<[u8; 32], String> {
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{}: a symbolic link is not a source",
+                path.display()
+            ));
+        }
+        if meta.is_file() {
+            return file_digest(path).map_err(|e| format!("{}: {e}", path.display()));
+        }
+        let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        collect(path, path, &mut entries)?;
+        entries.sort();
+        let mut h = Sha256::new();
+        h.update(b"fluxor.asset.tree\0");
+        for (rel, abs) in entries {
+            let m =
+                std::fs::symlink_metadata(&abs).map_err(|e| format!("{}: {e}", abs.display()))?;
+            h.update((rel.len() as u64).to_le_bytes());
+            h.update(&rel);
+            if m.is_dir() {
+                h.update(b"d");
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                h.update(if m.permissions().mode() & 0o111 != 0 {
+                    b"x"
+                } else {
+                    b"f"
+                });
+                h.update(file_digest(&abs).map_err(|e| format!("{}: {e}", abs.display()))?);
+            }
+        }
+        Ok(h.finalize().into())
+    }
+
+    fn collect(root: &Path, dir: &Path, out: &mut Vec<(Vec<u8>, PathBuf)>) -> Result<(), String> {
+        let read = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let p = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            if ft.is_symlink() {
+                return Err(format!(
+                    "{}: a symbolic link is not part of a source tree",
+                    p.display()
+                ));
+            }
+            let rel = p
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            out.push((rel, p.clone()));
+            if ft.is_dir() {
+                collect(root, &p, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A step's key from its parts, each length-prefixed after a domain
+    /// tag: the composed image, the runtime, the source, then the keys of
+    /// the assets its params name, in the order they name them.
+    pub fn step_key(
+        image: &[u8; 32],
+        runtime: &[u8; 32],
+        source: &[u8; 32],
+        named: &[[u8; 32]],
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"fluxor.asset.step\0");
+        for part in [image, runtime, source] {
+            h.update(32u64.to_le_bytes());
+            h.update(part);
+        }
+        h.update((named.len() as u64).to_le_bytes());
+        for k in named {
+            h.update(k);
+        }
+        h.finalize().into()
+    }
+
+    /// The entry for `key` in `dir`.
+    pub fn entry(dir: &Path, key: &[u8; 32]) -> PathBuf {
+        dir.join(hex(key))
+    }
+
+    /// The cached bytes for `key`, marking the entry used.
+    pub fn get(dir: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
+        let p = entry(dir, key);
+        let bytes = std::fs::read(&p).ok()?;
+        if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+        Some(bytes)
+    }
+
+    /// Keep `bytes` as the entry for `key`, written whole by rename, then
+    /// drop the least recently used entries past `limit` bytes.
+    pub fn put(dir: &Path, key: &[u8; 32], bytes: &[u8], limit: u64) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::store_sync::write_file_atomic(&entry(dir, key), bytes, false)
+            .map_err(|e| e.to_string())?;
+        evict(dir, limit).map_err(|e| format!("{}: {e}", dir.display()))
+    }
+
+    fn evict(dir: &Path, limit: u64) -> std::io::Result<()> {
+        let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        for e in std::fs::read_dir(dir)?.flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            // Only entries: a write in progress is a dot-file.
+            if !m.is_file() || e.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            entries.push((m.modified()?, m.len(), e.path()));
+        }
+        let mut total: u64 = entries.iter().map(|e| e.1).sum();
+        entries.sort();
+        for (_, len, path) in entries {
+            if total <= limit {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total -= len;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A build step's params with each `${asset:<name>}` resolved through
@@ -919,6 +1171,10 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
         }
     }
     let files = asset_files(&assets, &project_root);
+    let mode = cache::mode().map_err(Error::Config)?;
+    let cache_dir = cache::root();
+    // Each built asset's content key, for the steps whose params name it.
+    let mut keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     for asset in &assets {
         let Source::Build {
             binding,
@@ -928,6 +1184,36 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
         else {
             continue;
         };
+        // The assets this step names, in the order its params name them: a
+        // built one by its key, a declared file by its content.
+        let mut named: Vec<[u8; 32]> = Vec::new();
+        for v in params.values() {
+            for name in placeholders(v).map_err(Error::Config)? {
+                let key = match keys.get(&name) {
+                    Some(k) => *k,
+                    None => {
+                        let file = assets
+                            .iter()
+                            .zip(&files)
+                            .find(|(a, _)| a.name == name)
+                            .map(|(_, f)| f.clone())
+                            .ok_or_else(|| {
+                                Error::Config(format!(
+                                    "{}: names asset '{name}', which is not declared before it",
+                                    step_label(graph, &asset.name, binding)
+                                ))
+                            })?;
+                        cache::source_digest(&file).map_err(|e| {
+                            Error::Config(format!(
+                                "{}: {e}",
+                                step_label(graph, &asset.name, binding)
+                            ))
+                        })?
+                    }
+                };
+                named.push(key);
+            }
+        }
         // `parse` held every placeholder to an asset declared earlier, which
         // has built by now; it resolves to that asset's file.
         let file = |name: &str| {
@@ -939,7 +1225,7 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
         };
         let params = step_params(params, &file);
         let key = inputs_key(binding, from, &params);
-        build_one_asset(
+        let content_key = build_one_asset(
             &BuildStep {
                 name: &asset.name,
                 binding,
@@ -947,11 +1233,15 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
                 params: &params,
                 output: &output_path(&project_root, &key, &asset.name),
                 work_dir: &work_dir(&project_root, &key, &asset.name),
+                named: &named,
+                cache: cache_dir.as_deref(),
+                mode,
             },
             graph,
             &project_root,
             verbose,
         )?;
+        keys.insert(asset.name.clone(), content_key);
     }
     Ok(())
 }
@@ -974,6 +1264,11 @@ struct BuildStep<'a> {
     output: &'a Path,
     /// Where its build-step graph and image are written ([`work_dir`]).
     work_dir: &'a Path,
+    /// The content keys of the assets its params name, in order.
+    named: &'a [[u8; 32]],
+    /// The asset cache's directory, `None` where there is none.
+    cache: Option<&'a Path>,
+    mode: cache::Mode,
 }
 
 fn build_one_asset(
@@ -981,7 +1276,7 @@ fn build_one_asset(
     graph: &Path,
     project_root: &Path,
     verbose: bool,
-) -> Result<()> {
+) -> Result<[u8; 32]> {
     let BuildStep {
         name,
         binding,
@@ -989,6 +1284,9 @@ fn build_one_asset(
         params,
         output: target,
         work_dir: dir,
+        named,
+        cache: cache_dir,
+        mode,
     } = *step;
     let what = step_label(graph, name, binding);
     if !from.exists() {
@@ -1054,6 +1352,30 @@ fn build_one_asset(
             runtime.display()
         )));
     }
+    // The step's content key: what runs (the composed image), what runs it,
+    // and what it reads.
+    let image = cache::file_digest(&built.output_path)
+        .map_err(|e| Error::Config(format!("{what}: {}: {e}", built.output_path.display())))?;
+    let runtime_digest = cache::runtime_digest(&runtime)
+        .map_err(|e| Error::Config(format!("{what}: {}: {e}", runtime.display())))?;
+    let source = cache::source_digest(from).map_err(|e| Error::Config(format!("{what}: {e}")))?;
+    let key = cache::step_key(&image, &runtime_digest, &source, named);
+    let short: String = key[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let cached = match (mode, cache_dir) {
+        (cache::Mode::Refresh, _) | (_, None) => None,
+        (_, Some(d)) => cache::get(d, &key),
+    };
+    if let (cache::Mode::Use, Some(bytes)) = (mode, &cached) {
+        crate::store_sync::write_file_atomic(target, bytes, false)
+            .map_err(|e| Error::Config(format!("{what}: {e}")))?;
+        eprintln!(
+            "  asset '{name}': {} bytes from cache (@{binding}, stack '{}', key {short}) → {}",
+            bytes.len(),
+            stack.name,
+            target.display()
+        );
+        return Ok(key);
+    }
     let output = std::process::Command::new(&runtime)
         .arg("--image")
         .arg(&built.output_path)
@@ -1089,15 +1411,38 @@ fn build_one_asset(
             from.display()
         )));
     }
+    if let Some(was) = &cached {
+        // `verify`: the same inputs must make the same bytes, or the cache
+        // could stand in for a different asset.
+        if *was != output.stdout {
+            let _ = std::fs::remove_file(target);
+            return Err(Error::Config(format!(
+                "{what}: the step is not deterministic — the same inputs (key {short}) built                  {} bytes before and {} different bytes now; a build step reads only its                  `input` and the assets its params name, and writes the same bytes for them",
+                was.len(),
+                output.stdout.len()
+            )));
+        }
+    }
     crate::store_sync::write_file_atomic(target, &output.stdout, false)
         .map_err(|e| Error::Config(format!("{what}: {e}")))?;
+    if let Some(d) = cache_dir {
+        cache::put(d, &key, &output.stdout, cache::LIMIT_BYTES)
+            .map_err(|e| Error::Config(format!("{what}: the asset cache: {e}")))?;
+    }
     eprintln!(
-        "  asset '{name}': {} bytes built by @{binding} (stack '{}') → {}",
+        "  asset '{name}': {} bytes built by @{binding} (stack '{}', key {short}) → {}",
         output.stdout.len(),
         stack.name,
         target.display()
     );
-    Ok(())
+    // A step that succeeds may still have something to say (a glyph a font
+    // bake left out); its diagnostics are shown, as a failure's are.
+    if !verbose {
+        for line in diagnostics(&stderr) {
+            eprintln!("    {line}");
+        }
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -1758,6 +2103,91 @@ mod tests {
                 "/abs/x",
             ])
         );
+    }
+
+    /// A tree's digest follows names, bytes and the executable bit, not
+    /// times; a link in it is refused.
+    #[test]
+    fn a_source_tree_digest_reads_content_not_times() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.html"), "<p>a").unwrap();
+        std::fs::write(root.join("sub/b.css"), "p{}").unwrap();
+        let d0 = cache::source_digest(&root).unwrap();
+        // Rewriting the same bytes moves the times only.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("a.html"), "<p>a").unwrap();
+        assert_eq!(cache::source_digest(&root).unwrap(), d0);
+        std::fs::write(root.join("sub/b.css"), "p{x}").unwrap();
+        let d1 = cache::source_digest(&root).unwrap();
+        assert_ne!(d1, d0, "content");
+        std::fs::rename(root.join("sub/b.css"), root.join("sub/c.css")).unwrap();
+        assert_ne!(cache::source_digest(&root).unwrap(), d1, "names");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let before = cache::source_digest(&root).unwrap();
+            std::fs::set_permissions(root.join("a.html"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_ne!(
+                cache::source_digest(&root).unwrap(),
+                before,
+                "executable bit"
+            );
+        }
+        // A file's digest is its bytes'.
+        assert_eq!(
+            cache::source_digest(&root.join("a.html")).unwrap(),
+            cache::file_digest(&root.join("a.html")).unwrap()
+        );
+        std::os::unix::fs::symlink(root.join("a.html"), root.join("l")).unwrap();
+        let e = cache::source_digest(&root).unwrap_err();
+        assert!(e.contains("symbolic link"), "{e}");
+        assert!(cache::source_digest(&root.join("l")).is_err());
+    }
+
+    /// Every part of a step's key moves it: what runs, what runs it, what
+    /// it reads, and the assets it names, in order.
+    #[test]
+    fn every_part_of_a_step_moves_its_key() {
+        let (i, r, s, a, b) = ([1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32], [5u8; 32]);
+        let k = cache::step_key(&i, &r, &s, &[a, b]);
+        assert_eq!(k, cache::step_key(&i, &r, &s, &[a, b]));
+        for other in [
+            cache::step_key(&[9; 32], &r, &s, &[a, b]),
+            cache::step_key(&i, &[9; 32], &s, &[a, b]),
+            cache::step_key(&i, &r, &[9; 32], &[a, b]),
+            cache::step_key(&i, &r, &s, &[b, a]),
+            cache::step_key(&i, &r, &s, &[a]),
+            cache::step_key(&r, &i, &s, &[a, b]),
+        ] {
+            assert_ne!(other, k);
+        }
+    }
+
+    /// Entries are whole files by key; past the limit the least recently
+    /// used go, and reading one marks it used.
+    #[test]
+    fn the_cache_keeps_entries_and_drops_the_least_recently_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let (k1, k2, k3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        assert_eq!(cache::get(d, &k1), None);
+        cache::put(d, &k1, &[1; 100], 1000).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cache::put(d, &k2, &[2; 100], 1000).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // k1 read: now k2 is the least recently used.
+        assert_eq!(cache::get(d, &k1), Some(vec![1; 100]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cache::put(d, &k3, &[3; 100], 250).unwrap();
+        assert_eq!(cache::get(d, &k2), None, "evicted");
+        assert_eq!(cache::get(d, &k1), Some(vec![1; 100]));
+        assert_eq!(cache::get(d, &k3), Some(vec![3; 100]));
+        assert!(std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp")));
     }
 
     /// A build step through a name the project does not bind is refused

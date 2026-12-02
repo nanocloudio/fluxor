@@ -596,9 +596,14 @@ fn forwarded(v: &Value) -> Option<&str> {
 }
 
 /// May the includer's `from` be forwarded into the stack's `to`? The types
-/// match, and an integer's declared range lies inside the stack's, so every
-/// value the includer accepts the stack accepts too.
-fn forwardable(name: &str, from: &ParamSpec, to: &ParamSpec) -> std::result::Result<(), String> {
+/// match, an integer's declared range lies inside the stack's, and a
+/// string the stack enumerates is enumerated by the includer within its
+/// `values:`, so every value the includer accepts the stack accepts too.
+pub(crate) fn forwardable(
+    name: &str,
+    from: &ParamSpec,
+    to: &ParamSpec,
+) -> std::result::Result<(), String> {
     if from.ty != to.ty {
         return Err(format!(
             "param '{name}' is {}, and the graph forwards a param declared {}",
@@ -619,6 +624,20 @@ fn forwardable(name: &str, from: &ParamSpec, to: &ParamSpec) -> std::result::Res
             to.max.map_or("".into(), |v| v.to_string()),
             from.min.map_or("".into(), |v| v.to_string()),
             from.max.map_or("".into(), |v| v.to_string()),
+        ));
+    }
+    if !to.values.is_empty()
+        && (from.values.is_empty() || from.values.iter().any(|v| !to.values.contains(v)))
+    {
+        return Err(format!(
+            "param '{name}' takes one of {}, and the graph forwards a param declared {}; \
+             declare the forwarded param's `values:` within the stack's",
+            to.values.join(", "),
+            if from.values.is_empty() {
+                "with no `values:`".to_string()
+            } else {
+                format!("with values {}", from.values.join(", "))
+            }
         ));
     }
     Ok(())
@@ -2353,6 +2372,31 @@ wiring:
         let mut g = one_volume(json!({"image": "/srv/${param:img}"}));
         sb.expand_forwarding(&mut g, None, &own).unwrap();
         assert_eq!(module(&g, "data_disk")["path"], "/srv/${param:img}");
+    }
+
+    /// A string the stack enumerates takes a forward only from a param
+    /// enumerating a subset of its values.
+    #[test]
+    fn a_forward_into_an_enumeration_must_enumerate_within_it() {
+        let spec = |values: &[&str]| ParamSpec {
+            ty: params::ParamType::String,
+            required: false,
+            default: values
+                .first()
+                .map(|v| params::ParamValue::String(v.to_string())),
+            min: None,
+            max: None,
+            values: values.iter().map(|v| v.to_string()).collect(),
+            description: None,
+            example: None,
+        };
+        let to = spec(&["h264", "hevc", "vp8"]);
+        assert!(forwardable("codec", &spec(&["h264", "vp8"]), &to).is_ok());
+        assert!(forwardable("codec", &spec(&["h264"]), &spec(&[])).is_ok());
+        let e = forwardable("codec", &spec(&["h264", "av1"]), &to).unwrap_err();
+        assert!(e.contains("within the stack's"), "{e}");
+        let e = forwardable("codec", &spec(&[]), &to).unwrap_err();
+        assert!(e.contains("with no `values:`"), "{e}");
     }
 
     #[test]

@@ -1,8 +1,12 @@
-//! Reading a TrueType font: its table directory, the tables a glyph pack
-//! needs, and glyph outlines (`glyf`, simple and composite).
+//! Reading an sfnt font: its table directory, the tables a glyph pack
+//! needs, and glyph outlines from one of two sources: `glyf` (TrueType,
+//! simple and composite glyphs, here) or `CFF ` (OpenType `OTTO`, Type 2
+//! charstrings, `cff.rs`).
 //!
 //! Every read is bounds-checked: a malformed font reads as missing data, never
 //! out of range.
+
+use super::cff::{self, Cff};
 
 pub fn be16(b: &[u8], at: usize) -> Option<u16> {
     let s = b.get(at..at + 2)?;
@@ -26,78 +30,37 @@ pub const T_HMTX: u8 = 3;
 pub const T_LOCA: u8 = 4;
 pub const T_GLYF: u8 = 5;
 pub const T_CMAP: u8 = 6;
+pub const T_CFF: u8 = 7;
+pub const T_COLR: u8 = 8;
+pub const T_CPAL: u8 = 9;
+pub const T_CBLC: u8 = 10;
 
 /// Why a font cannot be baked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FontError {
-    /// Not a TrueType font at all.
+    /// Not an sfnt font (TrueType or OpenType) at all.
     NotTrueType,
     /// A table it needs is malformed (`T_*`).
     Malformed(u8),
-    /// CFF outlines (`OTTO`): not yet parsed.
-    Cff,
+    /// CFF2 outlines (variable OpenType): not read.
+    Cff2,
     /// A font collection (`ttcf`).
     Collection,
     /// A table the pack needs is missing (`T_*`).
     Missing(u8),
+    /// Glyph `glyph`'s charstring uses an operator the interpreter does not
+    /// run: `op` is its byte, or `0x0C00 | b` for the escaped `12 b`.
+    Operator { glyph: u16, op: u16 },
 }
 
-pub struct Font<'a> {
+/// The sfnt table directory.
+#[derive(Clone, Copy)]
+pub struct Sfnt<'a> {
     pub data: &'a [u8],
     tables: usize,
-    pub units_per_em: u16,
-    pub glyphs: u16,
-    long_loca: bool,
-    loca: &'a [u8],
-    glyf: &'a [u8],
-    hmtx: &'a [u8],
-    hmetrics: u16,
 }
 
-impl<'a> Font<'a> {
-    pub fn parse(data: &'a [u8]) -> Result<Font<'a>, FontError> {
-        let version = be32(data, 0).ok_or(FontError::NotTrueType)?;
-        match version {
-            0x0001_0000 | 0x7472_7565 => {}
-            0x4F54_544F => return Err(FontError::Cff),
-            0x7474_6366 => return Err(FontError::Collection),
-            _ => return Err(FontError::NotTrueType),
-        }
-        let tables = be16(data, 4).ok_or(FontError::NotTrueType)? as usize;
-        let mut f = Font {
-            data,
-            tables,
-            units_per_em: 0,
-            glyphs: 0,
-            long_loca: false,
-            loca: &[],
-            glyf: &[],
-            hmtx: &[],
-            hmetrics: 0,
-        };
-        let head = f.table(b"head").ok_or(FontError::Missing(T_HEAD))?;
-        f.units_per_em = be16(head, 18).ok_or(FontError::Malformed(T_HEAD))?;
-        f.long_loca = be16(head, 50).ok_or(FontError::Malformed(T_HEAD))? != 0;
-        let maxp = f.table(b"maxp").ok_or(FontError::Missing(T_MAXP))?;
-        f.glyphs = be16(maxp, 4).ok_or(FontError::Malformed(T_MAXP))?;
-        let hhea = f.table(b"hhea").ok_or(FontError::Missing(T_HHEA))?;
-        f.hmetrics = be16(hhea, 34).ok_or(FontError::Malformed(T_HHEA))?;
-        f.hmtx = f.table(b"hmtx").ok_or(FontError::Missing(T_HMTX))?;
-        f.loca = f.table(b"loca").ok_or(FontError::Missing(T_LOCA))?;
-        f.glyf = f.table(b"glyf").ok_or(FontError::Missing(T_GLYF))?;
-        if f.units_per_em == 0 || f.glyphs == 0 || f.hmetrics == 0 {
-            return Err(FontError::Malformed(T_HEAD));
-        }
-        if f.hmtx.len() < f.hmetrics as usize * 4 {
-            return Err(FontError::Malformed(T_HMTX));
-        }
-        let loca_entry = if f.long_loca { 4 } else { 2 };
-        if f.loca.len() < (f.glyphs as usize + 1) * loca_entry {
-            return Err(FontError::Malformed(T_LOCA));
-        }
-        Ok(f)
-    }
-
+impl<'a> Sfnt<'a> {
     /// A table's bytes, by tag.
     pub fn table(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
         for i in 0..self.tables {
@@ -110,12 +73,123 @@ impl<'a> Font<'a> {
         }
         None
     }
+}
+
+/// Where a font's outlines come from.
+enum Outlines<'a> {
+    Glyf(Glyf<'a>),
+    Cff(Cff<'a>),
+}
+
+pub struct Font<'a> {
+    pub sfnt: Sfnt<'a>,
+    pub units_per_em: u16,
+    pub glyphs: u16,
+    hmtx: &'a [u8],
+    hmetrics: u16,
+    outlines: Outlines<'a>,
+}
+
+impl<'a> Font<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Font<'a>, FontError> {
+        let version = be32(data, 0).ok_or(FontError::NotTrueType)?;
+        let cff = match version {
+            0x0001_0000 | 0x7472_7565 => false,
+            0x4F54_544F => true,
+            0x7474_6366 => return Err(FontError::Collection),
+            _ => return Err(FontError::NotTrueType),
+        };
+        let tables = be16(data, 4).ok_or(FontError::NotTrueType)? as usize;
+        let sfnt = Sfnt { data, tables };
+        let head = sfnt.table(b"head").ok_or(FontError::Missing(T_HEAD))?;
+        let units_per_em = be16(head, 18).ok_or(FontError::Malformed(T_HEAD))?;
+        let long_loca = be16(head, 50).ok_or(FontError::Malformed(T_HEAD))? != 0;
+        let maxp = sfnt.table(b"maxp").ok_or(FontError::Missing(T_MAXP))?;
+        let glyphs = be16(maxp, 4).ok_or(FontError::Malformed(T_MAXP))?;
+        let hhea = sfnt.table(b"hhea").ok_or(FontError::Missing(T_HHEA))?;
+        let hmetrics = be16(hhea, 34).ok_or(FontError::Malformed(T_HHEA))?;
+        let hmtx = sfnt.table(b"hmtx").ok_or(FontError::Missing(T_HMTX))?;
+        let outlines = if cff {
+            match sfnt.table(b"CFF ") {
+                Some(t) => Outlines::Cff(Cff::parse(t)?),
+                None if sfnt.table(b"CFF2").is_some() => return Err(FontError::Cff2),
+                None => return Err(FontError::Missing(T_CFF)),
+            }
+        } else {
+            let loca = sfnt.table(b"loca").ok_or(FontError::Missing(T_LOCA))?;
+            let glyf = sfnt.table(b"glyf").ok_or(FontError::Missing(T_GLYF))?;
+            let loca_entry = if long_loca { 4 } else { 2 };
+            if loca.len() < (glyphs as usize + 1) * loca_entry {
+                return Err(FontError::Malformed(T_LOCA));
+            }
+            Outlines::Glyf(Glyf {
+                long_loca,
+                loca,
+                glyf,
+            })
+        };
+        if units_per_em == 0 || glyphs == 0 || hmetrics == 0 {
+            return Err(FontError::Malformed(T_HEAD));
+        }
+        if hmtx.len() < hmetrics as usize * 4 {
+            return Err(FontError::Malformed(T_HMTX));
+        }
+        Ok(Font {
+            sfnt,
+            units_per_em,
+            glyphs,
+            hmtx,
+            hmetrics,
+            outlines,
+        })
+    }
+
+    /// A table's bytes, by tag.
+    pub fn table(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        self.sfnt.table(tag)
+    }
 
     pub fn advance(&self, glyph: u16) -> u16 {
         let i = (glyph.min(self.hmetrics - 1)) as usize;
         be16(self.hmtx, i * 4).unwrap_or(0)
     }
 
+    /// Emit `glyph`'s contours, in font units, to `sink`.
+    ///
+    /// `glyf`: composite glyphs are resolved, their components transformed;
+    /// nesting deeper than eight is ignored. `scratch` holds one contour's
+    /// points; a longer contour is cut short.
+    ///
+    /// `CFF `: the charstring is run (`cff.rs`); one that is malformed, or
+    /// uses an operator the interpreter does not run, is an error, and the
+    /// sink may have seen part of the outline.
+    pub fn outline<S: Sink>(
+        &self,
+        glyph: u16,
+        scratch: &mut [Point],
+        sink: &mut S,
+    ) -> Result<(), FontError> {
+        match &self.outlines {
+            Outlines::Glyf(g) => {
+                g.outline_at(glyph, &IDENTITY, scratch, sink, 0);
+                Ok(())
+            }
+            Outlines::Cff(c) => c.outline(glyph, sink).map_err(|e| match e {
+                cff::Fail::Malformed => FontError::Malformed(T_CFF),
+                cff::Fail::Operator(op) => FontError::Operator { glyph, op },
+            }),
+        }
+    }
+}
+
+/// TrueType outlines: `loca` and `glyf`.
+struct Glyf<'a> {
+    long_loca: bool,
+    loca: &'a [u8],
+    glyf: &'a [u8],
+}
+
+impl<'a> Glyf<'a> {
     /// A glyph's `glyf` record; empty for a glyph with no outline.
     fn glyph_data(&self, glyph: u16) -> &'a [u8] {
         let g = glyph as usize;
@@ -131,14 +205,6 @@ impl<'a> Font<'a> {
             (Some(a), Some(b)) if b > a => self.glyf.get(a as usize..b as usize).unwrap_or(&[]),
             _ => &[],
         }
-    }
-
-    /// Emit `glyph`'s contours, in font units, to `sink`. Composite glyphs
-    /// are resolved, their components transformed; nesting deeper than
-    /// eight is ignored.
-    /// `scratch` holds one contour's points; a longer contour is cut short.
-    pub fn outline<S: Sink>(&self, glyph: u16, scratch: &mut [Point], sink: &mut S) {
-        self.outline_at(glyph, &IDENTITY, scratch, sink, 0);
     }
 
     fn outline_at<S: Sink>(
@@ -271,7 +337,7 @@ impl Transform {
     }
 
     /// `self` after `inner`: a point is transformed by `inner`, then `self`.
-    fn then(&self, inner: &Transform) -> Transform {
+    pub fn then(&self, inner: &Transform) -> Transform {
         Transform {
             xx: self.xx * inner.xx + self.xy * inner.yx,
             xy: self.xx * inner.xy + self.xy * inner.yy,
@@ -283,11 +349,13 @@ impl Transform {
     }
 }
 
-/// Where outlines go: closed contours of lines and quadratic curves.
+/// Where outlines go: closed contours of lines, quadratic curves (`glyf`)
+/// and cubic curves (`CFF `).
 pub trait Sink {
     fn move_to(&mut self, x: f32, y: f32);
     fn line_to(&mut self, x: f32, y: f32);
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32);
+    fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32);
     fn close(&mut self);
 }
 

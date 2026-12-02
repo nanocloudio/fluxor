@@ -66,4 +66,4 @@ pub use input::Input;
 pub use paint::{Painter, Saved};
 pub use replay::{intersect, replay, surface_reach, Entry, Index};
 pub use resources::{Held, Slot, Store};
-pub use source::{NoSurfaces, Resources, Strike, Surfaces, TexelFormat, Texels};
+pub use source::{GlyphPictures, NoSurfaces, Resources, Strike, Surfaces, TexelFormat, Texels};

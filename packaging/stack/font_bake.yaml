@@ -1,6 +1,7 @@
-# Fluxor's font baker as a build-time stack: a TrueType font in, a glyph pack
-# out (`abi::contracts::glyph_pack`, docs/architecture/stacks.md, Build-time
-# assets).
+# Fluxor's font baker as a build-time stack: a font in (TrueType, OpenType
+# with CFF outlines, or either wrapped in WOFF 1.0 or WOFF 2.0), a glyph
+# pack out (`abi::contracts::glyph_pack`, docs/architecture/stacks.md,
+# Build-time assets).
 #
 # Fits the `font_baker` name a graph's asset builds through
 # (`build: "@font_baker"`), which follows the build-step interface: `input`

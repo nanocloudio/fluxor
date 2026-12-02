@@ -8,16 +8,21 @@
 //! rectangle's own area coverage; then each rounded clip combines in, in
 //! the order they were set. Combining two coverages is `div255(c1 × c2)`.
 //! A path's coverage is its cells' (`path`), combined with the clip the
-//! same way.
+//! same way. A picture is its layers' paths, each drawn as its own
+//! FILL_PATH or STROKE_PATH would be, inside its destination.
 
 use super::band::{sampled, solid, solid_alpha, solid_pair, Band, BAND_BPP};
 use super::coverage::{join, Reach, Shape, NEAR_PIXELS, PIXEL, WHOLE};
 use super::path::{coverage, flatten, Cells, Fill, Pen, Place, Stroke};
 use super::round::div255;
 use super::source::{glyph_coverage, Resources, Surfaces, Texels};
-use fluxor_abi::contracts::glyph_pack::{row_bytes, FORMAT_A8};
+use super::source::{GlyphPictures, Strike, TexelFormat};
+use fluxor_abi::contracts::glyph_pack::{row_bytes, FORMAT_A8, FORMAT_RGBA8};
+use fluxor_abi::contracts::picture_pack::{self, Entry, MODE_EVENODD, MODE_STROKE, PAINT_CURRENT};
+use fluxor_abi::contracts::video_draw::path::Path;
 use fluxor_abi::contracts::video_draw::{
-    Colour, Glyphs, PRect, Radii, Record, Rect, Transform, FILTER_BILINEAR, RULE_EVENODD,
+    picture_transform, Colour, Glyphs, PRect, Radii, Record, Rect, Transform, FILTER_BILINEAR,
+    FILTER_NEAREST, RULE_EVENODD,
 };
 
 /// The current colour at FRAME and at every BAND.
@@ -68,9 +73,9 @@ pub struct Painter<'s> {
     rounded: usize,
 }
 
-/// What a path record asks of the painter.
+/// What a path record, or one layer of a picture, asks of the painter.
 struct PathPaint<'r> {
-    id: u16,
+    path: Path<'r>,
     transform: &'r Transform,
     colour: Colour,
     /// `None` for a fill; a stroke's width, join, cap and miter limit.
@@ -472,14 +477,16 @@ impl<'s> Painter<'s> {
                 current,
                 transform,
             } => {
-                let p = PathPaint {
-                    id: *path,
-                    transform,
-                    colour: paint(*current, *colour),
-                    stroke: None,
-                    evenodd: *rule == RULE_EVENODD,
-                };
-                self.path(band, &p, resources);
+                if let Some(path) = resources.path(*path) {
+                    let p = PathPaint {
+                        path,
+                        transform,
+                        colour: paint(*current, *colour),
+                        stroke: None,
+                        evenodd: *rule == RULE_EVENODD,
+                    };
+                    self.path(band, &p);
+                }
             }
             Record::StrokePath {
                 path,
@@ -491,14 +498,26 @@ impl<'s> Painter<'s> {
                 width,
                 miter_limit,
             } => {
-                let p = PathPaint {
-                    id: *path,
-                    transform,
-                    colour: paint(*current, *colour),
-                    stroke: Some((*width, *join, *cap, *miter_limit)),
-                    evenodd: false,
-                };
-                self.path(band, &p, resources);
+                if let Some(path) = resources.path(*path) {
+                    let p = PathPaint {
+                        path,
+                        transform,
+                        colour: paint(*current, *colour),
+                        stroke: Some((*width, *join, *cap, *miter_limit)),
+                        evenodd: false,
+                    };
+                    self.path(band, &p);
+                }
+            }
+            Record::Picture {
+                res,
+                entry,
+                dst,
+                colour,
+                current,
+            } => {
+                let colour = paint(*current, *colour);
+                self.picture(band, *res, *entry, dst, colour, resources);
             }
             Record::Surface {
                 input,
@@ -567,7 +586,9 @@ impl<'s> Painter<'s> {
             Record::FillRRect { rect, .. } | Record::Border { rect, .. } => {
                 within(Shape::rect(rect, self.tx, self.ty))
             }
-            Record::Pixmap { dst, .. } | Record::Surface { dst, .. } => within(self.placed(dst)),
+            Record::Pixmap { dst, .. }
+            | Record::Surface { dst, .. }
+            | Record::Picture { dst, .. } => within(self.placed(dst)),
             Record::FillPath {
                 path, transform, ..
             } => self.path_rows(*path, transform, None, resources, (c0, c1)),
@@ -586,6 +607,9 @@ impl<'s> Painter<'s> {
                 (c0, c1),
             ),
             Record::Glyphs(run) => {
+                if let Some(pictures) = resources.glyph_pictures(run.res) {
+                    return Some(self.picture_glyph_rows(run, &pictures, (c0, c1)));
+                }
                 let Some(strike) = resources.strike(run.res) else {
                     return Some((0, 0));
                 };
@@ -877,16 +901,126 @@ impl<'s> Painter<'s> {
         }
     }
 
+    /// The transform of each glyph of a run drawn from a picture glyph
+    /// pack, with the picture it draws: glyph `i` at its origin, exactly.
+    fn picture_glyphs<'p>(
+        run: &Glyphs<'p>,
+        pictures: &GlyphPictures<'p>,
+    ) -> impl Iterator<Item = (Transform, Entry<'p>)> + 'p {
+        let pictures = *pictures;
+        let (mut x, y) = (i64::from(run.x), i64::from(run.y));
+        run.iter().filter_map(move |(glyph, dx, dy)| {
+            x += i64::from(dx);
+            let transform = Transform {
+                a: pictures.scale,
+                b: 0,
+                c: 0,
+                d: pictures.scale,
+                tx: i32::try_from(x).ok()?,
+                ty: i32::try_from(y + i64::from(dy)).ok()?,
+            };
+            Some((transform, pictures.entry(glyph)?))
+        })
+    }
+
+    /// The rows a run of picture glyphs can paint inside the clip rows
+    /// `clip`: every layer's, as its path record's would be.
+    fn picture_glyph_rows(
+        &self,
+        run: &Glyphs<'_>,
+        pictures: &GlyphPictures<'_>,
+        clip: (i32, i32),
+    ) -> (i32, i32) {
+        let (mut first, mut end) = (clip.1, clip.0);
+        for (transform, picture) in Self::picture_glyphs(run, pictures) {
+            for layer in picture.iter() {
+                let Some(path) = pictures.pack.path(layer.path) else {
+                    continue;
+                };
+                let stroke = (layer.mode == MODE_STROKE).then_some((
+                    layer.width,
+                    layer.join,
+                    layer.miter_limit,
+                ));
+                let (_, [_, y0, _, y1], _) = self.path_box(&path, &transform, stroke);
+                first = first.min(y0 >> 6);
+                end = end.max((y1 >> 6) + 1);
+            }
+        }
+        (first.max(clip.0), end.min(clip.1))
+    }
+
+    /// A run of picture glyphs: each glyph's layers drawn as the FILL_PATH
+    /// or STROKE_PATH of each layer's path with the glyph's transform; a
+    /// layer of the record's paint in `colour`.
+    fn draw_picture_glyphs(
+        &mut self,
+        band: &mut Band<'_>,
+        run: &Glyphs<'_>,
+        pictures: &GlyphPictures<'_>,
+    ) {
+        for (transform, picture) in Self::picture_glyphs(run, pictures) {
+            self.layers(band, &picture, &pictures.pack, &transform, run.colour);
+        }
+    }
+
+    /// A run of rgba8 glyphs: each bitmap placed as a PIXMAP of nearest
+    /// sampling, one texel a pixel, at the entry's `left` and `top` from
+    /// the origin rounded to a whole pixel.
+    fn rgba8_glyphs(&self, band: &mut Band<'_>, run: &Glyphs<'_>, strike: &Strike<'_>) {
+        let mut ox = i64::from(run.x) + i64::from(self.tx);
+        let oy = i64::from(run.y) + i64::from(self.ty);
+        for (glyph, dx, dy) in run.iter() {
+            ox += i64::from(dx);
+            let Some(bitmap) = strike.glyph(glyph) else {
+                continue;
+            };
+            let Some(texels) = Texels::new(bitmap.data, bitmap.w, bitmap.h, TexelFormat::Rgba8)
+            else {
+                continue;
+            };
+            let left = ((ox + 32) >> 6) + i64::from(bitmap.left);
+            let top = ((oy + i64::from(dy) + 32) >> 6) - i64::from(bitmap.top);
+            let (Ok(x), Ok(y)) = (
+                i32::try_from(left * 64 - i64::from(self.tx)),
+                i32::try_from(top * 64 - i64::from(self.ty)),
+            ) else {
+                continue;
+            };
+            let src = PRect {
+                x: 0,
+                y: 0,
+                w: bitmap.w,
+                h: bitmap.h,
+            };
+            let dst = Rect {
+                x,
+                y,
+                w: i32::from(bitmap.w) * 64,
+                h: i32::from(bitmap.h) * 64,
+            };
+            self.sample(band, &texels, FILTER_NEAREST, src, &dst);
+        }
+    }
+
     /// A glyph run. Glyph `i`'s origin is the run's origin plus the `dx` of
     /// every entry up to and including its own, with its `dy` added to the
     /// baseline for that glyph alone; the origin is rounded to a whole
     /// pixel (`(v + 32) >> 6`) and the strike entry's `left` and `top` place
     /// the bitmap. A glyph the strike does not hold draws nothing.
-    fn glyphs<R: Resources>(&self, band: &mut Band<'_>, run: &Glyphs<'_>, resources: &R) {
+    fn glyphs<R: Resources>(&mut self, band: &mut Band<'_>, run: &Glyphs<'_>, resources: &R) {
+        if let Some(pictures) = resources.glyph_pictures(run.res) {
+            self.draw_picture_glyphs(band, run, &pictures);
+            return;
+        }
         let Some(strike) = resources.strike(run.res) else {
             return;
         };
         let format = strike.format();
+        if format == FORMAT_RGBA8 {
+            self.rgba8_glyphs(band, run, &strike);
+            return;
+        }
         let (c0, c1) = self.clip.rows();
         let (first, end) = Self::rows(band, c0, c1);
         if first >= end || run.colour[3] == 0 {
@@ -969,28 +1103,26 @@ impl<'s> Painter<'s> {
         }
     }
 
-    /// The device box a path record can paint, fx, inclusive: the path's
-    /// box through its transform, widened by a stroke's reach (`stroke`:
-    /// width, join, miter limit). `None` when the path is not usable.
-    fn path_box<R: Resources>(
+    /// The device box a path can paint, fx, inclusive: its box through
+    /// its transform, widened by a stroke's reach (`stroke`: width, join,
+    /// miter limit).
+    fn path_box(
         &self,
-        id: u16,
+        path: &Path<'_>,
         transform: &Transform,
         stroke: Option<(i32, u8, u16)>,
-        resources: &R,
-    ) -> Option<(Place, [i32; 4], [i32; 2])> {
-        let path = resources.path(id)?;
+    ) -> (Place, [i32; 4], [i32; 2]) {
         let place = Place::new(transform, self.tx, self.ty);
         let [x0, y0, x1, y1] = place.bounds(&path.header);
         let reach = match stroke {
             Some((width, join, miter)) => place.reach(width, join, miter),
             None => [0, 0],
         };
-        Some((
+        (
             place,
             [x0 - reach[0], y0 - reach[1], x1 + reach[0], y1 + reach[1]],
             reach,
-        ))
+        )
     }
 
     /// The rows a path record can paint inside the clip rows `clip`.
@@ -1002,8 +1134,11 @@ impl<'s> Painter<'s> {
         resources: &R,
         clip: (i32, i32),
     ) -> (i32, i32) {
-        match self.path_box(id, transform, stroke, resources) {
-            Some((_, [_, y0, _, y1], _)) => ((y0 >> 6).max(clip.0), ((y1 >> 6) + 1).min(clip.1)),
+        match resources.path(id) {
+            Some(path) => {
+                let (_, [_, y0, _, y1], _) = self.path_box(&path, transform, stroke);
+                ((y0 >> 6).max(clip.0), ((y1 >> 6) + 1).min(clip.1))
+            }
             None => (0, 0),
         }
     }
@@ -1011,19 +1146,13 @@ impl<'s> Painter<'s> {
     /// A path, filled or stroked: flattened into the cells a strip of rows
     /// at a time, each row's running sum of cells its coverage, combined
     /// with the clip as for a rounded rectangle.
-    fn path<R: Resources>(&mut self, band: &mut Band<'_>, p: &PathPaint<'_>, resources: &R) {
+    fn path(&mut self, band: &mut Band<'_>, p: &PathPaint<'_>) {
         if p.colour[3] == 0 {
             return;
         }
         let stroke = p.stroke.map(|(w, j, _, m)| (w, j, m));
-        let Some((place, [x0, y0, x1, y1], reach)) =
-            self.path_box(p.id, p.transform, stroke, resources)
-        else {
-            return;
-        };
-        let Some(path) = resources.path(p.id) else {
-            return;
-        };
+        let (place, [x0, y0, x1, y1], reach) = self.path_box(&p.path, p.transform, stroke);
+        let path = &p.path;
         let pen = p
             .stroke
             .map(|(width, join, cap, miter)| Pen::new(place, width, join, cap, miter));
@@ -1054,9 +1183,9 @@ impl<'s> Painter<'s> {
             };
             let culled = (y * 64 - reach[1], (y + rows) * 64 + reach[1]);
             match &pen {
-                None => flatten(&path, &place, culled, &mut Fill::new(&mut strip_cells)),
+                None => flatten(path, &place, culled, &mut Fill::new(&mut strip_cells)),
                 Some(pen) => flatten(
-                    &path,
+                    path,
                     &place,
                     culled,
                     &mut Stroke::new(&mut strip_cells, pen, culled),
@@ -1069,6 +1198,72 @@ impl<'s> Painter<'s> {
             y += rows;
         }
         self.cells = cells;
+    }
+
+    /// Entry `entry` of picture pack `res` mapped onto `dst`: each layer
+    /// drawn as the FILL_PATH or STROKE_PATH of its path with the
+    /// picture's transform, inside `dst` as CLIP_RECT clips. `colour` is
+    /// what layers of the record's paint take.
+    fn picture<R: Resources>(
+        &mut self,
+        band: &mut Band<'_>,
+        res: u16,
+        entry: u32,
+        dst: &Rect,
+        colour: Colour,
+        resources: &R,
+    ) {
+        if dst.w == 0 || dst.h == 0 {
+            return;
+        }
+        let Some(pack) = resources.picture(res) else {
+            return;
+        };
+        let Some(picture) = pack.entry(entry) else {
+            return;
+        };
+        let Ok(transform) = picture_transform(&picture.view_box, dst) else {
+            return;
+        };
+        let clip = self.clip;
+        self.clip = self.placed(dst);
+        self.layers(band, &picture, &pack, &transform, colour);
+        self.clip = clip;
+    }
+
+    /// The layers of `picture`, a picture of `pack`, each drawn as the
+    /// FILL_PATH or STROKE_PATH of its path with `transform`; a layer of
+    /// the record's paint in `colour`.
+    fn layers(
+        &mut self,
+        band: &mut Band<'_>,
+        picture: &Entry<'_>,
+        pack: &picture_pack::Pack<'_>,
+        transform: &Transform,
+        colour: Colour,
+    ) {
+        for layer in picture.iter() {
+            let Some(path) = pack.path(layer.path) else {
+                continue;
+            };
+            let p = PathPaint {
+                path,
+                transform,
+                colour: if layer.paint == PAINT_CURRENT {
+                    colour
+                } else {
+                    layer.colour
+                },
+                stroke: (layer.mode == MODE_STROKE).then_some((
+                    layer.width,
+                    layer.join,
+                    layer.cap,
+                    layer.miter_limit,
+                )),
+                evenodd: layer.mode == MODE_EVENODD,
+            };
+            self.path(band, &p);
+        }
     }
 
     /// Composite row `py` of a path from its cells, which start at column

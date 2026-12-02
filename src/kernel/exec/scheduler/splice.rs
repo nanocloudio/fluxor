@@ -204,6 +204,10 @@ pub enum AddError {
     GateRefused,
     /// Every isolation slot is held: a gated module would have none.
     IsolationSlotsExhausted,
+    /// A param the module's graph provisions has no value on this board. In
+    /// the node's graph the module is left unconstructed and the graph runs
+    /// without it.
+    Unprovisioned,
 }
 
 impl AddError {
@@ -231,6 +235,7 @@ impl AddError {
             | AddError::IsolationSlotsExhausted => answer::NO_SPACE,
             AddError::ChannelOpenFailed => answer::NO_MEMORY,
             AddError::Instantiate => answer::NOT_EXECUTABLE,
+            AddError::Unprovisioned => answer::NOT_FOUND,
             AddError::UnknownModule => answer::NOT_FOUND,
             AddError::HostProviderRefused => answer::DENIED,
             AddError::InterruptDomain => answer::WRONG_MODE,
@@ -271,6 +276,7 @@ impl AddError {
             AddError::ChannelOpenFailed => "channel open failed",
             AddError::BufferGroupRefused => "mailbox group refused",
             AddError::Instantiate => "instantiation failed",
+            AddError::Unprovisioned => "provisioned param has no value",
             AddError::WouldBlock => "load would block",
             AddError::StateCapExceeded => "state cap exceeded",
             AddError::BufferCapExceeded => "buffer cap exceeded",
@@ -1461,6 +1467,26 @@ fn complete_load(st: &mut StagedAdd) -> Result<bool, AddError> {
     }
 }
 
+/// Module `k` of the node's graph has a provisioned param with no value: the
+/// graph runs without it. The slot stays empty and is retired once seated,
+/// so its readers see no producer and its producers no reader, as for a
+/// module that has terminated, and no module waits on its readiness. Kept
+/// out of [`instantiate_next`], whose frame every workload add runs in.
+#[cold]
+#[inline(never)]
+fn leave_unconstructed(st: &mut StagedAdd, k: usize) -> Result<(), AddError> {
+    let slot = st.slot(k);
+    settle(st, k)?;
+    sched().ready[slot] = true;
+    super::finalize_module(
+        slot,
+        Some(AddError::Unprovisioned.code()),
+        "unconstructed",
+        " (unprovisioned)",
+    );
+    Ok(())
+}
+
 /// Instantiate module `done` and settle it: `false` when its load completes
 /// later and the node's graph holds it.
 #[inline(never)]
@@ -1482,18 +1508,36 @@ fn instantiate_next(st: &mut StagedAdd) -> Result<bool, AddError> {
             rollback(st, k + 1);
             return Err(AddError::WouldBlock);
         }
-        Err(err) => {
-            crate::error!(
-                "[splice] module {:#010x} at slot {slot}: {}",
-                entry.name_hash,
-                err.name()
-            );
-            rollback(st, k + 1);
-            return Err(err);
-        }
+        Err(err) => return instantiate_failed(st, k, entry.name_hash, err),
     }
     settle(st, k)?;
     Ok(true)
+}
+
+/// Module `k` was not instantiated. In the node's graph a module whose
+/// provisioned params have no value is left out and the graph runs; any
+/// other failure rolls the add back. Kept out of [`instantiate_next`], whose
+/// frame every workload add runs in.
+#[cold]
+#[inline(never)]
+fn instantiate_failed(
+    st: &mut StagedAdd,
+    k: usize,
+    name_hash: u32,
+    err: AddError,
+) -> Result<bool, AddError> {
+    if matches!(err, AddError::Unprovisioned) && st.authority == AddAuthority::Node {
+        leave_unconstructed(st, k)?;
+        return Ok(true);
+    }
+    crate::error!(
+        "[splice] module {:#010x} at slot {}: {}",
+        name_hash,
+        st.slot(k),
+        err.name()
+    );
+    rollback(st, k + 1);
+    Err(err)
 }
 
 /// Instantiate one module into `slot`: `Some` with a load that completes
@@ -1592,7 +1636,17 @@ fn instantiate_pic(
     ) {
         InstantiateResult::Done => Ok(None),
         InstantiateResult::Pending(pending) => Ok(Some(pending)),
-        InstantiateResult::Error(_) => Err(AddError::Instantiate),
+        refused => Err(refusal(&refused)),
+    }
+}
+
+/// The add's error for an instantiation that did not happen.
+#[cold]
+#[inline(never)]
+fn refusal(r: &InstantiateResult) -> AddError {
+    match r {
+        InstantiateResult::Unprovisioned => AddError::Unprovisioned,
+        _ => AddError::Instantiate,
     }
 }
 

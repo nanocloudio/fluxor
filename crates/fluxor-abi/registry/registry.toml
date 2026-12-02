@@ -515,7 +515,7 @@ route = "class"
   [[contract.op]]
   name = "FLASH_LAYOUT"
   op = 0x2A
-  gate = { handle = "global", arg = "out", max = 24 }
+  gate = { handle = "global", arg = "out", max = 28 }
 
   [[contract.op]]
   name = "MODULE_FLOW_BUDGET"

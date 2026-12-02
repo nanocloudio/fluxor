@@ -22,13 +22,13 @@ capabilities = ["video.draw", "video.raster"]
 # A faulted stream is logged with the fault and the byte offset, the frame
 # in progress is discarded, and records are skipped to the next STREAM.
 #
-# A RES_REF record names a glyph pack or a strike the instance holds in
-# place: an asset the graph gives one of the `pack` params
-# (`pack0: ${asset:<name>}`), which the build makes a program of the
-# instance. The module reads it where the node image keeps it and copies
-# nothing; it hashes each one once after it starts, a slice a step, and
-# takes no stream until that is done. A `pack` param on a target that does
-# not keep the asset readable in place is refused at construction.
+# A RES_REF record names a glyph pack, a strike, a path, a path pack or a
+# picture pack the instance holds in place: an asset the graph gives one of
+# the `pack` params (`pack0: ${asset:<name>}`), which the build makes a
+# program of the instance. The module reads it where the node image keeps
+# it and copies nothing; it hashes each one once after it starts, a slice a
+# step, and takes no stream until that is done. A `pack` param on a target
+# that does not keep the asset readable in place is refused at construction.
 #
 # ─── Parameters (TLV) ──────────────────────────────────────────────────
 # | Tag | Name           | Type | Default | Description |
@@ -41,7 +41,7 @@ capabilities = ["video.draw", "video.raster"]
 # | 6   | resource_bytes | u32  | 16384   | Bytes of defined resources live at once. |
 # | 7   | record_bytes   | u32  | 2048    | The largest record read: a producer keeps each RES_DATA and GLYPHS record within it. |
 # | 8   | surface_bytes  | u32  | 0       | The largest surface each raster input holds, in its own format; 0 for a graph with no surfaces. |
-# | 9-12 | pack0 … pack3 | str  | unset   | An asset RES_REF records may name: a `GPK1` glyph pack, one strike, a path or a path pack. |
+# | 9-12 | pack0 … pack3 | str  | unset   | An asset RES_REF records may name: a `GPK1` glyph pack, one strike, a path, a path pack or a `PPK1` picture pack. |
 # | 13  | path_bytes     | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of the widest stream. A path is drawn as many rows at a time as fit at the columns it reaches. |
 
 [[params]]
@@ -69,9 +69,9 @@ required = true
 # holds them where the target has the room.
 buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture"]
 pixmap_formats = ["rgba8", "rgb565"]
-glyph_formats = ["a1", "a8"]
+glyph_formats = ["a1", "a8", "picture", "rgba8"]
 max_depth = 8
 max_resources = 16
 damage = ["full"]

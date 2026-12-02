@@ -49,12 +49,13 @@ use crate::manifest::Manifest;
 /// Whether a params TLV tag is a node tag — mirrors the kernel's
 /// `scheduler::is_node_param_tag`: 0xF0–0xF7 (the restart settings 0xF2 and
 /// 0xF3, the trust class (0xF4), protection level 0xF5, quarantine partner 0xF7),
-/// ISR budget (0xFB), IRQ (0xFC) and device window (0xFD). Only the node's
-/// own graph grants them; a node refuses a workload module whose params carry
-/// one. The heap flags 0xF8–0xFA and the heap cap 0xEF act on the module's
-/// own heap and are not node tags.
+/// ISR budget (0xFB), IRQ (0xFC), device window (0xFD) and a provisioning
+/// reference (0xEC, which reads the node's provisioning record). Only the
+/// node's own graph grants them; a node refuses a workload module whose
+/// params carry one. The heap flags 0xF8–0xFA and the heap cap 0xEF act on
+/// the module's own heap and are not node tags.
 pub const fn is_node_param_tag(tag: u8) -> bool {
-    matches!(tag, 0xF0..=0xF7 | 0xFB..=0xFD)
+    matches!(tag, 0xF0..=0xF7 | 0xFB..=0xFD) || tag == fluxor_contracts::provision::REF_TAG
 }
 
 /// The first node tag in a params TLV, walked as the kernel walks it
@@ -736,7 +737,7 @@ mod tests {
             None
         );
         // Each node tag, behind an ordinary entry.
-        for tag in [0xF2, 0xF3, 0xF4, 0xF5, 0xF7, 0xFB, 0xFC, 0xFD] {
+        for tag in [0xF2, 0xF3, 0xF4, 0xF5, 0xF7, 0xFB, 0xFC, 0xFD, 0xEC] {
             assert_eq!(params_node_tag(&tlv(&[1, 1, 0, tag, 1, 0], &[])), Some(tag));
         }
         // A wrong length still counts.

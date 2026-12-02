@@ -850,14 +850,50 @@ pub fn publish_project_into(
     // same lock to open it. The plan is made under the lock, so no other
     // publish lands between it and the commit.
     let txn = store.begin_publish()?;
+    let index = store.read_index()?;
     let plan = store.plan_publish(
-        &store.read_index()?,
+        &index,
         &identity.name,
         &identity.version,
         &prepared,
         deps.as_deref(),
         &retire_refs,
     )?;
+    // The published set moves to this tree's epoch as a whole, or not at
+    // all ([`tags_left_behind`]). A dry run reports what the publish would
+    // refuse: ci's packaging check stages a subset of kinds while the tree
+    // is ahead of the store.
+    let moving: std::collections::BTreeSet<String> =
+        plan.repointed.union(&plan.retired).cloned().collect();
+    let behind = tags_left_behind(
+        &index.manifests,
+        &moving,
+        &identity.name,
+        &identity.version,
+        &epoch_hex,
+        |d| {
+            let ann = crate::oci_store::ANN_ABI_SURFACE;
+            Ok(match d.annotations.get(ann) {
+                Some(epoch) => Some(epoch.clone()),
+                None => store.read_manifest(d)?.annotations.get(ann).cloned(),
+            })
+        },
+    )?;
+    if !behind.is_empty() {
+        let refusal = format!(
+            "this publish would leave {} of {}'s artefacts at another epoch than this \
+             tree's {}, a mixed set every consumer refuses:\n  {}\nbuild them and publish \
+             them with the rest",
+            behind.len(),
+            identity.name,
+            &epoch_hex[..12],
+            behind.join("\n  ")
+        );
+        if !mode.dry_run {
+            return Err(Error::Config(refusal));
+        }
+        println!("\nthe publish would refuse: {refusal}");
+    }
     if mode.dry_run || mode.strict_pins {
         let report = store.displacement_report(&plan, &pr)?;
         print!(
@@ -1219,6 +1255,72 @@ fn runtimes_to_retire(
     stale.sort();
     stale.dedup();
     stale
+}
+
+/// This project's current tags (`:<version>` and `:latest`) in the store's
+/// `index` that a publish at `epoch_hex`, moving the tags in `moving`
+/// (those it repoints or retires), would leave at another epoch, one line
+/// each, with what brings it current.
+///
+/// A publish moves the project's set to its tree's epoch as a whole. A tag
+/// it neither repoints nor retires keeps the epoch it was published at, and
+/// beside the repointed ones it makes a mixed-epoch set that every
+/// consumer's `fluxor update` refuses. The sweep skips a runtime or board
+/// kernel that is not built, and `--only` skips whole kinds; either can
+/// leave one. `epoch_of` reads a tag's epoch from its manifest (`None` for
+/// a manifest that carries none, the project index).
+fn tags_left_behind(
+    index: &[crate::oci_store::Descriptor],
+    moving: &std::collections::BTreeSet<String>,
+    project: &str,
+    version: &str,
+    epoch_hex: &str,
+    epoch_of: impl Fn(&crate::oci_store::Descriptor) -> Result<Option<String>>,
+) -> Result<Vec<String>> {
+    use crate::oci_store::{ANN_PROJECT, ANN_REF_NAME};
+    let current = |d: &crate::oci_store::Descriptor| -> Option<(String, String)> {
+        if d.annotations.get(ANN_PROJECT).map(String::as_str) != Some(project) {
+            return None;
+        }
+        let reference = d.annotations.get(ANN_REF_NAME)?;
+        let (body, ver) = reference.rsplit_once(':')?;
+        (ver == version || ver == "latest").then(|| (body.to_string(), reference.clone()))
+    };
+    // One line per artefact: its `:<version>` tag, else its `:latest`.
+    let mut by_body: BTreeMap<String, &crate::oci_store::Descriptor> = BTreeMap::new();
+    for d in index {
+        let Some((body, reference)) = current(d) else {
+            continue;
+        };
+        if moving.contains(&reference) {
+            continue;
+        }
+        if reference.ends_with(":latest") && by_body.contains_key(&body) {
+            continue;
+        }
+        by_body.insert(body, d);
+    }
+    let mut out = Vec::new();
+    for (body, d) in by_body {
+        let Some(epoch) = epoch_of(d)? else {
+            continue;
+        };
+        if epoch == epoch_hex {
+            continue;
+        }
+        let reference = &d.annotations[ANN_REF_NAME];
+        let short = &epoch[..epoch.len().min(12)];
+        let remedy = match body.strip_prefix("fluxor/run/").and_then(|rest| {
+            BOARD_KERNEL_FILES
+                .iter()
+                .find_map(|f| rest.strip_prefix(f).and_then(|r| r.strip_prefix('-')))
+        }) {
+            Some(board) => format!("build it: `make firmware TARGET={board}`"),
+            None => "not built, or a kind this publish leaves out".to_string(),
+        };
+        out.push(format!("{reference} (at {short}): {remedy}"));
+    }
+    Ok(out)
 }
 
 /// Record a green `fluxor ci` run: the per-artifact input digests the
@@ -1818,6 +1920,154 @@ mod tests {
             .contains_key(crate::oci_store::ANN_INPUT_DIGEST));
         let tar = store.read_blob(&manifest.layers[0].digest).unwrap();
         assert_eq!(&tar[257..262], b"ustar");
+    }
+
+    /// A publish moves the project's set to one epoch or refuses: an
+    /// artefact it would leave at another epoch (here a source tree the
+    /// publish does not carry) names itself, and nothing is written. A dry
+    /// run reports the refusal and succeeds.
+    #[test]
+    fn a_publish_that_would_leave_an_artefact_at_another_epoch_is_refused() {
+        use crate::oci_store::{ArtifactMeta, OciStore};
+        let scratch = tempfile::tempdir().unwrap();
+        let pr = scratch.path().join("proj");
+        std::fs::create_dir_all(pr.join("modules/common")).unwrap();
+        std::fs::write(
+            pr.join("fluxor.toml"),
+            "[project]\nname = \"testproj\"\nversion = \"0.0.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(pr.join("modules/common/core.rs"), "pub fn v() {}\n").unwrap();
+
+        let store_dir = scratch.path().join("store");
+        let _env = crate::oci_store::test_env_lock();
+        std::env::set_var("FLUXOR_STORE", &store_dir);
+        std::env::set_var("FLUXOR_WORKSPACE", scratch.path().join("no-workspace.toml"));
+
+        // An artefact of this project published at another epoch.
+        let stale_epoch = "00".repeat(32);
+        let store = OciStore::open(store_dir.clone()).unwrap();
+        let meta = ArtifactMeta {
+            project: "testproj",
+            provenance: "local-build",
+            source_rev: None,
+            abi_surface_hex: &stale_epoch,
+            input_digest_hex: None,
+            ci_digest_hex: None,
+        };
+        let stale = store
+            .prepare_source(
+                "testproj-extra",
+                "0.0.1",
+                &[("extra.rs".to_string(), b"pub fn e() {}\n".to_vec())],
+                &meta,
+            )
+            .unwrap();
+        let txn = store.begin_publish().unwrap();
+        let plan = store
+            .plan_publish(
+                &store.read_index().unwrap(),
+                "testproj",
+                "0.0.1",
+                std::slice::from_ref(&stale),
+                None,
+                &[],
+            )
+            .unwrap();
+        store.commit_plan(&txn, plan, vec![stale], None).unwrap();
+        drop(txn);
+        let before = tree_bytes(&store_dir);
+
+        let refused = publish_project_to_store(&pr, &["source"], false);
+        let dry = super::publish_project_with_mode(
+            &pr,
+            &["source"],
+            false,
+            super::PublishMode {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        let after = tree_bytes(&store_dir);
+        std::env::remove_var("FLUXOR_STORE");
+        std::env::remove_var("FLUXOR_WORKSPACE");
+
+        let err = refused.unwrap_err().to_string();
+        assert!(
+            err.contains("testproj/src/testproj-extra:0.0.1 (at 000000000000)"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("testproj-common"),
+            "the repointed artefact is current: {err}"
+        );
+        assert!(
+            dry.is_ok(),
+            "a dry run reports, it does not refuse: {dry:?}"
+        );
+        assert!(before == after, "a refused publish writes nothing");
+    }
+
+    /// A board kernel left behind names the build that brings it current;
+    /// another project's tags, moving tags and tags at the publish's
+    /// epoch are not left behind; an artefact's `:latest` and `:<version>`
+    /// make one line.
+    #[test]
+    fn a_board_kernel_left_behind_names_its_firmware_build() {
+        use super::tags_left_behind;
+        use crate::oci_store::{Descriptor, ANN_PROJECT, ANN_REF_NAME};
+        let tag = |project: &str, r: &str| {
+            let mut a = BTreeMap::new();
+            a.insert(ANN_PROJECT.into(), project.into());
+            a.insert(ANN_REF_NAME.into(), r.into());
+            Descriptor {
+                media_type: crate::oci_store::MT_OCI_MANIFEST.into(),
+                digest: format!("sha256:{r}"),
+                size: 0,
+                annotations: a,
+            }
+        };
+        let descs = vec![
+            tag("fluxor", "fluxor/run/firmware.bin-pi5:latest"),
+            tag("fluxor", "fluxor/run/firmware.bin-pi5:0.0.1"),
+            tag("fluxor", "fluxor/run/firmware.elf-pico2w:0.0.1"),
+            tag("fluxor", "aarch64/tls:0.0.1"),
+            tag("fluxor", "aarch64/dns:0.0.1"),
+            tag("fluxor", "aarch64/dns:0.0.0"),
+            tag("fluxor", "fluxor/meta:latest"),
+            tag("acorn", "aarch64/acorn_store:0.0.1"),
+        ];
+        let moving: std::collections::BTreeSet<String> =
+            ["fluxor/run/firmware.elf-pico2w:0.0.1".to_string()].into();
+        let epoch_of = |d: &Descriptor| {
+            let r = &d.annotations[ANN_REF_NAME];
+            Ok(if r.starts_with("fluxor/meta") {
+                None
+            } else if r.starts_with("aarch64/tls") {
+                Some("bb".repeat(32))
+            } else {
+                Some("aa".repeat(32))
+            })
+        };
+        let got = tags_left_behind(
+            &descs,
+            &moving,
+            "fluxor",
+            "0.0.1",
+            &"bb".repeat(32),
+            epoch_of,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                "aarch64/dns:0.0.1 (at aaaaaaaaaaaa): not built, or a kind this publish leaves out"
+                    .to_string(),
+                "fluxor/run/firmware.bin-pi5:0.0.1 (at aaaaaaaaaaaa): build it: `make firmware \
+                 TARGET=pi5`"
+                    .to_string(),
+            ]
+        );
     }
 
     /// Fluxor publishes the three module crates as their own trees,

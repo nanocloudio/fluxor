@@ -165,6 +165,9 @@ pub enum InstantiateResult {
     Pending(crate::kernel::module::loader::DynamicModulePending),
     /// Fatal error
     Error(i32),
+    /// A provisioned param has no value on this board: the module is left
+    /// unconstructed (`hal::RuntimeParams::Unprovisioned`).
+    Unprovisioned,
 }
 
 /// Instantiate one module; its large locals live in this frame alone.
@@ -297,6 +300,7 @@ pub fn instantiate_one_module(
             );
             return InstantiateResult::Error(-1);
         }
+        hal::RuntimeParams::Unprovisioned => return InstantiateResult::Unprovisioned,
     };
 
     // Full instantiation via start_new, as the new module: any syscall made

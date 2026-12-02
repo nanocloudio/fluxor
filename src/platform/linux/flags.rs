@@ -83,6 +83,10 @@ pub struct RuntimeFlags {
     pub workload_builders: Option<u32>,
     /// `--param-store`: the file of runtime parameter overrides.
     pub param_store: Option<PathBuf>,
+    /// `--provision`: the file holding the provisioning record the graph's
+    /// `${provision:<key>}` params resolve from (`fluxor run --provision`
+    /// extracts it from a UF2).
+    pub provision: Option<PathBuf>,
     /// `--drain-ms`: how long a stop signal's drain waits.
     pub drain_ms: Option<u64>,
     /// `--proc-root`: the directory the node's commands run in.
@@ -189,6 +193,8 @@ Usage: fluxor-linux --image <node.img> [options] [-- <app args>]
                               The capabilities a workload may add
       --workload-builders <n> Workloads realised at once (default: 4)
       --param-store <path>    The runtime parameter override file
+      --provision <path>      The provisioning record the graph's provisioned
+                              params resolve from
       --drain-ms <ms>         How long a stop signal's drain waits
       --proc-root <dir>       The directory node commands run in
       --proc-allow <a,b,..>   The commands the node may run
@@ -261,6 +267,7 @@ pub fn parse(args: &[String]) -> Result<Option<RuntimeFlags>, String> {
                 );
             }
             "--param-store" => f.param_store = Some(value(name)?.into()),
+            "--provision" => f.provision = Some(value(name)?.into()),
             "--drain-ms" => f.drain_ms = Some(ms(value(name)?, name)?),
             "--proc-root" => f.proc_root = Some(value(name)?.into()),
             "--proc-allow" => f.proc_allow = list(&value(name)?),

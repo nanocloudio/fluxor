@@ -261,25 +261,35 @@ pub fn stage_package(
     } else {
         (package.to_path_buf(), None)
     };
-    let docs = if dir.join("graph.yaml").is_file() {
-        dir.clone()
-    } else {
-        // An emitted root carries each process host's documents under its
-        // target's name.
-        crate::target::process_hosts()
-            .map(|h| dir.join(h.name))
-            .find(|d| d.join("graph.yaml").is_file())
-            .unwrap_or_else(|| dir.clone())
-    };
+    // An emitted root carries each process host's documents under its
+    // target's name; a flat directory carries one target's itself.
+    let docs = crate::target::process_hosts()
+        .map(|h| dir.join(h.name))
+        .find(|d| d.join("workload.json").is_file())
+        .unwrap_or_else(|| dir.clone());
     let read = |name: &str| -> Result<Vec<u8>> {
         fs::read(docs.join(name))
             .map_err(|e| Error::Config(format!("package {}: {name}: {e}", docs.display())))
     };
     let workload_json = String::from_utf8(read("workload.json")?)
         .map_err(|e| Error::Config(format!("workload.json: {e}")))?;
-    let resources_json = read("resources.json")?;
-    let graph_yaml = read("graph.yaml")?;
     let manifest = fluxor_tools::workload::parse_manifest(&workload_json).map_err(Error::Config)?;
+    // Every implementation whose documents this directory carries: its
+    // resource profile, then its graph.
+    let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..manifest.implementations.len() {
+        let (graph, resources) = fluxor_tools::workload::implementation_files(&manifest, i);
+        if docs.join(&graph).is_file() && !documents.iter().any(|(n, _)| *n == graph) {
+            documents.push((resources.clone(), read(&resources)?));
+            documents.push((graph.clone(), read(&graph)?));
+        }
+    }
+    if documents.is_empty() {
+        return Err(Error::Config(format!(
+            "package {}: no implementation's graph is there",
+            docs.display()
+        )));
+    }
     let report = fluxor_tools::workload::validate(&manifest);
     if !report.is_ok() {
         return Err(Error::Config(format!(
@@ -310,8 +320,7 @@ pub fn stage_package(
         .prepare_package(
             &PackageArtifact {
                 workload_json: &workload_json,
-                resources_json: &resources_json,
-                graph_yaml: &graph_yaml,
+                documents: &documents,
                 modules: &modules,
                 ref_name: &reference,
             },

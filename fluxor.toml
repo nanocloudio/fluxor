@@ -318,6 +318,12 @@ reason = """Integration tests that surface a subprocess's output to the test run
 for diagnosis on failure."""
 
 [[ci.hygiene.allow_crate_root]]
+files = ["tools/tests/applet_verbs.rs"]
+lints = ["clippy::print_stderr"]
+reason = """An end-to-end suite that says on the test runner's stderr why it skipped \
+where the host runtime is not built."""
+
+[[ci.hygiene.allow_crate_root]]
 files = [
     "tools/tests/continuity_placement.rs",
     "tools/tests/exec_composes_per_launch.rs",
@@ -362,6 +368,7 @@ files = [
     "tests/harness/tests/common/graph.rs",
     "tests/harness/tests/common/object_exchange_rig.rs",
     "tests/harness/tests/font_bake.rs",
+    "tests/harness/tests/font_bake_colour.rs",
     "tests/harness/tests/rescue_tunnel_core.rs",
     "tests/harness/tests/tls_label_identity.rs",
 ]

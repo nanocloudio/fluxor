@@ -74,7 +74,9 @@ Source: `crates/fluxor-abi/src/contracts/encoded.rs` (`abi::contracts::encoded`)
 
 ### 1.2 The draw list
 
-Source: `crates/fluxor-abi/src/contracts/video_draw.rs` (`abi::contracts::video_draw`).
+Source: `crates/fluxor-abi/src/contracts/video_draw.rs` (`abi::contracts::video_draw`);
+picture packs in `crates/fluxor-abi/src/contracts/picture_pack.rs`
+(`abi::contracts::picture_pack`).
 
 `VideoDraw` carries a draw list: an application that draws its own
 interface sends drawing records, and a consumer rasterises them. A
@@ -88,10 +90,10 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
 | Group | Records |
 |---|---|
 | Stream control | `STREAM` (surface extent, band height, nesting depth, resource limits, the producer's generation), `END` |
-| Resources | `RES_DEF` and `RES_DATA` (a glyph strike, a pixmap or a path, usable once whole and its SHA-256 matches), `RES_DROP`, `RES_REF` (bytes the consumer already holds, found by digest: a glyph pack or strike, a path or a path pack) |
+| Resources | `RES_DEF` and `RES_DATA` (a glyph strike, a pixmap or a path, usable once whole and its SHA-256 matches), `RES_DROP`, `RES_REF` (bytes the consumer already holds, found by digest: a glyph pack or strike, a path, a path pack or a picture pack) |
 | Frames and bands | `FRAME` (generation, revision, damage), `BAND`, `COMMIT` |
 | Paint state | `SAVE`, `RESTORE`, `CLIP_RECT`, `CLIP_RRECT`, `TRANSLATE`, `CURRENT_COLOR` |
-| Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `FILL_PATH`, `STROKE_PATH` |
+| Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `FILL_PATH`, `STROKE_PATH`, `PICTURE` |
 
 - **Frames.** Records from `FRAME` to `COMMIT` are one frame, composited
   in stream order. `damage` is the region the frame repaints.
@@ -121,12 +123,45 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
   header comment states every step, and the conformance vectors pin it.
   An icon or a gauge face costs a few bytes a frame to draw again: a
   row of icons is one path resource each and one record each a frame.
+- **Pictures.** A picture pack (`abi::contracts::picture_pack`, `PPK1`)
+  is a build asset the consumer holds in place: one table of shared
+  paths and, for each picture, a view box and an ordered list of layers,
+  each a path and its paint (a colour, or the colour the drawing record
+  names), filled by a rule or stroked. `RES_REF` names the whole pack
+  (kind `PICTURE_PACK`); it is usable only when every path and layer in
+  it is valid within the consumer's path limits, and a consumer without
+  `stroke_path` refuses a pack whose flags say a layer strokes.
+  `PICTURE` (`[res][entry][dst rect][colour]`) maps entry `entry`'s view
+  box onto `dst` by an integer scale and translation and draws each
+  layer exactly as the `FILL_PATH` or `STROKE_PATH` of its path would,
+  clipped to `dst`. So any producer draws a named, multi-coloured icon
+  with one record, without holding the paint itself, and a layer of the
+  record's colour follows the current colour as a flagged path does. A
+  view box more than 32 times smaller than its `dst` is a fault: a
+  producer normalises view boxes to its largest draw size at build.
+- **Colour glyphs.** A glyph pack (`abi::contracts::glyph_pack`) is in
+  one of four formats (`glyph_formats`): `a1` and `a8` hold coverage
+  bitmaps a run paints in its colour; `rgba8` holds colour bitmaps at
+  each strike's exact ppem, composited as they are (the run's colour is
+  not read), as a `PIXMAP` of one texel a pixel would; `picture` holds a
+  picture pack and draws each glyph's layers at any ppem, the `RES_REF`
+  selector, as a scale of `ppem / units_per_em` on paths in font units,
+  each layer exactly as its `FILL_PATH` would. Layers of the run's colour
+  follow it, or the current colour under the flag, so an emoji's
+  foreground keeps the text's colour. A consumer takes `picture` with
+  `picture` and `fill_path` among its operations. `font_bake` makes
+  `picture` packs from a font's `COLR` (version 0, and version 1's solid
+  layers and transforms) with `CPAL` palette 0, and `rgba8` packs from its
+  `CBDT` or `sbix` PNG strikes, resampled to each strike in linear light;
+  a colour glyph it cannot draw exactly (a gradient) is left out and
+  named on its `diagnostics`, never approximated.
 - **The current colour.** `CURRENT_COLOR` sets a colour in the paint
   state (opaque black at `FRAME` and every `BAND`, saved and restored
   with the rest). Flag `0x01` on `FILL_RECT`, `FILL_RRECT`, `BORDER`
-  (all four sides), `GLYPHS`, `FILL_PATH` or `STROKE_PATH` paints in it,
-  so a retained frame changes the colour of every flagged record with
-  one record, and an icon takes the colour of where it is drawn.
+  (all four sides), `GLYPHS`, `FILL_PATH`, `STROKE_PATH` or `PICTURE`
+  (its layers of the record's colour) paints in it, so a retained frame
+  changes the colour of every flagged record with one record, and an
+  icon takes the colour of where it is drawn.
 - **Faults.** A record out of place, a value out of range, a resource
   that cannot be used or resolved, or a limit of the consumer exceeded
   is a stream fault: the consumer discards the frame in progress, keeps
@@ -153,9 +188,9 @@ the time one costs.
 
 | Fact | Values | Edge rule |
 |---|---|---|
-| `ops` | `fill_rect fill_rrect border pixmap glyphs clip_rect clip_rrect translate surface res_ref fill_path stroke_path current_color` | producer ⊆ consumer |
+| `ops` | `fill_rect fill_rrect border pixmap glyphs clip_rect clip_rrect translate surface res_ref fill_path stroke_path current_color picture` | producer ⊆ consumer |
 | `pixmap_formats` | `rgba8 rgb565` | producer ⊆ consumer |
-| `glyph_formats` | `a1 a8` | producer ⊆ consumer |
+| `glyph_formats` | `a1 a8 picture rgba8` | producer ⊆ consumer |
 | `max_depth`, `max_resources`, `resource_bytes` | u32 | producer ≤ consumer |
 | `frame_bytes` | u32 | producer's largest frame ≤ what the consumer retains; a consumer declaring 0 retains nothing |
 | `band_rows` | u32 | when the consumer's `frame_bytes` is 0, the producer is banded in bands no taller than the consumer's |
@@ -209,6 +244,16 @@ build-time check on top of it.
 - **Reading.** The content type is `Streamed`: a region of a large frame
   is bigger than a small target's ring, and the header states the
   record's length.
+- **As a body.** One whole-surface record is also the body of an
+  `exchange` answer carrying a picture (an image decoded, a thumbnail, a
+  frame rendered elsewhere), typed
+  `application/vnd.nanocloud.fluxor.video-raster.v1`. A requester learns
+  the extent from the first 20 bytes. It names the formats it takes in
+  `accept`, as that media type with a `format` parameter, most wanted
+  first; a provider answers in the first it writes, or REFUSED.
+  Transforming one resource is a request with an answer; a stream of
+  pictures stays on `VideoRaster` edges, which have time and no
+  per-item answer.
 
 `video.raster` facts:
 
@@ -221,7 +266,7 @@ build-time check on top of it.
 | Module | Role | Regions |
 |---|---|---|
 | `draw_raster` | producer | damage regions, a band at a time |
-| `wasm_browser_image_codec` | producer | one whole-surface region a decoded picture |
+| `wasm_browser_image_codec` | producer | one whole-surface region a decoded picture; as an `exchange` provider, one record a request at natural size |
 | `wasm_browser_display_capture` | producer | one whole-surface region a captured frame |
 | `wasm_browser_canvas` | consumer | both kinds, RGB565 and RGBA8, up to its `width` x `height` |
 | the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096; file mode writes one PPM a presented frame |

@@ -256,14 +256,11 @@ fn linux_release_module_handles(_module_idx: crate::kernel::exec::scheduler::Mod
     // live for the process.
 }
 
-/// The params a module is handed: compiled params in place unless the
-/// parameter store holds an override for it (`param_store::runtime_params`).
+/// The params a module is handed: compiled params in place unless it has
+/// provisioned params or the parameter store holds an override for it
+/// (`param_store::merged_params`).
 fn linux_runtime_params(module_id: u16, compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
-    use crate::kernel::sys::hal::RuntimeParams;
-    match param_store::merged_params(module_id, compiled) {
-        None => RuntimeParams::Compiled,
-        Some((ptr, len)) => RuntimeParams::Merged(ptr, len),
-    }
+    param_store::merged_params(module_id, compiled)
 }
 
 pub(super) static LINUX_HAL_OPS: HalOps = HalOps {

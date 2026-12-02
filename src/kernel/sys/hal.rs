@@ -737,6 +737,39 @@ pub enum RuntimeParams {
     /// The merge needs this many bytes and the platform cannot hold them.
     /// The instance is refused, never handed a truncated config.
     TooLarge(usize),
+    /// A param the graph provisions (`${provision:<key>}`) has no value in
+    /// the board's provisioning record, or one the param does not take. The
+    /// platform has said which; the instance is left unconstructed and the
+    /// rest of the graph runs.
+    Unprovisioned,
+}
+
+impl RuntimeParams {
+    /// Say once why a module's provisioned params could not be resolved,
+    /// and answer [`RuntimeParams::Unprovisioned`]: the platform's answer
+    /// for a module whose references the provisioning record does not
+    /// satisfy (`fluxor_contracts::provision::resolve`).
+    pub fn unprovisioned(why: fluxor_contracts::provision::Unresolved<'_>) -> RuntimeParams {
+        use fluxor_contracts::provision::Unresolved;
+        fn text(b: &[u8]) -> &str {
+            core::str::from_utf8(b).unwrap_or("?")
+        }
+        match why {
+            Unresolved::Missing { key, label } => {
+                crate::warn!("[provision] missing {} for {}", text(key), text(label));
+            }
+            Unresolved::Malformed { key, label } => {
+                crate::warn!("[provision] malformed {} for {}", text(key), text(label));
+            }
+            Unresolved::BadReference => {
+                crate::warn!("[provision] a reference in the params does not decode");
+            }
+            Unresolved::TooBig => {
+                crate::warn!("[provision] the resolved params do not fit the merge buffer");
+            }
+        }
+        RuntimeParams::Unprovisioned
+    }
 }
 
 #[inline(always)]

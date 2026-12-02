@@ -77,6 +77,7 @@ pub(crate) use fluxor_tools::store_sync;
 pub(crate) use fluxor_tools::packaging;
 pub(crate) use fluxor_tools::project;
 pub(crate) use fluxor_tools::provider_chain;
+mod provision;
 pub(crate) use fluxor_tools::stack;
 pub mod reconfigure;
 pub(crate) use fluxor_tools::render_template;
@@ -129,13 +130,7 @@ fn main() {
     if let Some(stem) = argv0_stem {
         if stem != "fluxor" {
             let args: Vec<String> = std::env::args().skip(1).collect();
-            match workload_src::exec_applet(&stem, &args, None, None, false) {
-                Ok(()) => std::process::exit(0),
-                Err(e) => {
-                    eprintln!("\x1b[1;31mError:\x1b[0m {e}");
-                    std::process::exit(1);
-                }
-            }
+            workload_src::exec_applet(&stem, &args, None, None, false);
         }
     }
 
@@ -195,6 +190,7 @@ fn main() {
             params,
             params_file,
             ca,
+            provision,
             module_root,
             runtime_flags,
             args,
@@ -248,6 +244,7 @@ fn main() {
                         list,
                         open,
                         ca,
+                        provision,
                         module_root,
                         params,
                         runtime_flags,
@@ -269,12 +266,14 @@ fn main() {
             package_modules,
             runtime,
             applet,
+            assets_dir,
         } => workload_src::compose_launch_image(
             &graph,
             &output,
             &package_modules,
             &runtime,
             applet.as_deref(),
+            assets_dir.as_deref(),
             verbose,
         ),
         Commands::Applet { action } => match action {
@@ -289,6 +288,23 @@ fn main() {
             config,
             module_root,
         } => cmd_flash(&config, module_root.as_deref(), verbose),
+        Commands::Provision {
+            target,
+            image,
+            values,
+            set,
+            set_file,
+            output,
+            flash,
+        } => cmd_provision(&ProvisionArgs {
+            target,
+            image,
+            values,
+            set,
+            set_file,
+            output,
+            flash,
+        }),
         Commands::RenderTemplate {
             template,
             vars,

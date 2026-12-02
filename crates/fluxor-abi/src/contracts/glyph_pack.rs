@@ -15,8 +15,17 @@
 // variant is a new position there and a new strike encoding here; nothing
 // else in the pack changes.
 //
-//   a1 — a bit a pixel, most significant bit first, rows padded to bytes
-//   a8 — a coverage byte a pixel, 0 transparent to 255 opaque
+//   a1      — a bit a pixel, most significant bit first, rows padded to
+//             bytes
+//   a8      — a coverage byte a pixel, 0 transparent to 255 opaque
+//   picture — each glyph a picture: the pack holds a picture pack, and a
+//             glyph draws its entry at any ppem (the COLR model)
+//   rgba8   — each glyph a colour bitmap at the strike's ppem, four bytes a
+//             pixel, red, green, blue, alpha, not premultiplied (the CBDT
+//             and sbix model)
+//
+// A pack of format `picture` has no `strk`; it has `pict` and `cglf`. Every
+// other format has `strk` and neither of those.
 //
 // LAYOUT. Little-endian. A 16-byte header, then a section directory sorted by
 // tag, then the sections, each 4-byte aligned:
@@ -50,7 +59,17 @@
 //         [w u16][h u16][left i16][top i16][offset u32], `offset` from the
 //         start of the strike's bitmap bytes. `ids` are sorted. `left` is the
 //         bitmap's first column right of the pen, `top` its first row above
-//         the baseline, in pixels; y grows down within the bitmap.
+//         the baseline, in pixels; y grows down within the bitmap. An rgba8
+//         strike is exact: its bitmaps are at its ppem, and no consumer
+//         scales them.
+//   pict  a whole `picture_pack` (PPK1). A path coordinate of one font unit
+//         is 64 (one pixel's fx), y down, the origin at the pen on the
+//         baseline; each entry's view box is its glyph's bounds.
+//   cglf  [glyphs u32][ids u16 × glyphs, padded to 4][entry u32 × glyphs]:
+//         the glyphs that have a colour drawing, by the font's glyph id,
+//         sorted, and the `pict` entry each draws. A glyph absent from `ids`
+//         has no colour drawing and draws nothing. As in a strike, a glyph
+//         is named in a draw list by its position in `ids`.
 //
 // Readers skip sections whose tags they do not know.
 
@@ -62,8 +81,10 @@ pub const MAGIC: [u8; 4] = *b"GPK1";
 /// Format bytes: positions in `vocabulary::GLYPH_FORMATS`.
 pub const FORMAT_A1: u8 = 0;
 pub const FORMAT_A8: u8 = 1;
+pub const FORMAT_PICTURE: u8 = 2;
+pub const FORMAT_RGBA8: u8 = 3;
 /// Number of allocated format bytes.
-pub const FORMAT_COUNT: u8 = 2;
+pub const FORMAT_COUNT: u8 = 4;
 
 pub const HEADER: usize = 16;
 pub const DIR_ENTRY: usize = 12;
@@ -93,6 +114,8 @@ pub const TAG_GSUB: u32 = tag(b"GSUB");
 pub const TAG_GPOS: u32 = tag(b"GPOS");
 pub const TAG_KERN: u32 = tag(b"kern");
 pub const TAG_STRIKES: u32 = tag(b"strk");
+pub const TAG_PICTURES: u32 = tag(b"pict");
+pub const TAG_COLOUR_GLYPHS: u32 = tag(b"cglf");
 
 /// The face's vertical metrics and decoration positions, font units.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -186,8 +209,11 @@ pub struct Pack<'a> {
 
 impl<'a> Pack<'a> {
     /// Check the header, the directory and the sections every reader needs
-    /// (`cmap`, `hmtx`, `mtrc`), and the format byte. `None` when any is
-    /// malformed or the format is unallocated.
+    /// (`cmap`, `hmtx`, `mtrc`), the format byte, and for a `picture` pack
+    /// that `pict` is present and `cglf` is whole and sorted with entries
+    /// below the picture pack's count. `None` when any is malformed or the
+    /// format is unallocated. The picture pack itself is checked by its own
+    /// reader (`picture_pack::Pack::parse`), once, by whoever draws it.
     pub fn parse(bytes: &'a [u8]) -> Option<Pack<'a>> {
         if bytes.get(..4)? != MAGIC {
             return None;
@@ -236,7 +262,35 @@ impl<'a> Pack<'a> {
             return None;
         }
         p.section(TAG_METRICS).and_then(Metrics::from_bytes)?;
+        if format == FORMAT_PICTURE {
+            let pictures = p.section(TAG_PICTURES)?;
+            let entries = le::u32_at(pictures, 8)?;
+            let c = ColourGlyphs::parse(p.section(TAG_COLOUR_GLYPHS)?)?;
+            for i in 0..c.len() {
+                if c.entry(i)? >= entries {
+                    return None;
+                }
+            }
+        } else if p.section(TAG_PICTURES).is_some() || p.section(TAG_COLOUR_GLYPHS).is_some() {
+            return None;
+        }
         Some(p)
+    }
+
+    /// A `picture` pack's picture pack (`pict`), unchecked.
+    pub fn pictures(&self) -> Option<&'a [u8]> {
+        if self.format != FORMAT_PICTURE {
+            return None;
+        }
+        self.section(TAG_PICTURES)
+    }
+
+    /// A `picture` pack's colour glyph table (`cglf`).
+    pub fn colour_glyphs(&self) -> Option<ColourGlyphs<'a>> {
+        if self.format != FORMAT_PICTURE {
+            return None;
+        }
+        ColourGlyphs::parse(self.section(TAG_COLOUR_GLYPHS)?)
     }
 
     /// The whole pack.
@@ -383,6 +437,83 @@ impl<'a> Pack<'a> {
     }
 }
 
+/// A `picture` pack's colour glyphs (`cglf`), read in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourGlyphs<'a> {
+    count: usize,
+    ids: &'a [u8],
+    entries: &'a [u8],
+}
+
+impl<'a> ColourGlyphs<'a> {
+    /// The table at the front of `s`: `None` when it does not fit or its
+    /// ids are not strictly increasing.
+    pub fn parse(s: &'a [u8]) -> Option<ColourGlyphs<'a>> {
+        let count = le::u32_at(s, 0)? as usize;
+        let ids_end = count.checked_mul(2)?.checked_add(4)?;
+        let ids = s.get(4..ids_end)?;
+        let e0 = ids_end.checked_add(3)? & !3;
+        let entries = s.get(e0..e0.checked_add(count.checked_mul(4)?)?)?;
+        let mut last = None;
+        for i in 0..count {
+            let g = le::read_u16(ids, i * 2);
+            if last.is_some_and(|l| g <= l) {
+                return None;
+            }
+            last = Some(g);
+        }
+        Some(ColourGlyphs {
+            count,
+            ids,
+            entries,
+        })
+    }
+
+    /// Glyphs with a colour drawing.
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// The font's glyph id at position `index`.
+    pub fn glyph(&self, index: usize) -> Option<u16> {
+        if index >= self.count {
+            return None;
+        }
+        le::u16_at(self.ids, index * 2)
+    }
+
+    /// The picture entry the glyph at position `index` draws.
+    pub fn entry(&self, index: usize) -> Option<u32> {
+        if index >= self.count {
+            return None;
+        }
+        le::u32_at(self.entries, index * 4)
+    }
+
+    /// The position of the font's glyph `glyph`, when it has a colour
+    /// drawing.
+    pub fn position(&self, glyph: u16) -> Option<usize> {
+        let (mut lo, mut hi) = (0usize, self.count);
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            let g = le::u16_at(self.ids, mid * 2)?;
+            if g == glyph {
+                return Some(mid);
+            }
+            if g < glyph {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    }
+}
+
 /// One glyph's bitmap in a strike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bitmap<'a> {
@@ -390,7 +521,8 @@ pub struct Bitmap<'a> {
     pub h: u16,
     pub left: i16,
     pub top: i16,
-    /// `h` rows: `w` bytes each for a8, `(w + 7) / 8` for a1.
+    /// `h` rows: `w` bytes each for a8, `(w + 7) / 8` for a1, `4 w` for
+    /// rgba8.
     pub data: &'a [u8],
 }
 
@@ -529,9 +661,9 @@ impl<'a> Strike<'a> {
 
 /// Bytes in one bitmap row of `w` pixels.
 pub const fn row_bytes(format: u8, w: u16) -> usize {
-    if format == FORMAT_A1 {
-        (w as usize).div_ceil(8)
-    } else {
-        w as usize
+    match format {
+        FORMAT_A1 => (w as usize).div_ceil(8),
+        FORMAT_RGBA8 => 4 * w as usize,
+        _ => w as usize,
     }
 }

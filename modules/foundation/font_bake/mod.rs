@@ -2,11 +2,22 @@
 //!
 //! A build-time module: a graph's asset names it through the `@font_baker`
 //! bound name, whose stack (`packaging/stack/font_bake.yaml`) meets the
-//! build-step interface. It reads the TrueType font named by `input` through
-//! the FS contract, bakes it (`bake.rs`) into a pack with one strike per
-//! `size × scale`, in the `format` variant, keeping the code points `chars`
-//! names; writes the pack to `output`, or its errors to `diagnostics`; then
-//! the exit code to `exit`, and finishes.
+//! build-step interface. It reads the font named by `input` through the FS
+//! contract: TrueType, OpenType with CFF outlines (`cff.rs`), or either
+//! wrapped in WOFF 1.0 or WOFF 2.0, which it unwraps (`woff.rs`, `woff2.rs`,
+//! through the SDK's DEFLATE and Brotli decoders). It bakes the font
+//! (`bake.rs`) into a pack with one strike per `size × scale`, in the
+//! `format` variant, keeping the code points `chars` names; writes the pack
+//! to `output`, or its errors to `diagnostics`; then the exit code to
+//! `exit`, and finishes. The pack's source digest is the file's, wrapped or
+//! not.
+//!
+//! The colour formats take the font's own colour drawings: `picture` its
+//! `COLR` outlines with `CPAL` palette 0 (`colr.rs`, `picture.rs`), and
+//! `rgba8` its `CBDT` or `sbix` PNG bitmaps (`bitmaps.rs`, `png.rs`). A
+//! colour glyph the baker does not draw exactly (a gradient, say) is left
+//! out of the pack and named on `diagnostics` as a warning; the pack is
+//! still made.
 //!
 //! Fluxor ships no fonts: the project that builds the asset supplies the
 //! file.
@@ -20,6 +31,8 @@ use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
+use fluxor_sdk::archive::brotli::{self, Brotli};
+use fluxor_sdk::archive::inflate::Inflate;
 pub use fluxor_sdk::crypto::sha256::*;
 
 use abi::contracts::glyph_pack as gp;
@@ -27,14 +40,28 @@ use abi::contracts::storage::fs;
 
 #[path = "bake.rs"]
 mod bake;
+#[path = "bitmaps.rs"]
+mod bitmaps;
+#[path = "cff.rs"]
+mod cff;
 #[path = "closure.rs"]
 mod closure;
+#[path = "colr.rs"]
+mod colr;
 #[path = "options.rs"]
 mod options;
+#[path = "picture.rs"]
+mod picture;
+#[path = "png.rs"]
+mod png;
 #[path = "raster.rs"]
 mod raster;
 #[path = "ttf.rs"]
 mod ttf;
+#[path = "woff.rs"]
+mod woff;
+#[path = "woff2.rs"]
+mod woff2;
 
 /// The heap's cap: the font, the working buffers and the pack.
 const ARENA_BYTES: u32 = 512 * 1024 * 1024;
@@ -49,12 +76,17 @@ const POINTS: usize = 16 * 1024;
 const ACC: usize = 4 * 1024 * 1024;
 /// The pack buffer's first size, grown by doubling while it is too small.
 const OUT_FIRST: usize = 4 * 1024 * 1024;
+/// A colour bitmap's PNG data, rows and pixels.
+const IMAGE: usize = 8 * 1024 * 1024;
+/// Colour glyphs left out that are named one by one; the rest are counted.
+const REFUSED: usize = 64;
 
 const PH_READ: u8 = 0;
 const PH_BAKE: u8 = 1;
 const PH_WRITE: u8 = 2;
-const PH_EXIT: u8 = 3;
-const PH_DONE: u8 = 4;
+const PH_WARN: u8 = 3;
+const PH_EXIT: u8 = 4;
+const PH_DONE: u8 = 5;
 
 #[repr(C)]
 pub struct State {
@@ -82,7 +114,7 @@ pub struct State {
     out_len: usize,
     sent: usize,
     exit_sent: usize,
-    diag: [u8; 512],
+    diag: [u8; 4096],
     diag_len: usize,
 }
 
@@ -119,7 +151,7 @@ mod params_def {
 
 fluxor_rt::name_table!(
     OPTION_ERRORS = [
-        b"`format` is a glyph pack format: `a8` or `a1`",
+        b"`format` is a glyph pack format: `a8`, `a1`, `picture` or `rgba8`",
         b"`sizes` lists whole pixel sizes, 1 to 1024, separated by commas",
         b"`scales` lists device pixel ratios in eighths, 0.125 to 8 (1, 1.25, 1.5, 2), separated by commas",
         b"more than 64 strikes",
@@ -128,7 +160,104 @@ fluxor_rt::name_table!(
     ]
 );
 
-fluxor_rt::name_table!(TABLES = [b"head", b"maxp", b"hhea", b"hmtx", b"loca", b"glyf", b"cmap"]);
+fluxor_rt::name_table!(
+    TABLES = [
+        b"head", b"maxp", b"hhea", b"hmtx", b"loca", b"glyf", b"cmap", b"CFF ", b"COLR", b"CPAL",
+        b"CBLC",
+    ]
+);
+
+fluxor_rt::name_table!(
+    BROTLI_ERRORS = [
+        b"it ends early",
+        b"a reserved window size",
+        b"a reserved bit is set",
+        b"padding is not zero",
+        b"a length is malformed or runs past its meta-block",
+        b"a prefix code is malformed",
+        b"a context map runs past its end",
+        b"a distance is not positive",
+        b"a dictionary reference names no word",
+        b"it decodes to more than the tables",
+        b"bytes follow its end",
+    ]
+);
+
+// Why a colour glyph is left out, by `picture::R_*` and `bake::R_*`.
+fluxor_rt::name_table!(
+    REFUSALS = [
+        b"uses a COLR gradient, which `picture` does not draw",
+        b"uses a COLR composite mode other than source-over",
+        b"paints the text colour with an alpha of its own",
+        b"has a COLR paint the baker does not read",
+        b"has an outline past a picture path's limits",
+        b"has a bitmap that is not PNG",
+        b"has a PNG the baker does not decode (interlaced, 16-bit or malformed)",
+        b"has a bitmap larger than the baker takes",
+    ]
+);
+
+/// `BROTLI_ERRORS`' index for `e`.
+fn brotli_error(e: brotli::Error) -> usize {
+    match e {
+        brotli::Error::Truncated => 0,
+        brotli::Error::Window => 1,
+        brotli::Error::Reserved => 2,
+        brotli::Error::Padding => 3,
+        brotli::Error::Length => 4,
+        brotli::Error::Code => 5,
+        brotli::Error::ContextMap => 6,
+        brotli::Error::Distance => 7,
+        brotli::Error::Dictionary => 8,
+        brotli::Error::Room => 9,
+        brotli::Error::Trailing => 10,
+    }
+}
+
+// The escaped Type 2 charstring operators `12 0` to `12 37`, by their
+// second byte; empty for a reserved one.
+fluxor_rt::name_table!(
+    ESCAPED_OPERATORS = [
+        b"dotsection",
+        b"",
+        b"",
+        b"and",
+        b"or",
+        b"not",
+        b"",
+        b"",
+        b"",
+        b"abs",
+        b"add",
+        b"sub",
+        b"div",
+        b"",
+        b"neg",
+        b"eq",
+        b"",
+        b"",
+        b"drop",
+        b"",
+        b"put",
+        b"get",
+        b"ifelse",
+        b"random",
+        b"mul",
+        b"",
+        b"sqrt",
+        b"dup",
+        b"exch",
+        b"index",
+        b"roll",
+        b"",
+        b"",
+        b"",
+        b"hflex",
+        b"flex",
+        b"hflex1",
+        b"flex1",
+    ]
+);
 
 fn put(s: &mut State, b: &[u8]) {
     for &c in b {
@@ -145,6 +274,30 @@ fn begin(s: &mut State) {
     put(s, &input[..s.input_len]);
     put(s, b": error: ");
     s.code = 1;
+}
+
+/// Name the colour glyphs the pack leaves out, one warning line each, and
+/// count those past the list.
+fn warn_refused(s: &mut State, refused: &bake::Refused) {
+    let mut d = [0u8; 10];
+    let input = s.input;
+    for &(g, why) in &refused.list[..refused.len.min(refused.list.len())] {
+        put(s, &input[..s.input_len]);
+        put(s, b": warning: glyph ");
+        put(s, decimal(u32::from(g), &mut d));
+        put(s, b" ");
+        put(s, REFUSALS.get(usize::from(why)));
+        put(s, b"; it is left out\n");
+    }
+    if refused.len > refused.list.len() {
+        put(s, &input[..s.input_len]);
+        put(s, b": warning: ");
+        put(
+            s,
+            decimal((refused.len - refused.list.len()) as u32, &mut d),
+        );
+        put(s, b" more colour glyphs are left out\n");
+    }
 }
 
 fn end(s: &mut State) {
@@ -297,21 +450,54 @@ fn step_bake(s: &mut State) {
             return;
         }
     };
-    let font = unsafe { core::slice::from_raw_parts(s.font, s.font_len) };
-    let digest = sha256(font);
+    let file = unsafe { core::slice::from_raw_parts(s.font, s.font_len) };
+    // The pack records the digest of the file the asset named, wrapped or not.
+    let digest = sha256(file);
+    let unwrapped = if woff2::is_woff2(file) {
+        unwrap_woff2(s, sys, file)
+    } else {
+        unwrap_woff(s, sys, file)
+    };
+    let Some(font) = unwrapped else {
+        s.phase = PH_WRITE;
+        return;
+    };
     let set_len = 8 * 1024;
     let set = unsafe { (sys.heap_alloc)(set_len as u32) };
     let points = unsafe { (sys.heap_alloc)((POINTS * core::mem::size_of::<ttf::Point>()) as u32) };
     let acc = unsafe { (sys.heap_alloc)((ACC * 4) as u32) };
-    if set.is_null() || points.is_null() || acc.is_null() {
+    let map = unsafe { (sys.heap_alloc)(0x1_0000 * 4) };
+    let image = unsafe { (sys.heap_alloc)(IMAGE as u32) };
+    let inflate =
+        unsafe { (sys.heap_alloc)(core::mem::size_of::<Inflate>() as u32) } as *mut Inflate;
+    let mut refused_list = [(0u16, 0u8); REFUSED];
+    if set.is_null()
+        || points.is_null()
+        || acc.is_null()
+        || map.is_null()
+        || image.is_null()
+        || inflate.is_null()
+    {
         error(s, b"the baker's working buffers do not fit its heap");
         s.phase = PH_WRITE;
         return;
     }
-    let mut scratch = bake::Scratch {
-        set: unsafe { core::slice::from_raw_parts_mut(set, set_len) },
-        points: unsafe { core::slice::from_raw_parts_mut(points as *mut ttf::Point, POINTS) },
-        acc: unsafe { core::slice::from_raw_parts_mut(acc as *mut f32, ACC) },
+    // SAFETY: each is a fresh heap block of the size given, 16-byte
+    // aligned; `inflate` is the size of an `Inflate`, made in place.
+    let mut scratch = unsafe {
+        Inflate::init(inflate);
+        bake::Scratch {
+            set: core::slice::from_raw_parts_mut(set, set_len),
+            points: core::slice::from_raw_parts_mut(points as *mut ttf::Point, POINTS),
+            acc: core::slice::from_raw_parts_mut(acc as *mut f32, ACC),
+            map: core::slice::from_raw_parts_mut(map as *mut u32, 0x1_0000),
+            image: core::slice::from_raw_parts_mut(image, IMAGE),
+            inflate: &mut *inflate,
+            refused: bake::Refused {
+                list: &mut refused_list,
+                len: 0,
+            },
+        }
     };
     let o = bake::Options {
         format,
@@ -335,21 +521,43 @@ fn step_bake(s: &mut State) {
             Err(bake::BakeError::Room) => {
                 unsafe { (sys.heap_free)(out) };
                 cap *= 2;
+                scratch.refused.len = 0;
             }
             Err(e) => {
                 unsafe { (sys.heap_free)(out) };
                 let mut d = [0u8; 10];
                 begin(s);
                 match e {
-                    bake::BakeError::Font(ttf::FontError::Cff) => put(
+                    bake::BakeError::Font(ttf::FontError::Cff2) => put(
                         s,
-                        b"CFF outlines (OpenType `OTTO`) are not baked yet: give a TrueType font",
+                        b"CFF2 outlines (variable OpenType) are not baked: give a TrueType or CFF font",
                     ),
+                    bake::BakeError::Font(ttf::FontError::Operator { glyph, op }) => {
+                        put(s, b"glyph ");
+                        put(s, decimal(glyph as u32, &mut d));
+                        let name = if op >> 8 == 12 {
+                            ESCAPED_OPERATORS.get((op & 0xFF) as usize)
+                        } else {
+                            &[]
+                        };
+                        if name.is_empty() {
+                            put(s, b" uses the reserved charstring operator ");
+                            if op >> 8 == 12 {
+                                put(s, b"12 ");
+                            }
+                            put(s, decimal((op & 0xFF) as u32, &mut d));
+                        } else {
+                            put(s, b" uses the charstring operator `");
+                            put(s, name);
+                            put(s, b"`");
+                        }
+                        put(s, b", which the baker does not run");
+                    }
                     bake::BakeError::Font(ttf::FontError::Collection) => {
                         put(s, b"a font collection (`ttcf`): give one font")
                     }
                     bake::BakeError::Font(ttf::FontError::NotTrueType) => {
-                        put(s, b"not a TrueType font")
+                        put(s, b"not a TrueType, OpenType or WOFF font")
                     }
                     bake::BakeError::Font(ttf::FontError::Malformed(t)) => {
                         put(s, b"malformed `");
@@ -371,19 +579,174 @@ fn step_bake(s: &mut State) {
                     bake::BakeError::Scratch | bake::BakeError::Room => {
                         put(s, b"the font has more glyphs than the baker holds")
                     }
+                    bake::BakeError::NoColour(gp::FORMAT_PICTURE) => put(
+                        s,
+                        b"the font has no `COLR` table: it has no colour outlines to bake as `picture`",
+                    ),
+                    bake::BakeError::NoColour(_) => put(
+                        s,
+                        b"the font has no `CBDT` or `sbix` table: it has no colour bitmaps to bake as `rgba8`",
+                    ),
+                    bake::BakeError::Picture => {
+                        put(s, b"the picture pack baked fails its own contract")
+                    }
                 }
                 end(s);
                 break;
             }
         }
     }
+    if s.code == 0 {
+        let refused = scratch.refused;
+        warn_refused(s, &refused);
+    }
     unsafe {
+        (sys.heap_free)(inflate as *mut u8);
+        (sys.heap_free)(image);
+        (sys.heap_free)(map);
         (sys.heap_free)(acc);
         (sys.heap_free)(points);
         (sys.heap_free)(set);
     }
     s.sent = 0;
     s.phase = PH_WRITE;
+}
+
+/// The sfnt to bake: `file` itself, or the sfnt a WOFF 1.0 file wraps, unwrapped into the heap. `None` after reporting a WOFF that does
+/// not unwrap.
+fn unwrap_woff<'a>(s: &mut State, sys: &SyscallTable, file: &'a [u8]) -> Option<&'a [u8]> {
+    if !woff::is_woff(file) {
+        return Some(file);
+    }
+    let len = match woff::sfnt_len(file) {
+        Ok(len) if len <= u32::MAX as usize => len,
+        _ => {
+            error(s, b"malformed WOFF header");
+            return None;
+        }
+    };
+    let out = unsafe { (sys.heap_alloc)(len as u32) };
+    let state = unsafe { (sys.heap_alloc)(core::mem::size_of::<Inflate>() as u32) } as *mut Inflate;
+    if out.is_null() || state.is_null() {
+        error(s, b"the unwrapped WOFF does not fit the baker's heap");
+        return None;
+    }
+    // SAFETY: `state` is a fresh heap block the size of an `Inflate`, and
+    // the module heap hands out 16-byte-aligned blocks; `out` is `len` bytes.
+    let (inflate, buf) = unsafe {
+        Inflate::init(state);
+        (&mut *state, core::slice::from_raw_parts_mut(out, len))
+    };
+    let r = woff::unwrap(file, buf, inflate);
+    unsafe { (sys.heap_free)(state as *mut u8) };
+    match r {
+        Ok(n) => Some(&buf[..n]),
+        Err(e) => {
+            let mut d = [0u8; 10];
+            begin(s);
+            match e {
+                woff::WoffError::Table(i) => {
+                    put(s, b"WOFF table ");
+                    put(s, decimal(u32::from(i), &mut d));
+                    put(s, b" does not decode");
+                }
+                _ => put(s, b"malformed WOFF header"),
+            }
+            end(s);
+            None
+        }
+    }
+}
+
+/// The sfnt a WOFF 2.0 file wraps, rebuilt into the heap: its tables'
+/// Brotli stream decompressed, then its transforms undone. `None` after
+/// reporting a WOFF 2.0 font that does not unwrap.
+fn unwrap_woff2<'a>(s: &mut State, sys: &SyscallTable, file: &'a [u8]) -> Option<&'a [u8]> {
+    let fail = |s: &mut State, e: woff2::Woff2Error| {
+        let mut d = [0u8; 10];
+        begin(s);
+        match e {
+            woff2::Woff2Error::Collection => put(s, b"a WOFF 2.0 font collection: give one font"),
+            woff2::Woff2Error::Table(i) => {
+                put(s, b"WOFF 2.0 table ");
+                put(s, decimal(u32::from(i), &mut d));
+                put(s, b" is malformed");
+            }
+            woff2::Woff2Error::Stream(b) => {
+                put(s, b"the WOFF 2.0 Brotli stream does not decode: ");
+                put(s, BROTLI_ERRORS.get(brotli_error(b)));
+            }
+            woff2::Woff2Error::Glyf => put(s, b"the WOFF 2.0 `glyf` transform does not rebuild"),
+            woff2::Woff2Error::Hmtx => put(s, b"the WOFF 2.0 `hmtx` transform does not rebuild"),
+            woff2::Woff2Error::Header | woff2::Woff2Error::Room => {
+                put(s, b"malformed WOFF 2.0 header")
+            }
+        }
+        end(s);
+    };
+    let room = |s: &mut State| {
+        error(s, b"the unwrapped WOFF 2.0 does not fit the baker's heap");
+    };
+    let stream_len = match woff2::stream_len(file) {
+        Ok(n) if n <= u32::MAX as usize => n,
+        Ok(_) => {
+            room(s);
+            return None;
+        }
+        Err(e) => {
+            fail(s, e);
+            return None;
+        }
+    };
+    let stream = unsafe { (sys.heap_alloc)(stream_len.max(1) as u32) };
+    let state = unsafe { (sys.heap_alloc)(core::mem::size_of::<Brotli>() as u32) } as *mut Brotli;
+    if stream.is_null() || state.is_null() {
+        room(s);
+        return None;
+    }
+    // SAFETY: `state` is a fresh heap block the size of a `Brotli`, and the
+    // module heap hands out 16-byte-aligned blocks; `stream` is
+    // `stream_len` bytes.
+    let (brotli, stream) = unsafe {
+        Brotli::init(state);
+        (
+            &mut *state,
+            core::slice::from_raw_parts_mut(stream, stream_len),
+        )
+    };
+    let r = woff2::decompress(file, stream, brotli);
+    unsafe { (sys.heap_free)(state as *mut u8) };
+    if let Err(e) = r {
+        fail(s, e);
+        return None;
+    }
+    let len = match woff2::sfnt_bound(file, stream) {
+        Ok(n) if n <= u32::MAX as usize => n,
+        Ok(_) => {
+            room(s);
+            return None;
+        }
+        Err(e) => {
+            fail(s, e);
+            return None;
+        }
+    };
+    let out = unsafe { (sys.heap_alloc)(len as u32) };
+    if out.is_null() {
+        room(s);
+        return None;
+    }
+    // SAFETY: `out` is a fresh heap block of `len` bytes.
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, len) };
+    let r = woff2::rebuild(file, stream, buf);
+    unsafe { (sys.heap_free)(stream.as_mut_ptr()) };
+    match r {
+        Ok(n) => Some(&buf[..n]),
+        Err(e) => {
+            fail(s, e);
+            None
+        }
+    }
 }
 
 /// Write `buf` from `*sent` to `chan`; whether all of it has gone.
@@ -468,6 +831,24 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
                 let pack = core::slice::from_raw_parts(s.out, s.out_len);
                 s.output < 0 || send(sys, s.output, pack, &mut s.sent)
             } else if s.diagnostics >= 0 {
+                let d = s.diag;
+                send(sys, s.diagnostics, &d[..s.diag_len], &mut s.sent)
+            } else {
+                dev_log(sys, 1, s.diag.as_ptr(), s.diag_len);
+                true
+            };
+            if done {
+                s.sent = 0;
+                s.phase = if s.code == 0 && s.diag_len > 0 {
+                    PH_WARN
+                } else {
+                    PH_EXIT
+                };
+            }
+            StepReturn::Continue
+        }
+        PH_WARN => {
+            let done = if s.diagnostics >= 0 {
                 let d = s.diag;
                 send(sys, s.diagnostics, &d[..s.diag_len], &mut s.sent)
             } else {

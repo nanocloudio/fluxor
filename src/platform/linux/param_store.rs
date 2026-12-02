@@ -43,6 +43,43 @@ pub struct Override {
 
 static TABLE: OnceLock<Vec<Override>> = OnceLock::new();
 
+/// The provisioning record's bytes, from `--provision`: empty when none was
+/// named, or when the file does not hold one that decodes.
+static PROVISION: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The provisioning record, read once.
+fn provision_record() -> Option<fluxor_contracts::provision::Record<'static>> {
+    let bytes = PROVISION.get_or_init(|| {
+        let Some(path) = &super::flags::get().provision else {
+            return Vec::new();
+        };
+        match std::fs::read(path) {
+            Ok(b) => match fluxor_contracts::provision::Record::decode(&b) {
+                Some(r) => {
+                    crate::info!(
+                        "[provision] record holds {} key(s), from {}",
+                        r.len(),
+                        path.display()
+                    );
+                    b
+                }
+                None => {
+                    crate::warn!(
+                        "[provision] {} does not hold a provisioning record; none is used",
+                        path.display()
+                    );
+                    Vec::new()
+                }
+            },
+            Err(e) => {
+                crate::warn!("[provision] {}: {e}; no record is used", path.display());
+                Vec::new()
+            }
+        }
+    });
+    fluxor_contracts::provision::Record::decode(bytes)
+}
+
 fn store_path() -> Option<std::path::PathBuf> {
     if let Some(p) = &super::flags::get().param_store {
         return Some(p.clone());
@@ -138,46 +175,73 @@ fn stored_id(module_id: u16) -> Option<u8> {
 /// there is no fixed ceiling on a merged block.
 static MERGED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
 
-/// The merged params of module `module_id`: `None` when the store holds no
-/// override for it (it gets its compiled params in place, with no copy),
-/// else `(ptr, len)` of its compiled params with the overrides merged over
-/// them, in `MERGED`, sized to what the merge needs and valid until the next
-/// call.
-pub fn merged_params(module_id: u16, compiled: &[u8]) -> Option<(*const u8, usize)> {
+/// The params module `module_id` is handed: its compiled params in place
+/// when it has neither a provisioned param nor a stored override, else its
+/// compiled params with its provisioned params resolved from the
+/// provisioning record and the stored overrides merged over them, in
+/// `MERGED`, sized to what the merge needs and valid until the next call.
+/// `Unprovisioned` (said once, in the log) when a provisioned param has no
+/// value the record gives it.
+pub fn merged_params(module_id: u16, compiled: &[u8]) -> crate::kernel::sys::hal::RuntimeParams {
+    use crate::kernel::sys::hal::RuntimeParams;
+    use fluxor_contracts::provision;
     // The store addresses a module by a one-byte id, so a module whose id is
     // past it has no override (`stored_id`).
-    let id = stored_id(module_id)?;
-    let mine = || table().iter().filter(move |o| o.module_id == id);
+    let id = stored_id(module_id);
+    let mine = || {
+        table()
+            .iter()
+            .filter(move |o| id.is_some_and(|id| o.module_id == id))
+    };
     let n = mine().count();
-    if n == 0 {
-        return None;
+    let provisioned = provision::has_refs(compiled);
+    if n == 0 && !provisioned {
+        return RuntimeParams::Compiled;
     }
     let value_bytes: usize = mine().map(|o| o.value.len()).sum();
+    let record = if provisioned {
+        provision_record()
+    } else {
+        None
+    };
+    let resolved = if provisioned {
+        provision::resolved_bound(compiled, record.as_ref())
+    } else {
+        compiled.len()
+    };
     // Room for every override entry, plus the header and terminator the
     // compiled params may lack.
-    let max = compiled.len() + params_tlv::merge_room(n, value_bytes);
+    let max = resolved + params_tlv::merge_room(n, value_bytes);
     let mut buf = MERGED.lock().unwrap_or_else(|e| e.into_inner());
     buf.clear();
     buf.resize(max, 0);
-    buf[..compiled.len()].copy_from_slice(compiled);
+    let len = if provisioned {
+        match provision::resolve(compiled, record.as_ref(), &mut buf[..resolved]) {
+            Ok(len) => len,
+            Err(why) => return RuntimeParams::unprovisioned(why),
+        }
+    } else {
+        buf[..compiled.len()].copy_from_slice(compiled);
+        compiled.len()
+    };
+    if n == 0 {
+        return RuntimeParams::Merged(buf.as_ptr(), len);
+    }
     // Inserted before the basic section's terminator; the terminator and the
     // extended entries after it (certificates, keys, trust bundles) move up
     // whole, so a module with an override keeps its trust anchors.
-    let merged = params_tlv::merge_overrides(
-        &mut buf,
-        compiled.len(),
-        mine().map(|o| (o.tag, o.value.as_slice())),
-    );
+    let merged =
+        params_tlv::merge_overrides(&mut buf, len, mine().map(|o| (o.tag, o.value.as_slice())));
     if merged.dropped != 0 {
         crate::warn!(
             "[params] {} override(s) for module {} do not fit; compiled values stand",
             merged.dropped,
-            id
+            module_id
         );
     }
     // The Vec's heap block outlives the guard: nothing touches it until the
     // next call, which is the lifetime promised.
-    Some((buf.as_ptr(), merged.len))
+    RuntimeParams::Merged(buf.as_ptr(), merged.len)
 }
 
 /// Write a store file. The CLI uses this to turn operator intent — an

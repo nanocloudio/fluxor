@@ -19,6 +19,9 @@
 //!   `user:KEY`  — read from merged user platform fields; skip if unset
 //!   `host:PATH` — read from `~/.config/fluxor/host.toml` (dotted path
 //!                 like `debug.collector_ip`); skip if unset
+//!   `provision:KEY` — the board's provisioning record, at boot: resolves
+//!                 to `${provision:KEY}`, packed as a reference. It always
+//!                 resolves, so it is the chain's last link
 //!   literal     — string used as-is (with number/bool coercion)
 //!
 //! Multiple sources can be chained with `|`; the first that resolves
@@ -168,11 +171,23 @@ fn resolve_param_source(
     let mut required = false;
     let mut warn = false;
     let mut tried: Vec<String> = Vec::new();
-    for raw in expr.split('|') {
-        let src = raw.trim();
-        if src.is_empty() {
-            continue;
+    let links: Vec<&str> = expr
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // `provision:KEY` always resolves, to a reference the board answers at
+    // boot, so nothing after it could ever be tried.
+    if let Some(at) = links.iter().position(|s| s.starts_with("provision:")) {
+        if at + 1 != links.len() {
+            return Err(Error::Config(format!(
+                "module '{module}' param '{param}': `{}` always resolves, so it must be the \
+                 last link of `{expr}`",
+                links[at]
+            )));
         }
+    }
+    for src in links {
         if src == "required" {
             required = true;
             continue;
@@ -211,6 +226,18 @@ fn resolve_param_source(
                 }
             }
             continue;
+        }
+        if let Some(key) = src.strip_prefix("provision:") {
+            if !fluxor_contracts::provision::valid_key(key.as_bytes()) {
+                return Err(Error::Config(format!(
+                    "module '{module}' param '{param}': `{src}`: a key is 1..={} of [a-z0-9._-]",
+                    fluxor_contracts::provision::MAX_KEY
+                )));
+            }
+            return Ok(Some(format!(
+                "{}{key}}}",
+                fluxor_contracts::provision::PLACEHOLDER_OPEN
+            )));
         }
         // Bare literal source — resolves unconditionally. Useful as a
         // terminal fallback: `"user:dst_ip|192.168.1.1"`.
@@ -1257,6 +1284,34 @@ fn parse_edge_str(s: &str) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `provision:<key>` resolves to the reference the board answers at
+    /// boot, only when every source in front of it resolved nothing, and
+    /// only as the chain's last link.
+    #[test]
+    fn a_provision_source_is_the_last_link_and_always_resolves() {
+        let host: HostConfig = toml::Value::Table(Default::default());
+        let mut merged = HashMap::new();
+        let chain = "user:ssid|env:FLUXOR_TEST_UNSET_SSID_VAR|provision:wifi.ssid";
+        assert_eq!(
+            resolve_param_source(chain, &merged, &host, "wifi", "ssid").unwrap(),
+            Some("${provision:wifi.ssid}".to_string())
+        );
+        merged.insert("ssid".to_string(), "Workshop".to_string());
+        assert_eq!(
+            resolve_param_source(chain, &merged, &host, "wifi", "ssid").unwrap(),
+            Some("Workshop".to_string()),
+            "a developer's own value is built in as before"
+        );
+        let e = resolve_param_source("provision:wifi.ssid|warn", &merged, &host, "wifi", "ssid")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("last link"), "{e}");
+        let e = resolve_param_source("user:x|provision:Wifi", &merged, &host, "wifi", "ssid")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("a key is"), "{e}");
+    }
 
     fn make_injection(modules: Vec<StackModule>, wiring: Vec<&str>) -> StackInjection {
         StackInjection {

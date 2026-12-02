@@ -3881,7 +3881,7 @@ registerProcessor('pcm-ring', PcmRing);
 
     // ── Image decode (wasm_browser_image_codec, image_decode) ────────
     //
-    // A job decodes encoded image bytes to a `width`×`height` RGB565 buffer
+    // A port job decodes encoded image bytes to a `width`×`height` RGB565 buffer
     // with createImageBitmap + OffscreenCanvas; `recv` drains it. The bytes
     // come from the module's memory (`host_image_decode_open`, the codec) or
     // from the object store (`host_image_decode_object`, the image_decode
@@ -3960,6 +3960,47 @@ registerProcessor('pcm-ring', PcmRing);
         });
     };
 
+    // A request job (`wasm_browser_image_codec` as an exchange provider):
+    // the encoded bytes arrive in pieces, then decode at the picture's
+    // natural size to the `VideoRaster` format the module names. A picture
+    // past the module's pixel cap, or with a side past the record's u16, is
+    // `too_large`; bytes the page cannot decode are `error`.
+    const IMG_FORMAT_RGB565 = 0; // video_raster::FORMAT_RGB565
+    const IMG_FORMAT_RGBA8 = 1; // video_raster::FORMAT_RGBA8
+    const IMG_SIDE_MAX = 0xFFFF;
+
+    const decodeNatural = (job, format, maxPixels) =>
+      createImageBitmap(new Blob(job.parts, { type: job.type }), {
+        premultiplyAlpha: 'none',
+      }).then((bitmap) => {
+        const w = bitmap.width, h = bitmap.height;
+        if (w > IMG_SIDE_MAX || h > IMG_SIDE_MAX || w * h > maxPixels) {
+          bitmap.close();
+          job.state = 'too_large';
+          return;
+        }
+        const oc = new OffscreenCanvas(w, h);
+        const ctx = oc.getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const rgba = ctx.getImageData(0, 0, w, h).data;
+        let out;
+        if (format === IMG_FORMAT_RGBA8) {
+          out = new Uint8Array(rgba.buffer.slice(rgba.byteOffset, rgba.byteOffset + rgba.length));
+        } else {
+          out = new Uint8Array(w * h * 2);
+          for (let i = 0, p = 0; i < rgba.length; i += 4, p += 2) {
+            const v = ((rgba[i] >> 3) << 11) | ((rgba[i + 1] >> 2) << 5) | (rgba[i + 2] >> 3);
+            out[p] = v & 0xFF;
+            out[p + 1] = (v >> 8) & 0xFF;
+          }
+        }
+        job.width = w;
+        job.height = h;
+        job.buf = out;
+        job.state = 'ready';
+      });
+
     const imageShim = {
       host_image_decode_open: (encPtr, encLen, width, height) => {
         try {
@@ -3981,6 +4022,55 @@ registerProcessor('pcm-ring', PcmRing);
           console.error(`host_image_decode_object threw: ${err.message}`);
           return ANSWER.FAILED;
         }
+      },
+      // A request job: a handle collecting encoded bytes.
+      host_image_request_open: () => {
+        const handle = nextImageHandle++;
+        imageDecodes.set(handle, {
+          state: 'collecting', parts: [], type: '', buf: null, pos: 0,
+          width: 0, height: 0, error: null,
+        });
+        return handle;
+      },
+      host_image_request_push: (handle, ptr, len) => {
+        const job = imageDecodes.get(handle);
+        if (!job) return ANSWER.BAD_HANDLE;
+        if (job.state !== 'collecting') return ANSWER.INVALID;
+        job.parts.push(cview(ptr, len).slice());
+        return 0;
+      },
+      // The body is whole: decode it as `type`, to `format`, refusing a
+      // picture of more than `maxPixels`.
+      host_image_request_decode: (handle, typePtr, typeLen, format, maxPixels) => {
+        const job = imageDecodes.get(handle);
+        if (!job) return ANSWER.BAD_HANDLE;
+        if (job.state !== 'collecting') return ANSWER.INVALID;
+        if (format !== IMG_FORMAT_RGB565 && format !== IMG_FORMAT_RGBA8) return ANSWER.INVALID;
+        job.type = cstr(typePtr, typeLen);
+        job.state = 'pending';
+        decodeNatural(job, format, maxPixels >>> 0)
+          .catch((err) => {
+            job.state = 'error';
+            job.error = err.message;
+          })
+          .then(() => { job.parts = []; });
+        return 0;
+      },
+      // The decoded extent, `[width u16][height u16]` little-endian at
+      // `outPtr`: 0 when written, RETRY still decoding, TOO_BIG past the
+      // cap, IO_FAILED not an image the page decodes.
+      host_image_request_extent: (handle, outPtr) => {
+        const job = imageDecodes.get(handle);
+        if (!job) return ANSWER.BAD_HANDLE;
+        if (job.state === 'collecting' || job.state === 'pending') return ANSWER.RETRY;
+        if (job.state === 'too_large') return ANSWER.TOO_BIG;
+        if (job.state === 'error') return ANSWER.IO_FAILED;
+        const out = cview(outPtr, 4);
+        out[0] = job.width & 0xFF;
+        out[1] = job.width >> 8;
+        out[2] = job.height & 0xFF;
+        out[3] = job.height >> 8;
+        return 0;
       },
       host_image_decode_size: (handle) => {
         const job = imageDecodes.get(handle);
@@ -5611,7 +5701,8 @@ registerProcessor('pcm-ring', PcmRing);
       'wasm_browser_ws': wsLinkShim,
       'wasm_browser_audio': audioShim,
       'wasm_browser_image_codec': pick(imageShim, ['host_image_decode_open', 'host_image_decode_size',
-        'host_image_decode_recv', 'host_image_decode_close']),
+        'host_image_decode_recv', 'host_image_decode_close', 'host_image_request_open',
+        'host_image_request_push', 'host_image_request_decode', 'host_image_request_extent']),
       'wasm_browser_image_decode': pick(imageShim, ['host_image_decode_object',
         'host_image_decode_recv', 'host_image_decode_close']),
       'wasm_browser_gpu': webgpuShim,
@@ -5667,6 +5758,8 @@ registerProcessor('pcm-ring', PcmRing);
       host_image_decode_open: ['image', 'open'], host_image_decode_object: ['image', 'open'],
       host_image_decode_size: ['image', 'use'], host_image_decode_recv: ['image', 'use'],
       host_image_decode_close: ['image', 'close'],
+      host_image_request_open: ['image', 'open'], host_image_request_push: ['image', 'use'],
+      host_image_request_decode: ['image', 'use'], host_image_request_extent: ['image', 'use'],
     };
     const HANDLE_RELEASE = {
       fetch: (h) => fetchShim.host_fetch_close(h),

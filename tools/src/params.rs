@@ -1,7 +1,7 @@
 //! Parameters: one typed model for graphs, stacks and workload packages.
 //!
 //! Any runnable graph, a published stack and a workload package's graph declare
-//! `params:` with one schema (type, default, required, min/max,
+//! `params:` with one schema (type, default, required, min/max, values,
 //! description, example) and name a value as `${param:<name>}`. A package's
 //! params are its graph's params. A run supplies values (`--param`,
 //! `--params`); a check renders with each param's default, else its example.
@@ -39,6 +39,9 @@ pub const MAX_PARAM_STRING_BYTES: usize = 4096;
 
 /// Longest parameter name, in bytes.
 pub const MAX_PARAM_NAME_BYTES: usize = 64;
+
+/// Most values one string parameter's `values:` enumeration lists.
+pub const MAX_PARAM_VALUES: usize = 64;
 
 /// The placeholder opener: `${param:<name>}`.
 const PLACEHOLDER: &str = "${param:";
@@ -125,6 +128,10 @@ pub struct ParamSpec {
     pub min: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<i64>,
+    /// A string's enumeration: the only values it takes, at most
+    /// [`MAX_PARAM_VALUES`]. Empty takes any string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// A representative value. Required for a required parameter: the ci
@@ -148,6 +155,8 @@ struct ParamSource {
     default: Option<toml::Value>,
     min: Option<i64>,
     max: Option<i64>,
+    #[serde(default)]
+    values: Vec<String>,
     description: Option<String>,
     example: Option<toml::Value>,
 }
@@ -206,7 +215,7 @@ pub fn parse_params(v: &serde_yaml::Value) -> Result<BTreeMap<String, ParamSpec>
         _ => {
             return Err(
                 "`params:` must be a mapping of name to declaration (type, default, \
-                 required, min, max, description, example)"
+                 required, min, max, values, description, example)"
                     .into(),
             )
         }
@@ -230,6 +239,7 @@ pub fn parse_params(v: &serde_yaml::Value) -> Result<BTreeMap<String, ParamSpec>
                 default: typed("default", &src.default)?,
                 min: src.min,
                 max: src.max,
+                values: src.values.clone(),
                 description: src.description.clone(),
                 example: typed("example", &src.example)?,
             },
@@ -239,7 +249,8 @@ pub fn parse_params(v: &serde_yaml::Value) -> Result<BTreeMap<String, ParamSpec>
 }
 
 /// A value against its parameter's declaration: type, integer bounds,
-/// string length, and no NUL byte in a string.
+/// string length, no NUL byte in a string, and a string inside its
+/// `values:` when it declares them.
 pub(crate) fn check_value(name: &str, spec: &ParamSpec, v: &ParamValue) -> Result<(), String> {
     if !v.is(spec.ty) {
         return Err(format!(
@@ -267,6 +278,12 @@ pub(crate) fn check_value(name: &str, spec: &ParamSpec, v: &ParamValue) -> Resul
                 s.len()
             ));
         }
+        ParamValue::String(s) if !spec.values.is_empty() && !spec.values.contains(s) => {
+            return Err(format!(
+                "param '{name}' = {s:?} is not one of its values: {}",
+                spec.values.join(", ")
+            ));
+        }
         _ => {}
     }
     Ok(())
@@ -287,45 +304,90 @@ pub fn validate_schema(params: &BTreeMap<String, ParamSpec>) -> Vec<String> {
                 "param name '{name}' is not [a-z][a-z0-9_]* of at most {MAX_PARAM_NAME_BYTES} bytes"
             ));
         }
-        if spec.required && spec.default.is_some() {
-            errors.push(format!(
-                "param '{name}' is required and also declares a default; a required value has none"
-            ));
+        errors.extend(spec_errors(name, spec, true));
+    }
+    errors
+}
+
+/// One declaration's own rules, each violation naming `name`. An optional
+/// declaration needs a default unless `needs_default` is false: an applet
+/// option whose value can come from another option's
+/// ([`crate::applet_verbs`]) may have none.
+pub fn spec_errors(name: &str, spec: &ParamSpec, needs_default: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if spec.required && spec.default.is_some() {
+        errors.push(format!(
+            "param '{name}' is required and also declares a default; a required value has none"
+        ));
+    }
+    if needs_default && !spec.required && spec.default.is_none() {
+        errors.push(format!(
+            "param '{name}' is optional but declares no default; an omitted value must still render"
+        ));
+    }
+    if spec.ty == ParamType::File && spec.default.is_some() {
+        errors.push(format!(
+            "param '{name}' is a file and declares a default; the file is the caller's — \
+             declare it required, with an example"
+        ));
+    }
+    if spec.required && spec.example.is_none() {
+        errors.push(format!(
+            "param '{name}' is required but declares no example; the ci gate renders the graph \
+             with one"
+        ));
+    }
+    if spec.ty != ParamType::Integer && (spec.min.is_some() || spec.max.is_some()) {
+        errors.push(format!(
+            "param '{name}' declares min/max but is {}; bounds apply to integers only",
+            spec.ty.label()
+        ));
+    }
+    if let (Some(min), Some(max)) = (spec.min, spec.max) {
+        if min > max {
+            errors.push(format!("param '{name}' has min {min} above max {max}"));
         }
-        if !spec.required && spec.default.is_none() {
-            errors.push(format!(
-                "param '{name}' is optional but declares no default; an omitted value must still render"
-            ));
-        }
-        if spec.ty == ParamType::File && spec.default.is_some() {
-            errors.push(format!(
-                "param '{name}' is a file and declares a default; the file is the caller's — \
-                 declare it required, with an example"
-            ));
-        }
-        if spec.required && spec.example.is_none() {
-            errors.push(format!(
-                "param '{name}' is required but declares no example; the ci gate renders the graph \
-                 with one"
-            ));
-        }
-        if spec.ty != ParamType::Integer && (spec.min.is_some() || spec.max.is_some()) {
-            errors.push(format!(
-                "param '{name}' declares min/max but is {}; bounds apply to integers only",
-                spec.ty.label()
-            ));
-        }
-        if let (Some(min), Some(max)) = (spec.min, spec.max) {
-            if min > max {
-                errors.push(format!("param '{name}' has min {min} above max {max}"));
+    }
+    errors.extend(values_errors(name, spec));
+    for (field, v) in [("default", &spec.default), ("example", &spec.example)] {
+        if let Some(v) = v {
+            if let Err(e) = check_value(name, spec, v) {
+                errors.push(format!("{field}: {e}"));
             }
         }
-        for (field, v) in [("default", &spec.default), ("example", &spec.example)] {
-            if let Some(v) = v {
-                if let Err(e) = check_value(name, spec, v) {
-                    errors.push(format!("{field}: {e}"));
-                }
-            }
+    }
+    errors
+}
+
+/// What is wrong with a declaration's `values:`: on anything but a string,
+/// more than [`MAX_PARAM_VALUES`], an empty or over-long entry, or one
+/// listed twice.
+fn values_errors(name: &str, spec: &ParamSpec) -> Vec<String> {
+    let mut errors = Vec::new();
+    if spec.values.is_empty() {
+        return errors;
+    }
+    if spec.ty != ParamType::String {
+        errors.push(format!(
+            "param '{name}' declares values but is {}; an enumeration is a string's",
+            spec.ty.label()
+        ));
+    }
+    if spec.values.len() > MAX_PARAM_VALUES {
+        errors.push(format!(
+            "param '{name}' lists {} values; an enumeration holds at most {MAX_PARAM_VALUES} \
+             (MAX_PARAM_VALUES)",
+            spec.values.len()
+        ));
+    }
+    for (i, v) in spec.values.iter().enumerate() {
+        if v.is_empty() || v.len() > MAX_PARAM_STRING_BYTES || v.contains('\0') {
+            errors.push(format!(
+                "param '{name}' value {v:?} is not a value: non-empty, no NUL, at most \
+                 {MAX_PARAM_STRING_BYTES} bytes"
+            ));
+        } else if spec.values[..i].contains(v) {
+            errors.push(format!("param '{name}' lists value {v:?} twice"));
         }
     }
     errors
@@ -948,11 +1010,53 @@ verbose:
             ("p: {type: float, default: 1.0}", "unknown variant"),
             ("p: {type: string}", "declares no default"),
             ("p: {type: string, required: true}", "declares no example"),
+            (
+                "p: {type: integer, default: 1, values: [a]}",
+                "an enumeration is a string's",
+            ),
+            (
+                "p: {type: string, default: c, values: [a, b]}",
+                "is not one of its values: a, b",
+            ),
+            (
+                "p: {type: string, default: a, values: [a, a]}",
+                "lists value \"a\" twice",
+            ),
+            (
+                "p: {type: string, default: a, values: [a, \"\"]}",
+                "is not a value",
+            ),
         ];
         for (text, want) in cases {
             let e = schema(text).unwrap_err();
             assert!(e.contains(want), "{text}\n→ {e}\n(wanted {want:?})");
         }
+    }
+
+    /// A string's `values:` is the only values it takes, from any source,
+    /// and the refusal lists them.
+    #[test]
+    fn an_enumerated_string_takes_only_its_values() {
+        let p = schema("codec: {type: string, default: h264, values: [h264, hevc, vp8]}").unwrap();
+        assert_eq!(p["codec"].values, ["h264", "hevc", "vp8"]);
+        let v = resolve_values(&p, &BTreeMap::new(), &[("codec".into(), "vp8".into())]).unwrap();
+        assert_eq!(v["codec"], ParamValue::String("vp8".into()));
+        let e =
+            resolve_values(&p, &BTreeMap::new(), &[("codec".into(), "av1".into())]).unwrap_err();
+        assert!(
+            e.contains("\"av1\" is not one of its values: h264, hevc, vp8"),
+            "{e}"
+        );
+        let mut many = String::from("s: {type: string, default: v0, values: [");
+        for i in 0..=MAX_PARAM_VALUES {
+            many.push_str(&format!("v{i}, "));
+        }
+        many.push_str("]}");
+        assert!(schema(&many).unwrap_err().contains("MAX_PARAM_VALUES"));
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains(r#""values":["h264","hevc","vp8"]"#), "{json}");
+        let plain = schema("n: {type: integer, default: 1}").unwrap();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("values"));
     }
 
     #[test]

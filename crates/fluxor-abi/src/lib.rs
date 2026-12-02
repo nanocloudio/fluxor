@@ -200,6 +200,10 @@ pub mod contracts {
     /// record. `sensor` carries one reading; this carries a block of samples
     /// whose individual readings are not separately meaningful.
     pub mod measurement;
+    /// Picture pack — pictures (icons, colour glyphs) as ordered layers of
+    /// painted paths over one shared path table. Read in place; drawn by
+    /// `video_draw`'s `PICTURE`.
+    pub mod picture_pack;
     /// Measured-quantity surface — the `SensorSample` content type's record.
     pub mod sensor;
     /// The `VideoDraw` record stream: resources, frames, bands, paint state

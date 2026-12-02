@@ -455,8 +455,12 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
 /// <dest>/.fluxor-sync-stamp         # artifact digest + content digest
 /// ```
 ///
+/// A package whose process host target has several implementations (an
+/// applet's verbs) carries `graph.<i>.yaml` and `resources.<i>.json` for
+/// each instead ([`crate::workload::implementation_files`]).
+///
 /// Every layer is read through `read_blob`, which hashes it against its
-/// layer digest, and is then held to `workload.json`: the graph and the
+/// layer digest, and is then held to `workload.json`: each graph and
 /// resource profile must be the bytes its process host implementation pins, and
 /// each module the bytes its module reference pins. A run launches from
 /// exactly these files, so a package is never paired with modules other than
@@ -481,17 +485,24 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
         }
     }
     let manifest = read_pinned_manifest(store, e)?;
-    let layer = |mt: &str| -> Result<Vec<u8>> {
-        let l = manifest
-            .layers
-            .iter()
-            .find(|l| l.media_type == mt)
+    // A layer by media type and the file name it carries: the one titled
+    // so, else, for a target's one implementation, the first of its type.
+    let layer = |mt: &str, title: &str| -> Result<Vec<u8>> {
+        let of_type = || manifest.layers.iter().filter(|l| l.media_type == mt);
+        let titled = |l: &&crate::oci_store::Descriptor| {
+            l.annotations
+                .get(crate::oci_store::ANN_TITLE)
+                .map(String::as_str)
+                == Some(title)
+        };
+        let plain = matches!(title, "workload.json" | "graph.yaml" | "resources.json");
+        let l = of_type()
+            .find(titled)
+            .or_else(|| of_type().next().filter(|_| plain))
             .ok_or_else(|| missing_layer_err(e))?;
         read_manifest_layer_blob(store, &e.name, &e.digest, &l.digest)
     };
-    let workload_json = layer(MT_FLUXOR_WORKLOAD)?;
-    let graph_yaml = layer(MT_FLUXOR_GRAPH)?;
-    let resources_json = layer(MT_FLUXOR_RESOURCES)?;
+    let workload_json = layer(MT_FLUXOR_WORKLOAD, "workload.json")?;
     let workload =
         crate::workload::parse_manifest(std::str::from_utf8(&workload_json).map_err(|err| {
             Error::Config(format!(
@@ -500,30 +511,53 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
             ))
         })?)
         .map_err(|err| Error::Config(format!("workload package '{}': {err}", e.name)))?;
-    let imp = workload
+    // Every implementation of the first process host target it names.
+    let target = workload
         .implementations
         .iter()
         .find(|i| crate::target::is_process_family(&i.target.family))
+        .map(|i| i.target.clone())
         .ok_or_else(|| {
             Error::Config(format!(
                 "workload package '{}' has no process host implementation to materialise",
                 e.name
             ))
         })?;
-    for (file, bytes, pinned) in [
-        ("graph.yaml", &graph_yaml, &imp.graph.digest),
-        ("resources.json", &resources_json, &imp.resources.digest),
-    ] {
-        let actual = sha256_hex_prefixed(bytes);
-        if &actual != pinned {
-            return Err(Error::Config(format!(
-                "workload package '{}': the {file} layer is {actual} but workload.json pins {pinned}",
-                e.name
-            )));
+    let imps: Vec<(usize, &crate::workload::Implementation)> = workload
+        .implementations
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.target == target)
+        .collect();
+    let mut documents: Vec<(String, Vec<u8>)> = Vec::new();
+    for (i, imp) in &imps {
+        let (graph, resources) = crate::workload::implementation_files(&workload, *i);
+        for (mt, file, pinned) in [
+            (MT_FLUXOR_GRAPH, graph, &imp.graph.digest),
+            (MT_FLUXOR_RESOURCES, resources, &imp.resources.digest),
+        ] {
+            let bytes = layer(mt, &file)?;
+            let actual = sha256_hex_prefixed(&bytes);
+            if &actual != pinned {
+                return Err(Error::Config(format!(
+                    "workload package '{}': the {file} layer is {actual} but workload.json pins \
+                     {pinned}",
+                    e.name
+                )));
+            }
+            documents.push((file, bytes));
+        }
+    }
+    let mut pinned_modules: Vec<&crate::workload::ModuleRef> = Vec::new();
+    for (_, imp) in &imps {
+        for m in &imp.modules {
+            if !pinned_modules.iter().any(|o| o.name == m.name) {
+                pinned_modules.push(m);
+            }
         }
     }
     let mut modules: Vec<(String, Vec<u8>)> = Vec::new();
-    for m in &imp.modules {
+    for m in &pinned_modules {
         path_component(
             &format!("workload package '{}' module name", e.name),
             &m.name,
@@ -547,10 +581,10 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
     // modules are published artefacts (its publish refuses one that is
     // not), found by the digest of their bytes, so a launch of the package
     // resolves them from the package alone.
-    let digests: Vec<&str> = imp.modules.iter().map(|m| m.digest.as_str()).collect();
+    let digests: Vec<&str> = pinned_modules.iter().map(|m| m.digest.as_str()).collect();
     let found = store.module_manifests_by_fmod(&digests)?;
     let mut manifests: Vec<(&str, &[u8])> = Vec::new();
-    for m in &imp.modules {
+    for m in &pinned_modules {
         let text = found.get(&m.digest).ok_or_else(|| {
             Error::Config(format!(
                 "workload package '{}' pins module '{}' at {}, and no module artefact in the \
@@ -563,8 +597,9 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
     }
     install_tree_atomic(dest, &e.digest, |tmp| {
         fs::write(tmp.join("workload.json"), &workload_json)?;
-        fs::write(tmp.join("graph.yaml"), &graph_yaml)?;
-        fs::write(tmp.join("resources.json"), &resources_json)?;
+        for (file, bytes) in &documents {
+            fs::write(tmp.join(file), bytes)?;
+        }
         fs::create_dir_all(tmp.join("modules"))?;
         for (name, bytes) in &modules {
             fs::write(tmp.join("modules").join(format!("{name}.fmod")), bytes)?;
@@ -1537,8 +1572,10 @@ mod tests {
             .prepare_package(
                 &PackageArtifact {
                     workload_json: &workload,
-                    resources_json: &resources,
-                    graph_yaml: &graph,
+                    documents: &[
+                        ("resources.json".to_string(), resources.clone()),
+                        ("graph.yaml".to_string(), graph.clone()),
+                    ],
                     modules: &modules,
                     ref_name: "demo:1.0.0",
                 },
@@ -1591,6 +1628,156 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dest.join("modules/router.toml")).unwrap(),
             manifest
+        );
+    }
+
+    /// A verb package publishes each implementation's graph and resource
+    /// profile as a layer of its own, titled with its file name, and
+    /// materialises each beside the others, every one held to its pin.
+    #[test]
+    fn a_verb_package_round_trips_each_implementations_documents() {
+        use crate::oci_store::{
+            publish_module, sha256_hex_prefixed, ModulePublish, PackageArtifact, ANN_TITLE,
+            PROVENANCE_PUBLISHED,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let fmod = b"router-fmod".to_vec();
+        let docs: Vec<(Vec<u8>, Vec<u8>)> = (0..2)
+            .map(|i| {
+                (
+                    format!(r#"{{"modules":{i},"edges":0,"stateBytes":0,"bufferBytes":0}}"#)
+                        .into_bytes(),
+                    format!("modules: []\n# {i}\n").into_bytes(),
+                )
+            })
+            .collect();
+        let host_family = crate::test_host::family();
+        let imp = |i: usize, verb: &str, params: &str| {
+            format!(
+                r#"{{ "target": {{ "family": "{host_family}", "architecture": "aarch64", "fluxorAbi": 1 }},
+    "graph": {{ "digest": "{}" }},
+    "modules": [ {{ "name": "router", "digest": "{}" }} ],
+    "resources": {{ "digest": "{}" }},
+    "bindings": {{ "health": {{ "r": "m.r", "l": "m.l" }} }},
+    "verb": "{verb}"{params} }}"#,
+                sha256_hex_prefixed(&docs[i].1),
+                sha256_hex_prefixed(&fmod),
+                sha256_hex_prefixed(&docs[i].0),
+            )
+        };
+        let workload = format!(
+            r#"{{ "schemaVersion": 1, "name": "tool", "version": "1.0.0", "role": "cli",
+  "contract": {{
+    "configSchema": {{ "digest": "sha256:{cfg}" }},
+    "health": {{ "readiness": "r", "liveness": "l" }},
+    "update": {{ "drainTimeoutMs": 1000, "statePolicy": "discard" }}
+  }},
+  "implementations": [ {a}, {b} ],
+  "params": {{ "n": {{ "type": "integer", "default": 1 }} }},
+  "verbs": [
+    {{ "name": "a", "options": [ {{ "long": "n", "type": "integer", "default": 1, "param": "n" }} ] }},
+    {{ "name": "b" }}
+  ]
+}}"#,
+            cfg = "ab".repeat(32),
+            a = imp(0, "a", r#", "params": ["n"]"#),
+            b = imp(1, "b", ""),
+        );
+        let report =
+            crate::workload::validate(&crate::workload::parse_manifest(&workload).unwrap());
+        assert!(report.is_ok(), "{:?}", report.errors);
+        let meta = ArtifactMeta {
+            project: "proj",
+            provenance: PROVENANCE_PUBLISHED,
+            source_rev: None,
+            abi_surface_hex: "ee",
+            input_digest_hex: None,
+            ci_digest_hex: None,
+        };
+        let modules = vec![("router".to_string(), fmod.clone())];
+        let documents: Vec<(String, Vec<u8>)> = vec![
+            ("resources.0.json".into(), docs[0].0.clone()),
+            ("graph.0.yaml".into(), docs[0].1.clone()),
+            ("resources.1.json".into(), docs[1].0.clone()),
+            ("graph.1.yaml".into(), docs[1].1.clone()),
+        ];
+        let prepare = |documents: &[(String, Vec<u8>)]| {
+            store.prepare_package(
+                &PackageArtifact {
+                    workload_json: &workload,
+                    documents,
+                    modules: &modules,
+                    ref_name: "tool:1.0.0",
+                },
+                &meta,
+            )
+        };
+        // A document under another implementation's name is refused.
+        let mut swapped = documents.clone();
+        swapped[1].0 = "graph.1.yaml".into();
+        let e = prepare(&swapped).err().unwrap().to_string();
+        assert!(
+            e.contains("graph.1.yaml") && e.contains("not pinned"),
+            "{e}"
+        );
+
+        let txn = store.begin_publish().unwrap();
+        let prepared = prepare(&documents).unwrap();
+        store
+            .commit_publish(&txn, "proj", "0.1.0", vec![prepared], None)
+            .unwrap();
+        drop(txn);
+        let desc = store.resolve("tool:1.0.0").unwrap();
+        let titles: Vec<String> = store
+            .read_manifest(&desc)
+            .unwrap()
+            .layers
+            .iter()
+            .filter_map(|l| l.annotations.get(ANN_TITLE).cloned())
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "workload.json",
+                "resources.0.json",
+                "graph.0.yaml",
+                "resources.1.json",
+                "graph.1.yaml",
+                "router.fmod"
+            ]
+        );
+        publish_module(
+            &store,
+            &ModulePublish {
+                name: "router",
+                target: "aarch64",
+                fmod_bytes: &fmod,
+                manifest_toml: Some("[module]\nname = \"router\"\n"),
+                provenance: PROVENANCE_PUBLISHED,
+                source_rev: None,
+                ref_name: "aarch64/router:0.1.0",
+            },
+        )
+        .unwrap();
+        let pin = Artifact {
+            kind: "package".into(),
+            name: "tool".into(),
+            project: "proj".into(),
+            target: None,
+            digest: desc.digest.clone(),
+            reference: "tool:1.0.0".into(),
+            content: None,
+        };
+        let dest = dir.path().join("tool");
+        materialize_package(&store, &pin, &dest).unwrap();
+        for (name, bytes) in &documents {
+            assert_eq!(&std::fs::read(dest.join(name)).unwrap(), bytes, "{name}");
+        }
+        assert!(!dest.join("graph.yaml").exists());
+        assert_eq!(
+            std::fs::read(dest.join("modules/router.fmod")).unwrap(),
+            fmod
         );
     }
 

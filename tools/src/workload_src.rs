@@ -30,6 +30,12 @@
 //!             modules/<artifact>.{fmod,toml}}             # what a launch loads
 //! ```
 //!
+//! A target with more than one implementation — an applet's verbs and their
+//! selections ([`fluxor_tools::applet_verbs`]) — carries each one's graph
+//! and resource profile as `graph.<i>.yaml` and `resources.<i>.json`, `<i>`
+//! its index in `workload.json`, beside one `modules/` holding every module
+//! they pin ([`fluxor_tools::workload::implementation_files`]).
+//!
 //! `workload.json` is duplicated into each target dir so that dir is
 //! directly consumable by `fluxor agent commit --package`, which expects the
 //! flat triple in one directory. The package pins each artifact by sha256 in
@@ -187,6 +193,10 @@ fn package_modules(
     })
 }
 
+/// The modules one target directory carries: each artefact's bytes, and
+/// the manifest text it resolved with.
+type CarriedModules = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+
 /// Does a module of `manifest` hold the `host_process.exec` grant, which
 /// every host-command op needs.
 fn holds_exec_grant(manifest: &crate::manifest::Manifest) -> Result<bool> {
@@ -240,6 +250,27 @@ fn write_package_modules(
         )?;
     }
     Ok(())
+}
+
+/// Remove the documents an earlier emission left in a target directory —
+/// its `graph.yaml`, `resources.json` and per-implementation
+/// `graph.<i>.yaml`, `resources.<i>.json` — so none outlives the layout
+/// that wrote it.
+fn remove_documents(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let document = (name.starts_with("graph.") && name.ends_with(".yaml"))
+            || (name.starts_with("resources.") && name.ends_with(".json"));
+        if document {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Does the graph include a stack: an `include:` of its own, or one in any
@@ -386,16 +417,36 @@ pub fn emit_package(
         let (template, declared) = package_graph(&graph_path, written, &project_root)?;
         graphs.push((imp, host, graph_path, template, declared));
     }
+    let verbs = src.verbs();
     let identity = fluxor_tools::packaging::PackageSource {
         name: src.workload.name.clone(),
         role: src.workload.role.clone(),
         implementations: Vec::new(),
+        implementation_verbs: Vec::new(),
+        verbs: verbs.clone(),
     };
-    let declared: Vec<_> = graphs.iter().map(|(_, _, _, _, d)| d.clone()).collect();
+    let declared: Vec<_> = graphs
+        .iter()
+        .map(|(imp, _, _, _, d)| (imp.verb.as_deref(), d))
+        .collect();
     let params = fluxor_tools::packaging::package_params(&identity, &declared)
         .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
+    // A target's implementations share its directory: each carries its
+    // documents under its index, and its `modules/` holds what they all pin.
+    let per_target = |t: &str| graphs.iter().filter(|(i, ..)| i.target == t).count();
+    let counts: Vec<usize> = graphs.iter().map(|(i, ..)| per_target(&i.target)).collect();
+    let mut target_modules: BTreeMap<PathBuf, CarriedModules> = BTreeMap::new();
 
-    for (imp, host, graph_path, template, _) in graphs {
+    for (index, (imp, host, graph_path, template, graph_params)) in graphs.into_iter().enumerate() {
+        let single = counts[index] == 1;
+        let (graph_file, resources_file) = if single {
+            ("graph.yaml".to_string(), "resources.json".to_string())
+        } else {
+            (
+                format!("graph.{index}.yaml"),
+                format!("resources.{index}.json"),
+            )
+        };
         let graph_bytes = template.clone().into_bytes();
         let facts = graph_facts(&template)
             .map_err(|e| Error::Config(format!("{}: {e}", graph_path.display())))?;
@@ -404,9 +455,12 @@ pub fn emit_package(
         }
 
         let target_dir = package_root.join(&imp.target);
+        if !target_modules.contains_key(&target_dir) {
+            remove_documents(&target_dir);
+        }
         std::fs::create_dir_all(&target_dir)?;
 
-        std::fs::write(target_dir.join("graph.yaml"), &graph_bytes)?;
+        std::fs::write(target_dir.join(&graph_file), &graph_bytes)?;
         let r = crate::module_resolver::ModuleResolver::for_graph(
             &serde_json::to_value(params::parse_graph(&template).map_err(Error::Config)?.doc)
                 .map_err(|e| Error::Config(e.to_string()))?,
@@ -433,7 +487,13 @@ pub fn emit_package(
         } = package_modules(&facts, &r)?;
         check_host_process(&src.workload.name, &src.host_process.allow, &exec_grant)
             .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
-        write_package_modules(&target_dir.join("modules"), &modules, &manifests)?;
+        let carried = target_modules.entry(target_dir.clone()).or_default();
+        for (m, text) in modules.iter().zip(&manifests) {
+            if !carried.0.iter().any(|(n, _)| *n == m.0) {
+                carried.0.push(m.clone());
+                carried.1.push(text.clone());
+            }
+        }
         for name in own {
             if !package_own.contains(&name) {
                 package_own.push(name);
@@ -463,7 +523,7 @@ pub fn emit_package(
         };
         let resources_bytes =
             serde_json::to_vec_pretty(&resources).map_err(|e| Error::Config(e.to_string()))?;
-        std::fs::write(target_dir.join("resources.json"), &resources_bytes)?;
+        std::fs::write(target_dir.join(&resources_file), &resources_bytes)?;
 
         // Per-target blobs: this project's build of the graph, by the same
         // `build_one` a plain `fluxor build <graph>` calls, so a package's
@@ -487,7 +547,7 @@ pub fn emit_package(
                 build()
             }
         };
-        if params.is_empty() && purpose == Emit::Run {
+        if graph_params.is_empty() && single && purpose == Emit::Run {
             as_applet(&|| {
                 crate::build_one_from(
                     &graph_path,
@@ -505,12 +565,14 @@ pub fn emit_package(
                 std::process::id()
             ));
             std::fs::create_dir_all(&check_dir)?;
-            let check_graph = if params.is_empty() {
+            let check_graph = if graph_params.is_empty() {
                 graph_path.clone()
             } else {
-                let values =
-                    params::check_values(&params, fluxor_tools::stack::graph_dir(&graph_path))
-                        .map_err(|e| Error::Config(format!("{}: {e}", graph_path.display())))?;
+                let values = params::check_values(
+                    &graph_params,
+                    fluxor_tools::stack::graph_dir(&graph_path),
+                )
+                .map_err(|e| Error::Config(format!("{}: {e}", graph_path.display())))?;
                 let rendered = params::render_graph_text(&template, &values)
                     .map_err(|e| Error::Config(format!("{}: {e}", graph_path.display())))?;
                 let at = check_dir.join("graph.yaml");
@@ -530,7 +592,7 @@ pub fn emit_package(
             });
             let _ = std::fs::remove_dir_all(&check_dir);
             built.map_err(|e| {
-                if params.is_empty() {
+                if graph_params.is_empty() {
                     e
                 } else {
                     Error::Config(format!(
@@ -579,6 +641,13 @@ pub fn emit_package(
                 exports: export_bindings,
                 health: BTreeMap::new(), // filled below (shared contract names)
             },
+            verb: imp.verb.clone(),
+            when: imp.when.clone(),
+            params: if verbs.is_empty() {
+                Vec::new()
+            } else {
+                graph_params.keys().cloned().collect()
+            },
         });
         abi.get_or_insert_with(|| host.module_abi().to_string());
         emitted_targets.push((imp.target.clone(), target_dir));
@@ -588,6 +657,9 @@ pub fn emit_package(
         return Err(Error::Config(
             "no implementation emitted (only a process host's targets are supported)".into(),
         ));
+    }
+    for (dir, (modules, manifests)) in &target_modules {
+        write_package_modules(&dir.join("modules"), modules, manifests)?;
     }
     // Health: contract signal names are workload-scoped; bindings default to
     // the first graph module's ready/progress signals.
@@ -639,6 +711,8 @@ pub fn emit_package(
         },
         implementations,
         params,
+        verbs,
+        default_verb: src.workload.default_verb.clone(),
         host_process: fluxor_tools::workload::HostProcess {
             allow: src.host_process.allow.clone(),
         },
@@ -783,7 +857,7 @@ pub fn run_package(
     ca: Option<&Path>,
     verbose: bool,
 ) -> Result<()> {
-    launch_package(
+    let launched = launch_package(
         path,
         app_args,
         None,
@@ -791,7 +865,82 @@ pub fn run_package(
         Operator { ca, identity: None },
         params,
         verbose,
-    )
+    );
+    // An applet's run ends as `fluxor exec` ends it: with its own status,
+    // or with the launcher's code for what refused it.
+    if package_role(path).as_deref() == Some(fluxor_tools::packaging::Kind::Applet.role()) {
+        exit_applet(launched);
+    }
+    launched.map_err(LaunchError::into_error)
+}
+
+/// The role of the package `path` names, when it can be read: a source
+/// manifest's, else its `workload.json`'s (flat, or the emitted root's).
+fn package_role(path: &Path) -> Option<String> {
+    if path.extension().is_some_and(|e| e == "toml") {
+        return fluxor_tools::packaging::read_package(path)
+            .ok()
+            .map(|p| p.role);
+    }
+    let text = std::fs::read_to_string(path.join("workload.json")).ok()?;
+    fluxor_tools::workload::parse_manifest(&text)
+        .ok()
+        .map(|m| m.role)
+}
+
+/// Why a launch did not run its program: the argv was refused (a usage
+/// error), or the package could not be composed or launched.
+#[derive(Debug)]
+pub enum LaunchError {
+    Usage(String),
+    Unavailable(Error),
+}
+
+impl LaunchError {
+    /// The refusal as a plain error, for a run that is no applet's.
+    fn into_error(self) -> Error {
+        match self {
+            LaunchError::Usage(m) => Error::Config(m),
+            LaunchError::Unavailable(e) => e,
+        }
+    }
+}
+
+impl From<Error> for LaunchError {
+    fn from(e: Error) -> Self {
+        LaunchError::Unavailable(e)
+    }
+}
+
+impl From<std::io::Error> for LaunchError {
+    fn from(e: std::io::Error) -> Self {
+        LaunchError::Unavailable(e.into())
+    }
+}
+
+/// The exit code of an applet argv the launcher refuses (`EX_USAGE`'s
+/// common shell meaning, as `getopt` tools use it).
+pub const EXIT_USAGE: i32 = 2;
+/// The exit code of an applet that could not be composed or launched
+/// (`EX_UNAVAILABLE`).
+pub const EXIT_UNAVAILABLE: i32 = 69;
+
+/// End an applet's launch: a launch that ran its program has already exited
+/// with the program's status, so `Ok` is one that printed help or a graph
+/// (0); a usage refusal exits [`EXIT_USAGE`] and anything else
+/// [`EXIT_UNAVAILABLE`], each saying why on stderr.
+fn exit_applet(launched: std::result::Result<(), LaunchError>) -> ! {
+    match launched {
+        Ok(()) => std::process::exit(0),
+        Err(LaunchError::Usage(m)) => {
+            eprintln!("{m}");
+            std::process::exit(EXIT_USAGE)
+        }
+        Err(LaunchError::Unavailable(e)) => {
+            eprintln!("\x1b[1;31mError:\x1b[0m {e}");
+            std::process::exit(EXIT_UNAVAILABLE)
+        }
+    }
 }
 
 /// The package `fluxor run <name>` runs: the project's own
@@ -825,11 +974,11 @@ pub fn package_by_name(name: &str) -> Result<PathBuf> {
 
 /// Read a source manifest's parameter schema — its process host graphs' `params:`
 /// — without building anything, so a run's values are refused before the
-/// emit that precedes it.
-fn source_params(path: &Path) -> Result<(String, BTreeMap<String, ParamSpec>)> {
+/// emit that precedes it. Returns its name, role and params.
+fn source_params(path: &Path) -> Result<(String, String, BTreeMap<String, ParamSpec>)> {
     let src = fluxor_tools::packaging::read_package(path).map_err(Error::Config)?;
     let mut declared = Vec::new();
-    for (target, graph) in &src.implementations {
+    for ((target, graph), verb) in src.implementations.iter().zip(&src.implementation_verbs) {
         let project_root = crate::project::root_for_config(path);
         if !crate::target::load_target(target, &project_root).is_ok_and(|t| t.is_process()) {
             continue;
@@ -838,10 +987,11 @@ fn source_params(path: &Path) -> Result<(String, BTreeMap<String, ParamSpec>)> {
             .map_err(|e| Error::Config(format!("read {}: {e}", graph.display())))?;
         let g = params::parse_graph(&text)
             .map_err(|e| Error::Config(format!("{}: {e}", graph.display())))?;
-        declared.push(g.params);
+        declared.push((verb.as_deref(), g.params));
     }
+    let declared: Vec<_> = declared.iter().map(|(v, d)| (*v, d)).collect();
     let params = fluxor_tools::packaging::package_params(&src, &declared).map_err(Error::Config)?;
-    Ok((src.name, params))
+    Ok((src.name, src.role, params))
 }
 
 /// Write the node image `image` to `out` with the certificates of `pem`
@@ -1164,15 +1314,19 @@ fn launch_package(
     operator: Operator<'_>,
     params: &RunParams,
     verbose: bool,
-) -> Result<()> {
+) -> std::result::Result<(), LaunchError> {
     let Operator { ca, identity } = operator;
 
     // A source manifest builds first; running is then resolving the fresh
     // package it emitted. Its values are checked before that build, and its
     // report goes to stderr: a launch's stdout is the program's.
     let dir = if path.extension().is_some_and(|e| e == "toml") {
-        let (name, schema) = source_params(path)?;
-        params.resolve(&name, &schema)?;
+        let (name, role, schema) = source_params(path)?;
+        if role == fluxor_tools::packaging::Kind::Applet.role() {
+            refuse_applet_values(&name, params)?;
+        } else {
+            params.resolve(&name, &schema)?;
+        }
         let _report = crate::StdoutToStderr::hold();
         emit_package(path, params.module_root.as_deref(), Emit::Run, verbose)?.root
     } else {
@@ -1189,13 +1343,36 @@ fn launch_package(
     let manifest_text = std::fs::read_to_string(manifest_dir.join("workload.json"))
         .map_err(|e| Error::Config(format!("{}: workload.json: {e}", dir.display())))?;
     let manifest = load_manifest(&manifest_text)?;
-    let imp = fluxor_tools::workload::select_for_build_host(&manifest)
+    let is_applet = manifest.role == fluxor_tools::packaging::Kind::Applet.role();
+    let candidates = fluxor_tools::workload::build_host_implementations(&manifest)
         .map_err(|e| Error::Config(format!("{e} to run")))?;
-    let values = params.resolve(&manifest.name, &manifest.params)?;
+    // A verb package's argv chooses its implementation and gives its graph's
+    // values; any other package runs its first implementation for this
+    // host, an applet with its whole argv and a service with the run's
+    // values.
+    let (index, values, app_args, print_graph) = if manifest.verbs.is_empty() {
+        let values = if is_applet {
+            refuse_applet_values(&manifest.name, params)?;
+            BTreeMap::new()
+        } else {
+            params.resolve(&manifest.name, &manifest.params)?
+        };
+        (candidates[0], values, app_args.to_vec(), false)
+    } else {
+        refuse_applet_values(&manifest.name, params)?;
+        let shown = applet.unwrap_or(&manifest.name);
+        match choose(&manifest, &candidates, shown, app_args)? {
+            Some(chosen) => chosen,
+            None => return Ok(()),
+        }
+    };
+    let imp = &manifest.implementations[index];
+    let (graph_file, resources_file) =
+        fluxor_tools::workload::implementation_files(&manifest, index);
 
     // The target subdir: the dir itself when it carries the graph (a flat
     // dir), else `<root>/<family>`.
-    let target_dir = if dir.join("graph.yaml").is_file() {
+    let target_dir = if dir.join(&graph_file).is_file() {
         dir.clone()
     } else {
         dir.join(&imp.target.family)
@@ -1205,8 +1382,8 @@ fn launch_package(
     // model: the graph and resources bytes must hash to the digests the
     // manifest pins, and a mismatch refuses the run rather than warning.
     for (file, pinned) in [
-        ("graph.yaml", &imp.graph.digest),
-        ("resources.json", &imp.resources.digest),
+        (&graph_file, &imp.graph.digest),
+        (&resources_file, &imp.resources.digest),
     ] {
         let bytes = std::fs::read(target_dir.join(file))
             .map_err(|e| Error::Config(format!("{}: {file}: {e}", target_dir.display())))?;
@@ -1214,8 +1391,17 @@ fn launch_package(
         if &actual != pinned {
             return Err(Error::Config(format!(
                 "package {file}: digest mismatch (manifest pins {pinned}, artifact is {actual})"
-            )));
+            ))
+            .into());
         }
+    }
+    if print_graph {
+        // The graph the argv runs, rendered and expanded; per-operator
+        // values (`${applet:data_dir}`) stay as written.
+        let template = std::fs::read_to_string(target_dir.join(&graph_file))?;
+        let rendered = params::render_graph_text(&template, &values).map_err(Error::Config)?;
+        print!("{rendered}");
+        return Ok(());
     }
 
     let project_root = match installed {
@@ -1236,7 +1422,8 @@ fn launch_package(
                  Reinstall it (`fluxor install`) so it records the \
                  runtime it should run on.",
                 r.display()
-            )));
+            ))
+            .into());
         }
         None => crate::project::build_host_runtime(&project_root)?,
     };
@@ -1244,7 +1431,8 @@ fn launch_package(
         return Err(Error::Config(format!(
             "runtime binary not found at {}. Run 'make build' first.",
             runtime_bin.display()
-        )));
+        ))
+        .into());
     }
 
     // Every launch composes the image it runs, against the runtime it runs:
@@ -1267,7 +1455,8 @@ fn launch_package(
                  the package (`fluxor build <workload.toml>`) or re-sync it",
                 m.name,
                 toml.display()
-            )));
+            ))
+            .into());
         }
         let fmod = module_root.join(format!("{}.fmod", m.name));
         let bytes = std::fs::read(&fmod).map_err(|e| {
@@ -1285,10 +1474,11 @@ fn launch_package(
                 m.name,
                 fmod.display(),
                 m.digest
-            )));
+            ))
+            .into());
         }
     }
-    let template = std::fs::read_to_string(target_dir.join("graph.yaml"))?;
+    let template = std::fs::read_to_string(target_dir.join(&graph_file))?;
     let rendered = params::render_graph_text(&template, &values).map_err(Error::Config)?;
     // Only the pinned modules are verified above, so the rendered graph may
     // load nothing else: a value substituted into a module name would
@@ -1312,7 +1502,8 @@ fn launch_package(
             return Err(Error::Config(format!(
                 "the rendered graph loads module '{}', which package '{}' does not pin",
                 a.artifact, manifest.name
-            )));
+            ))
+            .into());
         }
         if let Some(info) = a.module_info()? {
             if holds_exec_grant(&info.manifest)? {
@@ -1326,7 +1517,6 @@ fn launch_package(
         .map_err(Error::Config)?;
     std::fs::write(&graph, rendered)?;
     let mut image = scratch.dir.join("node.img");
-    let is_applet = manifest.role == fluxor_tools::packaging::Kind::Applet.role();
     compose_for_launch(
         &LaunchComposition {
             graph: &graph,
@@ -1335,6 +1525,7 @@ fn launch_package(
             runtime: &runtime_bin,
             applet: is_applet.then_some(manifest.name.as_str()),
             project_root: &project_root,
+            assets: &scratch.dir.join("assets"),
             log: &scratch.dir.join("compose.log"),
         },
         if applet.is_none() || verbose {
@@ -1414,10 +1605,71 @@ fn launch_package(
     std::process::exit(status.code().unwrap_or(1));
 }
 
+/// Refuse `--param`/`--params` for an applet: its values are its argv.
+fn refuse_applet_values(name: &str, params: &RunParams) -> std::result::Result<(), LaunchError> {
+    if params.is_empty() {
+        return Ok(());
+    }
+    Err(LaunchError::Usage(format!(
+        "{name}: an applet takes its values on its argv, never --param or --params"
+    )))
+}
+
+/// What a verb package's argv runs: the implementation chosen among
+/// `candidates` (this host's), its graph's values, the tail its program
+/// gets, and whether to print the graph instead. `None` when the argv
+/// asked for help, which is printed here.
+#[allow(clippy::type_complexity, reason = "one call site destructures it")]
+fn choose(
+    manifest: &WorkloadManifest,
+    candidates: &[usize],
+    applet: &str,
+    argv: &[String],
+) -> std::result::Result<
+    Option<(usize, BTreeMap<String, ParamValue>, Vec<String>, bool)>,
+    LaunchError,
+> {
+    use fluxor_tools::applet_verbs::{self as av, Parsed};
+    let surface = av::Surface {
+        applet,
+        default_verb: manifest.default_verb.as_deref(),
+        verbs: &manifest.verbs,
+        candidates: candidates
+            .iter()
+            .filter_map(|&index| {
+                let imp = &manifest.implementations[index];
+                Some(av::Candidate {
+                    index,
+                    verb: imp.verb.as_deref()?,
+                    when: &imp.when,
+                    params: &imp.params,
+                })
+            })
+            .collect(),
+    };
+    let usage = |u: av::Usage| LaunchError::Usage(u.render(applet));
+    let inv = match av::parse(&surface, argv).map_err(usage)? {
+        Parsed::Help(text) => {
+            print!("{text}");
+            return Ok(None);
+        }
+        Parsed::Run(inv) => inv,
+    };
+    let cwd = std::env::current_dir()?;
+    let chosen = av::select(&surface, &inv, &cwd).map_err(usage)?;
+    Ok(Some((
+        chosen.index,
+        chosen.values,
+        inv.tail,
+        inv.print_graph,
+    )))
+}
+
 /// The image one launch composes: the rendered graph, where the image goes,
 /// the package's verified modules, the runtime the launch runs, the applet whose
 /// graph it is, the project whose signing key and target definition it
-/// takes, and where the composer's report is kept.
+/// takes, where its build steps write, and where the composer's report is
+/// kept.
 struct LaunchComposition<'a> {
     graph: &'a Path,
     output: &'a Path,
@@ -1425,6 +1677,9 @@ struct LaunchComposition<'a> {
     runtime: &'a Path,
     applet: Option<&'a str>,
     project_root: &'a Path,
+    /// Where the graph's build steps write the assets they build: the
+    /// launch's own directory, never the project's tree.
+    assets: &'a Path,
     log: &'a Path,
 }
 
@@ -1458,7 +1713,9 @@ fn compose_for_launch(
         .arg("--package-modules")
         .arg(c.package_modules)
         .arg("--runtime")
-        .arg(c.runtime);
+        .arg(c.runtime)
+        .arg("--assets-dir")
+        .arg(c.assets);
     if let Some(name) = c.applet {
         cmd.arg("--applet").arg(name);
     }
@@ -1496,15 +1753,21 @@ fn compose_for_launch(
 /// `fluxor compose-launch`: compose the image a launch runs
 /// ([`compose_for_launch`]) from the package modules in `package_modules`
 /// alone, pinning the providers beside `runtime`, as an applet's graph when
-/// `applet` names one.
+/// `applet` names one. Its build steps write under `assets`, the launch's
+/// own directory, so concurrent launches never share an output and the
+/// installing project's tree is never written.
 pub fn compose_launch_image(
     graph: &Path,
     output: &Path,
     package_modules: &Path,
     runtime: &Path,
     applet: Option<&str>,
+    assets: Option<&Path>,
     verbose: bool,
 ) -> Result<()> {
+    if let Some(dir) = assets {
+        crate::graph_assets::set_assets_root(dir);
+    }
     let compose = || {
         crate::module_resolver::with_package_modules(package_modules, || {
             crate::config::compose_on_runtime(runtime, || {
@@ -1652,7 +1915,7 @@ pub fn install_applet(
     let manifest_text = std::fs::read_to_string(dir.join("workload.json"))
         .map_err(|e| Error::Config(format!("{}: workload.json: {e}", dir.display())))?;
     let manifest = load_manifest(&manifest_text)?;
-    if !manifest.params.is_empty() {
+    if !manifest.params.is_empty() && manifest.verbs.is_empty() {
         return Err(Error::Config(format!(
             "workload package '{}' is a service with parameters; an applet takes argv — run it with \
              `fluxor run {} --param name=value`",
@@ -1708,19 +1971,32 @@ pub fn install_applet(
     Ok(())
 }
 
-/// `fluxor exec <name> [-- args…]`. Resolution order, first match wins:
-/// an exact name in the applet registry, then a package built in this
-/// project (`target/fluxor/<name>/`), else an error listing the applets
-/// that ARE known. Nothing is compiled: each launch composes the package's
-/// image from its pinned modules, against the runtime it runs, and says
-/// nothing of that composition unless it fails or `-v` asks.
+/// `fluxor exec <name> [-- args…]`, and busybox dispatch by argv[0].
+/// Resolution order, first match wins: an exact name in the applet
+/// registry, then a package built in this project (`target/fluxor/<name>/`),
+/// else an error listing the applets that ARE known. Nothing is compiled:
+/// each launch composes the package's image from its pinned modules,
+/// against the runtime it runs, and says nothing of that composition unless
+/// it fails or `-v` asks. Exits with the program's status; with
+/// [`EXIT_USAGE`] when the launcher refuses the argv, and
+/// [`EXIT_UNAVAILABLE`] when the applet could not be composed or launched.
 pub fn exec_applet(
     name: &str,
     args: &[String],
     ca: Option<&Path>,
     identity: Option<&str>,
     verbose: bool,
-) -> Result<()> {
+) -> ! {
+    exit_applet(exec(name, args, ca, identity, verbose))
+}
+
+fn exec(
+    name: &str,
+    args: &[String],
+    ca: Option<&Path>,
+    identity: Option<&str>,
+    verbose: bool,
+) -> std::result::Result<(), LaunchError> {
     let identity = operator_identity(name, identity)?;
     let identity = identity.as_ref();
     let reg = load_registry()?;
@@ -1739,7 +2015,8 @@ pub fn exec_applet(
         return Err(Error::Config(format!(
             "applet '{name}' points at {} but no package is there — re-run `fluxor install`",
             entry.package.display()
-        )));
+        ))
+        .into());
     }
     // Project-local fallback: a package built in this tree.
     let project = crate::project::root().join("target/fluxor").join(name);
@@ -1762,7 +2039,8 @@ pub fn exec_applet(
         } else {
             known.join(", ")
         }
-    )))
+    ))
+    .into())
 }
 
 /// Where the runtime files an applet's log records, kept out of the
@@ -1860,7 +2138,7 @@ fn materialize_pinned_package(name: &str, verbose: bool) -> Result<PathBuf> {
         .map_err(|e| Error::Config(e.to_string()))?;
     let manifest_text = std::fs::read_to_string(cache_root.join("workload.json"))?;
     let manifest = load_manifest(&manifest_text)?;
-    if !manifest.params.is_empty() {
+    if !manifest.params.is_empty() && manifest.verbs.is_empty() {
         return Err(Error::Config(format!(
             "workload package '{}' is a service with parameters; an applet takes argv — run it with \
              `fluxor run {} --param name=value`",

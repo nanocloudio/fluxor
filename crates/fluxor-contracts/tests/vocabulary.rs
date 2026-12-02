@@ -73,7 +73,8 @@ fn positional_tables_hold_their_order() {
             "res_ref",
             "fill_path",
             "stroke_path",
-            "current_color"
+            "current_color",
+            "picture"
         ]
     );
     assert_eq!(raster_format_byte("rgba8"), Some(1));

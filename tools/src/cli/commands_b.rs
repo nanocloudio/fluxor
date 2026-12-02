@@ -718,6 +718,7 @@ fn config_inspection_json(config_path: &Path, project_root: &Path) -> serde_json
                 "slot_size": g.slot_size,
                 "param_store": g.param_store,
                 "data_store": g.data_store,
+                "provision": g.provision,
             })),
         })),
         Err(_) => None,
@@ -1203,12 +1204,13 @@ fn inspect_config(config_path: &Path, project_root: &Path) -> Result<()> {
                 println!("  via board → silicon:  {}", desc.id);
                 if let Some(g) = desc.graph_flash() {
                     println!(
-                        "  flash:                {} KiB; firmware below {:#x}, slots A {:#x} and B {:#x} of {} KiB, data store {:#x}, parameter store {:#x}",
+                        "  flash:                {} KiB; firmware below {:#x}, slots A {:#x} and B {:#x} of {} KiB, provisioning record {:#x}, data store {:#x}, parameter store {:#x}",
                         g.flash_size / 1024,
                         g.slot_a,
                         g.slot_a,
                         g.slot_b,
                         g.slot_size / 1024,
+                        g.provision,
                         g.data_store,
                         g.param_store
                     );
@@ -1822,6 +1824,15 @@ fn cmd_inspect_dispatch(subject: Option<&str>, flags: InspectFlags) -> Result<()
         }
         if ext == "uf2" || ext == "fmod" {
             return cmd_info(&pb);
+        }
+        // A node image a process host runs (`node.img`): the keys its
+        // provisioned params require.
+        if ext == "img" {
+            let image = std::fs::read(&pb)?;
+            if let Ok(config) = provision::node_image_config(&image, subject) {
+                println!("Node image: {subject}");
+                return print_required_keys(&config);
+            }
         }
         if let Some(old) = flags.against.as_ref() {
             return cmd_diff(old, &pb, flags.target.as_deref());

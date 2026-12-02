@@ -3,8 +3,9 @@
 //!
 //! Each line segment adds its signed area to an accumulation buffer, row by
 //! row; a running sum over the buffer then gives each pixel's winding-weighted
-//! coverage, clamped to one. Quadratic curves are flattened first, finely
-//! enough that the error stays well under a pixel's coverage step.
+//! coverage, clamped to one. Quadratic and cubic curves are flattened first,
+//! by uniform subdivision fine enough to keep every chord within 1/50 pixel
+//! of its curve, well under a pixel's coverage step.
 
 use super::ttf::Sink;
 
@@ -45,7 +46,8 @@ fn abs(v: f32) -> f32 {
     }
 }
 
-/// The bounds of an outline, from every point and control point.
+/// The bounds of an outline, from every point and control point: a hull
+/// bound, which holds every curve.
 pub struct Bounds {
     pub x0: f32,
     pub y0: f32,
@@ -98,6 +100,11 @@ impl Sink for Bounds {
     }
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
         self.add(cx, cy);
+        self.add(x, y);
+    }
+    fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.add(c1x, c1y);
+        self.add(c2x, c2y);
         self.add(x, y);
     }
     fn close(&mut self) {}
@@ -288,6 +295,41 @@ impl Sink for Raster<'_> {
         }
         self.line(prev, p2);
         self.cur = p2;
+    }
+
+    fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let p0 = self.cur;
+        let p1 = self.map(c1x, c1y);
+        let p2 = self.map(c2x, c2y);
+        let p3 = self.map(x, y);
+        // A cubic's second derivative is at most 6·max(|p0 − 2p1 + p2|,
+        // |p1 − 2p2 + p3|), so n chords stray from it by at most 3/4 of that
+        // maximum over n²: enough of them to keep within 1/50 px.
+        let (ax, ay) = (p0.0 - 2.0 * p1.0 + p2.0, p0.1 - 2.0 * p1.1 + p2.1);
+        let (bx, by) = (p1.0 - 2.0 * p2.0 + p3.0, p1.1 - 2.0 * p2.1 + p3.1);
+        let dev = sqrt(ax * ax + ay * ay).max(sqrt(bx * bx + by * by));
+        if dev < 0.026 {
+            self.line(p0, p3);
+            self.cur = p3;
+            return;
+        }
+        let n = (1 + floor(sqrt(dev * 37.5)) as usize).min(64);
+        let step = 1.0 / n as f32;
+        let mut t = 0.0;
+        let mut prev = p0;
+        for _ in 0..n - 1 {
+            t += step;
+            let mt = 1.0 - t;
+            let (k0, k1, k2, k3) = (mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t);
+            let q = (
+                k0 * p0.0 + k1 * p1.0 + k2 * p2.0 + k3 * p3.0,
+                k0 * p0.1 + k1 * p1.1 + k2 * p2.1 + k3 * p3.1,
+            );
+            self.line(prev, q);
+            prev = q;
+        }
+        self.line(prev, p3);
+        self.cur = p3;
     }
 
     fn close(&mut self) {

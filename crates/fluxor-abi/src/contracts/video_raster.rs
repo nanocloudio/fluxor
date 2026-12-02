@@ -47,10 +47,36 @@
 //
 // The content type is `Streamed`: a region of a large frame is bigger than
 // a small target's ring, and the header states the record's length.
-
-/// The first four bytes of every record.
+//
+// AS A BODY. One record is also the body of an `exchange` answer that
+// carries a picture: an image decoded, a thumbnail, a frame rendered by a
+// provider elsewhere. The body is a single whole-surface record
+// (`Header::whole`): the header first, so a requester learns the extent and
+// format from its first `HEADER` bytes before any pixel, then every pixel.
+// Its `content-type` is `MEDIA_TYPE`, with no parameter.
+//
+// A request names the formats it takes in the meta field `accept`
+// (`exchange::META_ACCEPT`): `MEDIA_TYPE` entries whose parameter `format`
+// names a `vocabulary::RASTER_FORMATS` entry, most wanted first, as in
+//
+//   accept: application/vnd.nanocloud.fluxor.video-raster.v1; format=rgba8,
+//           application/vnd.nanocloud.fluxor.video-raster.v1; format=rgb565
+//
+// An entry without `format`, and `*/*`, take any format. Order is the
+// preference; a `q` parameter is not read. The provider answers in the
+// first entry it produces (`accepted_format`), in a format of its own
+// choosing when the request has no `accept`, and REFUSED when it produces
+// none of those named.
 use crate::wire::le;
 
+/// The media type of a body that is one record: an `exchange` answer's
+/// `content-type`, and the type an `accept` entry names.
+pub const MEDIA_TYPE: &str = "application/vnd.nanocloud.fluxor.video-raster.v1";
+
+/// The `accept` entry parameter that names a format.
+pub const FORMAT_PARAM: &str = "format";
+
+/// The first four bytes of every record.
 pub const MAGIC: [u8; 4] = *b"SRF1";
 
 /// Bytes before the pixels.
@@ -89,6 +115,67 @@ pub const fn bytes_per_pixel(format: u8) -> Option<usize> {
         FORMAT_RGBA8 => Some(4),
         _ => None,
     }
+}
+
+/// The format byte a `vocabulary::RASTER_FORMATS` name stands for, or
+/// `None` for another name.
+pub fn format_by_name(name: &[u8]) -> Option<u8> {
+    match name {
+        b"rgb565" => Some(FORMAT_RGB565),
+        b"rgba8" => Some(FORMAT_RGBA8),
+        _ => None,
+    }
+}
+
+fn trim(b: &[u8]) -> &[u8] {
+    let start = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
+    let end = b
+        .iter()
+        .rposition(|c| !c.is_ascii_whitespace())
+        .map_or(start, |e| e + 1);
+    &b[start..end]
+}
+
+/// The format to answer in, from the `accept` value of a request and the
+/// format bytes a provider produces in its order of preference: the first
+/// entry naming `MEDIA_TYPE` (or `*/*`) whose `format` is one `offered`
+/// holds, or `offered`'s first for such an entry without `format`. `None`
+/// when no entry is met, which the provider answers REFUSED. A request with
+/// no `accept` at all is the provider's choice, and never reaches here.
+pub fn accepted_format(accept: &[u8], offered: &[u8]) -> Option<u8> {
+    for entry in accept.split(|&c| c == b',') {
+        let mut parts = entry.split(|&c| c == b';');
+        let ty = trim(parts.next().unwrap_or(&[]));
+        if !ty.eq_ignore_ascii_case(MEDIA_TYPE.as_bytes()) && ty != b"*/*" {
+            continue;
+        }
+        let mut named = None;
+        for param in parts {
+            let Some(eq) = param.iter().position(|&c| c == b'=') else {
+                continue;
+            };
+            if trim(&param[..eq]).eq_ignore_ascii_case(FORMAT_PARAM.as_bytes()) {
+                let v = trim(&param[eq + 1..]);
+                let v = v
+                    .strip_prefix(b"\"")
+                    .and_then(|v| v.strip_suffix(b"\""))
+                    .unwrap_or(v);
+                named = Some(v);
+            }
+        }
+        match named {
+            None => return offered.first().copied(),
+            Some(name) => {
+                if let Some(f) = format_by_name(name).filter(|f| offered.iter().any(|o| o == f)) {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Why a record is refused.

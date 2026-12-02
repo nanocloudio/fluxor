@@ -343,7 +343,10 @@ pub unsafe extern "C" fn module_new(
     let limits = vd::Limits {
         ops: vd::OPS_ALL,
         pixmap_formats: (1 << vd::PIXMAP_RGBA8) | (1 << vd::PIXMAP_RGB565),
-        glyph_formats: (1 << vd::GLYPH_A1) | (1 << vd::GLYPH_A8),
+        glyph_formats: (1 << vd::GLYPH_A1)
+            | (1 << vd::GLYPH_A8)
+            | (1 << vd::GLYPH_PICTURE)
+            | (1 << vd::GLYPH_RGBA8),
         max_width: widest,
         max_height: s.height,
         max_depth: MAX_DEPTH as u8,

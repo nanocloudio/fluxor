@@ -52,6 +52,7 @@ How the system works. These are the authoritative references.
 - [architecture/exchange.md](architecture/exchange.md) — the exchange contract: one request and its answer between any requester and provider
 - [architecture/protocol_surfaces.md](architecture/protocol_surfaces.md) — datagram, packet, mux, and session-control contracts; continuity classes
 - [architecture/network_boot.md](architecture/network_boot.md) — OTA graph delivery: node images, registry pull, staging, activation
+- [architecture/provisioning.md](architecture/provisioning.md) — provisioned params: `${provision:<key>}`, the provisioning record, `fluxor provision`
 - [architecture/mesh.md](architecture/mesh.md) — the mesh architecture: distributed objects, capability-based authority, events, leases
 - [architecture/security.md](architecture/security.md) — trust root, module signing, KEY_VAULT, network hardening
 - [architecture/pin_allocation.md](architecture/pin_allocation.md) — GPIO allocation, pin validation, peripheral assignments

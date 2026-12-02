@@ -62,6 +62,51 @@ pub fn parse_uf2(content: &[u8]) -> Result<BTreeMap<u32, u8>> {
     Ok(memory)
 }
 
+/// The `(address, payload size)` of each block of a UF2 file, in file order.
+pub fn block_ranges(content: &[u8]) -> Result<Vec<(u32, u32)>> {
+    parse_uf2(content)?;
+    Ok(content
+        .chunks_exact(UF2_BLOCK_SIZE)
+        .map(|b| {
+            (
+                u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+                u32::from_le_bytes([b[16], b[17], b[18], b[19]]),
+            )
+        })
+        .collect())
+}
+
+/// Refuse an application UF2 that writes anything outside the firmware
+/// region of its board's flash: below the XIP base, or at or past slot A,
+/// where the graph slots, the provisioning record, the data store and the
+/// parameter store lie. The boot ROM erases each 4 KiB sector a block
+/// touches, and slot A is sector-aligned, so a block that ends at or below
+/// it leaves every sector from slot A up as it was.
+pub fn check_application(
+    content: &[u8],
+    layout: &fluxor_abi::platform::rp::flash_layout::GraphFlash,
+) -> Result<()> {
+    use fluxor_abi::platform::rp::flash_layout::XIP_BASE;
+    let limit = u64::from(XIP_BASE) + u64::from(layout.slot_a);
+    for (i, (addr, len)) in block_ranges(content)?.into_iter().enumerate() {
+        let end = u64::from(addr) + u64::from(len);
+        if u64::from(addr) < u64::from(XIP_BASE) || end > limit {
+            return Err(Error::Uf2(format!(
+                "block {i} writes {addr:#010x}..{end:#010x}, outside the firmware region \
+                 {XIP_BASE:#010x}..{limit:#010x}: an application image must leave the graph \
+                 slots, the provisioning record, the data store and the parameter store alone"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The family ID a UF2's first block carries.
+pub fn family_of(content: &[u8]) -> Option<u32> {
+    let b = content.get(28..32)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 /// Extract contiguous region from memory map (fixed size)
 pub fn extract_region(memory: &BTreeMap<u32, u8>, start: u32, size: usize) -> Option<Vec<u8>> {
     let mut result = Vec::with_capacity(size);
@@ -133,6 +178,64 @@ pub fn create_uf2_blocks(data: &[u8], base_addr: u32, family_id: u32) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluxor_abi::platform::rp::flash_layout::{graph_flash, FLASH_SECTOR, XIP_BASE};
+
+    /// Flash a UF2 as the RP boot ROM does: every 4 KiB sector a block
+    /// touches is erased once, then the block's payload written.
+    fn flash(image: &mut [u8], uf2: &[u8]) {
+        let mut erased = std::collections::BTreeSet::new();
+        for (addr, len) in block_ranges(uf2).unwrap() {
+            let off = (addr - XIP_BASE) as usize;
+            for s in
+                (off / FLASH_SECTOR as usize)..=((off + len as usize - 1) / FLASH_SECTOR as usize)
+            {
+                if erased.insert(s) {
+                    let at = s * FLASH_SECTOR as usize;
+                    image[at..at + FLASH_SECTOR as usize].fill(0xFF);
+                }
+            }
+        }
+        let memory = parse_uf2(uf2).unwrap();
+        for (addr, b) in memory {
+            image[(addr - XIP_BASE) as usize] = b;
+        }
+    }
+
+    #[test]
+    fn an_application_uf2_leaves_the_record_and_the_stores_untouched() {
+        // A Pico 2 W: 4 MiB, the rp2350 kernel reserve.
+        let g = graph_flash(4 * 1024 * 1024, 0xA0000);
+        let mut board = vec![0xA5u8; g.flash_size as usize];
+        // An application image filling the whole firmware region, its last
+        // block ending exactly at slot A.
+        let app = create_uf2_blocks(&vec![0x11; g.slot_a as usize], XIP_BASE, UF2_FAMILY_RP2350);
+        check_application(&app, &g).expect("the firmware region only");
+        let before = board.clone();
+        flash(&mut board, &app);
+        let tail = g.slot_a as usize;
+        assert_eq!(
+            &board[tail..],
+            &before[tail..],
+            "slots, record and stores kept"
+        );
+        assert!(board[..tail].iter().all(|&b| b == 0x11));
+
+        // One block past slot A, into a graph slot: refused.
+        let mut over = app.clone();
+        over.extend_from_slice(&create_uf2_blocks(
+            &[0; 1],
+            XIP_BASE + g.slot_a,
+            UF2_FAMILY_RP2350,
+        ));
+        fix_uf2_block_numbers(&mut over);
+        assert!(check_application(&over, &g).is_err());
+        // Into the provisioning record: refused.
+        let rec = create_uf2_blocks(&[0; 16], XIP_BASE + g.provision, UF2_FAMILY_RP2350);
+        assert!(check_application(&rec, &g).is_err());
+        // Below the XIP base: refused.
+        let ram = create_uf2_blocks(&[0; 16], 0x2000_0000 - 256, UF2_FAMILY_RP2350);
+        assert!(check_application(&ram, &g).is_err());
+    }
 
     #[test]
     fn test_create_and_parse_uf2() {

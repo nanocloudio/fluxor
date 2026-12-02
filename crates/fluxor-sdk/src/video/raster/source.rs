@@ -1,8 +1,9 @@
-//! What a draw list draws with: glyph strikes, pixmaps and surfaces, as the
-//! painter reads them.
+//! What a draw list draws with: glyph strikes, pixmaps, paths, picture
+//! packs and surfaces, as the painter reads them.
 
 use super::round::{div255, from_rgb565};
 use fluxor_abi::contracts::glyph_pack::{self as gp, Bitmap, FORMAT_A1};
+use fluxor_abi::contracts::picture_pack;
 use fluxor_abi::contracts::video_draw::path::Path;
 use fluxor_abi::contracts::video_draw::{PIXMAP_RGB565, PIXMAP_RGBA8};
 use fluxor_abi::contracts::video_raster;
@@ -186,6 +187,32 @@ pub trait Resources {
     /// paths has none.
     fn path(&self, _id: u16) -> Option<Path<'_>> {
         None
+    }
+    /// Picture pack resource `id`, when it is usable. A consumer that
+    /// draws no pictures has none.
+    fn picture(&self, _id: u16) -> Option<picture_pack::Pack<'_>> {
+        None
+    }
+    /// Glyph pack resource `id` of format `picture`, when it is usable.
+    fn glyph_pictures(&self, _id: u16) -> Option<GlyphPictures<'_>> {
+        None
+    }
+}
+
+/// A glyph pack of format `picture`, referenced at a ppem: its picture
+/// pack, its colour glyphs, and the matrix entry its glyphs draw with.
+#[derive(Clone, Copy)]
+pub struct GlyphPictures<'a> {
+    pub pack: picture_pack::Pack<'a>,
+    pub glyphs: gp::ColourGlyphs<'a>,
+    /// `a` and `d` of every glyph's transform, 16.16.
+    pub scale: i32,
+}
+
+impl<'a> GlyphPictures<'a> {
+    /// The picture the glyph at position `index` of the run draws.
+    pub fn entry(&self, index: u16) -> Option<picture_pack::Entry<'a>> {
+        self.pack.entry(self.glyphs.entry(usize::from(index))?)
     }
 }
 

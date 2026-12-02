@@ -17,14 +17,18 @@
 //!
 //! A workload package's `workload.toml` carries identity only: `[workload]` name,
 //! version and role, and one `[[implementation]]` per target naming its
-//! graph. The package's params are its graph's `params:`.
+//! graph. The package's params are its graph's `params:`. An applet may
+//! also declare verbs (`[[verb]]`, [`crate::applet_verbs`]), the one
+//! exception: one option spans the graphs of a verb, so its declaration
+//! sits beside the implementations it selects among.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::params::{self, ParamSpec};
+use crate::applet_verbs::{self, Selector, Verb, VerbTable};
+use crate::params::{self, ParamSpec, ParamValue};
 
 /// Where a project's published stacks live.
 pub const STACK_DIR: &str = "packaging/stack";
@@ -129,6 +133,8 @@ pub struct WorkloadTable {
     pub version: String,
     #[serde(default = "default_role")]
     pub role: String,
+    /// The verb an argv whose first token names none runs.
+    pub default_verb: Option<String>,
 }
 
 fn default_role() -> String {
@@ -136,12 +142,17 @@ fn default_role() -> String {
 }
 
 /// `[[implementation]]` — one per-target graph file, referenced whole and
-/// never merged with anything.
+/// never merged with anything. In a verb package each process host
+/// implementation names the `verb` it serves and, with `when`, the values
+/// of the verb's selecting options it is chosen for.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImplementationTable {
     pub target: String,
     pub graph: String,
+    pub verb: Option<String>,
+    #[serde(default)]
+    pub when: BTreeMap<String, ParamValue>,
 }
 
 /// `[[export]]` — a declared endpoint plus its graph binding (the binding is
@@ -196,6 +207,8 @@ pub struct HostProcessTable {
 #[serde(deny_unknown_fields)]
 pub struct SourceManifest {
     pub workload: WorkloadTable,
+    #[serde(default, rename = "verb")]
+    pub verbs: Vec<VerbTable>,
     #[serde(default, rename = "implementation")]
     pub implementations: Vec<ImplementationTable>,
     #[serde(default, rename = "export")]
@@ -241,7 +254,35 @@ pub fn parse_source_manifest(text: &str) -> Result<SourceManifest, String> {
     if let Some(e) = crate::workload::host_command_errors(&m.host_process.allow).first() {
         return Err(format!("[host_process] allow: {e}"));
     }
+    let selectors: Vec<Selector<'_>> = m
+        .implementations
+        .iter()
+        .enumerate()
+        .map(|(i, imp)| Selector {
+            label: format!("[[implementation]] {i} ({})", imp.graph),
+            target: imp.target.clone(),
+            process: crate::target::is_process_target(&imp.target),
+            verb: imp.verb.as_deref(),
+            when: &imp.when,
+        })
+        .collect();
+    let errors = applet_verbs::validate(
+        &m.workload.role,
+        m.workload.default_verb.as_deref(),
+        &m.verbs(),
+        &selectors,
+    );
+    if !errors.is_empty() {
+        return Err(format!("source manifest: {}", errors.join("; ")));
+    }
     Ok(m)
+}
+
+impl SourceManifest {
+    /// Its `[[verb]]` tables as `workload.json` carries them.
+    pub fn verbs(&self) -> Vec<Verb> {
+        self.verbs.iter().cloned().map(Verb::from).collect()
+    }
 }
 
 /// The identity a package's source manifest declares.
@@ -252,6 +293,10 @@ pub struct PackageSource {
     /// `(target, graph path)` per `[[implementation]]`, the path resolved
     /// against the manifest's directory.
     pub implementations: Vec<(String, PathBuf)>,
+    /// The verb each `[[implementation]]` serves, in the same order.
+    pub implementation_verbs: Vec<Option<String>>,
+    /// Its verbs; empty for a package without them.
+    pub verbs: Vec<Verb>,
 }
 
 /// Read a package source manifest's identity ([`parse_source_manifest`]),
@@ -261,26 +306,41 @@ pub fn read_package(path: &Path) -> Result<PackageSource, String> {
     let text = std::fs::read_to_string(path).map_err(|e| at(e.to_string()))?;
     let m = parse_source_manifest(&text).map_err(at)?;
     let dir = path.parent().unwrap_or(Path::new("."));
+    let verbs = m.verbs();
     Ok(PackageSource {
         name: m.workload.name,
         role: m.workload.role,
+        implementation_verbs: m.implementations.iter().map(|i| i.verb.clone()).collect(),
         implementations: m
             .implementations
             .into_iter()
             .map(|i| (i.target, dir.join(i.graph)))
             .collect(),
+        verbs,
     })
 }
 
-/// A package's params: its process host graphs' `params:`, which every such
-/// implementation declares alike. An applet's graph declares none: it takes
-/// argv.
+/// A package's params, from each process host implementation's verb and
+/// declared `params:`. Without verbs, every such implementation declares
+/// alike, and an applet's graph declares none: it takes argv. In a verb
+/// package each graph declares what its verb's options bind
+/// ([`applet_verbs::bind_params`]), and the package's params are all of
+/// them, one declaration per name.
 pub fn package_params(
     src: &PackageSource,
-    graphs: &[BTreeMap<String, ParamSpec>],
+    graphs: &[(Option<&str>, &BTreeMap<String, ParamSpec>)],
 ) -> Result<BTreeMap<String, ParamSpec>, String> {
-    let first = graphs.first().cloned().unwrap_or_default();
-    if graphs.iter().any(|g| g != &first) {
+    if !src.verbs.is_empty() {
+        let bound: Vec<(&str, &BTreeMap<String, ParamSpec>)> = graphs
+            .iter()
+            .map(|(verb, declared)| (verb.unwrap_or_default(), *declared))
+            .collect();
+        return applet_verbs::bind_params(&src.verbs, &bound)
+            .map_err(|errors| format!("workload package '{}': {}", src.name, errors.join("; ")));
+    }
+    let graphs: Vec<&BTreeMap<String, ParamSpec>> = graphs.iter().map(|(_, d)| *d).collect();
+    let first = graphs.first().map(|g| (*g).clone()).unwrap_or_default();
+    if graphs.iter().any(|g| *g != &first) {
         return Err(format!(
             "workload package '{}': its process host graphs declare different `params:`; one package has one \
              set of params",
@@ -334,30 +394,31 @@ pub fn check_package(path: &Path, project_root: &Path) -> Result<Vec<(PathBuf, S
             kind.role()
         )));
     }
-    let hosted: Vec<&PathBuf> = src
+    let hosted: Vec<(&PathBuf, Option<&str>)> = src
         .implementations
         .iter()
-        .filter(|(t, _)| crate::target::is_process_target(t))
-        .map(|(_, g)| g)
+        .zip(&src.implementation_verbs)
+        .filter(|((t, _), _)| crate::target::is_process_target(t))
+        .map(|((_, g), v)| (g, v.as_deref()))
         .collect();
     if hosted.is_empty() {
         return Err(at("no process host implementation to check".into()));
     }
     let mut read = Vec::new();
-    for graph in &hosted {
+    for (graph, verb) in &hosted {
         let (doc, declared) = crate::stack::read_expanded(graph, project_root, None)
             .map_err(|e| format!("{}: {e}", graph.display()))?;
-        read.push((graph, doc, declared));
+        read.push((*graph, *verb, doc, declared));
     }
-    let declared: Vec<_> = read.iter().map(|(_, _, p)| p.clone()).collect();
+    let declared: Vec<_> = read.iter().map(|(_, v, _, p)| (*v, p)).collect();
     package_params(&src, &declared).map_err(at)?;
     read.into_iter()
-        .map(|(graph, doc, declared)| {
+        .map(|(graph, _, doc, declared)| {
             let values = params::check_values(&declared, crate::stack::graph_dir(graph))?;
             let yaml = serde_yaml::to_value(&doc).map_err(|e| e.to_string())?;
             let rendered = params::render(&yaml, &values)?;
             serde_yaml::to_string(&rendered)
-                .map(|t| ((*graph).clone(), t))
+                .map(|t| (graph.clone(), t))
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, String>>()
@@ -655,6 +716,75 @@ mod tests {
         );
         let e = check_package(&root.join("packaging/applet/tool/workload.toml"), root).unwrap_err();
         assert!(e.contains("an applet takes argv"), "{e}");
+    }
+
+    const VERB_PACKAGE: &str = "[workload]\nname = \"tool\"\nversion = \"1\"\nrole = \"cli\"\n\
+         default_verb = \"a\"\n\n[[verb]]\nname = \"a\"\noption = [{ long = \"n\", type = \
+         \"integer\", default = 1, min = 0, max = 9, param = \"n\" }]\n\n[[verb]]\nname = \"b\"\n\n\
+         [[implementation]]\ntarget = \"$HOST\"\nverb = \"a\"\ngraph = \"a.yaml\"\n\n\
+         [[implementation]]\ntarget = \"$HOST\"\nverb = \"b\"\ngraph = \"b.yaml\"\n";
+
+    /// A verb package: each graph declares the params its verb's options
+    /// bind, checked as the publish reads it; a param no option binds, a
+    /// binding wider than its param, and verbs on a service are refused.
+    #[test]
+    fn a_verb_packages_options_bind_its_graphs_params() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let dir = "packaging/applet/tool";
+        let graph = |params: &str, level: &str| {
+            crate::test_host::sub(&format!(
+                "target: $HOST\n{params}modules:\n  - name: out\n    type: cli_out\n{level}"
+            ))
+        };
+        write(
+            root,
+            &format!("{dir}/workload.toml"),
+            &crate::test_host::sub(VERB_PACKAGE),
+        );
+        write(
+            root,
+            &format!("{dir}/a.yaml"),
+            &graph(
+                "params:\n  n: {type: integer, default: 1, min: 0, max: 9}\n",
+                "    level: ${param:n}\n",
+            ),
+        );
+        write(root, &format!("{dir}/b.yaml"), &graph("", ""));
+        let manifest = root.join(dir).join("workload.toml");
+        assert_eq!(check_package(&manifest, root).unwrap().len(), 2);
+
+        write(
+            root,
+            &format!("{dir}/b.yaml"),
+            &graph(
+                "params:\n  m: {type: integer, default: 1}\n",
+                "    level: ${param:m}\n",
+            ),
+        );
+        let e = check_package(&manifest, root).unwrap_err();
+        assert!(e.contains("declares param 'm', and no option"), "{e}");
+
+        write(root, &format!("{dir}/b.yaml"), &graph("", ""));
+        write(
+            root,
+            &format!("{dir}/a.yaml"),
+            &graph(
+                "params:\n  n: {type: integer, default: 1, min: 0, max: 5}\n",
+                "    level: ${param:n}\n",
+            ),
+        );
+        let e = check_package(&manifest, root).unwrap_err();
+        assert!(e.contains("--n cannot bind param 'n'"), "{e}");
+
+        let service = crate::test_host::sub(VERB_PACKAGE).replace("\"cli\"", "\"service\"");
+        let e = parse_source_manifest(&service).unwrap_err();
+        assert!(e.contains("verbs are an applet's"), "{e}");
+        let e = parse_source_manifest(
+            &crate::test_host::sub(VERB_PACKAGE).replace("verb = \"b\"\ngraph", "graph"),
+        )
+        .unwrap_err();
+        assert!(e.contains("names the verb it serves"), "{e}");
     }
 
     /// `${applet:data_dir}` is `$XDG_DATA_HOME/<name>` when that is

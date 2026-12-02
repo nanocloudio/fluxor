@@ -77,7 +77,7 @@ pub fn entry(val: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// An integer as an env value writes it: decimal, `0x` hex, `true`/`false`.
-fn parse_int(v: &[u8]) -> Option<u64> {
+pub(crate) fn parse_int(v: &[u8]) -> Option<u64> {
     match v {
         b"true" => return Some(1),
         b"false" => return Some(0),

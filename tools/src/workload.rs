@@ -18,8 +18,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::applet_verbs::{Selector, Verb};
 use crate::compose::{OwnerUid, ResourceProfile};
-use crate::params::ParamSpec;
+use crate::params::{ParamSpec, ParamValue};
 
 fn default_role() -> String {
     "service".to_string()
@@ -31,6 +32,7 @@ fn default_role() -> String {
 
 /// A `sha256:<hex>` content reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DigestRef {
     pub digest: String,
 }
@@ -44,6 +46,7 @@ impl DigestRef {
 
 /// A typed capability the workload imports from the system substrate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Import {
     pub name: String,
     pub contract: String,
@@ -52,6 +55,7 @@ pub struct Import {
 
 /// A named network endpoint the workload exports.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Export {
     pub name: String,
     pub protocol: String,
@@ -60,6 +64,7 @@ pub struct Export {
 
 /// Aggregate health/lifecycle signal names declared by the contract.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Health {
     pub readiness: String,
     pub liveness: String,
@@ -69,7 +74,7 @@ pub struct Health {
 /// state across an update when its state-schema digest is unchanged) or
 /// `discard` (start the new generation from empty state).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdatePolicy {
     pub drain_timeout_ms: u32,
     pub state_policy: String,
@@ -77,7 +82,7 @@ pub struct UpdatePolicy {
 
 /// The portable, target-independent workload contract.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Contract {
     #[serde(default)]
     pub imports: Vec<Import>,
@@ -90,7 +95,7 @@ pub struct Contract {
 
 /// Target selector for one implementation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Target {
     /// Silicon or host token from the closed set of target families, never
     /// a board id.
@@ -101,6 +106,7 @@ pub struct Target {
 
 /// A module referenced by an implementation graph.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModuleRef {
     pub name: String,
     pub digest: String,
@@ -108,7 +114,7 @@ pub struct ModuleRef {
 
 /// One bridge between an OCI-backed node's proxy port and a container endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InterfaceBinding {
     pub proxy_port: String,
     pub kind: String,
@@ -118,7 +124,7 @@ pub struct InterfaceBinding {
 /// A process-host OCI-backed graph node. `execution_class` is `external-hosted`;
 /// `image` must be digest-pinned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExternalNode {
     pub module: String,
     pub executor: String,
@@ -131,6 +137,7 @@ pub struct ExternalNode {
 /// Wiring of the contract onto an implementation's graph. Keys are contract
 /// names (imports/exports) or signal names (health); values are graph targets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Bindings {
     #[serde(default)]
     pub imports: BTreeMap<String, String>,
@@ -142,7 +149,7 @@ pub struct Bindings {
 
 /// One target-specific implementation of the workload contract.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Implementation {
     pub target: Target,
     pub graph: DigestRef,
@@ -152,11 +159,23 @@ pub struct Implementation {
     #[serde(default)]
     pub external_nodes: Vec<ExternalNode>,
     pub bindings: Bindings,
+    /// The verb this implementation serves, in a verb package
+    /// ([`crate::applet_verbs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
+    /// The values of its verb's selecting options it is chosen for; a key
+    /// it omits matches any value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub when: BTreeMap<String, ParamValue>,
+    /// The params its graph declares, by name, in a verb package: each is
+    /// declared in the manifest's `params`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
 }
 
 /// A parsed workload package manifest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkloadManifest {
     pub schema_version: u32,
     pub name: String,
@@ -171,9 +190,18 @@ pub struct WorkloadManifest {
     /// A service's run-time parameters: its process host graph's `params:`. The
     /// shipped graph names them as `${param:<name>}`; its digest is the
     /// unrendered graph's, and a run substitutes values checked against this
-    /// schema ([`crate::params`]).
+    /// schema ([`crate::params`]). A verb package carries here every param
+    /// its graphs declare, one declaration per name, which its options
+    /// bind; a `cli` package without verbs declares none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ParamSpec>,
+    /// An applet's verbs ([`crate::applet_verbs`]): its argv's first token
+    /// picks one, and its options become the chosen graph's params.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verbs: Vec<Verb>,
+    /// The verb an argv whose first token names none runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_verb: Option<String>,
     /// The host commands the package's modules run through the node's
     /// command runner: the source manifest's `[host_process] allow`. A
     /// launch gives the runtime exactly this list; a package without it
@@ -184,6 +212,7 @@ pub struct WorkloadManifest {
 
 /// What a package may run on its host (`hostProcess`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostProcess {
     /// Bare command names ([`is_host_command`]), each once.
     #[serde(default)]
@@ -366,10 +395,14 @@ pub fn validate(m: &WorkloadManifest) -> ValidationReport {
                 r.push(format!("params: {e}"));
             }
         }
-        "cli" if !m.params.is_empty() => {
+        "cli" if !m.params.is_empty() && m.verbs.is_empty() => {
             r.push("params: a cli applet takes argv; parameters belong to services");
         }
-        "cli" => {}
+        "cli" => {
+            for e in crate::params::validate_schema(&m.params) {
+                r.push(format!("params: {e}"));
+            }
+        }
         other => r.push(format!("role: unsupported '{other}' (service | cli)")),
     }
     if !m.contract.config_schema.is_well_formed() {
@@ -393,11 +426,105 @@ pub fn validate(m: &WorkloadManifest) -> ValidationReport {
     for e in host_command_errors(&m.host_process.allow) {
         r.push(format!("hostProcess.allow: {e}"));
     }
+    validate_verbs(m, &mut r);
 
     for (i, imp) in m.implementations.iter().enumerate() {
         validate_implementation(m, imp, i, &mut r);
     }
     r
+}
+
+/// The verb rules ([`crate::applet_verbs::validate`]) and, in a verb
+/// package, the binding of every implementation's declared params by its
+/// verb's options ([`crate::applet_verbs::bind_params`]), each declared in
+/// `params` and the union of them all being `params`.
+fn validate_verbs(m: &WorkloadManifest, r: &mut ValidationReport) {
+    let selectors: Vec<Selector<'_>> = m
+        .implementations
+        .iter()
+        .enumerate()
+        .map(|(i, imp)| Selector {
+            label: format!("implementations[{i}]"),
+            target: format!(
+                "{}/{}/{}",
+                imp.target.family, imp.target.architecture, imp.target.fluxor_abi
+            ),
+            process: true,
+            verb: imp.verb.as_deref(),
+            when: &imp.when,
+        })
+        .collect();
+    for e in crate::applet_verbs::validate(&m.role, m.default_verb.as_deref(), &m.verbs, &selectors)
+    {
+        r.push(format!("verbs: {e}"));
+    }
+    if m.verbs.is_empty() {
+        for (i, imp) in m.implementations.iter().enumerate() {
+            if !imp.params.is_empty() {
+                r.push(format!(
+                    "implementations[{i}].params: only a verb package's implementations name \
+                     their params"
+                ));
+            }
+        }
+        return;
+    }
+    let mut declared: Vec<BTreeMap<String, ParamSpec>> = Vec::new();
+    for (i, imp) in m.implementations.iter().enumerate() {
+        let mut d = BTreeMap::new();
+        for name in &imp.params {
+            match m.params.get(name) {
+                Some(spec) => {
+                    d.insert(name.clone(), spec.clone());
+                }
+                None => r.push(format!(
+                    "implementations[{i}].params: '{name}' is not declared in params"
+                )),
+            }
+        }
+        declared.push(d);
+    }
+    let graphs: Vec<(&str, &BTreeMap<String, ParamSpec>)> = m
+        .implementations
+        .iter()
+        .zip(&declared)
+        .filter_map(|(imp, d)| imp.verb.as_deref().map(|v| (v, d)))
+        .collect();
+    match crate::applet_verbs::bind_params(&m.verbs, &graphs) {
+        Ok(all) => {
+            for name in m.params.keys().filter(|n| !all.contains_key(*n)) {
+                r.push(format!(
+                    "params: '{name}' is declared by no implementation's graph"
+                ));
+            }
+        }
+        Err(errors) => {
+            for e in errors {
+                r.push(format!("verbs: {e}"));
+            }
+        }
+    }
+}
+
+/// The graph and resource-profile file names implementation `index` of `m`
+/// is carried under in its target's directory: `graph.yaml` and
+/// `resources.json` when it is the only implementation of its target, else
+/// `graph.<index>.yaml` and `resources.<index>.json`.
+pub fn implementation_files(m: &WorkloadManifest, index: usize) -> (String, String) {
+    let target = &m.implementations[index].target;
+    if m.implementations
+        .iter()
+        .filter(|i| &i.target == target)
+        .count()
+        == 1
+    {
+        ("graph.yaml".into(), "resources.json".into())
+    } else {
+        (
+            format!("graph.{index}.yaml"),
+            format!("resources.{index}.json"),
+        )
+    }
 }
 
 fn validate_implementation(
@@ -528,15 +655,35 @@ pub fn select_implementation<'a>(
 /// build host's `[target] family` and module ABI at Fluxor ABI 1
 /// (`crate::target::build_host`). The refusal names what was looked for.
 pub fn select_for_build_host(m: &WorkloadManifest) -> Result<&Implementation, String> {
+    let i = build_host_implementations(m)?[0];
+    Ok(&m.implementations[i])
+}
+
+/// The indexes of every implementation of `m` for this machine's process
+/// host, in declaration order: what a verb package's argv chooses among.
+/// The refusal names what was looked for.
+pub fn build_host_implementations(m: &WorkloadManifest) -> Result<Vec<usize>, String> {
     let host = crate::target::build_host().map_err(|e| e.to_string())?;
     let family = host.str("target", "family").unwrap_or(host.name);
     let abi = host.str("target", "module_abi").unwrap_or_default();
-    select_implementation(m, family, abi, 1).ok_or_else(|| {
-        format!(
+    let found: Vec<usize> = m
+        .implementations
+        .iter()
+        .enumerate()
+        .filter(|(_, imp)| {
+            imp.target.family == family
+                && imp.target.architecture == abi
+                && imp.target.fluxor_abi == 1
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if found.is_empty() {
+        return Err(format!(
             "workload package '{}' has no {family}/{abi}/abi-1 implementation",
             m.name
-        )
-    })
+        ));
+    }
+    Ok(found)
 }
 
 // ============================================================================
@@ -683,6 +830,94 @@ mod tests {
         let hosted = select_implementation(&m, crate::test_host::family(), "aarch64", 1).unwrap();
         assert_eq!(hosted.external_nodes.len(), 1);
         assert!(select_implementation(&m, "rp2350", "thumbv8m", 1).is_none());
+    }
+
+    /// A verb package: what its `workload.json` carries, and how a CLI that
+    /// predates verbs reads it. Such a CLI ignores the fields it does not
+    /// know, which leaves a `cli` package with params, and that it has
+    /// always refused: the package fails closed instead of running its
+    /// first graph.
+    #[test]
+    fn a_verb_package_validates_and_fails_closed_without_verbs() {
+        let mut m = parse_manifest(&quantum_manifest_json()).unwrap();
+        m.role = "cli".into();
+        m.contract.imports.clear();
+        m.contract.exports.clear();
+        let host = m.implementations[1].target.clone();
+        for imp in &mut m.implementations {
+            imp.bindings.imports.clear();
+            imp.bindings.exports.clear();
+            imp.external_nodes.clear();
+            imp.target = host.clone();
+        }
+        let verbs = r#"[
+            {"name": "convert", "options": [
+                {"long": "format", "type": "string", "values": ["mp4", "mkv"], "default": "mp4", "selects": true},
+                {"long": "crf", "type": "integer", "default": 23, "min": 0, "max": 51, "param": "quality"}
+            ]}
+        ]"#;
+        m.verbs = serde_json::from_str(verbs).unwrap();
+        m.default_verb = Some("convert".into());
+        m.params = serde_json::from_str(
+            r#"{"quality": {"type": "integer", "default": 23, "min": 0, "max": 51}}"#,
+        )
+        .unwrap();
+        for (imp, format) in m.implementations.iter_mut().zip(["mp4", "mkv"]) {
+            imp.verb = Some("convert".into());
+            imp.when = [("format".to_string(), ParamValue::String(format.into()))].into();
+            imp.params = vec!["quality".into()];
+        }
+        let report = validate(&m);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(
+            implementation_files(&m, 1),
+            ("graph.1.yaml".to_string(), "resources.1.json".to_string())
+        );
+
+        // Read as a CLI without verbs reads it.
+        let mut json: serde_json::Value = serde_json::to_value(&m).unwrap();
+        json.as_object_mut().unwrap().remove("verbs");
+        json.as_object_mut().unwrap().remove("defaultVerb");
+        for imp in json["implementations"].as_array_mut().unwrap() {
+            for k in ["verb", "when", "params"] {
+                imp.as_object_mut().unwrap().remove(k);
+            }
+        }
+        let old = parse_manifest(&json.to_string()).unwrap();
+        let errors = validate(&old).errors.join("\n");
+        assert!(errors.contains("a cli applet takes argv"), "{errors}");
+
+        // Overlapping selections, an unbound param, and verbs on a service.
+        let mut overlap = m.clone();
+        overlap.implementations[1].when.clear();
+        assert!(validate(&overlap).errors.join("\n").contains("overlap"));
+        let mut unbound = m.clone();
+        unbound.implementations[0].params.push("ghost".into());
+        assert!(validate(&unbound)
+            .errors
+            .join("\n")
+            .contains("'ghost' is not declared in params"));
+        let mut service = m.clone();
+        service.role = "service".into();
+        assert!(validate(&service)
+            .errors
+            .join("\n")
+            .contains("verbs are an applet's"));
+    }
+
+    /// A package with one implementation per target keeps its documents'
+    /// names and serialises no verb field, so its bytes are what they were.
+    #[test]
+    fn a_verbless_package_is_unchanged() {
+        let m = parse_manifest(&quantum_manifest_json()).unwrap();
+        assert_eq!(
+            implementation_files(&m, 0),
+            ("graph.yaml".to_string(), "resources.json".to_string())
+        );
+        let json = serde_json::to_string(&m).unwrap();
+        for key in ["verbs", "defaultVerb", "\"verb\"", "\"when\"", "\"params\""] {
+            assert!(!json.contains(key), "{key}: {json}");
+        }
     }
 
     #[test]

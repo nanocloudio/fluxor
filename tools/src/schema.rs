@@ -16,6 +16,99 @@ use fluxor_abi::config::route_handler as handler_id;
 use fluxor_contracts::params_tlv::{TLV_END, TLV_MAGIC, TLV_VERSION};
 
 // ============================================================================
+// Provisioned params
+// ============================================================================
+//
+// A module param written `${provision:<key>}` takes its value on the board,
+// at boot, from the board's provisioning record. It is packed as a reference
+// (`provision::Ref`) under the reserved tag [`provision::REF_TAG`] — the
+// param's tag, its kind, its bounds, the key, and `<instance>.<param>` for
+// the kernel's log — and the kernel writes it out as the param's entries
+// while it merges the module's params (`provision::resolve`). Only a node's
+// own graph carries one: a workload is created with no provisioning record,
+// and the kernel refuses an add whose params name the node's.
+
+/// The provisioning record and its references.
+pub use fluxor_contracts::provision;
+
+/// Pack `param`'s provisioning reference to `key` at `pos`; the position
+/// after it.
+fn pack_provision_ref(
+    param: &SchemaParam,
+    key: &str,
+    label: &str,
+    entry: &mut [u8],
+    pos: usize,
+    module_name: &str,
+) -> Result<usize, String> {
+    let at = || format!("module '{module_name}': parameter '{}'", param.name);
+    if ENV_BINDS.with(|binds| binds.borrow().is_some()) {
+        return Err(format!(
+            "{}: `${{provision:{key}}}` is resolved from a board's provisioning record, and a \
+             workload image is created with none",
+            at()
+        ));
+    }
+    if !provision::valid_key(key.as_bytes()) {
+        return Err(format!(
+            "{}: `${{provision:{key}}}`: a key is 1..={} of [a-z0-9._-]",
+            at(),
+            provision::MAX_KEY
+        ));
+    }
+    if param.tag >= provision::REF_TAG {
+        return Err(format!(
+            "{}: tag {:#04x} is reserved, so it cannot be provisioned",
+            at(),
+            param.tag
+        ));
+    }
+    let kind = match param.ptype {
+        ParamType::U8 => env_bind::KIND_U8,
+        ParamType::U16 => env_bind::KIND_U16,
+        ParamType::U32 => env_bind::KIND_U32,
+        ParamType::Str => env_bind::KIND_STR,
+        ParamType::StrChunked => env_bind::KIND_STR_CHUNKED,
+        ParamType::U16Array | ParamType::Blob => {
+            return Err(format!(
+                "{}: a {:?} parameter cannot be provisioned",
+                at(),
+                param.ptype
+            ))
+        }
+    };
+    let rec = provision::Ref {
+        target: param.tag,
+        kind,
+        min: param.min,
+        max: param.max,
+        key: key.as_bytes(),
+        label: label.as_bytes(),
+    }
+    .encode()
+    .ok_or_else(|| format!("{}: `${{provision:{key}}}` is not a key", at()))?;
+    put_provision_ref(&rec, entry, pos).ok_or_else(|| {
+        format!(
+            "{}: its provisioning reference does not fit the module's config entry",
+            at()
+        )
+    })
+}
+
+/// Write one packed reference entry at `pos`: the position after it, or
+/// `None` when `entry` has no room.
+pub fn put_provision_ref(rec: &[u8], entry: &mut [u8], pos: usize) -> Option<usize> {
+    let end = pos + 2 + rec.len();
+    if end >= entry.len() {
+        return None;
+    }
+    entry[pos] = provision::REF_TAG;
+    entry[pos + 1] = u8::try_from(rec.len()).ok()?;
+    entry[pos + 2..end].copy_from_slice(rec);
+    Some(end)
+}
+
+// ============================================================================
 // Env binds
 // ============================================================================
 //
@@ -592,6 +685,29 @@ pub fn build_params_from_schema(
     data_section: Option<&Value>,
     module_name: &str,
 ) -> Result<usize, String> {
+    build_instance_params(
+        module,
+        schema,
+        entry,
+        base_offset,
+        data_section,
+        module_name,
+        module_name,
+    )
+}
+
+/// [`build_params_from_schema`] for the graph's instance `instance` of the
+/// module type `module_name`: a `${provision:<key>}` reference names the
+/// param it stands for as `<instance>.<param>`.
+pub fn build_instance_params(
+    module: &Value,
+    schema: &ParamSchema,
+    entry: &mut [u8],
+    base_offset: usize,
+    data_section: Option<&Value>,
+    module_name: &str,
+    instance: &str,
+) -> Result<usize, String> {
     if let Some((tag, first, second)) = schema.duplicate_tag() {
         return Err(format!(
             "{module_name}: params `{first}` and `{second}` share tag {tag}, so a value for \
@@ -731,6 +847,16 @@ pub fn build_params_from_schema(
             .flatten()
         {
             pos = pack_env_bind(param, &b, entry, pos, data_section, module_name)?;
+            continue;
+        }
+
+        if let Some(key) = kv
+            .get(&param.name)
+            .and_then(Value::as_str)
+            .and_then(provision::placeholder_key)
+        {
+            let label = format!("{instance}.{}", param.name);
+            pos = pack_provision_ref(param, key, &label, entry, pos, module_name)?;
             continue;
         }
 
@@ -2087,6 +2213,88 @@ mod tests {
             pos += 2 + len;
         }
         out
+    }
+
+    /// The params a graph's instance `instance` packs.
+    fn packed(module: &Value, instance: &str) -> Vec<u8> {
+        let mut entry = vec![0u8; 1024];
+        let end =
+            build_instance_params(module, &env_schema(), &mut entry, 0, None, "svc", instance)
+                .expect("packs");
+        entry.truncate(end);
+        entry
+    }
+
+    /// `${provision:<key>}` packs a reference in the param's place: its tag,
+    /// its kind, its bounds, the key, and `<instance>.<param>`.
+    #[test]
+    fn a_provisioned_param_packs_a_reference() {
+        let module = serde_json::json!({
+            "port": "${provision:mqtt.port}",
+            "label": "${provision:device.name}",
+            "verbose": 1,
+        });
+        let p = packed(&module, "mqtt");
+        let refs: Vec<_> = provision::refs(&p).map(|r| r.expect("decodes")).collect();
+        assert_eq!(refs.len(), 2);
+        assert_eq!(
+            (refs[0].target, refs[0].kind, refs[0].key, refs[0].label),
+            (10, env_bind::KIND_U16, &b"mqtt.port"[..], &b"mqtt.port"[..])
+        );
+        assert_eq!(
+            (refs[1].target, refs[1].kind, refs[1].key, refs[1].label),
+            (
+                11,
+                env_bind::KIND_STR,
+                &b"device.name"[..],
+                &b"mqtt.label"[..]
+            )
+        );
+        assert!(
+            tlv_entries(&p).contains(&(13, vec![1])),
+            "a plain param packs as before"
+        );
+        // Not a key; not in a workload image.
+        let bad = serde_json::json!({"label": "${provision:Device}"});
+        let mut entry = vec![0u8; 256];
+        let e =
+            build_params_from_schema(&bad, &env_schema(), &mut entry, 0, None, "svc").unwrap_err();
+        assert!(e.contains("a key is"), "{e}");
+        let (r, _) = with_env_binds(|| {
+            build_params_from_schema(&module, &env_schema(), &mut entry, 0, None, "svc")
+        });
+        assert!(r.unwrap_err().contains("workload image"));
+    }
+
+    /// One record serves two graphs that place the same modules in different
+    /// orders: the references name keys, and each module's params resolve
+    /// the same wherever it sits.
+    #[test]
+    fn one_record_serves_two_graphs_with_different_module_orders() {
+        let a = serde_json::json!({"label": "${provision:wifi.ssid}"});
+        let b = serde_json::json!({"port": "${provision:mqtt.port}", "verbose": 2});
+        let graph_1 = [packed(&a, "wifi"), packed(&b, "mqtt")];
+        let graph_2 = [packed(&b, "mqtt"), packed(&a, "wifi")];
+        let rec = provision::encode(&[
+            (&b"mqtt.port"[..], &b"8883"[..]),
+            (&b"wifi.ssid"[..], &b"Workshop"[..]),
+        ])
+        .unwrap();
+        let rec = provision::Record::decode(&rec).unwrap();
+        let resolve = |p: &[u8]| {
+            let mut out = vec![0u8; provision::resolved_bound(p, Some(&rec))];
+            let n = provision::resolve(p, Some(&rec), &mut out).expect("resolves");
+            out.truncate(n);
+            tlv_entries(&out)
+        };
+        let one: Vec<_> = graph_1.iter().map(|p| resolve(p)).collect();
+        let two: Vec<_> = graph_2.iter().map(|p| resolve(p)).collect();
+        assert_eq!(one[0], vec![(11, b"Workshop".to_vec())]);
+        assert_eq!(
+            one[1],
+            vec![(10, 8883u16.to_le_bytes().to_vec()), (13, vec![2])]
+        );
+        assert_eq!((&one[0], &one[1]), (&two[1], &two[0]));
     }
 
     /// `{env: NAME}` packs an env bind record under the reserved tag, in the

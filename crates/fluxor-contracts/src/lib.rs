@@ -5,6 +5,7 @@
 //! declares, the isolation planner, the
 //! boot memory map, the boot configuration and owner plan codecs, the
 //! channel ring sizing rule, the state arena's carve rule, the params TLV,
+//! the provisioning record and the references to it a module's params carry,
 //! a host provider's argument words, the host lane a host provider is
 //! reached over, and the owner-log ring format. Downstream
 //! implementers — sibling projects authoring module manifests, host
@@ -38,6 +39,7 @@ pub mod owner_plan;
 pub mod params_tlv;
 #[cfg(feature = "alloc")]
 pub mod provider_args;
+pub mod provision;
 pub mod ring_size;
 pub mod state_arena;
 pub mod vocabulary;

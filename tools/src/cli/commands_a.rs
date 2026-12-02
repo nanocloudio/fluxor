@@ -262,11 +262,50 @@ fn cmd_info(file: &PathBuf) -> Result<()> {
                 }
             }
         }
+        if let Ok(config) = provision::uf2_config(&memory) {
+            print_required_keys(&config)?;
+        }
     } else {
         println!("Node image: Not present");
     }
+    if let Some(rec) = provision::uf2_record(&memory) {
+        print_record_keys(&rec);
+    }
 
     Ok(())
+}
+
+/// The provisioning keys an image's config requires, each with the params
+/// that name it.
+fn print_required_keys(config: &[u8]) -> Result<()> {
+    let keys = provision::required_keys(config)?;
+    if keys.is_empty() {
+        println!("\nProvisioned params: none");
+        return Ok(());
+    }
+    println!("\nProvisioned params: {} required key(s)", keys.len());
+    for (key, labels) in &keys {
+        let at: Vec<&str> = labels.iter().map(String::as_str).collect();
+        println!("  {key}  ({})", at.join(", "));
+    }
+    Ok(())
+}
+
+/// The keys a provisioning record holds. Never the values: a record holds
+/// secrets.
+fn print_record_keys(rec: &[u8]) {
+    let Some(r) = provision::record::Record::decode(rec) else {
+        return;
+    };
+    let keys: Vec<String> = r
+        .entries()
+        .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+        .collect();
+    println!(
+        "\nProvisioning record: {} key(s): {}",
+        keys.len(),
+        keys.join(", ")
+    );
 }
 
 /// Tiny base64 encoder for binary `body_file` payloads. Avoids
@@ -1603,6 +1642,12 @@ fn cmd_combine(
             firmware_family_id,
         ));
         fix_uf2_block_numbers(&mut combined);
+        // Whatever the parts were, the file written writes nothing past the
+        // firmware region: reflashing an application keeps the board's
+        // graph slots, provisioning record, data store and parameter store.
+        if let Some(layout) = target_desc.graph_flash() {
+            uf2::check_application(&combined, &layout)?;
+        }
         (combined, firmware_size)
     };
 

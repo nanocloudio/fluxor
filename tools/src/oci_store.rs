@@ -1556,8 +1556,11 @@ pub fn render_displacement(report: &[DisplacedPin]) -> String {
 /// Everything a workload-package publish stages.
 pub struct PackageArtifact<'a> {
     pub workload_json: &'a str,
-    pub resources_json: &'a [u8],
-    pub graph_yaml: &'a [u8],
+    /// `(file name, bytes)` of each implementation's resource profile and
+    /// graph, in that order per implementation, named as
+    /// [`crate::workload::implementation_files`] names them:
+    /// `resources.json` and `graph.yaml` for a target's one implementation.
+    pub documents: &'a [(String, Vec<u8>)],
     /// `(module name, .fmod bytes)` for every module an implementation pins.
     pub modules: &'a [(String, Vec<u8>)],
     /// Canonical tag, `<name>:<version>` unless overridden.
@@ -1812,8 +1815,10 @@ impl OciStore {
         })
     }
 
-    /// Stage a workload package: `workload.json`, `resources.json`,
-    /// `graph.yaml`, and one module layer per module the manifest pins.
+    /// Stage a workload package: `workload.json`, each implementation's
+    /// resource profile and graph (`resources.json` and `graph.yaml`, or
+    /// `resources.<i>.json` and `graph.<i>.yaml` where a target has several
+    /// implementations), and one module layer per module the manifest pins.
     ///
     /// A package is self-contained: it carries the `.fmod` bytes it pins
     /// rather than pointing at module artifacts that must be published
@@ -1838,25 +1843,32 @@ impl OciStore {
                 report.errors.join("; ")
             )));
         }
-        let resources_digest = sha256_hex_prefixed(b.resources_json);
-        let graph_digest = sha256_hex_prefixed(b.graph_yaml);
-        if !manifest
-            .implementations
-            .iter()
-            .any(|i| i.resources.digest == resources_digest)
-        {
-            return Err(Error::Config(format!(
-                "resources.json ({resources_digest}) is not pinned by any implementation"
-            )));
+        // Each document is a file some implementation is carried under, with
+        // the bytes that implementation pins.
+        let mut pinned: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for (i, imp) in manifest.implementations.iter().enumerate() {
+            let (graph, resources) = crate::workload::implementation_files(&manifest, i);
+            pinned.entry(graph).or_default().push(&imp.graph.digest);
+            pinned
+                .entry(resources)
+                .or_default()
+                .push(&imp.resources.digest);
         }
-        if !manifest
-            .implementations
-            .iter()
-            .any(|i| i.graph.digest == graph_digest)
-        {
-            return Err(Error::Config(format!(
-                "graph.yaml ({graph_digest}) is not pinned by any implementation"
-            )));
+        if b.documents.is_empty() {
+            return Err(Error::Config(
+                "the package carries no graph or resource profile".into(),
+            ));
+        }
+        for (name, bytes) in b.documents {
+            let digest = sha256_hex_prefixed(bytes);
+            if !pinned
+                .get(name)
+                .is_some_and(|d| d.contains(&digest.as_str()))
+            {
+                return Err(Error::Config(format!(
+                    "{name} ({digest}) is not pinned by any implementation"
+                )));
+            }
         }
 
         let body = b
@@ -1925,28 +1937,26 @@ impl OciStore {
 
         let (config_digest, config_size) = stage(&mut staged, EMPTY_CONFIG, false);
         let (wl_digest, wl_size) = stage(&mut staged, b.workload_json.as_bytes(), false);
-        let (res_digest, res_size) = stage(&mut staged, b.resources_json, false);
-        let (graph_blob_digest, graph_size) = stage(&mut staged, b.graph_yaml, false);
-        let mut layers = vec![
-            Descriptor {
-                media_type: MT_FLUXOR_WORKLOAD.into(),
-                digest: wl_digest,
-                size: wl_size,
-                annotations: one_annotation(ANN_TITLE, "workload.json"),
-            },
-            Descriptor {
-                media_type: MT_FLUXOR_RESOURCES.into(),
-                digest: res_digest,
-                size: res_size,
-                annotations: one_annotation(ANN_TITLE, "resources.json"),
-            },
-            Descriptor {
-                media_type: MT_FLUXOR_GRAPH.into(),
-                digest: graph_blob_digest,
-                size: graph_size,
-                annotations: one_annotation(ANN_TITLE, "graph.yaml"),
-            },
-        ];
+        let mut layers = vec![Descriptor {
+            media_type: MT_FLUXOR_WORKLOAD.into(),
+            digest: wl_digest,
+            size: wl_size,
+            annotations: one_annotation(ANN_TITLE, "workload.json"),
+        }];
+        for (name, bytes) in b.documents {
+            let (digest, size) = stage(&mut staged, bytes, false);
+            layers.push(Descriptor {
+                media_type: if name.starts_with("graph.") {
+                    MT_FLUXOR_GRAPH
+                } else {
+                    MT_FLUXOR_RESOURCES
+                }
+                .into(),
+                digest,
+                size,
+                annotations: one_annotation(ANN_TITLE, name),
+            });
+        }
         layers.extend(module_layers);
         let manifest = ImageManifest {
             schema_version: 2,
@@ -3594,8 +3604,10 @@ mod tests {
         store.prepare_package(
             &PackageArtifact {
                 workload_json: &f.workload,
-                resources_json: &f.resources,
-                graph_yaml: &f.graph,
+                documents: &[
+                    ("resources.json".to_string(), f.resources.clone()),
+                    ("graph.yaml".to_string(), f.graph.clone()),
+                ],
                 modules: &f.modules,
                 ref_name: "demo:1.0.0",
             },

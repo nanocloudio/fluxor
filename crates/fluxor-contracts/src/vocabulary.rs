@@ -651,13 +651,16 @@ pub const VIDEO_PACKINGS: FactValues = &["raw", "annexb", "length_prefixed"];
 // (`crates/fluxor-abi/src/contracts/glyph_pack.rs`, whose `FORMAT_*` bytes are pinned
 // against this table). POSITIONAL, like `CODECS`: a pack carries its format
 // byte in band and a consumer refuses a variant it cannot draw. Admitted as
-// codecs are: `font_bake` produces both, and a text producer consumes them.
+// codecs are: `font_bake` produces them, and a text producer consumes them.
 //
 // - `a1` — a bit a pixel, for one-bit panels.
 // - `a8` — a coverage byte a pixel.
+// - `picture` — each glyph a picture of painted paths, drawn at any ppem
+//   (colour fonts' COLR).
+// - `rgba8` — each glyph a colour bitmap at the strike's ppem (CBDT, sbix).
 
 /// Every glyph pack format, in wire-byte order.
-pub const GLYPH_FORMATS: &[&str] = &["a1", "a8"];
+pub const GLYPH_FORMATS: &[&str] = &["a1", "a8", "picture", "rgba8"];
 
 /// The wire byte for a glyph pack format, or `None` for a name outside
 /// [`GLYPH_FORMATS`].
@@ -699,6 +702,7 @@ pub const DRAW_OPS: &[&str] = &[
     "fill_path",
     "stroke_path",
     "current_color",
+    "picture",
 ];
 
 /// The wire byte for a raster format, or `None` for a name outside

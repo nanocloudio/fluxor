@@ -1794,7 +1794,7 @@ pub mod gate {
             0x002a => Some(OpRule {
                 handle: HandleUse::Global,
                 arg: Dir::Out,
-                arg_max: 24,
+                arg_max: 28,
                 data: Dir::None,
                 data_max: Bound::Bytes(0),
                 closes: false,

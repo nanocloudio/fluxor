@@ -126,9 +126,9 @@ required = false
 # when the picture changes, not once a refresh.
 rate_class_default = "transaction"
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture"]
 pixmap_formats = ["rgba8", "rgb565"]
-glyph_formats = ["a1", "a8"]
+glyph_formats = ["a1", "a8", "picture", "rgba8"]
 max_depth = 8
 max_resources = 16
 path_commands = 1024

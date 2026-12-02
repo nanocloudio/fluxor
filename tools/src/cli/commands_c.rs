@@ -165,6 +165,9 @@ struct RunFlags {
     /// `--ca <PEM>`: operator anchors for client-mode tls/quic instances.
     /// A process host's graph or a package only.
     ca: Option<PathBuf>,
+    /// `--provision <FILE>`: the provisioning record a process host's graph
+    /// resolves its provisioned params from.
+    provision: Option<PathBuf>,
     /// `--module-root <DIR>`: where the graph's `.fmod` modules are read
     /// from. A graph or a source manifest's build; a built package loads
     /// its own pinned modules and a scenario's components load different
@@ -230,9 +233,10 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
                     .into(),
             ));
         }
-        if !flags.runtime_flags.is_empty() {
+        if !flags.runtime_flags.is_empty() || flags.provision.is_some() {
             return Err(Error::Config(
-                "fluxor run <package>: --runtime-flag applies to a process host's graph, not a package"
+                "fluxor run <package>: --runtime-flag and --provision apply to a process host's \
+                 graph, not a package"
                     .into(),
             ));
         }
@@ -261,6 +265,15 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
     {
         return Err(Error::Config(
             "fluxor run --ca applies to a graph or a package, not a scenario".into(),
+        ));
+    }
+
+    if flags.provision.is_some()
+        && (scenario::is_scenario_file(config_path)
+            || scenario::synthesize_from_graph(config_path)?.is_some())
+    {
+        return Err(Error::Config(
+            "fluxor run --provision applies to a graph, not a scenario".into(),
         ));
     }
 
@@ -307,14 +320,226 @@ fn cmd_run_dispatch(config_path: Option<&PathBuf>, flags: RunFlags, verbose: boo
         )));
     }
 
-    cmd_run(
+    // The record goes to the runtime as a file of its own bytes, readable
+    // by this user alone (it holds secrets), and is removed once the run
+    // ends.
+    let mut runtime_flags = flags.runtime_flags.clone();
+    let record_file = match &flags.provision {
+        Some(path) => {
+            let rec = provision::record_from_file(path)?;
+            let file =
+                std::env::temp_dir().join(format!("fluxor-provision-{}.rec", std::process::id()));
+            write_private(&file, &rec)?;
+            runtime_flags.push(format!("--provision={}", file.display()));
+            Some(file)
+        }
+        None => None,
+    };
+    let result = cmd_run(
         config_path,
         flags.ca.as_deref(),
         flags.module_root.as_deref(),
-        &flags.runtime_flags,
+        &runtime_flags,
         &flags.args,
         verbose,
-    )
+    );
+    if let Some(file) = record_file {
+        let _ = std::fs::remove_file(file);
+    }
+    result
+}
+
+/// Write `bytes` to a new file only this user can read.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _ = std::fs::remove_file(path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+    f.write_all(bytes)?;
+    Ok(())
+}
+
+/// `fluxor provision`'s arguments.
+struct ProvisionArgs {
+    target: Option<String>,
+    image: Option<PathBuf>,
+    values: Vec<PathBuf>,
+    set: Vec<String>,
+    set_file: Vec<String>,
+    output: Option<PathBuf>,
+    flash: bool,
+}
+
+/// `fluxor provision`: a board's provisioning record, alone or in one UF2
+/// with its application image (`provision`).
+fn cmd_provision(a: &ProvisionArgs) -> Result<()> {
+    if a.target.is_none() && a.image.is_none() {
+        return Err(Error::Config(
+            "fluxor provision: name the board (--target) or the application (--image)".into(),
+        ));
+    }
+    if a.output.is_none() && !a.flash {
+        return Err(Error::Config(
+            "fluxor provision: write it somewhere: -o <FILE> or --flash".into(),
+        ));
+    }
+    let mut values = provision::Values::default();
+    for v in &a.values {
+        values.add_json(v)?;
+    }
+    for s in &a.set {
+        values.add_assignment(s)?;
+    }
+    for s in &a.set_file {
+        values.add_file(s)?;
+    }
+    let rec = values.record()?;
+    let project_root = crate::project::root_for_config(Path::new("."));
+
+    // The image, its required keys, and the board it is for.
+    let image = match &a.image {
+        Some(p) => {
+            let bytes =
+                std::fs::read(p).map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+            let memory = parse_uf2(&bytes)?;
+            let config = provision::uf2_config(&memory)
+                .map_err(|e| Error::Config(format!("{}: {e}", p.display())))?;
+            let required = provision::required_keys(&config)?;
+            let missing = provision::missing(&required, &values);
+            if !missing.is_empty() {
+                let list: Vec<String> = missing
+                    .iter()
+                    .map(|(k, labels)| {
+                        let at: Vec<&str> = labels.iter().map(String::as_str).collect();
+                        format!("{k} (for {})", at.join(", "))
+                    })
+                    .collect();
+                return Err(Error::Config(format!(
+                    "{} requires {} key(s) not given: {}",
+                    p.display(),
+                    missing.len(),
+                    list.join("; ")
+                )));
+            }
+            let unused: Vec<&str> = values
+                .keys()
+                .filter(|k| !required.contains_key(*k))
+                .collect();
+            if !unused.is_empty() {
+                eprintln!(
+                    "note: the image names no param with {} (kept in the record)",
+                    unused.join(", ")
+                );
+            }
+            Some((bytes, required))
+        }
+        None => None,
+    };
+    let target = match (&a.target, &image) {
+        (Some(t), _) => Some(target::load_target(t, &project_root)?),
+        (None, Some((bytes, _))) => {
+            let family = uf2::family_of(bytes).unwrap_or(0);
+            let mut found = None;
+            for silicon in ["rp2350", "rp2040"] {
+                let t = target::load_target(silicon, &project_root)?;
+                if t.build.as_ref().map(|b| b.uf2_family_id) == Some(family) {
+                    found = Some(t);
+                    break;
+                }
+            }
+            Some(found.ok_or_else(|| {
+                Error::Config(format!(
+                    "the image's UF2 family {family:#010x} is no RP silicon's: name its board with --target"
+                ))
+            })?)
+        }
+        (None, None) => None,
+    };
+    let layout = target.as_ref().and_then(|t| t.graph_flash());
+    let family = target
+        .as_ref()
+        .and_then(|t| t.build.as_ref().map(|b| b.uf2_family_id))
+        .unwrap_or(UF2_FAMILY_RP2350);
+
+    let uf2_out = image.is_some()
+        || a.flash
+        || a.output
+            .as_ref()
+            .is_some_and(|o| o.extension().is_some_and(|e| e.eq_ignore_ascii_case("uf2")));
+    let bytes = if uf2_out {
+        let layout = layout.ok_or_else(|| {
+            Error::Config(format!(
+                "board '{}' has no flash partition to write a provisioning record into: \
+                 write the record's bytes instead (-o <FILE> not ending in .uf2)",
+                a.target.as_deref().unwrap_or("?")
+            ))
+        })?;
+        let family = image
+            .as_ref()
+            .and_then(|(b, _)| uf2::family_of(b))
+            .unwrap_or(family);
+        let blocks = provision::record_uf2(&rec, &layout, family)?;
+        match &image {
+            Some((img, _)) => provision::merge_uf2(img, &blocks, &layout)?,
+            None => {
+                let mut b = blocks;
+                fix_uf2_block_numbers(&mut b);
+                b
+            }
+        }
+    } else {
+        rec.clone()
+    };
+
+    let keys: Vec<&str> = values.keys().collect();
+    if let Some(out) = &a.output {
+        write_private(out, &bytes)?;
+        println!(
+            "provision {}: {} key(s) ({}){}",
+            out.display(),
+            keys.len(),
+            keys.join(", "),
+            if image.is_some() {
+                ", with the image"
+            } else {
+                ""
+            }
+        );
+    }
+    if a.flash {
+        let file = match &a.output {
+            Some(out) if uf2_out => out.clone(),
+            _ => {
+                let f = std::env::temp_dir()
+                    .join(format!("fluxor-provision-{}.uf2", std::process::id()));
+                write_private(&f, &bytes)?;
+                f
+            }
+        };
+        let status = std::process::Command::new("picotool")
+            .arg("load")
+            .arg(&file)
+            .status()
+            .map_err(|e| Error::Config(format!("picotool: {e}")));
+        if a.output.as_ref() != Some(&file) {
+            let _ = std::fs::remove_file(&file);
+        }
+        if !status?.success() {
+            return Err(Error::Config(
+                "picotool load failed: is the board attached and in BOOTSEL?".into(),
+            ));
+        }
+        let _ = std::process::Command::new("picotool")
+            .arg("reboot")
+            .status();
+        println!("provision: written to the board ({} key(s))", keys.len());
+    }
+    Ok(())
 }
 
 /// Scenario flow for an in-memory `Scenario` synthesised from a graph

@@ -22,6 +22,7 @@ pub mod abi_registry;
 pub mod add_subgraph;
 pub mod agent_logs;
 pub mod agent_protocol;
+pub mod applet_verbs;
 pub mod asset_bank;
 pub mod ci;
 pub mod collect;

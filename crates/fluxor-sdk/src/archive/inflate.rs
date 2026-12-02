@@ -245,6 +245,37 @@ impl Inflate {
         }
     }
 
+    /// Build a decoder in place at `at`, in memory the caller allocated: `new`
+    /// returns the whole state by value, more than a module's stack holds.
+    ///
+    /// # Safety
+    /// `at` is valid for writes of an `Inflate` and aligned for one.
+    pub unsafe fn init(at: *mut Inflate) {
+        use core::ptr::addr_of_mut;
+        // SAFETY: the caller's contract; each field is written once, through
+        // a raw place, so no reference to uninitialised memory is made.
+        unsafe {
+            addr_of_mut!((*at).window).write_bytes(0, 1);
+            addr_of_mut!((*at).lens).write_bytes(0, 1);
+            addr_of_mut!((*at).hlit).write(0);
+            addr_of_mut!((*at).hdist).write(0);
+            addr_of_mut!((*at).hclen).write(0);
+            addr_of_mut!((*at).filled).write(0);
+            addr_of_mut!((*at).lit).write(Huff::EMPTY);
+            addr_of_mut!((*at).dist).write(Huff::EMPTY);
+            addr_of_mut!((*at).cl).write(Huff::EMPTY);
+            addr_of_mut!((*at).wpos).write(0);
+            addr_of_mut!((*at).reach).write(0);
+            addr_of_mut!((*at).bits).write(0);
+            addr_of_mut!((*at).nbits).write(0);
+            addr_of_mut!((*at).st).write(St::Header);
+            addr_of_mut!((*at).last).write(false);
+            addr_of_mut!((*at).stored_left).write(0);
+            addr_of_mut!((*at).copy_len).write(0);
+            addr_of_mut!((*at).copy_dist).write(0);
+        }
+    }
+
     /// Start a new stream; the window is forgotten.
     pub fn reset(&mut self) {
         self.wpos = 0;

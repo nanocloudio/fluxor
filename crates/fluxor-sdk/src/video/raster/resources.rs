@@ -1,14 +1,25 @@
 //! A consumer's resource store: the bytes RES_DEF and RES_DATA deliver, the
-//! SHA-256 check (and for a strike or a path the check of its form) that
-//! makes them usable, and the byte strings the consumer already holds that
-//! RES_REF names by digest.
+//! SHA-256 check (and for a strike, a path or a picture pack the check of
+//! its form) that makes them usable, and the byte strings the consumer
+//! already holds that RES_REF names by digest.
 
-use super::source::{Resources, Strike, Texels};
+use super::source::{GlyphPictures, Resources, Strike, Texels};
+
+/// The matrix entry a picture glyph pack draws at `ppem` with: `(ppem <<
+/// 16) / units_per_em`, truncated (`video_draw` COLOUR GLYPHS).
+pub fn picture_scale(ppem: u16, units_per_em: u16) -> Option<i32> {
+    if units_per_em == 0 {
+        return None;
+    }
+    i32::try_from((i64::from(ppem) << 16) / i64::from(units_per_em)).ok()
+}
 use crate::crypto::sha256::Sha256;
 use fluxor_abi::contracts::glyph_pack as gp;
+use fluxor_abi::contracts::picture_pack::{self as pp, Summary};
 use fluxor_abi::contracts::video_draw::path::{self, Header, Path};
 use fluxor_abi::contracts::video_draw::{
-    ResDef, ResRef, RES_GLYPH_PACK, RES_GLYPH_STRIKE, RES_PATH, RES_PATH_PACK, RES_PIXMAP,
+    ResDef, ResRef, GLYPH_PICTURE, MATRIX_MAX, RES_GLYPH_PACK, RES_GLYPH_STRIKE, RES_PATH,
+    RES_PATH_PACK, RES_PICTURE_PACK, RES_PIXMAP,
 };
 
 /// A byte string the consumer holds in place (a glyph pack or a strike in
@@ -314,6 +325,55 @@ impl<'m> Store<'m> {
         Some(header)
     }
 
+    /// Resolve a RES_REF of a picture pack, or of a glyph pack of format
+    /// `picture`, against the held byte strings, for
+    /// `Sequence::resolve_picture`: the picture pack's summary when one
+    /// hashes to its digest and passes every rule of `picture_pack`. For a
+    /// glyph pack the summary's `entries` are its colour glyphs, and its
+    /// `selector` ppem must give a scale within `MATRIX_MAX`.
+    pub fn reference_picture(&mut self, r: &ResRef) -> Option<Summary> {
+        let glyphs = r.kind == RES_GLYPH_PACK && r.format == GLYPH_PICTURE;
+        if r.kind != RES_PICTURE_PACK && !glyphs {
+            return None;
+        }
+        let index = self
+            .held
+            .iter()
+            .position(|h| h.digest.as_ref() == Some(&r.digest))?;
+        let bytes = self.held[index].bytes;
+        let summary = if glyphs {
+            let pack = gp::Pack::parse(bytes)?;
+            if pack.format != GLYPH_PICTURE
+                || picture_scale(u16::try_from(r.selector).ok()?, pack.units_per_em)? > MATRIX_MAX
+            {
+                return None;
+            }
+            let colour = pack.colour_glyphs()?;
+            Summary {
+                entries: u32::try_from(colour.len()).ok()?,
+                ..pp::Pack::parse(pack.pictures()?).ok()?.summary()
+            }
+        } else {
+            pp::Pack::parse(bytes).ok()?.summary()
+        };
+        let slot = self.slots.get_mut(usize::from(r.id))?;
+        if slot.place != Place::Free {
+            return None;
+        }
+        *slot = Slot {
+            place: Place::Held(u8::try_from(index).ok()?),
+            kind: r.kind,
+            format: r.format,
+            // A picture glyph pack's ppem.
+            width: if glyphs { r.selector as u16 } else { 0 },
+            height: 0,
+            offset: 0,
+            len: u32::try_from(bytes.len()).ok()?,
+            digest: r.digest,
+        };
+        Some(summary)
+    }
+
     /// Resolve a RES_REF against the held byte strings, for
     /// `Sequence::resolve`: `Some(glyphs)` when one hashes to its digest
     /// and is a strike (kind GLYPH_STRIKE) or a pack in the named format
@@ -387,5 +447,26 @@ impl Resources for Store<'_> {
             return None;
         }
         Path::read(self.bytes(slot)?)
+    }
+
+    fn glyph_pictures(&self, id: u16) -> Option<GlyphPictures<'_>> {
+        let slot = self.slots.get(usize::from(id))?;
+        if slot.kind != RES_GLYPH_PACK || slot.format != GLYPH_PICTURE {
+            return None;
+        }
+        let pack = gp::Pack::parse(self.bytes(slot)?)?;
+        Some(GlyphPictures {
+            pack: pp::Pack::read(pack.pictures()?)?,
+            glyphs: pack.colour_glyphs()?,
+            scale: picture_scale(slot.width, pack.units_per_em)?,
+        })
+    }
+
+    fn picture(&self, id: u16) -> Option<pp::Pack<'_>> {
+        let slot = self.slots.get(usize::from(id))?;
+        if slot.kind != RES_PICTURE_PACK {
+            return None;
+        }
+        pp::Pack::read(self.bytes(slot)?)
     }
 }

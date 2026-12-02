@@ -56,9 +56,14 @@ Module params inside a stack resolve through `|`-chained sources:
 `env:VAR` (environment), `user:KEY` (merged user platform fields),
 `host:PATH` (a dotted path into the host config: `$FLUXOR_HOST_CONFIG`,
 else `$XDG_CONFIG_HOME/fluxor/host.toml`, `~/.config` when that is
-unset), or a literal. The first source that resolves wins. A `required`
-token turns "nothing resolved" into a build-time error, so
-safety-critical params cannot fall back silently; a `warn` token only
+unset), `provision:KEY` (the board's provisioning record, at boot), or a
+literal. The first source that resolves wins. `provision:KEY` always
+resolves — to a `${provision:KEY}` reference the board answers
+([provisioning.md](provisioning.md)) — so it is the chain's last link: the
+`net` stack's Wi-Fi SSID and password end in `provision:wifi.ssid` and
+`provision:wifi.psk`, so an image built without them takes them from the
+board. A `required` token turns "nothing resolved" into a build-time error,
+so safety-critical params cannot fall back silently; a `warn` token only
 reports it.
 
 A project may override one platform stack by carrying its own
@@ -456,7 +461,25 @@ fails, naming the graph, the asset, the bound name and the stack, when the
 runtime exits non-zero or writes nothing; it prints the step's diagnostics,
 its stderr without the runtime's own log records (`fluxor build -v` shows
 the whole of it), and removes any earlier output so a stale file cannot
-stand in. Every build runs every step again: there is no cache.
+stand in.
+
+A step whose inputs have not changed is not run again. Its **content
+key** is SHA-256 over the build-step image it composes (the bound stack as
+resolved, its modules and pins, every param), the runtime that runs it,
+the bytes of `from:` (for a directory: every entry's relative path, kind,
+executable bit and bytes; a symbolic link is refused), and the keys of the
+assets its params name. Built bytes are kept by that key in a per-user
+cache, `$XDG_CACHE_HOME/fluxor/assets/` (else `~/.cache/fluxor/assets/`),
+up to 2 GiB with the least recently used dropped first, so project builds
+and applet launches share it. A hit still composes the step's image (the
+key needs it) and copies the cached bytes to the asset's file; the build
+says `from cache` and the key. A step is therefore held to one rule: it
+reads only its `input` and the assets its params name, and writes the same
+bytes for the same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use:
+`use` (the default), `refresh` (run every step and replace its entry) or
+`verify` (run every step and refuse one whose bytes differ from its
+entry). `fluxor ci` runs with `verify`, so a step that is not
+deterministic fails there rather than as a stale asset later.
 
 **The build-step interface.** A stack fits a `build:` name when it meets
 this interface:
@@ -471,8 +494,9 @@ this interface:
 
 As for any bound name, a provider may declare more params, each with a
 default, and more exports. Fluxor provides `font_bake`, the usual provider of
-`@font_baker` (a TrueType font in, a glyph pack out,
-`abi::contracts::glyph_pack`). A provider is usually the project's own stack
+`@font_baker` (a TrueType or OpenType CFF font, bare or in WOFF 1.0 or
+WOFF 2.0, in; a glyph pack out, `abi::contracts::glyph_pack`). A provider
+is usually the project's own stack
 (`packaging/stack/<name>.yaml`, resolved unpinned), or one it pins from
 another project. Typical providers: a document compiler that turns an
 application's HTML and CSS into a document image, a package packer, a
