@@ -13,7 +13,10 @@ capabilities = ["audio.sample", "presentation.clock"]
 #
 # Wire format: signed 16-bit interleaved PCM at the configured
 # sample rate (`sample_rate`, which an instance must set; `channels`,
-# default 1; `lead_ms`, the ring lead, default 120). The shim handles
+# default 1; `lead_ms`, the ring lead, default 120). Format records in the
+# stream (`audio_sample::format`) are rates, never played: one stated before
+# the first sample becomes the rate the page plays at, one stated after it is
+# resampled to that rate. The shim handles
 # WebAudio context unlock (user gesture required) and i16 → f32
 # conversion.
 

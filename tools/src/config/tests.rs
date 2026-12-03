@@ -4883,6 +4883,73 @@ access = "read"
         .expect("no provider on the path waits on what it hears");
     }
 
+    /// A host provider of a contract the platform serves as well
+    /// (`workload`, `host_provider::keyed_by`) is registered under the name
+    /// the runtime binds it by, beside the platform's, which stays the
+    /// default: a claimant whose default `workload` claim reaches the
+    /// platform's graph backend may feed the host provider its sessions, and
+    /// composes. Two such providers collide under that name.
+    #[test]
+    fn a_host_provider_serving_by_name_is_not_the_default_provider() {
+        let workload = crate::manifest::contract_id_from_name("workload").unwrap();
+        let host_workload = || {
+            let mut m = Manifest {
+                host_provider: Some(crate::manifest::HostProvider {
+                    runtime: "fluxor-provider-workload".into(),
+                    serves: vec!["workload".into()],
+                    channels: Vec::new(),
+                    args: Vec::new(),
+                    overload: "block".into(),
+                    privileges: Vec::new(),
+                }),
+                ..Manifest::default()
+            };
+            m.ports = vec![named_port("net_in", 0, "NetProto")];
+            m
+        };
+        let mut wl = prov(&[]);
+        wl.ports = vec![named_port("sess_out", 1, "NetProto")];
+        wl.resources = vec![ResourceClaim {
+            device_class: workload,
+            access_mode: 2,
+            instance: 0xFF,
+            selector: ClaimSelector::Default,
+            active_when_params: Vec::new(),
+            optional: false,
+            variants: Vec::new(),
+            when: Vec::new(),
+            claim: fluxor_abi::wire::fmod::claim::REQUIRED,
+        }];
+        let m: HashMap<String, Manifest> = HashMap::from([
+            ("wl".to_string(), wl),
+            ("linux_workload".to_string(), host_workload()),
+            ("second_workload".to_string(), host_workload()),
+        ]);
+        let graph = |modules: &[&str]| {
+            json!({
+                "modules": modules.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
+                "wiring": [{"from": "wl.sess_out", "to": "linux_workload.net_in"}],
+            })
+        };
+        let mods = names(&["wl", "linux_workload"]);
+        validate_single_provider(&graph(&["wl", "linux_workload"]), &mods, &m, host_reach())
+            .expect("the default claim reaches the platform's own, not the host provider it feeds");
+        let mods = names(&["wl", "linux_workload", "second_workload"]);
+        let e = validate_single_provider(
+            &graph(&["wl", "linux_workload", "second_workload"]),
+            &mods,
+            &m,
+            host_reach(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("`linux_workload` and `second_workload`")
+                && e.contains("under the name `host`"),
+            "{e}"
+        );
+    }
+
     /// A claim with `active_when_params` counts only for an instance that
     /// sets one of them: a consumer whose table params are all unset makes
     /// no call, so it reaches no provider and feeds none it could deadlock

@@ -11,6 +11,16 @@ The sink runs out of the runtime's process: the build realises each instance as
 published beside `fluxor-linux` and found there. `fluxor-linux` holds no
 audio code; the provider holds the sound device.
 
+## Format records
+
+The `audio` stream may carry format records (`audio_sample::format`)
+beside its samples; each states the rate of the frames after it and is
+never written as samples. A rate stated before the first sample becomes
+the sink's: the WAV header, the device, the pacing and the clock take it,
+and `traits` restates the format. A rate stated after the first sample is
+resampled to the sink's rate. A rate outside 8000..=192000 is refused: the
+samples after it are dropped until the stream states one the sink plays.
+
 ## Modes
 
 | Mode       | Behaviour                                                                              |
@@ -44,7 +54,7 @@ Configured via `[[params]]` in [manifest.toml](manifest.toml):
 |---------------|------|----------------------------------|-------------------------------------------------------------------|
 | `mode`        | enum | `wav` (or stack default)         | `wav`, `raw`, `null`, or `playback`                               |
 | `path`        | str  | `./target/host-audio/out.wav`    | output path (used in `wav`/`raw` modes)                           |
-| `sample_rate` | u32  | 48000 (range 8000..=192000)      | sample rate (WAV header / device config)                          |
+| `sample_rate` | u32  | 48000 (range 8000..=192000)      | sample rate until the stream states one (WAV header / device)     |
 | `channels`    | u8   | 2 (range 1..=8)                  | channel count (WAV header / device config)                        |
 
 ```yaml

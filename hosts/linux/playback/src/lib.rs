@@ -2,7 +2,13 @@
 //!
 //! A graph's `linux_audio` is realised by this process.
 //! Its `audio` stream (interleaved signed 16-bit little-endian PCM) arrives
-//! on the lane and goes where `mode` says:
+//! on the lane record by record, as the graph edge holds it, and goes where
+//! `mode` says. A format record (`audio_sample::format`) in it is a rate,
+//! never samples: stated before the first sample, the sink plays at it (a
+//! WAV header, the device, the pacing and the clock take it); stated after,
+//! the stream is resampled to the sink's rate; a rate no sink plays drops
+//! the samples after it until the stream states one it does
+//! (`sink::Intake`).
 //!
 //! - `playback`: the host's default output device, which pulls samples at
 //!   its own rate; the provider takes no more than a quarter second ahead

@@ -14,7 +14,7 @@ use fluxor_abi::answer;
 use fluxor_host_lane::clock::monotonic_us;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
-use fluxor_provider_playback::sink::{self, ch, Args, Mode, Pacer, Piece};
+use fluxor_provider_playback::sink::{self, ch, Args, Intake, Mode, Pacer, Piece, Took};
 
 /// The output device: its callback pulls from a shared queue and plays
 /// silence where the queue runs dry.
@@ -114,6 +114,12 @@ struct Sink {
     failed: bool,
     /// The format record is owed on `traits`.
     format_owed: bool,
+    /// The epoch of the format record `traits` states: one more each time
+    /// the sink retunes.
+    traits_epoch: u32,
+    /// The `audio` stream, record by record: format records apart from
+    /// the samples, which it carries at the sink's rate.
+    intake: Intake,
 }
 
 impl Sink {
@@ -180,7 +186,10 @@ impl Sink {
     /// the ring holds it back.
     fn state_format(&mut self, out: &mut Outbox<'_>) -> bool {
         if self.format_owed {
-            match out.send(ch::TRAITS, &sink::format_record(&self.args)) {
+            match out.send(
+                ch::TRAITS,
+                &sink::format_record(&self.args, self.traits_epoch),
+            ) {
                 Err(Push::Full) => return false,
                 _ => self.format_owed = false,
             }
@@ -188,9 +197,92 @@ impl Sink {
         true
     }
 
+    /// Samples at the sink's rate, taken.
+    fn take_samples(&mut self, pcm: &[u8]) {
+        if pcm.is_empty() {
+            return;
+        }
+        match self.args.mode {
+            Mode::Playback => {
+                if self.start_us.is_none() {
+                    self.start_us = Some(monotonic_us());
+                }
+                if let Some(d) = &self.device {
+                    let mut q = d
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for pair in pcm.chunks_exact(2) {
+                        q.push_back(i16::from_le_bytes([pair[0], pair[1]]));
+                    }
+                }
+            }
+            Mode::Wav | Mode::Raw | Mode::Null => self.pacer.take(pcm),
+        }
+    }
+
+    /// Play at `rate` from here on: no sample has reached the sink, so its
+    /// WAV header or its device takes the stream's rate, and so do its
+    /// pacing and its clock. Where the device cannot, the sink keeps its
+    /// rate and the stream is resampled to it.
+    fn retune(&mut self, rate: u32) {
+        match self.args.mode {
+            Mode::Playback => {
+                let opened = Device::open(rate, self.args.channels).or_else(|first| {
+                    // A device that takes one stream at a time.
+                    self.device = None;
+                    Device::open(rate, self.args.channels).map_err(|_| first)
+                });
+                match opened {
+                    Ok(d) => self.device = Some(d),
+                    Err(why) => {
+                        fluxor_host_lane::warn!(
+                            "the stream is at {rate} Hz and the device refuses it ({why}); \
+                             resampling to {} Hz",
+                            self.args.sample_rate
+                        );
+                        if self.device.is_none() {
+                            match Device::open(self.args.sample_rate, self.args.channels) {
+                                Ok(d) => self.device = Some(d),
+                                Err(e) => fluxor_host_lane::error!("playback: {e}"),
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            Mode::Wav => {
+                let Some(f) = self.file.as_mut() else {
+                    return;
+                };
+                let rewritten = sink::write_wav_header(f, rate, self.args.channels, 0)
+                    .and_then(|()| f.seek(SeekFrom::End(0)).map(|_| ()));
+                if let Err(e) = rewritten {
+                    fluxor_host_lane::warn!(
+                        "the stream is at {rate} Hz and the header refused it ({e}); \
+                         resampling to {} Hz",
+                        self.args.sample_rate
+                    );
+                    return;
+                }
+            }
+            Mode::Raw | Mode::Null => {}
+        }
+        fluxor_host_lane::info!("the stream states {rate} Hz: the sink plays at it");
+        self.args.sample_rate = rate;
+        self.intake.retuned(rate);
+        if self.args.traits {
+            self.traits_epoch += 1;
+            self.format_owed = true;
+        }
+    }
+
     /// The stream is over: every sample taken is written, due or not, and
     /// a WAV file's header states its final length.
     fn finish(&mut self) {
+        let mut held = Vec::new();
+        self.intake.finish(&mut held);
+        self.take_samples(&held);
         if !self.paced() || self.failed {
             return;
         }
@@ -247,22 +339,20 @@ impl Handler for Sink {
         if i != ch::AUDIO {
             return;
         }
-        match self.args.mode {
-            Mode::Playback => {
-                if self.start_us.is_none() && !rec.is_empty() {
-                    self.start_us = Some(monotonic_us());
-                }
-                if let Some(d) = &self.device {
-                    let mut q = d
-                        .queue
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    for pair in rec.chunks_exact(2) {
-                        q.push_back(i16::from_le_bytes([pair[0], pair[1]]));
-                    }
-                }
-            }
-            Mode::Wav | Mode::Raw | Mode::Null => self.pacer.take(rec),
+        let mut pcm = Vec::new();
+        let took = self.intake.take(rec, &mut pcm);
+        self.take_samples(&pcm);
+        match took {
+            Took::Samples => {}
+            Took::Retune(rate) => self.retune(rate),
+            Took::Refused(rate) => fluxor_host_lane::warn!(
+                "the stream states {rate} Hz, outside {}..={} Hz: \
+                 its samples are dropped until it states a rate the sink plays",
+                sink::RATES.start(),
+                sink::RATES.end()
+            ),
+            // The refusal said so.
+            Took::Dropped(_) => {}
         }
     }
 
@@ -364,6 +454,8 @@ fn main() {
     };
     let mut s = Sink {
         format_owed: args.traits,
+        traits_epoch: 1,
+        intake: Intake::new(&args),
         args,
         origin_us,
         start_us: None,

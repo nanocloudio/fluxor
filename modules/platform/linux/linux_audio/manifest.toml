@@ -11,7 +11,7 @@ capabilities = ["audio.sample", "presentation.clock"]
 runtime = "fluxor-provider-playback"
 serves = ["stream_clock"]
 channels = [
-  { input = "audio", entry = "AudioSample:bytes:4096" },
+  { input = "audio", entry = "AudioSample:mailbox:4096" },
   { output = "traits", entry = "SurfaceTraits:bytes:24" },
 ]
 args = ["mode", "path", "sample_rate", "channels"]

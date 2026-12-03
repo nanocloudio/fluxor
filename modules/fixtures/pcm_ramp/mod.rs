@@ -1,5 +1,9 @@
 //! pcm_ramp: one second of stereo PCM at 48 kHz, frame `n` the sample
 //! `n & 0x7fff` on both channels, written as fast as the channel takes it.
+//! A format record (`audio_sample::format`, 48 kHz) goes before the first
+//! frame and again before the frame at the half second, as a codec states
+//! its rate at each stream it starts: a sink takes it as a rate, never as
+//! samples.
 
 #![no_std]
 
@@ -15,11 +19,19 @@ const FRAMES: u32 = 48_000;
 /// Frames one write carries.
 const BURST: usize = 256;
 
+/// The rate it states.
+const RATE: u32 = 48_000;
+
+/// Frames before which a format record goes.
+const STATED_AT: [u32; 2] = [0, FRAMES / 2];
+
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
     out_chan: i32,
     next: u32,
+    /// The format records written.
+    stated: u8,
 }
 
 fluxor_rt::module_facts! { state: State }
@@ -51,6 +63,7 @@ pub unsafe extern "C" fn module_new(
         s.syscalls = syscalls as *const SyscallTable;
         s.out_chan = out_chan;
         s.next = 0;
+        s.stated = 0;
     }
     0
 }
@@ -63,7 +76,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let sys = &*s.syscalls;
         let mut buf = [0u8; BURST * 4];
         while s.next < FRAMES {
-            let n = ((FRAMES - s.next) as usize).min(BURST);
+            if STATED_AT.get(s.stated as usize) == Some(&s.next) {
+                let rec = abi::contracts::audio_sample::format::encode(RATE);
+                if (sys.channel_write)(s.out_chan, rec.as_ptr(), rec.len()) != rec.len() as i32 {
+                    break;
+                }
+                s.stated += 1;
+            }
+            let mut n = ((FRAMES - s.next) as usize).min(BURST);
+            // A burst ends where the next format record goes.
+            if let Some(&at) = STATED_AT.get(s.stated as usize) {
+                n = n.min((at - s.next) as usize);
+            }
             let mut i = 0;
             while i < n {
                 let v = ((s.next + i as u32) & 0x7fff) as u16;

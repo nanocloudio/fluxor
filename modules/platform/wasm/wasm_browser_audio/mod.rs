@@ -1,9 +1,13 @@
 //! wasm_browser_audio: an `AudioSample` sink that hands signed-16-bit PCM
 //! blocks to the page, which schedules them through WebAudio.
 //!
-//! Block size is opportunistic: whatever bytes the input channel holds each
-//! step are forwarded as a unit; the page buffers and schedules them for
-//! continuous playback.
+//! The input is read record by record (`audio_sample`): a block is at most
+//! one record, never running into the next. A format record states the rate
+//! of the frames after it and is never played. A rate stated before the
+//! first block becomes the sink's, which the page's ring takes from that
+//! block; a rate stated after it is resampled to the sink's, since the ring
+//! plays at the rate its first block brought; a rate no sink plays drops the
+//! samples after it until the stream states one it does.
 //!
 //! The sink forwards PCM only while the page's AudioWorklet ring holds less
 //! than the lead target, then holds, leaving the rest in the channel so
@@ -24,6 +28,7 @@
 
 use core::ffi::c_void;
 
+use abi::contracts::audio_sample::format;
 use abi::SyscallTable;
 use fluxor_abi as abi;
 use fluxor_rt::*;
@@ -42,16 +47,42 @@ const READ_BUF_BYTES: usize = 4096;
 /// Worker/main-thread delivery jitter, well below the ring's 320 ms cap.
 const LEAD_TARGET_US: u64 = 120_000;
 
+/// Bytes of one resampled block.
+const OUT_BUF_BYTES: usize = 4096;
+
+/// The most channels a frame has (the `channels` param's range).
+const MAX_CHANNELS: usize = 8;
+
+/// The rates a stream may state: those a sink plays.
+const RATE_MIN: u32 = 8_000;
+const RATE_MAX: u32 = 192_000;
+
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
     in_chan: i32,
+    /// The rate the page plays at: the param's, or the stream's when it
+    /// stated one before the first block.
     sample_rate: u32,
     channels: u32,
     lead_ms: u8,
+    /// A block has reached the page: `sample_rate` is fixed.
+    started: u8,
+    /// The resampler holds a frame (`held`).
+    have_held: u8,
     /// Ring lead target (µs), from `lead_ms`.
     lead_target_us: u64,
+    /// The stream's rate as its last format record stated it (the sink's
+    /// until one does); 0 while a refused rate stands.
+    stream_rate: u32,
+    /// The next output frame's place past `held`, in `1/sample_rate` of an
+    /// input frame: an input frame spans `sample_rate`, an output frame
+    /// steps `stream_rate`.
+    pos: u32,
+    /// The input frame an output frame interpolates from.
+    held: [i16; MAX_CHANNELS],
     buf: [u8; READ_BUF_BYTES],
+    out: [u8; OUT_BUF_BYTES],
 }
 
 mod params_def {
@@ -64,7 +95,9 @@ mod params_def {
             => |s, d, len| { s.sample_rate = p_u32(d, len, 0, 0); };
 
         2, channels, u8, 1
-            => |s, d, len| { s.channels = p_u8(d, len, 0, 1) as u32; };
+            => |s, d, len| {
+                s.channels = (p_u8(d, len, 0, 1) as u32).clamp(1, super::MAX_CHANNELS as u32);
+            };
 
         // The ring lead in milliseconds: it bounds output latency and is the
         // jank cushion. Codec playback wants the deep default; live
@@ -124,8 +157,108 @@ pub unsafe extern "C" fn module_new(
         } else {
             LEAD_TARGET_US
         };
+        s.stream_rate = s.sample_rate;
+        s.started = 0;
+        s.have_held = 0;
+        s.pos = 0;
     }
     0
+}
+
+/// Bytes of one frame.
+fn frame_bytes(s: &State) -> usize {
+    2 * s.channels as usize
+}
+
+/// Hand `len` bytes of `out` to the page.
+fn play(s: &mut State, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: a host import of the module's binding; the page copies what it
+    // is handed.
+    unsafe { host_audio_play(s.out.as_ptr(), len, s.sample_rate, s.channels) };
+    s.started = 1;
+}
+
+/// The held frame for the rest of its span, and nothing held after.
+fn flush_held(s: &mut State) {
+    if s.have_held == 0 {
+        s.pos = 0;
+        return;
+    }
+    let fb = frame_bytes(s);
+    let mut n = 0;
+    while s.pos < s.sample_rate {
+        if n + fb > OUT_BUF_BYTES {
+            play(s, n);
+            n = 0;
+        }
+        for c in 0..s.channels as usize {
+            let b = s.held[c].to_le_bytes();
+            s.out[n + 2 * c] = b[0];
+            s.out[n + 2 * c + 1] = b[1];
+        }
+        n += fb;
+        s.pos += s.stream_rate.max(1);
+    }
+    play(s, n);
+    s.have_held = 0;
+    s.pos = 0;
+}
+
+/// A format record stating `rate`.
+fn take_format(s: &mut State, rate: u32) {
+    if !(RATE_MIN..=RATE_MAX).contains(&rate) {
+        flush_held(s);
+        s.stream_rate = 0;
+        return;
+    }
+    if rate != s.stream_rate {
+        // The frame held for interpolation belongs to the old rate.
+        flush_held(s);
+        s.stream_rate = rate;
+    }
+    if s.started == 0 {
+        // The page's ring takes its rate from the first block.
+        s.sample_rate = rate;
+    }
+}
+
+/// `s.buf[..len]`, frames at `stream_rate`, to the page at `sample_rate`.
+fn resample(s: &mut State, len: usize) {
+    let fb = frame_bytes(s);
+    let (from, to) = (s.stream_rate, s.sample_rate);
+    let mut n = 0;
+    let mut cur = [0i16; MAX_CHANNELS];
+    for i in 0..len / fb {
+        for (c, v) in cur.iter_mut().enumerate().take(s.channels as usize) {
+            let o = i * fb + 2 * c;
+            *v = i16::from_le_bytes([s.buf[o], s.buf[o + 1]]);
+        }
+        if s.have_held != 0 {
+            while s.pos < to {
+                if n + fb > OUT_BUF_BYTES {
+                    play(s, n);
+                    n = 0;
+                }
+                for c in 0..s.channels as usize {
+                    let p = s.held[c] as i64;
+                    let d = cur[c] as i64 - p;
+                    let v = (p + d * s.pos as i64 / to as i64) as i16;
+                    let b = v.to_le_bytes();
+                    s.out[n + 2 * c] = b[0];
+                    s.out[n + 2 * c + 1] = b[1];
+                }
+                n += fb;
+                s.pos += from;
+            }
+            s.pos -= to;
+        }
+        s.held = cur;
+        s.have_held = 1;
+    }
+    play(s, n);
 }
 
 #[no_mangle]
@@ -151,11 +284,45 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: host imports of the module's binding; `buf` is
     // READ_BUF_BYTES writable bytes and the page copies what it is handed.
     while unsafe { host_audio_lead_us() } < s.lead_target_us {
-        let n = unsafe { (sys.channel_read)(s.in_chan, s.buf.as_mut_ptr(), s.buf.len()) };
+        // SAFETY: the input channel's own handle; the consumer's op.
+        let rec = unsafe { dev_channel_record_len(sys, s.in_chan) };
+        if rec <= 0 {
+            break;
+        }
+        let rec = rec as usize;
+        if rec == format::LEN {
+            let mut f = [0u8; format::LEN];
+            // SAFETY: a buffer of the record's length.
+            let n = unsafe { (sys.channel_read)(s.in_chan, f.as_mut_ptr(), f.len()) };
+            if n != format::LEN as i32 {
+                break;
+            }
+            if let Some(rate) = format::parse(&f) {
+                take_format(s, rate);
+            }
+            continue;
+        }
+        // A block of whole frames, at most the head record: never past it.
+        let fb = frame_bytes(s);
+        let want = rec.min(READ_BUF_BYTES - READ_BUF_BYTES % fb);
+        // SAFETY: `buf` is READ_BUF_BYTES writable bytes.
+        let n = unsafe { (sys.channel_read)(s.in_chan, s.buf.as_mut_ptr(), want) };
         if n <= 0 {
             break;
         }
-        unsafe { host_audio_play(s.buf.as_ptr(), n as usize, s.sample_rate, s.channels) };
+        let n = n as usize;
+        if s.stream_rate == 0 {
+            // A refused rate stands: its samples are dropped.
+            continue;
+        }
+        if s.stream_rate == s.sample_rate && s.have_held == 0 {
+            // SAFETY: a host import of the module's binding; the page copies
+            // what it is handed.
+            unsafe { host_audio_play(s.buf.as_ptr(), n, s.sample_rate, s.channels) };
+            s.started = 1;
+        } else {
+            resample(s, n);
+        }
     }
     StepReturn::Continue
 }

@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{Seek, SeekFrom, Write};
 
+use fluxor_abi::contracts::audio_sample::format;
 use fluxor_abi::contracts::input::surface_traits;
 
 /// The lane channels, in table order (`linux_audio`'s `[host_provider]`
@@ -14,14 +15,17 @@ pub mod ch {
     pub const TRAITS: usize = 1;
 }
 
-/// The most of the `audio` stream one lane record carries, and the most a
-/// file mode writes in one go.
+/// The most a file mode writes in one go, and the `audio` record bound
+/// when no graph edge sizes it.
 pub const AUDIO_PIECE: usize = 4096;
 
-/// The channel table this provider states in its `HELLO`.
+/// The channel table this provider states in its `HELLO`. `audio` is a
+/// mailbox port: each lane record is one record of the graph edge, whole
+/// (the runtime sizes it to the edge), so a format record never runs into
+/// the samples beside it.
 pub fn ports() -> String {
     format!(
-        "AudioSample:bytes:{AUDIO_PIECE};SurfaceTraits:bytes:{}",
+        "AudioSample:mailbox:{AUDIO_PIECE};SurfaceTraits:bytes:{}",
         surface_traits::EVENT_SIZE
     )
 }
@@ -104,7 +108,7 @@ impl Args {
                 _ => return Err(format!("unknown argument `{k}`")),
             }
         }
-        if !(8_000..=192_000).contains(&a.sample_rate) {
+        if !RATES.contains(&a.sample_rate) {
             return Err(format!("`sample_rate` is {}: 8000..=192000", a.sample_rate));
         }
         if !(1..=8).contains(&a.channels) {
@@ -292,6 +296,184 @@ pub fn due_bytes(args: &Args, elapsed_us: u64, written: u64) -> usize {
     (due - due % frame).min(AUDIO_PIECE as u64) as usize
 }
 
+/// The rates a sink plays at, as the `sample_rate` argument admits them.
+pub const RATES: core::ops::RangeInclusive<u32> = 8_000..=192_000;
+
+/// What one `audio` record did ([`Intake::take`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Took {
+    /// Samples, or a format record that changes nothing the sink holds.
+    Samples,
+    /// A format record stating a rate the sink can still take as its own:
+    /// no sample has reached it yet. The sink retunes its file or device
+    /// and says so ([`Intake::retuned`]); until it does, the stream is
+    /// resampled to the sink's rate.
+    Retune(u32),
+    /// A format record stating a rate no sink plays: the samples after it
+    /// are dropped until a format record the sink takes.
+    Refused(u32),
+    /// Samples dropped: the stream's rate was refused.
+    Dropped(usize),
+}
+
+/// The `audio` stream as the sink takes it (`audio_sample`): a format
+/// record states the rate of the frames after it and is never a sample.
+/// The sink plays at one rate: before its first sample it may take the
+/// stream's ([`Took::Retune`]); after it, a stream at another rate is
+/// resampled to the sink's.
+#[derive(Debug)]
+pub struct Intake {
+    /// The sink's rate: its file's, its device's, its clock's.
+    rate: u32,
+    /// The stream's rate as its last format record stated it (the sink's
+    /// until one does); `None` while a refused rate stands.
+    stream: Option<u32>,
+    /// A sample has reached the sink: its rate is fixed.
+    fixed: bool,
+    resampler: Resampler,
+}
+
+impl Intake {
+    pub fn new(args: &Args) -> Intake {
+        Intake {
+            rate: args.sample_rate,
+            stream: Some(args.sample_rate),
+            fixed: false,
+            resampler: Resampler::new(usize::from(args.channels)),
+        }
+    }
+
+    /// The stream's rate, `None` while a refused rate stands.
+    pub fn stream_rate(&self) -> Option<u32> {
+        self.stream
+    }
+
+    /// Take one record of the `audio` stream; samples at the sink's rate
+    /// are appended to `out`.
+    pub fn take(&mut self, rec: &[u8], out: &mut Vec<u8>) -> Took {
+        if let Some(rate) = format::parse(rec) {
+            if !RATES.contains(&rate) {
+                self.resampler.flush(out);
+                self.stream = None;
+                return Took::Refused(rate);
+            }
+            if self.stream != Some(rate) {
+                // The frames held for interpolation belong to the old rate.
+                self.resampler.flush(out);
+                self.stream = Some(rate);
+            }
+            if !self.fixed && rate != self.rate {
+                return Took::Retune(rate);
+            }
+            return Took::Samples;
+        }
+        let Some(from) = self.stream else {
+            return Took::Dropped(rec.len());
+        };
+        if rec.is_empty() {
+            return Took::Samples;
+        }
+        self.fixed = true;
+        if from == self.rate {
+            out.extend_from_slice(rec);
+        } else {
+            self.resampler.run(from, self.rate, rec, out);
+        }
+        Took::Samples
+    }
+
+    /// The sink now plays at `rate`, as a [`Took::Retune`] asked.
+    pub fn retuned(&mut self, rate: u32) {
+        self.rate = rate;
+    }
+
+    /// The stream is over: the frames held for interpolation, at the
+    /// sink's rate.
+    pub fn finish(&mut self, out: &mut Vec<u8>) {
+        self.resampler.flush(out);
+    }
+}
+
+/// Linear interpolation of interleaved 16-bit frames from one rate to
+/// another, across records. Position counts in `1/to` of an input frame:
+/// an input frame spans `to`, an output frame steps `from`.
+#[derive(Debug)]
+struct Resampler {
+    channels: usize,
+    /// The input frame an output frame interpolates from.
+    held: Option<Vec<i16>>,
+    /// The next output frame's place past `held`, in `[0, to)` once
+    /// a frame is held.
+    pos: u64,
+    /// The rates the position counts in.
+    from: u64,
+    to: u64,
+    /// Bytes of a frame a record left unfinished.
+    carry: Vec<u8>,
+}
+
+impl Resampler {
+    fn new(channels: usize) -> Resampler {
+        Resampler {
+            channels: channels.max(1),
+            held: None,
+            pos: 0,
+            from: 1,
+            to: 1,
+            carry: Vec::new(),
+        }
+    }
+
+    fn emit(frame: &[i16], out: &mut Vec<u8>) {
+        for s in frame {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+
+    /// `rec`'s frames at `from`, appended to `out` at `to`.
+    fn run(&mut self, from: u32, to: u32, rec: &[u8], out: &mut Vec<u8>) {
+        if self.held.is_some() && (u64::from(from), u64::from(to)) != (self.from, self.to) {
+            self.flush(out);
+        }
+        self.from = u64::from(from);
+        self.to = u64::from(to);
+        let frame_bytes = 2 * self.channels;
+        self.carry.extend_from_slice(rec);
+        let whole = self.carry.len() - self.carry.len() % frame_bytes;
+        for f in self.carry[..whole].chunks_exact(frame_bytes) {
+            let cur: Vec<i16> = f
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            if let Some(prev) = &self.held {
+                while self.pos < self.to {
+                    for (p, c) in prev.iter().zip(&cur) {
+                        let d = i64::from(*c) - i64::from(*p);
+                        let v = i64::from(*p) + d * self.pos as i64 / self.to as i64;
+                        out.extend_from_slice(&(v as i16).to_le_bytes());
+                    }
+                    self.pos += self.from;
+                }
+                self.pos -= self.to;
+            }
+            self.held = Some(cur);
+        }
+        self.carry.drain(..whole);
+    }
+
+    /// The held frame for the rest of its span, and nothing held after.
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if let Some(prev) = self.held.take() {
+            while self.pos < self.to {
+                Resampler::emit(&prev, out);
+                self.pos += self.from;
+            }
+        }
+        self.pos = 0;
+        self.carry.clear();
+    }
+}
+
 /// The 24-byte `stream_clock` QUERY answer: frames consumed, frames queued
 /// ahead of the device, the rate in Q16.16 and the stream's start in the
 /// runtime's microseconds.
@@ -305,9 +487,10 @@ pub fn clock_answer(consumed: u64, queued: u32, rate_hz: u32, t0_us: u64) -> [u8
 }
 
 /// The record that states the stream's format: a `SurfaceTraits` record
-/// carrying the channel count and rate. The surface's authority takes the
-/// audio fields from it; the rest it leaves 0.
-pub fn format_record(args: &Args) -> [u8; surface_traits::EVENT_SIZE] {
+/// carrying the channel count and rate, `epoch` counting from 1 as the
+/// sink retunes. The surface's authority takes the audio fields from it;
+/// the rest it leaves 0.
+pub fn format_record(args: &Args, epoch: u32) -> [u8; surface_traits::EVENT_SIZE] {
     surface_traits::encode(&surface_traits::Traits {
         orientation: 0,
         size_class_w: 0,
@@ -318,7 +501,7 @@ pub fn format_record(args: &Args) -> [u8; surface_traits::EVENT_SIZE] {
         gamepad_count: 0,
         audio_channels: args.channels.min(255) as u8,
         audio_rate_hz: args.sample_rate,
-        epoch: 1,
+        epoch,
         authority: surface_traits::AUTHORITY_HOST,
         display_count: 0,
         dpr_eighths: surface_traits::DPR_UNREPORTED,

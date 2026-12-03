@@ -1951,13 +1951,17 @@ pub fn validate_single_provider(
     // owner-scoped one are never visible to the same caller
     // (`provider::layer_visible`), so they do not collide.
     let mut seen: HashMap<(&str, &str, bool), &str> = HashMap::new();
+    // (contract, provider) a host provider serves by name beside the
+    // platform's (`host_provider::keyed_by`), which stays the default.
+    let mut by_name: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
     for name in module_names {
         let Some(m) = manifests.get(name) else {
             continue;
         };
-        let sel = volumes[name.as_str()].as_str();
-        // A host lane serving a contract registers as its default provider
-        // as surely as a module that declares it.
+        let volume = volumes[name.as_str()].as_str();
+        // A host lane serving a contract registers as its provider as surely
+        // as a module that declares it: the default, or, for a contract the
+        // platform serves as well, by the name the runtime binds it under.
         let lane_served = lane_served_contracts(config, name, manifests);
         for surface in m
             .provides
@@ -1968,6 +1972,14 @@ pub fn validate_single_provider(
             if NON_DISPATCH_SURFACES.contains(&surface) {
                 continue;
             }
+            let named = lane_served
+                .contains(&surface)
+                .then(|| fluxor_contracts::host_provider::keyed_by(surface_contract(surface)))
+                .flatten();
+            if named.is_some() {
+                by_name.insert((surface_contract(surface), name.as_str()));
+            }
+            let sel = named.unwrap_or(volume);
             if sel == PLATFORM_SELECTOR {
                 return Err(Error::Config(format!(
                     "`{name}` provides `{surface}` with `volume = \"{sel}\"`, a name reserved for \
@@ -1985,7 +1997,12 @@ pub fn validate_single_provider(
                 Some(earlier) => {
                     let by_lane = lane_served.contains(&surface)
                         || lane_served_contracts(config, earlier, manifests).contains(&surface);
-                    let detail = if by_lane {
+                    let detail = if let Some(n) = named {
+                        format!(
+                            "both serve `{surface}` through a host provider under the name `{n}`, \
+                             beside the platform's; a graph has one of each."
+                        )
+                    } else if by_lane {
                         format!(
                             "one serves `{surface}` through a host provider and both would be its \
                              default provider; a graph has one. On a process host the host provider serves \
@@ -2129,6 +2146,19 @@ pub fn validate_single_provider(
                         let Some(backends) = keyed.get(contract) else {
                             continue;
                         };
+                        // A provider served by name beside the platform's is
+                        // reached by that name; the default claim reaches the
+                        // platform's own, as the runtime binds them.
+                        let platform_serves = platform
+                            .as_ref()
+                            .is_none_or(|(_, served)| served.iter().any(|c| c == contract));
+                        if platform_serves
+                            && backends
+                                .iter()
+                                .all(|(b, _)| by_name.contains(&(contract, *b)))
+                        {
+                            continue;
+                        }
                         let list = backends
                             .iter()
                             .map(|(b, v)| format!("`{b}` (volume `{v}`)"))

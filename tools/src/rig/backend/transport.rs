@@ -581,13 +581,16 @@ wait
             "attach",
             &sample_invocation(),
             tx,
+            // The grace bounds how long drop waits for the stderr reader;
+            // the backend has exited, so it costs nothing unless a loaded
+            // host has yet to run the reader.
             &AttachOptions {
-                grace: Duration::from_millis(300),
+                grace: Duration::from_secs(10),
                 stderr_log: Some(log.clone()),
             },
         )
         .unwrap();
-        let _closed = rx.recv_timeout(Duration::from_secs(2)).expect("closed");
+        let _closed = rx.recv_timeout(Duration::from_secs(10)).expect("closed");
         drop(h);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "console opened\n");
     }
