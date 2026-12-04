@@ -271,29 +271,16 @@ mod profile_host {
         /// the envelope it actually has rather than inferring one from the
         /// HTTP number.
         ///
-        /// A seat costs ~13 KiB, and ~12 KiB of that is handshake scratch:
-        /// a session embeds a `HandshakeDriver` by value, whose `in_buf`
-        /// (8 KiB) and `out_buf` (4 KiB) stay resident for the session's
-        /// whole life though only its handshake reads them. A seat is
-        /// therefore priced by the handshake it runs once, not by the
-        /// traffic it carries after.
-        ///
-        /// The ceiling is generous anyway because the pool is elastic:
-        /// `SESSION_CHUNK` seats are inline and the rest arrive in
-        /// 8-session chunks from the kernel's elastic region as they are
-        /// needed, so an idle stack pays for eight. A grant the region
-        /// denies is a counted refusal and the accept is closed, not a
-        /// fault.
-        ///
-        /// It bounds ONE instance, and instances do not add up the way the
-        /// number invites. A chunk asks 8 × ~13 KiB ≈ 104 KiB and rounds up
-        /// to the 64 KiB grant quantum, so it takes 128 KiB: 512 seats are
-        /// 63 granted chunks ≈ 7.9 MiB, and the 16 MiB region holds 128
-        /// chunks — the same depth as the kernel's chunk table — for about
-        /// 1,024 seats shared across every elastic pool on the host.
-        /// Multiplying this ceiling by the instance count therefore
-        /// overstates what a host can hold; two saturated instances are
-        /// already the region.
+        /// This is the ceiling of the module's `sessions` parameter, not a
+        /// pool: an instance seats what its graph says (8 unless it says),
+        /// and the composer sizes the instance's heap for that count from
+        /// the manifest's `[capacities]`. A seat is about 65 KiB on this
+        /// profile — a session's receive buffer holds a whole protected
+        /// record (`RECV_BUF_SIZE`) and its retransmit window a whole
+        /// command (`RETX_BUF_SIZE`), beside the handshake driver's scratch
+        /// — so 512 seats are about 33 MiB of one instance's heap,
+        /// committed at construction. A graph asking for that pays for it
+        /// in the state-arena charge `fluxor build` prints.
         pub const MAX_SESSIONS: usize = 512;
     }
 
@@ -369,8 +356,9 @@ mod profile_wasm {
         /// does NOT bound on its own: an accept the tls module cannot seat is
         /// closed before http ever sees it. Published here so a consumer reads
         /// the envelope it actually has rather than inferring one from the
-        /// HTTP number. Sixty-four sessions is ~830 KiB of elastic pool on
-        /// aarch64; the module grows it in 8-session chunks.
+        /// HTTP number. The ceiling of the module's `sessions` parameter: an
+        /// instance seats what its graph says, in heap the composer sizes
+        /// for the count.
         pub const MAX_SESSIONS: usize = 64;
     }
 
@@ -483,11 +471,12 @@ mod profile_embedded {
     }
 
     pub mod tls {
-        /// Whole pool inline (no elastic region on MCU-class targets). One
-        /// session is what the rp2350's state arena holds beside the wifi
-        /// stack: a session is ~37 KiB on a 32-bit core and the tls
-        /// instance around it (one DTLS peer, one continuity shadow, its
-        /// identity and anchor, the RSA job) another ~88 KiB.
+        /// One session is what the rp2350's arena holds beside the wifi
+        /// stack: a session is about 34 KiB of module heap on a 32-bit core
+        /// (`SESSION_HEAP_BYTES`, with its ephemeral key), and the tls
+        /// instance's state around it another `MODULE_STATE_BYTES`. The
+        /// `sessions` parameter cannot exceed this. A session serves either
+        /// record layer, so a DTLS instance pays for no second pool.
         pub const MAX_SESSIONS: usize = 1;
     }
 

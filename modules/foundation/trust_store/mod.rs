@@ -61,7 +61,10 @@ pub use fluxor_sdk::crypto::sha384::*;
 // post-quantum certificate suites.
 pub use fluxor_sdk::crypto::ml_dsa::*;
 pub use fluxor_sdk::crypto::rsa::*;
-// Certificate parsing and signature checks, shared with tls.
+// Certificate parsing and signature checks, shared with tls; every
+// signature family it knows is verified here.
+const X509_RSA: bool = true;
+const X509_ML_DSA: bool = true;
 include!("../tls/x509.rs");
 // The `fs` read and PEM decoder, shared with tls.
 include!("../tls/cred_read.rs");

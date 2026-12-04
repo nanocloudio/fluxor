@@ -75,7 +75,10 @@ pub use fluxor_sdk::crypto::ed25519::*;
 include!("../tls/ed25519_job.rs");
 
 // Shared TLS / DTLS source — QUIC drives the same TLS 1.3 handshake
-// state machine via CRYPTO frames instead of records.
+// state machine via CRYPTO frames instead of records. Every signature
+// family x509.rs knows is verified here.
+const X509_RSA: bool = true;
+const X509_ML_DSA: bool = true;
 include!("../tls/x509.rs");
 // `cert_file` / `key_file` / `trust` named by path and read at runtime.
 include!("../tls/cred_file.rs");
@@ -913,6 +916,11 @@ pub unsafe extern "C" fn module_new(
         dev_log(sys, 1, msg.as_ptr(), msg.len());
         return abi::answer::FAILED;
     }
+    if !anchors_admissible(s) {
+        let msg = b"[quic] refusing to construct: a trust anchor is not a CA (cA, keyCertSign, no critical extension outside the profile, a well-formed lifetime)";
+        dev_log(sys, 1, msg.as_ptr(), msg.len());
+        return abi::answer::FAILED;
+    }
     if s.verify_hostname_refused {
         let msg = b"[quic] refusing to construct: `verify_hostname` exceeds 64 bytes; a truncated name authenticates a different host";
         dev_log(sys, 1, msg.as_ptr(), msg.len());
@@ -1257,12 +1265,13 @@ unsafe fn quic_creds_install(
             trust_len,
             MAX_CERT_LEN,
             MAX_ANCHORS.saturating_sub(op),
+            PROFILE_CA_DNS,
         ) {
             Some(n) => n_trust = n,
             None => {
                 return Err((
                     CRED_TRUST,
-                    b"does not hold trust anchors this module takes (certificates of at most 1024 bytes, at most 8 with the operator's)",
+                    b"does not hold trust anchors this module takes (CA certificates of at most 2048 bytes, at most 8 with the operator's)",
                 ))
             }
         }
@@ -1287,6 +1296,7 @@ unsafe fn quic_creds_install(
             base,
             MAX_CERT_LEN,
             MAX_ANCHORS - op,
+            PROFILE_CA_DNS,
             &mut written,
         );
         let mut k = 0;
@@ -1301,6 +1311,20 @@ unsafe fn quic_creds_install(
 }
 
 /// The configured anchors as the verifier's set, in configured order.
+/// Whether every configured anchor may serve as one
+/// ([`anchor_admissible`]): judged once, when the instance constructs.
+fn anchors_admissible(s: &QuicState) -> bool {
+    let mut i = 0;
+    while i < s.anchor_count as usize && i < MAX_ANCHORS {
+        let der = &s.anchors[i][..s.anchor_lens[i] as usize];
+        if anchor_admissible(der, PROFILE_CA_DNS) != CERT_OK {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn anchor_set(s: &QuicState) -> AnchorSet<'_> {
     let mut set = AnchorSet::empty();
     let mut i = 0;

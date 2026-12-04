@@ -505,7 +505,7 @@ unsafe fn identity_adopt_issuer(s: &mut TlsState, chain: &[u8]) -> bool {
         return false;
     };
     let base = s.label_id.static_anchors as usize;
-    if len > MAX_CERT_LEN || base >= MAX_ANCHORS {
+    if len > MAX_CERT_LEN || base >= s.anchors.len() {
         return false;
     }
     let issuer = &chain[at..at + len];
@@ -635,8 +635,8 @@ unsafe fn identity_admit(s: &mut TlsState) -> Option<&'static [u8]> {
     {
         return Some(b"[tls] refusing to construct: trust_issuer adopts an authority, and only a CA profile (ca_dns, ca_uri) verifies chains against one");
     }
-    if s.label_id.trust_issuer != 0 && s.anchor_count as usize >= MAX_ANCHORS {
-        return Some(b"[tls] refusing to construct: trust_issuer adopts an anchor after the configured ones, and they already fill MAX_ANCHORS");
+    if s.label_id.trust_issuer != 0 && s.anchor_count as usize >= s.anchors.len() {
+        return Some(b"[tls] refusing to construct: trust_issuer adopts an anchor after the configured ones, and they already fill the instance's `anchors`");
     }
     s.label_id.static_anchors = s.anchor_count;
     s.label_id.state = ID_OPENING;
@@ -685,7 +685,7 @@ unsafe fn creds_dests(s: &mut TlsState) -> [(*mut u8, usize); CRED_SLOTS] {
         [
             (s.cred_stage_cert.as_mut_ptr(), CRED_STAGE_CERT),
             (s.cred_stage_key.as_mut_ptr(), CRED_STAGE_KEY),
-            (s.cred_stage_trust.as_mut_ptr(), CRED_STAGE_TRUST),
+            (s.cred_stage_trust.as_mut_ptr(), s.cred_stage_trust.len()),
         ]
     } else {
         [
@@ -693,7 +693,7 @@ unsafe fn creds_dests(s: &mut TlsState) -> [(*mut u8, usize); CRED_SLOTS] {
             (s.key.as_mut_ptr(), MAX_KEY_LEN),
             (
                 (s.anchors.as_mut_ptr() as *mut u8).add(op * MAX_CERT_LEN),
-                (MAX_ANCHORS - op.min(MAX_ANCHORS)) * MAX_CERT_LEN,
+                s.anchors.len().saturating_sub(op) * MAX_CERT_LEN,
             ),
         ]
     }
@@ -703,14 +703,9 @@ unsafe fn creds_dests(s: &mut TlsState) -> [(*mut u8, usize); CRED_SLOTS] {
 /// replace (a certificate presented, a signature or a chain walk taking
 /// several steps)?
 fn creds_in_use(s: &TlsState) -> bool {
-    let tcp = s
-        .sessions
+    s.sessions
         .iter()
-        .any(|x| matches!(x.state, SessionState::Allocated | SessionState::Handshaking));
-    tcp || s
-        .peer_sessions
-        .iter()
-        .any(|p| p.phase == DtlsPhase::Handshaking)
+        .any(|x| matches!(x.state, SessionState::Allocated | SessionState::Handshaking))
 }
 
 /// The generation a deferred chain walk records for anchor slot `i`: the
@@ -728,7 +723,7 @@ fn anchor_generation(s: &TlsState, i: usize) -> u32 {
 /// One step of the credential files. True when it installed or refused a
 /// set.
 unsafe fn creds_step(s: &mut TlsState) -> bool {
-    if !s.creds.configured() {
+    if STREAM_CLIENT || !s.creds.configured() {
         return false;
     }
     let sys = &*s.syscalls;
@@ -799,13 +794,13 @@ unsafe fn creds_install(
     }
     let mut n_trust = 0;
     if trust_on {
-        let room = MAX_ANCHORS.saturating_sub(op + issuer_room);
-        match count_certificates(dest[CRED_TRUST].0, trust_len, MAX_CERT_LEN, room) {
+        let room = s.anchors.len().saturating_sub(op + issuer_room);
+        match count_certificates(dest[CRED_TRUST].0, trust_len, MAX_CERT_LEN, room, s.peer_auth) {
             Some(n) => n_trust = n,
             None => {
                 return Err((
                     CRED_TRUST,
-                    b"does not hold trust anchors this module takes (certificates of at most 2048 bytes, at most 8 with the operator's and an adopted issuer)",
+                    b"does not hold trust anchors this module takes (CA certificates of at most 2048 bytes under a CA profile, at most the instance's `anchors` with the operator's and an adopted issuer)",
                 ))
             }
         }
@@ -870,7 +865,8 @@ unsafe fn creds_install(
             trust_len,
             base,
             MAX_CERT_LEN,
-            MAX_ANCHORS - op,
+            s.anchors.len() - op,
+            s.peer_auth,
             &mut written,
         );
         let mut k = 0;

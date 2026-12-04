@@ -1790,12 +1790,16 @@ pub fn verify_cert_signature(
     // One function per signature family, never inlined: their working sets
     // differ by kilobytes (an ML-DSA workspace, an RSA job), and a frame
     // holding all of them charges every certificate for the largest.
+    // `X509_RSA` / `X509_ML_DSA` are the includer's: a family a build does
+    // not verify is a signature it cannot accept.
     match cert.suite {
         suite::ECDSA_P256_SHA256 => verify_ecdsa_p256(&cert, issuer_pubkey),
         suite::ECDSA_P384_SHA384 => verify_ecdsa_p384(&cert, issuer_pubkey),
-        suite::RSA_PKCS1_SHA256 | suite::RSA_PKCS1_SHA384 => verify_rsa(&cert, issuer_pubkey),
+        suite::RSA_PKCS1_SHA256 | suite::RSA_PKCS1_SHA384 if X509_RSA => {
+            verify_rsa(&cert, issuer_pubkey)
+        }
         suite::ED25519 => verify_ed25519(&cert, issuer_pubkey),
-        suite::ML_DSA_44 | suite::ML_DSA_65 | suite::ML_DSA_87 => {
+        suite::ML_DSA_44 | suite::ML_DSA_65 | suite::ML_DSA_87 if X509_ML_DSA => {
             verify_ml_dsa(&cert, issuer_pubkey)
         }
         _ => false,
@@ -1886,8 +1890,8 @@ fn verify_ml_dsa(cert: &X509Cert<'_>, issuer_pubkey: &[u8]) -> bool {
     // so a static is not available here at all. One workspace at
     // the widest dimensions rather than one per set, because a
     // chain may mix sets and a frame whose size does not depend on
-    // which certificate arrived is the one that can be checked
-    // against the module's stack. 13 KB, of the 64 KB it gets.
+    // which certificate arrived is the one the build can measure into
+    // the module's stack: 13 KB of it, in the builds that verify ML-DSA.
     let mut ws: VerifyWorkspace<L_MAX> = VerifyWorkspace::new();
     ml_dsa_verify(
         set,
@@ -2197,12 +2201,12 @@ impl LinkMode<'_> {
     ) -> u32 {
         let steppable = matches!(
             subject.suite,
-            suite::RSA_PKCS1_SHA256
-                | suite::RSA_PKCS1_SHA384
-                | suite::ECDSA_P256_SHA256
-                | suite::ECDSA_P384_SHA384
-                | suite::ED25519
-        );
+            suite::ECDSA_P256_SHA256 | suite::ECDSA_P384_SHA384 | suite::ED25519
+        ) || (X509_RSA
+            && matches!(
+                subject.suite,
+                suite::RSA_PKCS1_SHA256 | suite::RSA_PKCS1_SHA384
+            ));
         let defer = steppable
             && self.deferred.is_some()
             && (issuer_source != LINK_IN_ANCHOR || self.defer_anchor_link);
@@ -2291,7 +2295,7 @@ pub fn verify_deferred_link(link: &DeferredLink, message: &[u8], anchor: &[u8]) 
             (Ok(key), Ok(signature)) => ed25519_verify(key, tbs, signature),
             _ => false,
         },
-        suite::RSA_PKCS1_SHA256 | suite::RSA_PKCS1_SHA384 => {
+        suite::RSA_PKCS1_SHA256 | suite::RSA_PKCS1_SHA384 if X509_RSA => {
             let Some(key) = rsa_public_key_parse(key) else {
                 return false;
             };
@@ -2351,6 +2355,7 @@ pub fn verify_chain(cert_msg_body: &[u8], policy: &ChainPolicy<'_>) -> u32 {
 /// accepted under whichever key signed it. On acceptance the index of the
 /// deciding anchor is recorded in `deferred`, so a stepped verifier reads
 /// the anchor the walk chose.
+#[inline(never)]
 pub fn verify_chain_with(
     cert_msg_body: &[u8],
     policy: &ChainPolicy<'_>,
@@ -2408,13 +2413,16 @@ pub fn verify_chain_with(
 
 /// Whether `anchor_der` is a candidate for the chain in `cert_msg_body`:
 /// the match rule of the walk, asked before the walk. Under a CA profile
-/// the peer either sent the anchor itself — a certificate whose public key
-/// AND subject equal the anchor's — or the top-most certificate it sent
-/// names the anchor's subject as its issuer. Under `PROFILE_PINNED` every
-/// anchor is a candidate: the pin comparison IS the verdict, and a key
-/// that matches no pin is refused as `pin-mismatch`, not as an unknown
-/// authority. A chain or an anchor that does not parse is left to the
-/// walk, which refuses it for what it is.
+/// the peer either sent the anchor itself — a certificate whose DER is
+/// the anchor's — or the top-most certificate it sent names the anchor's
+/// subject as its issuer. A sent certificate that carries the anchor's
+/// key and subject under other bytes is not the anchor: it is a
+/// certificate the anchor must have issued, and the walk holds it to
+/// that. Under `PROFILE_PINNED` every anchor is a candidate: the pin
+/// comparison IS the verdict, and a key that matches no pin is refused
+/// as `pin-mismatch`, not as an unknown authority. A chain or an anchor
+/// that does not parse is left to the walk, which refuses it for what it
+/// is.
 fn anchor_matches(cert_msg_body: &[u8], anchor_der: &[u8], profile: u8) -> bool {
     if profile == PROFILE_PINNED {
         return true;
@@ -2429,20 +2437,39 @@ fn anchor_matches(cert_msg_body: &[u8], anchor_der: &[u8], profile: u8) -> bool 
     };
     let mut i = 0;
     while i < n {
-        let Some(cert) = parse_certificate(chain[i]) else {
-            return true;
-        };
-        if pubkey_eq(cert.public_key, anchor.public_key)
-            && der_bytes_eq(cert.subject_raw, anchor.subject_raw)
-        {
+        if der_bytes_eq(chain[i], anchor_der) {
             return true;
         }
         if i + 1 == n {
-            return der_bytes_eq(cert.issuer_raw, anchor.subject_raw);
+            let Some(top) = parse_certificate(chain[i]) else {
+                return true;
+            };
+            return der_bytes_eq(top.issuer_raw, anchor.subject_raw);
         }
         i += 1;
     }
     false
+}
+
+/// Whether `der` may serve as a trust anchor under `profile`, judged once,
+/// when the anchor is installed: it parses, and under a CA profile it is
+/// a CA — `cA` set, `keyCertSign` present, no critical extension outside
+/// the profile — whose lifetime is well formed. Its lifetime against the
+/// clock is the walk's to judge, under the clock policy, at every
+/// handshake: an anchor expires while the instance runs. Under
+/// `PROFILE_PINNED` an anchor is a pin and need only parse. The reason
+/// code names what disqualifies it.
+pub fn anchor_admissible(der: &[u8], profile: u8) -> u32 {
+    let Some(cert) = parse_certificate(der) else {
+        return CERT_ERR_ANCHOR_MALFORMED;
+    };
+    if profile == PROFILE_PINNED || profile == PROFILE_INSECURE_NO_VERIFY {
+        return CERT_OK;
+    }
+    if cert.not_before > cert.not_after {
+        return CERT_ERR_ANCHOR_MALFORMED;
+    }
+    check_ca_shape(&cert, der, 0)
 }
 
 /// How many anchors in `set` carry the subject name of the one at `i`,
@@ -2555,65 +2582,93 @@ fn verify_chain_against(
     }
 
     // --- path -----------------------------------------------------------
-    let mut cur = leaf;
-    let mut cur_der = leaf_der;
-    let mut anchored = pubkey_eq(cur.public_key, anchor.public_key)
-        && der_bytes_eq(cur.subject_raw, anchor.subject_raw);
-    let mut depth = 0usize; // certificates between the issuer and the leaf
-    let mut i = 1;
-    while i < n && !anchored {
-        let issuer_der = chain[i];
-        let issuer = match parse_certificate(issuer_der) {
+    // The walk runs from the anchor down. The peer may have sent the
+    // anchor itself — a certificate whose DER is the anchor's — in which
+    // case the certificates at and above it are the anchor's and are not
+    // read; otherwise the top-most certificate sent must have been issued
+    // by it. Either way the configured anchor is judged first, from its
+    // own bytes, then each certificate beneath it in turn: no signature is
+    // verified before the link into a trusted key has been, so an
+    // unauthenticated peer buys at most one signature check with a chain
+    // the anchor did not sign, and a sent copy of the anchor never speaks
+    // for the anchor's own constraints.
+    let mut top = n;
+    let mut i = 0;
+    while i < n {
+        if der_bytes_eq(chain[i], anchor_der) {
+            top = i;
+            break;
+        }
+        i += 1;
+    }
+    if top > 0 {
+        let below = match parse_certificate(chain[top - 1]) {
             Some(c) => c,
             None => return CERT_ERR_MALFORMED,
         };
-        let rc = check_suites(&issuer, policy);
+        if !der_bytes_eq(below.issuer_raw, anchor.subject_raw) {
+            return if top == n {
+                CERT_ERR_NO_ANCHOR
+            } else {
+                CERT_ERR_ISSUER_MISMATCH
+            };
+        }
+        // Certificates between the anchor and the leaf.
+        let intermediates = top - 1;
+        let rc = check_ca_shape(&anchor, anchor_der, intermediates);
         if rc != CERT_OK {
             return rc;
-        }
-        if !key_is_valid(issuer.key_suite, issuer.public_key) {
-            return CERT_ERR_BAD_KEY;
-        }
-        // The issuer's KEY is what verifies `cur`'s signature, so the
-        // strength of `cur` is capped by it. Compared against the key
-        // being vouched for, not against `cur`'s own signature suite —
-        // those are the same value here, but they will not be once a
-        // chain can mix suites, and the key is the one that matters.
-        if suite::is_downgrade(issuer.key_suite, cur.key_suite) {
-            return CERT_ERR_DOWNGRADE;
-        }
-        let rc = check_issuer(&issuer, issuer_der, &cur, cur_der, policy, depth, &mut mode);
-        if rc != CERT_OK {
-            return rc;
-        }
-        anchored = pubkey_eq(issuer.public_key, anchor.public_key)
-            && der_bytes_eq(issuer.subject_raw, anchor.subject_raw);
-        cur = issuer;
-        cur_der = issuer_der;
-        depth += 1;
-        i += 1;
-    }
-
-    if !anchored {
-        // The peer did not send the anchor; the top-most certificate it did
-        // send must have been issued by it.
-        if !der_bytes_eq(cur.issuer_raw, anchor.subject_raw) {
-            return CERT_ERR_NO_ANCHOR;
-        }
-        let rc = check_ca_shape(&anchor, anchor_der, depth);
-        if rc != CERT_OK {
-            return rc;
-        }
-        if suite::is_downgrade(anchor.key_suite, cur.key_suite) {
-            return CERT_ERR_DOWNGRADE;
         }
         let rc = check_validity(&anchor, policy);
         if rc != CERT_OK {
             return rc;
         }
-        let rc = mode.signature(&cur, cur_der, &anchor, LINK_IN_ANCHOR);
-        if rc != CERT_OK {
-            return rc;
+        let mut issuer = anchor;
+        let mut issuer_source = LINK_IN_ANCHOR;
+        let mut i = top;
+        while i > 0 {
+            i -= 1;
+            let cur_der = chain[i];
+            let cur = match parse_certificate(cur_der) {
+                Some(c) => c,
+                None => return CERT_ERR_MALFORMED,
+            };
+            if i > 0 {
+                let rc = check_suites(&cur, policy);
+                if rc != CERT_OK {
+                    return rc;
+                }
+                if !key_is_valid(cur.key_suite, cur.public_key) {
+                    return CERT_ERR_BAD_KEY;
+                }
+                if !der_bytes_eq(cur.issuer_raw, issuer.subject_raw) {
+                    return CERT_ERR_ISSUER_MISMATCH;
+                }
+                // `cur` issues the `i` certificates beneath it: `i - 1`
+                // intermediates lie between it and the leaf.
+                let rc = check_ca_shape(&cur, cur_der, i - 1);
+                if rc != CERT_OK {
+                    return rc;
+                }
+                let rc = check_validity(&cur, policy);
+                if rc != CERT_OK {
+                    return rc;
+                }
+            }
+            // The issuer's KEY is what verifies `cur`'s signature, so the
+            // strength of `cur` is capped by it. Compared against the key
+            // being vouched for, not against `cur`'s own signature suite —
+            // those are the same value here, but they will not be once a
+            // chain can mix suites, and the key is the one that matters.
+            if suite::is_downgrade(issuer.key_suite, cur.key_suite) {
+                return CERT_ERR_DOWNGRADE;
+            }
+            let rc = mode.signature(&cur, cur_der, &issuer, issuer_source);
+            if rc != CERT_OK {
+                return rc;
+            }
+            issuer = cur;
+            issuer_source = LINK_IN_MESSAGE;
         }
     }
 
@@ -2675,30 +2730,6 @@ fn verify_chain_against(
     }
 
     CERT_OK
-}
-
-/// Check `issuer` may issue `subject`, and that it did.
-fn check_issuer(
-    issuer: &X509Cert<'_>,
-    issuer_der: &[u8],
-    subject: &X509Cert<'_>,
-    subject_der: &[u8],
-    policy: &ChainPolicy<'_>,
-    depth: usize,
-    mode: &mut LinkMode<'_>,
-) -> u32 {
-    if !der_bytes_eq(subject.issuer_raw, issuer.subject_raw) {
-        return CERT_ERR_ISSUER_MISMATCH;
-    }
-    let rc = check_ca_shape(issuer, issuer_der, depth);
-    if rc != CERT_OK {
-        return rc;
-    }
-    let rc = check_validity(issuer, policy);
-    if rc != CERT_OK {
-        return rc;
-    }
-    mode.signature(subject, subject_der, issuer, LINK_IN_MESSAGE)
 }
 
 /// This walk applies no name constraints, so a certificate that marks them

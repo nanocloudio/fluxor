@@ -11,6 +11,7 @@
 /// derivation, and transition to RecvClientFinished (server) or
 /// ClientDeriveAppKeys (client). Server-side mTLS callers may
 /// override the next state to RecvClientCert after this returns.
+#[inline(never)]
 unsafe fn pump_send_finished_core(driver: &mut HandshakeDriver) -> bool {
     let hl = driver.suite.hash_len();
     let transcript_hash = match &driver.transcript {
@@ -41,9 +42,7 @@ unsafe fn pump_send_finished_core(driver: &mut HandshakeDriver) -> bool {
     if let Some(ref t) = driver.transcript {
         driver.server_finished_hash = t.current_hash();
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     if driver.is_server {
@@ -60,6 +59,7 @@ unsafe fn pump_send_finished_core(driver: &mut HandshakeDriver) -> bool {
 /// `(write_keys, read_keys)` pair so per-transport callers can
 /// install them onto their own session shape; returns None if the
 /// key_schedule is missing.
+#[inline(never)]
 unsafe fn pump_derive_app_keys_core(
     driver: &mut HandshakeDriver,
 ) -> Option<(TrafficKeys, TrafficKeys)> {
@@ -67,17 +67,18 @@ unsafe fn pump_derive_app_keys_core(
     let transcript_hash = driver.server_finished_hash;
     let suite = driver.suite;
     let is_server = driver.is_server;
+    let dtls = driver.dtls;
     let pair = if let Some(ref mut ks) = driver.key_schedule {
         ks.derive_app_secrets(&transcript_hash[..hl]);
         if is_server {
             (
-                TrafficKeys::from_secret(suite, &ks.server_app_secret[..hl]),
-                TrafficKeys::from_secret(suite, &ks.client_app_secret[..hl]),
+                TrafficKeys::from_secret_for(suite, dtls, &ks.server_app_secret[..hl]),
+                TrafficKeys::from_secret_for(suite, dtls, &ks.client_app_secret[..hl]),
             )
         } else {
             (
-                TrafficKeys::from_secret(suite, &ks.client_app_secret[..hl]),
-                TrafficKeys::from_secret(suite, &ks.server_app_secret[..hl]),
+                TrafficKeys::from_secret_for(suite, dtls, &ks.client_app_secret[..hl]),
+                TrafficKeys::from_secret_for(suite, dtls, &ks.server_app_secret[..hl]),
             )
         }
     } else {
@@ -95,6 +96,7 @@ unsafe fn pump_derive_app_keys_core(
 /// SendEncryptedExtensions (server) or RecvEncryptedExtensions
 /// (client). `bits_per_step` controls the ladder's per-step yield
 /// granularity (0 = run to completion in one call).
+#[inline(never)]
 unsafe fn pump_derive_handshake_keys_core(
     driver: &mut HandshakeDriver,
     bits_per_step: u8,
@@ -171,17 +173,18 @@ unsafe fn pump_derive_handshake_keys_core(
     let hl = driver.suite.hash_len();
     let suite = driver.suite;
     let is_server = driver.is_server;
-    let mut ks = KeySchedule::new(suite);
+    let dtls = driver.dtls;
+    let mut ks = KeySchedule::for_protocol(suite, dtls);
     ks.derive_handshake_secrets(&shared, &transcript_hash[..hl]);
     let pair = if is_server {
         (
-            TrafficKeys::from_secret(suite, &ks.server_hs_secret[..hl]),
-            TrafficKeys::from_secret(suite, &ks.client_hs_secret[..hl]),
+            TrafficKeys::from_secret_for(suite, dtls, &ks.server_hs_secret[..hl]),
+            TrafficKeys::from_secret_for(suite, dtls, &ks.client_hs_secret[..hl]),
         )
     } else {
         (
-            TrafficKeys::from_secret(suite, &ks.client_hs_secret[..hl]),
-            TrafficKeys::from_secret(suite, &ks.server_hs_secret[..hl]),
+            TrafficKeys::from_secret_for(suite, dtls, &ks.client_hs_secret[..hl]),
+            TrafficKeys::from_secret_for(suite, dtls, &ks.server_hs_secret[..hl]),
         )
     };
     driver.key_schedule = Some(ks);
@@ -196,11 +199,15 @@ unsafe fn pump_derive_handshake_keys_core(
 /// Client side: read ServerHello, validate version + cipher suite,
 /// stash the peer key share, and transition to
 /// ClientDeriveHandshakeKeys.
+#[inline(never)]
 unsafe fn pump_recv_server_hello_core(driver: &mut HandshakeDriver) -> bool {
-    let (msg, total, msg_type) = match driver.read_handshake_message() {
+    let (total, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let msg: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), total);
     if msg_type != HT_SERVER_HELLO {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -213,17 +220,12 @@ unsafe fn pump_recv_server_hello_core(driver: &mut HandshakeDriver) -> bool {
             return true;
         }
     };
-    if sh.supported_version != Some(0x0304) {
+    if sh.supported_version != Some(selected_version(driver.dtls)) {
         driver.hs_state = HandshakeState::Error;
         return true;
     }
     // RFC 8446 §4.1.3: `legacy_session_id_echo` is the session id sent.
     if sh.session_id != &driver.peer_session_id[..driver.peer_session_id_len as usize] {
-        driver.hs_state = HandshakeState::Error;
-        return true;
-    }
-    // We always offer P-256, so a HelloRetryRequest is fatal.
-    if sh.random.len() == 32 && sh.random == HRR_RANDOM {
         driver.hs_state = HandshakeState::Error;
         return true;
     }
@@ -238,6 +240,44 @@ unsafe fn pump_recv_server_hello_core(driver: &mut HandshakeDriver) -> bool {
             return true;
         }
     };
+    if sh.random.len() == 32 && sh.random == HRR_RANDOM {
+        // A HelloRetryRequest. Every share this client can offer is in
+        // its first hello, so over a stream there is nothing a retry
+        // could change. Over datagrams the server's first answer is a
+        // cookie (RFC 9147 §5.1): one retry, repeating the hello with
+        // the cookie, after the transcript is restarted as
+        // message_hash(CH1) || HRR (RFC 8446 §4.4.1).
+        let cookie = match sh.cookie {
+            Some(c) if driver.dtls && !driver.hrr_sent && c.len() <= DTLS_COOKIE_MAX => c,
+            _ => {
+                driver.hs_state = HandshakeState::Error;
+                return true;
+            }
+        };
+        if let Some((group, _)) = sh.key_share {
+            if group != GROUP_SECP256R1 && group != GROUP_X25519 {
+                driver.hs_state = HandshakeState::Error;
+                return true;
+            }
+        }
+        driver.cookie[..cookie.len()].copy_from_slice(cookie);
+        driver.cookie_len = cookie.len() as u8;
+        if let Some(ref mut t) = driver.transcript {
+            t.set_alg(driver.suite.hash_alg());
+            let ch1_hash = t.current_hash();
+            let hl = driver.suite.hash_len();
+            *t = Transcript::new(driver.suite.hash_alg());
+            let mut synthetic = [0u8; 4 + 48];
+            synthetic[0] = 254;
+            synthetic[3] = hl as u8;
+            synthetic[4..4 + hl].copy_from_slice(&ch1_hash[..hl]);
+            t.update(&synthetic[..4 + hl]);
+            t.update(hs_data);
+        }
+        driver.hrr_sent = true;
+        driver.hs_state = HandshakeState::SendClientHello;
+        return true;
+    }
     if let Some(ref mut t) = driver.transcript {
         t.set_alg(driver.suite.hash_alg());
     }
@@ -281,11 +321,15 @@ unsafe fn pump_recv_server_hello_core(driver: &mut HandshakeDriver) -> bool {
 /// Client side: read server Finished, verify the MAC, save the
 /// transcript hash for app-key derivation, and transition to
 /// SendClientFinished.
+#[inline(never)]
 unsafe fn pump_recv_server_finished_core(driver: &mut HandshakeDriver) -> bool {
-    let (data, len, msg_type) = match driver.read_handshake_message() {
+    let (len, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), len);
     if msg_type != HT_FINISHED {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -348,6 +392,7 @@ unsafe fn pump_recv_server_finished_core(driver: &mut HandshakeDriver) -> bool {
 
 /// Client side: build + queue our Finished and transition to
 /// ClientDeriveAppKeys.
+#[inline(never)]
 unsafe fn pump_send_client_finished_core(driver: &mut HandshakeDriver) -> bool {
     let hl = driver.suite.hash_len();
     let transcript_hash = match &driver.transcript {
@@ -370,9 +415,7 @@ unsafe fn pump_send_client_finished_core(driver: &mut HandshakeDriver) -> bool {
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::ClientDeriveAppKeys;
@@ -383,11 +426,15 @@ unsafe fn pump_send_client_finished_core(driver: &mut HandshakeDriver) -> bool {
 /// transition to DeriveAppKeys. Returns false when the message
 /// hasn't fully arrived yet; sets `driver.hs_state = Error` on bad
 /// message type or MAC mismatch.
+#[inline(never)]
 unsafe fn pump_recv_client_finished_core(driver: &mut HandshakeDriver) -> bool {
-    let (data, len, msg_type) = match driver.read_handshake_message() {
+    let (len, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), len);
     if msg_type != HT_FINISHED {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -436,6 +483,7 @@ unsafe fn pump_recv_client_finished_core(driver: &mut HandshakeDriver) -> bool {
 
 /// Build + queue Certificate, update transcript, and transition to
 /// SendCertificateVerify.
+#[inline(never)]
 unsafe fn pump_send_certificate_core(driver: &mut HandshakeDriver, cert: &[u8]) -> bool {
     let msg_len = build_certificate(cert, &mut driver.scratch);
     if msg_len == 0 {
@@ -447,9 +495,7 @@ unsafe fn pump_send_certificate_core(driver: &mut HandshakeDriver, cert: &[u8]) 
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::SendCertificateVerify;
@@ -458,6 +504,7 @@ unsafe fn pump_send_certificate_core(driver: &mut HandshakeDriver, cert: &[u8]) 
 
 /// Build + queue ServerHello, update transcript, and transition to
 /// DeriveHandshakeKeys.
+#[inline(never)]
 unsafe fn pump_send_server_hello_core(driver: &mut HandshakeDriver) -> bool {
     // The share is copied out first: it is echoed in the group the
     // server selected, and the builder needs `scratch` mutably.
@@ -477,9 +524,16 @@ unsafe fn pump_send_server_hello_core(driver: &mut HandshakeDriver) -> bool {
         );
         P256_SHARE_LEN
     };
+    // A DTLS server never echoes the legacy session id (RFC 9147 §5).
+    let sid_len = if driver.dtls {
+        0
+    } else {
+        driver.peer_session_id_len as usize
+    };
     let msg_len = build_server_hello(
         &driver.server_random,
-        &driver.peer_session_id[..driver.peer_session_id_len as usize],
+        &driver.peer_session_id[..sid_len],
+        driver.dtls,
         driver.suite,
         driver.group,
         &share[..share_len],
@@ -488,9 +542,7 @@ unsafe fn pump_send_server_hello_core(driver: &mut HandshakeDriver) -> bool {
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::DeriveHandshakeKeys;
@@ -500,10 +552,14 @@ unsafe fn pump_send_server_hello_core(driver: &mut HandshakeDriver) -> bool {
 /// Build + queue a HelloRetryRequest, replace the transcript with a
 /// synthetic `message_hash(CH1)` per RFC 8446 §4.4.1, and transition
 /// to RecvSecondClientHello.
+#[inline(never)]
 unsafe fn pump_send_hello_retry_core(driver: &mut HandshakeDriver) -> bool {
     let msg_len = build_hello_retry_request(
         &driver.peer_session_id[..driver.peer_session_id_len as usize],
         driver.suite,
+        false,
+        &[],
+        true,
         &mut driver.scratch,
     );
     if let Some(ref mut t) = driver.transcript {
@@ -517,9 +573,7 @@ unsafe fn pump_send_hello_retry_core(driver: &mut HandshakeDriver) -> bool {
         t.update(&synthetic[..4 + hl]);
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hrr_sent = true;

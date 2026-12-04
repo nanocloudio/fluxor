@@ -296,6 +296,45 @@ rules: its cap is `base` plus what each adds (a `store` holds counted tables
 and the graph's `store_subs` demand), and `base` is then stated once, on
 `heap_per_param`.
 
+### Wired-port cap: `[capacities] heap_when_wired`
+
+A module whose surface is a pair of ports — a continuity surface, a
+mirror, a control plane — holds state for it only when a graph wires those
+ports; an instance without the surface never allocates it. The type names
+each such port and what its surface costs, flat and per unit of the
+module's own integer params:
+
+```toml
+[capacities]
+heap_per_param = { base = 64, params = [{ tag = 30, default = 1, bytes_each = 37_000 }] }
+heap_when_wired = [
+    { port = "cont_in", bytes = { default = 30_000, aarch64 = 280_000 },
+      params = [{ tag = 30, default = 1, bytes_each = { default = 8_324, aarch64 = 8_236 } }] },
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `port` | one of the module's declared ports; one rule per port |
+| `bytes` | the surface's fixed state, per ABI like any capacity |
+| `params[]` | `heap_per_param` terms: the surface's per-entry state, counted by the module's own integer params, each restating its schema default |
+
+Packing an instance, the composer reads the graph's `wiring` and, for each
+rule whose port it wires at either end, adds the rule's bytes to the
+instance's cap: `bytes` + Σ `bytes_each` × count. The caps of such a type
+are written by the heap plan after the whole graph is read
+(`heap_per_demand`'s pass), so a wired port anywhere in the wiring list
+counts. The module learns the same fact at instantiation — the port's
+channel is bound or it is not — and takes the surface's block from its heap
+only then; a wired instance that cannot take it refuses to construct,
+saying which. A variant that omits the port (`omit_ports`) drops the rule
+with it, so the variant's manifest states only what it can allocate. The
+bytes are added to the type's heap figure, which a `heap_per_param` (or
+`heap_from_params`) rule states; a manifest with the wired rule and no such
+figure is refused, as is one naming a port the module does not declare. A
+rule's terms are held to the param schema at `pack` as `heap_per_param`'s
+are. Instances of the type are committed whole (tag `0xEE`).
+
 ### Declared demand per instance: `[capacities] demand_from_params`
 
 What a module will ask of a kernel pool at run time is declared demand

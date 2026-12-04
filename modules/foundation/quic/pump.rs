@@ -141,14 +141,18 @@ fn alpn_offered_contains(offered_cfg: &[u8], proto: &[u8]) -> bool {
         .any(|t| !t.is_empty() && t == proto)
 }
 
+#[inline(never)]
 unsafe fn pump_recv_client_hello(s: &mut QuicState, idx: usize) -> bool {
     let sys = &*s.syscalls;
     let driver = &mut s.conns[idx].driver;
 
-    let (msg, total, msg_type) = match driver.read_handshake_message() {
+    let (total, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let msg: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), total);
     if msg_type != HT_CLIENT_HELLO {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -470,12 +474,16 @@ unsafe fn pump_recv_client_hello(s: &mut QuicState, idx: usize) -> bool {
     true
 }
 
+#[inline(never)]
 unsafe fn pump_send_hello_retry(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
     let sid_len = driver.peer_session_id_len as usize;
     let msg_len = build_hello_retry_request(
         &driver.peer_session_id[..sid_len],
         driver.suite,
+        false,
+        &[],
+        true,
         &mut driver.scratch,
     );
     if let Some(ref mut t) = driver.transcript {
@@ -489,9 +497,7 @@ unsafe fn pump_send_hello_retry(s: &mut QuicState, idx: usize) -> bool {
         t.update(&synthetic[..4 + hl]);
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hrr_sent = true;
@@ -499,6 +505,7 @@ unsafe fn pump_send_hello_retry(s: &mut QuicState, idx: usize) -> bool {
     true
 }
 
+#[inline(never)]
 unsafe fn pump_send_server_hello(s: &mut QuicState, idx: usize) -> bool {
     let psk_selected = s.conns[idx].psk_selected;
     let driver = &mut s.conns[idx].driver;
@@ -524,6 +531,7 @@ unsafe fn pump_send_server_hello(s: &mut QuicState, idx: usize) -> bool {
             build_server_hello(
                 &driver.server_random,
                 &driver.peer_session_id[..driver.peer_session_id_len as usize],
+                false,
                 driver.suite,
                 GROUP_SECP256R1,
                 &share,
@@ -534,9 +542,7 @@ unsafe fn pump_send_server_hello(s: &mut QuicState, idx: usize) -> bool {
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::DeriveHandshakeKeys;
@@ -618,6 +624,7 @@ unsafe fn pump_derive_handshake_keys(s: &mut QuicState, idx: usize) -> bool {
     true
 }
 
+#[inline(never)]
 unsafe fn pump_send_encrypted_extensions(s: &mut QuicState, idx: usize) -> bool {
     let mut tp = [0u8; TP_BUF_LEN];
     let scid_len = s.conns[idx].our_cid_len as usize;
@@ -686,9 +693,7 @@ unsafe fn pump_send_encrypted_extensions(s: &mut QuicState, idx: usize) -> bool 
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     // RFC 8446 §4.4.2: PSK resumption skips Certificate +
@@ -701,6 +706,7 @@ unsafe fn pump_send_encrypted_extensions(s: &mut QuicState, idx: usize) -> bool 
     true
 }
 
+#[inline(never)]
 unsafe fn pump_send_certificate(s: &mut QuicState, idx: usize) -> bool {
     let cert_len = if s.cert_len <= MAX_CERT_LEN {
         s.cert_len
@@ -713,9 +719,7 @@ unsafe fn pump_send_certificate(s: &mut QuicState, idx: usize) -> bool {
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::SendCertificateVerify;
@@ -738,6 +742,7 @@ fn ladder_bits_per_step(s: &QuicState) -> u8 {
 
 /// The P-384 identity's CertificateVerify: `ecdsa_secp384r1_sha384` over
 /// the verify content, on the driver's stepped ladder.
+#[inline(never)]
 unsafe fn pump_send_certificate_verify_p384(
     s: &mut QuicState,
     idx: usize,
@@ -790,9 +795,7 @@ unsafe fn pump_send_certificate_verify_p384(
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::SendFinished;
@@ -813,6 +816,7 @@ unsafe fn pump_send_certificate_verify_p384(
 /// guard terminates the module for it, and the transport vanishes
 /// mid-handshake with no error the peer can see. `tls` drives its
 /// signature this way for the same reason.
+#[inline(never)]
 unsafe fn pump_send_certificate_verify(s: &mut QuicState, idx: usize) -> bool {
     let sys = &*s.syscalls;
     let bits_per_step = ladder_bits_per_step(s);
@@ -898,15 +902,14 @@ unsafe fn pump_send_certificate_verify(s: &mut QuicState, idx: usize) -> bool {
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::SendFinished;
     true
 }
 
+#[inline(never)]
 unsafe fn pump_send_finished(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
     let hl = driver.suite.hash_len();
@@ -933,21 +936,23 @@ unsafe fn pump_send_finished(s: &mut QuicState, idx: usize) -> bool {
     if let Some(ref t) = driver.transcript {
         driver.server_finished_hash = t.current_hash();
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::RecvClientFinished;
     true
 }
 
+#[inline(never)]
 unsafe fn pump_recv_client_finished(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
-    let (data, len, msg_type) = match driver.read_handshake_message() {
+    let (len, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), len);
     if msg_type != HT_FINISHED {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -1104,6 +1109,7 @@ unsafe fn emit_new_session_ticket(s: &mut QuicState, idx: usize) {
 
 // --------------------------- Client flow ---------------------------
 
+#[inline(never)]
 unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
     let sys = &*s.syscalls;
     // Snapshot the configured ALPN list into a local before borrowing the
@@ -1169,12 +1175,16 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
         let hello = ClientHelloOffer {
             random: &random,
             session_id: &session_id,
+            dtls: false,
+            cookie: &[],
             p256_share: &driver.ecdh_public,
             x25519_share: None,
             suites: QUIC_PACKET_SUITES,
             quic_tp: &tp[..tp_len],
             alpn,
             sni,
+            record_size_limit: 0,
+            max_fragment_length: 0,
         };
         let psk = PskOffer {
             identity: &psk_id_buf[..psk_id_len],
@@ -1215,9 +1225,7 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
         // Persist key_schedule on driver for later derivations.
         driver.transcript = Some(full_t);
         driver.key_schedule = Some(ks);
-        let mut local = [0u8; SCRATCH_SIZE];
-        core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-        if !driver.write_handshake_message(&local[..msg_len]) {
+        if !driver.write_scratch_message(msg_len) {
             return false;
         }
         driver.hs_state = HandshakeState::RecvServerHello;
@@ -1234,33 +1242,39 @@ unsafe fn pump_send_client_hello(s: &mut QuicState, idx: usize) -> bool {
     let hello = ClientHelloOffer {
         random: &random,
         session_id: &session_id,
+        dtls: false,
+        cookie: &[],
         p256_share: &driver.ecdh_public,
         x25519_share: None,
         suites: QUIC_PACKET_SUITES,
         quic_tp: &tp[..tp_len],
         alpn,
         sni,
+        record_size_limit: 0,
+        max_fragment_length: 0,
     };
     let msg_len = build_client_hello(&hello, &mut driver.scratch);
     driver.transcript = Some(Transcript::new(HashAlg::Sha256));
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::RecvServerHello;
     true
 }
 
+#[inline(never)]
 unsafe fn pump_recv_server_hello(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
-    let (msg, total, msg_type) = match driver.read_handshake_message() {
+    let (total, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let msg: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), total);
     if msg_type != HT_SERVER_HELLO {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -1328,6 +1342,7 @@ unsafe fn pump_recv_server_hello(s: &mut QuicState, idx: usize) -> bool {
     true
 }
 
+#[inline(never)]
 unsafe fn pump_recv_encrypted_extensions(s: &mut QuicState, idx: usize) -> bool {
     // Snapshot the ALPN list we offered in our ClientHello so the
     // server's selection can be validated against it (RFC 7301 §3.1)
@@ -1337,10 +1352,13 @@ unsafe fn pump_recv_encrypted_extensions(s: &mut QuicState, idx: usize) -> bool 
     let offered_cfg_len = s.alpn_cfg_len.min(MAX_ALPN_CFG);
     offered_cfg[..offered_cfg_len].copy_from_slice(&s.alpn_cfg[..offered_cfg_len]);
     let conn = &mut s.conns[idx];
-    let (data, len, msg_type) = match conn.driver.read_handshake_message() {
+    let (len, msg_type) = match conn.driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(conn.driver.scratch.as_ptr(), len);
     if msg_type != HT_ENCRYPTED_EXTENSIONS {
         conn.driver.hs_state = HandshakeState::Error;
         return true;
@@ -1493,6 +1511,7 @@ fn learn_peer_address(conn: &mut QuicConnection) {
     }
 }
 
+#[inline(never)]
 unsafe fn pump_recv_certificate(s: &mut QuicState, idx: usize) -> bool {
     let trust_epoch = s.trust_epoch;
     // Capture the verify-peer config before borrowing the connection
@@ -1523,10 +1542,13 @@ unsafe fn pump_recv_certificate(s: &mut QuicState, idx: usize) -> bool {
     let sys_ptr = s.syscalls;
 
     let conn = &mut s.conns[idx];
-    let (data, len, msg_type) = match conn.driver.read_handshake_message() {
+    let (len, msg_type) = match conn.driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(conn.driver.scratch.as_ptr(), len);
     if msg_type != HT_CERTIFICATE {
         conn.driver.hs_state = HandshakeState::Error;
         return true;
@@ -1609,7 +1631,6 @@ unsafe fn pump_recv_certificate(s: &mut QuicState, idx: usize) -> bool {
     // A chain whose RSA links were deferred is verified by the instance
     // job before the CertificateVerify is read; the message is held for it.
     if conn.driver.deferred_links.pending() {
-        conn.driver.scratch[..len].copy_from_slice(&data[..len]);
         conn.driver.held_len = len as u16;
         conn.driver.rsa_job_active = 0;
         conn.driver.after_verify = HandshakeState::RecvCertificateVerify;
@@ -1675,16 +1696,21 @@ unsafe fn pump_rsa_verify(s: &mut QuicState, idx: usize) -> bool {
     }
 }
 
+#[inline(never)]
 unsafe fn pump_recv_certificate_verify(s: &mut QuicState, idx: usize) -> bool {
     pump_recv_certificate_verify_core(&mut s.conns[idx].driver)
 }
 
+#[inline(never)]
 unsafe fn pump_recv_server_finished(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
-    let (data, len, msg_type) = match driver.read_handshake_message() {
+    let (len, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), len);
     if msg_type != HT_FINISHED {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -5486,6 +5512,7 @@ pub(crate) unsafe fn quic_pto_check(s: &mut QuicState, idx: usize) {
         s.conns[idx].path_challenge_tx_pending = true;
     }
 }
+#[inline(never)]
 unsafe fn pump_send_client_finished(s: &mut QuicState, idx: usize) -> bool {
     let driver = &mut s.conns[idx].driver;
     let hl = driver.suite.hash_len();
@@ -5509,9 +5536,7 @@ unsafe fn pump_send_client_finished(s: &mut QuicState, idx: usize) -> bool {
     if let Some(ref mut t) = driver.transcript {
         t.update(&driver.scratch[..msg_len]);
     }
-    let mut local = [0u8; SCRATCH_SIZE];
-    core::ptr::copy_nonoverlapping(driver.scratch.as_ptr(), local.as_mut_ptr(), msg_len);
-    if !driver.write_handshake_message(&local[..msg_len]) {
+    if !driver.write_scratch_message(msg_len) {
         return false;
     }
     driver.hs_state = HandshakeState::ClientDeriveAppKeys;

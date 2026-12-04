@@ -414,7 +414,7 @@ fn generate_config_impl(
     let mut demand = base_demand(modules_ref, &module_entries, &module_names, &manifests, r)?;
     refuse_restart_of_subscribers(modules_ref, &demand)?;
     demand.extend(workload_demand);
-    let mut heaps = base_planned_heaps(modules_ref, &module_names, &manifests);
+    let mut heaps = base_planned_heaps(config, modules_ref, &module_names, &manifests);
     heaps.extend(workload_heaps);
     let plan = heap_plan(target_name, config, &demand);
     apply_heap_plan(&plan, &heaps, &mut module_entries, &mut workloads)?;
@@ -1351,10 +1351,40 @@ pub(crate) struct PlannedHeap {
     pub(crate) name: String,
     pub(crate) module: Value,
     pub(crate) manifest: Manifest,
+    /// The instance's ports its graph wires, by name.
+    pub(crate) wired_ports: Vec<String>,
 }
 
-/// The node graph's `heap_per_demand` instances, by entry index.
+/// Whether `manifest`'s type takes a cap the plan writes: one sized by a
+/// pool's planned ceiling, or by the ports its graph wires.
+fn plans_heap(manifest: &Manifest) -> bool {
+    manifest.heap_per_demand.is_some() || !manifest.heap_when_wired.is_empty()
+}
+
+/// The ports of `module` the `wiring` list wires, by name: each end of an
+/// edge is `<module>.<port>`.
+pub(crate) fn wired_ports_of(wiring: Option<&Value>, module: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for edge in wiring.and_then(Value::as_array).into_iter().flatten() {
+        for key in ["from", "to"] {
+            let Some((m, port)) = edge
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|spec| spec.split_once('.'))
+            else {
+                continue;
+            };
+            if m == module && !out.iter().any(|p| p == port) {
+                out.push(port.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The node graph's instances whose cap the plan writes, by entry index.
 fn base_planned_heaps(
+    config: &Value,
     modules: &Value,
     names: &[String],
     manifests: &HashMap<String, Manifest>,
@@ -1364,14 +1394,13 @@ fn base_planned_heaps(
         .zip(names)
         .enumerate()
         .filter_map(|(i, (module, name))| {
-            let manifest = manifests
-                .get(name)
-                .filter(|m| m.heap_per_demand.is_some())?;
+            let manifest = manifests.get(name).filter(|m| plans_heap(m))?;
             Some(PlannedHeap {
                 at: ParamsAt::Base(i),
                 name: name.clone(),
                 module: module.clone(),
                 manifest: manifest.clone(),
+                wired_ports: wired_ports_of(config.get("wiring"), name),
             })
         })
         .collect()
@@ -1396,7 +1425,7 @@ fn apply_heap_plan(
         let tlv = tlv.ok_or_else(|| {
             Error::Config(format!("module '{}': no packed params to size", h.name))
         })?;
-        patch_heap_cap(&h.name, &h.module, Some(&h.manifest), tlv, plan)?;
+        patch_heap_cap(&h.name, &h.module, Some(&h.manifest), tlv, plan, &h.wired_ports)?;
     }
     Ok(())
 }
@@ -2371,12 +2400,13 @@ fn build_workloads_counted(
                 figures: instance_demand(m, mname, manifest.as_ref(), &params, &integers)?,
                 heap_per_demand: manifest.as_ref().and_then(|m| m.heap_per_demand.clone()),
             });
-            if let Some(man) = manifest.as_ref().filter(|m| m.heap_per_demand.is_some()) {
+            if let Some(man) = manifest.as_ref().filter(|m| plans_heap(m)) {
                 heaps.push(PlannedHeap {
                     at: ParamsAt::Workload(workloads.len(), modules.len()),
                     name: mname.to_string(),
                     module: m.clone(),
                     manifest: man.clone(),
+                    wired_ports: wired_ports_of(workload_yaml.get("wiring"), mname),
                 });
             }
             let params = insert_heap_tags(params, m, mname, manifest.as_ref(), &plan)?;
@@ -2914,7 +2944,7 @@ pub(crate) fn insert_heap_tags(
     if flag("canary_enabled").and_then(|v| v.as_bool()) == Some(true) {
         entries.extend_from_slice(&[0xFA, 1, 1]);
     }
-    if let Some(n) = instance_heap_cap(mname, module, manifest, &params, plan)? {
+    if let Some(n) = instance_heap_cap(mname, module, manifest, &params, plan, &[])? {
         entries.extend_from_slice(&[0xEF, 4]);
         entries.extend_from_slice(&n.to_le_bytes());
     }

@@ -1613,6 +1613,36 @@ impl HeapPerParam {
     }
 }
 
+/// `[capacities] heap_when_wired`: heap bytes an instance takes only when
+/// one of its ports is wired — the state a surface needs, which an instance
+/// that does not have the surface never allocates. Each rule names a port
+/// and the bytes the surface costs, flat (`bytes`) and per unit of the
+/// instance's own integer params (`params`, as `heap_per_param`'s terms),
+/// added to the type's heap figure when the graph wires that port. A
+/// variant that omits the port drops the rule with it. Resolved for the
+/// silicon like every other capacity. TOML-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeapWhenWired {
+    pub port: String,
+    pub bytes: u32,
+    pub params: Vec<HeapParamTerm>,
+}
+
+impl HeapWhenWired {
+    /// The heap bytes the rule adds for an instance's params TLV, and each
+    /// term's `(tag, count, bytes_each)` for the report.
+    pub fn extra_for(&self, tlv: &[u8]) -> (u64, Vec<(u8, u64, u32)>) {
+        let mut total = u64::from(self.bytes);
+        let mut terms = Vec::with_capacity(self.params.len());
+        for t in &self.params {
+            let count = t.declared_count(tlv);
+            total = total.saturating_add(u64::from(t.bytes_each).saturating_mul(count));
+            terms.push((t.tag, count, t.bytes_each));
+        }
+        (total, terms)
+    }
+}
+
 /// Pools a `heap_per_demand` rule may name: every pool but those
 /// sized in bytes (the arenas and `config_arena`) and those whose plan the
 /// graph's shape derives (`capacity::plan_pool`'s structural part), which
@@ -2357,6 +2387,9 @@ pub struct Manifest {
     /// `[capacities] heap_per_param`: heap bytes per unit of one of the
     /// instance's own integer params (see [`HeapPerParam`]). TOML-only.
     pub heap_per_param: Option<HeapPerParam>,
+    /// `[capacities] heap_when_wired`: heap bytes an instance takes only
+    /// when a named port is wired (see [`HeapWhenWired`]). TOML-only.
+    pub heap_when_wired: Vec<HeapWhenWired>,
     /// Module attests that its `module_step` / `module_isr_entry`
     /// entry points are safe to invoke from an ISR
     /// context: no heap allocation, no `provider_call`, no
@@ -2491,6 +2524,7 @@ impl Default for Manifest {
             demand_from_params: Vec::new(),
             heap_per_demand: None,
             heap_per_param: None,
+            heap_when_wired: Vec::new(),
             interrupt_safe: false,
             resume_after_fault: false,
             pre_pass: false,
@@ -3285,6 +3319,7 @@ impl Manifest {
                 .as_deref()
                 .is_none_or(|n| !omit.iter().any(|o| o == n))
         });
+        self.heap_when_wired.retain(|r| !omit.contains(&r.port));
         Ok(())
     }
 
@@ -4089,6 +4124,7 @@ impl Manifest {
             // Module scope states the whole rule; only a variant states a
             // base alone.
             heap_param_base: _,
+            heap_wired_rules: heap_when_wired,
         } = resolve_capacities(toml_val.capacities.unwrap_or_default(), abi, "capacities")?;
         let heap_from_params = match heap_rule {
             None => None,
@@ -4154,6 +4190,32 @@ impl Manifest {
                     ))
                 }
                 _ => {}
+            }
+        }
+        // The wired bytes are added to the type's own figure, which one of
+        // the other rules states; and each port is one the module declares.
+        if !heap_when_wired.is_empty() {
+            let has_base = heap_from_params.is_some()
+                || heap_per_param.as_ref().is_some_and(|r| r.base.is_some())
+                || heap_per_demand.as_ref().is_some_and(|r| r.base.is_some());
+            if !has_base {
+                return Err(Error::Module(
+                    "capacities.heap_when_wired adds to the module type's heap figure, which no \
+                     rule states — declare a heap_per_param (or heap_from_params) rule with a `base`"
+                        .into(),
+                ));
+            }
+            for rule in &heap_when_wired {
+                if !ports
+                    .iter()
+                    .any(|p| p.name.as_deref() == Some(rule.port.as_str()))
+                {
+                    return Err(Error::Module(format!(
+                        "capacities.heap_when_wired names port `{}`, which the module does not \
+                         declare",
+                        rule.port
+                    )));
+                }
             }
         }
         // Every `[capacities]` table the module states: module scope and each
@@ -4321,6 +4383,7 @@ impl Manifest {
             demand_from_params,
             heap_per_demand,
             heap_per_param,
+            heap_when_wired,
             interrupt_safe: toml_val.interrupt_safe,
             resume_after_fault: toml_val.resume_after_fault,
             pre_pass: toml_val.pre_pass,
@@ -4816,6 +4879,7 @@ impl Manifest {
             demand_from_params: Vec::new(),
             heap_per_demand: None,
             heap_per_param: None,
+            heap_when_wired: Vec::new(),
             interrupt_safe,
             // Author attestation, TOML-only: a binary-loaded manifest makes
             // no claim, so `fault_policy: restart` is refused (fail-closed).
@@ -5521,6 +5585,7 @@ enum TomlCapacity {
     HeapRule(TomlHeapFromParams),
     DemandRule(TomlDemandFromParams),
     DemandRules(Vec<TomlDemandFromParams>),
+    WiredRules(Vec<TomlHeapWhenWired>),
     HeapDemandRule(TomlHeapPerDemand),
     HeapParamRule(TomlHeapPerParam),
     Value(CapacityValue),
@@ -5566,6 +5631,16 @@ struct TomlHeapParamTerm {
     bytes_each: CapacityValue,
 }
 
+/// One `{ port = "...", bytes = ..., params = [...] }` of `heap_when_wired`:
+/// `bytes` flat or per-target, `params` as `heap_per_param`'s terms.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlHeapWhenWired {
+    port: String,
+    bytes: CapacityValue,
+    params: Option<Vec<TomlHeapParamTerm>>,
+}
+
 /// `heap_from_params = { tags = [...], base = ..., included = ... }`, each
 /// number flat or per-target. Every field is optional here so a variant
 /// can change one; module scope requires `tags` and `base`.
@@ -5585,6 +5660,8 @@ const DEMAND_FROM_PARAMS_KEY: &str = "demand_from_params";
 const HEAP_PER_DEMAND_KEY: &str = "heap_per_demand";
 /// The `[capacities]` key of the per-param heap rule.
 const HEAP_PER_PARAM_KEY: &str = "heap_per_param";
+/// The `[capacities]` key that holds the wired-port heap rules.
+const HEAP_WHEN_WIRED_KEY: &str = "heap_when_wired";
 
 /// What one `[capacities]` table resolves to: its plain capacities and the
 /// rules it states (`demand_from_params` and `heap_per_demand` at module
@@ -5599,6 +5676,7 @@ struct ResolvedCapacities {
     /// `[variant.capacities] heap_per_param = { base = N }`: the variant's
     /// own base for the module-scope per-param rule.
     heap_param_base: Option<u32>,
+    heap_wired_rules: Vec<HeapWhenWired>,
 }
 
 /// One `demand_from_params` table, checked: a pool a module declares demand
@@ -5717,6 +5795,62 @@ fn resolve_capacities(
                     .map(|v| v.resolve(abi, &format!("{field}.base")))
                     .transpose()?,
             });
+            continue;
+        }
+        if name == HEAP_WHEN_WIRED_KEY {
+            if scope != "capacities" {
+                return Err(Error::Module(format!(
+                    "{field}: `{name}` is a module-scope rule; a variant omits the port instead"
+                )));
+            }
+            let TomlCapacity::WiredRules(rules) = value else {
+                return Err(Error::Module(format!(
+                    "{field} is an array of tables `[{{ port = \"...\", bytes = ..., params = \
+                     [{{ tag = ..., default = ..., bytes_each = ... }}, ...] }}, ...]`"
+                )));
+            };
+            if rules.is_empty() {
+                return Err(Error::Module(format!(
+                    "{field} is empty — the rule names at least one port"
+                )));
+            }
+            for (i, r) in rules.into_iter().enumerate() {
+                let at = format!("{field}[{i}]");
+                if out.heap_wired_rules.iter().any(|w| w.port == r.port) {
+                    return Err(Error::Module(format!(
+                        "{at}: a second rule for port `{}` — one rule per port",
+                        r.port
+                    )));
+                }
+                let mut params: Vec<HeapParamTerm> = Vec::new();
+                for (k, t) in r.params.unwrap_or_default().into_iter().enumerate() {
+                    let at = format!("{at}.params[{k}]");
+                    if t.tag > PARAM_TAG_MAX {
+                        return Err(Error::Module(format!(
+                            "{at}.tag {:#04x} is reserved for kernel metadata ({:#04x}..=0xff); \
+                             the rule counts the module's own integer params",
+                            t.tag,
+                            PARAM_TAG_MAX + 1
+                        )));
+                    }
+                    if params.iter().any(|p| p.tag == t.tag) {
+                        return Err(Error::Module(format!(
+                            "{at}: tag {} is counted twice — one term per param",
+                            t.tag
+                        )));
+                    }
+                    params.push(HeapParamTerm {
+                        tag: t.tag,
+                        default: t.default.resolve(abi, &format!("{at}.default"))?,
+                        bytes_each: t.bytes_each.resolve(abi, &format!("{at}.bytes_each"))?,
+                    });
+                }
+                out.heap_wired_rules.push(HeapWhenWired {
+                    port: r.port,
+                    bytes: r.bytes.resolve(abi, &format!("{at}.bytes"))?,
+                    params,
+                });
+            }
             continue;
         }
         if name == DEMAND_FROM_PARAMS_KEY || name == HEAP_PER_DEMAND_KEY {

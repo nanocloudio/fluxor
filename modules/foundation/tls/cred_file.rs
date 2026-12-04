@@ -310,13 +310,15 @@ fn cf_put(line: &mut [u8], at: usize, text: &[u8]) -> usize {
 }
 
 /// The spans of the concatenated DER certificates at `src[..len]`, each a
-/// SEQUENCE of at most `slot_len` bytes that parses as a certificate, at
-/// most `max` (and `MAX_ANCHORS`) of them. The count, or `None` when refused.
+/// SEQUENCE of at most `slot_len` bytes that is an admissible anchor under
+/// `profile` ([`anchor_admissible`]), at most `max` (and `MAX_ANCHORS`) of
+/// them. The count, or `None` when refused.
 unsafe fn certificate_spans(
     src: *const u8,
     len: usize,
     slot_len: usize,
     max: usize,
+    profile: u8,
     spans: &mut [(usize, usize); MAX_ANCHORS],
 ) -> Option<usize> {
     let bundle = core::slice::from_raw_parts(src, len);
@@ -329,7 +331,7 @@ unsafe fn certificate_spans(
             || n >= max
             || n >= MAX_ANCHORS
             || total > slot_len
-            || parse_certificate(&bundle[pos..pos + total]).is_none()
+            || anchor_admissible(&bundle[pos..pos + total], profile) != CERT_OK
         {
             return None;
         }
@@ -350,9 +352,10 @@ unsafe fn count_certificates(
     len: usize,
     slot_len: usize,
     max: usize,
+    profile: u8,
 ) -> Option<usize> {
     let mut spans = [(0usize, 0usize); MAX_ANCHORS];
-    certificate_spans(src, len, slot_len, max, &mut spans)
+    certificate_spans(src, len, slot_len, max, profile, &mut spans)
 }
 
 /// Split concatenated DER certificates at `src[..len]` into fixed slots of
@@ -366,10 +369,11 @@ unsafe fn split_certificates(
     dst: *mut u8,
     slot_len: usize,
     max: usize,
+    profile: u8,
     lens: &mut [u16; MAX_ANCHORS],
 ) -> Option<usize> {
     let mut spans = [(0usize, 0usize); MAX_ANCHORS];
-    let n = certificate_spans(src, len, slot_len, max, &mut spans)?;
+    let n = certificate_spans(src, len, slot_len, max, profile, &mut spans)?;
     // Last first: certificate `k` moves to an offset no lower than its own,
     // over no byte of one not yet moved.
     let mut k = n;

@@ -223,7 +223,13 @@ pub fn hkdf_expand(alg: HashAlg, prk: &[u8], info: &[u8], okm: &mut [u8]) {
     }
 }
 
-/// HKDF-Expand-Label (RFC 8446 Section 7.1)
+/// The label prefix TLS 1.3 derivations carry (RFC 8446 §7.1).
+pub const LABEL_PREFIX_TLS13: &[u8] = b"tls13 ";
+/// The label prefix DTLS 1.3 derivations carry (RFC 9147 §5.9): no
+/// trailing space, so the label stays inside one hash block.
+pub const LABEL_PREFIX_DTLS13: &[u8] = b"dtls13";
+
+/// HKDF-Expand-Label (RFC 8446 Section 7.1) under the TLS 1.3 prefix.
 /// HkdfLabel = uint16 length || opaque label<7..255> || opaque context<0..255>
 pub fn hkdf_expand_label(
     alg: HashAlg,
@@ -232,31 +238,46 @@ pub fn hkdf_expand_label(
     context: &[u8],
     out: &mut [u8],
 ) {
+    hkdf_expand_label_prefixed(alg, LABEL_PREFIX_TLS13, secret, label, context, out);
+}
+
+/// HKDF-Expand-Label with the protocol's label prefix given: `tls13 ` for
+/// TLS 1.3, `dtls13` for DTLS 1.3. The two prefixes are what keeps the
+/// two protocols' keys apart when they derive from one schedule shape.
+pub fn hkdf_expand_label_prefixed(
+    alg: HashAlg,
+    prefix: &[u8],
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    out: &mut [u8],
+) {
     // Build HkdfLabel struct
-    let label_with_prefix_len = 6 + label.len(); // "tls13 " + label
-    let _total = 2 + 1 + label_with_prefix_len + 1 + context.len();
+    let label_with_prefix_len = prefix.len() + label.len();
     let mut info = [0u8; 520]; // max: 2 + 1 + (6+255) + 1 + 255 = 520
+    if label_with_prefix_len > 255 || 4 + label_with_prefix_len + context.len() > info.len() {
+        // A label this long is a caller error; nothing is derived.
+        return;
+    }
     let length = out.len() as u16;
     info[0] = (length >> 8) as u8;
     info[1] = length as u8;
     info[2] = label_with_prefix_len as u8;
-    info[3] = b't';
-    info[4] = b'l';
-    info[5] = b's';
-    info[6] = b'1';
-    info[7] = b'3';
-    info[8] = b' ';
-    // SAFETY: pointer arithmetic over fixed-size scalars and HMAC state;
-    // bounded by loop invariant or the struct's own BLOCK_LEN.
+    // SAFETY: `3 + prefix.len() + label.len() <= info.len()` by the check
+    // above; both copies stay inside `info`.
     unsafe {
-        core::ptr::copy_nonoverlapping(label.as_ptr(), info.as_mut_ptr().add(9), label.len());
+        core::ptr::copy_nonoverlapping(prefix.as_ptr(), info.as_mut_ptr().add(3), prefix.len());
+        core::ptr::copy_nonoverlapping(
+            label.as_ptr(),
+            info.as_mut_ptr().add(3 + prefix.len()),
+            label.len(),
+        );
     }
-    let ctx_off = 9 + label.len();
+    let ctx_off = 3 + label_with_prefix_len;
     info[ctx_off] = context.len() as u8;
     if !context.is_empty() {
-        // SAFETY: `info` has capacity `MAX_INFO`; `ctx_off + 1 + context.len()
-        // <= MAX_INFO` checked by the caller via `info_len <= MAX_INFO`
-        // before invoking this helper.
+        // SAFETY: `ctx_off + 1 + context.len() <= info.len()` by the check
+        // above.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 context.as_ptr(),
@@ -279,4 +300,17 @@ pub fn derive_secret(
     out: &mut [u8],
 ) {
     hkdf_expand_label(alg, secret, label, transcript_hash, out);
+}
+
+/// `derive_secret` under the protocol's label prefix (see
+/// `hkdf_expand_label_prefixed`).
+pub fn derive_secret_prefixed(
+    alg: HashAlg,
+    prefix: &[u8],
+    secret: &[u8],
+    label: &[u8],
+    transcript_hash: &[u8],
+    out: &mut [u8],
+) {
+    hkdf_expand_label_prefixed(alg, prefix, secret, label, transcript_hash, out);
 }

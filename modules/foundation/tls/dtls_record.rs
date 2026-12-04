@@ -1,89 +1,782 @@
-// DTLS 1.3 record layer (RFC 9147).
+// DTLS 1.3 record layer (RFC 9147): the pure wire codec. No session
+// state lives here; the DTLS state machine owns epochs, windows and
+// retransmission and calls in for every byte it puts on or takes off
+// the wire.
 //
-// Record format — unified header (RFC 9147 §4):
+// Two record shapes share one datagram (RFC 9147 §4):
 //
-//   first byte:  0 0 1 C S L E E
-//                       │ │ │ └─┴─ low 2 bits of epoch
-//                       │ │ └─── 1 = explicit 16-bit length field present
-//                       │ └───── 1 = 16-bit sequence number, 0 = 8-bit
-//                       └─────── 1 = connection_id present
+//   DTLSPlaintext (epoch 0 only) — 13-byte header
+//     type(1) legacy_record_version(2) epoch(2) sequence_number(6) length(2)
+//   DTLSCiphertext — unified header, first byte 0 0 1 C S L E E
+//     C = connection_id present (never negotiated here, refused on receipt)
+//     S = 1: 16-bit sequence number, 0: 8-bit
+//     L = 1: explicit 16-bit length follows, 0: the record fills the datagram
+//     EE = low two bits of the epoch
+//   This module sends S=1, L=1, C=0: a fixed 5-byte header
+//   `0x2C | (epoch & 3)`, seq16, len16. It parses every S/L combination.
 //
-// This implementation always sets S=1, L=1, C=0 (no Connection ID). The
-// header is therefore a fixed 5 bytes:
-//   [0]   0b001_0_1_1_EE
-//   [1-2] sequence number (low 16 bits, big-endian)
-//   [3-4] length of `encrypted_record` (big-endian)
+// Sequence numbers are 48 bits wide and the epoch is 16 bits (RFC 9147
+// §4). The per-record AEAD nonce is `iv XOR seq` with the sequence number
+// alone in the low 8 bytes (RFC 9147 §4.2.3: the epoch takes no part);
+// `TrafficKeys::nonce()` computes it from `keys.seq`. AAD is the record
+// header as transmitted BEFORE sequence-number encryption, i.e. with the
+// plaintext sequence bytes (§4.2.3). The sequence bytes on the wire are
+// XORed with the first bytes of a mask computed over the first 16 bytes
+// of the ciphertext under a per-direction `sn_key` (§4.2.3); AES suites
+// use AES-ECB of the sample, ChaCha20 suites a ChaCha20 block with
+// counter = sample[0..4] (little-endian) and nonce = sample[4..16]. The
+// receiver rebuilds the full 48-bit number as the value closest to its
+// highest accepted one plus one (§4.2.2) and checks a sliding
+// anti-replay window (§4.5.1); any record that fails to open is dropped
+// without a reply (§4.5.2).
 //
-// `encrypted_record` is identical to TLS 1.3: AEAD-sealed
-// (plaintext || content_type) under the per-record nonce
-// `iv XOR padded_be64(seq)` with the unified header as AAD.
+// Every HKDF derivation of DTLS 1.3 carries the label prefix `dtls13`
+// instead of `tls13 ` (RFC 9147 §5.9); `LABEL_PREFIX_DTLS13` comes from
+// the SDK and `derive_sn_key` is the one derivation the record layer adds.
 //
-// Sequence numbers reconstructed by `recover_seq` use a sliding window
-// (RFC 9147 §4.2.2) so we accept reorder-tolerant delivery from UDP.
-//
-// Reuses TLS 1.3 AEAD primitives (`encrypt_record` / `decrypt_record`
-// can't be used directly — different header / AAD) and the same
-// `TrafficKeys::nonce()` IV-XOR construction.
-//
-// The record layer here is what a DTLS session runs on: the handshake
-// reaches the shared driver through the queue API (`feed_handshake`, and
-// `driver.out_buf` for the outbound side), with the fragmenting bridge
-// documented further down this file. Cargo unit tests are not wired into
-// PIC modules, so the primitives carry a `cfg(test)` self-test instead.
+// Handshake messages carry a 12-byte DTLS header (§5.2) so one message
+// can span several records; `FragRanges` tracks which bytes of the
+// message under reassembly have arrived. ACK records (§7) list record
+// numbers as (epoch, seq) pairs. The stateless HelloRetryRequest cookie
+// (§5.1) binds a hash of the first ClientHello and the chosen suite and
+// group to the client's address under an HMAC key.
 
-/// Per-direction DTLS record-layer state.
-pub struct DtlsRecord {
-    /// Epoch advances when traffic keys rotate (handshake → application).
-    pub epoch: u16,
-    /// Next sequence number to emit (monotonic).
-    pub send_seq: u64,
-    /// Highest sequence number accepted on inbound (sliding-window anchor).
-    pub recv_high: u64,
-    /// Anti-replay bitmap — bit i = `recv_high - i` was seen.
-    pub recv_window: u64,
+/// `legacy_version` in ClientHello and `legacy_record_version` in every
+/// DTLSPlaintext header (RFC 9147 §5.3): DTLS 1.2's value.
+pub const DTLS12_VERSION: u16 = 0xFEFD;
+/// DTLSPlaintext header: type(1) version(2) epoch(2) seq48(6) len(2).
+pub const DTLS_PLAINTEXT_HDR_LEN: usize = 13;
+/// The unified header this module sends: 001|C=0|S=1|L=1|EE, seq16, len16.
+pub const DTLS_UNIFIED_HDR_LEN: usize = 5;
+/// DTLS handshake header: type(1) len(3) message_seq(2) frag_off(3)
+/// frag_len(3).
+pub const DTLS_HS_HEADER_LEN: usize = 12;
+/// Record sequence numbers are 48 bits wide.
+pub const DTLS_SEQ_MAX: u64 = (1 << 48) - 1;
+/// The ciphertext sample that keys the sequence-number mask.
+pub const DTLS_SN_SAMPLE_LEN: usize = 16;
+/// Content type of an ACK record (RFC 9147 §7).
+pub const CT_DTLS_ACK: u8 = 26;
+
+/// The content types a DTLSPlaintext record may carry at epoch 0.
+fn plaintext_type_ok(t: u8) -> bool {
+    t == CT_ALERT || t == CT_HANDSHAKE || t == CT_DTLS_ACK
 }
 
-impl Default for DtlsRecord {
+// ============================================================================
+// DTLSPlaintext header (RFC 9147 §4, epoch 0)
+// ============================================================================
+
+/// Writes the 13-byte epoch-0 header. `seq <= DTLS_SEQ_MAX`; only the low
+/// 48 bits are emitted.
+pub fn build_plaintext_header(
+    content_type: u8,
+    epoch: u16,
+    seq: u64,
+    len: usize,
+    out: &mut [u8; DTLS_PLAINTEXT_HDR_LEN],
+) {
+    out[0] = content_type;
+    out[1] = (DTLS12_VERSION >> 8) as u8;
+    out[2] = DTLS12_VERSION as u8;
+    out[3] = (epoch >> 8) as u8;
+    out[4] = epoch as u8;
+    let s = seq.to_be_bytes();
+    out[5] = s[2];
+    out[6] = s[3];
+    out[7] = s[4];
+    out[8] = s[5];
+    out[9] = s[6];
+    out[10] = s[7];
+    out[11] = (len >> 8) as u8;
+    out[12] = len as u8;
+}
+
+/// A parsed DTLSPlaintext header.
+pub struct PlaintextHdr {
+    pub content_type: u8,
+    pub epoch: u16,
+    pub seq: u64,
+    pub len: usize,
+}
+
+/// Parses the 13-byte header at the start of `d`. Accepts content types
+/// 21 (alert), 22 (handshake) and 26 (ack) only; `len` must fit within
+/// `d`. The legacy version field is ignored (RFC 9147 §4).
+pub fn parse_plaintext_header(d: &[u8]) -> Option<PlaintextHdr> {
+    if d.len() < DTLS_PLAINTEXT_HDR_LEN {
+        return None;
+    }
+    let content_type = d[0];
+    if !plaintext_type_ok(content_type) {
+        return None;
+    }
+    let epoch = ((d[3] as u16) << 8) | (d[4] as u16);
+    let mut seq: u64 = 0;
+    let mut i = 5;
+    while i < 11 {
+        seq = (seq << 8) | (d[i] as u64);
+        i += 1;
+    }
+    let len = ((d[11] as usize) << 8) | (d[12] as usize);
+    if len > d.len() - DTLS_PLAINTEXT_HDR_LEN {
+        return None;
+    }
+    Some(PlaintextHdr {
+        content_type,
+        epoch,
+        seq,
+        len,
+    })
+}
+
+// ============================================================================
+// DTLSCiphertext unified header (RFC 9147 §4)
+// ============================================================================
+
+/// Writes the protected header as sent: first byte `0x2C | (epoch & 3)`,
+/// 16-bit sequence number, 16-bit length (low 16 bits of each).
+pub fn build_unified_header(
+    epoch: u16,
+    seq: u64,
+    len: usize,
+    out: &mut [u8; DTLS_UNIFIED_HDR_LEN],
+) {
+    out[0] = 0x2C | ((epoch & 3) as u8);
+    out[1] = (seq >> 8) as u8;
+    out[2] = seq as u8;
+    out[3] = (len >> 8) as u8;
+    out[4] = len as u8;
+}
+
+/// A parsed unified header.
+pub struct UnifiedHdr {
+    /// Low two bits of the epoch (the EE bits).
+    pub epoch_lo: u8,
+    /// Wire width of the sequence number: 1 or 2 bytes.
+    pub seq_len: usize,
+    /// True when an explicit length field follows the sequence number.
+    pub has_len: bool,
+    /// Total header length: 1 + seq_len + (2 when has_len).
+    pub hdr_len: usize,
+    /// Length of the encrypted record; `d.len() - hdr_len` when `!has_len`.
+    pub body_len: usize,
+    /// True when the C bit is set; the caller refuses such records because
+    /// no connection id is ever negotiated.
+    pub cid: bool,
+}
+
+/// Parses a unified header at the start of `d`. The first byte must carry
+/// the fixed 001 bits; S and L are honoured as received. `body_len` must
+/// fit within `d`.
+pub fn parse_unified_header(d: &[u8]) -> Option<UnifiedHdr> {
+    if d.is_empty() {
+        return None;
+    }
+    let first = d[0];
+    if first & 0xE0 != 0x20 {
+        return None;
+    }
+    let cid = first & 0x10 != 0;
+    let seq_len = if first & 0x08 != 0 { 2 } else { 1 };
+    let has_len = first & 0x04 != 0;
+    let hdr_len = 1 + seq_len + if has_len { 2 } else { 0 };
+    if d.len() < hdr_len {
+        return None;
+    }
+    let body_len = if has_len {
+        let off = 1 + seq_len;
+        let l = ((d[off] as usize) << 8) | (d[off + 1] as usize);
+        if l > d.len() - hdr_len {
+            return None;
+        }
+        l
+    } else {
+        d.len() - hdr_len
+    };
+    Some(UnifiedHdr {
+        epoch_lo: first & 3,
+        seq_len,
+        has_len,
+        hdr_len,
+        body_len,
+        cid,
+    })
+}
+
+/// Classifies the first byte of a record: `Some(true)` for DTLSPlaintext
+/// (content types 21/22/26), `Some(false)` for DTLSCiphertext (001xxxxx),
+/// `None` for anything else.
+pub fn record_is_plaintext(first: u8) -> Option<bool> {
+    if plaintext_type_ok(first) {
+        Some(true)
+    } else if first & 0xE0 == 0x20 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// ============================================================================
+// Record number encryption (RFC 9147 §4.2.3)
+// ============================================================================
+
+/// `sn_key = HKDF-Expand-Label(secret, "sn", "", key_len)` under the
+/// `dtls13` prefix. Writes `out[..suite.key_len()]`.
+pub fn derive_sn_key(suite: CipherSuite, secret: &[u8], out: &mut [u8; 32]) {
+    let kl = suite.key_len();
+    hkdf_expand_label_prefixed(
+        suite.hash_alg(),
+        LABEL_PREFIX_DTLS13,
+        secret,
+        b"sn",
+        &[],
+        &mut out[..kl],
+    );
+}
+
+/// The mask over a 16-byte ciphertext sample: AES-ECB(sn_key, sample) for
+/// the AES suites (128 or 256 by `suite.key_len()`), the first 16 bytes of
+/// a ChaCha20 block with counter = sample[0..4] little-endian and nonce =
+/// sample[4..16] for ChaCha20-Poly1305. Only the first two bytes of the
+/// mask reach the wire. An `sn_key` shorter than the suite's key yields an
+/// all-zero mask; `seal_dtls_record` and `open_dtls_record` refuse such a
+/// key before calling.
+pub fn sn_mask(
+    suite: CipherSuite,
+    sn_key: &[u8],
+    sample: &[u8; DTLS_SN_SAMPLE_LEN],
+) -> [u8; DTLS_SN_SAMPLE_LEN] {
+    let mut mask = [0u8; DTLS_SN_SAMPLE_LEN];
+    if sn_key.len() < suite.key_len() {
+        return mask;
+    }
+    match suite {
+        CipherSuite::Aes128Gcm => {
+            let mut key = [0u8; 16];
+            let mut i = 0;
+            while i < 16 {
+                key[i] = sn_key[i];
+                i += 1;
+            }
+            mask = *sample;
+            AesKey::expand_128(&key).encrypt_block(&mut mask);
+            zeroize(&mut key);
+        }
+        CipherSuite::Aes256Gcm => {
+            let mut key = [0u8; 32];
+            let mut i = 0;
+            while i < 32 {
+                key[i] = sn_key[i];
+                i += 1;
+            }
+            mask = *sample;
+            AesKey::expand_256(&key).encrypt_block(&mut mask);
+            zeroize(&mut key);
+        }
+        CipherSuite::ChaCha20Poly1305 => {
+            let mut key = [0u8; 32];
+            let mut i = 0;
+            while i < 32 {
+                key[i] = sn_key[i];
+                i += 1;
+            }
+            let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
+            let mut nonce = [0u8; 12];
+            i = 0;
+            while i < 12 {
+                nonce[i] = sample[4 + i];
+                i += 1;
+            }
+            let block = chacha20_block(&key, counter, &nonce);
+            i = 0;
+            while i < DTLS_SN_SAMPLE_LEN {
+                mask[i] = block[i];
+                i += 1;
+            }
+            zeroize(&mut key);
+        }
+    }
+    mask
+}
+
+/// The 48-bit sequence number with the given low `bits` (8 or 16) that is
+/// numerically closest to `recv_high + 1` (RFC 9147 §4.2.2). The result
+/// never exceeds `DTLS_SEQ_MAX`.
+pub fn reconstruct_seq(recv_high: u64, wire_bits: u64, bits: u32) -> u64 {
+    let span: u64 = 1 << bits;
+    let mask = span - 1;
+    let wire = wire_bits & mask;
+    let expected = recv_high.saturating_add(1);
+    let base = (expected & !mask) | wire;
+    // The three candidates sharing the wire bits around `expected`.
+    let mut best = base;
+    let mut best_dist = base.abs_diff(expected);
+    if base >= span {
+        let lo = base - span;
+        let d = lo.abs_diff(expected);
+        if d < best_dist {
+            best = lo;
+            best_dist = d;
+        }
+    }
+    let hi = base.saturating_add(span);
+    if hi.abs_diff(expected) < best_dist {
+        best = hi;
+    }
+    if best > DTLS_SEQ_MAX {
+        // Step back to the largest value with the same wire bits.
+        best = (DTLS_SEQ_MAX & !mask) | wire;
+    }
+    best
+}
+
+/// True when `keys.key_len` is the suite's key length.
+fn aead_key_ok(suite: CipherSuite, keys: &TrafficKeys) -> bool {
+    keys.key_len == suite.key_len()
+}
+
+/// AEAD-seal `data` in place with `aad`, returning the tag.
+fn aead_seal(suite: CipherSuite, keys: &TrafficKeys, aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+    let nonce = keys.nonce();
+    match suite {
+        CipherSuite::ChaCha20Poly1305 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&keys.key);
+            let tag = chacha20_poly1305_encrypt(&key, &nonce, aad, data);
+            zeroize(&mut key);
+            tag
+        }
+        CipherSuite::Aes128Gcm => {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&keys.key[..16]);
+            let tag = AesGcm::new_128(&key).encrypt(&nonce, aad, data);
+            zeroize(&mut key);
+            tag
+        }
+        CipherSuite::Aes256Gcm => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&keys.key);
+            let tag = AesGcm::new_256(&key).encrypt(&nonce, aad, data);
+            zeroize(&mut key);
+            tag
+        }
+    }
+}
+
+/// AEAD-open `data` in place against `aad` and `tag`.
+fn aead_open(
+    suite: CipherSuite,
+    keys: &TrafficKeys,
+    aad: &[u8],
+    data: &mut [u8],
+    tag: &[u8; 16],
+) -> bool {
+    let nonce = keys.nonce();
+    match suite {
+        CipherSuite::ChaCha20Poly1305 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&keys.key);
+            let ok = chacha20_poly1305_decrypt(&key, &nonce, aad, data, tag);
+            zeroize(&mut key);
+            ok
+        }
+        CipherSuite::Aes128Gcm => {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&keys.key[..16]);
+            let ok = AesGcm::new_128(&key).decrypt(&nonce, aad, data, tag);
+            zeroize(&mut key);
+            ok
+        }
+        CipherSuite::Aes256Gcm => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&keys.key);
+            let ok = AesGcm::new_256(&key).decrypt(&nonce, aad, data, tag);
+            zeroize(&mut key);
+            ok
+        }
+    }
+}
+
+/// Seals one protected record in place. On entry
+/// `buf[DTLS_UNIFIED_HDR_LEN .. DTLS_UNIFIED_HDR_LEN + plaintext_len]`
+/// holds the plaintext; on success `buf[..n]` is the whole record (header
+/// with the encrypted sequence number, ciphertext of
+/// plaintext || inner_ct || zero padding, 16-byte tag) and `n` is returned.
+/// The encrypted content is padded with zeros to at least 16 bytes so the
+/// sequence-number sample never reaches into the tag; `buf` must hold
+/// `DTLS_UNIFIED_HDR_LEN + max(plaintext_len + 1, 16) + 16` bytes.
+/// `keys.seq` is the record sequence number (nonce = iv ^ seq, no epoch)
+/// and advances by one. `None` leaves `buf` and `keys.seq` untouched: the
+/// buffer is too small, the record would exceed a 16-bit length,
+/// `keys.seq > DTLS_SEQ_MAX`, or the keys do not match the suite.
+pub fn seal_dtls_record(
+    suite: CipherSuite,
+    keys: &mut TrafficKeys,
+    sn_key: &[u8],
+    epoch: u16,
+    inner_ct: u8,
+    plaintext_len: usize,
+    buf: &mut [u8],
+) -> Option<usize> {
+    if keys.seq > DTLS_SEQ_MAX || !aead_key_ok(suite, keys) || sn_key.len() < suite.key_len() {
+        return None;
+    }
+    let data_len = match plaintext_len.checked_add(1) {
+        Some(n) if n >= DTLS_SN_SAMPLE_LEN => n,
+        Some(_) => DTLS_SN_SAMPLE_LEN,
+        None => return None,
+    };
+    let ct_len = data_len + 16;
+    if ct_len > 0xFFFF {
+        return None;
+    }
+    let total = DTLS_UNIFIED_HDR_LEN + ct_len;
+    if buf.len() < total {
+        return None;
+    }
+    let seq = keys.seq;
+
+    let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
+    build_unified_header(epoch, seq, ct_len, &mut hdr);
+    buf[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
+
+    // Inner content type, then zero padding up to the sample size.
+    let body = DTLS_UNIFIED_HDR_LEN;
+    buf[body + plaintext_len] = inner_ct;
+    let mut i = body + plaintext_len + 1;
+    while i < body + data_len {
+        buf[i] = 0;
+        i += 1;
+    }
+
+    let tag = aead_seal(suite, keys, &hdr, &mut buf[body..body + data_len]);
+    buf[body + data_len..body + ct_len].copy_from_slice(&tag);
+
+    // Sequence-number encryption over the first 16 ciphertext bytes.
+    let mut sample = [0u8; DTLS_SN_SAMPLE_LEN];
+    sample.copy_from_slice(&buf[body..body + DTLS_SN_SAMPLE_LEN]);
+    let mask = sn_mask(suite, sn_key, &sample);
+    buf[1] ^= mask[0];
+    buf[2] ^= mask[1];
+
+    keys.seq = seq + 1;
+    Some(total)
+}
+
+/// What `open_dtls_record` recovers.
+pub struct Opened {
+    /// The reconstructed 48-bit record sequence number.
+    pub seq: u64,
+    /// The inner content type.
+    pub inner_ct: u8,
+    /// Plaintext length; the bytes sit at `rec[hdr.hdr_len ..
+    /// hdr.hdr_len + pt_len]`.
+    pub pt_len: usize,
+}
+
+/// Opens one protected record `rec` (header + body, `hdr` parsed from it).
+/// Decrypts the sequence number with the mask over the first 16
+/// ciphertext bytes (shorter bodies are rejected), reconstructs the 48-bit
+/// sequence closest to `recv_high + 1` from the 8 or 16 wire bits, sets
+/// `keys.seq` to it, authenticates with AAD = the header carrying the
+/// decrypted sequence bytes, and strips trailing zero padding to find the
+/// inner content type. `keys.seq` stays at the record's number: a DTLS
+/// receiver takes its next sequence from the next record, not a counter.
+/// `None` on any failure; the caller drops the record silently (RFC 9147
+/// §4.5.2). The bytes of `rec` are undefined after a failure. No replay
+/// window is consulted.
+pub fn open_dtls_record(
+    suite: CipherSuite,
+    keys: &mut TrafficKeys,
+    sn_key: &[u8],
+    recv_high: u64,
+    hdr: &UnifiedHdr,
+    rec: &mut [u8],
+) -> Option<Opened> {
+    if hdr.cid || !aead_key_ok(suite, keys) || sn_key.len() < suite.key_len() {
+        return None;
+    }
+    if hdr.hdr_len > DTLS_UNIFIED_HDR_LEN || hdr.seq_len == 0 || hdr.seq_len > 2 {
+        return None;
+    }
+    let body = hdr.hdr_len;
+    let end = match body.checked_add(hdr.body_len) {
+        Some(e) if e <= rec.len() => e,
+        _ => return None,
+    };
+    // The tag plus at least 16 bytes of ciphertext for the sample (which
+    // also covers the inner content-type byte).
+    if hdr.body_len < DTLS_SN_SAMPLE_LEN + 16 {
+        return None;
+    }
+
+    let mut sample = [0u8; DTLS_SN_SAMPLE_LEN];
+    sample.copy_from_slice(&rec[body..body + DTLS_SN_SAMPLE_LEN]);
+    let mask = sn_mask(suite, sn_key, &sample);
+    rec[1] ^= mask[0];
+    let (wire, bits) = if hdr.seq_len == 2 {
+        rec[2] ^= mask[1];
+        ((((rec[1] as u64) << 8) | (rec[2] as u64)), 16)
+    } else {
+        (rec[1] as u64, 8)
+    };
+    let seq = reconstruct_seq(recv_high, wire, bits);
+    keys.seq = seq;
+
+    let mut aad = [0u8; DTLS_UNIFIED_HDR_LEN];
+    aad[..body].copy_from_slice(&rec[..body]);
+
+    let data_end = end - 16;
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&rec[data_end..end]);
+    let ok = aead_open(suite, keys, &aad[..body], &mut rec[body..data_end], &tag);
+    if !ok {
+        return None;
+    }
+
+    let data = &rec[body..data_end];
+    let mut pt_len = data.len();
+    while pt_len > 0 && data[pt_len - 1] == 0 {
+        pt_len -= 1;
+    }
+    if pt_len == 0 {
+        return None;
+    }
+    pt_len -= 1;
+    Some(Opened {
+        seq,
+        inner_ct: data[pt_len],
+        pt_len,
+    })
+}
+
+// ============================================================================
+// Anti-replay window (RFC 9147 §4.5.1, RFC 4303 §3.4.3 shape)
+// ============================================================================
+
+/// Per-epoch anti-replay window, 64 records wide. Bit `i` of `bits` marks
+/// `high - i` as seen.
+#[derive(Clone, Copy)]
+pub struct ReplayWindow {
+    pub high: u64,
+    pub bits: u64,
+    pub seen_any: bool,
+}
+
+impl ReplayWindow {
+    pub const fn new() -> Self {
+        Self {
+            high: 0,
+            bits: 0,
+            seen_any: false,
+        }
+    }
+
+    /// True when `seq` has not been accepted and is not older than the
+    /// window. Mutates nothing.
+    pub fn is_fresh(&self, seq: u64) -> bool {
+        if !self.seen_any || seq > self.high {
+            return true;
+        }
+        let back = self.high - seq;
+        if back >= 64 {
+            return false;
+        }
+        self.bits & (1u64 << back) == 0
+    }
+
+    /// Records `seq` as seen. Call only after the record opens.
+    pub fn accept(&mut self, seq: u64) {
+        if !self.seen_any {
+            self.high = seq;
+            self.bits = 1;
+            self.seen_any = true;
+            return;
+        }
+        if seq > self.high {
+            let shift = seq - self.high;
+            self.bits = if shift >= 64 {
+                1
+            } else {
+                (self.bits << shift) | 1
+            };
+            self.high = seq;
+            return;
+        }
+        let back = self.high - seq;
+        if back < 64 {
+            self.bits |= 1u64 << back;
+        }
+    }
+}
+
+impl Default for ReplayWindow {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DtlsRecord {
+// ============================================================================
+// Handshake fragment header (RFC 9147 §5.2)
+// ============================================================================
+
+/// A DTLS handshake header: the TLS 4-byte header plus message_seq,
+/// fragment_offset and fragment_length.
+pub struct HsFrag {
+    pub msg_type: u8,
+    pub msg_len: usize,
+    pub message_seq: u16,
+    pub frag_off: usize,
+    pub frag_len: usize,
+}
+
+/// Writes the 12-byte header; the 24-bit fields take their low 24 bits.
+pub fn build_hs_header(f: &HsFrag, out: &mut [u8; DTLS_HS_HEADER_LEN]) {
+    out[0] = f.msg_type;
+    out[1] = (f.msg_len >> 16) as u8;
+    out[2] = (f.msg_len >> 8) as u8;
+    out[3] = f.msg_len as u8;
+    out[4] = (f.message_seq >> 8) as u8;
+    out[5] = f.message_seq as u8;
+    out[6] = (f.frag_off >> 16) as u8;
+    out[7] = (f.frag_off >> 8) as u8;
+    out[8] = f.frag_off as u8;
+    out[9] = (f.frag_len >> 16) as u8;
+    out[10] = (f.frag_len >> 8) as u8;
+    out[11] = f.frag_len as u8;
+}
+
+fn be24(d: &[u8], off: usize) -> usize {
+    ((d[off] as usize) << 16) | ((d[off + 1] as usize) << 8) | (d[off + 2] as usize)
+}
+
+/// Parses the 12-byte header at the start of `d`; requires
+/// `frag_off + frag_len <= msg_len` and `DTLS_HS_HEADER_LEN + frag_len <=
+/// d.len()`.
+pub fn parse_hs_header(d: &[u8]) -> Option<HsFrag> {
+    if d.len() < DTLS_HS_HEADER_LEN {
+        return None;
+    }
+    let msg_len = be24(d, 1);
+    let message_seq = ((d[4] as u16) << 8) | (d[5] as u16);
+    let frag_off = be24(d, 6);
+    let frag_len = be24(d, 9);
+    if frag_off + frag_len > msg_len || frag_len > d.len() - DTLS_HS_HEADER_LEN {
+        return None;
+    }
+    Some(HsFrag {
+        msg_type: d[0],
+        msg_len,
+        message_seq,
+        frag_off,
+        frag_len,
+    })
+}
+
+// ============================================================================
+// Reassembly bookkeeping
+// ============================================================================
+
+/// Received byte ranges `[start, end)` of the handshake message under
+/// reassembly: sorted, merged, at most 8 disjoint ranges.
+#[derive(Clone, Copy)]
+pub struct FragRanges {
+    pub ranges: [(u32, u32); 8],
+    pub count: u8,
+}
+
+impl FragRanges {
     pub const fn new() -> Self {
         Self {
-            epoch: 0,
-            send_seq: 0,
-            recv_high: 0,
-            recv_window: 0,
+            ranges: [(0, 0); 8],
+            count: 0,
         }
     }
 
-    /// Reset state on epoch transition. Called after handshake or app
-    /// keys are derived; new keys start at seq 0 in the new epoch.
-    pub fn rotate_epoch(&mut self, new_epoch: u16) {
-        self.epoch = new_epoch;
-        self.send_seq = 0;
-        self.recv_high = 0;
-        self.recv_window = 0;
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+
+    /// Merges `[start, end)` into the set. Returns false, leaving the set
+    /// unchanged, when the result would need a ninth range.
+    pub fn insert(&mut self, start: u32, end: u32) -> bool {
+        if start >= end {
+            return true;
+        }
+        let mut out = [(0u32, 0u32); 9];
+        let mut n = 0;
+        let mut lo = start;
+        let mut hi = end;
+        let mut placed = false;
+        let count = self.count as usize;
+        let mut i = 0;
+        while i < count && i < 8 {
+            let (s, e) = self.ranges[i];
+            if e < lo {
+                // Entirely before the new range.
+                out[n] = (s, e);
+                n += 1;
+            } else if s > hi {
+                // Entirely after: the merged range goes first.
+                if !placed {
+                    out[n] = (lo, hi);
+                    n += 1;
+                    placed = true;
+                }
+                out[n] = (s, e);
+                n += 1;
+            } else {
+                // Overlapping or adjacent: absorb.
+                if s < lo {
+                    lo = s;
+                }
+                if e > hi {
+                    hi = e;
+                }
+            }
+            i += 1;
+        }
+        if !placed {
+            out[n] = (lo, hi);
+            n += 1;
+        }
+        if n > 8 {
+            return false;
+        }
+        i = 0;
+        while i < n {
+            self.ranges[i] = out[i];
+            i += 1;
+        }
+        self.count = n as u8;
+        true
+    }
+
+    /// True when the set is exactly the single range `[0, len)`; an empty
+    /// message (`len == 0`) is covered by an empty set.
+    pub fn covers(&self, len: u32) -> bool {
+        if len == 0 {
+            return self.count == 0;
+        }
+        self.count == 1 && self.ranges[0] == (0, len)
     }
 }
 
-pub const DTLS_UNIFIED_HDR_LEN: usize = 5;
+impl Default for FragRanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-/// RFC 9147 §7 inner content type for ACK records. ACKs are sealed
-/// records (same record protection as handshake/app-data) whose
-/// plaintext payload is a list of (epoch, seq) tuples identifying
-/// records the receiver has accepted. The sender clears its
-/// retransmit timer when an ACK covers any record of the current
-/// flight.
-pub const CT_DTLS_ACK: u8 = 26;
+// ============================================================================
+// ACK records (RFC 9147 §7)
+// ============================================================================
 
-/// Build an RFC 9147 §7.1 ACK record body. `record_numbers` is a
-/// slice of `(epoch, seq)` tuples; the body wire format is a
-/// 16-bit big-endian byte-length prefix followed by `count * 16`
-/// bytes, each a (uint64 epoch || uint64 seq) pair in BE.
-/// Returns the body length written, or 0 if `out` is too small.
+/// Builds an ACK body: a 16-bit byte-length prefix followed by
+/// `count * 16` bytes, each a (uint64 epoch || uint64 seq) pair in
+/// network order. Returns the body length written, or 0 when `out` is too
+/// small or the list exceeds the 16-bit length.
 pub fn build_dtls_ack_body(record_numbers: &[(u64, u64)], out: &mut [u8]) -> usize {
     let count = record_numbers.len();
     let bytes_len = count * 16;
@@ -110,18 +803,12 @@ pub fn build_dtls_ack_body(record_numbers: &[(u64, u64)], out: &mut [u8]) -> usi
     body_len
 }
 
-/// Parse an RFC 9147 §7.1 ACK record body. Writes up to
-/// `out.len()` record numbers into `out`. Returns the number of
-/// tuples actually present in `body` (which may exceed `out.len()`
-/// — the caller can decide whether to grow its buffer or treat
-/// the overflow as "ack covers current flight").
-///
-/// Strict on framing: the body length MUST equal `2 + bytes_len`
-/// exactly, no trailing bytes. RFC 9147 §7.1 doesn't reserve space
-/// for record-level padding inside an ACK body (the AEAD inner-
-/// content padding happens outside, in the record itself), so
-/// any tail bytes indicate either a malformed peer or an attack
-/// stuffing data into a record that's supposed to be a pure ACK.
+/// Parses an ACK body, writing up to `out.len()` record numbers into
+/// `out`. Returns the number of pairs present in `body`, which may exceed
+/// `out.len()`. Framing is strict: the body length must equal
+/// `2 + bytes_len` exactly, with no trailing bytes, and `bytes_len` must
+/// be a multiple of 16 (RFC 9147 §7 leaves no room for padding inside an
+/// ACK body; record padding sits outside it).
 pub fn parse_dtls_ack_body(body: &[u8], out: &mut [(u64, u64)]) -> Option<usize> {
     if body.len() < 2 {
         return None;
@@ -149,872 +836,110 @@ pub fn parse_dtls_ack_body(body: &[u8], out: &mut [(u64, u64)]) -> Option<usize>
     Some(count)
 }
 
-/// Build the 5-byte DTLS 1.3 unified header for `seq` / `epoch` /
-/// `enc_len` (encrypted_record length = plaintext + content_type + tag).
-/// `out` MUST be at least `DTLS_UNIFIED_HDR_LEN` bytes.
-pub fn build_dtls_header(
-    epoch: u16,
-    seq: u64,
-    enc_len: usize,
-    out: &mut [u8; DTLS_UNIFIED_HDR_LEN],
-) {
-    // First byte: fixed 0b001 prefix | C=0 | S=1 | L=1 | epoch low 2 bits
-    out[0] = 0b0010_1100u8 | ((epoch & 0x0003) as u8);
-    let seq16 = (seq & 0xFFFF) as u16;
-    out[1] = (seq16 >> 8) as u8;
-    out[2] = (seq16 & 0xFF) as u8;
-    out[3] = (enc_len >> 8) as u8;
-    out[4] = (enc_len & 0xFF) as u8;
+// ============================================================================
+// Stateless HelloRetryRequest cookie (RFC 9147 §5.1)
+// ============================================================================
+
+/// Cookie layout: [version:1 = 1][suite_id:2 BE][group:2 BE, 0 = none
+/// requested][hash_len:1][hash of ClientHello1 with its 4-byte header :
+/// hash_len][tag:32] where tag = HMAC-SHA256(key, everything before the
+/// tag || client_ip(4) || client_port(2 BE)). `hash_len` is 32 or 48.
+/// `DTLS_COOKIE_MAX` (handshake.rs) is the longest such cookie.
+const COOKIE_VERSION: u8 = 1;
+const COOKIE_PREFIX_LEN: usize = 1 + 2 + 2 + 1;
+const COOKIE_TAG_LEN: usize = 32;
+
+/// What a cookie carries.
+pub struct Cookie {
+    pub suite_id: u16,
+    pub group: u16,
+    pub hash: [u8; 48],
+    pub hash_len: usize,
 }
 
-/// Validate the fixed bits in a DTLS unified header first byte.
-/// Returns Some(epoch_low2) on success, None if the byte is not a
-/// DTLSCiphertext per RFC 9147 §4.
-///
-/// This implementation only emits and decrypts headers with C=0, S=1,
-/// L=1 (no Connection ID, 16-bit sequence, length present — a fixed
-/// 5-byte header). Other shapes are rejected: the decrypt path assumes
-/// the 5-byte layout, so accepting C=1 or S=0 or L=0 would feed CID /
-/// 8-bit-seq / data bytes to the seq/length parsers.
-pub fn parse_dtls_header_byte(b: u8) -> Option<u8> {
-    // bits 7..5 = 0b001 fixed prefix; bit 4 = C; bit 3 = S; bit 2 = L.
-    if (b & 0b1111_1100u8) != 0b0010_1100u8 {
-        return None;
-    }
-    Some(b & 0b0000_0011u8)
+fn cookie_hash_len_ok(n: usize) -> bool {
+    n == 32 || n == 48
 }
 
-/// Reconstruct the full 64-bit sequence number from a 16-bit on-wire
-/// value plus the recv_high anchor. Implements RFC 9147 §4.2.2: pick
-/// the candidate (high32 << 16 | seq16) closest to recv_high.
-pub fn recover_seq(recv_high: u64, seq16_on_wire: u16) -> u64 {
-    let high = recv_high & !0xFFFFu64;
-    let candidate = high | (seq16_on_wire as u64);
-    // Compare the three candidates (prev window, current window, next
-    // window) and pick the one closest to recv_high.
-    let prev = candidate.wrapping_sub(0x1_0000);
-    let next = candidate.wrapping_add(0x1_0000);
-    let dist = |a: u64, b: u64| -> u64 { a.abs_diff(b) };
-    let mut best = candidate;
-    let mut best_d = dist(candidate, recv_high);
-    if dist(prev, recv_high) < best_d {
-        best = prev;
-        best_d = dist(prev, recv_high);
-    }
-    if dist(next, recv_high) < best_d {
-        best = next;
-    }
-    best
+/// HMAC-SHA256 over the cookie bytes before the tag and the client
+/// address.
+fn cookie_tag(key: &[u8; 32], ip: &[u8; 4], port: u16, head: &[u8]) -> [u8; COOKIE_TAG_LEN] {
+    let mut msg = [0u8; COOKIE_PREFIX_LEN + 48 + 4 + 2];
+    let n = head.len();
+    msg[..n].copy_from_slice(head);
+    msg[n..n + 4].copy_from_slice(ip);
+    msg[n + 4] = (port >> 8) as u8;
+    msg[n + 5] = port as u8;
+    let mut tag = [0u8; COOKIE_TAG_LEN];
+    hmac(HashAlg::Sha256, key, &msg[..n + 6], &mut tag);
+    tag
 }
 
-/// Anti-replay check (RFC 9147 §4.2.2). Returns true if `seq` is fresh
-/// and updates the sliding window. Returns false on duplicate or
-/// outside-window.
-pub fn check_replay(state: &mut DtlsRecord, seq: u64) -> bool {
-    if seq > state.recv_high {
-        let shift = seq - state.recv_high;
-        if shift >= 64 {
-            state.recv_window = 1;
-        } else {
-            state.recv_window = (state.recv_window << shift) | 1;
-        }
-        state.recv_high = seq;
-        return true;
+/// Writes the cookie into `out` and returns its length; 0 when `out` is
+/// too small or `c.hash_len` is neither 32 nor 48.
+pub fn cookie_seal(key: &[u8; 32], ip: &[u8; 4], port: u16, c: &Cookie, out: &mut [u8]) -> usize {
+    if !cookie_hash_len_ok(c.hash_len) {
+        return 0;
     }
-    let delta = state.recv_high - seq;
-    if delta >= 64 {
-        return false; // Outside window.
-    }
-    let mask = 1u64 << delta;
-    if state.recv_window & mask != 0 {
-        return false; // Replay.
-    }
-    state.recv_window |= mask;
-    true
-}
-
-/// Encrypt a DTLS 1.3 record. `plaintext` is the inner content;
-/// `content_type` is the inner type. `out` receives:
-///   [unified_header(5)] [encrypted_data + content_type + tag]
-/// Returns total bytes written, or 0 on insufficient buffer.
-pub fn encrypt_dtls_record(
-    suite: CipherSuite,
-    keys: &mut TrafficKeys,
-    state: &mut DtlsRecord,
-    content_type: u8,
-    plaintext: &[u8],
-    out: &mut [u8],
-) -> usize {
-    let enc_len = plaintext.len() + 1 + 16;
-    let total = DTLS_UNIFIED_HDR_LEN + enc_len;
+    let head_len = COOKIE_PREFIX_LEN + c.hash_len;
+    let total = head_len + COOKIE_TAG_LEN;
     if out.len() < total {
         return 0;
     }
-
-    // Use the record's sequence counter, not the TLS implicit one. The
-    // TrafficKeys nonce is computed from `keys.seq`; sync it.
-    keys.seq = state.send_seq;
-
-    let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
-    build_dtls_header(state.epoch, state.send_seq, enc_len, &mut hdr);
-    out[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
-
-    // Body = plaintext || content_type, then AEAD seals in-place and
-    // appends the 16-byte tag. AAD = the unified header.
-    // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-    // checked against record length before each deref.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            plaintext.as_ptr(),
-            out.as_mut_ptr().add(DTLS_UNIFIED_HDR_LEN),
-            plaintext.len(),
-        );
-    }
-    out[DTLS_UNIFIED_HDR_LEN + plaintext.len()] = content_type;
-
-    let data_len = plaintext.len() + 1;
-    let nonce = keys.nonce();
-
-    let body_off = DTLS_UNIFIED_HDR_LEN;
-    match suite {
-        CipherSuite::ChaCha20Poly1305 => {
-            let mut key = [0u8; 32];
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 32);
-            }
-            let tag = chacha20_poly1305_encrypt(
-                &key,
-                &nonce,
-                &hdr,
-                &mut out[body_off..body_off + data_len],
-            );
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    tag.as_ptr(),
-                    out.as_mut_ptr().add(body_off + data_len),
-                    16,
-                );
-            }
-            zeroize(&mut key);
-        }
-        CipherSuite::Aes128Gcm => {
-            let mut key = [0u8; 16];
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 16);
-            }
-            let gcm = AesGcm::new_128(&key);
-            let tag = gcm.encrypt(&nonce, &hdr, &mut out[body_off..body_off + data_len]);
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    tag.as_ptr(),
-                    out.as_mut_ptr().add(body_off + data_len),
-                    16,
-                );
-            }
-            zeroize(&mut key);
-        }
-        CipherSuite::Aes256Gcm => {
-            let mut key = [0u8; 32];
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 32);
-            }
-            let gcm = AesGcm::new_256(&key);
-            let tag = gcm.encrypt(&nonce, &hdr, &mut out[body_off..body_off + data_len]);
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    tag.as_ptr(),
-                    out.as_mut_ptr().add(body_off + data_len),
-                    16,
-                );
-            }
-            zeroize(&mut key);
-        }
-    }
-
-    // DTLS uses an explicit per-record seq in the unified header
-    // (state.send_seq) — the TrafficKeys.seq we just touched is
-    // re-synced at the top of every call (line above). Advancing
-    // here keeps the conventional invariant; the bool return is
-    // discarded because the DTLS path's send_seq is the
-    // authoritative counter for the record we just emitted.
-    let _ = keys.advance_seq();
-    state.send_seq = state.send_seq.wrapping_add(1);
+    out[0] = COOKIE_VERSION;
+    out[1] = (c.suite_id >> 8) as u8;
+    out[2] = c.suite_id as u8;
+    out[3] = (c.group >> 8) as u8;
+    out[4] = c.group as u8;
+    out[5] = c.hash_len as u8;
+    out[COOKIE_PREFIX_LEN..head_len].copy_from_slice(&c.hash[..c.hash_len]);
+    let tag = cookie_tag(key, ip, port, &out[..head_len]);
+    out[head_len..total].copy_from_slice(&tag);
     total
 }
 
-/// Decrypt a DTLS 1.3 record. `record` is the full datagram payload
-/// (unified_header + encrypted_record). On success returns
-/// `Some((plaintext_len, inner_content_type, recovered_seq))` and the
-/// plaintext is in-place at `record[DTLS_UNIFIED_HDR_LEN..]`. On
-/// failure (bad MAC / replay / malformed) returns None.
-pub fn decrypt_dtls_record(
-    suite: CipherSuite,
-    keys: &mut TrafficKeys,
-    state: &mut DtlsRecord,
-    record: &mut [u8],
-) -> Option<(usize, u8, u64)> {
-    if record.len() < DTLS_UNIFIED_HDR_LEN + 17 {
+/// Constant-time equality of two 32-byte tags.
+fn tag_eq(a: &[u8; COOKIE_TAG_LEN], b: &[u8; COOKIE_TAG_LEN]) -> bool {
+    let mut diff: u8 = 0;
+    let mut i = 0;
+    while i < COOKIE_TAG_LEN {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// Opens a cookie under either key (the current and the previous
+/// secret) for the given client address. Tag comparison is constant
+/// time and both keys are always tried.
+pub fn cookie_open(keys: &[[u8; 32]; 2], ip: &[u8; 4], port: u16, cookie: &[u8]) -> Option<Cookie> {
+    if cookie.len() < COOKIE_PREFIX_LEN + COOKIE_TAG_LEN || cookie[0] != COOKIE_VERSION {
         return None;
     }
-    let _epoch_lo = parse_dtls_header_byte(record[0])?;
-    let seq16 = ((record[1] as u16) << 8) | (record[2] as u16);
-    let enc_len = ((record[3] as usize) << 8) | (record[4] as usize);
-    // RFC 9147 §4: encrypted_record length covers ciphertext + 16-byte
-    // AEAD tag. Reject anything too short for even the tag before
-    // computing tag_start; otherwise `body_off + enc_len - 16` underflows
-    // on malformed input and feeds out-of-bounds offsets to the unsafe
-    // copy below.
-    if enc_len < 16 || record.len() < DTLS_UNIFIED_HDR_LEN + enc_len {
+    let hash_len = cookie[5] as usize;
+    if !cookie_hash_len_ok(hash_len) {
         return None;
     }
-
-    let seq = recover_seq(state.recv_high, seq16);
-
-    // AAD is the literal 5-byte header on the wire.
-    let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
-    hdr.copy_from_slice(&record[..DTLS_UNIFIED_HDR_LEN]);
-
-    keys.seq = seq;
-    let nonce = keys.nonce();
-
-    let body_off = DTLS_UNIFIED_HDR_LEN;
-    let tag_start = body_off + enc_len - 16;
-    let mut tag = [0u8; 16];
-    // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-    // checked against record length before each deref.
-    unsafe {
-        core::ptr::copy_nonoverlapping(record.as_ptr().add(tag_start), tag.as_mut_ptr(), 16);
+    let head_len = COOKIE_PREFIX_LEN + hash_len;
+    if cookie.len() != head_len + COOKIE_TAG_LEN {
+        return None;
     }
-
-    let ok = match suite {
-        CipherSuite::ChaCha20Poly1305 => {
-            let mut key = [0u8; 32];
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 32);
-            }
-            let r = chacha20_poly1305_decrypt(
-                &key,
-                &nonce,
-                &hdr,
-                &mut record[body_off..tag_start],
-                &tag,
-            );
-            zeroize(&mut key);
-            r
-        }
-        CipherSuite::Aes128Gcm => {
-            let mut key = [0u8; 16];
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 16);
-            }
-            let gcm = AesGcm::new_128(&key);
-            let r = gcm.decrypt(&nonce, &hdr, &mut record[body_off..tag_start], &tag);
-            zeroize(&mut key);
-            r
-        }
-        CipherSuite::Aes256Gcm => {
-            let mut key = [0u8; 32];
-            // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 32);
-            }
-            let gcm = AesGcm::new_256(&key);
-            let r = gcm.decrypt(&nonce, &hdr, &mut record[body_off..tag_start], &tag);
-            zeroize(&mut key);
-            r
-        }
+    let mut tag = [0u8; COOKIE_TAG_LEN];
+    tag.copy_from_slice(&cookie[head_len..]);
+    let head = &cookie[..head_len];
+    let t0 = cookie_tag(&keys[0], ip, port, head);
+    let t1 = cookie_tag(&keys[1], ip, port, head);
+    let ok0 = tag_eq(&t0, &tag);
+    let ok1 = tag_eq(&t1, &tag);
+    if !(ok0 | ok1) {
+        return None;
+    }
+    let mut c = Cookie {
+        suite_id: ((cookie[1] as u16) << 8) | (cookie[2] as u16),
+        group: ((cookie[3] as u16) << 8) | (cookie[4] as u16),
+        hash: [0u8; 48],
+        hash_len,
     };
-    zeroize(&mut tag);
-    if !ok {
-        return None;
-    }
-
-    // Replay check is only valid AFTER MAC verification — otherwise a
-    // forged seq number could shift the window without authenticating.
-    if !check_replay(state, seq) {
-        return None;
-    }
-
-    // Find inner content type (last non-zero byte of decrypted body).
-    let mut pt_len = enc_len - 16;
-    while pt_len > 0 && record[body_off + pt_len - 1] == 0 {
-        pt_len -= 1;
-    }
-    if pt_len == 0 {
-        return None;
-    }
-    pt_len -= 1;
-    let inner_type = record[body_off + pt_len];
-    // SAFETY: pointer arithmetic over the DTLS record buffer; bounds
-    // checked against record length before each deref.
-    unsafe {
-        core::ptr::write_volatile(record.as_mut_ptr().add(body_off + pt_len), 0);
-    }
-    Some((pt_len, inner_type, seq))
+    c.hash[..hash_len].copy_from_slice(&cookie[COOKIE_PREFIX_LEN..head_len]);
+    Some(c)
 }
-
-// ----------------------------------------------------------------------
-// Handshake fragmentation reassembly (RFC 9147 §5.5)
-//
-// DTLS handshake messages are framed with a 12-byte per-fragment header:
-//
-//   uint8  msg_type;            // 0 (offset 0)
-//   uint24 length;              // 1..3   total message length
-//   uint16 message_seq;         // 4..5
-//   uint24 fragment_offset;     // 6..8
-//   uint24 fragment_length;     // 9..11
-//   opaque body[fragment_length]; // 12..
-//
-// The reassembler tracks a single in-progress message identified by
-// `message_seq`. Out-of-order fragments are accepted; the message is
-// "complete" when the union of all fragment ranges covers [0, length).
-// ----------------------------------------------------------------------
-
-pub const DTLS_HS_HEADER_LEN: usize = 12;
-/// Per-peer DTLS handshake reassembly buffer.
-///
-/// **aarch64** — 8 KiB. Sized to fit a TLS 1.3 server flight with a
-/// non-trivial certificate chain + extensions; the 4 KiB original
-/// dropped fragments for any peer with a chain larger than ~3 KiB.
-///
-/// **embedded** — 4 KiB. Stays under the rp2350 / wasm32 module
-/// state budget; chain-bearing peers will fail at fragment-overflow
-/// rather than silently truncate.
-#[cfg(target_arch = "aarch64")]
-pub const DTLS_HS_REASSEMBLY_BUF: usize = 8192;
-#[cfg(not(target_arch = "aarch64"))]
-pub const DTLS_HS_REASSEMBLY_BUF: usize = 4096;
-
-pub struct DtlsHandshakeReassembler {
-    pub message_seq: u16,
-    pub msg_type: u8,
-    pub total_len: usize,
-    pub buf: [u8; DTLS_HS_REASSEMBLY_BUF],
-    /// Bitmap of received bytes — bit i = 1 if `buf[i]` filled.
-    pub seen: [u8; DTLS_HS_REASSEMBLY_BUF / 8],
-    pub active: bool,
-}
-
-impl Default for DtlsHandshakeReassembler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DtlsHandshakeReassembler {
-    pub const fn new() -> Self {
-        Self {
-            message_seq: 0,
-            msg_type: 0,
-            total_len: 0,
-            buf: [0; DTLS_HS_REASSEMBLY_BUF],
-            seen: [0; DTLS_HS_REASSEMBLY_BUF / 8],
-            active: false,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.active = false;
-        self.total_len = 0;
-        let mut i = 0;
-        while i < DTLS_HS_REASSEMBLY_BUF / 8 {
-            self.seen[i] = 0;
-            i += 1;
-        }
-    }
-
-    /// Feed a fragment. Returns true when the message is complete and
-    /// `self.buf[..self.total_len]` contains the assembled handshake
-    /// message body (without the per-fragment header).
-    pub fn feed(&mut self, fragment: &[u8]) -> bool {
-        if fragment.len() < DTLS_HS_HEADER_LEN {
-            return false;
-        }
-        let msg_type = fragment[0];
-        let length =
-            ((fragment[1] as usize) << 16) | ((fragment[2] as usize) << 8) | (fragment[3] as usize);
-        let message_seq = ((fragment[4] as u16) << 8) | (fragment[5] as u16);
-        let frag_off =
-            ((fragment[6] as usize) << 16) | ((fragment[7] as usize) << 8) | (fragment[8] as usize);
-        let frag_len = ((fragment[9] as usize) << 16)
-            | ((fragment[10] as usize) << 8)
-            | (fragment[11] as usize);
-        if fragment.len() < DTLS_HS_HEADER_LEN + frag_len {
-            return false;
-        }
-        if length > DTLS_HS_REASSEMBLY_BUF {
-            return false;
-        }
-        if frag_off + frag_len > length {
-            return false;
-        }
-
-        if !self.active || self.message_seq != message_seq {
-            self.reset();
-            self.message_seq = message_seq;
-            self.msg_type = msg_type;
-            self.total_len = length;
-            self.active = true;
-        } else if self.msg_type != msg_type || self.total_len != length {
-            // Mismatched header for the same message_seq — protocol error.
-            return false;
-        }
-
-        let body = &fragment[DTLS_HS_HEADER_LEN..DTLS_HS_HEADER_LEN + frag_len];
-        let mut i = 0;
-        while i < frag_len {
-            self.buf[frag_off + i] = body[i];
-            let bit = frag_off + i;
-            self.seen[bit / 8] |= 1u8 << (bit % 8);
-            i += 1;
-        }
-
-        // Check completion — all bits in [0, total_len) must be set.
-        let mut bit = 0;
-        while bit < self.total_len {
-            if self.seen[bit / 8] & (1u8 << (bit % 8)) == 0 {
-                return false;
-            }
-            bit += 1;
-        }
-        true
-    }
-}
-
-// ----------------------------------------------------------------------
-// Retransmission timer (RFC 9147 §5.8)
-//
-// DTLS 1.3 keeps a single "current flight" buffer. On a timer expiry
-// (initial 1s, exponential backoff up to 60s), the entire flight is
-// replayed. The timer is cleared when an ACK or the next flight is
-// received from the peer.
-// ----------------------------------------------------------------------
-
-pub struct DtlsRetxTimer {
-    /// Wall-clock millis when the current flight was last sent. 0 = idle.
-    pub last_send_ms: u64,
-    /// Current backoff in millis. Doubles on each retx, clamped to 60_000.
-    pub interval_ms: u32,
-    /// Number of consecutive retransmissions without progress. Caller
-    /// gives up at some application-defined cap (typical: 4-6).
-    pub retx_count: u8,
-}
-
-impl Default for DtlsRetxTimer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DtlsRetxTimer {
-    pub const INITIAL_MS: u32 = 1_000;
-    pub const MAX_MS: u32 = 60_000;
-
-    pub const fn new() -> Self {
-        Self {
-            last_send_ms: 0,
-            interval_ms: Self::INITIAL_MS,
-            retx_count: 0,
-        }
-    }
-
-    /// Mark a fresh flight just sent. Resets backoff.
-    pub fn arm(&mut self, now_ms: u64) {
-        self.last_send_ms = now_ms;
-        self.interval_ms = Self::INITIAL_MS;
-        self.retx_count = 0;
-    }
-
-    /// Clear on ACK or next-flight receive.
-    pub fn disarm(&mut self) {
-        self.last_send_ms = 0;
-        self.interval_ms = Self::INITIAL_MS;
-        self.retx_count = 0;
-    }
-
-    /// True if `now_ms` has reached the next retx deadline.
-    pub fn should_retx(&self, now_ms: u64) -> bool {
-        if self.last_send_ms == 0 {
-            return false;
-        }
-        now_ms.wrapping_sub(self.last_send_ms) >= self.interval_ms as u64
-    }
-
-    /// Mark a retx just sent. Doubles backoff up to MAX_MS.
-    pub fn record_retx(&mut self, now_ms: u64) {
-        self.last_send_ms = now_ms;
-        self.retx_count = self.retx_count.saturating_add(1);
-        let next = (self.interval_ms as u64).saturating_mul(2);
-        self.interval_ms = if next > Self::MAX_MS as u64 {
-            Self::MAX_MS
-        } else {
-            next as u32
-        };
-    }
-}
-
-// ----------------------------------------------------------------------
-// DTLS ↔ HandshakeDriver bridge
-//
-// HandshakeDriver consumes/produces TLS-style 4-byte-headered handshake
-// messages via `feed_handshake` / `poll_handshake`. DTLS uses a 12-byte
-// handshake header (type | 24-bit length | 16-bit message_seq |
-// 24-bit fragment_offset | 24-bit fragment_length). The bridge
-// converts between the two formats on each direction and applies
-// DTLS record protection.
-//
-// Conventions:
-// - Inbound bridge: caller passes a single datagram (== one DTLS
-//   ciphertext record). Bridge decrypts, parses the DTLS handshake
-//   header, feeds the fragment into a reassembler. When a complete
-//   handshake message is assembled, the bridge prepends a TLS-style
-//   4-byte header (type | 24-bit length) and pushes the result into
-//   `driver.in_buf` via the queue API.
-// - Outbound bridge: caller polls `driver.out_buf` for one complete
-//   TLS-headered message (4-byte header + body), then the bridge
-//   wraps the body in a DTLS handshake header (with the supplied
-//   `message_seq` + zero fragment offset + total length as
-//   fragment_length — i.e. one fragment per message — and emits one
-//   DTLS record into `out`.
-//
-// Fragmentation across MTU is not yet handled; messages must fit in
-// the caller-supplied output datagram. ServerHello and Finished
-// always do; Certificate may need fragmentation in production
-// deployments. `dtls_emit_handshake_fragmented` is the planned
-// extension point.
-// ----------------------------------------------------------------------
-
-/// Consume one inbound DTLS record (`datagram`) — Initial-level
-/// records are plaintext CT_HANDSHAKE; later levels are AEAD-sealed.
-/// On success the contained handshake fragment is fed into
-/// `reassembler`; if the message becomes complete, a TLS-style
-/// 4-byte-headered message is appended to `driver.in_buf`.
-///
-/// Returns `(inner_content_type, recovered_seq, plaintext_len)`
-/// so the caller can route alerts / app data appropriately AND
-/// ACK the exact record-number the record carried (RFC 9147 §7 —
-/// ACKs must reference the recovered seq, not a synthesised next-
-/// seq) AND inspect the plaintext body (e.g. parse a CT_DTLS_ACK
-/// payload before disarming the retx timer). The plaintext body
-/// lives at `datagram[DTLS_UNIFIED_HDR_LEN..DTLS_UNIFIED_HDR_LEN
-/// + plaintext_len]` after the call.
-///
-/// Returns None on a malformed or undecryptable record.
-///
-/// `read_keys` is the AEAD state for the current inbound EncLevel.
-/// `state` holds the per-direction sequence counter / replay window.
-/// `is_initial = true` means the record is plaintext (no AEAD).
-///
-/// # Safety
-/// `datagram` is a kernel-supplied buffer; the body bounds-checks every
-/// read against `datagram.len()` and the AEAD verification rejects
-/// modified ciphertexts before any out-of-bounds write.
-pub unsafe fn dtls_recv_into_driver(
-    suite: CipherSuite,
-    is_initial: bool,
-    read_keys: &mut TrafficKeys,
-    state: &mut DtlsRecord,
-    reassembler: &mut DtlsHandshakeReassembler,
-    driver: &mut HandshakeDriver,
-    datagram: &mut [u8],
-) -> Option<(u8, u64, usize)> {
-    let (payload_len, recovered_seq) = if is_initial {
-        // Plaintext CT_HANDSHAKE record per DTLS 1.3 §4 — same unified
-        // header form, but `epoch == 0` and no AEAD seal. Body is the
-        // handshake fragment in the clear, with no inner content_type
-        // suffix.
-        if datagram.len() < DTLS_UNIFIED_HDR_LEN + 1 {
-            return None;
-        }
-        let _epoch = parse_dtls_header_byte(datagram[0])?;
-        let seq16 = ((datagram[1] as u16) << 8) | (datagram[2] as u16);
-        let body_len = ((datagram[3] as usize) << 8) | (datagram[4] as usize);
-        if datagram.len() < DTLS_UNIFIED_HDR_LEN + body_len {
-            return None;
-        }
-        let seq = recover_seq(state.recv_high, seq16);
-        if !check_replay(state, seq) {
-            return None;
-        }
-        (body_len, seq)
-    } else {
-        let (pt_len, inner_type, seq) = decrypt_dtls_record(suite, read_keys, state, datagram)?;
-        if inner_type != 22u8 {
-            // CT_HANDSHAKE = 22. Other inner types (alerts, app
-            // data, RFC 9147 §7 ACK records) are returned to
-            // caller paired with the recovered seq + the
-            // plaintext length so the caller can inspect the body
-            // at `datagram[DTLS_UNIFIED_HDR_LEN..DTLS_UNIFIED_HDR_LEN + pt_len]`.
-            return Some((inner_type, seq, pt_len));
-        }
-        (pt_len, seq)
-    };
-    let payload = &datagram[DTLS_UNIFIED_HDR_LEN..DTLS_UNIFIED_HDR_LEN + payload_len];
-
-    if !reassembler.feed(payload) {
-        return Some((22u8, recovered_seq, payload_len)); // Fragment accepted, message not yet complete.
-    }
-
-    // Message complete — push to driver.in_buf with a TLS-style
-    // 4-byte handshake header (type | 24-bit length).
-    let total = reassembler.total_len;
-    let mut hdr_and_body = [0u8; DTLS_HS_REASSEMBLY_BUF + 4];
-    hdr_and_body[0] = reassembler.msg_type;
-    hdr_and_body[1] = (total >> 16) as u8;
-    hdr_and_body[2] = (total >> 8) as u8;
-    hdr_and_body[3] = total as u8;
-    core::ptr::copy_nonoverlapping(
-        reassembler.buf.as_ptr(),
-        hdr_and_body.as_mut_ptr().add(4),
-        total,
-    );
-    let _ = driver.feed_handshake(EncLevel::Handshake, &hdr_and_body[..4 + total]);
-    reassembler.reset();
-    Some((22u8, recovered_seq, payload_len))
-}
-
-/// Maximum body bytes per DTLS handshake fragment. Sized so a record
-/// fits in a 1500-byte MTU after the unified-header (5) + DTLS-handshake
-/// header (12) + AEAD content_type (1) + tag (16) overhead = 34 bytes
-/// of framing on top of the body. We pick 1024 to leave headroom for
-/// IPv4/IPv6 + UDP headers (28-48 bytes) on the wire.
-pub const DTLS_HS_MAX_FRAGMENT: usize = 1024;
-
-impl DtlsEndpoint {
-    /// Emit ONE DTLS record carrying the next outstanding fragment of the
-    /// head-of-queue handshake message in `driver.out_buf`. Each fragment
-    /// is at most `DTLS_HS_MAX_FRAGMENT` body bytes; subsequent fragments
-    /// share `message_seq` and advance `fragment_offset`. The caller is
-    /// expected to invoke this once per outbound datagram (loop in their
-    /// drain) so each fragment ships in its own UDP packet.
-    ///
-    /// Returns the number of bytes written, or 0 if no message is queued
-    /// or `out` is too small. Once all fragments of a message are emitted,
-    /// the message is consumed from `driver.out_buf`, `next_send_msg_seq`
-    /// is bumped, and `current_frag_off` is reset to 0.
-    ///
-    /// # Safety
-    /// `out` is a caller-supplied buffer sized at least `DTLS_HS_MAX_FRAGMENT
-    /// + 34` bytes. The body bounds-checks every write against `out.len()`.
-    pub unsafe fn emit_from_driver(&mut self, out: &mut [u8]) -> usize {
-        let suite = self.driver.suite;
-        let is_initial = self.send_is_initial();
-        let DtlsEndpoint {
-            driver,
-            write_keys,
-            send_state: state,
-            next_send_msg_seq,
-            current_frag_off: frag_off_state,
-            ..
-        } = self;
-        if driver.out_len < 4 {
-            return 0;
-        }
-        let msg_type = driver.out_buf[0];
-        let body_len = ((driver.out_buf[1] as usize) << 16)
-            | ((driver.out_buf[2] as usize) << 8)
-            | (driver.out_buf[3] as usize);
-        let total_tls = 4 + body_len;
-        if driver.out_len < total_tls {
-            return 0;
-        }
-
-        let frag_off = *frag_off_state;
-        if frag_off >= body_len {
-            // Stale state — reset and treat as start of new message.
-            *frag_off_state = 0;
-            return 0;
-        }
-        let frag_len = (body_len - frag_off).min(DTLS_HS_MAX_FRAGMENT);
-        let mseq = *next_send_msg_seq;
-
-        let dtls_msg_len = DTLS_HS_HEADER_LEN + frag_len;
-        let mut dtls_msg = [0u8; DTLS_HS_HEADER_LEN + DTLS_HS_MAX_FRAGMENT];
-        dtls_msg[0] = msg_type;
-        dtls_msg[1] = (body_len >> 16) as u8;
-        dtls_msg[2] = (body_len >> 8) as u8;
-        dtls_msg[3] = body_len as u8;
-        dtls_msg[4] = (mseq >> 8) as u8;
-        dtls_msg[5] = mseq as u8;
-        dtls_msg[6] = (frag_off >> 16) as u8;
-        dtls_msg[7] = (frag_off >> 8) as u8;
-        dtls_msg[8] = frag_off as u8;
-        dtls_msg[9] = (frag_len >> 16) as u8;
-        dtls_msg[10] = (frag_len >> 8) as u8;
-        dtls_msg[11] = frag_len as u8;
-        core::ptr::copy_nonoverlapping(
-            driver.out_buf.as_ptr().add(4 + frag_off),
-            dtls_msg.as_mut_ptr().add(DTLS_HS_HEADER_LEN),
-            frag_len,
-        );
-
-        let written = if is_initial {
-            let total = DTLS_UNIFIED_HDR_LEN + dtls_msg_len;
-            if out.len() < total {
-                return 0;
-            }
-            let mut hdr = [0u8; DTLS_UNIFIED_HDR_LEN];
-            build_dtls_header(state.epoch, state.send_seq, dtls_msg_len, &mut hdr);
-            out[..DTLS_UNIFIED_HDR_LEN].copy_from_slice(&hdr);
-            core::ptr::copy_nonoverlapping(
-                dtls_msg.as_ptr(),
-                out.as_mut_ptr().add(DTLS_UNIFIED_HDR_LEN),
-                dtls_msg_len,
-            );
-            state.send_seq = state.send_seq.wrapping_add(1);
-            total
-        } else {
-            encrypt_dtls_record(
-                suite,
-                write_keys,
-                state,
-                22u8,
-                &dtls_msg[..dtls_msg_len],
-                out,
-            )
-        };
-
-        if written == 0 {
-            return 0;
-        }
-        *frag_off_state = frag_off + frag_len;
-        if *frag_off_state >= body_len {
-            // Last fragment — consume the TLS-headered message and advance.
-            let remain = driver.out_len - total_tls;
-            if remain > 0 {
-                core::ptr::copy(
-                    driver.out_buf.as_ptr().add(total_tls),
-                    driver.out_buf.as_mut_ptr(),
-                    remain,
-                );
-            }
-            driver.out_len = remain;
-            *next_send_msg_seq = next_send_msg_seq.wrapping_add(1);
-            *frag_off_state = 0;
-        }
-        written
-    }
-}
-
-/// All DTLS-side state owed by a single endpoint (one peer).
-/// A DTLS server keeps one of these per accepted client (keyed by
-/// peer addr); a DTLS client keeps exactly one. Reuses the existing
-/// HandshakeDriver verbatim — every TLS 1.3 handshake state, key
-/// schedule, and transcript hasher is shared with the TLS-over-TCP
-/// path.
-pub struct DtlsEndpoint {
-    pub driver: HandshakeDriver,
-    pub read_keys: TrafficKeys,
-    pub write_keys: TrafficKeys,
-    pub recv_state: DtlsRecord,
-    pub send_state: DtlsRecord,
-    pub reassembler: DtlsHandshakeReassembler,
-    pub retx_timer: DtlsRetxTimer,
-    pub next_send_msg_seq: u16,
-    pub next_recv_msg_seq: u16,
-    /// Offset within the head-of-queue handshake message in
-    /// `driver.out_buf` for the next fragment we'll emit. Cleared
-    /// once the message is fully drained.
-    pub current_frag_off: usize,
-}
-
-impl Default for DtlsEndpoint {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DtlsEndpoint {
-    pub const fn new() -> Self {
-        Self {
-            driver: HandshakeDriver::empty(),
-            read_keys: TrafficKeys::empty(),
-            write_keys: TrafficKeys::empty(),
-            recv_state: DtlsRecord::new(),
-            send_state: DtlsRecord::new(),
-            reassembler: DtlsHandshakeReassembler::new(),
-            retx_timer: DtlsRetxTimer::new(),
-            next_send_msg_seq: 0,
-            next_recv_msg_seq: 0,
-            current_frag_off: 0,
-        }
-    }
-
-    /// Whether the inbound level is Initial (no AEAD on records).
-    pub fn recv_is_initial(&self) -> bool {
-        self.read_keys.key_len == 0
-    }
-
-    /// Whether the outbound level is Initial (no AEAD on records).
-    pub fn send_is_initial(&self) -> bool {
-        self.write_keys.key_len == 0
-    }
-}
-
-// ----------------------------------------------------------------------
-// DTLS module entry point — wiring guide (deferred work)
-//
-// A live DTLS server module's `module_step` would do, per accepted peer:
-//
-//   1. On MSG_DG_RX_FROM with peer addr P, pkt = datagram payload:
-//        let ep = endpoint_for_peer(P);  // or allocate-on-first-CH
-//        let inner = dtls_recv_into_driver(
-//            ep.driver.suite,
-//            ep.recv_is_initial(),
-//            &mut ep.read_keys,
-//            &mut ep.recv_state,
-//            &mut ep.reassembler,
-//            &mut ep.driver,
-//            pkt);
-//        if inner == Some(22) { /* handshake bytes are now in driver.in_buf */ }
-//
-//   2. Run the same `pump_session` loop the TLS path runs
-//      (mod.rs::pump_session is record-agnostic — it reads from
-//       driver.in_buf, writes to driver.out_buf). On key derivation
-//      transitions, populate ep.read_keys / ep.write_keys from
-//      driver.read_secret(EncLevel::Handshake | OneRtt, send) and
-//      rotate ep.recv_state.epoch / ep.send_state.epoch. After
-//      derive_handshake_keys, increment epoch to 2 (RFC 9147 §6.1
-//      labels Initial=0, EarlyData=1, Handshake=2, Application=3).
-//
-//   3. After each pump step, drain driver.out_buf:
-//        let n = ep.emit_from_driver(&mut datagram_out);
-//        if n > 0 { CMD_DG_SEND_TO peer P with datagram_out[..n] }
-//
-//   4. Arm `ep.retx_timer.arm(now_ms)` after sending each handshake
-//      flight; on `should_retx(now_ms)` resend the saved last flight
-//      and call `record_retx(now_ms)`.
-//
-//   5. After `driver.is_handshake_complete()`, application data on
-//      clear_in goes through `encrypt_dtls_record` with `ep.write_keys`
-//      and the OneRtt epoch; inbound app records go through
-//      `decrypt_dtls_record` and forward to clear_out.
-//
-// Fragmentation: real deployments split handshake messages > MTU
-// across multiple DTLS records by emitting multiple
-// `DtlsEndpoint::emit_from_driver` calls with adjusted fragment_offset /
-// fragment_length in the DTLS handshake header. The reassembler
-// already accepts out-of-order fragments via its bitmap.
-//
-// Single-session vs many: keep a `[DtlsEndpoint; N]` table keyed by
-// (peer_ip, peer_port). DTLS connection migration via Connection IDs
-// (RFC 9146) is a follow-up; without CIDs, peer-addr matching
-// suffices for typical NAT-stable clients.
-// ----------------------------------------------------------------------

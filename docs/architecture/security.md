@@ -416,6 +416,18 @@ build-time form, `${file:<path>}`, embeds the file instead, for targets
 with no file surface at runtime; a process host's image refuses it, and a
 credential named both ways refuses to construct.
 
+`tls` builds in two variants (modules/foundation/tls/manifest.toml
+`[[variant]]`). `full` is every role on every transport. `stream_client` is
+a TLS 1.3 client over a stream for the small parts that dial out and never
+listen: no server role, no DTLS, no continuity surface (`cont_in` /
+`cont_out` and the `transport.anchor.stream.secure` claim are omitted), no
+credentials read from files, no `trust: system`, and chains verified under
+ECDSA or Ed25519 only — the RSA and ML-DSA verification is not linked, so
+an RSA or ML-DSA anchor is refused. Each of those is refused at
+construction, named in the log, rather than failing a later handshake for a
+reason the graph never stated. Its identity, when it has one, is embedded
+or born in the vault.
+
 The TLS module claims the vault in its manifest whenever it has an
 identity. At `module_new`, a P-256 or RSA identity key is deposited with
 `STORE` and the in-module key bytes are wiped with volatile writes, so
@@ -571,8 +583,8 @@ the P-256 result's affine conversion is a Fermat inversion folded in
 behind the ladder rather than one call. Verification inverts only public
 values and uses a binary extended Euclid for them.
 
-The MCU-class targets run the embedded profile of the module: one session,
-one DTLS peer, no continuity shadow, and P-256 as the only key-exchange
+The MCU-class targets run the embedded profile of the module: one session
+(a stream or a datagram one), no continuity shadow, and P-256 as the only key-exchange
 group offered (X25519 is offered on the aarch64 builds). What bounds a
 handshake on such a target is its ladders and walks, which is why the step
 budget is expressed in scalar bits. An RSA chain verifies faster than an
@@ -699,6 +711,31 @@ anchored window that cannot take the next record holds the record back
 connection without the grant (every connection of the host net provider, any `ip`
 connection on a channel shared with a plaintext consumer) holds no window
 and is never sent a `stream_retx` frame.
+
+### Record size agreement
+
+A `tls` instance tells its peer how large a protected record it takes.
+In both roles it offers RFC 8449 `record_size_limit`, the receive buffer
+less the record header and the AEAD tag (a whole TLS 1.3 record where the
+buffer holds one, 4075 bytes on the 4 KiB targets), and the client offers
+RFC 6066 `max_fragment_length` beside it, the largest fragment class whose
+protected record fits, for a server that implements only the older
+extension. A server answers a limit with its own limit and a bare
+fragment code with the same code, never both; a client refuses an
+EncryptedExtensions that names a limit it did not offer, a limit under 64
+or a fragment code outside the four defined. Each session then caps its
+own records, handshake and application alike, at what the peer agreed to:
+a Certificate longer than the peer's limit goes across several records,
+and a `CMD_SEND` is split at the agreed size, not at the sender's own.
+
+An inbound record larger than the buffer fails the session at its own
+site with a log line naming both sizes. A client with a 4 KiB buffer
+therefore speaks only to servers honouring one of the two extensions;
+Go's `crypto/tls` honours neither and writes 16 KiB records, so a graph
+dialling such a server from a Cortex-M target does not compose: the
+`ota_registry` module, whose server is one, is limited to the `bcm2712`
+target by its manifest's `hardware_targets`, as `trust: system` is refused
+off-host.
 
 ### Who commands a provider
 

@@ -1041,7 +1041,13 @@ fn check_param_rule_tags(input: &Path, manifest: &Manifest, schema: &[u8]) -> Re
     // A per-param heap rule counts integer params by value, and restates
     // each one's schema default — the count of an instance that leaves it
     // unset.
-    for term in manifest.heap_per_param.iter().flat_map(|r| &r.params) {
+    let wired_terms = manifest.heap_when_wired.iter().flat_map(|r| &r.params);
+    for term in manifest
+        .heap_per_param
+        .iter()
+        .flat_map(|r| &r.params)
+        .chain(wired_terms)
+    {
         match params.iter().find(|p| p.0 == term.tag) {
             // `schema::ParamType` ids: 0 `u8`, 1 `u16`, 2 `u32`.
             Some((_, 0..=2, name, default)) if *default != term.default => {
@@ -2061,6 +2067,60 @@ content_type = "NetProto"
             e.contains("heap_per_demand.base` is 4096 B") && e.contains("set `base` to 8192"),
             "{e}"
         );
+    }
+
+    /// `heap_when_wired` names a declared port and adds to a figure another
+    /// rule states; its terms are held to the schema like `heap_per_param`'s;
+    /// a variant that omits the port drops the rule.
+    #[test]
+    fn heap_when_wired_is_held_to_the_module_and_its_ports() {
+        const TOML: &str = "version = \"1.0.0\"\n\
+            [[ports]]\nname = \"cont_in\"\ndirection = \"input\"\nindex = 2\n\
+            content_type = \"OctetStream\"\n\
+            [[variant]]\nname = \"full\"\nfeatures = []\ndefault = true\n\
+            [[variant]]\nname = \"client\"\nfeatures = [\"client\"]\nomit_ports = [\"cont_in\"]\n\
+            [capacities]\n\
+            heap_per_param = { base = 64, params = [{ tag = 3, default = 2, bytes_each = 100 }] }\n\
+            heap_when_wired = [{ port = \"cont_in\", bytes = { default = 5000, thumbv6m = 500 }, \
+            params = [{ tag = 3, default = 2, bytes_each = 40 }] }]\n";
+        let mut m = Manifest::from_toml_str_for_target(TOML, Some("thumbv6m")).unwrap();
+        let rule = &m.heap_when_wired[0];
+        assert_eq!((rule.port.as_str(), rule.bytes), ("cont_in", 500));
+        assert_eq!(rule.extra_for(&[]), (500 + 80, vec![(3, 2, 40)]));
+        let p = Path::new("tc.elf");
+        let schema = |default: u32| {
+            let mut s = vec![0x53, 0x50, 1, 1];
+            s.extend_from_slice(&crate::schema::raw_param(3, 1, default, "sessions"));
+            s
+        };
+        check_param_rule_tags(p, &m, &schema(2)).expect("a u16 defaulting to 2");
+        let e = check_param_rule_tags(p, &m, &schema(9))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("defaults to 9"), "{e}");
+        m.apply_variant("client").unwrap();
+        assert!(
+            m.heap_when_wired.is_empty(),
+            "the omitted port takes its rule"
+        );
+
+        let e = Manifest::from_toml_str_for_target(
+            &TOML.replace("port = \"cont_in\"", "port = \"nowhere\""),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("names port `nowhere`"), "{e}");
+        let e = Manifest::from_toml_str_for_target(
+            &TOML.replace(
+                "heap_per_param = { base = 64, params = [{ tag = 3, default = 2, bytes_each = 100 }] }\n",
+                "",
+            ),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("which no rule states"), "{e}");
     }
 
     /// `heap_per_param` is held at pack to the module: its `base` to the

@@ -1711,6 +1711,25 @@ pub(crate) fn integration_sites_for(
             ],
         ));
     }
+    // The `tls` `stream_client` variant is the same mounted sources under
+    // its feature, so its suite is a build of its own: every other suite
+    // tests the full variant.
+    let stream_client = root.join("tests/harness/tests/tls_stream_client.rs");
+    if has_harness && stream_client.is_file() {
+        out.push((
+            "cargo-test (tls stream_client)",
+            root.join("tests/harness"),
+            vec![
+                "test",
+                "--target",
+                HARNESS_TARGET,
+                "--features",
+                "stream_client",
+                "--test",
+                "tls_stream_client",
+            ],
+        ));
+    }
     if host_tools.is_none() && has_cargo && has_root_tests {
         out.push((
             "cargo-test (integration)",

@@ -1688,6 +1688,7 @@ fn declares_raw_arena(module: &Value, manifest: Option<&Manifest>) -> bool {
                 m.capacities.get("raw_arena").is_some_and(|&v| v != 0)
                     || m.heap_from_params.is_some()
                     || m.heap_per_param.is_some()
+                    || !m.heap_when_wired.is_empty()
             })
         })
 }
@@ -1737,7 +1738,9 @@ impl HeapPlan {
 /// - `[capacities] heap_per_demand` adds `bytes_each` × the planned ceiling
 ///   of its pool (`plan`) to that figure — or to the rule's own `base`, for a
 ///   type with no heap rule;
-/// - `[capacities] heap_per_param` adds `bytes_each` × each counted param.
+/// - `[capacities] heap_per_param` adds `bytes_each` × each counted param;
+/// - `[capacities] heap_when_wired` adds each rule's bytes when the graph
+///   wires its port (`wired`, the instance's wired port names).
 ///   Every rule a type states is summed.
 ///
 /// An explicit cap below what the params need is kept, and warned: the module
@@ -1752,6 +1755,7 @@ fn instance_heap_cap(
     manifest: Option<&Manifest>,
     tlv: &[u8],
     plan: &HeapPlan,
+    wired: &[String],
 ) -> Result<Option<u32>> {
     let explicit = module
         .get("heap")
@@ -1804,15 +1808,46 @@ fn instance_heap_cap(
             .join(" + ");
         (extra, what, "heap_per_param")
     });
-    let per_unit: Option<(u64, String, &str)> = match (demand, counted) {
-        (Some(d), Some(c)) => Some((
-            d.0.saturating_add(c.0),
-            format!("{} and {}", d.1, c.1),
-            "heap_per_demand` + `heap_per_param",
-        )),
-        (d, c) => d.or(c),
-    }
-    .filter(|&(extra, ..)| extra > 0);
+    // The surfaces this instance has: each `heap_when_wired` rule whose port
+    // the graph wires adds its bytes, flat and per counted param.
+    let wired_extra = manifest.map_or((0u64, Vec::new()), |m| {
+        let mut total = 0u64;
+        let mut what = Vec::new();
+        for rule in m.heap_when_wired.iter().filter(|r| wired.contains(&r.port)) {
+            let (extra, terms) = rule.extra_for(tlv);
+            total = total.saturating_add(extra);
+            let mut text = format!("{} B for `{}` wired", rule.bytes, rule.port);
+            for (tag, count, each) in terms {
+                text.push_str(&format!(" + {count} × {each} B of params tag {tag}"));
+            }
+            what.push(text);
+        }
+        (total, what)
+    });
+    let wired_term = (wired_extra.0 > 0).then(|| {
+        (
+            wired_extra.0,
+            wired_extra.1.join(" + "),
+            "heap_when_wired",
+        )
+    });
+    let per_unit: Option<(u64, String, &str)> = [demand, counted, wired_term]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| {
+            (
+                a.0.saturating_add(b.0),
+                format!("{} and {}", a.1, b.1),
+                // Each rule's key, joined as the message quotes them.
+                match (a.2, b.2) {
+                    ("heap_per_demand", "heap_per_param") => "heap_per_demand` + `heap_per_param",
+                    ("heap_per_demand", "heap_when_wired") => "heap_per_demand` + `heap_when_wired",
+                    ("heap_per_param", "heap_when_wired") => "heap_per_param` + `heap_when_wired",
+                    _ => "heap_per_demand` + `heap_per_param` + `heap_when_wired",
+                },
+            )
+        })
+        .filter(|&(extra, ..)| extra > 0);
     if rule.is_none() && per_unit.is_none() {
         return Ok(explicit);
     }
@@ -1880,8 +1915,9 @@ fn patch_heap_cap(
     manifest: Option<&Manifest>,
     tlv: &mut [u8],
     plan: &HeapPlan,
+    wired: &[String],
 ) -> Result<()> {
-    let Some(cap) = instance_heap_cap(name, module, manifest, tlv, plan)? else {
+    let Some(cap) = instance_heap_cap(name, module, manifest, tlv, plan, wired)? else {
         return Ok(());
     };
     let off = heap_cap_offset(tlv).ok_or_else(|| {
@@ -3148,7 +3184,9 @@ fn build_module_entry_in(
     // type's declared arena — the graph's `heap.arena_bytes` (validated by
     // `validate_heap_subtree`), else what the type's `[capacities]
     // heap_from_params` and `heap_per_demand` rules derive (`instance_heap_cap`).
-    if let Some(n) = instance_heap_cap(name, module, manifests.get(name), &entry[..base], plan)? {
+    if let Some(n) =
+        instance_heap_cap(name, module, manifests.get(name), &entry[..base], plan, &[])?
+    {
         if base + extra_len + 6 < entry.len() {
             entry[base + extra_len] = 0xEF;
             entry[base + extra_len + 1] = 4;

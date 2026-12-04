@@ -6375,19 +6375,34 @@ mod dynamic_capacity_tests {
         let m = per_demand_store(64, Some(4096));
         let module = json!({"name": "kv"});
         assert_eq!(
-            instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &plan).unwrap(),
+            instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
             Some(4096 + 6400)
         );
         // While the demand is counted the type's own figure is the
         // placeholder, always emitted so the plan can replace it.
         assert_eq!(
-            instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &HeapPlan::counting())
-                .unwrap(),
+            instance_heap_cap(
+                "kv",
+                &module,
+                Some(&m),
+                &tlv_of(&[]),
+                &HeapPlan::counting(),
+                &[]
+            )
+            .unwrap(),
             Some(4096)
         );
         // A plan without a ceiling for the pool adds nothing.
         assert_eq!(
-            instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &HeapPlan::default()).unwrap(),
+            instance_heap_cap(
+                "kv",
+                &module,
+                Some(&m),
+                &tlv_of(&[]),
+                &HeapPlan::default(),
+                &[]
+            )
+            .unwrap(),
             None
         );
         // Summed with heap_from_params: its derived cap (base 1000 grown by
@@ -6400,23 +6415,23 @@ mod dynamic_capacity_tests {
         });
         let tlv = tlv_of(&[(2, &[b'x'; 60])]);
         assert_eq!(
-            instance_heap_cap("kv", &module, Some(&m), &tlv, &plan).unwrap(),
+            instance_heap_cap("kv", &module, Some(&m), &tlv, &plan, &[]).unwrap(),
             Some(1050 + 6400)
         );
         // Params within `included`: the rule's base, plus the bytes.
         assert_eq!(
-            instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &plan).unwrap(),
+            instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
             Some(1000 + 6400)
         );
         // An explicit cap at or above the figure wins.
         let big = json!({"name": "kv", "heap": {"arena_bytes": 20000}});
         assert_eq!(
-            instance_heap_cap("kv", &big, Some(&m), &tlv, &plan).unwrap(),
+            instance_heap_cap("kv", &big, Some(&m), &tlv, &plan, &[]).unwrap(),
             Some(20000)
         );
         // Below it: refused, naming both figures.
         let small = json!({"name": "kv", "heap": {"arena_bytes": 2000}});
-        let e = instance_heap_cap("kv", &small, Some(&m), &tlv, &plan)
+        let e = instance_heap_cap("kv", &small, Some(&m), &tlv, &plan, &[])
             .unwrap_err()
             .to_string();
         assert!(
@@ -6453,30 +6468,30 @@ mod dynamic_capacity_tests {
         let plan = HeapPlan::default();
         // Unset: the default count.
         assert_eq!(
-            instance_heap_cap("tc", &module, Some(&m), &tlv_of(&[]), &plan).unwrap(),
+            instance_heap_cap("tc", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
             Some(4096 + 2000)
         );
         // Set (a u16 param, little-endian): that count.
         let tlv = tlv_of(&[(3, &512u16.to_le_bytes())]);
         assert_eq!(
-            instance_heap_cap("tc", &module, Some(&m), &tlv, &plan).unwrap(),
+            instance_heap_cap("tc", &module, Some(&m), &tlv, &plan, &[]).unwrap(),
             Some(4096 + 512_000)
         );
         // Zero units: the type's own cap stands, nothing emitted.
         let none = tlv_of(&[(3, &[0])]);
         assert_eq!(
-            instance_heap_cap("tc", &module, Some(&m), &none, &plan).unwrap(),
+            instance_heap_cap("tc", &module, Some(&m), &none, &plan, &[]).unwrap(),
             None
         );
         // Every counted param adds its own table's bytes.
         let both = tlv_of(&[(3, &512u16.to_le_bytes()), (5, &[7])]);
         assert_eq!(
-            instance_heap_cap("tc", &module, Some(&m), &both, &plan).unwrap(),
+            instance_heap_cap("tc", &module, Some(&m), &both, &plan, &[]).unwrap(),
             Some(4096 + 512_000 + 70)
         );
         // Below the derived figure: refused, naming the count.
         let small = json!({"name": "tc", "heap": {"arena_bytes": 8192}});
-        let e = instance_heap_cap("tc", &small, Some(&m), &tlv, &plan)
+        let e = instance_heap_cap("tc", &small, Some(&m), &tlv, &plan, &[])
             .unwrap_err()
             .to_string();
         assert!(
@@ -6486,6 +6501,78 @@ mod dynamic_capacity_tests {
                 && e.contains("heap_per_param"),
             "{e}"
         );
+    }
+
+    /// `heap_when_wired` adds a rule's bytes — flat, and per counted param —
+    /// only when the instance's graph wires the rule's port; an instance
+    /// without the surface takes the type's figure alone.
+    #[test]
+    fn heap_when_wired_adds_bytes_only_for_a_wired_port() {
+        let m = Manifest {
+            heap_per_param: Some(crate::manifest::HeapPerParam {
+                params: vec![crate::manifest::HeapParamTerm {
+                    tag: 3,
+                    default: 2,
+                    bytes_each: 1000,
+                }],
+                base: Some(4096),
+            }),
+            heap_when_wired: vec![crate::manifest::HeapWhenWired {
+                port: "cont_in".into(),
+                bytes: 50_000,
+                params: vec![crate::manifest::HeapParamTerm {
+                    tag: 3,
+                    default: 2,
+                    bytes_each: 8000,
+                }],
+            }],
+            ..Manifest::default()
+        };
+        let module = json!({"name": "t"});
+        let plan = HeapPlan::default();
+        // Unwired: the counted tables alone.
+        assert_eq!(
+            instance_heap_cap("t", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
+            Some(4096 + 2000)
+        );
+        // Wired: the surface's bytes and its per-session hold too.
+        let wired = ["cont_in".to_string()];
+        assert_eq!(
+            instance_heap_cap("t", &module, Some(&m), &tlv_of(&[]), &plan, &wired).unwrap(),
+            Some(4096 + 2000 + 50_000 + 2 * 8000)
+        );
+        let tlv = tlv_of(&[(3, &4u16.to_le_bytes())]);
+        assert_eq!(
+            instance_heap_cap("t", &module, Some(&m), &tlv, &plan, &wired).unwrap(),
+            Some(4096 + 4000 + 50_000 + 4 * 8000)
+        );
+        // Another port wired is not this surface.
+        let other = ["cont_out".to_string()];
+        assert_eq!(
+            instance_heap_cap("t", &module, Some(&m), &tlv_of(&[]), &plan, &other).unwrap(),
+            Some(4096 + 2000)
+        );
+        // An explicit cap below the wired figure is refused, naming the port.
+        let small = json!({"name": "t", "heap": {"arena_bytes": 8192}});
+        let e = instance_heap_cap("t", &small, Some(&m), &tlv_of(&[]), &plan, &wired)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("50000 B for `cont_in` wired") && e.contains("heap_when_wired"),
+            "{e}"
+        );
+        // The ports a wiring list names for a module, either end of an edge.
+        let cfg = json!({"wiring": [
+            {"from": "coord.out", "to": "t.cont_in"},
+            {"from": "t.cont_out", "to": "coord.in"},
+            {"from": "t.cont_out", "to": "other.in"},
+            {"from": "u.cipher_out", "to": "v.cipher_in"},
+        ]});
+        assert_eq!(
+            crate::config::wired_ports_of(cfg.get("wiring"), "t"),
+            vec!["cont_in".to_string(), "cont_out".to_string()]
+        );
+        assert!(crate::config::wired_ports_of(cfg.get("wiring"), "w").is_empty());
     }
 
     /// The graph is packed once: a `heap_per_demand` instance carries the
@@ -6546,6 +6633,7 @@ mod dynamic_capacity_tests {
                 name: "kv".into(),
                 module: module.clone(),
                 manifest: manifests["kv"].clone(),
+                wired_ports: Vec::new(),
             })
             .to_vec();
         let plan = HeapPlan {
@@ -8567,7 +8655,15 @@ mod heap_from_params_tests {
         let want = BASE + (len as u32 - INCLUDED);
         assert_eq!(tag_0xef(&p), Some(want));
         assert_eq!(
-            instance_heap_cap("http", &module, Some(&m), &params, &HeapPlan::default()).unwrap(),
+            instance_heap_cap(
+                "http",
+                &module,
+                Some(&m),
+                &params,
+                &HeapPlan::default(),
+                &[]
+            )
+            .unwrap(),
             Some(want)
         );
         // Without the rule, nothing is derived.
@@ -8629,8 +8725,15 @@ mod heap_from_params_tests {
             .unwrap();
             assert_eq!(tag_0xef(&p), Some(explicit));
             assert_eq!(
-                instance_heap_cap("http", &module, Some(&m), &params, &HeapPlan::default())
-                    .unwrap(),
+                instance_heap_cap(
+                    "http",
+                    &module,
+                    Some(&m),
+                    &params,
+                    &HeapPlan::default(),
+                    &[]
+                )
+                .unwrap(),
                 Some(explicit)
             );
         }
@@ -8681,7 +8784,7 @@ mod heap_from_params_tests {
         let m = Manifest::from_toml_str_for_target(toml, None).unwrap();
         let module = json!({"body": "x".repeat(1000)});
         let params = pack_params_growing(&module, &body_schema(), None, "http").expect("packs");
-        let err = instance_heap_cap("big", &module, Some(&m), &params, &HeapPlan::default())
+        let err = instance_heap_cap("big", &module, Some(&m), &params, &HeapPlan::default(), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("module 'big'") && err.contains("u32"), "{err}");

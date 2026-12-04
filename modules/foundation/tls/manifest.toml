@@ -149,6 +149,26 @@ active_when_params = ["cert_file", "key_file", "identity_label"]
 # certificate yet. Never a `MSG_CLOSED` for a connection the requester was
 # not told of.
 
+# Variants. `full` is every role on every transport. `stream_client` is a
+# TLS 1.3 client over a stream, built for the small parts that dial out and
+# never listen: no server role, no DTLS, no continuity surface (the ports
+# and the anchor claim are omitted, so a graph cannot wire them), no
+# credentials read from files, no `trust: system`, and chains verified under
+# ECDSA or Ed25519 only — the full variant's RSA and ML-DSA verification is
+# not linked. It refuses to construct with any of those named (mod.rs,
+# `stream_client_admit`), so a graph learns the mismatch at the first step
+# rather than at the first handshake.
+[[variant]]
+name     = "full"
+features = []
+default  = true
+
+[[variant]]
+name              = "stream_client"
+features          = ["stream_client"]
+omit_ports        = ["cont_in", "cont_out"]
+omit_capabilities = ["transport.anchor.stream.secure"]
+
 # The ip-facing input. `retains_send`: tls keeps every record it sends on a
 # connection the transport grants `stream_retx` (net_proto flag RETX) until
 # the peer acknowledges it, and resends from that copy; the composer marks
@@ -265,6 +285,33 @@ name = "identity_req"
 direction = "output"
 index = 4
 content_type = "OctetStream"
+
+# The tables the composer sizes the module heap for (docs/architecture/heap.md),
+# which the module takes as one block at construction and carves. `base` is
+# the module's arena (`HEAP_BASE_BYTES`: the block header, its rounding, the
+# canary and each table's alignment). `sessions` (tag 30) counts a session
+# with its pre-computed ephemeral key and its cleartext-passthrough entry
+# (`SESSION_HEAP_BYTES`); `anchors` (tag 31) an anchor slot with its length
+# and, where credentials rotate (aarch64), its staging slot
+# (`ANCHOR_HEAP_BYTES`). Each figure is held to the types in mod.rs at compile
+# time, per target, and to this file by the harness (`tls_capacities`). A
+# graph that seats more sessions or holds more anchors sets the parameter
+# and pays for it; an instance whose heap cannot hold its tables refuses to
+# construct.
+[capacities]
+heap_per_param = { base = 256, params = [
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 35206, aarch64 = 66766 } },
+    { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
+] }
+# The continuity surface, only when a graph wires it: its frame scratch and
+# inbox, the checkpoint record under construction, the redeliveries of an
+# activated standby and the standby shadows (`CONT_WIRED_HEAP_BYTES`), and
+# one send hold per session (`TX_HOLD_SIZE`). `cont_in` and `cont_out` are
+# one surface — the module refuses to construct with one wired and not the
+# other — so the rule names one of them.
+heap_when_wired = [
+    { port = "cont_in", bytes = { default = 26488, aarch64 = 628632 }, params = [{ tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 8324, aarch64 = 8236 } }] },
+]
 
 # Module-scope observability (optional); wired to observe.telemetry.
 [observability]

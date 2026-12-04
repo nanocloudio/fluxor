@@ -26,11 +26,33 @@ pub const KEY_UPDATE_REQUESTED: u8 = 1;
 
 /// Extension types
 const EXT_SUPPORTED_VERSIONS: u16 = 43;
+/// `cookie` (RFC 8446 §4.2.2): a DTLS 1.3 server's return-routability
+/// proof, returned in the ClientHello after a HelloRetryRequest.
+pub const EXT_COOKIE: u16 = 44;
 const EXT_KEY_SHARE: u16 = 51;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
 const EXT_ALPN: u16 = 16;
 const EXT_SERVER_NAME: u16 = 0;
+/// RFC 6066 §4 `max_fragment_length`.
+pub const EXT_MAX_FRAGMENT_LENGTH: u16 = 1;
+/// RFC 8449 `record_size_limit`.
+pub const EXT_RECORD_SIZE_LIMIT: u16 = 28;
+/// The smallest `record_size_limit` a peer may name (RFC 8449 §4).
+pub const RECORD_SIZE_LIMIT_MIN: u16 = 64;
+/// The largest `record_size_limit` that means anything under TLS 1.3: the
+/// protocol's plaintext ceiling plus the content-type byte (RFC 8449 §4).
+pub const RECORD_SIZE_LIMIT_TLS13_MAX: u16 = 16385;
+
+/// The plaintext fragment a `max_fragment_length` code names (RFC 6066
+/// §4): 2^9 to 2^12 bytes for codes 1 to 4.
+pub fn max_fragment_length_bytes(code: u8) -> Option<usize> {
+    if (1..=4).contains(&code) {
+        Some(1usize << (8 + code as usize))
+    } else {
+        None
+    }
+}
 /// QUIC transport_parameters extension (RFC 9001 §8.2). Carried in
 /// ClientHello and EncryptedExtensions during the QUIC handshake;
 /// must be empty for TLS-over-TCP and DTLS.
@@ -117,7 +139,8 @@ pub fn scheme_for_peer_key(key_suite: u16, scheme: u16) -> Option<u16> {
         suite::ECDSA_P384_SHA384 if scheme == SIG_ECDSA_SECP384R1_SHA384 => Some(scheme),
         suite::ED25519 if scheme == SIG_ED25519 => Some(scheme),
         suite::RSA_2048 | suite::RSA_3072 | suite::RSA_4096
-            if scheme == SIG_RSA_PSS_RSAE_SHA256 || scheme == SIG_RSA_PSS_RSAE_SHA384 =>
+            if X509_RSA
+                && (scheme == SIG_RSA_PSS_RSAE_SHA256 || scheme == SIG_RSA_PSS_RSAE_SHA384) =>
         {
             Some(scheme)
         }
@@ -127,6 +150,12 @@ pub fn scheme_for_peer_key(key_suite: u16, scheme: u16) -> Option<u16> {
 
 /// TLS 1.3 version
 const TLS13_VERSION: u16 = 0x0304;
+/// The `supported_versions` value that selects DTLS 1.3 (RFC 9147 §5.3).
+pub const DTLS13_VERSION: u16 = 0xFEFC;
+/// The longest cookie a HelloRetryRequest of this server carries
+/// (`cookie_seal`): [version 1][suite 2][group 2][hash_len 1][hash ≤48]
+/// [HMAC-SHA256 tag 32].
+pub const DTLS_COOKIE_MAX: usize = 1 + 2 + 2 + 1 + 48 + 32;
 
 /// Handshake sub-states
 #[derive(Clone, Copy, PartialEq)]
@@ -273,7 +302,15 @@ fn write_cipher_suites(out: &mut [u8], mut pos: usize, suites: &[u16]) -> usize 
 #[derive(Clone, Copy)]
 pub struct ClientHelloOffer<'a> {
     pub random: &'a [u8; 32],
-    pub session_id: &'a [u8; 32],
+    /// The legacy session id: 32 compat-mode bytes over TCP, empty over
+    /// QUIC and DTLS.
+    pub session_id: &'a [u8],
+    /// A DTLS 1.3 hello (RFC 9147 §5.3): legacy_version DTLS 1.2, an
+    /// empty legacy_cookie, and 0xFEFC in `supported_versions`.
+    pub dtls: bool,
+    /// The cookie a HelloRetryRequest asked this hello to return (RFC
+    /// 8446 §4.2.2); empty leaves the extension out.
+    pub cookie: &'a [u8],
     /// Uncompressed P-256 public key.
     pub p256_share: &'a [u8; P256_SHARE_LEN],
     /// Offered beside P-256 when present.
@@ -287,6 +324,13 @@ pub struct ClientHelloOffer<'a> {
     pub alpn: &'a [u8],
     /// The `server_name` (RFC 6066 §3); empty leaves it out.
     pub sni: &'a [u8],
+    /// The `record_size_limit` offered (RFC 8449): the largest protected
+    /// record, content type included, this side will accept; 0 leaves the
+    /// extension out.
+    pub record_size_limit: u16,
+    /// The `max_fragment_length` code offered (RFC 6066 §4) for a server
+    /// that implements only that; 0 leaves it out.
+    pub max_fragment_length: u8,
 }
 
 /// Build a ClientHello message body (without record header) offering
@@ -301,12 +345,16 @@ pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize
     let ClientHelloOffer {
         random,
         session_id,
+        dtls,
+        cookie,
         p256_share: pub_key,
         x25519_share: x25519_pub,
         suites,
         quic_tp,
         alpn,
         sni,
+        record_size_limit,
+        max_fragment_length,
     } = *hello;
     let mut pos = 0;
 
@@ -316,24 +364,25 @@ pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize
     let len_pos = pos;
     pos += 3;
 
-    // ClientHello body
-    out[pos] = 0x03;
-    out[pos + 1] = 0x03;
-    pos += 2;
+    // ClientHello body: legacy_version is TLS 1.2 over a stream and DTLS
+    // 1.2 over datagrams (RFC 9147 §5.3).
+    pos = write_legacy_version(out, pos, dtls);
     // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
     // checked against the message length before each deref.
     unsafe {
         core::ptr::copy_nonoverlapping(random.as_ptr(), out.as_mut_ptr().add(pos), 32);
     }
     pos += 32;
-    out[pos] = 32;
+    let sid_len = session_id.len().min(32);
+    out[pos] = sid_len as u8;
     pos += 1;
-    // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
-    // checked against the message length before each deref.
-    unsafe {
-        core::ptr::copy_nonoverlapping(session_id.as_ptr(), out.as_mut_ptr().add(pos), 32);
+    out[pos..pos + sid_len].copy_from_slice(&session_id[..sid_len]);
+    pos += sid_len;
+    if dtls {
+        // legacy_cookie, empty (RFC 9147 §5.3).
+        out[pos] = 0;
+        pos += 1;
     }
-    pos += 32;
     pos = write_cipher_suites(out, pos, suites);
     out[pos] = 1;
     pos += 1;
@@ -344,11 +393,14 @@ pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize
     pos += 2;
     let ext_start = pos;
     pos = write_ext_server_name(out, pos, sni);
-    pos = write_ext_supported_versions(out, pos);
+    pos = write_ext_supported_versions(out, pos, dtls);
     pos = write_ext_supported_groups(out, pos, x25519_pub.is_some());
     pos = write_ext_key_share_client(out, pos, pub_key, x25519_pub);
     pos = write_ext_signature_algorithms(out, pos);
     pos = write_ext_alpn_client(out, pos, alpn);
+    pos = write_ext_cookie(out, pos, cookie);
+    pos = write_ext_record_size_limit(out, pos, record_size_limit);
+    pos = write_ext_max_fragment_length(out, pos, max_fragment_length);
     if !quic_tp.is_empty() {
         put_u16(out, pos, EXT_QUIC_TRANSPORT_PARAMETERS);
         pos += 2;
@@ -385,6 +437,7 @@ pub fn build_client_hello(hello: &ClientHelloOffer<'_>, out: &mut [u8]) -> usize
 pub fn build_server_hello(
     random: &[u8; 32],
     session_id: &[u8],
+    dtls: bool,
     suite: CipherSuite,
     group: u16,
     share: &[u8],
@@ -403,8 +456,9 @@ pub fn build_server_hello(
         pos += 3;
 
         // legacy_version
-        wv(p.add(pos), 0x03u8);
-        wv(p.add(pos + 1), 0x03u8);
+        let (v_hi, v_lo) = legacy_version_bytes(dtls);
+        wv(p.add(pos), v_hi);
+        wv(p.add(pos + 1), v_lo);
         pos += 2;
         // random
         core::ptr::copy_nonoverlapping(random.as_ptr(), p.add(pos), 32);
@@ -414,7 +468,9 @@ pub fn build_server_hello(
         // session id, and echoing a fixed 32 bytes here is a decode error to
         // OpenSSL ("invalid session id") and BoringSSL (DECODE_ERROR) — only
         // lenient stacks ever completed a handshake against it. TCP TLS
-        // never noticed because those clients send a 32-byte compat id.
+        // never noticed because those clients send a 32-byte compat id. A
+        // DTLS server never echoes one (RFC 9147 §5): its caller passes
+        // the empty id.
         let sid_len = session_id.len().min(32);
         wv(p.add(pos), sid_len as u8);
         pos += 1;
@@ -434,10 +490,10 @@ pub fn build_server_hello(
         pos += 2;
         let ext_start = pos;
 
-        // supported_versions (TLS 1.3)
+        // supported_versions (TLS 1.3, or DTLS 1.3 over datagrams)
         pu16(p, &mut pos, EXT_SUPPORTED_VERSIONS);
         pu16(p, &mut pos, 2); // extension data length
-        pu16(p, &mut pos, TLS13_VERSION);
+        pu16(p, &mut pos, selected_version(dtls));
 
         // key_share — the group the server selected, with the share
         // encoded as that group defines it: an uncompressed point for
@@ -475,15 +531,52 @@ pub unsafe fn pu16(p: *mut u8, pos: &mut usize, val: u16) {
     *pos += 2;
 }
 
+/// The `legacy_version` bytes of a hello: TLS 1.2 over a stream, DTLS 1.2
+/// over datagrams (RFC 8446 §4.1.2, RFC 9147 §5.3).
+fn legacy_version_bytes(dtls: bool) -> (u8, u8) {
+    if dtls {
+        (0xFE, 0xFD)
+    } else {
+        (0x03, 0x03)
+    }
+}
+
+fn write_legacy_version(out: &mut [u8], pos: usize, dtls: bool) -> usize {
+    let (hi, lo) = legacy_version_bytes(dtls);
+    out[pos] = hi;
+    out[pos + 1] = lo;
+    pos + 2
+}
+
+/// The version `supported_versions` negotiates: TLS 1.3, or DTLS 1.3
+/// over datagrams (RFC 9147 §5.3).
+pub fn selected_version(dtls: bool) -> u16 {
+    if dtls {
+        DTLS13_VERSION
+    } else {
+        TLS13_VERSION
+    }
+}
+
 /// SHA-256 hash of "HelloRetryRequest" — magic random for HRR
-const HRR_RANDOM: [u8; 32] = [
+pub const HRR_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
-/// Build HelloRetryRequest (special ServerHello requesting P-256 key share).
+/// Build HelloRetryRequest (a ServerHello with the HRR random). Over a
+/// stream it requests a P-256 key share. Over datagrams (`dtls`) it
+/// carries `cookie` (RFC 9147 §5.1) and requests P-256 only when
+/// `request_share` says the first hello had no usable share.
 /// Uses raw pointer writes throughout for PIC aarch64 safety.
-pub fn build_hello_retry_request(session_id: &[u8], suite: CipherSuite, out: &mut [u8]) -> usize {
+pub fn build_hello_retry_request(
+    session_id: &[u8],
+    suite: CipherSuite,
+    dtls: bool,
+    cookie: &[u8],
+    request_share: bool,
+    out: &mut [u8],
+) -> usize {
     // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
     // checked against the message length before each deref.
     unsafe {
@@ -499,8 +592,9 @@ pub fn build_hello_retry_request(session_id: &[u8], suite: CipherSuite, out: &mu
         pos += 3;
 
         // legacy_version
-        wv(p.add(pos), 0x03u8);
-        wv(p.add(pos + 1), 0x03u8);
+        let (v_hi, v_lo) = legacy_version_bytes(dtls);
+        wv(p.add(pos), v_hi);
+        wv(p.add(pos + 1), v_lo);
         pos += 2;
         // HRR magic random — write each byte individually with write_volatile
         // to prevent LLVM from using ADRP-based const loading (broken in PIC)
@@ -559,15 +653,26 @@ pub fn build_hello_retry_request(session_id: &[u8], suite: CipherSuite, out: &mu
         pos += 2;
         let ext_start = pos;
 
-        // supported_versions (TLS 1.3)
+        // supported_versions (TLS 1.3, or DTLS 1.3 over datagrams)
         pu16(p, &mut pos, EXT_SUPPORTED_VERSIONS);
         pu16(p, &mut pos, 2);
-        pu16(p, &mut pos, TLS13_VERSION);
+        pu16(p, &mut pos, selected_version(dtls));
 
         // key_share: request P-256 (named_group only, no key_exchange)
-        pu16(p, &mut pos, EXT_KEY_SHARE);
-        pu16(p, &mut pos, 2); // extension data: just the group
-        pu16(p, &mut pos, GROUP_SECP256R1);
+        if request_share {
+            pu16(p, &mut pos, EXT_KEY_SHARE);
+            pu16(p, &mut pos, 2); // extension data: just the group
+            pu16(p, &mut pos, GROUP_SECP256R1);
+        }
+
+        // cookie (RFC 8446 §4.2.2): `opaque cookie<1..2^16-1>`.
+        if !cookie.is_empty() {
+            pu16(p, &mut pos, EXT_COOKIE);
+            pu16(p, &mut pos, (2 + cookie.len()) as u16);
+            pu16(p, &mut pos, cookie.len() as u16);
+            core::ptr::copy_nonoverlapping(cookie.as_ptr(), p.add(pos), cookie.len());
+            pos += cookie.len();
+        }
 
         let ext_len = (pos - ext_start) as u16;
         *p.add(ext_len_pos) = (ext_len >> 8) as u8;
@@ -626,13 +731,28 @@ pub fn build_certificate_request(out: &mut [u8]) -> usize {
 /// protocol. `alpn` should be a single protocol name like `b"h2"` or
 /// `b"http/1.1"` — pass an empty slice to omit ALPN.
 pub fn build_encrypted_extensions(out: &mut [u8], alpn: &[u8]) -> usize {
-    build_encrypted_extensions_ext(out, alpn, &[])
+    build_encrypted_extensions_limits(out, alpn, &[], 0, 0)
 }
 
 /// Variant taking a QUIC `transport_parameters` extension payload —
 /// see `build_client_hello` for the framing convention. Used by
 /// the QUIC server to advertise its transport parameters in EE.
 pub fn build_encrypted_extensions_ext(out: &mut [u8], alpn: &[u8], quic_tp: &[u8]) -> usize {
+    build_encrypted_extensions_limits(out, alpn, quic_tp, 0, 0)
+}
+
+/// EncryptedExtensions with the record-size agreement (RFC 8449 §4, RFC
+/// 6066 §4): `record_size_limit` is this server's own limit, written when
+/// the client offered one; `max_fragment_length` echoes the client's code
+/// when that is what was negotiated instead. 0 leaves each out, and a
+/// server never writes both.
+pub fn build_encrypted_extensions_limits(
+    out: &mut [u8],
+    alpn: &[u8],
+    quic_tp: &[u8],
+    record_size_limit: u16,
+    max_fragment_length: u8,
+) -> usize {
     // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
     // checked against the message length before each deref.
     unsafe {
@@ -666,6 +786,23 @@ pub fn build_encrypted_extensions_ext(out: &mut [u8], alpn: &[u8], quic_tp: &[u8
             *p.add(pos + 3) = quic_tp.len() as u8;
             core::ptr::copy_nonoverlapping(quic_tp.as_ptr(), p.add(pos + 4), quic_tp.len());
             pos += 4 + quic_tp.len();
+        }
+
+        if record_size_limit != 0 {
+            *p.add(pos) = (EXT_RECORD_SIZE_LIMIT >> 8) as u8;
+            *p.add(pos + 1) = EXT_RECORD_SIZE_LIMIT as u8;
+            *p.add(pos + 2) = 0;
+            *p.add(pos + 3) = 2;
+            *p.add(pos + 4) = (record_size_limit >> 8) as u8;
+            *p.add(pos + 5) = record_size_limit as u8;
+            pos += 6;
+        } else if max_fragment_length != 0 {
+            *p.add(pos) = (EXT_MAX_FRAGMENT_LENGTH >> 8) as u8;
+            *p.add(pos + 1) = EXT_MAX_FRAGMENT_LENGTH as u8;
+            *p.add(pos + 2) = 0;
+            *p.add(pos + 3) = 1;
+            *p.add(pos + 4) = max_fragment_length;
+            pos += 5;
         }
 
         let ext_len = (pos - ext_start) as u16;
@@ -976,6 +1113,15 @@ pub struct ClientHello<'a> {
     pub psk_dhe_offered: bool,
     /// Whether the `early_data` extension was present (RFC 8446 §4.2.10).
     pub early_data: bool,
+    /// The `cookie` extension (RFC 8446 §4.2.2), returned by a DTLS 1.3
+    /// client after a HelloRetryRequest.
+    pub cookie: Option<&'a [u8]>,
+    /// The client's `record_size_limit` (RFC 8449), at least
+    /// `RECORD_SIZE_LIMIT_MIN`; a smaller one refuses the hello.
+    pub record_size_limit: Option<u16>,
+    /// The client's `max_fragment_length` code (RFC 6066 §4), 1 to 4; any
+    /// other refuses the hello.
+    pub max_fragment_length: Option<u8>,
 }
 
 /// Iterator over an ALPN ProtocolNameList. Yields each protocol name
@@ -1017,11 +1163,21 @@ impl<'a> Iterator for AlpnIter<'a> {
 /// span exactly to the end, no extension repeats, and `pre_shared_key`
 /// comes last. Anything else is `None`, for the caller to refuse.
 pub fn parse_client_hello(data: &[u8]) -> Option<ClientHello<'_>> {
+    parse_client_hello_for(data, false)
+}
+
+/// `parse_client_hello` for either framing. A DTLS 1.3 hello (RFC 9147
+/// §5.3) carries a `legacy_cookie` after the session id, which must be
+/// empty, and negotiates 0xFEFC in `supported_versions`.
+pub fn parse_client_hello_for(data: &[u8], dtls: bool) -> Option<ClientHello<'_>> {
     let mut c = Bytes::new(data);
     let _legacy_version = c.u16()?;
     let random = c.take(32)?;
     let session_id = c.vec8()?;
     if session_id.len() > 32 {
+        return None;
+    }
+    if dtls && !c.vec8()?.is_empty() {
         return None;
     }
     let cipher_suites = c.vec16()?;
@@ -1048,12 +1204,40 @@ pub fn parse_client_hello(data: &[u8]) -> Option<ClientHello<'_>> {
     let mut pre_shared_key = None;
     let mut psk_dhe_offered = false;
     let mut early_data = false;
+    let mut cookie = None;
+    let mut record_size_limit = None;
+    let mut max_fragment_length = None;
+    let wanted = selected_version(dtls);
 
     let mut i = 0;
     while i < n {
         let ext = exts[i].as_ref()?;
         let mut e = Bytes::new(ext.data);
         match ext.kind {
+            EXT_COOKIE => {
+                // §4.2.2: `opaque cookie<1..2^16-1>`.
+                let ck = e.vec16()?;
+                if ck.is_empty() || !e.at_end() {
+                    return None;
+                }
+                cookie = Some(ck);
+            }
+            EXT_RECORD_SIZE_LIMIT => {
+                // RFC 8449 §4: `uint16`, at least 64.
+                let limit = e.u16()?;
+                if !e.at_end() || limit < RECORD_SIZE_LIMIT_MIN {
+                    return None;
+                }
+                record_size_limit = Some(limit);
+            }
+            EXT_MAX_FRAGMENT_LENGTH => {
+                // RFC 6066 §4: one code, 2^9 to 2^12.
+                let code = e.u8()?;
+                if !e.at_end() || max_fragment_length_bytes(code).is_none() {
+                    return None;
+                }
+                max_fragment_length = Some(code);
+            }
             EXT_PSK_KEY_EXCHANGE_MODES => {
                 // RFC 8446 §4.2.9: `ke_modes<1..255>`.
                 let modes = e.vec8()?;
@@ -1092,8 +1276,8 @@ pub fn parse_client_hello(data: &[u8]) -> Option<ClientHello<'_>> {
                 }
                 let mut v = 0;
                 while v < versions.len() {
-                    if u16::from_be_bytes([versions[v], versions[v + 1]]) == TLS13_VERSION {
-                        supported_versions = Some(TLS13_VERSION);
+                    if u16::from_be_bytes([versions[v], versions[v + 1]]) == wanted {
+                        supported_versions = Some(wanted);
                     }
                     v += 2;
                 }
@@ -1141,6 +1325,9 @@ pub fn parse_client_hello(data: &[u8]) -> Option<ClientHello<'_>> {
         pre_shared_key,
         psk_dhe_offered,
         early_data,
+        cookie,
+        record_size_limit,
+        max_fragment_length,
     })
 }
 
@@ -1204,6 +1391,9 @@ pub struct ServerHello<'a> {
     /// include `pre_shared_key`. Identity-based; the client matches
     /// this against the order it offered identities in CH.
     pub psk_identity: Option<u16>,
+    /// The `cookie` a HelloRetryRequest asks the next ClientHello to
+    /// return (RFC 8446 §4.2.2).
+    pub cookie: Option<&'a [u8]>,
 }
 
 /// Parse a ServerHello body, as strictly as `parse_client_hello`.
@@ -1229,12 +1419,20 @@ pub fn parse_server_hello(data: &[u8]) -> Option<ServerHello<'_>> {
     let mut supported_version = None;
     let mut transport_parameters = None;
     let mut psk_identity = None;
+    let mut cookie = None;
 
     let mut i = 0;
     while i < n {
         let ext = exts[i].as_ref()?;
         let mut e = Bytes::new(ext.data);
         match ext.kind {
+            EXT_COOKIE => {
+                let ck = e.vec16()?;
+                if ck.is_empty() || !e.at_end() {
+                    return None;
+                }
+                cookie = Some(ck);
+            }
             EXT_SUPPORTED_VERSIONS => {
                 // §4.2.1: in a ServerHello, one `selected_version`.
                 let v = e.u16()?;
@@ -1244,13 +1442,18 @@ pub fn parse_server_hello(data: &[u8]) -> Option<ServerHello<'_>> {
                 supported_version = Some(v);
             }
             EXT_KEY_SHARE => {
-                // §4.2.8: one `KeyShareEntry`.
+                // §4.2.8: one `KeyShareEntry`; in a HelloRetryRequest the
+                // bare group the server asks for.
                 let group = e.u16()?;
-                let share = e.vec16()?;
-                if share.is_empty() || !e.at_end() {
-                    return None;
+                if e.at_end() {
+                    key_share = Some((group, &[][..]));
+                } else {
+                    let share = e.vec16()?;
+                    if share.is_empty() || !e.at_end() {
+                        return None;
+                    }
+                    key_share = Some((group, share));
                 }
-                key_share = Some((group, share));
             }
             EXT_QUIC_TRANSPORT_PARAMETERS => {
                 transport_parameters = Some(ext.data);
@@ -1276,6 +1479,7 @@ pub fn parse_server_hello(data: &[u8]) -> Option<ServerHello<'_>> {
         supported_version,
         transport_parameters,
         psk_identity,
+        cookie,
     })
 }
 
@@ -1295,6 +1499,40 @@ fn encrypted_extension(body: &[u8], kind: u16) -> Option<&[u8]> {
         i += 1;
     }
     None
+}
+
+/// The record-size agreement in an EncryptedExtensions body (without the
+/// 4-byte handshake header): the server's `record_size_limit` and the
+/// `max_fragment_length` code it echoed. `None` when either is malformed
+/// (a limit under `RECORD_SIZE_LIMIT_MIN`, a code outside 1 to 4) or when
+/// both are present, which RFC 8449 §4 forbids a server.
+pub fn parse_encrypted_extensions_record_limits(body: &[u8]) -> Option<(Option<u16>, Option<u8>)> {
+    let limit = match encrypted_extension(body, EXT_RECORD_SIZE_LIMIT) {
+        Some(d) => {
+            let mut c = Bytes::new(d);
+            let v = c.u16()?;
+            if !c.at_end() || v < RECORD_SIZE_LIMIT_MIN {
+                return None;
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    let code = match encrypted_extension(body, EXT_MAX_FRAGMENT_LENGTH) {
+        Some(d) => {
+            let mut c = Bytes::new(d);
+            let v = c.u8()?;
+            if !c.at_end() || max_fragment_length_bytes(v).is_none() {
+                return None;
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    if limit.is_some() && code.is_some() {
+        return None;
+    }
+    Some((limit, code))
 }
 
 /// The QUIC `transport_parameters` payload of an EncryptedExtensions body
@@ -1542,15 +1780,31 @@ pub fn build_verify_content(
 // Extension builders
 // ============================================================================
 
-fn write_ext_supported_versions(out: &mut [u8], mut pos: usize) -> usize {
+fn write_ext_supported_versions(out: &mut [u8], mut pos: usize, dtls: bool) -> usize {
     put_u16(out, pos, EXT_SUPPORTED_VERSIONS);
     pos += 2;
     put_u16(out, pos, 3);
     pos += 2; // ext data length
     out[pos] = 2;
     pos += 1; // list length
-    put_u16(out, pos, TLS13_VERSION);
+    put_u16(out, pos, selected_version(dtls));
     pos += 2;
+    pos
+}
+
+/// `cookie` (RFC 8446 §4.2.2) in a ClientHello; empty writes nothing.
+fn write_ext_cookie(out: &mut [u8], mut pos: usize, cookie: &[u8]) -> usize {
+    if cookie.is_empty() {
+        return pos;
+    }
+    put_u16(out, pos, EXT_COOKIE);
+    pos += 2;
+    put_u16(out, pos, (2 + cookie.len()) as u16);
+    pos += 2;
+    put_u16(out, pos, cookie.len() as u16);
+    pos += 2;
+    out[pos..pos + cookie.len()].copy_from_slice(cookie);
+    pos += cookie.len();
     pos
 }
 
@@ -1689,6 +1943,34 @@ fn write_ext_server_name(out: &mut [u8], mut pos: usize, host: &[u8]) -> usize {
 /// the module happened to be loaded.
 pub fn tls_default_alpn_offers(proto: &[u8]) -> bool {
     proto == b"h2" || proto == b"http/1.1"
+}
+
+/// `record_size_limit` (RFC 8449 §4): `uint16 RecordSizeLimit`. Nothing
+/// is written for 0.
+fn write_ext_record_size_limit(out: &mut [u8], mut pos: usize, limit: u16) -> usize {
+    if limit == 0 {
+        return pos;
+    }
+    put_u16(out, pos, EXT_RECORD_SIZE_LIMIT);
+    pos += 2;
+    put_u16(out, pos, 2);
+    pos += 2;
+    put_u16(out, pos, limit);
+    pos + 2
+}
+
+/// `max_fragment_length` (RFC 6066 §4): one code byte. Nothing is written
+/// for 0.
+fn write_ext_max_fragment_length(out: &mut [u8], mut pos: usize, code: u8) -> usize {
+    if code == 0 {
+        return pos;
+    }
+    put_u16(out, pos, EXT_MAX_FRAGMENT_LENGTH);
+    pos += 2;
+    put_u16(out, pos, 1);
+    pos += 2;
+    out[pos] = code;
+    pos + 1
 }
 
 fn write_ext_alpn_client(out: &mut [u8], mut pos: usize, alpn: &[u8]) -> usize {
@@ -1983,23 +2265,18 @@ pub fn build_client_hello_psk(
     pos += 3;
     let body_start = pos;
 
-    out[pos] = 0x03;
-    out[pos + 1] = 0x03;
-    pos += 2;
+    pos = write_legacy_version(out, pos, false);
     // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
     // checked against the message length before each deref.
     unsafe {
         core::ptr::copy_nonoverlapping(random.as_ptr(), out.as_mut_ptr().add(pos), 32);
     }
     pos += 32;
-    out[pos] = 32;
+    let sid_len = session_id.len().min(32);
+    out[pos] = sid_len as u8;
     pos += 1;
-    // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
-    // checked against the message length before each deref.
-    unsafe {
-        core::ptr::copy_nonoverlapping(session_id.as_ptr(), out.as_mut_ptr().add(pos), 32);
-    }
-    pos += 32;
+    out[pos..pos + sid_len].copy_from_slice(&session_id[..sid_len]);
+    pos += sid_len;
     pos = write_cipher_suites(out, pos, suites);
     out[pos] = 1;
     pos += 1;
@@ -2009,7 +2286,7 @@ pub fn build_client_hello_psk(
     let ext_len_pos = pos;
     pos += 2;
     let ext_start = pos;
-    pos = write_ext_supported_versions(out, pos);
+    pos = write_ext_supported_versions(out, pos, false);
     pos = write_ext_supported_groups(out, pos, false);
     pos = write_ext_key_share_client(out, pos, pub_key, None);
     pos = write_ext_signature_algorithms(out, pos);

@@ -201,9 +201,10 @@ use fluxor_sdk::cores::transport_continuity_record as tcr;
 const MAX_TLS_SHADOWS: usize = 2;
 #[cfg(target_arch = "wasm32")]
 const MAX_TLS_SHADOWS: usize = 1;
-/// The MCU-class targets hold no standby: a shadow is ~17 KiB of a state
-/// arena the one session and the wifi stack already fill, and no graph
-/// there runs the transport-continuity pair.
+/// The MCU-class targets hold no standby: a shadow is twice the record
+/// maximum of heap the wired surface would charge a part whose one session
+/// and wifi stack already fill it, and no graph there runs the
+/// transport-continuity pair.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "wasm32")))]
 const MAX_TLS_SHADOWS: usize = 0;
 
@@ -572,7 +573,7 @@ impl SecretSet {
         } else {
             &mut self.client_app
         };
-        advance_traffic_secret(suite.hash_alg(), hl, secret);
+        advance_traffic_secret(suite.hash_alg(), hl, false, secret);
         let mut fresh = TrafficKeys::from_secret(suite, &secret[..hl]);
         if inbound {
             self.read_key = fresh.key;
@@ -789,8 +790,9 @@ struct SessionContinuity {
     ku_answer_owed: bool,
     last_digest: [u8; 32],
     /// Outbound records awaiting their send horizon, back to back, each
-    /// self-delimited by its record header.
-    tx_hold: [u8; TX_HOLD_SIZE],
+    /// self-delimited by its record header: `TX_HOLD_SIZE` of heap when
+    /// the continuity surface is wired, empty otherwise.
+    tx_hold: HeapTable<u8>,
     tx_hold_len: u16,
     /// Bytes of the hold already carried by a delta.
     tx_hold_mirrored: u16,
@@ -884,7 +886,7 @@ impl SessionContinuity {
             delta_unacked_bytes: 0,
             ku_answer_owed: false,
             last_digest: [0; 32],
-            tx_hold: [0; TX_HOLD_SIZE],
+            tx_hold: HeapTable::EMPTY,
             tx_hold_len: 0,
             tx_hold_mirrored: 0,
             tx_hold_delta: 0,
@@ -2179,7 +2181,7 @@ fn find_session_by_flow(s: &TlsState, flow: &[u8]) -> i32 {
 
 fn find_shadow(s: &TlsState, flow: &[u8]) -> Option<usize> {
     let mut i = 0;
-    while i < MAX_TLS_SHADOWS {
+    while i < s.shadows.len() {
         if s.shadows[i].phase != ShadowPhase::Idle && flow_eq(&s.shadows[i].flow_id, flow) {
             return Some(i);
         }
@@ -2190,7 +2192,7 @@ fn find_shadow(s: &TlsState, flow: &[u8]) -> Option<usize> {
 
 fn free_shadow(s: &TlsState) -> Option<usize> {
     let mut i = 0;
-    while i < MAX_TLS_SHADOWS {
+    while i < s.shadows.len() {
         if s.shadows[i].phase == ShadowPhase::Idle {
             return Some(i);
         }
@@ -2416,6 +2418,9 @@ unsafe fn release_after_abort(s: &mut TlsState, idx: usize) {
 /// — the flow is over, which is no loss of the pairing: `CR_ENDED`, after
 /// every delta it emitted.
 unsafe fn continuity_session_ending(s: &mut TlsState, idx: usize, why: u8) {
+    if STREAM_CLIENT {
+        return;
+    }
     let c = &s.sessions[idx].cont;
     if !c.flow_bound || !(c.mirror || c.cut_pending || c.abandon_pending) {
         return;
@@ -2705,6 +2710,9 @@ unsafe fn mirror_recv_bytes(s: &mut TlsState, idx: usize) -> u32 {
 
 /// After bytes were appended to a session's inbound buffer.
 unsafe fn continuity_after_recv_append(s: &mut TlsState, idx: usize) {
+    if STREAM_CLIENT {
+        return;
+    }
     let (mirror, strict) = {
         let c = &s.sessions[idx].cont;
         (c.mirror, c.strict())
@@ -2716,6 +2724,9 @@ unsafe fn continuity_after_recv_append(s: &mut TlsState, idx: usize) {
 
 /// After the transport acknowledged the session's stream up to `acked_seq`.
 unsafe fn continuity_after_retx_ack(s: &mut TlsState, idx: usize, acked_seq: u32, isn: u32) {
+    if STREAM_CLIENT {
+        return;
+    }
     if s.sessions[idx].cont.mirror && mirror_retx_ack(s, idx, acked_seq, isn) == 0 {
         mirror_abandon(s, idx);
     }
@@ -2865,7 +2876,7 @@ unsafe fn emit_record(s: &mut TlsState, idx: usize, rec: *const u8, total: usize
             }
             let c = &mut s.sessions[idx].cont;
             let len = c.tx_hold_len as usize;
-            if c.tx_hold_released || total > TX_HOLD_SIZE - len {
+            if c.tx_hold_released || total > c.tx_hold.len().saturating_sub(len) {
                 return EmitOutcome::Failed;
             }
             core::ptr::copy_nonoverlapping(rec, c.tx_hold.as_mut_ptr().add(len), total);
@@ -2965,6 +2976,10 @@ unsafe fn write_record_now(s: &mut TlsState, idx: usize, rec: *const u8, total: 
             s.retx_full = s.retx_full.wrapping_add(1);
             return false;
         }
+    }
+    if s.sessions[idx].driver.dtls {
+        // One record, one datagram, to the session's peer.
+        return dgram_send_record(s, idx, rec, total);
     }
     let conn_id = s.sessions[idx].conn_id;
     let sys = &*s.syscalls;
@@ -3154,6 +3169,9 @@ fn continuity_rx_waiting(sess: &TlsSession) -> bool {
 /// (`continuity_after_decrypt`): here it only waits for the session's one
 /// inbound horizon, and for its send horizon and barrier, to be free.
 unsafe fn continuity_rx_gate(s: &mut TlsState, idx: usize, rec_len: usize) -> bool {
+    if STREAM_CLIENT {
+        return true;
+    }
     let (mirror, strict, released, pending, tx_busy, barrier) = {
         let c = &s.sessions[idx].cont;
         (
@@ -3252,6 +3270,9 @@ unsafe fn redelivery_room(s: &mut TlsState, idx: usize, rec_len: usize) -> bool 
 /// owed and offered again each step; for a record that delivers nothing a
 /// refusal ends the pair.
 unsafe fn continuity_after_decrypt(s: &mut TlsState, idx: usize, ctype: u8, pt_len: usize) -> bool {
+    if STREAM_CLIENT {
+        return false;
+    }
     let (mirror, strict) = {
         let c = &s.sessions[idx].cont;
         (c.mirror, c.strict())
@@ -3400,6 +3421,9 @@ unsafe fn mirror_consumed(s: &mut TlsState, idx: usize) {
 /// rotation in the strict profile is a barrier — nothing is emitted in
 /// the new epoch until the delta is acknowledged.
 unsafe fn continuity_after_key_rotation(s: &mut TlsState, idx: usize, inbound: bool) {
+    if STREAM_CLIENT {
+        return;
+    }
     if !s.sessions[idx].cont.mirror {
         let c = &mut s.sessions[idx].cont;
         if c.retired_pending {
@@ -5599,6 +5623,9 @@ unsafe fn local_close_step(s: &mut TlsState, idx: usize) -> bool {
 /// Drain cont_in and service outstanding holds. Runs before the data
 /// ports so an acknowledgement releases a horizon in the same step.
 unsafe fn continuity_step(s: &mut TlsState) -> bool {
+    if STREAM_CLIENT {
+        return false;
+    }
     let mut did_work = false;
     let now = dev_millis(&*s.syscalls).max(1);
     cont_keys_sweep(s);

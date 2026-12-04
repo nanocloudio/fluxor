@@ -6,6 +6,10 @@ pub struct KeySchedule {
     pub suite: CipherSuite,
     pub alg: HashAlg,
     pub hash_len: usize,
+    /// DTLS 1.3 derivations carry the `dtls13` label prefix (RFC 9147
+    /// §5.9); TLS 1.3 and QUIC carry `tls13 `. One schedule shape, two
+    /// key separations.
+    pub dtls: bool,
     pub early_secret: [u8; 48],
     pub handshake_secret: [u8; 48],
     pub master_secret: [u8; 48],
@@ -16,7 +20,17 @@ pub struct KeySchedule {
 }
 
 impl KeySchedule {
+    /// A TLS 1.3 schedule (the `tls13 ` prefix).
     pub fn new(suite: CipherSuite) -> Self {
+        Self::for_protocol(suite, false)
+    }
+
+    /// The label prefix this schedule derives under.
+    pub fn prefix(&self) -> &'static [u8] {
+        label_prefix(self.dtls)
+    }
+
+    pub fn for_protocol(suite: CipherSuite, dtls: bool) -> Self {
         let alg = suite.hash_alg();
         let hash_len = suite.hash_len();
 
@@ -30,6 +44,7 @@ impl KeySchedule {
             suite,
             alg,
             hash_len,
+            dtls,
             early_secret: early,
             handshake_secret: [0; 48],
             master_secret: [0; 48],
@@ -51,8 +66,9 @@ impl KeySchedule {
         hash_empty(alg, &mut empty_hash[..hl]);
 
         let mut derived = [0u8; 48];
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.early_secret[..hl],
             b"derived",
             &empty_hash[..hl],
@@ -73,15 +89,17 @@ impl KeySchedule {
         zeroize(&mut derived);
 
         // client/server handshake traffic secrets
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.handshake_secret[..hl],
             b"c hs traffic",
             transcript_hash,
             &mut self.client_hs_secret[..hl],
         );
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.handshake_secret[..hl],
             b"s hs traffic",
             transcript_hash,
@@ -100,8 +118,9 @@ impl KeySchedule {
         hash_empty(alg, &mut empty_hash[..hl]);
 
         let mut derived = [0u8; 48];
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.handshake_secret[..hl],
             b"derived",
             &empty_hash[..hl],
@@ -120,15 +139,17 @@ impl KeySchedule {
         zeroize(&mut derived);
 
         // Application traffic secrets
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.master_secret[..hl],
             b"c ap traffic",
             transcript_hash,
             &mut self.client_app_secret[..hl],
         );
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.master_secret[..hl],
             b"s ap traffic",
             transcript_hash,
@@ -165,8 +186,9 @@ impl KeySchedule {
 
         // finished_key = HKDF-Expand-Label(BaseKey, "finished", "", Hash.length)
         let mut finished_key = [0u8; 48];
-        hkdf_expand_label(
+        hkdf_expand_label_prefixed(
             alg,
+            self.prefix(),
             &base_key[..hl],
             b"finished",
             &[],
@@ -214,8 +236,9 @@ impl KeySchedule {
     pub fn derive_client_early_traffic(&self, ch_truncated_hash: &[u8], out: &mut [u8]) {
         let alg = self.alg;
         let hl = self.hash_len;
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.early_secret[..hl],
             b"c e traffic",
             ch_truncated_hash,
@@ -233,16 +256,18 @@ impl KeySchedule {
         let mut empty_hash = [0u8; 48];
         hash_empty(alg, &mut empty_hash[..hl]);
         let mut binder_key = [0u8; 48];
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.early_secret[..hl],
             b"res binder",
             &empty_hash[..hl],
             &mut binder_key[..hl],
         );
         let mut finished_key = [0u8; 48];
-        hkdf_expand_label(
+        hkdf_expand_label_prefixed(
             alg,
+            self.prefix(),
             &binder_key[..hl],
             b"finished",
             &[],
@@ -258,8 +283,9 @@ impl KeySchedule {
     pub fn derive_resumption_master(&self, transcript_hash: &[u8], out: &mut [u8]) {
         let alg = self.alg;
         let hl = self.hash_len;
-        derive_secret(
+        derive_secret_prefixed(
             alg,
+            self.prefix(),
             &self.master_secret[..hl],
             b"res master",
             transcript_hash,
@@ -272,7 +298,14 @@ impl KeySchedule {
     pub fn ticket_psk(&self, rms: &[u8], ticket_nonce: &[u8], out: &mut [u8]) {
         let alg = self.alg;
         let hl = self.hash_len;
-        hkdf_expand_label(alg, &rms[..hl], b"resumption", ticket_nonce, &mut out[..hl]);
+        hkdf_expand_label_prefixed(
+            alg,
+            self.prefix(),
+            &rms[..hl],
+            b"resumption",
+            ticket_nonce,
+            &mut out[..hl],
+        );
     }
 }
 
@@ -287,10 +320,21 @@ impl KeySchedule {
 /// restarts that direction's record sequence at zero. Free-standing
 /// rather than a `KeySchedule` method so the caller can hold a mutable
 /// borrow of the single secret being advanced.
-pub fn advance_traffic_secret(alg: HashAlg, hash_len: usize, secret: &mut [u8; 48]) {
+/// The HKDF label prefix of a protocol: `dtls13` for DTLS 1.3, `tls13 `
+/// otherwise (RFC 8446 §7.1, RFC 9147 §5.9).
+pub fn label_prefix(dtls: bool) -> &'static [u8] {
+    if dtls {
+        LABEL_PREFIX_DTLS13
+    } else {
+        LABEL_PREFIX_TLS13
+    }
+}
+
+pub fn advance_traffic_secret(alg: HashAlg, hash_len: usize, dtls: bool, secret: &mut [u8; 48]) {
     let mut next = [0u8; 48];
-    hkdf_expand_label(
+    hkdf_expand_label_prefixed(
         alg,
+        label_prefix(dtls),
         &secret[..hash_len],
         b"traffic upd",
         &[],

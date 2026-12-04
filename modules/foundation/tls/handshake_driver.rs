@@ -68,6 +68,17 @@ pub struct HandshakeDriver {
     pub suite: CipherSuite,
     pub is_server: bool,
     pub hrr_sent: bool,
+    /// The handshake runs over datagrams (DTLS 1.3, RFC 9147): the `dtls13`
+    /// key-schedule prefix, the 0xFEFC version, no legacy session id, no
+    /// CCS, and a cookie round before any server state.
+    pub dtls: bool,
+    /// The client's own hello random, kept so the hello sent after a
+    /// HelloRetryRequest repeats it (RFC 8446 §4.1.2).
+    pub client_random: [u8; 32],
+    /// The cookie the peer's HelloRetryRequest asked the next ClientHello
+    /// to carry (RFC 9147 §5.1), `cookie_len` bytes.
+    pub cookie: [u8; DTLS_COOKIE_MAX],
+    pub cookie_len: u8,
     /// Client side: set when the server sent a CertificateRequest, so after the
     /// server's Finished we present our own Certificate + CertificateVerify
     /// (mTLS client auth) before our Finished.
@@ -203,6 +214,10 @@ impl HandshakeDriver {
             suite: CipherSuite::ChaCha20Poly1305,
             is_server: false,
             hrr_sent: false,
+            dtls: false,
+            client_random: [0; 32],
+            cookie: [0; DTLS_COOKIE_MAX],
+            cookie_len: 0,
             client_cert_requested: false,
             key_schedule: None,
             transcript: None,
@@ -269,6 +284,9 @@ impl HandshakeDriver {
             }
         }
         self.hrr_sent = false;
+        self.dtls = false;
+        self.client_random = [0; 32];
+        self.cookie_len = 0;
         self.client_cert_requested = false;
         self.hs_accum_len = 0;
         self.peer_key_share_len = 0;
@@ -434,10 +452,17 @@ impl HandshakeDriver {
         total <= SCRATCH_SIZE && self.in_len >= total
     }
 
+    /// Take the next whole handshake message off `in_buf` into `scratch`,
+    /// answering its total length (header included) and type, or `None`
+    /// while it is incomplete. A message longer than `scratch` fails the
+    /// handshake. The message lives in `scratch` until the next build or
+    /// read replaces it: a pump that holds it for a stepped job sets
+    /// `held_len` and copies nothing.
+    ///
     /// # Safety
     /// No obligation beyond the signature: both raw copies are bounded by
     /// `total <= SCRATCH_SIZE` and `total <= in_len`, checked above.
-    pub unsafe fn read_handshake_message(&mut self) -> Option<([u8; SCRATCH_SIZE], usize, u8)> {
+    pub unsafe fn read_handshake_message(&mut self) -> Option<(usize, u8)> {
         if self.in_len < 4 {
             return None;
         }
@@ -453,8 +478,7 @@ impl HandshakeDriver {
         if self.in_len < total {
             return None;
         }
-        let mut out = [0u8; SCRATCH_SIZE];
-        core::ptr::copy_nonoverlapping(self.in_buf.as_ptr(), out.as_mut_ptr(), total);
+        core::ptr::copy_nonoverlapping(self.in_buf.as_ptr(), self.scratch.as_mut_ptr(), total);
         let remain = self.in_len - total;
         if remain > 0 {
             core::ptr::copy(
@@ -464,7 +488,28 @@ impl HandshakeDriver {
             );
         }
         self.in_len = remain;
-        Some((out, total, msg_type))
+        Some((total, msg_type))
+    }
+
+    /// Append the first `len` bytes of `scratch` — a message just built
+    /// there — to `out_buf`, with [`Self::write_handshake_message`]'s
+    /// overflow answer; no copy of the message is made on the way.
+    ///
+    /// # Safety
+    /// `scratch` and `out_buf` are disjoint fields of `self`; the `len >
+    /// space` guard keeps the write in bounds.
+    pub unsafe fn write_scratch_message(&mut self, len: usize) -> bool {
+        let space = HS_OUT_BUF_SIZE - self.out_len;
+        if len > space || len > SCRATCH_SIZE {
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(
+            self.scratch.as_ptr(),
+            self.out_buf.as_mut_ptr().add(self.out_len),
+            len,
+        );
+        self.out_len += len;
+        true
     }
 
     /// Append `msg` (4-byte handshake header + body) to `out_buf`.
@@ -506,11 +551,15 @@ impl HandshakeDriver {
 /// # Safety
 /// No obligation beyond the signature; unsafe only because it reads the
 /// message through [`HandshakeDriver::read_handshake_message`].
+#[inline(never)]
 pub unsafe fn pump_recv_certificate_verify_core(driver: &mut HandshakeDriver) -> bool {
-    let (data, len, msg_type) = match driver.read_handshake_message() {
+    let (len, msg_type) = match driver.read_handshake_message() {
         Some(t) => t,
         None => return false,
     };
+    // SAFETY: the message was placed in the driver's scratch by the read
+    // above and is read before anything on this path writes the scratch.
+    let data: &[u8] = core::slice::from_raw_parts(driver.scratch.as_ptr(), len);
     if msg_type != HT_CERTIFICATE_VERIFY {
         driver.hs_state = HandshakeState::Error;
         return true;
@@ -579,7 +628,6 @@ pub unsafe fn pump_recv_certificate_verify_core(driver: &mut HandshakeDriver) ->
         driver.cv_hash[..32].copy_from_slice(&sha256(&vc[..vc_len]));
     }
     let sig_off = 4 + (sig.as_ptr() as usize - cv_body.as_ptr() as usize);
-    driver.scratch[..len].copy_from_slice(&data[..len]);
     driver.held_len = len as u16;
     driver.cv_scheme = scheme;
     driver.cv_sig_off = sig_off as u16;
@@ -631,6 +679,7 @@ pub enum RsaPump {
 /// Ed25519 one spends one step of the driver's own job, walking `ec_bits`
 /// scalar bits (0: the whole walk). The caller has already decided this
 /// driver may use the instance job.
+#[inline(never)]
 pub fn rsa_verify_pump_core(
     driver: &mut HandshakeDriver,
     job: &mut RsaVerifyJob,
@@ -689,6 +738,8 @@ pub fn rsa_verify_pump_core(
                         return RsaPump::Failed;
                     };
                     driver.ecdsa_verify384 = started;
+                } else if !X509_RSA {
+                    return RsaPump::Failed;
                 } else {
                     let Some(key) = rsa_public_key_parse(key_bytes) else {
                         return RsaPump::Failed;
@@ -714,6 +765,8 @@ pub fn rsa_verify_pump_core(
                     return RsaPump::Progress;
                 }
                 ecdsa384_verify_finalise(&driver.ecdsa_verify384)
+            } else if !X509_RSA {
+                return RsaPump::Failed;
             } else {
                 if job.step(rows) == RsaStep::Pending {
                     return RsaPump::Progress;
@@ -768,6 +821,8 @@ pub fn rsa_verify_pump_core(
                         return RsaPump::Failed;
                     };
                     driver.ecdsa_verify384 = started;
+                } else if !X509_RSA {
+                    return RsaPump::Failed;
                 } else {
                     let Some(key) = rsa_public_key_parse(pk) else {
                         return RsaPump::Failed;
@@ -793,6 +848,8 @@ pub fn rsa_verify_pump_core(
                     return RsaPump::Progress;
                 }
                 ecdsa384_verify_finalise(&driver.ecdsa_verify384)
+            } else if !X509_RSA {
+                return RsaPump::Failed;
             } else {
                 if job.step(rows) == RsaStep::Pending {
                     return RsaPump::Progress;
@@ -819,10 +876,8 @@ pub fn rsa_verify_pump_core(
                 return RsaPump::Failed;
             }
             // The message the transcript takes is the one that verified.
-            let mut held_msg = [0u8; SCRATCH_SIZE];
-            held_msg[..held].copy_from_slice(&driver.scratch[..held]);
             if let Some(ref mut t) = driver.transcript {
-                t.update(&held_msg[..held]);
+                t.update(&driver.scratch[..held]);
             }
             driver.hs_state = driver.after_verify;
             driver.held_len = 0;

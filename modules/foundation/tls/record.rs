@@ -136,6 +136,7 @@ impl CipherSuite {
 }
 
 /// Per-direction traffic keys
+#[derive(Clone)]
 pub struct TrafficKeys {
     pub key: [u8; 32], // max key length
     pub iv: [u8; 12],
@@ -153,13 +154,27 @@ impl TrafficKeys {
         }
     }
 
-    /// Derive traffic keys from a traffic secret
+    /// Derive traffic keys from a traffic secret under the TLS 1.3 prefix.
     pub fn from_secret(suite: CipherSuite, secret: &[u8]) -> Self {
+        Self::from_secret_for(suite, false, secret)
+    }
+
+    /// Derive traffic keys from a traffic secret under the protocol's
+    /// label prefix (`dtls13` for DTLS 1.3, RFC 9147 §5.9).
+    pub fn from_secret_for(suite: CipherSuite, dtls: bool, secret: &[u8]) -> Self {
         let mut keys = Self::empty();
         keys.key_len = suite.key_len();
         let alg = suite.hash_alg();
-        hkdf_expand_label(alg, secret, b"key", &[], &mut keys.key[..keys.key_len]);
-        hkdf_expand_label(alg, secret, b"iv", &[], &mut keys.iv);
+        let prefix = label_prefix(dtls);
+        hkdf_expand_label_prefixed(
+            alg,
+            prefix,
+            secret,
+            b"key",
+            &[],
+            &mut keys.key[..keys.key_len],
+        );
+        hkdf_expand_label_prefixed(alg, prefix, secret, b"iv", &[], &mut keys.iv);
         keys
     }
 

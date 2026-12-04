@@ -17,8 +17,8 @@ modules/foundation/
 │   ├── handshake_driver.rs   # Record-agnostic handshake state machine
 │   ├── handshake_pump.rs     # Drives the driver per connection
 │   ├── record.rs             # TLS record framing (TCP)
-│   ├── dtls_record.rs        # DTLS 1.3 record layer (RFC 9147)
-│   ├── dtls_state.rs         # Per-peer DTLS sessions, server + client
+│   ├── dtls_record.rs        # DTLS 1.3 record codec (RFC 9147)
+│   ├── dtls.rs               # DTLS sessions: datagrams, flights, cookies
 │   ├── key_schedule.rs
 │   ├── x509.rs
 │   ├── ed25519_job.rs        # Stepped Ed25519 verification
@@ -129,9 +129,10 @@ impl HandshakeDriver {
 - **TLS over TCP** — `record.rs` decrypts inbound records and feeds the
   plaintext into `feed_handshake`; outbound bytes from
   `poll_handshake` are encrypted into records.
-- **DTLS over UDP** — `dtls_record.rs` adds sequence numbers,
-  per-record nonces, fragment reassembly, and a retransmission timer,
-  then drives the same handshake driver.
+- **DTLS over UDP** — `dtls.rs` carries the driver's handshake messages
+  as fragments in flights, retransmitted until acknowledged, and opens
+  and seals records with `dtls_record.rs`; the driver itself is the
+  stream's, told only that it speaks DTLS (version, cookie, labels).
 - **QUIC** — `pump.rs` ferries handshake bytes via QUIC CRYPTO frames
   and queries `read_secret` for the keys it derives its packet
   protection from.
@@ -139,30 +140,74 @@ impl HandshakeDriver {
 ## DTLS 1.3
 
 Source: `modules/foundation/tls/dtls_record.rs`,
-`modules/foundation/tls/dtls_state.rs`.
+`modules/foundation/tls/dtls.rs`.
 
 DTLS 1.3 (RFC 9147) is a mode of the `tls` module, not a separate
 module. The `transport` param (id 4) selects it: `0` runs TLS records
 over a stream channel, `1` runs DTLS records over a datagram channel.
 Companion params: `dtls_port` (id 5, default 4433) — the port the
-server binds — and `authority` (id 17), the peer a client dials,
-written `host[:port]` with port 4433 when it names none. It is a v4
-literal: a datagram session is keyed by the address its records arrive
-from, so a peer known only by name has nothing to key on until it
-answers, and `verify_hostname` is what names a peer reached by address.
-A stream instance (`transport: 0`) that names an `authority` is refused
-at construction: it takes each session's peer from the `CMD_CONNECT_TO`
-it forwards, so the parameter there would be a fact nothing reads.
-Both roles are implemented: the server accepts sessions demultiplexed
-per peer 4-tuple, and the client dials its authority.
+instance binds, server or client — `authority` (id 17), the peer a
+client dials, written `host[:port]` with port 4433 when it names none,
+and `dtls_idle_ms` (id 29, default 60 000), after which a session that
+heard nothing authenticated is released. The authority is a v4 literal:
+a datagram session is keyed by the address its records arrive from, so
+a peer known only by name has nothing to key on until it answers, and
+`verify_hostname` is what names a peer reached by address. A stream
+instance (`transport: 0`) that names an `authority` is refused at
+construction: it takes each session's peer from the `CMD_CONNECT_TO` it
+forwards, so the parameter there would be a fact nothing reads. The
+`stream_client` variant of `tls` has no datagram path at all: `transport:
+1` is refused at construction and dtls.rs is not linked.
+
+One session pool serves both record layers. A `TlsSession` holds one set
+of buffers; under `transport: 1` its receive buffer queues inbound
+datagrams, its retransmit buffer holds the plaintext of the current
+outbound flight, and a small `dgram` block holds the peer address, the
+epochs and record numbers, the replay window, the record-number keys
+and the flight table. A session is keyed by its peer's address and port
+on the wire and by a minted connection id toward the clear side.
 
 In DTLS mode the module keeps its `cipher_in` / `cipher_out` ports but
-speaks datagram-contract opcodes on them: it binds with `CMD_DG_BIND`
-and receives `MSG_DG_RX_FROM` frames. The record layer implements the
-RFC 9147 unified header, sequence-number reconstruction and
-anti-replay windows, handshake fragment reassembly, the retransmission
-timer, and ACK records. Half-open handshakes are dropped after an idle
-timeout.
+speaks datagram-contract opcodes on them: it binds `dtls_port` with
+`CMD_DG_BIND`, receives `MSG_DG_RX_FROM` frames and sends
+`CMD_DG_SEND_TO`. The clear side is the stream's contract:
+`MSG_BOUND` once the port is bound, `MSG_ACCEPTED` / `MSG_CONNECTED`
+then `MSG_PEER` for each session, `MSG_DATA` both ways (one `CMD_SEND`
+is one record, at most `DTLS_APP_PLAINTEXT_MAX` bytes; a larger message
+is dropped whole and counted), `MSG_CLOSED` when a session ends.
+`CMD_BIND` and `CMD_CONNECT_TO` are answered `WRONG_MODE`: the
+instance binds its own port and dials its own authority.
+
+The wire follows RFC 9147: epoch 0 records are `DTLSPlaintext`
+(13-byte header); protected records use the 5-byte unified header with
+a 16-bit sequence number and a length, their record numbers encrypted
+under the per-epoch `sn` key; the key schedule's labels carry the
+`dtls13` prefix. Handshake messages are fragmented to
+`DTLS_HS_FRAGMENT_MAX` bytes and coalesced into datagrams; a flight is
+retransmitted under fresh record numbers on a timer that starts at one
+second and doubles to a minute, until every record of it is
+acknowledged (an ACK record, or the peer's next flight) or eight
+retransmissions have failed. A repeated fragment from the peer is
+acknowledged again and answered with the flight it evidently missed.
+Each epoch has its own anti-replay window; a record under the previous
+read epoch is still opened while a KeyUpdate settles, and nothing under
+epoch 0 touches a window.
+
+The server is stateless until a client proves its address: a
+ClientHello without a cookie is answered with a HelloRetryRequest
+carrying one (an HMAC over the client's address and port, the suite,
+the group requested and the hash of the first hello, under a secret
+rotated every minute with the previous honoured), and only a hello
+whose cookie opens allocates a session. A cookie from another address
+is refused with an `illegal_parameter` alert and no state. A client
+instance speaks to the peer it dialled and no other, dropping datagrams
+from any other address, and dials again after its session ends, with
+backoff from one second to a minute. `verify_peer` 1 and 2 run on a
+DTLS server through the shared CertificateRequest path.
+
+The module is held to this against itself: two instances over a relayed
+datagram pair with loss and replay injected, and two runtimes over the
+host's UDP stack.
 
 ## QUIC v1
 
