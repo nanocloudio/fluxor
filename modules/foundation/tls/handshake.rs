@@ -828,6 +828,124 @@ pub fn build_finished(verify_data: &[u8], hash_len: usize, out: &mut [u8]) -> us
 // Parsing
 // ============================================================================
 
+/// A byte cursor over one handshake message body. Every read checks the
+/// remaining length, so a message that ends early is `None` at the read
+/// that would have passed its end rather than a read past it.
+struct Bytes<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Bytes<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Bytes { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos == self.buf.len()
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if n > self.remaining() {
+            return None;
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Some(s)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|s| s[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|s| u16::from_be_bytes([s[0], s[1]]))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)
+            .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    /// A vector with a one-byte length prefix.
+    fn vec8(&mut self) -> Option<&'a [u8]> {
+        let n = self.u8()? as usize;
+        self.take(n)
+    }
+
+    /// A vector with a two-byte length prefix.
+    fn vec16(&mut self) -> Option<&'a [u8]> {
+        let n = self.u16()? as usize;
+        self.take(n)
+    }
+}
+
+/// One extension of a hello or EncryptedExtensions message.
+struct Extension<'a> {
+    kind: u16,
+    data: &'a [u8],
+    /// Offset of this extension's first body byte within the message
+    /// body the extensions were read from.
+    body_off: usize,
+}
+
+/// The extensions of a message, read strictly (RFC 8446 §4.2): the
+/// vector spans exactly the rest of the message, every extension fits
+/// inside it, and no type appears twice. Malformed is `None`.
+fn hello_extensions<'a>(c: &mut Bytes<'a>, out: &mut [Option<Extension<'a>>]) -> Option<usize> {
+    let total = c.u16()? as usize;
+    if total != c.remaining() {
+        return None;
+    }
+    let mut n = 0;
+    while !c.at_end() {
+        let kind = c.u16()?;
+        let len = c.u16()? as usize;
+        let body_off = c.pos;
+        let data = c.take(len)?;
+        let mut k = 0;
+        while k < n {
+            if out[k].as_ref().is_some_and(|e| e.kind == kind) {
+                return None;
+            }
+            k += 1;
+        }
+        if n == out.len() {
+            return None;
+        }
+        out[n] = Some(Extension {
+            kind,
+            data,
+            body_off,
+        });
+        n += 1;
+    }
+    Some(n)
+}
+
+/// The most extensions one hello is read with. A browser's ClientHello
+/// carries about twenty; a message past this is refused as malformed
+/// rather than walked without bound.
+const MAX_EXTENSIONS: usize = 48;
+
+/// The `pre_shared_key` offer of a ClientHello (RFC 8446 §4.2.11), with
+/// both vectors' length prefixes already checked against the extension.
+#[derive(Clone, Copy)]
+pub struct OfferedPsks<'a> {
+    /// The `identities` vector body: `{identity<1..2^16-1>, u32 age}…`.
+    pub identities: &'a [u8],
+    /// The `binders` vector body: `{binder<32..255>}…`.
+    pub binders: &'a [u8],
+    /// Offset of the `binders` vector (its length prefix) within the
+    /// ClientHello body. The binder transcript covers the body up to here
+    /// (§4.2.11.2).
+    pub binders_off: usize,
+}
+
 /// Parsed ClientHello
 pub struct ClientHello<'a> {
     pub random: &'a [u8],                   // 32 bytes
@@ -840,8 +958,8 @@ pub struct ClientHello<'a> {
     /// finish.
     pub key_share_x25519: Option<&'a [u8]>,
     pub supported_versions: Option<u16>,
-    /// QUIC `transport_parameters` (RFC 9001 §8.2). `None` for
-    /// TLS-over-TCP / DTLS clients that don't carry the extension.
+    /// QUIC `transport_parameters` (RFC 9001 §8.2). `None` for a
+    /// TLS-over-TCP client, which does not carry the extension.
     pub transport_parameters: Option<&'a [u8]>,
     /// Raw ALPN ProtocolNameList payload (RFC 7301 §3.1):
     ///
@@ -850,16 +968,9 @@ pub struct ClientHello<'a> {
     /// Use `alpn_iter` to walk the list. `None` if the client did not
     /// send the ALPN extension.
     pub alpn_protos: Option<&'a [u8]>,
-    /// Raw `pre_shared_key` extension payload (RFC 8446 §4.2.11). The
-    /// extension is `OfferedPsks { identities, binders }`. Only present
-    /// on resumption attempts. Walk via `psk_identity_iter`.
-    pub pre_shared_key: Option<&'a [u8]>,
-    /// Offset of the binders portion of the `pre_shared_key` extension
-    /// within the original ClientHello body — i.e. the byte index in the
-    /// 4-byte-header-stripped CH where binders start. The PSK binder
-    /// transcript hash covers everything in the CH up to but not
-    /// including this offset (RFC 8446 §4.2.11.2).
-    pub psk_binders_off: Option<usize>,
+    /// The `pre_shared_key` offer, present on a resumption attempt. It
+    /// is the last extension or the hello is refused (§4.2.11).
+    pub pre_shared_key: Option<OfferedPsks<'a>>,
     /// Whether the `psk_key_exchange_modes` extension was present and
     /// included `psk_dhe_ke` (mode 1). Required when negotiating PSK.
     pub psk_dhe_offered: bool,
@@ -901,277 +1012,181 @@ impl<'a> Iterator for AlpnIter<'a> {
     }
 }
 
-/// Parse ClientHello from handshake message body (after type+length)
-/// Parse ClientHello handshake message body.
-///
-/// Uses raw pointer reads to avoid array-indexing bounds checks that
-/// miscompile on PIC aarch64.
+/// Parse a ClientHello body (the bytes after the 4-byte handshake
+/// header). Strict: every vector fits its enclosing one, the extensions
+/// span exactly to the end, no extension repeats, and `pre_shared_key`
+/// comes last. Anything else is `None`, for the caller to refuse.
 pub fn parse_client_hello(data: &[u8]) -> Option<ClientHello<'_>> {
-    if data.len() < 38 {
+    let mut c = Bytes::new(data);
+    let _legacy_version = c.u16()?;
+    let random = c.take(32)?;
+    let session_id = c.vec8()?;
+    if session_id.len() > 32 {
         return None;
     }
-    let dlen = data.len();
-    let dp = data.as_ptr();
-    let mut pos: usize = 0;
+    let cipher_suites = c.vec16()?;
+    if cipher_suites.len() < 2 || cipher_suites.len() % 2 != 0 {
+        return None;
+    }
+    let compression = c.vec8()?;
+    if compression.is_empty() {
+        return None;
+    }
 
-    // SAFETY: pointer arithmetic over the handshake-state buffer; bounds
-    // checked against the message length before each deref.
-    unsafe {
-        // legacy_version (skip)
-        pos += 2;
-        // random
-        let random = core::slice::from_raw_parts(dp.add(pos), 32);
-        pos += 32;
-        // session_id
-        let sid_len = *dp.add(pos) as usize;
-        pos += 1;
-        if pos + sid_len > dlen {
-            return None;
-        }
-        let session_id = core::slice::from_raw_parts(dp.add(pos), sid_len);
-        pos += sid_len;
-        // cipher_suites
-        if pos + 2 > dlen {
-            return None;
-        }
-        let cs_len = get_u16(data, pos) as usize;
-        pos += 2;
-        if pos + cs_len > dlen {
-            return None;
-        }
-        let cipher_suites = core::slice::from_raw_parts(dp.add(pos), cs_len);
-        pos += cs_len;
-        // compression_methods (skip)
-        if pos >= dlen {
-            return None;
-        }
-        let comp_len = *dp.add(pos) as usize;
-        pos += 1;
-        pos += comp_len;
+    let mut exts: [Option<Extension<'_>>; MAX_EXTENSIONS] = [const { None }; MAX_EXTENSIONS];
+    let n = if c.at_end() {
+        0
+    } else {
+        hello_extensions(&mut c, &mut exts)?
+    };
 
-        // Extensions
-        let mut key_share: Option<(u16, &[u8])> = None;
-        let mut key_share_x25519: Option<&[u8]> = None;
-        let mut supported_versions: Option<u16> = None;
-        let mut alpn_protos: Option<&[u8]> = None;
-        let mut transport_parameters: Option<&[u8]> = None;
-        let mut pre_shared_key: Option<&[u8]> = None;
-        let mut psk_binders_off: Option<usize> = None;
-        let mut psk_dhe_offered = false;
-        let mut early_data = false;
+    let mut key_share = None;
+    let mut key_share_x25519 = None;
+    let mut supported_versions = None;
+    let mut alpn_protos = None;
+    let mut transport_parameters = None;
+    let mut pre_shared_key = None;
+    let mut psk_dhe_offered = false;
+    let mut early_data = false;
 
-        if pos + 2 <= dlen {
-            let ext_len = get_u16(data, pos) as usize;
-            pos += 2;
-            let ext_end = pos + ext_len;
-            while pos + 4 <= ext_end {
-                let ext_type = get_u16(data, pos);
-                pos += 2;
-                let ext_data_len = get_u16(data, pos) as usize;
-                pos += 2;
-                if pos + ext_data_len > ext_end {
-                    break;
+    let mut i = 0;
+    while i < n {
+        let ext = exts[i].as_ref()?;
+        let mut e = Bytes::new(ext.data);
+        match ext.kind {
+            EXT_PSK_KEY_EXCHANGE_MODES => {
+                // RFC 8446 §4.2.9: `ke_modes<1..255>`.
+                let modes = e.vec8()?;
+                if modes.is_empty() || !e.at_end() {
+                    return None;
                 }
-                let ext_data = core::slice::from_raw_parts(dp.add(pos), ext_data_len);
-
-                match ext_type {
-                    EXT_PSK_KEY_EXCHANGE_MODES => {
-                        // Single-byte length + byte modes (RFC 8446 §4.2.9).
-                        if ext_data_len >= 2 {
-                            let n = ext_data[0] as usize;
-                            let mut k = 0;
-                            while k < n && k + 1 < ext_data_len {
-                                if ext_data[1 + k] == PSK_KE_MODE_PSK_DHE {
-                                    psk_dhe_offered = true;
-                                }
-                                k += 1;
-                            }
-                        }
-                    }
-                    EXT_EARLY_DATA => {
-                        early_data = true;
-                    }
-                    EXT_PRE_SHARED_KEY => {
-                        // Capture the raw payload + the absolute offset
-                        // of the binders within the CH body so the
-                        // server can compute the PSK binder hash over
-                        // bytes [0..binders_off].
-                        pre_shared_key = Some(ext_data);
-                        // OfferedPsks payload layout:
-                        //   identities<7..2^16-1>: each {identity<1..2^16-1>, obfuscated_ticket_age(u32)}
-                        //   binders<33..2^16-1>: each {binder<32..255>}
-                        if ext_data_len >= 2 {
-                            let id_list_len = get_u16(ext_data, 0) as usize;
-                            let after_ids = 2 + id_list_len;
-                            if after_ids <= ext_data_len {
-                                // The binders length follows the identities.
-                                psk_binders_off = Some(pos + after_ids);
-                            }
-                        }
-                    }
-                    EXT_SUPPORTED_VERSIONS => {
-                        if ext_data_len >= 3 {
-                            let list_len = *dp.add(pos) as usize;
-                            let mut vpos = 1usize;
-                            while vpos + 1 < 1 + list_len && vpos + 1 < ext_data_len {
-                                let v = get_u16(ext_data, vpos);
-                                if v == TLS13_VERSION {
-                                    supported_versions = Some(v);
-                                }
-                                vpos += 2;
-                            }
-                        }
-                    }
-                    EXT_KEY_SHARE => {
-                        if ext_data_len >= 4 {
-                            let shares_len = get_u16(ext_data, 0) as usize;
-                            let mut spos = 2usize;
-                            let send = 2 + shares_len;
-                            while spos + 4 <= send && spos + 4 <= ext_data_len {
-                                let group = get_u16(ext_data, spos);
-                                spos += 2;
-                                let klen = get_u16(ext_data, spos) as usize;
-                                spos += 2;
-                                if spos + klen > ext_data_len {
-                                    break;
-                                }
-                                if group == GROUP_SECP256R1 && klen == P256_SHARE_LEN {
-                                    key_share = Some((
-                                        group,
-                                        core::slice::from_raw_parts(
-                                            ext_data.as_ptr().add(spos),
-                                            klen,
-                                        ),
-                                    ));
-                                } else if group == GROUP_X25519 && klen == X25519_SHARE_LEN {
-                                    key_share_x25519 = Some(core::slice::from_raw_parts(
-                                        ext_data.as_ptr().add(spos),
-                                        klen,
-                                    ));
-                                }
-                                spos += klen;
-                            }
-                        }
-                    }
-                    EXT_ALPN => {
-                        // Surface the raw payload; the server picks a
-                        // protocol via `alpn_iter`.
-                        alpn_protos = Some(ext_data);
-                    }
-                    EXT_QUIC_TRANSPORT_PARAMETERS => {
-                        transport_parameters = Some(ext_data);
-                    }
-                    _ => {}
-                }
-                pos += ext_data_len;
+                psk_dhe_offered = has_byte(modes, PSK_KE_MODE_PSK_DHE);
             }
+            EXT_EARLY_DATA => {
+                if !ext.data.is_empty() {
+                    return None;
+                }
+                early_data = true;
+            }
+            EXT_PRE_SHARED_KEY => {
+                if i + 1 != n {
+                    return None;
+                }
+                let identities = e.vec16()?;
+                let binders_off = ext.body_off + e.pos;
+                let binders = e.vec16()?;
+                if identities.len() < 7 || binders.len() < 33 || !e.at_end() {
+                    return None;
+                }
+                pre_shared_key = Some(OfferedPsks {
+                    identities,
+                    binders,
+                    binders_off,
+                });
+            }
+            EXT_SUPPORTED_VERSIONS => {
+                // §4.2.1: `versions<2..254>`, each two bytes.
+                let versions = e.vec8()?;
+                if versions.len() < 2 || versions.len() % 2 != 0 || !e.at_end() {
+                    return None;
+                }
+                let mut v = 0;
+                while v < versions.len() {
+                    if u16::from_be_bytes([versions[v], versions[v + 1]]) == TLS13_VERSION {
+                        supported_versions = Some(TLS13_VERSION);
+                    }
+                    v += 2;
+                }
+            }
+            EXT_KEY_SHARE => {
+                // §4.2.8: `client_shares<0..2^16-1>` of `{group, key_exchange<1..2^16-1>}`.
+                let shares = e.vec16()?;
+                if !e.at_end() {
+                    return None;
+                }
+                let mut sc = Bytes::new(shares);
+                while !sc.at_end() {
+                    let group = sc.u16()?;
+                    let share = sc.vec16()?;
+                    if share.is_empty() {
+                        return None;
+                    }
+                    if group == GROUP_SECP256R1 && share.len() == P256_SHARE_LEN {
+                        key_share = Some((group, share));
+                    } else if group == GROUP_X25519 && share.len() == X25519_SHARE_LEN {
+                        key_share_x25519 = Some(share);
+                    }
+                }
+            }
+            EXT_ALPN => {
+                alpn_protos = Some(ext.data);
+            }
+            EXT_QUIC_TRANSPORT_PARAMETERS => {
+                transport_parameters = Some(ext.data);
+            }
+            _ => {}
         }
-
-        Some(ClientHello {
-            random,
-            session_id,
-            cipher_suites,
-            key_share,
-            key_share_x25519,
-            supported_versions,
-            transport_parameters,
-            alpn_protos,
-            pre_shared_key,
-            psk_binders_off,
-            psk_dhe_offered,
-            early_data,
-        })
+        i += 1;
     }
+
+    Some(ClientHello {
+        random,
+        session_id,
+        cipher_suites,
+        key_share,
+        key_share_x25519,
+        supported_versions,
+        transport_parameters,
+        alpn_protos,
+        pre_shared_key,
+        psk_dhe_offered,
+        early_data,
+    })
 }
 
-/// Walk an OfferedPsks payload and yield each (identity, obfuscated_age)
-/// tuple. Returns (identity_bytes, age) or empty if the payload is
-/// malformed.
-pub fn psk_identity_iter(offered: &[u8]) -> impl Iterator<Item = (&[u8], u32)> {
+/// Each `(identity, obfuscated_ticket_age)` of an `identities` vector
+/// body, in order. Stops at the first entry that does not fit.
+pub fn psk_identity_iter(identities: &[u8]) -> impl Iterator<Item = (&[u8], u32)> {
     PskIdentityIter {
-        buf: offered,
-        off: 0,
-        end: 0,
-        init: false,
+        c: Bytes::new(identities),
     }
 }
 
-/// Walk the binders portion of an OfferedPsks payload (the part after
-/// `identities`). Yields each binder slice in order.
+/// Each binder of a `binders` vector body, in order. Stops at the first
+/// entry that does not fit.
 pub fn psk_binder_iter(binders: &[u8]) -> impl Iterator<Item = &[u8]> {
     PskBinderIter {
-        buf: binders,
-        off: 0,
-        end: 0,
-        init: false,
+        c: Bytes::new(binders),
     }
 }
 
 pub struct PskIdentityIter<'a> {
-    buf: &'a [u8],
-    off: usize,
-    end: usize,
-    init: bool,
+    c: Bytes<'a>,
 }
 
 impl<'a> Iterator for PskIdentityIter<'a> {
     type Item = (&'a [u8], u32);
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.init {
-            if self.buf.len() < 2 {
-                return None;
-            }
-            self.end = 2 + (((self.buf[0] as usize) << 8) | (self.buf[1] as usize));
-            self.off = 2;
-            self.init = true;
-        }
-        if self.off + 2 > self.end || self.off + 2 > self.buf.len() {
+        let id = self.c.vec16()?;
+        if id.is_empty() {
             return None;
         }
-        let id_len = ((self.buf[self.off] as usize) << 8) | (self.buf[self.off + 1] as usize);
-        self.off += 2;
-        if self.off + id_len + 4 > self.end || self.off + id_len + 4 > self.buf.len() {
-            return None;
-        }
-        let id = &self.buf[self.off..self.off + id_len];
-        self.off += id_len;
-        let age = ((self.buf[self.off] as u32) << 24)
-            | ((self.buf[self.off + 1] as u32) << 16)
-            | ((self.buf[self.off + 2] as u32) << 8)
-            | (self.buf[self.off + 3] as u32);
-        self.off += 4;
+        let age = self.c.u32()?;
         Some((id, age))
     }
 }
 
 pub struct PskBinderIter<'a> {
-    buf: &'a [u8],
-    off: usize,
-    end: usize,
-    init: bool,
+    c: Bytes<'a>,
 }
 
 impl<'a> Iterator for PskBinderIter<'a> {
     type Item = &'a [u8];
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.init {
-            if self.buf.len() < 2 {
-                return None;
-            }
-            self.end = 2 + (((self.buf[0] as usize) << 8) | (self.buf[1] as usize));
-            self.off = 2;
-            self.init = true;
-        }
-        if self.off >= self.end {
+        let b = self.c.vec8()?;
+        if b.len() < 32 {
             return None;
         }
-        let b_len = self.buf[self.off] as usize;
-        self.off += 1;
-        if self.off + b_len > self.end || self.off + b_len > self.buf.len() {
-            return None;
-        }
-        let b = &self.buf[self.off..self.off + b_len];
-        self.off += b_len;
         Some(b)
     }
 }
@@ -1191,77 +1206,66 @@ pub struct ServerHello<'a> {
     pub psk_identity: Option<u16>,
 }
 
-/// Parse ServerHello
+/// Parse a ServerHello body, as strictly as `parse_client_hello`.
 pub fn parse_server_hello(data: &[u8]) -> Option<ServerHello<'_>> {
-    if data.len() < 38 {
+    let mut c = Bytes::new(data);
+    let _legacy_version = c.u16()?;
+    let random = c.take(32)?;
+    let session_id = c.vec8()?;
+    if session_id.len() > 32 {
         return None;
     }
-    let mut pos = 0;
+    let cipher_suite = c.u16()?;
+    let _compression = c.u8()?;
 
-    pos += 2; // legacy_version
-    let random = &data[pos..pos + 32];
-    pos += 32;
-    let sid_len = data[pos] as usize;
-    pos += 1;
-    if pos + sid_len > data.len() {
-        return None;
-    }
-    let session_id = &data[pos..pos + sid_len];
-    pos += sid_len;
-    if pos + 3 > data.len() {
-        return None;
-    }
-    let cipher_suite = get_u16(data, pos);
-    pos += 2;
-    pos += 1; // compression
+    let mut exts: [Option<Extension<'_>>; MAX_EXTENSIONS] = [const { None }; MAX_EXTENSIONS];
+    let n = if c.at_end() {
+        0
+    } else {
+        hello_extensions(&mut c, &mut exts)?
+    };
 
     let mut key_share = None;
     let mut supported_version = None;
     let mut transport_parameters = None;
     let mut psk_identity = None;
 
-    if pos + 2 <= data.len() {
-        let ext_len = get_u16(data, pos) as usize;
-        pos += 2;
-        let ext_end = pos + ext_len;
-        while pos + 4 <= ext_end {
-            let ext_type = get_u16(data, pos);
-            pos += 2;
-            let ext_data_len = get_u16(data, pos) as usize;
-            pos += 2;
-            if pos + ext_data_len > ext_end {
-                break;
+    let mut i = 0;
+    while i < n {
+        let ext = exts[i].as_ref()?;
+        let mut e = Bytes::new(ext.data);
+        match ext.kind {
+            EXT_SUPPORTED_VERSIONS => {
+                // §4.2.1: in a ServerHello, one `selected_version`.
+                let v = e.u16()?;
+                if !e.at_end() {
+                    return None;
+                }
+                supported_version = Some(v);
             }
-            let ext_data = &data[pos..pos + ext_data_len];
-
-            match ext_type {
-                EXT_SUPPORTED_VERSIONS => {
-                    if ext_data.len() >= 2 {
-                        supported_version = Some(get_u16(ext_data, 0));
-                    }
+            EXT_KEY_SHARE => {
+                // §4.2.8: one `KeyShareEntry`.
+                let group = e.u16()?;
+                let share = e.vec16()?;
+                if share.is_empty() || !e.at_end() {
+                    return None;
                 }
-                EXT_KEY_SHARE => {
-                    if ext_data.len() >= 4 {
-                        let group = get_u16(ext_data, 0);
-                        let klen = get_u16(ext_data, 2) as usize;
-                        if 4 + klen <= ext_data.len() {
-                            key_share = Some((group, &ext_data[4..4 + klen]));
-                        }
-                    }
-                }
-                EXT_QUIC_TRANSPORT_PARAMETERS => {
-                    transport_parameters = Some(ext_data);
-                }
-                EXT_PRE_SHARED_KEY => {
-                    // ServerHello PSK ext is just the selected_identity (u16).
-                    if ext_data.len() >= 2 {
-                        psk_identity = Some(get_u16(ext_data, 0));
-                    }
-                }
-                _ => {}
+                key_share = Some((group, share));
             }
-            pos += ext_data_len;
+            EXT_QUIC_TRANSPORT_PARAMETERS => {
+                transport_parameters = Some(ext.data);
+            }
+            EXT_PRE_SHARED_KEY => {
+                // §4.2.11: one `selected_identity`.
+                let id = e.u16()?;
+                if !e.at_end() {
+                    return None;
+                }
+                psk_identity = Some(id);
+            }
+            _ => {}
         }
+        i += 1;
     }
 
     Some(ServerHello {
@@ -1275,86 +1279,49 @@ pub fn parse_server_hello(data: &[u8]) -> Option<ServerHello<'_>> {
     })
 }
 
-/// Parse the EncryptedExtensions message body (without the 4-byte
-/// handshake header) for extensions of interest. Currently only
-/// extracts the QUIC `transport_parameters` payload — TLS / DTLS
-/// don't yet need to surface anything else from EE.
-pub fn parse_encrypted_extensions_for_quic(body: &[u8]) -> Option<&[u8]> {
-    if body.len() < 2 {
-        return None;
-    }
-    let ext_len = get_u16(body, 0) as usize;
-    let mut pos = 2;
-    let ext_end = pos + ext_len;
-    if ext_end > body.len() {
-        return None;
-    }
-    while pos + 4 <= ext_end {
-        let ext_type = get_u16(body, pos);
-        pos += 2;
-        let ext_data_len = get_u16(body, pos) as usize;
-        pos += 2;
-        if pos + ext_data_len > ext_end {
-            break;
+/// The one extension of type `kind` in an EncryptedExtensions body, read
+/// as strictly as the hellos. `None` when absent or when the message is
+/// malformed.
+fn encrypted_extension(body: &[u8], kind: u16) -> Option<&[u8]> {
+    let mut c = Bytes::new(body);
+    let mut exts: [Option<Extension<'_>>; MAX_EXTENSIONS] = [const { None }; MAX_EXTENSIONS];
+    let n = hello_extensions(&mut c, &mut exts)?;
+    let mut i = 0;
+    while i < n {
+        let ext = exts[i].as_ref()?;
+        if ext.kind == kind {
+            return Some(ext.data);
         }
-        if ext_type == EXT_QUIC_TRANSPORT_PARAMETERS {
-            return Some(&body[pos..pos + ext_data_len]);
-        }
-        pos += ext_data_len;
+        i += 1;
     }
     None
 }
 
-/// Extract the server's negotiated ALPN protocol (RFC 7301) from an
-/// EncryptedExtensions body. The server echoes exactly one protocol:
-/// the ext data is `[ProtocolNameList len:2][name_len:1][name…]`.
-/// Returns the protocol-name bytes, or None if no ALPN extension is
-/// present / it's malformed. Mirrors `parse_encrypted_extensions_for_quic`.
+/// The QUIC `transport_parameters` payload of an EncryptedExtensions body
+/// (without the 4-byte handshake header).
+pub fn parse_encrypted_extensions_for_quic(body: &[u8]) -> Option<&[u8]> {
+    encrypted_extension(body, EXT_QUIC_TRANSPORT_PARAMETERS)
+}
+
+/// The server's negotiated ALPN protocol (RFC 7301) from an
+/// EncryptedExtensions body. RFC 7301 §3.1: the server's extension
+/// carries EXACTLY ONE protocol name, `[list_len:2][name_len:1][name…]`;
+/// a list length that does not cover the extension body, a name that
+/// overruns it, a trailing second entry or an empty name is refused, so
+/// a malformed echo is never accepted as a selection.
 pub fn parse_encrypted_extensions_alpn(body: &[u8]) -> Option<&[u8]> {
-    if body.len() < 2 {
+    let d = encrypted_extension(body, EXT_ALPN)?;
+    let mut c = Bytes::new(d);
+    let list = c.vec16()?;
+    if !c.at_end() {
         return None;
     }
-    let ext_len = get_u16(body, 0) as usize;
-    let mut pos = 2;
-    let ext_end = pos + ext_len;
-    if ext_end > body.len() {
+    let mut l = Bytes::new(list);
+    let name = l.vec8()?;
+    if name.is_empty() || !l.at_end() {
         return None;
     }
-    while pos + 4 <= ext_end {
-        let ext_type = get_u16(body, pos);
-        pos += 2;
-        let ext_data_len = get_u16(body, pos) as usize;
-        pos += 2;
-        if pos + ext_data_len > ext_end {
-            break;
-        }
-        if ext_type == EXT_ALPN {
-            // [list_len:2][name_len:1][name…]. RFC 7301 §3.1: the server's
-            // EncryptedExtensions ALPN carries EXACTLY ONE protocol name.
-            // Parse strictly — reject a ProtocolNameList length that does
-            // not cover the extension body, a name that overruns it, a
-            // trailing second entry, or an empty name. A lax parse here
-            // would let a malformed echo be accepted as a valid selection.
-            let d = &body[pos..pos + ext_data_len];
-            if d.len() < 3 {
-                return None;
-            }
-            let list_len = get_u16(d, 0) as usize;
-            // The list length must exactly span the rest of the extension.
-            if list_len != d.len() - 2 {
-                return None;
-            }
-            let name_len = d[2] as usize;
-            // Exactly one name: its 1-byte length prefix + the name must
-            // consume the whole list, leaving no trailing entries.
-            if name_len == 0 || 1 + name_len != list_len {
-                return None;
-            }
-            return Some(&d[3..3 + name_len]);
-        }
-        pos += ext_data_len;
-    }
-    None
+    Some(name)
 }
 
 /// Select best cipher suite from client's list. Preference order:

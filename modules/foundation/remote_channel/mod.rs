@@ -4182,10 +4182,6 @@ fluxor_rt::module_facts! {
     ],
 }
 
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// Bind the exchange endpoint's ports for this instance's side. The side's
 /// own pair must be wired and the other side's must not: an edge to a port
 /// the instance does not serve would carry nothing, silently.

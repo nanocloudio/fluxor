@@ -167,25 +167,13 @@ unsafe fn pump_recv_client_hello(s: &mut QuicState, idx: usize) -> bool {
     let mut accepted_psk_len: usize = 0;
     // A PSK offer is honoured whenever a sealing key can open the ticket;
     // whether early data rides on it is `enable_0rtt`'s decision below.
-    if s.ticket_key[0] >= 0
-        && ch.pre_shared_key.is_some()
-        && ch.psk_dhe_offered
-        && ch.psk_binders_off.is_some()
-    {
-        if let (Some(psk_ext), Some(binders_off_in_body)) = (ch.pre_shared_key, ch.psk_binders_off)
-        {
-            // The first identity in OfferedPsks is the only one we
-            // try to match. Walk the identities iterator + corresponding
-            // binders iterator in lockstep.
-            // First identity payload begins at offset 2 (after the
-            // identities-list u16 length).
-            let mut id_iter = psk_identity_iter(psk_ext);
-            let id_first = id_iter.next();
-            // Locate the binders portion.
-            let id_list_len = ((psk_ext[0] as usize) << 8) | (psk_ext[1] as usize);
-            let binders_payload = &psk_ext[2 + id_list_len..];
-            let mut bi_iter = psk_binder_iter(binders_payload);
-            let binder_first = bi_iter.next();
+    if s.ticket_key[0] >= 0 && ch.psk_dhe_offered {
+        if let Some(offer) = ch.pre_shared_key {
+            // The first identity in OfferedPsks is the only one tried; its
+            // binder is the first binder.
+            let binders_off_in_body = offer.binders_off;
+            let id_first = psk_identity_iter(offer.identities).next();
+            let binder_first = psk_binder_iter(offer.binders).next();
             if let (Some((id_bytes, _age)), Some(client_binder)) = (id_first, binder_first) {
                 let ticket_ok = id_bytes.len() >= 1 + 12 + 16
                     && id_bytes.len() <= MAX_TICKET_LEN
@@ -1039,8 +1027,9 @@ unsafe fn emit_new_session_ticket(s: &mut QuicState, idx: usize) {
     // Finished transcript hash.
     let mut rms = [0u8; 48];
     let cf_hash = s.conns[idx].driver.client_finished_hash;
-    if let Some(ref ks) = s.conns[idx].driver.key_schedule {
+    if let Some(ks) = s.conns[idx].driver.key_schedule.as_mut() {
         ks.derive_resumption_master(&cf_hash[..hl], &mut rms[..hl]);
+        ks.wipe_master();
     } else {
         return;
     }
@@ -3634,8 +3623,11 @@ unsafe fn handle_post_handshake_crypto(conn: &mut QuicConnection, mut data: &[u8
             break;
         }
         let body = &data[4..4 + body_len];
+        // The first NewSessionTicket is the one this connection keeps: its
+        // PSK is the last derivation from the master secret.
         if msg_type == 4
         /* HT_NEW_SESSION_TICKET */
+        && !conn.session_ticket_handled
         {
             if let Some(parsed) = parse_new_session_ticket(body) {
                 let _ = parsed.lifetime_s;
@@ -3663,8 +3655,9 @@ unsafe fn handle_post_handshake_crypto(conn: &mut QuicConnection, mut data: &[u8
                     Some(t) => t.current_hash(),
                     None => return,
                 };
-                if let Some(ref ks) = conn.driver.key_schedule {
+                if let Some(ks) = conn.driver.key_schedule.as_mut() {
                     ks.derive_resumption_master(&transcript_hash[..hl], &mut rms[..hl]);
+                    ks.wipe_master();
                     let mut psk = [0u8; 48];
                     ks.ticket_psk(&rms[..hl], parsed.nonce, &mut psk[..hl]);
                     conn.psk[..hl].copy_from_slice(&psk[..hl]);

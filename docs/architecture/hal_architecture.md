@@ -297,7 +297,7 @@ default.
 Source: `crates/fluxor-abi/src/kernel_abi.rs`
 
 The syscall table (`SyscallTable`) is a `#[repr(C)]` struct of
-function pointers passed to each module at `module_init`. It is the
+function pointers passed to each module at `module_new`. It is the
 only ABI surface PIC modules see: direct channel I/O, the per-module
 heap, and the four `provider_*` entries through which every other
 operation is dispatched by handle. [abi_layers.md](abi_layers.md#kernel-primitives--kernel_abi)

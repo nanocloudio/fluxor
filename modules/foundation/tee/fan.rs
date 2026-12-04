@@ -216,7 +216,3 @@ unsafe fn burst(
     }
     StepReturn::Continue
 }
-
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}

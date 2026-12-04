@@ -291,13 +291,6 @@ unsafe fn admit_syn(s: &mut GuardState, src_ip: u32, dst_ip: u32, now_ms: u32) -
 fluxor_rt::module_facts! { state: GuardState, arena: 0 }
 
 /// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
-/// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
@@ -438,23 +431,15 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         return StepReturn::Continue;
     }
 
-    // Read the length prefix directly into the staging buffer.
     let buf = s.frame_buf.as_mut_ptr();
-    let hn = (sys.channel_read)(s.in_chan, buf, 2);
-    if hn < 2 {
-        return StepReturn::Continue;
-    }
-    let frame_len = (*buf as usize) | ((*buf.add(1) as usize) << 8);
-    if frame_len == 0 || frame_len > MAX_FRAME {
-        s.dropped_full = s.dropped_full.wrapping_add(1);
-        return StepReturn::Continue;
-    }
-
-    let r = (sys.channel_read)(s.in_chan, buf.add(2), frame_len);
-    if r < frame_len as i32 {
-        s.dropped_full = s.dropped_full.wrapping_add(1);
-        return StepReturn::Continue;
-    }
+    let frame_len = match eth_read_frame(sys, s.in_chan, buf, 2 + MAX_FRAME) {
+        FrameRead::Empty => return StepReturn::Continue,
+        FrameRead::Dropped(_) => {
+            s.dropped_full = s.dropped_full.wrapping_add(1);
+            return StepReturn::Burst;
+        }
+        FrameRead::Frame(len) => len,
+    };
 
     let frame_ptr = buf.add(2) as *const u8;
     let pass = if let Some((src_ip, dst_ip)) = classify_syn(frame_ptr, frame_len) {

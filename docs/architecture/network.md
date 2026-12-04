@@ -158,7 +158,7 @@ record.
 |------|------|---------|
 | `0x01` | `MSG_ACCEPTED` | `[conn_id: u16 LE][local_port: u16 LE][flags_granted: u8][generation: u16 LE][alpn_len: u8][alpn…]` — inbound connection established |
 | `0x02` | `MSG_DATA` | `[conn_id: u16 LE][data…]` — received bytes |
-| `0x03` | `MSG_CLOSED` | `[conn_id: u16 LE][kind: u8]` — `kind` 1 (`CLOSED_PEER_FIN`): the peer finished sending, the connection is still writable and its id held; 2 (`CLOSED_GONE`): the connection is gone (reset, aborted, timed out or released) |
+| `0x03` | `MSG_CLOSED` | `[conn_id: u16 LE][kind: u8]` — `kind` 1 (`CLOSED_PEER_FIN`): the peer finished sending, the connection is still writable and its id held; 2 (`CLOSED_GONE`): the connection is gone (reset, aborted, timed out or released); 3 (`CLOSED_TRUNCATED`): gone, and the secured stream above it ended without its peer's close_notify, so the delivered bytes may be incomplete |
 | `0x04` | `MSG_BOUND` | `[conn_id: u16 LE][local_port: u16 LE][flags_granted: u8]` — listener ready |
 | `0x05` | `MSG_CONNECTED` | `[conn_id: u16 LE][requester_tag: u16 LE][flags_granted: u8][generation: u16 LE][alpn_len: u8][alpn…]` — outbound connection established |
 | `0x06` | `MSG_ERROR` | `[conn_id: u16 LE][answer: i8][requester_tag: u16 LE]` — tag 0 for an established connection's or a bind's error |
@@ -872,7 +872,38 @@ With `half_close` (param 22) each ends only the peer's direction (RFC 8446
 §6.1): the consumer is told once, after everything the peer sent, and may
 still send until its own CMD_CLOSE sends our close_notify; records after the
 peer's close_notify are ignored. A connection that is gone (`CLOSED_GONE`)
-ends the session under `half_close` too.
+ends the session under `half_close` too. An established session whose
+connection goes before the peer's close_notify arrived was cut short, and its
+consumer is told so: MSG_CLOSED (`CLOSED_TRUNCATED`); after the peer's
+close_notify, or the consumer's own close, it is `CLOSED_GONE`.
+
+A handshake has `handshake_deadline_ms` (param 14, default 10 s) on the
+module's wall clock to complete; past it the session ends and the transport
+is told to close, so a peer that connects and says nothing holds a slot only
+that long. A session that ends in error tells its peer why first, as a fatal
+alert sealed under the current keys when it has any (bad_record_mac,
+unexpected_message, record_overflow, decode_error, protocol_version,
+handshake_failure, illegal_parameter; internal_error for this side's own
+limits), then closes.
+
+Every session is paced on its own. A record `cipher_out` cannot take now,
+or that the record ceiling of a strict pair holds, is kept by its session
+(`tx_stall`) and written on a later step before anything new is sealed for
+it; until then every frame of that session stays at the head of `clear_in`
+— the rest of the consumer's frame, more data, and its consumer
+acknowledgements (`CMD_CURSOR_DELIVERED`), which name bytes the stalled
+record may be the answer to and would otherwise be mirrored ahead of it. A
+handshake flight that finds no room waits the same way. A session whose continuity pair is holding a transition takes nothing
+from either lane until the standby answers; other sessions' frames flow
+unless they are queued behind its own. The one head-of-line effect left is
+the lane itself: a frame cannot overtake the frame in front of it.
+
+KeyUpdate (RFC 8446 §4.6.3) is honoured and answered when requested. A
+record carrying one ends at that message, a peer rotating again within
+`KEY_UPDATE_MIN_RECORDS` (16) records of its last is refused, and this side
+rotates its own keys before writing past `KEY_UPDATE_SEQ_LIMIT` (2^24)
+records under one set. A NewSessionTicket arriving at a server, or any
+protected record before the handshake has keys for it, ends the session.
 
 ```yaml
 wiring:
@@ -1365,8 +1396,10 @@ window, keep the standby exact.
 **A moved flow is never reset.** A segment for a tuple `ip` holds no
 connection for is normally answered with RST. It is dropped silently
 instead when the tuple is held as a shadow (the connection is arriving),
-when `RETIRE` dropped it within the last five seconds (it has left), or
-when an anchor has installed a tombstone for it: `CMD_SC_TOMBSTONE` (0x89,
+when `RETIRE` dropped it within the last five seconds (it has left), when
+the connection is latched for our own RST that waits for the standby to
+hold the reset (the slot still owns the tuple; the peer's segments meanwhile
+are absorbed), or when an anchor has installed a tombstone for it: `CMD_SC_TOMBSTONE` (0x89,
 `[flow_id][epoch][ttl_ms u32]`, at most 120 s), for a flow this host never
 held but may be sent a stray segment of. A tombstone is answered
 `CONTINUITY{RETIRED}`; with every slot holding a live one it is refused

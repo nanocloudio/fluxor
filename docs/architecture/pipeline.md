@@ -107,7 +107,6 @@ entry points:
 
 ```rust
 fluxor_rt::module_facts! { state: ModuleState }
-#[no_mangle] pub extern "C" fn module_init(syscalls: *const c_void) { ... }
 #[no_mangle] pub extern "C" fn module_new(in_chan: i32, out_chan: i32, ctrl_chan: i32,
                                           params: *const u8, params_len: usize,
                                           state: *mut u8, state_size: usize,
@@ -547,7 +546,7 @@ PIC modules go through this sequence during graph setup:
    type's declared arena (the manifest's); a committed heap is carved whole
    now, an elastic one commits its declared heap now and the room the graph
    grants above it as the module allocates
-6. **Init** — call `module_init(syscalls)` once
+6. **Init** — call `module_init(syscalls)` once (the runtime's)
 7. **New** — call `module_new(in, out, ctrl, params, params_len, state, state_size, syscalls)`.
    `params` points into the resident config blob itself (or a live add's
    request): the kernel borrows module params in place rather than copying

@@ -120,6 +120,60 @@ pub unsafe fn net_read_frame_sized(
     (msg_type, copied, payload_len)
 }
 
+/// What [`eth_read_frame`] found at the head of a frame channel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrameRead {
+    /// No whole frame is buffered yet; nothing was consumed.
+    Empty,
+    /// A frame of this length is in the buffer at `buf[2..]`, behind its
+    /// length prefix.
+    Frame(usize),
+    /// A record that could not be delivered — a zero length, a frame longer
+    /// than the buffer, or one longer than the ring — was dropped whole, so
+    /// the channel is still record-aligned. The length is what its prefix
+    /// claimed.
+    Dropped(usize),
+}
+
+/// Read one whole Ethernet frame record, `[len:u16 LE][frame]`, from `chan`
+/// into `buf`, or nothing.
+///
+/// A record is consumed only once all of it is buffered and it fits `buf`
+/// (`buf_max` counts the two prefix bytes), so a frame that arrives over
+/// several steps waits on the channel, and a read never takes part of one
+/// record or the start of the next. A record that can never be delivered is
+/// discarded whole, now and as the rest of it arrives, and reported as
+/// [`FrameRead::Dropped`]: the reader counts it and the stream stays
+/// aligned.
+pub unsafe fn eth_read_frame(
+    sys: &SyscallTable,
+    chan: i32,
+    buf: *mut u8,
+    buf_max: usize,
+) -> FrameRead {
+    if chan < 0 || buf_max < 2 {
+        return FrameRead::Empty;
+    }
+    if (sys.channel_peek)(chan, buf, 2) < 2 {
+        return FrameRead::Empty;
+    }
+    let len = (*buf as usize) | ((*buf.add(1) as usize) << 8);
+    let total = 2 + len;
+    if len > 0 && total <= buf_max {
+        if (sys.channel_peek)(chan, buf, total) == total as i32 {
+            (sys.channel_discard)(chan, total);
+            return FrameRead::Frame(len);
+        }
+        // Incomplete. It completes only if the channel has room for more:
+        // a full ring holding less than the record can never hold all of it.
+        if (sys.channel_poll)(chan, POLL_OUT) & POLL_OUT as i32 != 0 {
+            return FrameRead::Empty;
+        }
+    }
+    (sys.channel_discard)(chan, total);
+    FrameRead::Dropped(len)
+}
+
 /// Fill buffer with cryptographically secure random bytes.
 /// Returns 0 on success, `RETRY` while the kernel's pool is still being
 /// seeded (nothing is written; ask again on a later step), another negative

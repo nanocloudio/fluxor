@@ -669,10 +669,6 @@ fluxor_rt::module_facts! {
     records: [in 0 NET_IN_ACCEPTS_RECORD = BUF, out 0 NET_OUT_MAX_RECORD = SEND_MAX],
 }
 
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`

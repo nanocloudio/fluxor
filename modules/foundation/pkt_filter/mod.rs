@@ -745,18 +745,14 @@ unsafe fn pass_one(s: &mut FilterState, input: i32, output: i32, now: u32) -> bo
         return false;
     }
     let buf = s.frame_buf.as_mut_ptr();
-    if (sys.channel_read)(input, buf, 2) < 2 {
-        return false;
-    }
-    let len = (*buf as usize) | ((*buf.add(1) as usize) << 8);
-    if len == 0 || len > MAX_FRAME {
-        s.malformed = s.malformed.wrapping_add(1);
-        return true;
-    }
-    if (sys.channel_read)(input, buf.add(2), len) < len as i32 {
-        s.malformed = s.malformed.wrapping_add(1);
-        return true;
-    }
+    let len = match eth_read_frame(sys, input, buf, 2 + MAX_FRAME) {
+        FrameRead::Empty => return false,
+        FrameRead::Dropped(_) => {
+            s.malformed = s.malformed.wrapping_add(1);
+            return true;
+        }
+        FrameRead::Frame(len) => len,
+    };
     let frame = core::slice::from_raw_parts(buf.add(2) as *const u8, len);
     let pass = if s.table_len > 0 {
         judge_policy(s, frame, now)
@@ -783,13 +779,6 @@ unsafe fn pass_one(s: &mut FilterState, input: i32, output: i32, now: u32) -> bo
 // ============================================================================
 
 fluxor_rt::module_facts! { state: FilterState, arena: HEAP_DEFAULT_BYTES }
-
-/// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

@@ -418,7 +418,7 @@ unsafe fn poll_rx(s: &mut VirtioNetState) {
         let desc_idx = used_ring_id(s.rxq.used, slot) as usize;
         let total_len = used_ring_len(s.rxq.used, slot) as usize;
 
-        if total_len > NET_HDR_SIZE && desc_idx < QUEUE_SIZE {
+        if total_len > NET_HDR_SIZE && total_len <= BUF_SIZE && desc_idx < QUEUE_SIZE {
             // A frame reaches `ip` as one record, `[len:u16 LE][frame]`. The
             // two length bytes go in the virtio-net header just ahead of the
             // frame, which the device wrote and nothing reads now, so the
@@ -535,13 +535,6 @@ unsafe fn poll_tx(s: &mut VirtioNetState) {
 // ============================================================================
 
 fluxor_rt::module_facts! { state: [u8; STATE_SIZE] }
-
-/// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[unsafe(no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

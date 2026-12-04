@@ -111,8 +111,8 @@ host (§6):
   heap arena (0: the module's own `MODULE_ARENA_BYTES`). It sizes the
   module's heap from `MODULE_STATE_BYTES` and the arena (a wasm payload
   carries no symbols for the packer to read), pulls the instance params
-  through `MODULE_INSTANCE_PARAMS`, and calls the module's `module_init`
-  and `module_new`. A negative return skips the module.
+  through `MODULE_INSTANCE_PARAMS`, and calls the module's `module_new`.
+  A negative return skips the module.
 - `module_step_wasm() -> i32` — calls the module's `module_step`.
 
 Each module runs as its own wasm instance with its own linear memory;

@@ -54,6 +54,14 @@ pub const MIN_UNIX_US: u64 = 1_704_067_200_000_000;
 /// clocks.
 pub const STEP_TOLERANCE_MS: u64 = 500;
 
+/// The furthest a later anchor may move a clock that is still synchronised
+/// (1000 s). A true correction spans the error the anchors carry and the
+/// drift since; a source that would step the clock further is refused, so
+/// one round answered by an on-path forger cannot move a synchronised clock
+/// to a time of its choosing. A stale anchor no longer binds: the clock is
+/// then unsynchronised and the next anchor is a first one again.
+pub const MAX_STEP_US: u64 = 1_000_000_000;
+
 // ── The observation ledger ─────────────────────────────────────────────────
 
 /// Synchronisation state as last observed.
@@ -157,12 +165,25 @@ impl Clock {
     }
 
     /// Install an anchor: at monotonic `mono_us` it was `unix_us`, within
-    /// `err_us`, read at monotonic `now_mono_us`. Returns 0, or `INVALID` for an
+    /// `err_us`, read at monotonic `now_mono_us`. Returns 0, `INVALID` for an
     /// anchor that cannot be true (before [`MIN_UNIX_US`], or a monotonic instant
-    /// in the future).
+    /// in the future), or `REFUSED` for one that would step a synchronised
+    /// clock by more than [`MAX_STEP_US`].
     pub fn discipline(&self, unix_us: u64, mono_us: u64, err_us: u64, now_mono_us: u64) -> i32 {
         if unix_us < MIN_UNIX_US || mono_us > now_mono_us {
             return answer::INVALID;
+        }
+        if let Some((held_unix, held_mono, _)) = self.anchor() {
+            if now_mono_us.saturating_sub(held_mono) < STALE_AFTER_US {
+                let held_at_sample = if mono_us >= held_mono {
+                    held_unix.saturating_add(mono_us - held_mono)
+                } else {
+                    held_unix.saturating_sub(held_mono - mono_us)
+                };
+                if held_at_sample.abs_diff(unix_us) > MAX_STEP_US {
+                    return answer::REFUSED;
+                }
+            }
         }
         self.write_anchor(|| {
             self.anchor_mono_us.store(mono_us, Ordering::Release);
@@ -226,6 +247,12 @@ impl Clock {
                 "[time] anchored unix_ms={} err_us={}",
                 unix_us / 1_000,
                 err_us
+            );
+        } else if rc == answer::REFUSED {
+            crate::error!(
+                "[time] anchor refused: unix_ms={} would step the clock past {} s",
+                unix_us / 1_000,
+                MAX_STEP_US / 1_000_000
             );
         }
         rc

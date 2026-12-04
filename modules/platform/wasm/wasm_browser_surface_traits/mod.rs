@@ -40,10 +40,6 @@ fn admit(record: &[u8; surface_traits::EVENT_SIZE]) -> bool {
     surface_traits::decode(record).is_some()
 }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes and `syscalls` the kernel's syscall table.

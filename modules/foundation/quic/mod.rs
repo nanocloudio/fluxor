@@ -794,9 +794,6 @@ fluxor_rt::module_facts! {
     ],
 }
 
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-pub extern "C" fn module_init(_syscalls: *const core::ffi::c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`

@@ -26,6 +26,7 @@ mod service;
 mod stop;
 /// The runtime's terminal modes, put back as it ends.
 mod terminal_modes;
+mod trap;
 
 /// The runtime's command line: its settings, held for the run.
 pub mod flags;

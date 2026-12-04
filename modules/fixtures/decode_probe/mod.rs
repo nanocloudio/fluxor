@@ -96,10 +96,6 @@ fn log_num(sys: &SyscallTable, label: &[u8], v: i64, tail: Option<u8>) {
     unsafe { dev_log(sys, 3, line.as_ptr(), at) };
 }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`

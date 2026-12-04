@@ -45,6 +45,7 @@ use crate::platform::linux::stop::finish_stop;
 use crate::platform::linux::stop::install_stop_signals;
 use crate::platform::linux::stop::stop_requested;
 use crate::platform::linux::stop::StopDrain;
+use crate::platform::linux::trap::install_module_trap;
 
 use std::env;
 use std::fs;
@@ -387,6 +388,7 @@ pub fn main() {
     let mut tick: u64 = 0;
     let mut stop: Option<StopDrain> = None;
     install_stop_signals();
+    install_module_trap();
     // Throttle oversleep warnings to once every ~1 s of expected
     // wall-clock so a chronic oversleep doesn't flood the log.
     let mut last_oversleep_log_tick: u64 = 0;

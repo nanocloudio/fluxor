@@ -3377,13 +3377,6 @@ unsafe fn v1_exec(s: &mut NvmeState, arg: &mut [u8], data: *mut u8, data_len: us
 fluxor_rt::module_facts! { state: NvmeState }
 
 /// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
-/// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).

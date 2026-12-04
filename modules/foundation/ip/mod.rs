@@ -1238,6 +1238,55 @@ unsafe fn find_conn_indexed(
     })
 }
 
+/// Whether a slot latched for our RST (`NOTIFY_RESET`, `NOTIFY_RESET_QUIET`)
+/// still names this connection: it is `Closed`, so the lookup passes it by,
+/// yet it stays indexed until the sweep sends the RST and frees it. Every
+/// segment the peer sends meanwhile is absorbed — answering one with a
+/// closed-port RST would reset the peer before its standby holds the reset.
+unsafe fn reset_latched_for(
+    s: &IpState,
+    remote_ip: u32,
+    remote_port: u16,
+    local_port: u16,
+    local_slot: u16,
+) -> bool {
+    let conns = &s.tcp_conns;
+    let latched = |slot: usize, want_slot: u16| {
+        let c = &*conns.ptr(slot);
+        c.state == tcp::TcpState::Closed
+            && matches!(c.pending_close_notify, NOTIFY_RESET | NOTIFY_RESET_QUIET)
+            && c.remote_ip == remote_ip
+            && c.remote_port == remote_port
+            && c.local_port == local_port
+            && c.local_slot == want_slot
+    };
+    let seed = s.index_seed;
+    let key = index::ConnKey {
+        remote_ip,
+        remote_port,
+        local_port,
+        local_slot,
+    };
+    if index::lookup(&s.conn_index, key.hash(seed), |slot| {
+        latched(slot, local_slot)
+    })
+    .is_some()
+    {
+        return true;
+    }
+    if local_slot == LOCAL_SLOT_ANY {
+        return false;
+    }
+    let any = index::ConnKey {
+        local_slot: LOCAL_SLOT_ANY,
+        ..key
+    };
+    index::lookup(&s.conn_index, any.hash(seed), |slot| {
+        latched(slot, LOCAL_SLOT_ANY)
+    })
+    .is_some()
+}
+
 /// The listener for a SYN, by list.
 ///
 /// Datagram endpoints share the connection table and also sit in `Listen`,
@@ -1384,6 +1433,9 @@ pub struct IpDrops {
     pub udp_local: u32,
     /// Packets, streams and datagrams packet policy refused.
     pub policy_denied: u32,
+    /// Frame records from the NIC that could not be delivered — an empty or
+    /// oversize prefix — and were dropped whole to keep the stream aligned.
+    pub frame_record: u32,
 }
 
 impl IpDrops {
@@ -1423,6 +1475,7 @@ impl IpDrops {
             dns_unresolved: 0,
             udp_local: 0,
             policy_denied: 0,
+            frame_record: 0,
         }
     }
 }
@@ -1747,7 +1800,9 @@ struct IpState {
     net_scratch: [u8; PACKET_FWD_MAX_RECORD],
 
     // Frame buffers
-    rx_frame: [u8; MAX_FRAME_SIZE],
+    /// The frame record last read from `frames_rx`, `[len:u16 LE][frame]`;
+    /// the frame itself starts two bytes in (`rx_frame`).
+    rx_record: [u8; 2 + MAX_FRAME_SIZE],
     /// Length of the frame in `rx_frame` and where its L3 header starts,
     /// recorded per frame so the decision seam can hold a whole frame.
     rx_frame_len: u16,
@@ -4771,17 +4826,6 @@ fluxor_rt::module_facts! {
 // The heap the declared tables are sized into (see "Declared capacities"):
 // elastic on aarch64, so the cap costs only what the tables touch.
 
-/// PIC module ABI entry: one-time initialisation. The kernel calls this
-/// once during loader bring-up before any `module_new` invocation.
-///
-/// # Safety
-/// `_syscalls` is currently unused. The kernel guarantees ABI binding has
-/// completed before this call; no module-side state exists yet so there
-/// is nothing to invalidate.
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// PIC module ABI entry: construct module state in `state` (kernel-allocated
 /// from the manifest-declared `state_size`).
 ///
@@ -5567,11 +5611,23 @@ unsafe fn emit_report_line(s: &mut IpState) {
 // Frame Processing
 // ============================================================================
 
+impl IpState {
+    /// The frame in `rx_record`, behind its two-byte length prefix.
+    #[inline(always)]
+    fn rx_frame(&self) -> *const u8 {
+        unsafe { self.rx_record.as_ptr().add(2) }
+    }
+
+    #[inline(always)]
+    fn rx_frame_mut(&mut self) -> *mut u8 {
+        unsafe { self.rx_record.as_mut_ptr().add(2) }
+    }
+}
+
 /// Read and process all pending RX frames from in_chan.
 ///
-/// The NIC driver writes length-prefixed frames (`[len:u16 LE][frame...]`).
-/// We read the 2-byte header first, then exactly `len` bytes so back-to-back
-/// frames in the byte-stream channel don't concatenate into one giant "frame".
+/// The NIC driver writes frame records (`[len:u16 LE][frame]`); each is
+/// taken whole or left, so the stream never loses its record alignment.
 unsafe fn process_rx_frames(s: &mut IpState) {
     if s.in_chan < 0 {
         return;
@@ -5592,77 +5648,29 @@ unsafe fn process_rx_frames(s: &mut IpState) {
             break;
         }
 
-        let mut hdr = [0u8; 2];
-        let hn = (sys.channel_read)(s.in_chan, hdr.as_mut_ptr(), 2);
-        if hn < 2 {
-            if s.bad_prefix_seen < 3 {
-                s.bad_prefix_seen += 1;
-                let mut buf = [0u8; 48];
-                let bp = buf.as_mut_ptr();
-                let prefix = b"[ip] header read short rc=";
-                let mut i = 0;
-                while i < prefix.len() {
-                    *bp.add(i) = prefix[i];
-                    i += 1;
+        let r = match eth_read_frame(sys, s.in_chan, s.rx_record.as_mut_ptr(), 2 + MAX_FRAME_SIZE) {
+            FrameRead::Empty => break,
+            FrameRead::Dropped(len) => {
+                s.drops.frame_record = s.drops.frame_record.wrapping_add(1);
+                if s.bad_prefix_seen < 3 {
+                    s.bad_prefix_seen += 1;
+                    let mut buf = [0u8; 48];
+                    let bp = buf.as_mut_ptr();
+                    let prefix = b"[ip] frame record dropped len=";
+                    let mut i = 0;
+                    while i < prefix.len() {
+                        *bp.add(i) = prefix[i];
+                        i += 1;
+                    }
+                    i += fmt_u32_raw(bp.add(i), len as u32);
+                    log_error(s, core::slice::from_raw_parts(bp, i));
                 }
-                if hn < 0 {
-                    *bp.add(i) = b'-';
-                    i += 1;
-                    i += fmt_u32_raw(bp.add(i), (-hn) as u32);
-                } else {
-                    i += fmt_u32_raw(bp.add(i), hn as u32);
-                }
-                log_error(s, core::slice::from_raw_parts(bp, i));
+                continue;
             }
-            break;
-        }
-        let frame_len = (hdr[0] as usize) | ((hdr[1] as usize) << 8);
-        if frame_len == 0 || frame_len > MAX_FRAME_SIZE {
-            // The two header bytes are consumed and the rest of the record
-            // is not, so from here the stream is misaligned; say so with the
-            // value, the first few times.
-            if s.bad_prefix_seen < 3 {
-                s.bad_prefix_seen += 1;
-                let mut buf = [0u8; 40];
-                let bp = buf.as_mut_ptr();
-                let prefix = b"[ip] bad frame prefix len=";
-                let mut i = 0;
-                while i < prefix.len() {
-                    *bp.add(i) = prefix[i];
-                    i += 1;
-                }
-                i += fmt_u32_raw(bp.add(i), frame_len as u32);
-                log_error(s, core::slice::from_raw_parts(bp, i));
-            }
-            break;
-        }
-
-        let r = (sys.channel_read)(s.in_chan, s.rx_frame.as_mut_ptr(), frame_len);
-        if r <= 0 {
-            if s.bad_prefix_seen < 3 {
-                s.bad_prefix_seen += 1;
-                let mut buf = [0u8; 48];
-                let bp = buf.as_mut_ptr();
-                let prefix = b"[ip] body read failed rc=";
-                let mut i = 0;
-                while i < prefix.len() {
-                    *bp.add(i) = prefix[i];
-                    i += 1;
-                }
-                if r < 0 {
-                    *bp.add(i) = b'-';
-                    i += 1;
-                    i += fmt_u32_raw(bp.add(i), (-r) as u32);
-                } else {
-                    i += fmt_u32_raw(bp.add(i), r as u32);
-                }
-                log_error(s, core::slice::from_raw_parts(bp, i));
-            }
-            break;
-        }
-
+            FrameRead::Frame(len) => len,
+        };
         s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(r as u32);
-        process_frame(s, r as usize);
+        process_frame(s, r);
         count += 1;
         s.adv_rx_frames = s.adv_rx_frames.wrapping_add(1);
     }
@@ -5672,12 +5680,12 @@ unsafe fn process_rx_frames(s: &mut IpState) {
 unsafe fn process_frame(s: &mut IpState, len: usize) {
     s.rx_frame_count = s.rx_frame_count.wrapping_add(1);
 
-    let (ethertype, payload_offset) = eth::parse_eth_header(s.rx_frame.as_ptr(), len);
+    let (ethertype, payload_offset) = eth::parse_eth_header(s.rx_frame(), len);
 
     // EtherType 0x0000 = MAC announcement from cyw43 driver
     if ethertype == 0 {
         if !s.mac_valid && len >= 14 {
-            let dst = eth::dst_mac(s.rx_frame.as_ptr());
+            let dst = eth::dst_mac(s.rx_frame());
             // Check that it's a valid unicast MAC (not all zeros)
             if dst[0] & 0x01 == 0 && (dst[0] | dst[1] | dst[2] | dst[3] | dst[4] | dst[5]) != 0 {
                 s.mac_addr = dst;
@@ -5694,7 +5702,7 @@ unsafe fn process_frame(s: &mut IpState, len: usize) {
         return;
     }
 
-    let payload = s.rx_frame.as_ptr().add(payload_offset);
+    let payload = s.rx_frame().add(payload_offset);
     let payload_len = len - payload_offset;
     s.rx_frame_len = len as u16;
     s.rx_l3_off = payload_offset as u16;
@@ -5748,7 +5756,7 @@ unsafe fn process_arp(s: &mut IpState, data: *const u8, len: usize) {
     //
     // Anything else may still be a legitimate frame on the segment, but it
     // does not get to decide what our outstanding question resolved to.
-    let eth_dst = eth::dst_mac(s.rx_frame.as_ptr());
+    let eth_dst = eth::dst_mac(s.rx_frame());
     let correlated_reply = opcode == arp::ARP_REPLY
         && s.arp_pending_state == arp::ARP_PENDING_WAITING
         && s.arp_pending_ip == sender_ip
@@ -5887,7 +5895,7 @@ unsafe fn process_ipv4(s: &mut IpState, data: *const u8, len: usize) {
     // letting unauthenticated L3 traffic install or move a mapping; new and
     // changed mappings are learnt only from a correlated ARP reply.
     if ip_hdr.src_ip != 0 && ip_hdr.src_ip != 0xFFFFFFFF {
-        let src_mac = eth::src_mac(s.rx_frame.as_ptr());
+        let src_mac = eth::src_mac(s.rx_frame());
         if (src_mac[0] | src_mac[1] | src_mac[2] | src_mac[3] | src_mac[4] | src_mac[5]) != 0
             && !arp::refresh_same_mac(arp_tab(s), ip_hdr.src_ip, src_mac)
         {
@@ -6281,7 +6289,7 @@ unsafe fn seam_intake(
     h.deadline_ms = (now_ms as u32).wrapping_add(u32::from(hold_ms));
     h.pending_fwd[0] = 0xFF;
     h.desc_owed = 0;
-    core::ptr::copy_nonoverlapping(s.rx_frame.as_ptr(), h.frame.as_mut_ptr(), frame_len);
+    core::ptr::copy_nonoverlapping(s.rx_frame(), h.frame.as_mut_ptr(), frame_len);
     hold_bump_gen(s);
     s.pkt_held += 1;
     s.pkt_stats.decided = s.pkt_stats.decided.wrapping_add(1);
@@ -6298,12 +6306,12 @@ unsafe fn seam_intake(
 unsafe fn deliver_held(s: &mut IpState, slot: usize) {
     let (len, l3_off, local_slot) = {
         let h = &*s.pkt_hold.add(slot);
-        core::ptr::copy_nonoverlapping(h.frame.as_ptr(), s.rx_frame.as_mut_ptr(), h.len as usize);
+        core::ptr::copy_nonoverlapping(h.frame.as_ptr(), s.rx_frame_mut(), h.len as usize);
         (h.len as usize, h.l3_off as usize, h.local_slot)
     };
     s.rx_frame_len = len as u16;
     s.rx_l3_off = l3_off as u16;
-    let l3 = s.rx_frame.as_mut_ptr().add(l3_off);
+    let l3 = s.rx_frame_mut().add(l3_off);
     if (*s.pkt_hold.add(slot)).af == 6 {
         // An IPv6 packet a director delivered: TCP to a local IPv6 address
         // goes to the TCP machine (`v6t.rs`); anything else has no local
@@ -6336,10 +6344,10 @@ unsafe fn reject_held(s: &mut IpState, slot: usize, response: u8) {
     let (len, l3_off) = {
         let h = &*s.pkt_hold.add(slot);
         // Replies resolve the sender's MAC from the frame they answer.
-        core::ptr::copy_nonoverlapping(h.frame.as_ptr(), s.rx_frame.as_mut_ptr(), h.len as usize);
+        core::ptr::copy_nonoverlapping(h.frame.as_ptr(), s.rx_frame_mut(), h.len as usize);
         (h.len as usize, h.l3_off as usize)
     };
-    let l3 = s.rx_frame.as_ptr().add(l3_off);
+    let l3 = s.rx_frame().add(l3_off);
     let l3_len = len - l3_off;
     let Some(ip_hdr) = ipv4::parse_ipv4(l3, l3_len) else {
         return;
@@ -6358,7 +6366,7 @@ unsafe fn reject_held(s: &mut IpState, slot: usize, response: u8) {
             if tcp_hdr.flags & tcp::RST != 0 {
                 return;
             }
-            let src_mac = eth::src_mac(s.rx_frame.as_ptr());
+            let src_mac = eth::src_mac(s.rx_frame());
             send_tcp_rst_to(
                 s,
                 ip_hdr.src_ip,
@@ -6407,7 +6415,7 @@ unsafe fn send_icmp_unreachable(
     *icmp_start.add(2) = (csum >> 8) as u8;
     *icmp_start.add(3) = csum as u8;
 
-    let src_mac = eth::src_mac(s.rx_frame.as_ptr());
+    let src_mac = eth::src_mac(s.rx_frame());
     let ip_total = (ipv4::IPV4_HEADER_LEN + icmp_len) as u16;
     let ip_start = s.tx_frame.as_mut_ptr().add(eth::ETH_HEADER_LEN);
     s.ip_id = s.ip_id.wrapping_add(1);
@@ -7048,7 +7056,7 @@ unsafe fn send_v6_reply(
         src,
         dst,
     );
-    let dst_mac = eth::src_mac(s.rx_frame.as_ptr());
+    let dst_mac = eth::src_mac(s.rx_frame());
     let mac = s.mac_addr;
     eth::build_eth_header(s.tx_frame.as_mut_ptr(), &dst_mac, &mac, eth::ETHERTYPE_IPV6);
     let total = eth::ETH_HEADER_LEN + ipv6::IPV6_HEADER_LEN + payload_len;
@@ -7190,7 +7198,7 @@ unsafe fn seam_intake6(s: &mut IpState, h: &ipv6::Ipv6Header, l4: *const u8, l4_
     hp.deadline_ms = (now_ms as u32).wrapping_add(u32::from(hold_ms));
     hp.pending_fwd[0] = 0xFF;
     hp.desc_owed = 0;
-    core::ptr::copy_nonoverlapping(s.rx_frame.as_ptr(), hp.frame.as_mut_ptr(), frame_len);
+    core::ptr::copy_nonoverlapping(s.rx_frame(), hp.frame.as_mut_ptr(), frame_len);
     hold_bump_gen(s);
     s.pkt_held += 1;
     s.pkt_stats.decided = s.pkt_stats.decided.wrapping_add(1);
@@ -7205,10 +7213,10 @@ unsafe fn reject_held6(s: &mut IpState, slot: usize, response: u8) {
     use abi::contracts::net::packet as pkt;
     let (len, l3_off) = {
         let hp = &*s.pkt_hold.add(slot);
-        core::ptr::copy_nonoverlapping(hp.frame.as_ptr(), s.rx_frame.as_mut_ptr(), hp.len as usize);
+        core::ptr::copy_nonoverlapping(hp.frame.as_ptr(), s.rx_frame_mut(), hp.len as usize);
         (hp.len as usize, hp.l3_off as usize)
     };
-    let l3 = s.rx_frame.as_ptr().add(l3_off);
+    let l3 = s.rx_frame().add(l3_off);
     let Some(h) = ipv6::parse_ipv6(l3, len - l3_off) else {
         return;
     };
@@ -7301,7 +7309,7 @@ unsafe fn process_icmp(
     }
 
     // Resolve destination MAC (use source of incoming frame)
-    let src_mac = eth::src_mac(s.rx_frame.as_ptr());
+    let src_mac = eth::src_mac(s.rx_frame());
 
     // Build IPv4 header
     let ip_total = (ipv4::IPV4_HEADER_LEN + reply_len) as u16;
@@ -7366,8 +7374,14 @@ unsafe fn process_udp_packet(
         return;
     }
 
-    // Check for DHCP reply
-    if udp_hdr.dst_port == dhcp::DHCP_CLIENT_PORT && udp_hdr.src_port == dhcp::DHCP_SERVER_PORT {
+    // A DHCP reply is for the client, and only while it has an exchange
+    // open: a static stack, or an idle client, expects none, and a reply
+    // then is a datagram like any other.
+    if udp_hdr.dst_port == dhcp::DHCP_CLIENT_PORT
+        && udp_hdr.src_port == dhcp::DHCP_SERVER_PORT
+        && s.use_dhcp != 0
+        && s.dhcp.state != dhcp::DhcpState::Idle
+    {
         let dhcp_data = data.add(udp_hdr.payload_offset);
         process_dhcp_reply(s, dhcp_data, udp_hdr.payload_len);
         return;
@@ -7666,6 +7680,15 @@ unsafe fn process_tcp_segment(
                     // the flow is arriving here as a shadow or was retired
                     // from here, when it is dropped silently.
                     let rst_src = local_ip_for_slot(s, local_slot);
+                    if reset_latched_for(
+                        s,
+                        ip_hdr.src_ip,
+                        tcp_hdr.src_port,
+                        tcp_hdr.dst_port,
+                        local_slot,
+                    ) {
+                        return;
+                    }
                     if (tcp_hdr.flags & tcp::RST) == 0
                         && continuity::suppresses_reset(
                             s,
@@ -9579,16 +9602,18 @@ unsafe fn process_dhcp_reply(s: &mut IpState, data: *const u8, len: usize) {
         0xFFFF_FF00
     };
 
-    // Sanity-check the offered configuration.
-    if !dhcp::validate_dhcp_config(offered_ip, effective_mask, gateway, lease_time) {
-        log_info(s, b"[ip] dhcp reject: invalid config");
-        return;
-    }
+    // The configuration an OFFER or ACK carries is checked where it is
+    // adopted; a NAK carries none.
+    let config_ok = dhcp::validate_dhcp_config(offered_ip, effective_mask, gateway, lease_time);
 
     match msg_type {
         dhcp::DHCP_OFFER => {
             log_info(s, b"[ip] dhcp offer rx");
             if s.dhcp.state == dhcp::DhcpState::Discovering {
+                if !config_ok {
+                    log_info(s, b"[ip] dhcp reject: invalid config");
+                    return;
+                }
                 s.dhcp.offered_ip = offered_ip;
                 s.dhcp.server_ip = server_ip;
                 s.dhcp.subnet_mask = effective_mask;
@@ -9626,6 +9651,10 @@ unsafe fn process_dhcp_reply(s: &mut IpState, data: *const u8, len: usize) {
             if !bound_to_offer && !renewal && !direct_ack {
                 log_info(s, b"[ip] dhcp reject: ack does not match offer");
                 s.drops.dhcp_uncorrelated = s.drops.dhcp_uncorrelated.wrapping_add(1);
+                return;
+            }
+            if !config_ok {
+                log_info(s, b"[ip] dhcp reject: invalid config");
                 return;
             }
             {
@@ -9705,10 +9734,22 @@ unsafe fn process_dhcp_reply(s: &mut IpState, data: *const u8, len: usize) {
             }
         }
         dhcp::DHCP_NAK => {
-            // A renewal refused is the lease's end: the address is dropped
-            // before the client starts over (RFC 2131 §4.4.5).
+            // A NAK answers a REQUEST (RFC 2131 §3.1, §4.4.5): only the
+            // server whose offer was requested, or whose lease is being
+            // renewed, may refuse it, and only while that request stands.
+            let from_server = s.dhcp.server_ip == 0 || server_ip == s.dhcp.server_ip;
+            let requesting = s.dhcp.state == dhcp::DhcpState::Requesting
+                || (s.dhcp.state == dhcp::DhcpState::Bound && s.dhcp.renew_sent);
+            if !from_server || !requesting {
+                log_info(s, b"[ip] dhcp reject: nak for no request");
+                s.drops.dhcp_uncorrelated = s.drops.dhcp_uncorrelated.wrapping_add(1);
+                return;
+            }
+            // The address is dropped before the client starts over, under
+            // a transaction id the refused exchange never carried.
             s.ip_configured = false;
             s.dhcp.renew_sent = false;
+            s.dhcp.xid = 0;
             s.dhcp.state = dhcp::DhcpState::Idle;
         }
         _ => {}
@@ -13739,6 +13780,14 @@ pub mod test_helpers {
     pub unsafe fn dhcp_view(state: *const u8) -> (u8, u32, u32, u32) {
         let s = &*(state as *const IpState);
         (s.dhcp.state as u8, s.local_ip, s.netmask, s.gateway)
+    }
+
+    /// The DHCP client's current transaction id.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `IpState`.
+    pub unsafe fn dhcp_xid(state: *const u8) -> u32 {
+        (*(state as *const IpState)).dhcp.xid
     }
 
     /// Overwrite the DHCP client's exchange state so a test can drive a

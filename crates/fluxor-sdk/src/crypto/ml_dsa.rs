@@ -241,67 +241,92 @@ pub fn montgomery_reduce(a: i64) -> i32 {
 #[inline(always)]
 pub fn mulq(a: i32, b: i32) -> i32 {
     let scaled = montgomery_reduce(i64::from(a) * i64::from(b));
-    let r = montgomery_reduce(i64::from(scaled) * R2);
-    if r < 0 {
-        r + Q
-    } else {
-        r
-    }
+    caddq(montgomery_reduce(i64::from(scaled) * R2))
+}
+
+/// Add Q to a negative value: maps (-Q, Q) onto [0, Q). The sign is read
+/// as an arithmetic-shift mask, so no branch depends on the value.
+#[inline(always)]
+pub fn caddq(a: i32) -> i32 {
+    a + (Q & (a >> 31))
 }
 
 /// Reduce any i32 into [0, Q).
+///
+/// The quotient is an approximation by rounding `a / 2^23`, which leaves a
+/// remainder in (-Q, Q); one conditional add makes it canonical. No
+/// division and no branch touches `a`.
 #[inline(always)]
 pub fn modq(a: i32) -> i32 {
-    let r = a % Q;
-    if r < 0 {
-        r + Q
-    } else {
-        r
-    }
+    let t = (a + (1 << 22)) >> 23;
+    caddq(a - t * Q)
 }
 
 /// a + b, canonically, for canonical inputs.
 #[inline(always)]
 pub fn addq(a: i32, b: i32) -> i32 {
-    let s = a + b;
-    if s >= Q {
-        s - Q
-    } else {
-        s
-    }
+    caddq(a + b - Q)
 }
 
 /// a - b, canonically, for canonical inputs.
 #[inline(always)]
 pub fn subq(a: i32, b: i32) -> i32 {
-    let s = a - b;
-    if s < 0 {
-        s + Q
-    } else {
-        s
-    }
+    caddq(a - b)
 }
 
 /// The signed representative of a canonical coefficient: the unique
 /// r' in (-Q/2, Q/2] congruent to `a`.
 #[inline(always)]
 pub fn mod_pm_q(a: i32) -> i32 {
-    if a > Q / 2 {
-        a - Q
-    } else {
-        a
+    a - (Q & ((Q / 2 - a) >> 31))
+}
+
+/// |a| without a branch on its sign.
+#[inline(always)]
+pub fn abs_ct(a: i32) -> i32 {
+    let m = a >> 31;
+    (a ^ m) - m
+}
+
+/// The fixed-point reciprocal of one of the three moduli the rounding
+/// functions split by: 2^d and the two values of 2·gamma2. Scaled by 2^48,
+/// rounded up, so that for `x` below 2^24 the product `x·recip >> 48` is
+/// exactly `x / alpha`. Any other `alpha` has no reciprocal here and
+/// splits nothing.
+#[inline(always)]
+fn recip48(alpha: i32) -> u64 {
+    const fn recip(alpha: i64) -> u64 {
+        ((1u64 << 48) / (alpha as u64)) + 1
     }
+    const POW2_D: u64 = recip(1 << D);
+    const LOW_GAMMA2: u64 = recip(2 * ((Q as i64 - 1) / 88));
+    const HIGH_GAMMA2: u64 = recip(2 * ((Q as i64 - 1) / 32));
+    if alpha == 1 << D {
+        POW2_D
+    } else if alpha == 2 * ((Q - 1) / 88) {
+        LOW_GAMMA2
+    } else if alpha == 2 * ((Q - 1) / 32) {
+        HIGH_GAMMA2
+    } else {
+        0
+    }
+}
+
+/// Split `r` in [0, Q) as r = r1·alpha + r0 with r0 in (-alpha/2, alpha/2],
+/// for even `alpha` one of the rounding moduli. The quotient is a
+/// reciprocal multiply, so neither a division nor a branch depends on `r`.
+#[inline(always)]
+fn split(r: i32, alpha: i32) -> (i32, i32) {
+    let x = (r + alpha / 2 - 1) as u64;
+    let r1 = ((x * recip48(alpha)) >> 48) as i32;
+    (r1, r - r1 * alpha)
 }
 
 /// `r mod± alpha` for even `alpha` and `r` in [0, Q): the unique r' in
 /// (-alpha/2, alpha/2] congruent to r modulo alpha.
 #[inline(always)]
 pub fn mod_pm(r: i32, alpha: i32) -> i32 {
-    let mut r0 = r % alpha;
-    if r0 > alpha / 2 {
-        r0 -= alpha;
-    }
-    r0
+    split(r, alpha).1
 }
 
 /// base^exp mod Q.
@@ -411,20 +436,20 @@ pub fn pointwise(out: &mut Poly, a: &Poly, b: &Poly) {
 /// Power2Round: split `r` into r1·2^d + r0 with r0 in (-2^(d-1), 2^(d-1)].
 /// Returns (r1, r0 as a canonical coefficient).
 pub fn power2round(r: i32) -> (i32, i32) {
-    let r0 = mod_pm(r, 1 << D);
-    let r1 = (r - r0) >> D;
-    (r1, modq(r0))
+    let (r1, r0) = split(r, 1 << D);
+    (r1, caddq(r0))
 }
 
 /// Decompose: r = r1·2γ2 + r0 with r0 in (-γ2, γ2], correcting the one
-/// boundary case where the split would produce r1 = (q-1)/(2γ2).
+/// boundary case where the split would produce r1 = (q-1)/(2γ2). The
+/// boundary is detected as an all-ones mask and applied by masking, so
+/// no branch depends on `r`.
 pub fn decompose(r: i32, gamma2: i32) -> (i32, i32) {
-    let r0 = mod_pm(r, 2 * gamma2);
-    if r - r0 == Q - 1 {
-        (0, r0 - 1)
-    } else {
-        ((r - r0) / (2 * gamma2), r0)
-    }
+    let alpha = 2 * gamma2;
+    let (r1, r0) = split(r, alpha);
+    let top = split(Q - 1, alpha).0;
+    let at_top = ((r1 ^ top) - 1) >> 31;
+    (r1 & !at_top, r0 + at_top)
 }
 
 /// The high half of [`decompose`].
@@ -1116,9 +1141,7 @@ pub fn sign_expanded<const K: usize, const L: usize>(
                 ws.wcs2[r][j] = subq(ws.w[r][j], ws.tmp[j]);
             }
             for j in 0..N {
-                if decompose(ws.wcs2[r][j], p.gamma2).1.abs() >= p.gamma2 - p.beta {
-                    r0_ok = false;
-                }
+                r0_ok &= abs_ct(decompose(ws.wcs2[r][j], p.gamma2).1) < p.gamma2 - p.beta;
             }
         }
         if !r0_ok {
@@ -1140,10 +1163,9 @@ pub fn sign_expanded<const K: usize, const L: usize>(
             for j in 0..N {
                 let ct0 = ws.tmp2[j];
                 let rr = addq(ws.wcs2[r][j], ct0);
-                if make_hint(subq(0, ct0), rr, p.gamma2) {
-                    ws.hint[r][j / 8] |= 1 << (j % 8);
-                    hint_weight += 1;
-                }
+                let h = u8::from(make_hint(subq(0, ct0), rr, p.gamma2));
+                ws.hint[r][j / 8] |= h << (j % 8);
+                hint_weight += usize::from(h);
             }
         }
         if !hint_ok || hint_weight > p.omega {
@@ -1184,10 +1206,9 @@ pub fn sign_expanded<const K: usize, const L: usize>(
 pub fn inf_norm(p: &Poly) -> i32 {
     let mut max = 0i32;
     for &c in p.iter() {
-        let v = mod_pm_q(c).abs();
-        if v > max {
-            max = v;
-        }
+        let v = abs_ct(mod_pm_q(c));
+        let d = max - v;
+        max -= d & (d >> 31);
     }
     max
 }

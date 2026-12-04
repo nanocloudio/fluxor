@@ -108,13 +108,6 @@ unsafe fn flush_line(s: &mut FsTapState) {
 fluxor_rt::module_facts! { state: FsTapState }
 
 /// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[unsafe(no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
-/// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).

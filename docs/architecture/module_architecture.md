@@ -229,7 +229,8 @@ Each dynamic module follows this lifecycle:
 1. The manifest states the instance's footprint (`module_facts!` at the
    crate root; the packer writes it into the signed manifest), so the loader
    reserves state without running module code.
-2. `module_init(syscalls)` receives the syscall table.
+2. `module_init(syscalls)`, the runtime's, is called once; a module declares
+   none of its own.
 3. `module_new(...)` binds channels, parses params, and initialises module state.
 4. `module_step(state)` advances the state machine cooperatively.
 5. Teardown comes with a graph rebuild, or with the release of the
@@ -416,8 +417,8 @@ other: no `core` panic machinery, no soft-float library, no
 `compiler_builtins`. The runtime provides `memcpy`, `memmove`, `memset`,
 `memcmp`; on 32-bit Arm the `__aeabi_*` integer division, 64-bit shift and
 multiply, and `__clzsi2`; on AArch64 the 128-bit division helpers
-(`__udivti3`, `__umodti3`, `__divti3`, `__modti3`); and a trap for a slice
-index out of bounds. Anything else the compiler reaches for is an undefined
+(`__udivti3`, `__umodti3`, `__divti3`, `__modti3`); and the trap every
+panic a module can reach ends in. Anything else the compiler reaches for is an undefined
 symbol, and the module does not link.
 
 | Construct | rp2040 | rp2350 | bcm2712 | Write instead |
@@ -426,9 +427,9 @@ symbol, and the module does not link.
 | `f64` arithmetic | does not link | does not link | native | scaled integers (fixed-point) |
 | `a / b`, `a % b` on any integer type, divisor not provably non-zero | does not link | does not link | does not link | a `NonZero*` divisor, or `checked_div` / `checked_rem` |
 | signed `a / b`, `a % b` with zero ruled out | does not link | does not link | does not link | `checked_div` / `checked_rem`, or divide the magnitudes unsigned and restore the sign |
-| `copy_from_slice` with lengths it cannot prove equal | links; a mismatch **hangs** | links; a mismatch **hangs** | links; a mismatch **hangs** | a length the compiler can see, or a `zip` loop |
+| `copy_from_slice` with lengths it cannot prove equal | links; a mismatch **faults** | links; a mismatch **faults** | links; a mismatch **faults** | a length the compiler can see, or a `zip` loop |
 | `split_at` (and other panics that format a message) | does not link | does not link | does not link | `split_at_checked`, `get(..)` |
-| slice index it cannot prove in bounds | links; a miss **hangs** | links; a miss **hangs** | links; a miss **hangs** | `get(..)`, handling the miss |
+| slice index it cannot prove in bounds | links; a miss **faults** | links; a miss **faults** | links; a miss **faults** | `get(..)`, handling the miss |
 
 `u128` and `i128` arithmetic — multiply, divide, remainder — links on every
 target: 32-bit Arm expands it inline, AArch64 calls the runtime helpers. The
@@ -438,9 +439,12 @@ Division is refused at link, and indexing is not, deliberately. Every integer
 `/` and `%` carries a divide-by-zero panic (and signed division a `MIN / -1`
 overflow panic) whose absence stops the build, so an author learns about the
 case at the desk. A slice index is too common to refuse, so the runtime
-answers its panic with a trap that spins: an out-of-bounds index does not
-fault, the step simply never returns. Use `get(..)` wherever the index is not
-provably in range.
+answers its panic as it answers every panic: the module traps (`brk #imm`
+on AArch64, `udf #imm` on Arm, `unreachable` on wasm) with the panic's
+location in its argument registers, and the kernel's fault path logs
+`module N panic at <file>:<line>:<col>`. A gated module is restarted by that
+path; a privileged one ends the node through the kernel's own fault vector,
+with its dump. Use `get(..)` wherever the index is not provably in range.
 
 On rp2350 the kernel is built `thumbv8m.main-none-eabihf` but modules are
 built `thumbv8m.main-none-eabi`, the soft-float ABI. The RP kernel does not
@@ -465,8 +469,7 @@ upgrade that moves a row is caught the day it lands.
 
 `fluxor ci` runs a `clippy (modules)` phase over every module source, with
 the strict build's flags (`--crate-type=staticlib -C relocation-model=pie`,
-the module's target and features) and `-D warnings`; only
-`clippy::empty_loop` is allowed, because the runtime's traps spin. Module
+the module's target and features) and `-D warnings`. Module
 sources are not cargo workspace members, so the phase runs beside the
 workspace `clippy` in a project that has both — fluxor's own included — and
 in place of it in a fmod-only one. `fluxor ci -v` prints each failing

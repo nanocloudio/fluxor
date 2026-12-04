@@ -4,8 +4,8 @@
 //
 //     fluxor_rt::wasm_entry!();
 //
-// after `fluxor_rt::module_facts!` and its `module_init`, `module_new`,
-// and `module_step` with the standard PIC signatures. On non-wasm
+// after `fluxor_rt::module_facts!` and its `module_new` and `module_step`
+// with the standard PIC signatures. On non-wasm
 // targets it expands to nothing.
 //
 // On `target_arch = "wasm32"` it emits two exports the wasm kernel
@@ -14,8 +14,8 @@
 //   `module_init_wasm(in_chan, out_chan, ctrl_chan, arena_size) -> i32`
 //      Initialises the per-module heap (state + arena + slack), pulls
 //      the per-instance params blob via `MODULE_INSTANCE_PARAMS`,
-//      allocates state, and calls the module's own `module_init` and
-//      `module_new` with `&WASM_SYSCALLS` as the syscall table.
+//      allocates state, and calls the module's own `module_new` with
+//      `&WASM_SYSCALLS` as the syscall table.
 //      Returns 0 on success or a negative answer; the kernel skips
 //      the module on failure.
 //
@@ -126,16 +126,13 @@ macro_rules! wasm_entry {
         #[cfg(target_arch = "wasm32")]
         mod __wasm_entry {
             // Module handler signatures (PIC ABI):
-            //   module_init(syscalls: *const c_void)
             //   module_new(in_chan, out_chan, ctrl_chan,
             //              params, params_len, state, state_size, syscalls) -> i32
             //   module_step(state: *mut u8) -> StepReturn
             //
             // The state struct stashes the `syscalls` pointer at `module_new`
             // time, so `module_step` only needs the state pointer.
-            use super::{
-                module_init, module_new, module_step, MODULE_ARENA_BYTES, MODULE_STATE_BYTES,
-            };
+            use super::{module_new, module_step, MODULE_ARENA_BYTES, MODULE_STATE_BYTES};
             use $crate::abi::SyscallTable;
             use $crate::{wasm_heap_init, WASM_SYSCALLS};
 
@@ -218,11 +215,6 @@ macro_rules! wasm_entry {
                 }
 
                 let sys_void = sys as *const SyscallTable as *const core::ffi::c_void;
-                unsafe {
-                    let f: extern "C" fn(*const core::ffi::c_void) =
-                        core::mem::transmute(module_init as *const ());
-                    f(sys_void);
-                }
                 let r = unsafe {
                     let f: extern "C" fn(
                         i32,

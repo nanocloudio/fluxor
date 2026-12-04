@@ -697,6 +697,18 @@ pub mod step_effect {
     pub const BURST: u8 = 4;
 }
 
+/// How a module ends itself: the immediate of the trap instruction the
+/// runtime executes (`brk #imm` on AArch64, `udf #imm` on Arm), which the
+/// kernel's fault path reads from the syndrome or the instruction.
+pub mod trap {
+    /// A panic whose location is in the first four argument registers:
+    /// r0 = the file path's offset in the module image, r1 = its length,
+    /// r2 = line, r3 = column.
+    pub const PANIC: u16 = 0xF1;
+    /// A panic with no location (libcore's own panic entries).
+    pub const ABORT: u16 = 0xF0;
+}
+
 /// What `module_step` returns (wire-stable). Any other value is an error the
 /// module reports, and faults it.
 pub mod step_return {

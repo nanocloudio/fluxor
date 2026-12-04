@@ -744,9 +744,6 @@ pub fn fmt_check_modules(project_root: &Path, verbose: bool) -> Result<ModuleLin
 ///
 /// Each module is linted once, against the first configured target it
 /// builds for — clippy diagnostics are effectively target-invariant.
-/// `clippy::empty_loop` is allowed: the SDK's bare-metal park loops
-/// (`loop {}`) are idiomatic in `no_std` and would otherwise fire on
-/// every module through the `include!`d runtime.
 pub fn clippy_check_modules(project_root: &Path, verbose: bool) -> Result<ModuleLintReport> {
     crate::store_sync::ensure_synced(project_root)
         .map_err(|e| crate::error::Error::Config(e.to_string()))?;
@@ -836,8 +833,6 @@ pub fn clippy_check_modules(project_root: &Path, verbose: bool) -> Result<Module
             .args(cfg_abi_args(spec))
             .args(cfg_feature_args(cand))
             .args(sdks[spec.abi_id].extern_args())
-            .arg("-A")
-            .arg("clippy::empty_loop")
             .arg("-D")
             .arg("warnings")
             .arg("--emit=metadata")
@@ -1671,9 +1666,11 @@ fn link_module(
         .arg(ld_script)
         .arg("--gc-sections")
         .arg("--no-undefined")
-        // The runtime's ABI attestation: rooting it keeps the runtime's
-        // object (its panic handler and intrinsics) in every module.
+        // The runtime's ABI attestation and its `module_init`: rooting them
+        // keeps the runtime's object (its entry, panic handler and
+        // intrinsics) in every module.
         .arg("--undefined=FLUXOR_ABI_SURFACE")
+        .arg("--undefined=module_init")
         .arg("-o")
         .arg(elf_path)
         .arg(obj_path)

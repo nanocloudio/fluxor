@@ -399,6 +399,19 @@ pub const GSPI_STATUS_WORDS: usize = 1;
 /// head of the chip's queue and be advertised again on every status read.
 pub const MAX_FRAME_SIZE: usize = 2048;
 
+/// Longest ethernet frame handed to `ip` (`frames_rx` `max_record`): a
+/// header and a 1500-byte payload. A longer one is not a frame `ip` takes.
+pub const ETH_FRAME_MAX: usize = 1514;
+
+/// The transaction buffers hold the largest packet the chip can advertise
+/// whole, with the bus transfer's words around it: three header words on a
+/// write; the padding and status words on a read. No advertised length is
+/// refused, because a refused packet stays at the head of the chip's queue
+/// and holds every later one behind it.
+pub const TXN_BUF_LEN: usize = MAX_FRAME_SIZE + 12;
+pub const RXN_BUF_LEN: usize = (GSPI_SKIP_WORDS_BUS + MAX_FRAME_SIZE / 4 + GSPI_STATUS_WORDS) * 4;
+const _: () = assert!(MAX_FRAME_SIZE.is_multiple_of(4));
+
 /// Clock divider for 25MHz gSPI (system clock 150MHz / 3 = 50MHz PIO, 2 PIO cycles/bit)
 /// 8.8 fixed-point format: 3.0 = 0x0300
 /// The divider for the RM2 module's gSPI clock.

@@ -134,6 +134,28 @@ impl KeySchedule {
             transcript_hash,
             &mut self.server_app_secret[..hl],
         );
+
+        // Nothing after the application secrets is derived from the
+        // handshake secret.
+        zeroize(&mut self.handshake_secret);
+    }
+
+    /// Wipe the master secret once the last derivation that needs it has
+    /// run: TLS after the application secrets, QUIC after the resumption
+    /// master.
+    pub fn wipe_master(&mut self) {
+        zeroize(&mut self.master_secret);
+    }
+
+    /// Wipe every secret the schedule holds.
+    pub fn wipe(&mut self) {
+        zeroize(&mut self.early_secret);
+        zeroize(&mut self.handshake_secret);
+        zeroize(&mut self.master_secret);
+        zeroize(&mut self.client_hs_secret);
+        zeroize(&mut self.server_hs_secret);
+        zeroize(&mut self.client_app_secret);
+        zeroize(&mut self.server_app_secret);
     }
 
     /// Compute Finished verify_data

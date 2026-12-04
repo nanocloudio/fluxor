@@ -987,6 +987,7 @@ CLEAR_CHUNK_MAX | modules/foundation/tls/mod.rs | derived: the record payload bu
 HS_FRAGMENT_MAX | modules/foundation/tls/mod.rs | derived: the same budget less the appended ChangeCipherSpec record
 WIRE_RECORD_MAX | modules/foundation/tls/mod.rs | derived: equals NET_CMD_RECORD_CAPACITY; sizes the record staging buffers
 NET_SCRATCH_SIZE | modules/foundation/tls/mod.rs | scratch: one net frame around one TLS record
+KEY_UPDATE_SEQ_LIMIT | modules/foundation/tls/mod.rs | protocol: the record sequence at which a side rotates its own keys (RFC 8446 §5.5, under the AES-GCM record limit), not a capacity
 MAX_KEY_LEN | modules/foundation/quic/mod.rs | mirror of the registered tls MAX_KEY_LEN, so a key_file shared between them packs identically
 BLOCK_SIZE | modules/drivers/nvme/mod.rs | format: the 512-byte sector the channel stream moves
 REG_CAP | modules/drivers/nvme/mod.rs | register offset: controller capabilities

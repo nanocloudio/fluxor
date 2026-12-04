@@ -24,6 +24,7 @@ name = "frames_rx"
 direction = "output"
 content_type = "EthernetFrame"
 required = true
+max_record = 1514
 
 [[ports]]
 name = "scan_text"

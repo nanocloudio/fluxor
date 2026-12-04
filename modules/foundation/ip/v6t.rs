@@ -521,7 +521,7 @@ pub unsafe fn on_advert(s: &mut IpState, l4: *const u8, l4_len: usize) {
     }
     let flags = *l4.add(4);
     // The target link-layer address option, else the frame's source.
-    let mut mac = eth::src_mac(s.rx_frame.as_ptr());
+    let mut mac = eth::src_mac(s.rx_frame());
     let mut off = 24;
     while off + 8 <= l4_len {
         let kind = *l4.add(off);
@@ -567,7 +567,7 @@ pub unsafe fn rx_tcp(s: &mut IpState, h: &ipv6::Ipv6Header, l4: *mut u8, l4_len:
         s.drops.cksum_tcp = s.drops.cksum_tcp.wrapping_add(1);
         return;
     }
-    let src_mac = eth::src_mac(s.rx_frame.as_ptr());
+    let src_mac = eth::src_mac(s.rx_frame());
     let Some(pi) = peer_for(s, &h.src, Some(src_mac)) else {
         return;
     };
@@ -604,7 +604,7 @@ pub unsafe fn rx_udp(s: &mut IpState, h: &ipv6::Ipv6Header, l4: *mut u8, l4_len:
         s.drops.cksum_udp = s.drops.cksum_udp.wrapping_add(1);
         return;
     }
-    let src_mac = eth::src_mac(s.rx_frame.as_ptr());
+    let src_mac = eth::src_mac(s.rx_frame());
     let Some(pi) = peer_for(s, &h.src, Some(src_mac)) else {
         return;
     };

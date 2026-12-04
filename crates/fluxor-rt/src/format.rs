@@ -143,17 +143,92 @@ pub fn track_pending(written: i32, total: usize, pending_out: &mut u16, pending_
 // ============================================================================
 // Panic handler
 // ============================================================================
-//
-// Every module needs exactly one `#[panic_handler]`; the runtime provides
-// it, so no module declares its own. Module faults are detected and restarted
-// by the kernel, so the trap loop never needs to return usefully.
 
-#[cfg(any(target_os = "none", target_arch = "wasm32"))]
-#[allow(
-    clippy::empty_loop,
-    reason = "a module that panics parks here; the kernel's step guard detects it and faults the module"
-)]
+/// Every module needs exactly one `#[panic_handler]`; the runtime provides
+/// it, so no module declares its own. A module ends here in a trap the
+/// kernel attributes to it, carrying the panic's location in the argument
+/// registers (`kernel_abi::trap::PANIC`): the file path's offset in the
+/// image and its length, the line and the column. The path's pointer is an
+/// image offset because the loader relocates no data; the kernel, which
+/// knows the module's image base, reads and logs it. The message is not
+/// formatted: `core::fmt` is not linked into a module.
+#[cfg(target_os = "none")]
 #[panic_handler]
-pub fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    loop {}
+pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    let (file, len, line, col) = match info.location() {
+        Some(l) => (
+            l.file().as_ptr() as usize,
+            l.file().len(),
+            l.line(),
+            l.column(),
+        ),
+        None => (0, 0, 0, 0),
+    };
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a breakpoint instruction with the location in x0-x3; it does
+    // not return.
+    unsafe {
+        core::arch::asm!(
+            "brk #0xF1",
+            in("x0") file,
+            in("x1") len,
+            in("x2") line as u64,
+            in("x3") col as u64,
+            options(noreturn)
+        )
+    }
+    #[cfg(target_arch = "arm")]
+    // SAFETY: a permanently undefined instruction with the location in
+    // r0-r3; it does not return.
+    unsafe {
+        core::arch::asm!(
+            "udf #0xF1",
+            in("r0") file,
+            in("r1") len,
+            in("r2") line,
+            in("r3") col,
+            options(noreturn)
+        )
+    }
+}
+
+/// On wasm the module logs its own location (its pointers are linear-memory
+/// offsets, valid as they are) and then traps; the kernel sees the trap as
+/// `kernel_step` failing.
+#[cfg(target_arch = "wasm32")]
+#[panic_handler]
+pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    if let Some(loc) = info.location() {
+        let mut line = [0u8; 160];
+        let mut n = put(&mut line, 0, b"module panic at ");
+        n = put(&mut line, n, loc.file().as_bytes());
+        n = put(&mut line, n, b":");
+        n += decimal(&mut line[n..], loc.line());
+        n = put(&mut line, n, b":");
+        n += decimal(&mut line[n..], loc.column());
+        // SAFETY: the wasm syscall table is static; the message is a stack
+        // buffer of the length given.
+        unsafe { dev_log(&WASM_SYSCALLS, 1, line.as_ptr(), n) };
+    }
+    trap()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn put(dst: &mut [u8], at: usize, src: &[u8]) -> usize {
+    let n = src.len().min(dst.len().saturating_sub(at));
+    let mut i = 0;
+    while i < n {
+        dst[at + i] = src[i];
+        i += 1;
+    }
+    at + n
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decimal(dst: &mut [u8], v: u32) -> usize {
+    if dst.len() < 10 {
+        return 0;
+    }
+    // SAFETY: ten bytes of room, the widest a `u32` prints.
+    unsafe { fmt_u32_raw(dst.as_mut_ptr(), v) }
 }

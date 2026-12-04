@@ -301,8 +301,16 @@ impl HandshakeDriver {
         self.x25519_pub_ready = 0;
         self.ecdsa_sign_state.zeroise_secrets();
         self.ecdsa_sign_state = EcdsaSignState::empty();
+        if let Some(ks) = self.key_schedule.as_mut() {
+            ks.wipe();
+        }
         self.key_schedule = None;
         self.transcript = None;
+        // Handshake plaintext: what the peer sent, the message being
+        // verified, and what was queued to go out.
+        zeroize(&mut self.in_buf);
+        zeroize(&mut self.scratch);
+        zeroize(&mut self.out_buf);
     }
 
     /// Append `bytes` (post-decrypt plaintext handshake bytes) to the

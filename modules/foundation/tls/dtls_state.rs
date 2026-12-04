@@ -936,9 +936,14 @@ unsafe fn emit_peer_identity_dtls(s: &mut TlsState, idx: usize) {
     let (result, credential_kind, flags) = if pk_len == 0 {
         (peer_result::NO_CREDENTIAL, peer_credential::NONE, 0u32)
     } else {
-        let mut f = peer_check::CHAIN | peer_check::KEY_POSSESSION | peer_check::EKU;
-        if validity_enforced(s) {
-            f |= peer_check::VALIDITY;
+        let mut f = peer_check::KEY_POSSESSION;
+        if s.peer_auth == PROFILE_CA_DNS || s.peer_auth == PROFILE_CA_URI {
+            f |= peer_check::CHAIN | peer_check::EKU;
+            if validity_enforced(s) {
+                f |= peer_check::VALIDITY;
+            }
+        } else if s.peer_auth == PROFILE_PINNED {
+            f |= peer_check::PINNED;
         }
         (peer_result::OK, peer_credential::X509_MTLS, f)
     };

@@ -217,6 +217,11 @@ unsafe fn pump_recv_server_hello_core(driver: &mut HandshakeDriver) -> bool {
         driver.hs_state = HandshakeState::Error;
         return true;
     }
+    // RFC 8446 §4.1.3: `legacy_session_id_echo` is the session id sent.
+    if sh.session_id != &driver.peer_session_id[..driver.peer_session_id_len as usize] {
+        driver.hs_state = HandshakeState::Error;
+        return true;
+    }
     // We always offer P-256, so a HelloRetryRequest is fatal.
     if sh.random.len() == 32 && sh.random == HRR_RANDOM {
         driver.hs_state = HandshakeState::Error;
@@ -243,7 +248,7 @@ unsafe fn pump_recv_server_hello_core(driver: &mut HandshakeDriver) -> bool {
     // (RFC 7748 §6.1). A group that was never offered, or a share of
     // the wrong width for the group named, fails the handshake.
     match sh.key_share {
-        Some((GROUP_X25519, key_data)) if key_data.len() == X25519_SHARE_LEN => {
+        Some((GROUP_X25519, key_data)) if X25519_OFFERED && key_data.len() == X25519_SHARE_LEN => {
             core::ptr::copy_nonoverlapping(
                 key_data.as_ptr(),
                 driver.peer_key_share.as_mut_ptr(),

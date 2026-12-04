@@ -75,28 +75,23 @@ include!("identity.rs");
 /// Concurrent TLS sessions. Must be ≥ peak in-flight TCP connections
 /// upstream; otherwise SYNs are accepted at IP but stall at TLS
 /// allocation (surfaces as a probe-side connect timeout).
-/// Per-tick work is O(MAX_SESSIONS), but for non-handshaking (Ready) sessions
-/// the per-session step is just a couple of cheap state checks — the real work
-/// is message-driven, not per-session — so the dominant cost of raising this is
-/// memory (~13 KB/session), not tick overhead. A Ready keep-alive connection
-/// holds its session slot, so MAX_SESSIONS is the hard cap on *concurrent* TLS
-/// connections: at 16 it capped achievable throughput at ~16 conns × ~600 rps
-/// ≈ 10k rps even though core 0 had CPU headroom. 64 lifts the concurrency
-/// ceiling ~4× (~832 KB state) while staying well within Pi 5 RAM.
+/// Per-tick work is O(MAX_SESSIONS), but a Ready session's step is a few
+/// state checks — the work is message-driven — so the cost of the ceiling is
+/// memory: a session is 72 KiB on aarch64 (`test_helpers::session_bytes`),
+/// where its receive buffer holds a whole protected record and its stall
+/// buffer a whole command. A Ready keep-alive connection holds its slot, so
+/// MAX_SESSIONS is the cap on concurrent TLS connections.
 ///
-/// TARGET-SPECIFIC: 64 sessions × ~13 KB ⇒ a ~1.4 MB module state arena — far
-/// past the rp2350 / wasm32 budget. The 64-session throughput win is for the
-/// Pi 5 bare-metal scenario only. Embedded (non-aarch64) targets get the
-/// count their arena holds beside the wifi stack: one session of ~37 KiB,
-/// with one DTLS peer and one continuity shadow, is ~125 KiB of the
-/// rp2350's 240 KiB arena after cyw43, wifi and ip have taken ~104 KiB. The
+/// TARGET-SPECIFIC: the small-SRAM targets get the count their arena holds
+/// beside the wifi stack: one session of about 39 KiB, with one DTLS peer
+/// and one continuity shadow, is about 127 KiB of the rp2350's 240 KiB arena
+/// after cyw43, wifi and ip have taken about 104 KiB. The
 /// `cfg(target_arch = "aarch64")` split mirrors `dtls_record::DTLS_HS_REASSEMBLY_BUF`.
-/// (aarch64 covers both the bcm2712 firmware build and host-test on the Pi.)
-// Published in the SDK profile (`abi::config::tls::MAX_SESSIONS`, 64 on
-// aarch64 / 1 embedded) rather than held here, so a consumer can read the
-// HTTPS envelope it actually has: this table, not http's slot table, bounds
-// concurrent TLS connections, and an accept it cannot seat is closed before
-// http ever sees it.
+/// (aarch64 covers both the bcm2712 firmware build and the process hosts.)
+// Published in the SDK profile (`abi::config::tls::MAX_SESSIONS`) rather
+// than held here, so a consumer can read the HTTPS envelope it actually has:
+// this table, not http's slot table, bounds concurrent TLS connections, and
+// an accept it cannot seat is closed before http ever sees it.
 use abi::config::tls::MAX_SESSIONS;
 use abi::contracts::key_vault as kv;
 
@@ -134,15 +129,15 @@ impl PassthroughConn {
 // in module state (always available — the pool's `min`), and further
 // chunks are granted on demand from the kernel elastic region
 // (`resource::ELASTIC_ALLOC`) up to `MAX_SESSIONS` (the pool's `max`).
-// Light-load footprint is one chunk (~8 sessions ≈ 100 KiB) rather than
-// an always-resident `MAX_SESSIONS` block (~830 KiB); grants are
+// Light-load footprint is one chunk (8 sessions, 576 KiB) rather than an
+// always-resident `MAX_SESSIONS` block (36 MiB at 512); grants are
 // reclaimed by the kernel when this module's owner is torn down. On
 // embedded targets the first chunk IS the whole pool (`MAX_SESSIONS`
 // inline) — no elastic dependency, identical behaviour to a static
 // array (§3.5 MCU degeneration).
 
-/// Sessions per chunk. One chunk (~100 KiB) rounds to two 64 KiB elastic
-/// quanta; embedded holds the whole (4-session) pool inline.
+/// Sessions per chunk. One chunk (576 KiB) rounds to nine 64 KiB elastic
+/// quanta; embedded holds the whole (one-session) pool inline.
 #[cfg(target_arch = "aarch64")]
 const SESSION_CHUNK: usize = 8;
 #[cfg(not(target_arch = "aarch64"))]
@@ -211,11 +206,10 @@ impl SessionArena {
         // loop over the inline chunk): `empty()` is authoritative — the
         // kernel zeroes the chunk, but enum/Option layouts are not
         // promised to be zero-is-valid. `write` never drops the old
-        // bytes. aarch64-only path (EXTRA_CHUNKS is 0 elsewhere), so the
-        // temporary rides the kernel's full-size stack.
+        // bytes.
         for k in 0..SESSION_CHUNK {
             // SAFETY: the kernel granted `SESSION_CHUNK` sessions at `chunk`.
-            unsafe { core::ptr::copy_nonoverlapping(&EMPTY_SESSION, chunk.add(k), 1) };
+            unsafe { core::ptr::write(chunk.add(k), TlsSession::empty()) };
         }
         self.extra[next] = chunk;
         self.extra_allocated += 1;
@@ -377,6 +371,15 @@ const CLEAR_CHUNK_MAX: usize = record_payload_budget(NET_CMD_RECORD_CAPACITY, 0)
 /// appended ChangeCipherSpec. Sizes the record staging buffers.
 const WIRE_RECORD_MAX: usize = NET_CMD_RECORD_CAPACITY;
 
+/// Records a peer must send between two of its KeyUpdates. A rotation costs
+/// an HKDF expansion and a key schedule per direction; a peer rotating more
+/// often than this is spending this node's time, not protecting traffic.
+const KEY_UPDATE_MIN_RECORDS: u32 = 16;
+
+/// Write sequence at which this side rotates its own keys (RFC 8446 §5.5:
+/// AES-GCM's bound is 2^24.5 records under one key).
+const KEY_UPDATE_SEQ_LIMIT: u64 = 1 << 24;
+
 const _: () = assert!(HS_FRAGMENT_MAX > 0 && CLEAR_CHUNK_MAX > 0);
 const _: () = assert!(
     4 + 1 + 3 + MAX_CHAIN_LEN * 5 + MAX_CERT_CHAIN_BYTES <= SCRATCH_SIZE,
@@ -403,7 +406,7 @@ const NET_MSG_ACCEPTED: u8 = net_proto::MSG_ACCEPTED;
 const NET_MSG_DATA: u8 = net_proto::MSG_DATA;
 const NET_MSG_CLOSED: u8 = net_proto::MSG_CLOSED;
 use abi::contracts::net::{stream_cursor, stream_retx, stream_trace};
-use net_proto::{flag, CLOSED_GONE, CLOSED_PEER_FIN};
+use net_proto::{flag, CLOSED_GONE, CLOSED_PEER_FIN, CLOSED_TRUNCATED};
 const NET_MSG_BOUND: u8 = net_proto::MSG_BOUND;
 const NET_MSG_CONNECTED: u8 = net_proto::MSG_CONNECTED;
 const NET_MSG_ERROR: u8 = net_proto::MSG_ERROR;
@@ -748,6 +751,19 @@ struct TlsSession {
     span_start_us: u64,
     /// Steps this handshake has made no progress; see `hs_stall_note`.
     hs_idle_steps: u16,
+    /// The error site that ended this session; chooses the alert it ends with.
+    err_site: u16,
+    /// Wall-clock millisecond by which this handshake must have completed
+    /// (`handshake_deadline_ms` from its start); past it the session fails.
+    hs_deadline_ms: u64,
+    /// Protected records opened since the peer's last KeyUpdate; starts at
+    /// `KEY_UPDATE_MIN_RECORDS` so the first is always admitted.
+    ku_records: u32,
+    /// A sealed application record `cipher_out` or this session's retransmit
+    /// window had no room for: the next record the peer expects, written
+    /// before anything else of this session. Only this session waits on it.
+    tx_stall: [u8; WIRE_RECORD_MAX],
+    tx_stall_len: u16,
     /// Cross-module trace context. `trace_ctx_trace`/`trace_ctx_parent` are the
     /// trace id + IP's span id received via `MSG_TRACE_CTX` (all-zero trace =
     /// none → root). `span_id` is this session's own span id, minted at
@@ -791,14 +807,12 @@ struct TlsSession {
     clear_flags: u8,
 }
 
-/// Flash-resident prototypes of the empty slots. A session, a DTLS peer
-/// and a continuity shadow are tens of kilobytes each; built on the stack
-/// and moved into place, the three together are a frame larger than an
-/// embedded core's whole stack, so a slot is filled by copying its
-/// prototype in place instead. None of them holds a pointer, so the image
-/// needs no relocation for them.
-static EMPTY_SESSION: TlsSession = TlsSession::empty();
-static EMPTY_PEER: PeerSession = PeerSession::empty();
+// A slot is filled with `ptr::write(slot, X::empty())`: the empty value is
+// built in place, as a few stores and memsets over the slot. A session, a
+// DTLS peer and a continuity shadow are tens of kilobytes each, so they are
+// never built on the stack and moved (the module's measured stack admission
+// would refuse the frame), and never held as flash-resident prototypes,
+// which would put their every zero byte in the module image.
 
 impl TlsSession {
     const fn empty() -> Self {
@@ -834,6 +848,11 @@ impl TlsSession {
             anonymous_peer: false,
             span_start_us: 0,
             hs_idle_steps: 0,
+            err_site: 0,
+            hs_deadline_ms: 0,
+            ku_records: KEY_UPDATE_MIN_RECORDS,
+            tx_stall: [0; WIRE_RECORD_MAX],
+            tx_stall_len: 0,
             trace_ctx_trace: [0; 16],
             trace_ctx_parent: [0; 8],
             trace_ctx_flags: 0,
@@ -850,10 +869,10 @@ impl TlsSession {
     }
 
     fn reset(&mut self) {
-        // Zeroize traffic key material here; driver.reset() handles
-        // its own sensitive material (ECDH private, server random).
-        // SAFETY: forwarded to the runtime helper which validates the
-        // pointer + length contract documented at its declaration.
+        // Traffic keys and IVs, and the ciphertext still queued for this
+        // session; driver.reset() wipes the handshake's own material.
+        // SAFETY: each pointer is a live `&mut` to an in-bounds element of
+        // the array it indexes.
         unsafe {
             let mut i = 0;
             while i < 32 {
@@ -861,7 +880,14 @@ impl TlsSession {
                 core::ptr::write_volatile(&mut self.write_keys.key[i], 0);
                 i += 1;
             }
+            let mut i = 0;
+            while i < 12 {
+                core::ptr::write_volatile(&mut self.read_keys.iv[i], 0);
+                core::ptr::write_volatile(&mut self.write_keys.iv[i], 0);
+                i += 1;
+            }
         }
+        zeroize(&mut self.recv_buf[..self.recv_len.min(RECV_BUF_SIZE)]);
         self.driver.reset();
         self.state = SessionState::Idle;
         self.conn_id = 0;
@@ -886,6 +912,10 @@ impl TlsSession {
         self.pending_peer_identity_len = 0;
         self.anonymous_peer = false;
         self.span_start_us = 0;
+        self.err_site = 0;
+        self.hs_deadline_ms = 0;
+        self.ku_records = KEY_UPDATE_MIN_RECORDS;
+        self.tx_stall_len = 0;
         self.trace_ctx_trace = [0; 16];
         self.trace_ctx_parent = [0; 8];
         self.trace_ctx_flags = 0;
@@ -1054,6 +1084,8 @@ struct TlsState {
     /// lets a session with several legs queued take them in one tick. See
     /// the use site.
     handshake_pump_budget: u16,
+    /// Milliseconds a stream handshake may take from its start.
+    handshake_deadline_ms: u32,
     /// ALPN restriction for the server EncryptedExtensions selection.
     /// 0 (default) offers the `h2` > `http/1.1` preference. 1 restricts
     /// the advertised set to `http/1.1` only, so a client that offers
@@ -1127,7 +1159,7 @@ struct TlsState {
     redeliver_off: u32,
     /// Bytes of the first redelivery its consumer's predecessor consumed.
     redeliver_trim: u16,
-    redeliver_idx: u8,
+    redeliver_idx: u16,
     redeliver_conn: u16,
 
     // Pre-computed ephemeral ECDH key pairs (one per session, computed in module_new)
@@ -1406,14 +1438,12 @@ struct TlsState {
 
     // Scratch buffer for net_proto frame assembly
     net_scratch: [u8; NET_SCRATCH_SIZE],
-    /// A sealed application record cipher_out had no room for, written
-    /// before anything else from the clear side.
-    tx_stall: [u8; WIRE_RECORD_MAX],
-    tx_stall_len: u16,
-    /// The session `tx_stall` and `clear_left` belong to.
-    tx_stall_idx: u8,
-    /// Unread bytes of the clear frame the stalled record came from.
+    /// Unread bytes of the `CMD_SEND` at the head of `clear_in`, left there
+    /// when a record sealed from it stalled, and the connection they are for.
+    /// Nothing else is read from the lane until they are sealed or, the
+    /// connection gone, discarded.
     clear_left: u16,
+    clear_left_conn: u16,
     /// One inbound record's ciphertext, for the decrypt path.
     ///
     /// In MODULE STATE, not on the stack. A `[0u8; RECV_BUF_SIZE]` local
@@ -1649,6 +1679,14 @@ fluxor_rt::define_params! {
             s.handshake_pump_budget = if v == 0 { 1 } else { v };
         };
 
+    // Wall-clock bound on a stream handshake, from the transport's accept or
+    // connect to the session becoming ready. A peer that stops talking, or
+    // never starts, releases its slot at the deadline instead of holding it
+    // for the life of the connection; a dial whose hello random the CSPRNG
+    // keeps refusing ends here too.
+    14, handshake_deadline_ms, u32, 10000
+        => |s, d, len| { s.handshake_deadline_ms = p_u32(d, len, 0, 10000); };
+
     // Rows of an RSA product one step may spend verifying a deferred
     // signature. 16 is a step of a few hundred microseconds on a Cortex-M33
     // at 4096 bits, and a few microseconds on an A76; 0 means whole.
@@ -1798,9 +1836,6 @@ fluxor_rt::module_facts! {
     ],
 }
 
-#[no_mangle]
-pub extern "C" fn module_init(_syscalls: *const core::ffi::c_void) {}
-
 /// PIC module ABI entry: construct module state in `state`.
 ///
 /// # Safety
@@ -1891,7 +1926,7 @@ pub unsafe extern "C" fn module_new(
     s.pend_steps = 0;
     let mut i = 0;
     while i < MAX_PEERS {
-        core::ptr::copy_nonoverlapping(&EMPTY_PEER, &mut s.peer_sessions[i], 1);
+        core::ptr::write(&mut s.peer_sessions[i], PeerSession::empty());
         i += 1;
     }
 
@@ -1934,7 +1969,7 @@ pub unsafe extern "C" fn module_new(
     // slot-initialised by `SessionArena::grow` at grant time.
     let mut i = 0;
     while i < s.sessions.len() {
-        core::ptr::copy_nonoverlapping(&EMPTY_SESSION, &mut s.sessions[i], 1);
+        core::ptr::write(&mut s.sessions[i], TlsSession::empty());
         i += 1;
     }
 
@@ -2560,6 +2595,15 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                 s.sessions[i].span_start_us = 0;
             }
         }
+        if s.sessions[i].state == SessionState::Handshaking
+            && dev_millis(sys) >= s.sessions[i].hs_deadline_ms
+        {
+            let msg: &[u8] = b"[tls] handshake deadline; session->Error";
+            dev_log(sys, 2, msg.as_ptr(), msg.len());
+            s.sessions[i].state = SessionState::Error;
+            s.sessions[i].err_site = 51;
+            s.last_err_site = 51;
+        }
         if s.sessions[i].state == SessionState::Handshaking {
             // How many handshake state transitions this session may take per
             // tick (`handshake_pump_budget`).
@@ -2603,9 +2647,14 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
             continuity_session_ending(s, i, abi::contracts::net::session_ctrl::END_TRANSPORT);
             s.sessions[i].reset();
         } else if s.sessions[i].state == SessionState::Error {
-            // Best-effort close notifications; if the channel is
-            // full `tls_write_or_count` bumps `frame_write_dropped`
-            // and the peer / HTTP consumer eventually times out.
+            // The peer is told why, once keys exist to say it under
+            // (RFC 8446 §6.2); then best-effort close notifications. If the
+            // channel is full `tls_write_or_count` bumps
+            // `frame_write_dropped` and the peer / consumer eventually times
+            // out.
+            if s.sessions[i].write_keys.key_len != 0 {
+                send_alert(s, i, alert_for_site(s.sessions[i].err_site), false);
+            }
             let cid = s.sessions[i].conn_id;
             let _ =
                 tls_write_or_count(s, s.cipher_out, NET_CMD_CLOSE, cid, HOW_ORDERLY.as_ptr(), 1);
@@ -2625,15 +2674,15 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
     // record, and the ciphertext behind it, for as long as its session
     // lives.
     if s.clear_pending_len > 0 {
-        // The hold is remembered by SLOT, and the slot is all that is
-        // checked here — a slot freed and taken by another connection that
-        // has reached Ready resumes this record under `clear_pending_conn`,
-        // the id of the connection it was decrypted for.
+        // The hold names a slot and the connection it was decrypted for: a
+        // slot freed and taken by another connection has nowhere for these
+        // bytes to go.
         let idx = s.clear_pending_idx as usize;
-        if idx < s.sessions.len() && s.sessions[idx].cont.rx_held() {
+        let same_conn = idx < s.sessions.len() && s.sessions[idx].conn_id == s.clear_pending_conn;
+        if same_conn && s.sessions[idx].cont.rx_held() {
             // Decrypted under the strict profile, and held until its
             // RECORD_IN is acknowledged.
-        } else if idx < s.sessions.len() && s.sessions[idx].state == SessionState::Ready {
+        } else if same_conn && s.sessions[idx].state == SessionState::Ready {
             let mut off = s.clear_pending_off;
             let pt_len = s.clear_pending_len;
             let conn_id = s.clear_pending_conn;
@@ -2658,24 +2707,29 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
 
     // ── Read from cipher_in (downstream: IP → TLS) ──
     //
-    // Frozen while a mirrored transition awaits the standby: the record
-    // it covers stays where it is and the producer, not a queue, absorbs
-    // the wait (continuity.rs).
-    let cipher_in_frozen = continuity_gate_cipher_in(s);
+    // A session whose mirrored transition awaits the standby takes
+    // nothing: the frame at the lane head that is its stays where it is
+    // and the producer, not a queue, absorbs the wait (continuity.rs).
+    // Nothing is read while a strict mirror's next delta might not fit
+    // `cont_out` (`continuity_cont_out_full`): asked before every frame.
     let mut ci_drained = 0u32;
-    while !cipher_in_frozen
-        && ci_drained < TLS_INBOUND_DRAIN_BUDGET
-        && (ci_drained == 0 || !continuity_cont_out_full(s))
-    {
+    while ci_drained < TLS_INBOUND_DRAIN_BUDGET && !continuity_cont_out_full(s) {
         let poll_ci = (sys.channel_poll)(s.cipher_in, POLL_IN);
         if poll_ci <= 0 || (poll_ci as u32 & POLL_IN) == 0 {
             break;
         }
         if s.hs_pending_left > 0 {
+            let si = find_session_by_conn_id(s, s.hs_pending_conn);
+            if si >= 0 && continuity_session_gated_in(&s.sessions[si as usize]) {
+                break;
+            }
             if !absorb_pending_frame(s) {
                 break;
             }
             did_work = true;
+        }
+        if !cipher_in_head_admitted(s) {
+            break;
         }
         let (msg_type, payload_len) = tls_read_header(sys, s.cipher_in);
         // A partial header means the producer is mid-write: no progress is
@@ -2829,6 +2883,8 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                             };
                             s.sessions[idx].clear_flags = clear_grant(asked, granted);
                             s.sessions[idx].state = SessionState::Handshaking;
+                            s.sessions[idx].hs_deadline_ms =
+                                dev_millis(sys).saturating_add(u64::from(s.handshake_deadline_ms));
                             s.sess_handshaking_total = s.sess_handshaking_total.wrapping_add(1);
                             // For a client connect, carry the clear-side
                             // consumer's original tag so the forwarded
@@ -3045,6 +3101,12 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                 // A session closed by its own consumer (or moved closing)
                 // ends here; that consumer is not told again.
                 let own_close = si >= 0 && s.sessions[si as usize].local_close != 0;
+                // An established session the transport ends before the
+                // peer's close_notify was truncated: its consumer may have
+                // been cut off mid-message, and is told so (RFC 8446 §6.1).
+                let truncated = si >= 0
+                    && s.sessions[si as usize].state == SessionState::Ready
+                    && s.sessions[si as usize].peer_closed & PEER_CLOSE_NOTIFY == 0;
                 // A dial whose handshake had not completed is answered as
                 // the connect failure it is (`tell_session_ended`): its
                 // consumer never learned the connection id a MSG_CLOSED
@@ -3104,10 +3166,16 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
                     continue;
                 }
                 // Forward to the consumer — best-effort. A session that
-                // ended here is gone whatever the transport said; a
-                // connection with none (a cleartext passthrough) keeps the
-                // transport's kind.
-                let fwd = if si >= 0 { CLOSED_GONE } else { kind };
+                // ended here is gone whatever the transport said, truncated
+                // if the peer never closed the TLS stream; a connection with
+                // none (a cleartext passthrough) keeps the transport's kind.
+                let fwd = if truncated {
+                    CLOSED_TRUNCATED
+                } else if si >= 0 {
+                    CLOSED_GONE
+                } else {
+                    kind
+                };
                 let _ = tls_send_closed(s, conn_id, fwd);
             }
             t if t == NET_MSG_BOUND => {
@@ -3331,43 +3399,37 @@ unsafe fn tcp_module_step(s: &mut TlsState) -> StepReturn {
     let t2 = if diag_on { dev_micros(sys) } else { 0 };
 
     // ── Read from clear_in (upstream: HTTP → TLS) ──
-    let clear_in_frozen = continuity_gate_clear_in(s);
     let mut cl_drained = 0u32;
-    // A record cipher_out had no room for goes first, then the rest of
-    // the clear frame it came from; until both are out nothing new is read.
-    let mut clear_blocked = !flush_tx_stall(s);
-    if !clear_blocked && s.clear_left > 0 {
-        let idx = s.tx_stall_idx as usize;
+    // Each session's stalled record goes first, on that session alone.
+    // Then the rest of the frame at the lane head: until it is sealed, or
+    // discarded with its connection, nothing new is read from the lane.
+    flush_tx_stalls(s);
+    let mut clear_blocked = false;
+    if s.clear_left > 0 {
         let left = s.clear_left as usize;
-        s.clear_left = 0;
-        did_work = true;
-        clear_blocked = !seal_clear(s, idx, left);
-    }
-    // A quiescing session's consumer still acknowledges what it consumed:
-    // the cut waits for those acknowledgements (`handle_quiesce`), so the
-    // ones at the head of clear_in are taken while it is frozen to data.
-    if clear_in_frozen && !clear_blocked && s.clear_left == 0 && continuity_acks_admitted(s) {
-        while cl_drained < TLS_INBOUND_DRAIN_BUDGET {
-            let poll_cl = (sys.channel_poll)(s.clear_in, POLL_IN);
-            if poll_cl <= 0 || (poll_cl as u32 & POLL_IN) == 0 {
-                break;
-            }
-            let mut hdr = [0u8; 3];
-            if (sys.channel_peek)(s.clear_in, hdr.as_mut_ptr(), 3) < 3
-                || hdr[0] != NET_CMD_DELIVERED
-            {
-                break;
-            }
-            let (_, payload_len) = tls_read_header(sys, s.clear_in);
-            cl_drained += 1;
+        let si = find_session_by_conn_id(s, s.clear_left_conn);
+        if si < 0 || !session_movable(&s.sessions[si as usize]) {
+            s.clear_left = 0;
+            tls_discard(sys, s.clear_in, left);
+        } else if s.sessions[si as usize].tx_stall_len > 0 {
+            clear_blocked = true;
+        } else {
+            s.clear_left = 0;
             did_work = true;
-            s.clear_in_bytes = s.clear_in_bytes.wrapping_add(3 + payload_len as u32);
-            take_delivered(s, payload_len);
+            clear_blocked = !seal_clear(s, si as usize, left);
         }
     }
-    while !clear_in_frozen && !clear_blocked && cl_drained < TLS_INBOUND_DRAIN_BUDGET {
+    // A session gated by its continuity pair takes nothing but, while it
+    // only quiesces, its consumer's acknowledgements: the cut waits for
+    // those (`handle_quiesce`). Its frame at the lane head stays.
+    while !clear_blocked && cl_drained < TLS_INBOUND_DRAIN_BUDGET {
         let poll_cl = (sys.channel_poll)(s.clear_in, POLL_IN);
         if poll_cl <= 0 || (poll_cl as u32 & POLL_IN) == 0 {
+            break;
+        }
+        // A frame for a session whose stalled record is still unwritten
+        // stays at the lane head (`head_session_stalled`).
+        if head_session_stalled(s) || !clear_in_head_admitted(s) {
             break;
         }
         let (msg_type, payload_len) = tls_read_header(sys, s.clear_in);
@@ -5080,6 +5142,7 @@ unsafe fn zeroize_post_app_keys(driver: &mut HandshakeDriver) {
         while i < 48 {
             core::ptr::write_volatile(&mut ks.client_hs_secret[i], 0);
             core::ptr::write_volatile(&mut ks.server_hs_secret[i], 0);
+            core::ptr::write_volatile(&mut ks.master_secret[i], 0);
             i += 1;
         }
     }
@@ -5112,6 +5175,7 @@ unsafe fn init_session_crypto(s: &mut TlsState, idx: usize) {
     );
     if !ok {
         s.sessions[idx].state = SessionState::Error;
+        s.sessions[idx].err_site = 6;
         s.last_err_site = 6;
     }
 }
@@ -5239,12 +5303,14 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
     let legacy_version = [sess.recv_buf[1], sess.recv_buf[2]];
     if !is_legal_record_type(rec_type) || !legacy_version_ok(&legacy_version) {
         sess.state = SessionState::Error;
+        sess.err_site = 7;
         s.last_err_site = 7;
         return false;
     }
     let rec_len = ((sess.recv_buf[3] as usize) << 8) | (sess.recv_buf[4] as usize);
-    if rec_len > MAX_CIPHERTEXT || rec_len > RECV_BUF_SIZE {
+    if rec_len > MAX_CIPHERTEXT || 5 + rec_len > RECV_BUF_SIZE {
         sess.state = SessionState::Error;
+        sess.err_site = 8;
         s.last_err_site = 8;
         return false;
     }
@@ -5254,17 +5320,26 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
 
     if recv_level_is_initial(sess) {
         // A peer that coalesces its ServerHello and its encrypted flight into
-        // one TCP segment (OpenSSL does; a fluxor server does not) leaves the
-        // next record — CT_APPLICATION_DATA — already buffered before the pump
-        // has run ClientDeriveHandshakeKeys to install read_keys. We cannot
-        // decrypt it yet, so STALL (yield to the pump) rather than treating it
-        // as a plaintext protocol violation. Once keys derive,
-        // recv_level_is_initial() is false and the next drain decrypts it.
+        // one segment (OpenSSL does) leaves the next record, protected under
+        // the handshake keys, buffered behind the ServerHello this client has
+        // consumed and is still deriving keys from. That one record waits for
+        // the pump; once the keys derive the next drain decrypts it. In every
+        // other state a protected record before any key exists is a protocol
+        // violation, and so is an empty handshake record (RFC 8446 §5.1).
         if rec_type == CT_APPLICATION_DATA {
+            if !sess.driver.is_server
+                && sess.driver.hs_state == HandshakeState::ClientDeriveHandshakeKeys
+            {
+                return false;
+            }
+            sess.state = SessionState::Error;
+            sess.err_site = 52;
+            s.last_err_site = 52;
             return false;
         }
-        if rec_type != CT_HANDSHAKE {
+        if rec_type != CT_HANDSHAKE || rec_len == 0 {
             sess.state = SessionState::Error;
+            sess.err_site = 9;
             s.last_err_site = 9;
             return false;
         }
@@ -5278,6 +5353,7 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             }
             HsIntake::Refuse => {
                 sess.state = SessionState::Error;
+                sess.err_site = 10;
                 s.last_err_site = 10;
                 return false;
             }
@@ -5295,6 +5371,7 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             // downgrade attempt or an injection, and silently dropping
             // it invites the sender to keep going.
             sess.state = SessionState::Error;
+            sess.err_site = 11;
             s.last_err_site = 11;
             return false;
         }
@@ -5328,6 +5405,7 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             }
             HsIntake::Refuse => {
                 sess.state = SessionState::Error;
+                sess.err_site = 12;
                 s.last_err_site = 12;
                 return false;
             }
@@ -5348,23 +5426,28 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             Some((pt_len, inner_type)) => {
                 if !is_legal_inner_type(inner_type) {
                     sess.state = SessionState::Error;
+                    sess.err_site = 13;
                     s.last_err_site = 13;
                     return false;
                 }
-                if inner_type == CT_ALERT && pt_len != 2 {
-                    // RFC 8446 §6: an Alert body is exactly
-                    // level(1) || description(1).
+                if inner_type != CT_HANDSHAKE || pt_len == 0 {
+                    // Under the handshake keys only handshake messages are
+                    // legal, and none is empty (RFC 8446 §5.1). An alert here
+                    // is fatal whatever it says (§6.2): the session ends
+                    // with it, and application data ahead of the peer's
+                    // Finished is a protocol violation.
                     sess.state = SessionState::Error;
-                    s.last_err_site = 14;
+                    s.last_err_site = if inner_type == CT_ALERT { 14 } else { 53 };
                     return false;
                 }
-                if inner_type == CT_HANDSHAKE {
+                {
                     if pt_len > HS_IN_BUF_SIZE - sess.driver.in_len {
                         // Capacity was settled before the decrypt, so
                         // reaching here means that guard is wrong. The
                         // sequence has moved and the record cannot be
                         // retried — fail rather than stall.
                         sess.state = SessionState::Error;
+                        sess.err_site = 15;
                         s.last_err_site = 15;
                         return false;
                     }
@@ -5375,11 +5458,10 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
                     );
                     sess.driver.in_len += pt_len;
                 }
-                // Alerts and application data are handled outside the
-                // handshake path; drop here.
             }
             None => {
                 sess.state = SessionState::Error;
+                sess.err_site = 16;
                 s.last_err_site = 16;
                 let (st, seq, inl, rv) = (
                     sess.driver.hs_state as u8 as u32,
@@ -5465,7 +5547,8 @@ unsafe fn record_drain_outbound(s: &mut TlsState, idx: usize) {
 /// Emit `driver.out_buf[offset .. offset + frag]` as one handshake
 /// record on `cipher_out`. `last` marks the final fragment of a logical
 /// message, the only one a pending compatibility ChangeCipherSpec may
-/// follow. Returns false once the session has been failed, which is the
+/// follow. Returns false when the fragment did not go — the session failed,
+/// or `cipher_out` had no room and the fragment waits — which is the
 /// caller's signal to stop draining.
 // Its kilobytes of staging stay off the step's frame until it is called.
 #[inline(never)]
@@ -5479,6 +5562,7 @@ unsafe fn record_emit_handshake_fragment(
     // RFC 8446 §5.1 forbids an empty handshake fragment.
     if frag == 0 || frag > HS_FRAGMENT_MAX {
         s.sessions[idx].state = SessionState::Error;
+        s.sessions[idx].err_site = 17;
         s.last_err_site = 17;
         return false;
     }
@@ -5523,6 +5607,7 @@ unsafe fn record_emit_handshake_fragment(
                 // the peer is not desynced — but the handshake cannot
                 // make progress either.
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 18;
                 s.last_err_site = 18;
                 return false;
             }
@@ -5542,24 +5627,18 @@ unsafe fn record_emit_handshake_fragment(
     // interleave another record type inside one handshake message, so it
     // waits for the end of the message.
     let mut total_len = rec_len;
-    if last
-        && send_level_is_initial(&s.sessions[idx])
-        && (s.sessions[idx].pending_ccs || s.sessions[idx].pending_ccs_client)
-    {
+    let initial = send_level_is_initial(&s.sessions[idx]);
+    if last && initial && (s.sessions[idx].pending_ccs || s.sessions[idx].pending_ccs_client) {
         core::ptr::copy_nonoverlapping(
             CCS_COMPAT_RECORD.as_ptr(),
             rec.as_mut_ptr().add(total_len),
             CCS_COMPAT_RECORD.len(),
         );
         total_len += CCS_COMPAT_RECORD.len();
-        s.sessions[idx].pending_ccs = false;
-        s.sessions[idx].pending_ccs_client = false;
     }
 
     let conn_id = s.sessions[idx].conn_id;
     let sys = &*s.syscalls;
-    // AEAD seq already advanced; a dropped write would desync the peer
-    // permanently. Fail the session if the write fails.
     let sent = tls_write_frame(
         sys,
         s.cipher_out,
@@ -5569,19 +5648,24 @@ unsafe fn record_emit_handshake_fragment(
         total_len as u16,
         &mut s.net_scratch,
     );
-    if sent {
-        // Handshake records. Separating these from the application
-        // records above is what makes the handshake-rate phase legible
-        // in the byte counters rather than only in the probe's timings.
-        s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add(4 + total_len as u32);
-    } else {
+    if !sent {
+        // Nothing left this module: the sequence a protected record took is
+        // given back, the fragment stays in `out_buf` and a later step
+        // writes it, with its ChangeCipherSpec still pending.
         s.frame_write_dropped = s.frame_write_dropped.wrapping_add(1);
-        let msg: &[u8] = b"[tls] handshake out drop; session->Error";
-        dev_log(sys, 3, msg.as_ptr(), msg.len());
-        s.sessions[idx].state = SessionState::Error;
-        s.last_err_site = 19;
+        if !initial {
+            unseal_unsent(&mut s.sessions[idx]);
+        }
         return false;
     }
+    if total_len > rec_len {
+        s.sessions[idx].pending_ccs = false;
+        s.sessions[idx].pending_ccs_client = false;
+    }
+    // Handshake records. Separating these from the application
+    // records above is what makes the handshake-rate phase legible
+    // in the byte counters rather than only in the probe's timings.
+    s.tlm.bytes_out = s.tlm.bytes_out.wrapping_add(4 + total_len as u32);
     retx_push(&mut s.sessions[idx], rec.as_ptr(), total_len as u16);
     true
 }
@@ -5661,6 +5745,7 @@ unsafe fn pump_session(s: &mut TlsState, idx: usize) -> bool {
     // driver into Error transitions the outer session state too.
     if s.sessions[idx].driver.is_handshake_error() {
         s.sessions[idx].state = SessionState::Error;
+        s.sessions[idx].err_site = 21;
         s.last_err_site = 21;
     }
     r
@@ -5683,6 +5768,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
     };
     if msg_type != HT_CLIENT_HELLO {
         sess.state = SessionState::Error;
+        sess.err_site = 22;
         s.last_err_site = 22;
         return true;
     }
@@ -5692,6 +5778,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
         Some(c) => c,
         None => {
             sess.state = SessionState::Error;
+            sess.err_site = 23;
             s.last_err_site = 23;
             return true;
         }
@@ -5706,12 +5793,22 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
             b"[tls] client not TLS 1.3".len(),
         );
         sess.state = SessionState::Error;
+        sess.err_site = 24;
         s.last_err_site = 24;
         return true;
     }
 
-    // Select cipher suite
+    // Select cipher suite. After a HelloRetryRequest the second hello must
+    // select the same one (RFC 8446 §4.1.4): the transcript hash is already
+    // running under it.
+    let prior = sess.driver.suite;
     sess.driver.suite = match select_cipher_suite(ch.cipher_suites) {
+        Some(cs) if sess.driver.hrr_sent && cs != prior => {
+            sess.state = SessionState::Error;
+            sess.err_site = 58;
+            s.last_err_site = 58;
+            return true;
+        }
         Some(cs) => cs,
         None => {
             dev_log(
@@ -5721,6 +5818,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
                 b"[tls] no common cipher suite".len(),
             );
             sess.state = SessionState::Error;
+            sess.err_site = 25;
             s.last_err_site = 25;
             return true;
         }
@@ -5801,6 +5899,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
                 &mut s.ecdh_fallback_keygen,
             ) {
                 sess.state = SessionState::Error;
+                sess.err_site = 6;
                 s.last_err_site = 6;
                 return true;
             }
@@ -5809,6 +5908,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
             if sess.driver.hrr_sent {
                 // Second ClientHello still carries no usable share → fatal
                 sess.state = SessionState::Error;
+                sess.err_site = 27;
                 s.last_err_site = 27;
                 return true;
             }
@@ -5828,6 +5928,7 @@ unsafe fn pump_recv_client_hello(s: &mut TlsState, idx: usize) -> bool {
     // Generate server random (entropy failure is fatal)
     if dev_csprng_fill(sys, sess.driver.server_random.as_mut_ptr(), 32) < 0 {
         sess.state = SessionState::Error;
+        sess.err_site = 28;
         s.last_err_site = 28;
         return true;
     }
@@ -5894,6 +5995,7 @@ unsafe fn pump_recv_client_cert(s: &mut TlsState, idx: usize) -> bool {
             // Finished directly to skip auth — is a protocol error.
             if msg_type != HT_CERTIFICATE {
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 29;
                 s.last_err_site = 29;
                 return true;
             }
@@ -5914,6 +6016,7 @@ unsafe fn pump_recv_client_cert(s: &mut TlsState, idx: usize) -> bool {
             }
             if !session_verify_peer_cert(s, idx, &data[4..len]) {
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 30;
                 s.last_err_site = 30;
                 return true;
             }
@@ -5935,6 +6038,7 @@ unsafe fn pump_recv_client_cert_verify(s: &mut TlsState, idx: usize) -> bool {
     let r = pump_recv_certificate_verify_core(&mut s.sessions[idx].driver);
     if s.sessions[idx].driver.is_handshake_error() {
         s.sessions[idx].state = SessionState::Error;
+        s.sessions[idx].err_site = 32;
         s.last_err_site = 32;
     }
     r
@@ -6112,6 +6216,7 @@ unsafe fn pump_send_certificate_verify_vault(s: &mut TlsState, idx: usize) -> bo
         Some(t) => t.current_hash(),
         None => {
             sess.state = SessionState::Error;
+            sess.err_site = 33;
             s.last_err_site = 33;
             return true;
         }
@@ -6184,6 +6289,7 @@ unsafe fn pump_send_certificate_verify_p384(s: &mut TlsState, idx: usize) -> boo
             Some(t) => t.current_hash(),
             None => {
                 sess.state = SessionState::Error;
+                sess.err_site = 33;
                 s.last_err_site = 33;
                 return true;
             }
@@ -6370,7 +6476,8 @@ unsafe fn tell_peer_closed(s: &mut TlsState, idx: usize) {
 
 /// `MSG_CLOSED` `[conn_id][kind]` to the clear side: `CLOSED_PEER_FIN` when
 /// the peer's direction ended and the session is still ours to write on,
-/// `CLOSED_GONE` when the session ended. Counted when dropped.
+/// `CLOSED_GONE` when the session ended, `CLOSED_TRUNCATED` when the
+/// transport ended it before the peer's close_notify. Counted when dropped.
 unsafe fn tls_send_closed(s: &mut TlsState, conn_id: u16, kind: u8) -> bool {
     tls_write_or_count(s, s.clear_out, NET_MSG_CLOSED, conn_id, &kind, 1)
 }
@@ -6828,24 +6935,24 @@ unsafe fn peer_id_facts(s: &TlsState, idx: usize) -> PeerIdFacts {
     }
     f.fp = sha256(&sess.driver.peer_cert_pubkey[..pk_len]);
     f.fp_len = PEER_IDENTITY_MAX_FINGERPRINT as u8;
-    // What this handshake actually established.
-    //
-    // The flags say which checks RAN, and they are derived from the
-    // configured profile rather than assumed: `verify_chain` was reached
-    // only if a certificate was presented, and the validity window was
-    // enforced only when `clock_policy` demanded it under a CA profile —
-    // `validity_enforced`, which is what `chain_policy` uses.
-    // A consumer can therefore tell "trusted chain, lifetime unchecked"
-    // from "fully verified" — the distinction a single boolean erases.
+    // The flags say which checks RAN under the configured profile.
+    // CertificateVerify is enforced by every profile, so key possession
+    // is always established; a chain and its EKU are checked only by the
+    // CA profiles, and the validity window only when `clock_policy`
+    // demands it under one of them (`validity_enforced`, which is what
+    // `chain_policy` uses). `pinned` and `insecure_no_verify` therefore
+    // report key possession alone.
     f.result = peer_result::OK;
     f.kind = peer_credential::X509_MTLS;
-    f.flags = peer_check::CHAIN | peer_check::KEY_POSSESSION;
-    if validity_enforced(s) {
-        f.flags |= peer_check::VALIDITY;
+    f.flags = peer_check::KEY_POSSESSION;
+    if s.peer_auth == PROFILE_CA_DNS || s.peer_auth == PROFILE_CA_URI {
+        f.flags |= peer_check::CHAIN | peer_check::EKU;
+        if validity_enforced(s) {
+            f.flags |= peer_check::VALIDITY;
+        }
+    } else if s.peer_auth == PROFILE_PINNED {
+        f.flags |= peer_check::PINNED;
     }
-    // The EKU is required by `chain_policy` for every profile that
-    // validates a chain at all, so reaching here means it was checked.
-    f.flags |= peer_check::EKU;
     f.not_before = sess.driver.peer_cert_not_before;
     f.not_after = sess.driver.peer_cert_not_after;
     // The principal is a name this handshake matched against the profile:
@@ -7043,6 +7150,7 @@ unsafe fn pump_recv_encrypted(
         Some((data, len, msg_type)) => {
             if msg_type != expected_type {
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 34;
                 s.last_err_site = 34;
                 return true;
             }
@@ -7060,6 +7168,7 @@ unsafe fn pump_recv_encrypted(
                             .any(|o| o == chosen);
                         if !offered || n > s.sessions[idx].driver.alpn_selected.len() {
                             s.sessions[idx].state = SessionState::Error;
+                            s.sessions[idx].err_site = 50;
                             s.last_err_site = 50;
                             return true;
                         }
@@ -7095,6 +7204,7 @@ unsafe fn pump_recv_certificate(s: &mut TlsState, idx: usize) -> bool {
             }
             if msg_type != 11 {
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 35;
                 s.last_err_site = 35;
                 return true;
             }
@@ -7103,6 +7213,7 @@ unsafe fn pump_recv_certificate(s: &mut TlsState, idx: usize) -> bool {
             }
             if !session_verify_peer_cert(s, idx, &data[4..len]) {
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 36;
                 s.last_err_site = 36;
                 return true;
             }
@@ -7281,6 +7392,7 @@ unsafe fn drive_post_handshake(s: &mut TlsState, idx: usize) {
                 // marked on the driver.
                 if s.sessions[idx].driver.hs_state == HandshakeState::Error {
                     s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 37;
                     s.last_err_site = 37;
                 }
                 return;
@@ -7293,14 +7405,32 @@ unsafe fn drive_post_handshake(s: &mut TlsState, idx: usize) {
                     Some(r) => r,
                     None => {
                         s.sessions[idx].state = SessionState::Error;
+                        s.sessions[idx].err_site = 38;
                         s.last_err_site = 38;
                         return;
                     }
                 };
+                // RFC 8446 §5.1: the record ends with the KeyUpdate, since
+                // what follows it is under the next keys; and a peer that
+                // rotates faster than `KEY_UPDATE_MIN_RECORDS` is refused.
+                if s.sessions[idx].driver.in_len != 0 {
+                    s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 55;
+                    s.last_err_site = 55;
+                    return;
+                }
+                if s.sessions[idx].ku_records < KEY_UPDATE_MIN_RECORDS {
+                    s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 56;
+                    s.last_err_site = 56;
+                    return;
+                }
+                s.sessions[idx].ku_records = 0;
                 // The peer's next record already uses the new keys, so
                 // rotate inbound before anything else is read.
                 if !rotate_traffic_keys(&mut s.sessions[idx], true) {
                     s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 39;
                     s.last_err_site = 39;
                     return;
                 }
@@ -7316,13 +7446,19 @@ unsafe fn drive_post_handshake(s: &mut TlsState, idx: usize) {
                     && send_key_update(s, idx, KEY_UPDATE_NOT_REQUESTED) == EmitOutcome::Failed
                 {
                     s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 40;
                     s.last_err_site = 40;
-                    return;
                 }
+                // One rotation per step: the next record waits for it.
+                return;
             }
             HT_NEW_SESSION_TICKET => {
-                if !parse_new_session_ticket_is_well_formed(body) {
+                // Only a server issues tickets (RFC 8446 §4.6.1).
+                if s.sessions[idx].driver.is_server
+                    || !parse_new_session_ticket_is_well_formed(body)
+                {
                     s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 41;
                     s.last_err_site = 41;
                     return;
                 }
@@ -7331,10 +7467,30 @@ unsafe fn drive_post_handshake(s: &mut TlsState, idx: usize) {
             }
             _ => {
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 42;
                 s.last_err_site = 42;
                 return;
             }
         }
+    }
+}
+
+/// The fatal alert that describes error site `site` to the peer: what the
+/// record layer could not authenticate or carry, what the state machine did
+/// not expect, what the hello offered that this side cannot take; anything
+/// else is this side's own limit.
+fn alert_for_site(site: u16) -> u8 {
+    match site {
+        16 | 49 => ALERT_BAD_RECORD_MAC,
+        1 | 8 => ALERT_RECORD_OVERFLOW,
+        7 | 9 | 11 | 13 | 14 | 22 | 41 | 42 | 43 | 44 | 46 | 47 | 52 | 53 | 55 | 56 => {
+            ALERT_UNEXPECTED_MESSAGE
+        }
+        23 | 38 => ALERT_DECODE_ERROR,
+        24 => ALERT_PROTOCOL_VERSION,
+        25 | 27 => ALERT_HANDSHAKE_FAILURE,
+        58 => ALERT_ILLEGAL_PARAMETER,
+        _ => ALERT_INTERNAL_ERROR,
     }
 }
 
@@ -7376,13 +7532,12 @@ unsafe fn send_alert(s: &mut TlsState, idx: usize, description: u8, keep: bool) 
     let total = 5 + enc_len;
     let _ = conn_id;
     match emit_record(s, idx, rec.as_ptr(), total) {
-        EmitOutcome::Blocked if keep && s.tx_stall_len == 0 => {
+        EmitOutcome::Blocked if keep && s.sessions[idx].tx_stall_len == 0 => {
             // Kept as the session's next record, written before anything
             // else of it (`flush_tx_stall`).
-            s.tx_stall[..total].copy_from_slice(&rec[..total]);
-            s.tx_stall_len = total as u16;
-            s.tx_stall_idx = idx as u8;
-            s.clear_left = 0;
+            let sess = &mut s.sessions[idx];
+            sess.tx_stall[..total].copy_from_slice(&rec[..total]);
+            sess.tx_stall_len = total as u16;
         }
         // Alerts are advisory (RFC 8446 §6): one with no room is dropped,
         // its sequence taken back so the records after it still open.
@@ -7426,6 +7581,27 @@ unsafe fn take_delivered(s: &mut TlsState, payload_len: u16) {
     }
 }
 
+/// Whether the frame at the head of `clear_in` belongs to a session with a
+/// stalled record. Peeked, not read: the frame stays. Every clear-side frame
+/// names its connection first, and all of them wait behind the stalled
+/// record — more data would overtake it, and a consumer acknowledgement
+/// (`CMD_CURSOR_DELIVERED`) names bytes whose answer that record may be:
+/// mirrored ahead of it, the standby would resume past a request whose
+/// answer died unmirrored here.
+unsafe fn head_session_stalled(s: &TlsState) -> bool {
+    let sys = &*s.syscalls;
+    let mut head = [0u8; 5];
+    if (sys.channel_peek)(s.clear_in, head.as_mut_ptr(), 5) < 5 {
+        return false;
+    }
+    let si = find_session_by_conn_id(s, u16::from_le_bytes([head[3], head[4]]));
+    si >= 0 && s.sessions[si as usize].tx_stall_len > 0
+}
+
+/// The net_proto header at the head of `chan`, consumed; `(0, 0)` when the
+/// channel is empty. A channel write is one whole record or nothing
+/// (`kernel::ipc::channel`), so a header that is there is whole, and the
+/// payload it announces is there behind it.
 unsafe fn tls_read_header(sys: &SyscallTable, chan: i32) -> (u8, u16) {
     let mut hdr = [0u8; 3];
     let n = (sys.channel_read)(chan, hdr.as_mut_ptr(), 3);
@@ -7442,15 +7618,35 @@ unsafe fn tls_read_header(sys: &SyscallTable, chan: i32) -> (u8, u16) {
 /// into application records for session `idx` and write them to
 /// `cipher_out`, one record per command.
 ///
-/// False when cipher_out had no room: the sealed record is kept in
-/// `tx_stall` and the frame's unread bytes stay on `clear_in`
-/// (`clear_left`), both resumed next step before anything else is read,
-/// so a writer faster than the network is held back rather than failing
-/// the session. True otherwise, including when the session failed and
-/// the rest of the frame was discarded.
+/// False when the record could not be written: it is kept in the
+/// session's `tx_stall` and the frame's unread bytes stay at the head of
+/// `clear_in` (`clear_left`, keyed by the connection), both resumed on a
+/// later step before anything else is read, so a writer faster than the
+/// network is held back rather than failing the session. True otherwise,
+/// including when the session failed and the rest of the frame was
+/// discarded.
 unsafe fn seal_clear(s: &mut TlsState, idx: usize, mut remaining: usize) -> bool {
     let sys = &*s.syscalls;
     while remaining > 0 {
+        // Our own keys retire at the sequence limit: the KeyUpdate goes
+        // before the next record, and the frame waits while it cannot.
+        if s.sessions[idx].write_keys.seq >= KEY_UPDATE_SEQ_LIMIT {
+            match send_key_update(s, idx, KEY_UPDATE_NOT_REQUESTED) {
+                EmitOutcome::Sent | EmitOutcome::Held => {}
+                EmitOutcome::Blocked => {
+                    s.clear_left = remaining as u16;
+                    s.clear_left_conn = s.sessions[idx].conn_id;
+                    return false;
+                }
+                EmitOutcome::Failed => {
+                    s.sessions[idx].state = SessionState::Error;
+                    s.sessions[idx].err_site = 57;
+                    s.last_err_site = 57;
+                    tls_discard(sys, s.clear_in, remaining);
+                    return true;
+                }
+            }
+        }
         let rd = remaining.min(CLEAR_CHUNK_MAX);
         // Plaintext is read straight into the wire-record buffer and
         // sealed in place.
@@ -7473,6 +7669,7 @@ unsafe fn seal_clear(s: &mut TlsState, idx: usize, mut remaining: usize) -> bool
                 let msg: &[u8] = b"[tls] record encrypt refused; session->Error";
                 dev_log(sys, 3, msg.as_ptr(), msg.len());
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 2;
                 s.last_err_site = 2;
                 tls_discard(sys, s.clear_in, remaining - rd);
                 return true;
@@ -7490,10 +7687,11 @@ unsafe fn seal_clear(s: &mut TlsState, idx: usize, mut remaining: usize) -> bool
             EmitOutcome::Blocked => {
                 // The AEAD seq has moved: this record is the next one the
                 // peer expects, so it is kept and written first.
-                s.tx_stall[..total].copy_from_slice(&rec[..total]);
-                s.tx_stall_len = total as u16;
-                s.tx_stall_idx = idx as u8;
+                let sess = &mut s.sessions[idx];
+                sess.tx_stall[..total].copy_from_slice(&rec[..total]);
+                sess.tx_stall_len = total as u16;
                 s.clear_left = (remaining - rd) as u16;
+                s.clear_left_conn = sess.conn_id;
                 return false;
             }
             EmitOutcome::Failed => {
@@ -7502,6 +7700,7 @@ unsafe fn seal_clear(s: &mut TlsState, idx: usize, mut remaining: usize) -> bool
                 let msg: &[u8] = b"[tls] record not emitted; session->Error";
                 dev_log(sys, 3, msg.as_ptr(), msg.len());
                 s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 3;
                 s.last_err_site = 3;
                 tls_discard(sys, s.clear_in, remaining - rd);
                 return true;
@@ -7753,6 +7952,23 @@ unsafe fn absorb_pending_frame(s: &mut TlsState) -> bool {
         SessionState::Handshaking => {
             let taken = hs_append_from_channel(s, idx, left);
             s.hs_pending_left = (left - taken) as u32;
+            // A full record buffer behind a handshake that made no progress
+            // on its last step will not drain: this session has nothing to
+            // take its bytes with, and the lane is not held for it.
+            if s.hs_pending_left > 0
+                && s.sessions[idx].recv_len == RECV_BUF_SIZE
+                && s.sessions[idx].hs_idle_steps > 0
+            {
+                let sys = &*s.syscalls;
+                let msg: &[u8] = b"[tls] handshake buffer full and idle; session->Error";
+                dev_log(sys, 2, msg.as_ptr(), msg.len());
+                s.sessions[idx].state = SessionState::Error;
+                s.sessions[idx].err_site = 54;
+                s.last_err_site = 54;
+                tls_discard(sys, s.cipher_in, s.hs_pending_left as usize);
+                s.hs_pending_left = 0;
+                return true;
+            }
             s.hs_pending_left == 0
         }
         // The handshake completed while its tail was still in the channel,
@@ -7846,7 +8062,7 @@ unsafe fn ready_feed_from_channel(s: &mut TlsState, idx: usize, len: usize) -> u
         }
         if s.sessions[idx].recv_len == RECV_BUF_SIZE {
             // Full, but WHY it is full decides what this is.
-            if s.clear_pending_len > 0 {
+            if s.clear_pending_len > 0 || continuity_rx_waiting(&s.sessions[idx]) {
                 // A record is waiting on the clear consumer, so nothing
                 // could be drained and the buffer filled behind it. That is
                 // back pressure: leave the rest of the frame in the channel
@@ -7863,6 +8079,7 @@ unsafe fn ready_feed_from_channel(s: &mut TlsState, idx: usize, len: usize) -> u
             tls_discard(sys, s.cipher_in, remaining);
             remaining = 0;
             s.sessions[idx].state = SessionState::Error;
+            s.sessions[idx].err_site = 1;
             s.last_err_site = 1;
             break;
         }
@@ -7929,7 +8146,10 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
     // session's buffer alone entirely while it is held, so that session
     // stops decrypting too and its ciphertext accumulates instead.
     if s.clear_pending_len > 0 {
-        if s.clear_pending_idx as usize != idx || s.sessions[idx].cont.rx_held() {
+        if s.clear_pending_idx as usize != idx
+            || s.sessions[idx].conn_id != s.clear_pending_conn
+            || s.sessions[idx].cont.rx_held()
+        {
             return;
         }
         let mut off = s.clear_pending_off;
@@ -7961,19 +8181,24 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
     ];
     let rec_len = ((*sess.recv_buf.as_ptr().add(3) as usize) << 8)
         | (*sess.recv_buf.as_ptr().add(4) as usize);
-    if sess.recv_len < 5 + rec_len {
-        return;
-    }
-
     // The session is Ready, so the compatibility ChangeCipherSpec
     // window has closed and every record must be authenticated. Any
-    // other outer type — CCS included — fails the session. Returning
-    // without consuming would leave the record at the head of the
-    // buffer and wedge the parser on it for the life of the
-    // connection.
-    if rec_type != CT_APPLICATION_DATA || !legacy_version_ok(&legacy_version) {
+    // other outer type — CCS included — fails the session, as does a
+    // length past what a protected record may carry (RFC 8446 §5.2) or
+    // what this buffer can hold. Returning without consuming would leave
+    // the record at the head of the buffer and wedge the parser on it for
+    // the life of the connection.
+    if rec_type != CT_APPLICATION_DATA
+        || !legacy_version_ok(&legacy_version)
+        || rec_len > MAX_CIPHERTEXT
+        || 5 + rec_len > RECV_BUF_SIZE
+    {
         sess.state = SessionState::Error;
+        sess.err_site = 43;
         s.last_err_site = 43;
+        return;
+    }
+    if sess.recv_len < 5 + rec_len {
         return;
     }
 
@@ -8014,8 +8239,10 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
         &mut ct[..rec_len],
     ) {
         Some((pt_len, inner_type)) => {
+            sess.ku_records = sess.ku_records.saturating_add(1);
             if !is_legal_inner_type(inner_type) {
                 sess.state = SessionState::Error;
+                sess.err_site = 44;
                 s.last_err_site = 44;
                 return;
             }
@@ -8041,6 +8268,7 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
                 let space = HS_IN_BUF_SIZE - sess.driver.in_len;
                 if pt_len > space {
                     sess.state = SessionState::Error;
+                    sess.err_site = 45;
                     s.last_err_site = 45;
                     return;
                 }
@@ -8057,6 +8285,7 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
                 // RFC 8446 §6: exactly level(1) || description(1).
                 if pt_len != 2 {
                     sess.state = SessionState::Error;
+                    sess.err_site = 46;
                     s.last_err_site = 46;
                     return;
                 }
@@ -8076,6 +8305,7 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
                     return;
                 }
                 sess.state = SessionState::Error;
+                sess.err_site = 47;
                 s.last_err_site = 47;
                 return;
             }
@@ -8120,6 +8350,7 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
             let msg: &[u8] = b"[tls] record decrypt failed; session->Error";
             dev_log(sys, 1, msg.as_ptr(), msg.len());
             sess.state = SessionState::Error;
+            sess.err_site = 49;
             s.last_err_site = 49;
         }
     }
@@ -8139,6 +8370,121 @@ pub mod test_helpers {
     //! Host-side introspection of session state. Not compiled into PIC firmware.
 
     use super::{find_session_by_conn_id, SessionState, TlsState};
+
+    /// A protected record the session for `conn_id` will open next: `body`
+    /// of `inner_type`, sealed under a copy of its read keys at their current
+    /// sequence. The peer's view of the wire, for driving the Ready path.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn seal_for_session(
+        state: *const u8,
+        conn_id: u16,
+        inner_type: u8,
+        body: &[u8],
+    ) -> Option<Vec<u8>> {
+        let s = &*(state as *const TlsState);
+        let si = find_session_by_conn_id(s, conn_id);
+        if si < 0 {
+            return None;
+        }
+        let sess = &s.sessions[si as usize];
+        let mut keys = super::TrafficKeys::empty();
+        keys.key = sess.read_keys.key;
+        keys.iv = sess.read_keys.iv;
+        keys.key_len = sess.read_keys.key_len;
+        keys.seq = sess.read_keys.seq;
+        let mut rec = vec![0u8; 5 + body.len() + super::AEAD_EXPANSION];
+        rec[5..5 + body.len()].copy_from_slice(body);
+        let n = super::encrypt_record_in_place(
+            sess.driver.suite,
+            &mut keys,
+            inner_type,
+            body.len(),
+            &mut rec[5..],
+        )
+        .ok()?;
+        rec[0] = super::CT_APPLICATION_DATA;
+        rec[1] = 0x03;
+        rec[2] = 0x03;
+        rec[3] = (n >> 8) as u8;
+        rec[4] = n as u8;
+        rec.truncate(5 + n);
+        Some(rec)
+    }
+
+    /// Open `record` (header and ciphertext) under a copy of the read keys
+    /// of the session for `conn_id`: `(inner_type, plaintext)`. The
+    /// session's own sequence is untouched.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn open_for_session(
+        state: *const u8,
+        conn_id: u16,
+        record: &[u8],
+    ) -> Option<(u8, Vec<u8>)> {
+        let s = &*(state as *const TlsState);
+        let si = find_session_by_conn_id(s, conn_id);
+        if si < 0 || record.len() < 5 {
+            return None;
+        }
+        let sess = &s.sessions[si as usize];
+        let mut keys = super::TrafficKeys::empty();
+        keys.key = sess.read_keys.key;
+        keys.iv = sess.read_keys.iv;
+        keys.key_len = sess.read_keys.key_len;
+        keys.seq = sess.read_keys.seq;
+        let mut hdr = [0u8; 5];
+        hdr.copy_from_slice(&record[..5]);
+        let mut ct = record[5..].to_vec();
+        let (pt_len, inner) = super::decrypt_record(sess.driver.suite, &mut keys, &hdr, &mut ct)?;
+        ct.truncate(pt_len);
+        Some((inner, ct))
+    }
+
+    /// Bytes one stream session occupies in the session pool.
+    pub fn session_bytes() -> usize {
+        core::mem::size_of::<super::TlsSession>()
+    }
+
+    /// The error site that most recently ended a session.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn last_err_site(state: *const u8) -> u16 {
+        (*(state as *const TlsState)).last_err_site
+    }
+
+    /// Set the write sequence of the session for `conn_id`, as if that many
+    /// records had been sealed under its current keys.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn set_write_seq(state: *mut u8, conn_id: u16, seq: u64) -> bool {
+        let s = &mut *(state as *mut TlsState);
+        let si = find_session_by_conn_id(s, conn_id);
+        if si < 0 {
+            return false;
+        }
+        s.sessions[si as usize].write_keys.seq = seq;
+        true
+    }
+
+    /// Set the read sequence of the session for `conn_id`, the peer's view
+    /// of how many records it has sealed.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn set_read_seq(state: *mut u8, conn_id: u16, seq: u64) -> bool {
+        let s = &mut *(state as *mut TlsState);
+        let si = find_session_by_conn_id(s, conn_id);
+        if si < 0 {
+            return false;
+        }
+        s.sessions[si as usize].read_keys.seq = seq;
+        true
+    }
 
     /// Judge `cert_msg_body` as DTLS peer slot `idx`'s Certificate message
     /// — the acceptance `dtls_pump_recv_certificate` runs — and, when it is
@@ -8431,6 +8777,7 @@ pub mod test_helpers {
             s.rsa_owner = super::RSA_OWNER_DTLS + idx as i32;
         } else {
             s.sessions[idx].state = SessionState::Handshaking;
+            s.sessions[idx].hs_deadline_ms = u64::MAX;
             s.sessions[idx].driver.hs_state = hs;
             s.rsa_owner = idx as i32;
         }

@@ -199,13 +199,6 @@ unsafe fn parse_and_forward(s: &mut ParserState, frame: *const u8, frame_len: us
 fluxor_rt::module_facts! { state: [u8; STATE_SIZE] }
 
 /// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[unsafe(no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
-/// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).

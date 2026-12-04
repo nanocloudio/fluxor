@@ -155,10 +155,6 @@ fn tiny_work(s: &mut LoadGenState) {
 
 fluxor_rt::module_facts! { state: LoadGenState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`

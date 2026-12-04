@@ -1840,8 +1840,13 @@ fn decode_peer_id(d: &mut Dec, f: &mut PeerIdFacts) -> bool {
                 && pl == 0
         }
         peer_credential::X509_MTLS => {
-            let need = peer_check::CHAIN | peer_check::KEY_POSSESSION | peer_check::EKU;
-            let known = need | peer_check::VALIDITY | peer_check::SAN;
+            let need = peer_check::KEY_POSSESSION;
+            let known = need
+                | peer_check::CHAIN
+                | peer_check::EKU
+                | peer_check::VALIDITY
+                | peer_check::SAN
+                | peer_check::PINNED;
             result == peer_result::OK
                 && flags & need == need
                 && flags & !known == 0
@@ -2355,6 +2360,13 @@ unsafe fn mirror_abandon(s: &mut TlsState, idx: usize) {
 
 /// `mirror_abandon`, naming why (`sc::ABORT_*`), which the abort carries.
 unsafe fn mirror_abandon_for(s: &mut TlsState, idx: usize, reason: u8) {
+    {
+        let sys = &*s.syscalls;
+        let mut line = *b"[tls] continuity mirror abandoned reason=0";
+        let n = line.len();
+        line[n - 1] = b'0' + reason;
+        dev_log(sys, 2, line.as_ptr(), n);
+    }
     mirror_lost(s, idx);
     s.sessions[idx].cont.abandon_pending = true;
     s.sessions[idx].cont.abandon_reason = reason;
@@ -2879,42 +2891,47 @@ unsafe fn emit_record(s: &mut TlsState, idx: usize, rec: *const u8, total: usize
     EmitOutcome::Sent
 }
 
-/// Whether session `idx` has a sealed record waiting for `cipher_out`.
+/// Whether session `idx` has a sealed record waiting to be written.
 fn tx_stalled(s: &TlsState, idx: usize) -> bool {
-    s.tx_stall_len > 0 && s.tx_stall_idx as usize == idx
+    s.sessions[idx].tx_stall_len > 0
 }
 
-/// Write the sealed record `cipher_out` last had no room for. True once
-/// nothing is stalled. A stalled session that is no longer ready drops
-/// the record and the unread rest of its clear frame.
-unsafe fn flush_tx_stall(s: &mut TlsState) -> bool {
-    let n = s.tx_stall_len as usize;
+/// Write every session's stalled record that can go now.
+unsafe fn flush_tx_stalls(s: &mut TlsState) {
+    let mut idx = 0;
+    while idx < s.sessions.len() {
+        if s.sessions[idx].tx_stall_len > 0 {
+            flush_tx_stall(s, idx);
+        }
+        idx += 1;
+    }
+}
+
+/// Write the sealed record session `idx` could not write before. True once
+/// nothing of it is stalled. A stalled session that is no longer movable
+/// drops the record.
+unsafe fn flush_tx_stall(s: &mut TlsState, idx: usize) -> bool {
+    let n = s.sessions[idx].tx_stall_len as usize;
     if n == 0 {
         return true;
     }
-    let idx = s.tx_stall_idx as usize;
     if !session_movable(&s.sessions[idx]) {
-        s.tx_stall_len = 0;
-        let left = s.clear_left as usize;
-        s.clear_left = 0;
-        if left > 0 {
-            tls_discard(&*s.syscalls, s.clear_in, left);
-        }
+        s.sessions[idx].tx_stall_len = 0;
         return true;
     }
-    let rec = s.tx_stall.as_ptr();
+    let rec = s.sessions[idx].tx_stall.as_ptr();
     if s.sessions[idx].cont.mirror && s.sessions[idx].cont.strict() {
         // Under the strict horizon a stalled record joins the hold behind
         // the records sealed before it: written now it would overtake them
         // on the wire, and the peer would open it under the wrong sequence.
         return match emit_record(s, idx, rec, n) {
             EmitOutcome::Held | EmitOutcome::Sent => {
-                s.tx_stall_len = 0;
+                s.sessions[idx].tx_stall_len = 0;
                 true
             }
             EmitOutcome::Blocked => false,
             EmitOutcome::Failed => {
-                s.tx_stall_len = 0;
+                s.sessions[idx].tx_stall_len = 0;
                 s.sessions[idx].state = SessionState::Error;
                 true
             }
@@ -2925,7 +2942,7 @@ unsafe fn flush_tx_stall(s: &mut TlsState) -> bool {
         s.sessions[idx].wh.unpush();
         return false;
     }
-    s.tx_stall_len = 0;
+    s.sessions[idx].tx_stall_len = 0;
     if s.sessions[idx].cont.mirror && mirror_record_out(s, idx, rec, n) == 0 {
         mirror_abandon(s, idx);
     }
@@ -3120,6 +3137,15 @@ unsafe fn apply_delta_ack(s: &mut TlsState, idx: usize, delta_no: u32) {
         }
     }
     release_tx_hold(s, idx);
+}
+
+/// Whether the record at the head of session `sess`'s recv_buf is waiting
+/// on its continuity pair rather than on this side: the inbound horizon or,
+/// under the strict profile, the hold slot and the write barrier. A full
+/// buffer behind such a record is back-pressure, not an oversized record.
+fn continuity_rx_waiting(sess: &TlsSession) -> bool {
+    let c = &sess.cont;
+    c.mirror && (c.rx_held() || (c.strict() && (c.tx_hold_len != 0 || c.write_barrier_pending)))
 }
 
 /// The record at the head of recv_buf (`rec_len` payload bytes) may be
@@ -3427,20 +3453,38 @@ fn retain_retired_write_keys(sess: &mut TlsSession) {
     c.retired_pending = true;
 }
 
-/// Inputs frozen: a transition of some session is waiting on the
-/// standby, or a cut is awaiting its commit.
-fn continuity_gate_cipher_in(s: &TlsState) -> bool {
-    let mut i = 0;
-    while i < s.sessions.len() {
-        let c = &s.sessions[i].cont;
-        if s.sessions[i].state != SessionState::Idle
-            && (c.horizon_outstanding() || c.cut_pending || c.abandon_blocks())
-        {
-            return true;
-        }
-        i += 1;
+/// Session `sess` takes nothing more from `cipher_in`: a transition of its
+/// own is waiting on the standby, or its cut awaits its commit. The frame
+/// at the lane head stays where it is and the producer, not a queue,
+/// absorbs the wait; every other session's frames flow past it only when
+/// they are not behind it.
+fn continuity_session_gated_in(sess: &TlsSession) -> bool {
+    let c = &sess.cont;
+    sess.state != SessionState::Idle
+        && (c.horizon_outstanding() || c.cut_pending || c.abandon_blocks())
+}
+
+/// The connection the frame at the head of `chan` is for, with its message
+/// type, or `None` while fewer than a header and a connection id are there.
+/// Every lane frame starts `[msg_type][len:2][conn_id:2]`.
+unsafe fn head_frame(s: &TlsState, chan: i32) -> Option<(u8, u16)> {
+    let sys = &*s.syscalls;
+    let mut head = [0u8; 5];
+    if (sys.channel_peek)(chan, head.as_mut_ptr(), 5) < 5 {
+        return None;
     }
-    continuity_cont_out_full(s)
+    Some((head[0], u16::from_le_bytes([head[3], head[4]])))
+}
+
+/// Whether the frame at the head of `cipher_in` may be read now: not while
+/// its session is gated. A frame for no session (an opening, a connection
+/// this instance never carried) is not held by any.
+unsafe fn cipher_in_head_admitted(s: &TlsState) -> bool {
+    let Some((_, conn)) = head_frame(s, s.cipher_in) else {
+        return true;
+    };
+    let si = find_session_by_conn_id(s, conn);
+    si < 0 || !continuity_session_gated_in(&s.sessions[si as usize])
 }
 
 /// A strict mirror's deltas must always find room on `cont_out`: a delta
@@ -3464,22 +3508,13 @@ fn continuity_cont_out_full(s: &TlsState) -> bool {
     false
 }
 
-/// Whether the consumer's acknowledgements may be taken from a frozen
-/// clear_in: only a quiesce freezes it, and that waits for them. Every
-/// other reason holds the session's state still until the standby or
-/// the coordinator answers.
-fn continuity_acks_admitted(s: &TlsState) -> bool {
-    let mut i = 0;
-    while i < s.sessions.len() {
-        let c = &s.sessions[i].cont;
-        if s.sessions[i].state != SessionState::Idle
-            && (c.horizon_outstanding() || c.cut_pending || c.ku_answer_owed || c.abandon_blocks())
-        {
-            return false;
-        }
-        i += 1;
-    }
-    true
+/// Whether session `sess`'s consumer acknowledgements may be taken while
+/// the session is gated on the clear side: only a quiesce gates it to data
+/// alone, and that waits for them. Every other reason holds the session's
+/// state still until the standby or the coordinator answers.
+fn continuity_acks_admitted(sess: &TlsSession) -> bool {
+    let c = &sess.cont;
+    !(c.horizon_outstanding() || c.cut_pending || c.ku_answer_owed || c.abandon_blocks())
 }
 
 /// Records handed up that the consumer has not yet acknowledged
@@ -3495,23 +3530,32 @@ fn unacknowledged_in(sess: &TlsSession) -> bool {
     !sess.cont.strict() && sess.cont.pend_n > 0
 }
 
-/// The clear side is additionally frozen while a session quiesces.
-fn continuity_gate_clear_in(s: &TlsState) -> bool {
-    let mut i = 0;
-    while i < s.sessions.len() {
-        let c = &s.sessions[i].cont;
-        if s.sessions[i].state != SessionState::Idle
-            && (c.horizon_outstanding()
-                || c.cut_pending
-                || c.quiescing
-                || c.ku_answer_owed
-                || c.abandon_blocks())
-        {
-            return true;
-        }
-        i += 1;
+/// Session `sess` takes nothing more from `clear_in`: as for `cipher_in`,
+/// and also while it quiesces or owes the standby a key-update answer.
+fn continuity_session_gated_clear(sess: &TlsSession) -> bool {
+    let c = &sess.cont;
+    sess.state != SessionState::Idle
+        && (c.horizon_outstanding()
+            || c.cut_pending
+            || c.quiescing
+            || c.ku_answer_owed
+            || c.abandon_blocks())
+}
+
+/// Whether the frame at the head of `clear_in` may be read now: not while
+/// its session is gated, except a consumer acknowledgement for a session
+/// that is only quiescing, which the cut is waiting for.
+unsafe fn clear_in_head_admitted(s: &TlsState) -> bool {
+    let Some((msg_type, conn)) = head_frame(s, s.clear_in) else {
+        return true;
+    };
+    let si = find_session_by_conn_id(s, conn);
+    if si < 0 {
+        return true;
     }
-    false
+    let sess = &s.sessions[si as usize];
+    !continuity_session_gated_clear(sess)
+        || (msg_type == NET_CMD_DELIVERED && continuity_acks_admitted(sess))
 }
 
 // ── Primary: lifecycle handlers ─────────────────────────────────────
@@ -4877,7 +4921,7 @@ unsafe fn activate_shadow(s: &mut TlsState, sh: usize, new_epoch: u32, conn_id: 
         s.redeliver_len = dl as u32;
         s.redeliver_off = 0;
         s.redeliver_trim = trim as u16;
-        s.redeliver_idx = idx as u8;
+        s.redeliver_idx = idx as u16;
         s.redeliver_conn = s.sessions[idx].conn_id;
     }
     let sess = &mut s.sessions[idx];

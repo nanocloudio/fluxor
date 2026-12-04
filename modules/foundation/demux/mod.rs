@@ -36,6 +36,8 @@ pub struct DemuxState {
     to_lane0: u32,
     to_lane1: u32,
     broadcast: u32,
+    /// Frame records dropped whole: an empty or oversize length prefix.
+    dropped: u32,
     frame_buf: [u8; 2 + MAX_FRAME],
 }
 
@@ -101,13 +103,6 @@ unsafe fn write_framed(sys: &SyscallTable, chan: i32, buf: *const u8, total: usi
 fluxor_rt::module_facts! { state: DemuxState, arena: 0 }
 
 /// # Safety
-/// Kernel module-ABI entry point: `syscalls` is the kernel's syscall table,
-/// valid for the module's lifetime.
-#[unsafe(no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
-/// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
@@ -132,6 +127,7 @@ pub unsafe extern "C" fn module_new(
     s.to_lane0 = 0;
     s.to_lane1 = 0;
     s.broadcast = 0;
+    s.dropped = 0;
 
     // Second output port (out[1]) is discovered via dev_channel_port.
     unsafe {
@@ -160,19 +156,14 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 
     let buf = s.frame_buf.as_mut_ptr();
-    let hn = (sys.channel_read)(s.in_chan, buf, 2);
-    if hn < 2 {
-        return StepReturn::Continue;
-    }
-    let frame_len = (*buf as usize) | ((*buf.add(1) as usize) << 8);
-    if frame_len == 0 || frame_len > MAX_FRAME {
-        return StepReturn::Continue;
-    }
-
-    let r = (sys.channel_read)(s.in_chan, buf.add(2), frame_len);
-    if r < frame_len as i32 {
-        return StepReturn::Continue;
-    }
+    let frame_len = match eth_read_frame(sys, s.in_chan, buf, 2 + MAX_FRAME) {
+        FrameRead::Empty => return StepReturn::Continue,
+        FrameRead::Dropped(_) => {
+            s.dropped = s.dropped.wrapping_add(1);
+            return StepReturn::Burst;
+        }
+        FrameRead::Frame(len) => len,
+    };
 
     let total = 2 + frame_len;
     let frame_ptr = buf.add(2) as *const u8;

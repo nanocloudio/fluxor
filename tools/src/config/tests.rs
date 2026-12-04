@@ -4922,21 +4922,21 @@ access = "read"
         }];
         let m: HashMap<String, Manifest> = HashMap::from([
             ("wl".to_string(), wl),
-            ("linux_workload".to_string(), host_workload()),
+            ("first_workload".to_string(), host_workload()),
             ("second_workload".to_string(), host_workload()),
         ]);
         let graph = |modules: &[&str]| {
             json!({
                 "modules": modules.iter().map(|n| json!({"name": n})).collect::<Vec<_>>(),
-                "wiring": [{"from": "wl.sess_out", "to": "linux_workload.net_in"}],
+                "wiring": [{"from": "wl.sess_out", "to": "first_workload.net_in"}],
             })
         };
-        let mods = names(&["wl", "linux_workload"]);
-        validate_single_provider(&graph(&["wl", "linux_workload"]), &mods, &m, host_reach())
+        let mods = names(&["wl", "first_workload"]);
+        validate_single_provider(&graph(&["wl", "first_workload"]), &mods, &m, host_reach())
             .expect("the default claim reaches the platform's own, not the host provider it feeds");
-        let mods = names(&["wl", "linux_workload", "second_workload"]);
+        let mods = names(&["wl", "first_workload", "second_workload"]);
         let e = validate_single_provider(
-            &graph(&["wl", "linux_workload", "second_workload"]),
+            &graph(&["wl", "first_workload", "second_workload"]),
             &mods,
             &m,
             host_reach(),
@@ -4944,7 +4944,7 @@ access = "read"
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("`linux_workload` and `second_workload`")
+            e.contains("`first_workload` and `second_workload`")
                 && e.contains("under the name `host`"),
             "{e}"
         );

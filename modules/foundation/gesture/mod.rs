@@ -163,10 +163,6 @@ unsafe fn emit_mapped(sys: &SyscallTable, out_chan: i32, msg_type: u32) {
 
 fluxor_rt::module_facts! { state: GestureState }
 
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`

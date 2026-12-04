@@ -812,12 +812,10 @@ pub fn sc_mul_add(a: &U256, b: &U256, c: &U256) -> U256 {
     let r = sc_reduce_wide(&wide);
     let (sum, _) = u256_add(&r, c); // r, c < L so sum < 2L < 2^253: no carry
     let l = ed_load_l();
-    if u256_gte(&sum, &l) != 0 {
-        let (d, _) = u256_sub(&sum, &l);
-        d
-    } else {
-        sum
-    }
+    // The reduction is computed unconditionally and selected under a
+    // mask: `sum` carries the signing nonce.
+    let (d, _) = u256_sub(&sum, &l);
+    ct_select_u256(&sum, &d, u256_gte(&sum, &l).wrapping_neg())
 }
 
 /// SHA-512 output reduced mod L (RFC 8032 nonce / challenge derivation).

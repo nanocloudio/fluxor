@@ -143,7 +143,9 @@ unsafe fn cobs_encode(src: *const u8, src_len: usize, dst: *mut u8) -> usize {
 }
 
 #[inline(never)]
-unsafe fn cobs_decode(src: *const u8, src_len: usize, dst: *mut u8) -> usize {
+/// Decode a COBS frame into `dst`, which holds `dst_cap` bytes. The decoded
+/// length, or 0 for a frame that is malformed or longer than `dst`.
+unsafe fn cobs_decode(src: *const u8, src_len: usize, dst: *mut u8, dst_cap: usize) -> usize {
     let mut read_idx = 0usize;
     let mut write_idx = 0usize;
 
@@ -156,7 +158,7 @@ unsafe fn cobs_decode(src: *const u8, src_len: usize, dst: *mut u8) -> usize {
 
         let mut i = 1u8;
         while i < code {
-            if read_idx >= src_len {
+            if read_idx >= src_len || write_idx >= dst_cap {
                 return 0;
             }
             *dst.add(write_idx) = *src.add(read_idx);
@@ -165,6 +167,9 @@ unsafe fn cobs_decode(src: *const u8, src_len: usize, dst: *mut u8) -> usize {
             i += 1;
         }
         if code < 0xFF && read_idx < src_len {
+            if write_idx >= dst_cap {
+                return 0;
+            }
             *dst.add(write_idx) = 0;
             write_idx += 1;
         }
@@ -254,11 +259,8 @@ unsafe fn link_frame_decode(
     decoded_cap: usize,
     header_out: *mut LinkFrameHeader,
 ) -> usize {
-    let decoded_len = cobs_decode(cobs_data, cobs_len, decoded_buf);
+    let decoded_len = cobs_decode(cobs_data, cobs_len, decoded_buf, decoded_cap);
     if decoded_len < LINK_HDR_SIZE + LINK_CRC_SIZE {
-        return 0;
-    }
-    if decoded_len > decoded_cap {
         return 0;
     }
 
@@ -449,10 +451,6 @@ struct LinkState {
 // ============================================================================
 
 fluxor_rt::module_facts! { state: LinkState }
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block

@@ -207,10 +207,6 @@ struct MemNsState {
 fluxor_rt::module_facts! { state: MemNsState }
 
 #[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[cfg_attr(not(feature = "host-test"), link_section = ".text.module_init")]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
 #[cfg_attr(not(feature = "host-test"), link_section = ".text.module_new")]
 pub extern "C" fn module_new(
     _in_chan: i32,

@@ -41,7 +41,7 @@ pub unsafe fn parse_ipv4(data: *const u8, len: usize) -> Option<Ipv4Header> {
     }
 
     let total_len = (*data.add(2) as u16) << 8 | (*data.add(3) as u16);
-    if (total_len as usize) > len {
+    if (total_len as usize) > len || (total_len as usize) < header_len {
         return None;
     }
 

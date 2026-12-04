@@ -284,6 +284,10 @@ pub const fn data_capacity(record: usize) -> usize {
 /// - [`CLOSED_GONE`] — the connection itself is gone: reset, aborted, timed
 ///   out or released. Nothing more can be sent on it, and a consumer that
 ///   half-closes must not take this as a FIN.
+/// - [`CLOSED_TRUNCATED`] — the connection is gone and the stream above it
+///   was cut short: a secured stream ended without its peer's close_notify,
+///   so the last bytes delivered may not be the last the peer sent. A
+///   consumer treats it as `CLOSED_GONE` and the content as incomplete.
 ///
 /// Release rule. After `MSG_CLOSED` the connection id stays RESERVED for the
 /// consumer's [`CMD_CLOSE`]: the transport does not hand it to a new accept
@@ -308,6 +312,9 @@ pub const CLOSED_LEN: usize = CONN_ID_LEN + 1;
 pub const CLOSED_PEER_FIN: u8 = 1;
 /// `MSG_CLOSED` kind: the connection is gone.
 pub const CLOSED_GONE: u8 = 2;
+/// `MSG_CLOSED` kind: the connection is gone and the stream above it was
+/// cut short, its peer having never closed it.
+pub const CLOSED_TRUNCATED: u8 = 3;
 
 /// Parts of a `MSG_CLOSED` payload: `(conn_id, kind)`, or `None` unless it
 /// is exactly [`CLOSED_LEN`] bytes with a defined kind.
@@ -317,7 +324,7 @@ pub fn closed_parts(payload: &[u8]) -> Option<(u16, u8)> {
         return None;
     }
     let kind = payload[CONN_ID_LEN];
-    if kind != CLOSED_PEER_FIN && kind != CLOSED_GONE {
+    if kind != CLOSED_PEER_FIN && kind != CLOSED_GONE && kind != CLOSED_TRUNCATED {
         return None;
     }
     Some((le::read_u16(payload, 0), kind))

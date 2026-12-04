@@ -512,7 +512,11 @@ check is reported as the session's principal in its `peer_identity`
 record, on TLS and DTLS alike, with the SAN check flag; every other
 profile reports none. The validity flag is set whenever the lifetime was
 enforced: under `clock_policy: require`, for both `ca_dns` and
-`ca_uri`.
+`ca_uri`. The record's flags name the checks that ran: key possession
+under every profile, the chain and EKU checks only under `ca_dns` and
+`ca_uri`, the pin match only under `pinned`. A chain or a pin binds an
+identity; an `insecure_no_verify` session reports key possession alone
+and binds none.
 
 An RSA identity always signs through the vault: the module carries no RSA
 signer of its own, so on a target whose vault holds no RSA suite the

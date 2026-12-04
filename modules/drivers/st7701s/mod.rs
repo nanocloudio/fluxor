@@ -1949,8 +1949,4 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
 }
 
-#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 fluxor_rt::wasm_entry!();

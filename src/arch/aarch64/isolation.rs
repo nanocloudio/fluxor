@@ -373,21 +373,22 @@ pub mod el0 {
         module_idx: u32,    // 156  (the gateway's caller)
         // Callee-saved FP/SIMD (v8-v15), full 128-bit, preserved across the
         // EL0 round-trip for the kernel caller.
-        saved_v8: [u64; 2],  // 160
-        saved_v9: [u64; 2],  // 176
-        saved_v10: [u64; 2], // 192
-        saved_v11: [u64; 2], // 208
-        saved_v12: [u64; 2], // 224
-        saved_v13: [u64; 2], // 240
-        saved_v14: [u64; 2], // 256
-        saved_v15: [u64; 2], // 272
-        module_ttbr0: u64,   // 288  (restored after a gateway op)
-        gate_elr: u64,       // 296  (the module's ELR/SPSR across a gateway op,
-        gate_spsr: u64,      // 304   which IRQs taken during it overwrite)
-        gate_x18: u64,       // 312  (the module's x18/x30 across a gateway op)
-        gate_x30: u64,       // 320
-        deadline: u64,       // 328  (counter value at which the entry is forced out; 0 = none)
-        _pad: [u8; 48],      // 336 → 384
+        saved_v8: [u64; 2],   // 160
+        saved_v9: [u64; 2],   // 176
+        saved_v10: [u64; 2],  // 192
+        saved_v11: [u64; 2],  // 208
+        saved_v12: [u64; 2],  // 224
+        saved_v13: [u64; 2],  // 240
+        saved_v14: [u64; 2],  // 256
+        saved_v15: [u64; 2],  // 272
+        module_ttbr0: u64,    // 288  (restored after a gateway op)
+        gate_elr: u64,        // 296  (the module's ELR/SPSR across a gateway op,
+        gate_spsr: u64,       // 304   which IRQs taken during it overwrite)
+        gate_x18: u64,        // 312  (the module's x18/x30 across a gateway op)
+        gate_x30: u64,        // 320
+        deadline: u64,        // 328  (counter value at which the entry is forced out; 0 = none)
+        fault_regs: [u64; 4], // 336  (x0-x3 at an abort: a panic's location)
+        _pad: [u8; 16],       // 368 → 384
     }
 
     const CB_SIZE: usize = 384;
@@ -414,6 +415,7 @@ pub mod el0 {
         assert!(core::mem::offset_of!(El0ControlBlock, gate_spsr) == 304);
         assert!(core::mem::offset_of!(El0ControlBlock, gate_x18) == 312);
         assert!(core::mem::offset_of!(El0ControlBlock, gate_x30) == 320);
+        assert!(core::mem::offset_of!(El0ControlBlock, fault_regs) == 336);
         assert!(core::mem::offset_of!(El0ControlBlock, deadline) == 328);
     };
 
@@ -468,7 +470,8 @@ pub mod el0 {
             gate_x18: 0,
             gate_x30: 0,
             deadline: 0,
-            _pad: [0; 48],
+            fault_regs: [0; 4],
+            _pad: [0; 16],
         };
         [Z; MAX_CORES]
     };
@@ -1445,6 +1448,32 @@ pub mod el0 {
                 "[el0] module {module_idx} forced out at ELR=0x{elr:016x}: ran past its \
                  {deadline_us} us deadline"
             ),
+            _ if (esr >> 26) & 0x3F == 0x3C
+                && crate::kernel::exec::step_guard::ModuleTrap::from_immediate(
+                    (esr & 0xFFFF) as u16,
+                )
+                .is_some() =>
+            {
+                // The module's own `brk #imm`: a panic, with its location
+                // in x0-x3 when the immediate says so.
+                let r = MODULE_REGION_INFO[module_idx];
+                let regs = core::ptr::read_volatile(core::ptr::addr_of!((*cb).fault_regs));
+                let located = if (esr & 0xFFFF) as u16 == crate::abi::kernel_abi::trap::PANIC {
+                    crate::kernel::exec::step_guard::panic_location(
+                        regs,
+                        r.code_base as usize,
+                        r.code_size as usize,
+                    )
+                } else {
+                    None
+                };
+                match located {
+                    Some((file, line, col)) => {
+                        crate::error!("[el0] module {module_idx} panic at {file}:{line}:{col}")
+                    }
+                    None => crate::error!("[el0] module {module_idx} panic at ELR=0x{elr:016x}"),
+                }
+            }
             _ => {
                 let ec = (esr >> 26) & 0x3F;
                 let r = MODULE_REGION_INFO[module_idx];
@@ -1708,12 +1737,14 @@ pub mod el0 {
         "lsr   x15, x14, #26", // EC
         "cmp   x15, #0x15",    // SVC from AArch64
         "b.eq  fluxor_el0_svc",
-        // ---- abort: record ESR/FAR/ELR, resume with BAD_ADDRESS (-14) ----
+        // ---- abort: record ESR/FAR/ELR and x0-x3, resume with BAD_ADDRESS (-14) ----
         "str   x14, [x11, #120]", // fault_esr
         "mrs   x16, far_el1",
         "str   x16, [x11, #128]", // fault_far
         "mrs   x16, elr_el1",
         "str   x16, [x11, #136]", // fault_elr
+        "stp   x9, x1, [x11, #336]", // fault_regs: the module's x0 (in x9) and x1
+        "stp   x2, x3, [x11, #352]",
         "mov   w16, #1",
         "str   w16, [x11, #148]", // fault_pending = 1 (abort)
         "mov   x0, x11",

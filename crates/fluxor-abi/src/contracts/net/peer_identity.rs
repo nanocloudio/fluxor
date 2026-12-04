@@ -72,6 +72,11 @@ pub mod credential {
 /// A consumer reads these to know what a result is worth: `CHAIN` set with
 /// `VALIDITY` clear says the chain was trusted but its lifetime was not
 /// enforced, which is exactly the thing a boolean could never express.
+/// `KEY_POSSESSION` is set by every profile that accepted a certificate;
+/// `CHAIN` and `EKU` only by the CA profiles; `PINNED` only by the `pinned`
+/// profile, whose match of the key against the configured pin is what
+/// authenticates the peer. An `insecure_no_verify` session reports key
+/// possession alone and does not bind an identity.
 pub mod check {
     /// The certificate chain was validated to a trusted root.
     pub const CHAIN: u32 = 0x0000_0001;
@@ -83,6 +88,8 @@ pub mod check {
     pub const SAN: u32 = 0x0000_0008;
     /// The peer proved possession of the certificate's private key.
     pub const KEY_POSSESSION: u32 = 0x0000_0010;
+    /// The certificate's key matched a configured pin.
+    pub const PINNED: u32 = 0x0000_0020;
 }
 
 /// `fp_alg` values — which hash the fingerprint is.
@@ -163,16 +170,18 @@ pub fn flags(payload: &[u8]) -> u32 {
 
 /// Does this record establish WHO the peer is?
 ///
-/// True only when the handshake succeeded AND the chain validated AND key
-/// possession was proved. A fingerprint from an untrusted certificate, or from
-/// one merely copied, is not an identity — binding on it would authenticate
-/// whoever presented the bytes.
+/// True only when the handshake succeeded AND key possession was proved AND
+/// the key was authenticated, by a validated chain or a configured pin. A
+/// fingerprint from an untrusted certificate, or from one merely copied, is
+/// not an identity — binding on it would authenticate whoever presented the
+/// bytes.
 #[inline]
 pub fn binds_identity(payload: &[u8]) -> bool {
+    let f = flags(payload);
     payload.len() >= PAYLOAD_FIXED
         && payload[OFF_RESULT] == RESULT_OK
-        && flags(payload) & check::CHAIN != 0
-        && flags(payload) & check::KEY_POSSESSION != 0
+        && f & check::KEY_POSSESSION != 0
+        && f & (check::CHAIN | check::PINNED) != 0
 }
 
 /// The peer's key fingerprint, or `None` when this record does not bind an

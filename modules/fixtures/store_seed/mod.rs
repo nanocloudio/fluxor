@@ -142,10 +142,6 @@ unsafe fn ptr_copy(dst: *mut u8, src: *const u8, n: usize) {
 
 fluxor_rt::module_facts! { state: State }
 
-#[cfg_attr(not(feature = "host-test"), no_mangle)]
-#[cfg_attr(not(feature = "host-test"), link_section = ".text.module_init")]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
 /// # Safety
 /// Kernel module-ABI entry point.
 #[cfg_attr(not(feature = "host-test"), no_mangle)]

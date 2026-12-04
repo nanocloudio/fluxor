@@ -913,12 +913,6 @@ unsafe fn step_setup(s: &mut EnaState) {
 }
 
 /// # Safety
-/// Called once by the kernel's loader with its syscall table.
-#[unsafe(no_mangle)]
-#[link_section = ".text.module_init"]
-pub unsafe extern "C" fn module_init(_syscalls: *const c_void) {}
-
-/// # Safety
 /// Called by the kernel's loader with `state` pointing at `state_size` bytes this
 /// module owns and `syscalls` at the kernel's table.
 #[unsafe(no_mangle)]

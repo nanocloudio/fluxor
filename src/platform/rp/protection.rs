@@ -46,6 +46,7 @@
 use crate::arch::atomic::{AtomicU32, Ordering};
 
 use crate::kernel::exec::scheduler::MAX_MODULES;
+use crate::kernel::exec::step_guard;
 use crate::kernel::module::gateway;
 use crate::platform::chip;
 use fluxor_contracts::isolation::{region_plan, Access, RegionModel, Span};
@@ -887,6 +888,38 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
             } else {
                 0
             };
+            // The module's own trap: `udf #imm` at the faulting pc, with a
+            // panic's location in r0-r3 of the frame.
+            let code = gateway::regions(module).map(|(c, _, _)| c);
+            let trap = match code {
+                Some(c) if in_stack(frame, 32) && c.contains(pc as usize, 2) => {
+                    // SAFETY: inside the module's code (checked).
+                    let insn = unsafe { core::ptr::read_volatile(pc as *const u16) };
+                    if insn & 0xFF00 == 0xDE00 {
+                        step_guard::ModuleTrap::from_immediate((insn & 0xFF) as u16)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(t) = trap {
+                let c = code.unwrap_or(gateway::Region { base: 0, len: 0 });
+                // SAFETY: the frame lies in the module's stack (checked).
+                let f = |i: u32| unsafe { core::ptr::read_volatile((frame + 4 * i) as *const u32) };
+                let regs = [f(0) as u64, f(1) as u64, f(2) as u64, f(3) as u64];
+                // SAFETY: the module's code region is mapped and readable.
+                match (t, unsafe {
+                    step_guard::panic_location(regs, c.base, c.len)
+                }) {
+                    (step_guard::ModuleTrap::Panic, Some((file, line, col))) => {
+                        crate::error!("[mpu] module {module} panic at {file}:{line}:{col}")
+                    }
+                    _ => crate::error!("[mpu] module {module} panic at pc=0x{pc:08x}"),
+                }
+                step_guard::record_mpu_fault(module);
+                return finish(0);
+            }
             let what = if cfsr & CFSR_STKOF != 0 {
                 "stack overflow (PSPLIM)"
             } else {

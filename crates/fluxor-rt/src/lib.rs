@@ -41,6 +41,16 @@ pub(crate) use fluxor_abi::SyscallTable;
 #[no_mangle]
 pub static FLUXOR_ABI_SURFACE: [u8; 32] = abi::abi_surface::ABI_SURFACE_DIGEST;
 
+/// The module's one-time entry: the kernel calls it once at load, before any
+/// `module_new`, with the table the module's calls go through. A module's
+/// state is built by `module_new`, which receives the same table, so there
+/// is nothing for this entry to do; the runtime provides it, and modules
+/// declare none of their own.
+#[cfg(target_os = "none")]
+#[no_mangle]
+#[link_section = ".text.module_init"]
+pub extern "C" fn module_init(_syscalls: *const core::ffi::c_void) {}
+
 mod bank_stream;
 mod block;
 mod bridge;

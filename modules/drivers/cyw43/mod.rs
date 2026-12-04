@@ -108,10 +108,10 @@ pub struct Cyw43State {
     pub txn_rx_payload_len: u16,
     _pad2: [u8; 2],
     /// TX buffer for gSPI commands (tx_words + cmd + data + rx_words).
-    /// Must hold MAX_FRAME_SIZE + 12 bytes overhead for WLAN writes.
-    pub txn_buf: [u8; 1600],
-    /// RX buffer for gSPI responses (must fit largest ESCAN result frame)
-    pub rxn_buf: [u8; 1600],
+    pub txn_buf: [u8; TXN_BUF_LEN],
+    /// RX buffer for gSPI responses: any packet the status register can
+    /// announce, whole.
+    pub rxn_buf: [u8; RXN_BUF_LEN],
 
     // Backplane window tracking
     pub bp_window: u32,
@@ -209,6 +209,9 @@ pub struct Cyw43State {
     /// record `ip` then reads is truncated, so this counts a resynchronise
     /// it has to recover from rather than a frame merely lost.
     pub rx_frame_truncated: u32,
+    /// Received data packets whose ethernet frame was shorter than a header
+    /// or longer than `ip` takes; dropped before the channel.
+    pub rx_eth_bad: u32,
     /// Steps on which a frame was ready to send but the bus status did not
     /// show `F2_RX_READY`. The gSPI contract requires that bit before every
     /// F2 write; a write made without it is discarded by the chip and
@@ -360,10 +363,6 @@ fluxor_rt::module_facts! { state: Cyw43State }
 
 // Same figure as data, for `pack` to record in the manifest so a graph's
 // state-arena demand is summable host-side.
-
-#[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
 
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
@@ -3440,9 +3439,8 @@ unsafe fn try_start_f2_read(s: &mut Cyw43State, status: u32) -> bool {
             s.substep = 10; // F2 frame read in progress
             return true;
         }
-    } else {
-        s.rx_len_bad = s.rx_len_bad.wrapping_add(1);
     }
+    s.rx_len_bad = s.rx_len_bad.wrapping_add(1);
     false
 }
 
@@ -3982,13 +3980,15 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
             let bdc_start = payload.add(data_offset);
             let bdc_data_off = *bdc_start.add(3) as usize;
             let bdc_total = BDC_HEADER_LEN + bdc_data_off * 4;
-            if data_len > bdc_total {
+            let eth_len = data_len.saturating_sub(bdc_total);
+            if !(14..=ETH_FRAME_MAX).contains(&eth_len) {
+                s.rx_eth_bad = s.rx_eth_bad.wrapping_add(1);
+            } else {
                 let eth_start = data_offset + bdc_total;
-                let eth_len = data_len - bdc_total;
 
                 // Check EtherType (bytes 12-13 of ethernet header, big-endian)
                 // EAPOL = 0x888E
-                if eth_len >= 14 {
+                {
                     let eth = payload.add(eth_start);
                     let etype = ((*eth.add(12) as u16) << 8) | (*eth.add(13) as u16);
                     if etype == 0x888E {

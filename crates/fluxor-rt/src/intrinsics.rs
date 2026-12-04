@@ -13,12 +13,30 @@
 // (rp2040 / rp2350 / bcm2712); `target_arch = "wasm32"` covers the
 // browser host (no libc, but still needs ABI helpers).
 
+/// End the module here with no location (`kernel_abi::trap::ABORT`), as a
+/// fault the kernel attributes to it. A gated module (RP unprivileged,
+/// bcm2712 EL0) is restarted by the fault path; a privileged one takes the
+/// node down through the kernel's own fault vector, with its dump, where a
+/// module that parked would hang it silently.
 #[cfg(any(target_os = "none", target_arch = "wasm32"))]
-#[allow(
-    clippy::empty_loop,
-    reason = "libcore's panic entry points, which a module reaches only by panicking: they park, as the panic handler does"
-)]
+pub fn trap() -> ! {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a breakpoint instruction; it does not return.
+    unsafe {
+        core::arch::asm!("brk #0xF0", options(noreturn))
+    }
+    #[cfg(target_arch = "arm")]
+    // SAFETY: a permanently undefined instruction; it does not return.
+    unsafe {
+        core::arch::asm!("udf #0xF0", options(noreturn))
+    }
+    #[cfg(target_arch = "wasm32")]
+    core::arch::wasm32::unreachable()
+}
+
+#[cfg(any(target_os = "none", target_arch = "wasm32"))]
 mod _pic_intrinsics {
+    use super::trap;
     // The compiler emits mangled calls into core::slice::index and core::panicking.
     // Hash suffixes are toolchain-dependent. If a toolchain upgrade changes them,
     // extract new hashes: readelf -Ws module.o | grep UND
@@ -28,14 +46,14 @@ mod _pic_intrinsics {
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking18panic_bounds_check17h268a8c2aa49f45fbE(
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[export_name = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15copy_from_slice17len_mismatch_fail17h524ae8c903312c68E"]
     pub extern "C" fn copy_from_slice_len_mismatch_fail_524ae8c9(
@@ -43,17 +61,17 @@ mod _pic_intrinsics {
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core6option13unwrap_failed17h2f70f61eb01c0b91E(_: usize) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking11panic_const23panic_const_rem_by_zero17h8a21932cda67d429E(
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     // aarch64 (BCM2712 and the aarch64 process hosts):
     #[no_mangle]
@@ -61,14 +79,14 @@ mod _pic_intrinsics {
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking18panic_bounds_check17he29bb21320f32a38E(
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[export_name = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15copy_from_slice17len_mismatch_fail17h9544aa5fd13c64d5E"]
     pub extern "C" fn copy_from_slice_len_mismatch_fail_9544aa5f(
@@ -76,17 +94,17 @@ mod _pic_intrinsics {
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core6option13unwrap_failed17h8e8df245a89ec146E(_: usize) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking11panic_const23panic_const_rem_by_zero17hce913302065341e9E(
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     // thumbv6m (RP2040):
     #[no_mangle]
@@ -94,14 +112,14 @@ mod _pic_intrinsics {
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking18panic_bounds_check17h1329d9c5a4d8cefbE(
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
 
     #[export_name = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15copy_from_slice17len_mismatch_fail17h396727f8030ff04dE"]
@@ -110,17 +128,17 @@ mod _pic_intrinsics {
         _: usize,
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core6option13unwrap_failed17h339b7cd86bffb061E(_: usize) -> ! {
-        loop {}
+        trap()
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking11panic_const23panic_const_rem_by_zero17h8ad2c695e82fd7feE(
         _: usize,
     ) -> ! {
-        loop {}
+        trap()
     }
     // ============================================================================
     // Compiler Runtime Intrinsics

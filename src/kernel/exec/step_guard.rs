@@ -105,6 +105,51 @@ pub mod fault_type {
     pub const MPU_FAULT: u8 = owners::FAULT_MPU;
 }
 
+/// A module's own trap, read from the trap instruction's immediate
+/// (`kernel_abi::trap`): a panic carrying its location, or an abort without
+/// one. Anything else is a protection fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleTrap {
+    Panic,
+    Abort,
+}
+
+impl ModuleTrap {
+    pub fn from_immediate(imm: u16) -> Option<ModuleTrap> {
+        use crate::abi::kernel_abi::trap;
+        match imm {
+            trap::PANIC => Some(ModuleTrap::Panic),
+            trap::ABORT => Some(ModuleTrap::Abort),
+            _ => None,
+        }
+    }
+}
+
+/// The longest source path a panic location may name.
+const PANIC_PATH_MAX: usize = 512;
+
+/// The location a `ModuleTrap::Panic` carries in the first four argument
+/// registers: `(file, line, column)`, the file read from the module's image
+/// at `code_base..code_base + code_len`. `None` when the registers do not
+/// describe a path inside the image.
+///
+/// # Safety
+/// `code_base..code_base + code_len` must be readable.
+pub unsafe fn panic_location(
+    regs: [u64; 4],
+    code_base: usize,
+    code_len: usize,
+) -> Option<(&'static str, u32, u32)> {
+    let off = usize::try_from(regs[0]).ok()?;
+    let len = usize::try_from(regs[1]).ok()?;
+    if len == 0 || len > PANIC_PATH_MAX || off.checked_add(len)? > code_len {
+        return None;
+    }
+    let bytes = core::slice::from_raw_parts((code_base + off) as *const u8, len);
+    let file = core::str::from_utf8(bytes).ok()?;
+    Some((file, regs[2] as u32, regs[3] as u32))
+}
+
 /// Per-module fault statistics (queryable via `provider_query`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
