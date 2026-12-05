@@ -103,7 +103,10 @@ pub mod key_share {
     fn aead_seal(aead: u16, key: &[u8; 32], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
         let nonce = [0u8; 12];
         if aead == env::aead::AES_256_GCM {
-            fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(key).encrypt(&nonce, aad, data)
+            let mut gcm = fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(key);
+            let tag = gcm.encrypt(&nonce, aad, data);
+            gcm.wipe();
+            tag
         } else {
             fluxor_sdk::crypto::chacha20::chacha20_poly1305_encrypt(key, &nonce, aad, data)
         }
@@ -112,7 +115,10 @@ pub mod key_share {
     fn aead_open(aead: u16, key: &[u8; 32], aad: &[u8], data: &mut [u8], tag: &[u8; 16]) -> bool {
         let nonce = [0u8; 12];
         if aead == env::aead::AES_256_GCM {
-            fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(key).decrypt(&nonce, aad, data, tag)
+            let mut gcm = fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(key);
+            let ok = gcm.decrypt(&nonce, aad, data, tag);
+            gcm.wipe();
+            ok
         } else {
             fluxor_sdk::crypto::chacha20::chacha20_poly1305_decrypt(key, &nonce, aad, data, tag)
         }

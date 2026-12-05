@@ -10,9 +10,14 @@
 //! **Full.** A new flow is recorded only into a free record. When none is
 //! free, expired records are reclaimed first — a whole-table sweep, at most
 //! once a millisecond, so a flood of new flows against a full table costs
-//! one sweep per tick rather than one per packet; when none is left, the
-//! new flow is refused — its packet is dropped and counted
-//! (`flows_refused`) — and no recorded flow is ever evicted to make room.
+//! one sweep per tick rather than one per packet. When none is left, a flow
+//! nothing has answered gives up its record: [`EVICT_PROBE`] records from a
+//! rotating cursor are examined and the longest-idle one without a reply
+//! (a SYN never answered, a datagram never returned) is released and
+//! counted (`flows_evicted`), so a flood of one-sided flows cannot hold the
+//! table against new connections. A flow both sides have spoken on is never
+//! evicted. When the probe finds no such record the new flow is refused —
+//! its packet is dropped and counted (`flows_refused`).
 //!
 //! **Expiry.** A flow lives its state's timeout past its last packet:
 //! checked on lookup, and by a sweep of [`SWEEP_SLICE`] records per step.
@@ -28,6 +33,10 @@ pub(crate) const FLOWS_DEFAULT: u16 = 4096;
 pub(crate) const FLOWS_DEFAULT: u16 = 64;
 /// Records one step's expiry sweep visits.
 const SWEEP_SLICE: usize = 32;
+/// Records examined for an unreplied flow to give up when the table is
+/// full: bounded work per packet, and a table a one-sided flood fills is
+/// nearly all such records, so the probe finds one.
+pub(crate) const EVICT_PROBE: usize = 64;
 
 /// `Flow::flags`.
 const F_LIVE: u8 = 0x01;
@@ -230,6 +239,9 @@ pub(crate) unsafe fn make(s: &mut FilterState, t: &Tuple, state: u8, now: u32) -
         sweep(s, s.max_flows as usize, now);
     }
     if s.flow_free_top == 0 {
+        evict_unreplied(s);
+    }
+    if s.flow_free_top == 0 {
         s.flows_refused = s.flows_refused.wrapping_add(1);
         return false;
     }
@@ -259,6 +271,37 @@ pub(crate) unsafe fn make(s: &mut FilterState, t: &Tuple, state: u8, now: u32) -
     );
     s.flows_live = s.flows_live.saturating_add(1);
     true
+}
+
+/// Give up the longest-idle flow without a reply among [`EVICT_PROBE`]
+/// records from the sweep cursor, so a new flow has a record.
+unsafe fn evict_unreplied(s: &mut FilterState) {
+    let n = s.max_flows as usize;
+    if n == 0 || s.flows.is_null() {
+        return;
+    }
+    let mut victim = n;
+    let mut idle_since = 0u32;
+    let mut k = 0;
+    while k < EVICT_PROBE.min(n) {
+        let i = (s.flow_sweep as usize).checked_rem(n).unwrap_or(0);
+        s.flow_sweep = (i + 1).checked_rem(n).unwrap_or(0) as u32;
+        let f = flow(s, i);
+        // The oldest `last_ms` wins; the clock is truncated, so the
+        // comparison is on the raw stamp within the probe.
+        if f.flags & F_LIVE != 0
+            && f.flags & F_REPLIED == 0
+            && (victim == n || f.last_ms.wrapping_sub(idle_since) > u32::MAX / 2)
+        {
+            victim = i;
+            idle_since = f.last_ms;
+        }
+        k += 1;
+    }
+    if victim < n {
+        release(s, victim);
+        s.flows_evicted = s.flows_evicted.wrapping_add(1);
+    }
 }
 
 /// Release flow `i`.

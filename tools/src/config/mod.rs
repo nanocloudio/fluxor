@@ -307,6 +307,7 @@ include!("builder.rs"); // ConfigBuilder + graph-config generation
 include!("manifest.rs"); // module search paths + manifest loading
 include!("validate.rs"); // presentation-group + continuity validators
 include!("placement.rs"); // members composed from another node
+include!("topology.rs"); // what a service is reached through; where a tunnel's frames enter
 include!("system_trust.rs"); // `trust = "system"` answered by a trust_store module
 include!("generate.rs"); // boot config encode, ModuleCaps, generate_config_ext
 include!("lanes.rs"); // the node graph's lanes to its lane targets

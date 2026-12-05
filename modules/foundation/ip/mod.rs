@@ -110,10 +110,12 @@ use fluxor_rt::*;
 use fluxor_abi::wire::crc32;
 pub use fluxor_sdk::cores::session_handoff::*;
 pub use fluxor_sdk::crypto::sha256::*;
+use fluxor_sdk::crypto::siphash::siphash24;
 
 mod arp;
 /// The connection table's storage: inline first block, elastic growth.
 mod conn_arena;
+mod csum;
 /// TCP transport continuity: checkpoint codec, mirror stream, cut-over.
 pub mod continuity;
 mod dhcp;
@@ -141,6 +143,7 @@ mod tcp;
 mod udp;
 /// IPv6 TCP: the TCP machine reached over IPv6 through stand-in addresses.
 mod v6t;
+pub use v6t::V6tStats;
 
 // ============================================================================
 // Constants
@@ -202,13 +205,35 @@ const NO_SLOT: i32 = -1;
 /// A lane's event channel when the lane is absent or gone.
 const NO_CHANNEL: i32 = -1;
 
-/// CMD_SEND stash capacity: the largest command `net_in` accepts
-/// (`NET_IN_ACCEPTS_RECORD`, the port's `accepts_record`, is this plus the
-/// header). A frame larger than the reader's buffer is dropped whole.
+/// The largest command payload `net_in` accepts (`NET_IN_ACCEPTS_RECORD`,
+/// the port's `accepts_record`, is this plus the header). A frame larger
+/// than the reader's buffer is dropped whole. A send block
+/// (`tcp_send_buf`) must take one whole, or a command of that size would
+/// never leave its lane's channel (`send_pool::BLOCK_DEFAULT`).
 #[cfg(target_arch = "aarch64")]
-const PENDING_CMD_BUF_SIZE: usize = 8192;
+const NET_IN_PAYLOAD_MAX: usize = 8192;
 #[cfg(not(target_arch = "aarch64"))]
-const PENDING_CMD_BUF_SIZE: usize = 1600;
+const NET_IN_PAYLOAD_MAX: usize = 1600;
+const _: () = assert!(send_pool::BLOCK_DEFAULT as usize >= NET_IN_PAYLOAD_MAX - 2);
+
+/// Connections the push queue names at once: those with staged bytes or a
+/// pending FIN that a step is to try again (`push_staged`). One past it
+/// waits for the timer sweep, which visits every connection once a window.
+const PUSH_QUEUE: usize = if tcp::MAX_TCP_CONNS < 256 {
+    tcp::MAX_TCP_CONNS
+} else {
+    256
+};
+
+/// Bytes a lane's command channel can hold at most: the node's `net_in`
+/// ring, the largest a lane is given. A released id is handed out again
+/// only once its lane has read this much since the release, or the channel
+/// has run empty — either way every command written before the release has
+/// been read (`release_told_gone`).
+#[cfg(target_arch = "aarch64")]
+const LANE_RING_BYTES_MAX: u32 = 16384;
+#[cfg(not(target_arch = "aarch64"))]
+const LANE_RING_BYTES_MAX: u32 = 2048;
 
 // NET_FRAME_HDR (3 bytes: msg_type + len u16 LE) defined in pic_runtime.rs
 
@@ -366,10 +391,10 @@ const DNS_PENDING_DEFAULT: u8 = 2;
 #[cfg(target_arch = "aarch64")]
 const HEAP_DEFAULT_BYTES: u32 = 16 * 1024 * 1024;
 #[cfg(not(target_arch = "aarch64"))]
-const HEAP_DEFAULT_BYTES: u32 = 1944 + send_pool::POOL_BLOCKS as u32 * send_pool::BLOCK_OVERHEAD;
+const HEAP_DEFAULT_BYTES: u32 = 2208 + send_pool::POOL_BLOCKS as u32 * send_pool::BLOCK_OVERHEAD;
 
-/// Heap bytes one lane takes at the declared defaults: its state and stash,
-/// its entry in the lane table and the owner contexts, its event queue
+/// Heap bytes one lane takes at the declared defaults: its state, its
+/// entry in the lane table and the owner contexts, its event queue
 /// (`lane_events`) and its resolver partition (`dns_cache`, `dns_pending`).
 /// The manifest's `heap_per_param` term for `lanes` charges this per lane, so
 /// a graph pays for the lanes it wires. On aarch64 the heap is elastic and
@@ -382,7 +407,7 @@ const LANE_HEAP_BYTES: usize = core::mem::size_of::<LaneState>()
     + DNS_CACHE_DEFAULT as usize * core::mem::size_of::<DnsCacheEntry>()
     + DNS_PENDING_DEFAULT as usize * core::mem::size_of::<DnsPending>();
 #[cfg(not(target_arch = "aarch64"))]
-const _: () = assert!(LANE_HEAP_BYTES == 3548);
+const _: () = assert!(LANE_HEAP_BYTES == 1948);
 
 /// Heap bytes one decision-seam hold takes: the held frame and its owed-record
 /// reference. The manifest's `heap_per_param` term for `packet_holds` charges
@@ -477,28 +502,24 @@ impl NetLane {
     };
 }
 
-/// One lane's own state: its command stash — a CMD_SEND tail that could
-/// not be drained in one step, and a CLOSE deferred behind it — its event
-/// queue, and its fast-path count. Each lane has its own, so a consumer
-/// whose peer stops reading holds up its own commands and events and nobody
-/// else's.
-/// `LaneState::close_valid` for a deferred abortive close (1: an orderly
-/// one).
-const CLOSE_STASH_ABORT: u8 = 2;
-
+/// One lane's own state: its event queue, its fast-path and flow counts,
+/// and how much of its command channel it has read. Each lane has its own,
+/// so a consumer whose peer stops reading holds up its own events and
+/// nobody else's.
 #[repr(C)]
 struct LaneState {
-    valid: u8,
-    close_valid: u8,
-    conn: u16,
-    off: u16,
-    len: u16,
-    close_conn: u16,
     /// Fast-path halves the lane holds.
     pairs: u16,
     /// Datagram flows the lane holds (`flows.rs`).
     flows: u16,
-    _flows_pad: u16,
+    /// Command bytes read from the lane's channel, lifetime (wrapping):
+    /// what a released id's reservation measures the lane's reading
+    /// against (`TcpConn::lane_mark`).
+    bytes_read: u32,
+    /// Bytes of the `CMD_SEND` at the channel's head its connection has
+    /// already taken: a command larger than the block's room goes in parts,
+    /// and stays on the channel until the last part has.
+    head_done: u32,
     /// Its event queue: `ev_cap` slots of `ev_slots` from `ev_base`, `ev_count`
     /// of them queued from `ev_head`.
     ev_base: u32,
@@ -514,7 +535,6 @@ struct LaneState {
     rx_prev: u16,
     rx_epoch_ms: u32,
     rx_seen: [u64; 4],
-    buf: [u8; PENDING_CMD_BUF_SIZE],
 }
 
 /// One dial (or cache warm) waiting on a query.
@@ -585,7 +605,7 @@ const HO_SRC_ENTRIES: usize = if tcp::MAX_TCP_CONNS >= 4096 {
 } else {
     16
 };
-const _: () = assert!(HO_SRC_ENTRIES >= tcp::SYN_COOKIE_WATERMARK as usize * 2);
+const _: () = assert!(HO_SRC_ENTRIES >= tcp::MAX_TCP_CONNS);
 const _: () = assert!(HO_SRC_ENTRIES.is_power_of_two());
 /// The TCP timer window: every connection's timers advance once per
 /// window, in slices spread across it.
@@ -616,6 +636,19 @@ const ADDR_FLAG_ARMED: u8 = 0x02;
 /// A held address (`net.route` HOLD, `held.rs`): installed and fenced by
 /// this module from the table, its token kept here.
 const ADDR_FLAG_HELD: u8 = 0x04;
+/// The consumer has been told another station claims the address (one
+/// notification per install; the defence itself continues).
+const ADDR_FLAG_CONFLICT_TOLD: u8 = 0x10;
+
+/// How often an armed address another station claims by ARP is defended
+/// with a gratuitous reply (RFC 5227 §2.4's DEFEND_INTERVAL): one per
+/// address per ten seconds, however many claims arrive.
+const ARP_DEFEND_MS: u32 = 10_000;
+
+/// Echo replies answered per second, IPv4 and IPv6 together: an echo is
+/// answered at the request's size, so the allowance bounds what a spoofed
+/// source can draw.
+const ECHO_REPLIES_PER_S: u8 = 32;
 
 /// One configured local address. 16-byte address with IPv4 in the first four
 /// bytes (network order), matching the workload CREATE-header convention so
@@ -659,6 +692,9 @@ pub struct LocalAddr {
     /// when that owner's lanes detach, and when the slot is seen held by
     /// another generation (`release_stale_owner`).
     pub owner_gen: u32,
+    /// When the address was last defended against another station's ARP
+    /// claim (`ARP_DEFEND_MS` between defences; 0: never).
+    pub defended_ms: u32,
 }
 
 /// `LocalAddr::fence_kind`: a fence whose boundary is not settled yet.
@@ -679,6 +715,7 @@ impl LocalAddr {
             segment: 0,
             fence_deadline_ms: 0,
             owner_gen: 0,
+            defended_ms: 0,
         }
     }
 
@@ -984,19 +1021,10 @@ unsafe fn conn_reset(s: &mut IpState, idx: usize) {
             }
         }
     }
-    // A send or close the lane held back for this connection is this
-    // connection's alone: the next connection in the slot — another
-    // workload's, possibly — must not receive it.
-    if let Some(st) = lane_state(s, (*s.tcp_conns.ptr(idx)).lane) {
-        if st.valid != 0 && st.conn as usize == idx {
-            st.valid = 0;
-            st.off = 0;
-            st.len = 0;
-        }
-        if st.close_valid != 0 && st.close_conn as usize == idx {
-            st.close_valid = 0;
-        }
-    }
+    // What the connection had staged and not sent goes with it: the next
+    // connection in the slot — another workload's, possibly — must not
+    // send it.
+    push_forget(s, idx);
     {
         let c = &*s.tcp_conns.ptr(idx);
         if c.is_datagram && (c.egress_port != 0 || c.lane != 0) {
@@ -1043,6 +1071,7 @@ unsafe fn conn_reset(s: &mut IpState, idx: usize) {
     continuity::on_conn_released(s, idx);
     sbuf_release(s, idx);
     *s.tcp_conns.ptr_mut(idx) = tcp::TcpConn::new();
+    dg_index_refresh(s, idx);
     free_push(s, idx);
 }
 
@@ -1076,14 +1105,44 @@ const fn tcp_slot_lo() -> usize {
 /// with `CMD_CLOSE`, and were the slot handed to the next SYN that close
 /// would end the newcomer. So the slot is released (unindexed, its tuple
 /// reusable at once) but held from the allocator until the close arrives or
-/// `CLOSE_WAIT_TICKS` pass.
+/// `CLOSE_WAIT_TICKS` pass — and past them, until the lane has read every
+/// command that was on its channel at the release (`reservation_may_end`),
+/// since a `CMD_SEND` written for the old connection and still unread would
+/// otherwise reach the next connection in the slot.
 unsafe fn release_told_gone(s: &mut IpState, idx: usize) {
     let consumer_closed = (*s.tcp_conns.ptr(idx)).consumer_closed;
+    let lane = (*s.tcp_conns.ptr(idx)).lane;
     conn_reset(s, idx);
     if !consumer_closed {
+        let mark = lane_state(s, lane).map_or(0, |st| st.bytes_read);
         let c = &mut *s.tcp_conns.ptr_mut(idx);
         c.pending_close_notify = NOTIFY_ID_RESERVED;
         c.retransmit_timer = 0;
+        c.lane = lane;
+        c.lane_mark = mark;
+    }
+}
+
+/// Whether a reserved id's grace has run and its lane has read past every
+/// command that could name it: the channel is empty, or the lane has read a
+/// ring's worth since the release. A lane that is gone has nothing unread.
+unsafe fn reservation_may_end(s: &IpState, idx: usize) -> bool {
+    let c = &*s.tcp_conns.ptr(idx);
+    if c.retransmit_timer < CLOSE_WAIT_TICKS {
+        return false;
+    }
+    let Some(st) = lane_state(s, c.lane) else {
+        return true;
+    };
+    if st.bytes_read.wrapping_sub(c.lane_mark) >= LANE_RING_BYTES_MAX {
+        return true;
+    }
+    match lane_at(s, c.lane) {
+        Some(l) if l.active != 0 => {
+            let sys = &*s.syscalls;
+            (sys.channel_poll)(l.cmd, POLL_IN) & POLL_IN as i32 == 0
+        }
+        _ => true,
     }
 }
 
@@ -1093,24 +1152,28 @@ unsafe fn end_id_reservation(s: &mut IpState, idx: usize) {
     free_push(s, idx);
 }
 
-/// Return a released TCP slot to the free stack.
+/// Return a released TCP slot to the free queue, behind every slot
+/// already waiting.
 unsafe fn free_push(s: &mut IpState, idx: usize) {
     if idx < tcp_slot_lo() || idx >= s.tcp_conns.len() {
         return;
     }
-    let top = s.free_top as usize;
-    if top < tcp::MAX_TCP_CONNS {
-        *s.free_slots.as_mut_ptr().add(top) = idx as u16;
-        s.free_top = (top + 1) as u32;
+    let len = s.free_len as usize;
+    if len < tcp::MAX_TCP_CONNS {
+        let at = (s.free_head as usize + len) % tcp::MAX_TCP_CONNS;
+        *s.free_slots.as_mut_ptr().add(at) = idx as u16;
+        s.free_len = (len + 1) as u32;
     }
 }
 
-/// Pop free slots until one is actually free. A stale entry — a slot the
-/// stack names that something else has since taken — is skipped.
+/// Take free slots from the queue's head until one is actually free. A
+/// stale entry — a slot the queue names that something else has since
+/// taken — is skipped.
 unsafe fn free_pop(s: &mut IpState) -> Option<usize> {
-    while s.free_top > 0 {
-        s.free_top -= 1;
-        let idx = *s.free_slots.as_ptr().add(s.free_top as usize) as usize;
+    while s.free_len > 0 {
+        let idx = *s.free_slots.as_ptr().add(s.free_head as usize) as usize;
+        s.free_head = ((s.free_head as usize + 1) % tcp::MAX_TCP_CONNS) as u32;
+        s.free_len -= 1;
         if idx < s.tcp_conns.len() && slot_is_free(&*s.tcp_conns.ptr(idx)) {
             return Some(idx);
         }
@@ -1126,11 +1189,11 @@ unsafe fn grow_conn_table(s: &mut IpState) -> bool {
     if !s.tcp_conns.grow(&*s.syscalls) {
         return false;
     }
-    // Pushed high to low so the chunk hands out its lowest slot first.
-    let mut i = s.tcp_conns.len();
-    while i > old_len {
-        i -= 1;
+    // Queued low to high so the chunk hands out its lowest slot first.
+    let mut i = old_len;
+    while i < s.tcp_conns.len() {
         free_push(s, i);
+        i += 1;
     }
     true
 }
@@ -1140,8 +1203,18 @@ unsafe fn grow_conn_table(s: &mut IpState) -> bool {
 /// get scanned — once per step — to rebuild it. A full table refuses
 /// every arrival at the cost of that one slice, never a walk of the table
 /// per SYN; a walk per SYN at the ceiling is a multi-millisecond step the
-/// guard would end the module for.
+/// guard would end the module for. Backs one more chunk when every backed
+/// slot is taken.
 unsafe fn alloc_free_slot(s: &mut IpState) -> Option<usize> {
+    alloc_slot(s, true)
+}
+
+/// [`alloc_free_slot`] restricted, when `!grow`, to the backed slots beyond
+/// the datagram window. A passive open never grows the table or borrows
+/// the window: a half-open connection is a peer's claim, not a completed
+/// handshake, and a flood of them must hold neither the elastic region
+/// every other pool shares nor the slots datagram binds are made from.
+unsafe fn alloc_slot(s: &mut IpState, grow: bool) -> Option<usize> {
     if let Some(i) = free_pop(s) {
         return Some(i);
     }
@@ -1168,9 +1241,15 @@ unsafe fn alloc_free_slot(s: &mut IpState) -> Option<usize> {
             return Some(i);
         }
     }
-    // Every backed slot beyond the window is taken: back one more chunk
-    // (all of it free) before falling into the window. Control-plane only
-    // — this runs once the stack and its rebuild slice are both empty.
+    // Every backed slot beyond the window is taken. A passive open stops
+    // here: it neither backs a chunk nor borrows the datagram window, and
+    // is answered from a cookie instead.
+    if !grow {
+        return None;
+    }
+    // Back one more chunk (all of it free) before falling into the window.
+    // Control-plane only — this runs once the stack and its rebuild slice
+    // are both empty.
     if grow_conn_table(s) {
         if let Some(i) = free_pop(s) {
             return Some(i);
@@ -1404,6 +1483,15 @@ pub struct IpDrops {
     /// Challenge ACKs the rate limiter suppressed. A rising count is the
     /// signal that a flood is being absorbed rather than reflected.
     pub tcp_challenge_suppressed: u32,
+    /// Segments outside the receive window — old duplicates, keepalives,
+    /// zero-window probes — acknowledged with the current `RCV.NXT`.
+    pub tcp_old_acked: u32,
+    /// Such acknowledgements withheld because the connection's allowance
+    /// for the refill window was spent (`tcp::OLD_SEGMENT_ACK_BUDGET`).
+    pub tcp_old_ack_suppressed: u32,
+    /// TCP segments addressed to the limited or the subnet broadcast,
+    /// discarded unanswered (RFC 1122 §4.2.3.10).
+    pub tcp_broadcast: u32,
     /// Retransmits that straddled RCV.NXT, trimmed to their new bytes.
     pub tcp_overlap_trimmed: u32,
     /// Window-update ACKs sent when a closed receive window reopened.
@@ -1436,6 +1524,27 @@ pub struct IpDrops {
     /// Frame records from the NIC that could not be delivered — an empty or
     /// oversize prefix — and were dropped whole to keep the stream aligned.
     pub frame_record: u32,
+    /// IPv4 packets from a source no packet comes from: one of this node's
+    /// own addresses, loopback, multicast, reserved space, a broadcast, or
+    /// the unspecified address outside a DHCP reply.
+    pub martian: u32,
+    /// ARP frames claiming one of this node's armed addresses from another
+    /// MAC. The address is defended once per `ARP_DEFEND_MS`.
+    pub arp_conflict: u32,
+    /// Unsolicited ARP naming another MAC for a cached address: the mapping
+    /// is probed at the MAC in hand, and kept until the probe goes
+    /// unanswered.
+    pub arp_claim: u32,
+    /// Resolutions not started because every pending slot was taken.
+    pub arp_pending_full: u32,
+    /// Echo requests to a broadcast address, discarded unanswered.
+    pub icmp_broadcast: u32,
+    /// Echo requests left unanswered by the reply allowance
+    /// (`ECHO_REPLIES_PER_S`).
+    pub echo_suppressed: u32,
+    /// Resolver answers naming an address no dial can be made to (loopback,
+    /// multicast, reserved or the zero network); the lookup failed.
+    pub dns_unusable: u32,
 }
 
 impl IpDrops {
@@ -1465,6 +1574,9 @@ impl IpDrops {
             tcp_ack_invalid: 0,
             tcp_challenge_sent: 0,
             tcp_challenge_suppressed: 0,
+            tcp_old_acked: 0,
+            tcp_old_ack_suppressed: 0,
+            tcp_broadcast: 0,
             tcp_overlap_trimmed: 0,
             tcp_window_update: 0,
             tcp_rst_out_of_window: 0,
@@ -1476,6 +1588,13 @@ impl IpDrops {
             udp_local: 0,
             policy_denied: 0,
             frame_record: 0,
+            martian: 0,
+            arp_conflict: 0,
+            arp_claim: 0,
+            arp_pending_full: 0,
+            icmp_broadcast: 0,
+            echo_suppressed: 0,
+            dns_unusable: 0,
         }
     }
 }
@@ -1646,12 +1765,17 @@ struct IpState {
     arp_ptr: *mut arp::ArpEntry,
     arp_len: u16,
     _arp_len_pad: [u8; 2],
-    arp_pending_ip: u32,
-    /// Wall clock at which the outstanding resolution stops being waited
-    /// for. Meaningless unless `arp_pending_state` is `ARP_PENDING_WAITING`.
-    arp_pending_deadline_ms: u32,
-    arp_pending_state: u8,
-    _arp_pad: [u8; 3],
+    /// Resolutions outstanding, one per target with its wall-clock
+    /// deadline: `arp_pend_len` entries in the module heap, as many as
+    /// the table holds neighbours.
+    arp_pend_ptr: *mut arp::ArpPending,
+    arp_pend_len: u16,
+    _arp_pad: [u8; 6],
+    /// Echo replies left in this second's allowance (`ECHO_REPLIES_PER_S`),
+    /// and when it was last refilled.
+    echo_tokens: u8,
+    _echo_pad: [u8; 3],
+    echo_refill_ms: u32,
 
     // DHCP client
     dhcp: dhcp::DhcpClient,
@@ -1677,10 +1801,19 @@ struct IpState {
     ho_src: [index::SourceCount; HO_SRC_ENTRIES],
     /// Half-open connections whose source the table had no room to track.
     ho_src_untracked: u32,
-    /// Free TCP slots, as a stack: a release pushes, an allocation pops.
-    /// Holds only slots at or beyond the datagram window.
+    /// Free TCP slots, as a queue: a release appends at the tail, an
+    /// allocation takes from `free_head`, so a released slot is the LAST to
+    /// be handed out again and a late command for its old connection meets
+    /// a free slot, not a newcomer. `free_len` entries, in a ring the size of
+    /// the table. Holds only slots at or beyond the datagram window.
     free_slots: [u16; tcp::MAX_TCP_CONNS],
-    free_top: u32,
+    free_head: u32,
+    free_len: u32,
+    /// Connections with staged bytes or a pending FIN to try again this
+    /// step (`push_staged`), a ring of `push_len` from `push_head`.
+    push_queue: [u16; PUSH_QUEUE],
+    push_head: u16,
+    push_len: u16,
     /// Where the next rebuild slice starts when the stack is empty.
     alloc_scan_cursor: u32,
     /// The step in which the last rebuild slice ran: one slice per step.
@@ -1772,7 +1905,11 @@ struct IpState {
     /// translated frame, the router, counters.
     v6_local: [[u8; 16]; v6t::V6T_LOCALS],
     v6_local_slot: [u16; v6t::V6T_LOCALS],
-    v6_peers: [v6t::V6Peer; v6t::V6T_PEERS],
+    /// The peer table: `v6_peer_len` entries in the module heap, sized
+    /// like the ARP table (`max_peers` plus the segment's neighbours).
+    v6_peer_ptr: *mut v6t::V6Peer,
+    v6_peer_len: u16,
+    _v6_peer_pad: [u8; 6],
     v6t_out: [u8; v6t::V6T_OUT],
     v6_gateway: [u8; 16],
     v6_gateway_set: bool,
@@ -1836,14 +1973,8 @@ struct IpState {
     _aw_pad: [u8; 3],
     arp_wait_overflow: u32,
 
-    /// Per-lane command stashes (`LaneState`), `lane_cap` of them in the
-    /// module heap, lane `k` at index `k - 1`: a CMD_SEND tail that couldn't
-    /// be drained in one tick (peer window closed mid-frame, or NIC out_chan
-    /// rejected a segment), and a CMD_CLOSE deferred behind it (RFC 793 §3.5
-    /// — CLOSE transmits all queued SENDs first). The lane's channel is not
-    /// read while its stash is occupied, so backpressure propagates back to
-    /// that lane's consumer through its own `channel_write`, and to no one
-    /// else's.
+    /// Per-lane state (`LaneState`), `lane_cap` of them in the module heap,
+    /// lane `k` at index `k - 1`.
     lane_states: *mut LaneState,
 
     /// The event queues' slots, in the module heap: each lane's
@@ -1896,6 +2027,14 @@ struct IpState {
     /// regardless of the host scheduler's `tick_us`.
     /// `tcp_idle_s` in 50 ms timer ticks; 0 disables the idle close.
     tcp_idle_ticks: u16,
+    /// `tcp_fin_wait_s` in 50 ms timer ticks: how long FIN-WAIT-2 waits for
+    /// the peer's FIN.
+    tcp_fin_wait_ticks: u16,
+    /// `tcp_keepalive_s` in 50 ms timer ticks; 0 sends no keepalive probe.
+    tcp_keepalive_ticks: u16,
+    /// `tcp_retries`: unanswered retransmissions or probes before a
+    /// connection is given up.
+    tcp_retries: u8,
 
     // Diagnostic counters
     rx_frame_count: u32,
@@ -1952,9 +2091,9 @@ struct IpState {
     /// address. A flood from a single peer shows here, which
     /// `tcp_half_open_max` alone cannot distinguish from legitimate load.
     tcp_half_open_src_max: u32,
-    /// Passive opens refused for want of a free slot. Read together with
-    /// `tcp_half_open_max` this separates a genuine capacity ceiling from
-    /// half-open exhaustion.
+    /// Cookie handshakes reset at their ACK for want of a slot: every slot
+    /// the profile allows, or the elastic region grants, is backed and
+    /// taken.
     tcp_half_open_refused: u32,
     /// Established connections this module closed for `tcp_idle_s` silence.
     tcp_idle_closed: u32,
@@ -1964,6 +2103,19 @@ struct IpState {
     /// Segments sent again at their own sequence numbers, from this
     /// module's copy or a consumer's `CMD_RETX_RESEND`.
     tcp_resent: u32,
+    /// Connections given up after `tcp_retries` unanswered retransmissions
+    /// or probes (reset, `TIMED_OUT` to the consumer).
+    tcp_retries_exhausted: u32,
+    /// Zero-window probes sent (RFC 9293 §3.8.6.1).
+    tcp_persist_probes: u32,
+    /// Keepalive probes sent (`tcp_keepalive_s`).
+    tcp_keepalive_probes: u32,
+    /// FIN-WAIT-2 connections ended for want of the peer's FIN
+    /// (`tcp_fin_wait_s`).
+    tcp_fin_wait_expired: u32,
+    /// Commands left on a lane's channel because the connection's send
+    /// block could not take them, one per step held.
+    tcp_send_held: u32,
     /// SYN-ACKs answered from cookie mode, spending no connection slot.
     /// `> 0` is the operator's signal that the deployment crossed the
     /// watermark at all — the distinction between "sized correctly" and
@@ -1979,11 +2131,19 @@ struct IpState {
     /// cannot reconstruct a negotiated option from the returning ACK, so
     /// cookie mode refuses to engage and the SYN is dropped.
     tcp_syn_option_refused: u32,
+    /// A cookie has been minted since boot, the last in `cookie_epoch_last`.
+    /// A bare ACK is tried as a cookie only while one minted in the current
+    /// or preceding epoch could be returning: otherwise a blind ACK flood
+    /// at a listening port gets a 2^-30 chance per segment of installing a
+    /// connection from a source it forged.
+    cookie_minted: bool,
+    cookie_epoch_last: u32,
 
-    /// Per-boot secret for the RFC 6528-shaped ISN construction. Drawn once
-    /// from the kernel CSPRNG; a connection's ISS is a keyed mix of this
-    /// secret with the four-tuple plus a monotonic term, so an off-path peer
-    /// cannot derive one connection's sequence space from another's.
+    /// Per-boot secret for the RFC 6528-shaped ISN construction and the SYN
+    /// cookie. Drawn once from the kernel CSPRNG; a connection's ISS is
+    /// SipHash-2-4 of the four-tuple under this key plus a monotonic term,
+    /// so an off-path peer cannot derive one connection's sequence space
+    /// from another's.
     isn_secret: [u8; 16],
     /// Set once `isn_secret` holds CSPRNG output. Until then no TCP
     /// connection is opened in either direction.
@@ -2018,19 +2178,10 @@ struct IpState {
     pend_txq_steps: u32,
     /// MSG_DATA frames emitted to `net_out` (wire -> tls direction).
     out_items: u32,
-    /// CMD_SEND commands fully consumed from `net_in` (tls -> wire).
+    /// CMD_SEND commands consumed from `net_in` (tls -> wire).
     tx_cmd_items: u32,
-    /// Steps that left `service_net_channels` early with a PARTIALLY SENT
-    /// command stashed in `pending_cmd_*`.
-    ///
-    /// This is the response-path serialisation counter. While one
-    /// connection's response is mid-flight the function `return`s, so NO
-    /// other connection's commands are serviced that step — one connection
-    /// at a time regardless of how many have responses ready. If this is a
-    /// large fraction of steps it is the ceiling, and it would be invisible
-    /// to every other counter: no channel backs up (tls sees an empty
-    /// queue, so `pend=0`), no drop fires, and CPU stays low, because the
-    /// module is deliberately declining work rather than failing to do it.
+    /// Steps on which a connection's staged bytes or pending FIN waited on
+    /// the window or the link (`push_staged` made no progress).
     pend_cmd_steps: u32,
 
     // ── Stub resolver ─────────────────────────────────────────────────
@@ -2091,6 +2242,12 @@ struct IpState {
     flow_expired: u32,
     /// Datagrams to an egress port with no live flow, dropped.
     egress_unsolicited: u32,
+    /// The datagram endpoints' ports, slot by slot (`dg_index_refresh`):
+    /// the bound local port of a listening endpoint and its egress port, 0
+    /// where the slot is no listening endpoint. A datagram's demultiplex
+    /// reads these two arrays rather than the connection records.
+    dg_local_port: [u16; MAX_DG_ENDPOINTS],
+    dg_egress_port: [u16; MAX_DG_ENDPOINTS],
 
     // ── Packet policy (`policy.rs`) and services (`service.rs`) ───────
     /// `policy_tables` as given (comma-separated names), until sized.
@@ -2201,6 +2358,34 @@ mod params_def {
             => |s, d, len| { s.tcp_send_pool = p_u32(d, len, 0, send_pool::POOL_DEFAULT); };
         5, tcp_idle_s, u16, 0
             => |s, d, len| { s.tcp_idle_ticks = p_u16(d, len, 0, 0).saturating_mul(TCP_TIMER_HZ); };
+        // Seconds FIN-WAIT-2 waits for the peer's FIN once ours is
+        // acknowledged before the connection is reset and its slot freed. A
+        // peer that acknowledges our close and never closes its half would
+        // otherwise hold the slot for good. Clamped to >= 1.
+        36, tcp_fin_wait_s, u16, tcp::FIN_WAIT_S_DEFAULT
+            => |s, d, len| {
+                s.tcp_fin_wait_ticks = p_u16(d, len, 0, tcp::FIN_WAIT_S_DEFAULT)
+                    .max(1)
+                    .saturating_mul(TCP_TIMER_HZ);
+            };
+        // Retransmissions of a segment or a FIN, zero-window probes or
+        // keepalive probes the peer may leave unanswered before the
+        // connection is given up: reset, and the consumer told TIMED_OUT.
+        // On the doubling RTO schedule the default is about four minutes.
+        // Clamped to >= 1.
+        37, tcp_retries, u8, tcp::RETRIES_DEFAULT
+            => |s, d, len| { s.tcp_retries = p_u8(d, len, 0, tcp::RETRIES_DEFAULT).max(1); };
+        // Seconds of silence on an established connection before a
+        // keepalive probe asks whether the peer is still there; probes
+        // repeat every RTO and count against `tcp_retries`. 0 sends none:
+        // a silent peer is then found by the idle close, if configured, or
+        // never — on an MCU-class target, where the table is small, the
+        // consumer's own lifetime is the bound.
+        38, tcp_keepalive_s, u16, tcp::KEEPALIVE_S_DEFAULT
+            => |s, d, len| {
+                s.tcp_keepalive_ticks =
+                    p_u16(d, len, 0, tcp::KEEPALIVE_S_DEFAULT).saturating_mul(TCP_TIMER_HZ);
+            };
         // Pre-transport decision seam. `pre_transport` hands every validated
         // inbound IPv4 packet, and TCP/UDP packets to a `seam_v6` address,
         // to a director on `packet_out` and holds it
@@ -2372,6 +2557,59 @@ unsafe fn log_error(s: &IpState, msg: &[u8]) {
 // Formatting helpers (fmt_u32_raw, fmt_ip_raw) are in pic_runtime.rs
 
 // ── Heap-held tables ────────────────────────────
+
+/// An established connection holds its neighbour's mapping: an ARP entry
+/// is pinned against a MAC change, an IPv6 peer entry against reuse.
+unsafe fn neighbour_pin(s: &mut IpState, ip: u32) {
+    if v6t::is_peer(ip) {
+        v6t::pin(s, ip);
+    } else {
+        arp::pin(arp_tab(s), ip);
+    }
+}
+
+/// The connection that held the mapping is gone.
+unsafe fn neighbour_unpin(s: &mut IpState, ip: u32) {
+    if v6t::is_peer(ip) {
+        v6t::unpin(s, ip);
+    } else {
+        arp::unpin(arp_tab(s), ip);
+    }
+}
+
+/// IPv6 peer entry `standin` is being reused for another peer: a handshake
+/// still naming it would complete against the wrong neighbour, so one
+/// waiting on this node's SYN-ACK is released quietly (the peer's retry
+/// makes a fresh entry) and a dial of ours is failed `UNREACHABLE`.
+/// Established connections hold the entry and are never here.
+unsafe fn conns_drop_peer(s: &mut IpState, standin: u32) {
+    let mut k = 0;
+    while k < s.tcp_conns.len() {
+        let c = &mut *s.tcp_conns.ptr_mut(k);
+        if c.remote_ip == standin && !slot_is_free(c) {
+            match c.state {
+                tcp::TcpState::SynSent => {
+                    c.state = tcp::TcpState::Closed;
+                    c.pending_close_notify = NOTIFY_ERROR_UNREACH;
+                }
+                _ => conn_reset(s, k),
+            }
+        }
+        k += 1;
+    }
+}
+
+/// The ARP pending set, `arp_pend_len` entries in the module heap.
+///
+/// # Safety
+/// `s.arp_pend_ptr` is null or points at `s.arp_pend_len` entries the
+/// module heap holds for the instance's lifetime.
+unsafe fn arp_pending<'a>(s: &IpState) -> &'a mut [arp::ArpPending] {
+    if s.arp_pend_ptr.is_null() {
+        return &mut [];
+    }
+    core::slice::from_raw_parts_mut(s.arp_pend_ptr, s.arp_pend_len as usize)
+}
 
 /// The ARP table, `arp_len` entries in the module heap.
 ///
@@ -2579,6 +2817,28 @@ unsafe fn size_declared_tables(s: &mut IpState) -> bool {
         return false;
     }
     s.arp_len = arp_n as u16;
+    // A resolution may be outstanding for every neighbour at once.
+    s.arp_pend_ptr = heap_table(s, arp_n, arp::ArpPending::empty());
+    if s.arp_pend_ptr.is_null() {
+        refuse_capacity(s, b"the ARP pending set (max_peers)");
+        return false;
+    }
+    s.arp_pend_len = arp_n as u16;
+    // IPv6 peers, on the targets that carry IPv6.
+    if v6t::V6T {
+        s.v6_peer_ptr = heap_table(s, arp_n, v6t::V6Peer::empty());
+        if s.v6_peer_ptr.is_null() {
+            refuse_capacity(s, b"the IPv6 peer table (max_peers)");
+            return false;
+        }
+        s.v6_peer_len = arp_n as u16;
+        // The router's entry is permanent: made here, so every stand-in's
+        // next hop names it from the first frame.
+        if s.v6_gateway_set {
+            let gw = s.v6_gateway;
+            v6t::peer_for(s, &gw);
+        }
+    }
     // Every consumer is a lane: its state, its event queue and its entry in
     // the lane table, `lanes` of each.
     let owners = s.lane_cap as usize;
@@ -2658,8 +2918,7 @@ unsafe fn size_declared_tables(s: &mut IpState) -> bool {
     }
 }
 
-/// The lane stashes: too large to build on the stack as a value, so each is
-/// cleared in place.
+/// The lane states, cleared in place.
 unsafe fn heap_lane_states(s: &IpState, n: usize) -> *mut LaneState {
     let Some(bytes) = n.checked_mul(core::mem::size_of::<LaneState>()) else {
         return core::ptr::null_mut();
@@ -2674,15 +2933,10 @@ unsafe fn heap_lane_states(s: &IpState, n: usize) -> *mut LaneState {
     let mut i = 0;
     while i < n {
         let e = &mut *p.add(i);
-        e.valid = 0;
-        e.close_valid = 0;
-        e.conn = 0;
-        e.off = 0;
-        e.len = 0;
-        e.close_conn = 0;
         e.pairs = 0;
         e.flows = 0;
-        e._flows_pad = 0;
+        e.bytes_read = 0;
+        e.head_done = 0;
         e.ev_base = 0;
         e.ev_head = 0;
         e.ev_count = 0;
@@ -3949,8 +4203,18 @@ unsafe fn net_send_reply_error(s: &mut IpState, answer: i8, tag: RequesterTag) -
 
 /// An error about the node itself, naming no endpoint: the node's own
 /// consumer hears it, no workload lane does.
-unsafe fn net_send_node_error(s: &mut IpState, answer: i8) -> bool {
-    net_send_error_to(s, 0, 0, answer, REQUESTER_TAG_NONE)
+/// Tell the lanes of the owner holding address slot `slot` — the node's
+/// lanes for one of the node's own addresses — that another station claims
+/// it (`FAILED`, no connection, no tag).
+unsafe fn net_tell_addr_conflict(s: &mut IpState, slot: u16) {
+    let owner = owner_tag_for_slot(s, slot);
+    let mut lane = 1u8;
+    while lane <= s.lane_cap {
+        if lane_at(s, lane).is_some_and(|l| l.active != 0 && l.owner_slot == owner) {
+            net_send_error_to(s, lane, 0, answer::FAILED as i8, REQUESTER_TAG_NONE);
+        }
+        lane += 1;
+    }
 }
 
 unsafe fn net_send_error_to(
@@ -4303,20 +4567,16 @@ const EPHEMERAL_TRIES: usize = 8;
 /// the binding constraint rather than the range.
 const EPHEMERAL_SCAN_MAX: usize = tcp::MAX_TCP_CONNS * 2;
 
-/// Recount half-open (SYN_RECEIVED) connections and update the global and
-/// per-source high-water marks. Counting the table rather than tracking a
-/// delta keeps the gauge honest across every teardown path.
-///
-/// `src` is the source address of the SYN that just landed; its own count is
-/// tracked separately because a global gauge cannot distinguish a flood from
-/// one peer from a genuine burst of distinct clients.
-/// Half-open (SYN_RECEIVED) connections currently in the table. The cookie
-/// watermark reads this rather than the `tcp_half_open` gauge: the gauge is
-/// only refreshed on a passive open, and a stale one would latch cookie mode
-/// on after a flood had drained.
-///
-/// # Safety
-/// `s.tcp_conns` must be initialised.
+/// Half-open occupancy at which a passive open stops spending a slot and
+/// answers from a cookie: half the slots the table has backed. Measured
+/// against what is backed, not the profile's ceiling, so half of the slots
+/// that exist stay for completed connections and datagram binds whatever
+/// the elastic region has granted; a table that grows for completed
+/// handshakes raises it with them.
+fn syn_cookie_watermark(s: &IpState) -> u32 {
+    (s.tcp_conns.len() / 2) as u32
+}
+
 /// The owner the lane being served commands as, as the kernel attests it
 /// (`LANE_TAKE`): the node owner (0) for a module of the node's graph, a
 /// workload's own otherwise. A command never names its owner.
@@ -4583,33 +4843,30 @@ unsafe fn ensure_isn_secret(s: &mut IpState) -> bool {
     true
 }
 
-/// Avalanche mix (finaliser only — this is a keyed diffusion step, not a MAC).
-#[inline]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^= x >> 33;
-    x
-}
-
-/// FNV fold of the per-boot ISN secret — the keyed prefix both the ISS
-/// construction and the SYN cookie start from. Callers must have established
-/// the secret first (`ensure_isn_secret`).
-///
-/// # Safety
-/// `s.isn_secret` must be initialised.
-#[inline]
-unsafe fn isn_secret_fold(s: &IpState) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < 16 {
-        h ^= *s.isn_secret.as_ptr().add(i) as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    h
+/// The keyed per-tuple value the ISS and the SYN cookie are built from:
+/// SipHash-2-4 under the per-boot secret over the four-tuple, the epoch and
+/// a domain byte — `0` for an ISS, `1` for a cookie — so neither one tells
+/// an off-path peer the other. Callers must have established the secret
+/// first (`ensure_isn_secret`).
+unsafe fn tuple_prf(
+    s: &IpState,
+    local_ip: u32,
+    local_port: u16,
+    remote_ip: u32,
+    remote_port: u16,
+    epoch: u32,
+    domain: u8,
+) -> u32 {
+    let l = local_ip.to_be_bytes();
+    let r = remote_ip.to_be_bytes();
+    let lp = local_port.to_be_bytes();
+    let rp = remote_port.to_be_bytes();
+    let e = epoch.to_le_bytes();
+    let m = [
+        l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3], lp[0], lp[1], rp[0], rp[1], e[0], e[1],
+        e[2], e[3], domain,
+    ];
+    siphash24(&s.isn_secret, &m) as u32
 }
 
 /// Coarse epoch a SYN cookie is minted in: ~65.5 s per tick.
@@ -4638,16 +4895,18 @@ unsafe fn compute_syn_cookie(
     remote_port: u16,
     epoch: u32,
 ) -> u32 {
-    let mut h = isn_secret_fold(s);
-    h ^= local_ip as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    h ^= remote_ip as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    h ^= ((local_port as u64) << 16) | (remote_port as u64);
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    h ^= epoch as u64;
-    let f = mix64(h) as u32;
+    let f = tuple_prf(s, local_ip, local_port, remote_ip, remote_port, epoch, 1);
     (f & !tcp::SYN_COOKIE_EPOCH_MASK) | (epoch & tcp::SYN_COOKIE_EPOCH_MASK)
+}
+
+/// Whether a cookie minted here could still be returning: one was minted in
+/// the current or the preceding epoch, the two `validate_syn_cookie`
+/// accepts. Outside that, a bare ACK at a listening port is a segment for
+/// no connection, and validating it would only give a blind flood its
+/// chance.
+#[inline]
+unsafe fn cookie_may_return(s: &IpState) -> bool {
+    s.cookie_minted && cookie_epoch(s).wrapping_sub(s.cookie_epoch_last) <= 1
 }
 
 /// Validate a cookie carried back in an ACK. Accepts the current epoch and
@@ -4699,14 +4958,7 @@ unsafe fn compute_iss(
     // 4 µs tick, the rate RFC 6528 specifies for M.
     let m = (dev_micros(sys) >> 2) as u32;
 
-    let mut h = isn_secret_fold(s);
-    h ^= local_ip as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    h ^= remote_ip as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    h ^= ((local_port as u64) << 16) | (remote_port as u64);
-    let f = mix64(h) as u32;
-
+    let f = tuple_prf(s, local_ip, local_port, remote_ip, remote_port, 0, 0);
     m.wrapping_add(f)
 }
 
@@ -4802,8 +5054,8 @@ fluxor_rt::module_facts! {
         // an IPv4 peer, longer than a stream's MSS of data (`[conn_id]` +
         // 1460 B) and a v6 datagram (`[ep_id][af][addr 16][port]` + 1452 B).
         out 1 NET_OUT_MAX_RECORD = abi::contracts::net::datagram::TRANSPORT_RECORD_MAX,
-        // A command up to the stash (`PENDING_CMD_BUF_SIZE`).
-        in 1 NET_IN_ACCEPTS_RECORD = NET_FRAME_HDR + PENDING_CMD_BUF_SIZE,
+        // A command up to a send block's worth (`NET_IN_PAYLOAD_MAX`).
+        in 1 NET_IN_ACCEPTS_RECORD = NET_FRAME_HDR + NET_IN_PAYLOAD_MAX,
         // An address-control command: an owner's name-service context, the
         // longest (an arm with its authority token is shorter).
         in 2 ADDR_CTL_ACCEPTS_RECORD = NET_FRAME_HDR + netid::owner_resolver::PAYLOAD_MAX,
@@ -4890,9 +5142,12 @@ pub unsafe extern "C" fn module_new(
         s.arp_wait_len = 0;
         s.arp_wait_overflow = 0;
 
-        // The ARP table is sized from `max_peers` with the other declared
-        // tables, once the params are read.
-        s.arp_pending_state = arp::ARP_PENDING_NONE;
+        // The ARP table and its pending set are sized from `max_peers`
+        // with the other declared tables, once the params are read.
+        s.arp_pend_ptr = core::ptr::null_mut();
+        s.arp_pend_len = 0;
+        s.echo_tokens = ECHO_REPLIES_PER_S;
+        s.echo_refill_ms = 0;
         let mut i;
 
         // Initialize DHCP
@@ -4944,18 +5199,20 @@ pub unsafe extern "C" fn module_new(
             i += 1;
         }
         s.ho_src_untracked = 0;
-        s.free_top = 0;
+        s.free_head = 0;
+        s.free_len = 0;
+        s.push_head = 0;
+        s.push_len = 0;
         s.alloc_scan_cursor = 0;
         s.alloc_scan_step = u32::MAX;
         s.alloc_scanned = 0;
         {
-            // Pushed high to low so allocation hands out the lowest slot
+            // Queued low to high so allocation hands out the lowest slot
             // first.
-            let lo = tcp_slot_lo();
-            let mut i = s.tcp_conns.len();
-            while i > lo {
-                i -= 1;
+            let mut i = tcp_slot_lo();
+            while i < s.tcp_conns.len() {
                 free_push(s, i);
+                i += 1;
             }
         }
         s.sweep_cursor = 0;
@@ -4969,6 +5226,8 @@ pub unsafe extern "C" fn module_new(
         s.chal_ack_budget = tcp::CHALLENGE_ACK_GLOBAL_BUDGET;
         s.chal_refill_ticks = 0;
         s.isn_secret = [0u8; 16];
+        s.cookie_minted = false;
+        s.cookie_epoch_last = 0;
         s.isn_secret_valid = false;
         s.entropy_warned = false;
         s.gw_pin_pending = false;
@@ -5012,7 +5271,8 @@ pub unsafe extern "C" fn module_new(
         s.seam_v6_bad = 0;
         s.v6_local = [[0; 16]; v6t::V6T_LOCALS];
         s.v6_local_slot = [0; v6t::V6T_LOCALS];
-        s.v6_peers = [v6t::V6Peer::empty(); v6t::V6T_PEERS];
+        s.v6_peer_ptr = core::ptr::null_mut();
+        s.v6_peer_len = 0;
         s.v6_gateway = [0; 16];
         s.v6_gateway_set = false;
         s.ip6_bad = 0;
@@ -5053,6 +5313,9 @@ pub unsafe extern "C" fn module_new(
         s.pkt_holds = 0;
         s.tcp_send_buf = send_pool::BLOCK_DEFAULT;
         s.tcp_send_pool = send_pool::POOL_DEFAULT;
+        s.tcp_fin_wait_ticks = tcp::FIN_WAIT_S_DEFAULT.saturating_mul(TCP_TIMER_HZ);
+        s.tcp_keepalive_ticks = tcp::KEEPALIVE_S_DEFAULT.saturating_mul(TCP_TIMER_HZ);
+        s.tcp_retries = tcp::RETRIES_DEFAULT;
         if !params.is_null() && params_len > 0 {
             params_def::parse_tlv(s, params, params_len);
         }
@@ -5307,6 +5570,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     service_auth_rsp(s);
     continuity::service(s);
     service_net_channels(s);
+    // What the window or the link held back last step, and the closes
+    // owed behind it.
+    drain_push_queue(s);
 
     // 4. Periodic ARP maintenance
     if s.step_count.is_multiple_of(256) {
@@ -5439,16 +5705,7 @@ unsafe fn emit_report_line(s: &mut IpState) {
             // how many have expired, and how many sends they cost.
             pos = 0;
             emit(b"[ip] arp pend=", &mut pos);
-            emit(
-                if s.arp_pending_state == arp::ARP_PENDING_WAITING {
-                    b"1"
-                } else {
-                    b"0"
-                },
-                &mut pos,
-            );
-            emit(b" ip=", &mut pos);
-            pos += fmt_ip_raw(buf.add(pos), s.arp_pending_ip);
+            num(arp::pending_count(arp_pending(s)), &mut pos);
             emit(b" gwpin=", &mut pos);
             emit(if s.gw_pin_pending { b"1" } else { b"0" }, &mut pos);
             emit(b" tmo=", &mut pos);
@@ -5587,6 +5844,16 @@ unsafe fn emit_report_line(s: &mut IpState) {
             pos += fmt_u32_dec(s.tcp_idle_closed, buf.add(pos));
             emit(b" cwexp=", &mut pos);
             pos += fmt_u32_dec(s.tcp_closewait_expired, buf.add(pos));
+            emit(b" gaveup=", &mut pos);
+            pos += fmt_u32_dec(s.tcp_retries_exhausted, buf.add(pos));
+            emit(b" probe=", &mut pos);
+            pos += fmt_u32_dec(s.tcp_persist_probes, buf.add(pos));
+            emit(b" ka=", &mut pos);
+            pos += fmt_u32_dec(s.tcp_keepalive_probes, buf.add(pos));
+            emit(b" fw2exp=", &mut pos);
+            pos += fmt_u32_dec(s.tcp_fin_wait_expired, buf.add(pos));
+            emit(b" held=", &mut pos);
+            pos += fmt_u32_dec(s.tcp_send_held, buf.add(pos));
             dev_log(sys, 3, buf, pos);
             s.adv_rx_frames = 0;
             s.pend_rx_steps = 0;
@@ -5731,17 +5998,29 @@ unsafe fn process_arp(s: &mut IpState, data: *const u8, len: usize) {
         target_mac,
     } = pkt;
 
-    // Gratuitous-ARP conflict detection: if someone claims ANY of our local
-    // addresses from a different MAC, defend by broadcasting a gratuitous
-    // reply asserting our MAC for the conflicted address, then notify the
-    // consumer via MSG_ERROR. Now checks every configured local address,
-    // not just the primary.
+    let now = dev_millis(&*s.syscalls) as u32;
+
+    // Another station claiming one of our armed addresses: defended with a
+    // gratuitous reply asserting our MAC, once per address per
+    // `ARP_DEFEND_MS` (RFC 5227 §2.4) however fast the claims come, and the
+    // consumer told once per install. Counted, not logged: a claim per
+    // frame must cost no more than a counter.
     if sender_mac != s.mac_addr && is_armed_addr(s, sender_ip) {
-        log_info(s, b"[ip] arp conflict");
-        if s.mac_valid {
-            send_gratuitous_arp(s, sender_ip);
+        s.drops.arp_conflict = s.drops.arp_conflict.wrapping_add(1);
+        if let Some(slot) = local_slot_for_dst(s, sender_ip) {
+            let a = &mut s.local_addrs[slot as usize];
+            if a.defended_ms == 0 || now.wrapping_sub(a.defended_ms) >= ARP_DEFEND_MS {
+                a.defended_ms = now.max(1);
+                let tell = a.flags & ADDR_FLAG_CONFLICT_TOLD == 0;
+                a.flags |= ADDR_FLAG_CONFLICT_TOLD;
+                if s.mac_valid {
+                    send_gratuitous_arp(s, sender_ip);
+                }
+                if tell {
+                    net_tell_addr_conflict(s, slot);
+                }
+            }
         }
-        net_send_node_error(s, answer::FAILED as i8);
         return;
     }
 
@@ -5757,23 +6036,26 @@ unsafe fn process_arp(s: &mut IpState, data: *const u8, len: usize) {
     // Anything else may still be a legitimate frame on the segment, but it
     // does not get to decide what our outstanding question resolved to.
     let eth_dst = eth::dst_mac(s.rx_frame());
+    // A MAC change refused by a pin is metered wherever it is observed:
+    // an operator reading a cache miss needs to know whether the mapping is
+    // simply absent or whether the segment tried to move a pinned one. A
+    // pinned mapping being probed was asked at its own MAC, so a reply from
+    // another is not the answer either.
+    let pin_rejects = arp::pin_would_reject(arp_tab(s), sender_ip, sender_mac);
+    if pin_rejects {
+        s.drops.arp_pin_reject = s.drops.arp_pin_reject.wrapping_add(1);
+    }
     let correlated_reply = opcode == arp::ARP_REPLY
-        && s.arp_pending_state == arp::ARP_PENDING_WAITING
-        && s.arp_pending_ip == sender_ip
+        && !pin_rejects
+        && !arp::probe_rejects(arp_tab(s), sender_ip, sender_mac)
+        && arp::pending_find(arp_pending(s), sender_ip).is_some()
         && is_local_addr(s, target_ip)
         && target_mac == s.mac_addr
         && eth_dst == s.mac_addr;
 
-    // A MAC change refused by a pin is metered wherever it is observed:
-    // an operator reading a cache miss needs to know whether the mapping is
-    // simply absent or whether the segment tried to move a pinned one.
-    if arp::pin_would_reject(arp_tab(s), sender_ip, sender_mac) {
-        s.drops.arp_pin_reject = s.drops.arp_pin_reject.wrapping_add(1);
-    }
-
     if correlated_reply {
-        arp::insert(arp_tab(s), sender_ip, sender_mac, s.step_count as u16);
-        s.arp_pending_state = arp::ARP_PENDING_NONE;
+        arp::insert(arp_tab(s), sender_ip, sender_mac, now);
+        arp::pending_clear(arp_pending(s), sender_ip);
         // A gateway pin is installed only against a mapping this exchange
         // just produced, never against whatever happened to be cached.
         if s.gw_pin_pending && s.gw_pin_ip == sender_ip {
@@ -5784,10 +6066,14 @@ unsafe fn process_arp(s: &mut IpState, data: *const u8, len: usize) {
         // waiting for the next timer tick — the whole stall is the ARP round
         // trip, and the reply has just arrived.
         retry_unsent_handshake(s, sender_ip);
-    } else {
+    } else if !arp::refresh_same_mac(arp_tab(s), sender_ip, sender_mac, now) {
         // Uncorrelated ARP may still refresh an unchanged mapping — that is
-        // the same authority ordinary IPv4 traffic has, and no more.
-        if !arp::refresh_same_mac(arp_tab(s), sender_ip, sender_mac) {
+        // the same authority ordinary IPv4 traffic has, and no more. Naming
+        // another MAC for a cached address, it is a claim: the mapping is
+        // kept and probed at the MAC in hand (`step_arp_maintenance`).
+        if arp::claim(arp_tab(s), sender_ip, sender_mac, now) {
+            s.drops.arp_claim = s.drops.arp_claim.wrapping_add(1);
+        } else {
             s.drops.arp_uncorrelated = s.drops.arp_uncorrelated.wrapping_add(1);
         }
     }
@@ -5890,14 +6176,37 @@ unsafe fn process_ipv4(s: &mut IpState, data: *const u8, len: usize) {
         return;
     }
 
+    let proto_data = data.add(ip_hdr.header_len);
+    let proto_len = ip_hdr.total_len as usize - ip_hdr.header_len;
+    let dhcp_reply = is_dhcp_reply(&ip_hdr, proto_data, proto_len);
+
+    // No packet comes from one of this node's own addresses (its own
+    // traffic to itself never touches the wire), from loopback, multicast,
+    // reserved space or a broadcast address, or — but for the DHCP reply a
+    // server sends a client that has no address yet — from the unspecified
+    // address. A packet claiming one is a spoof: dropped before policy, so
+    // a wire sender cannot be judged as the workload whose address it
+    // claims.
+    let src = ip_hdr.src_ip;
+    if src >= 0xE000_0000
+        || src & 0xFF00_0000 == 0x7F00_0000
+        || (src == 0 && !dhcp_reply)
+        || is_broadcast_dst(src, s.local_ip, s.netmask)
+        || is_armed_addr(s, src)
+    {
+        s.drops.martian = s.drops.martian.wrapping_add(1);
+        return;
+    }
+
     // Refresh — never create — the sender's ARP mapping from ordinary IPv4
     // traffic. A same-MAC refresh keeps a busy peer's entry alive without
     // letting unauthenticated L3 traffic install or move a mapping; new and
     // changed mappings are learnt only from a correlated ARP reply.
-    if ip_hdr.src_ip != 0 && ip_hdr.src_ip != 0xFFFFFFFF {
+    if src != 0 {
         let src_mac = eth::src_mac(s.rx_frame());
+        let now = dev_millis(&*s.syscalls) as u32;
         if (src_mac[0] | src_mac[1] | src_mac[2] | src_mac[3] | src_mac[4] | src_mac[5]) != 0
-            && !arp::refresh_same_mac(arp_tab(s), ip_hdr.src_ip, src_mac)
+            && !arp::refresh_same_mac(arp_tab(s), src, src_mac, now)
         {
             s.drops.arp_from_ipv4 = s.drops.arp_from_ipv4.wrapping_add(1);
         }
@@ -5905,8 +6214,12 @@ unsafe fn process_ipv4(s: &mut IpState, data: *const u8, len: usize) {
 
     // Destination demux: which of our local addresses (if any) is this for?
     // `None` = not a unicast local address; the limited and the primary
-    // subnet's directed broadcast are still accepted.
+    // subnet's directed broadcast are still accepted. Before the stack has
+    // an address only the DHCP reply that gives it one is taken.
     let dst_slot = local_slot_for_dst(s, ip_hdr.dst_ip);
+    if s.local_ip == 0 && dst_slot.is_none() && !dhcp_reply {
+        return;
+    }
     if s.local_ip != 0 && dst_slot.is_none() && ip_hdr.dst_ip != 0xFFFFFFFF {
         // Not for us, unless it is the primary subnet's broadcast.
         if s.netmask != 0 {
@@ -5926,9 +6239,6 @@ unsafe fn process_ipv4(s: &mut IpState, data: *const u8, len: usize) {
         Some(_) => ip_hdr.dst_ip,
         None => s.local_ip,
     };
-
-    let proto_data = data.add(ip_hdr.header_len);
-    let proto_len = ip_hdr.total_len as usize - ip_hdr.header_len;
 
     // The decision seam sits exactly here: after the packet is known to be
     // whole, checksummed at L3 and addressed to us, and before any
@@ -5954,14 +6264,50 @@ unsafe fn stack_own_traffic(
     proto_data: *const u8,
     proto_len: usize,
 ) -> bool {
-    match ip_hdr.protocol {
-        ipv4::PROTO_ICMP => true,
-        ipv4::PROTO_UDP => match udp::parse_udp(proto_data, proto_len) {
+    ip_hdr.protocol == ipv4::PROTO_ICMP || is_dhcp_reply(ip_hdr, proto_data, proto_len)
+}
+
+/// A DHCP server-to-client datagram: what the stack takes from the wire
+/// before it has an address, and the one source of a packet from 0.0.0.0.
+unsafe fn is_dhcp_reply(
+    ip_hdr: &ipv4::Ipv4Header,
+    proto_data: *const u8,
+    proto_len: usize,
+) -> bool {
+    ip_hdr.protocol == ipv4::PROTO_UDP
+        && match udp::parse_udp(proto_data, proto_len) {
             Some(h) => h.src_port == dhcp::DHCP_SERVER_PORT && h.dst_port == dhcp::DHCP_CLIENT_PORT,
             None => false,
-        },
-        _ => false,
+        }
+}
+
+/// Whether an echo may be answered now: `ECHO_REPLIES_PER_S` per second,
+/// IPv4 and IPv6 together.
+unsafe fn echo_allowed(s: &mut IpState) -> bool {
+    let now = dev_millis(&*s.syscalls) as u32;
+    if now.wrapping_sub(s.echo_refill_ms) >= 1000 {
+        s.echo_refill_ms = now;
+        s.echo_tokens = ECHO_REPLIES_PER_S;
     }
+    if s.echo_tokens == 0 {
+        s.drops.echo_suppressed = s.drops.echo_suppressed.wrapping_add(1);
+        return false;
+    }
+    s.echo_tokens -= 1;
+    true
+}
+
+/// Whether `ip` is an address a dial or datagram can be made to on the
+/// wire: unicast, outside loopback, the zero network, multicast and the
+/// reserved space this module's stand-ins come from (`v6t.rs`); with
+/// `broadcast`, the limited broadcast too (a datagram's, never a dial's).
+/// 127.0.0.1 and the node's own addresses are served in-module before this
+/// is asked.
+fn wire_destination(ip: u32, broadcast: bool) -> bool {
+    if ip == 0xFFFF_FFFF {
+        return broadcast;
+    }
+    ip >> 24 != 0 && ip & 0xFF00_0000 != 0x7F00_0000 && ip < 0xE000_0000
 }
 
 /// Hand a validated IPv4 packet to its transport.
@@ -5975,7 +6321,9 @@ unsafe fn dispatch_l4(
 ) {
     match ip_hdr.protocol {
         ipv4::PROTO_ICMP => process_icmp(s, ip_hdr, proto_data, proto_len, reply_src),
-        ipv4::PROTO_TCP => process_tcp_segment(s, ip_hdr, proto_data, proto_len, local_slot),
+        ipv4::PROTO_TCP => {
+            process_tcp_segment(s, ip_hdr, proto_data, proto_len, local_slot, false)
+        }
         ipv4::PROTO_UDP => process_udp_packet(s, ip_hdr, proto_data, proto_len, local_slot),
         _ => {}
     }
@@ -7084,7 +7432,7 @@ unsafe fn send_neighbour_advert(s: &mut IpState, to: &[u8; 16], target: &[u8; 16
 
 /// An echo reply carrying the request's identifier, sequence and data.
 unsafe fn send_echo_reply6(s: &mut IpState, h: &ipv6::Ipv6Header, l4: *const u8, l4_len: usize) {
-    if eth::ETH_HEADER_LEN + ipv6::IPV6_HEADER_LEN + l4_len > MAX_FRAME_SIZE {
+    if eth::ETH_HEADER_LEN + ipv6::IPV6_HEADER_LEN + l4_len > MAX_FRAME_SIZE || !echo_allowed(s) {
         return;
     }
     let out = s
@@ -7290,11 +7638,21 @@ unsafe fn process_icmp(
         return;
     }
 
+    // An echo to a broadcast address is not answered (RFC 1122 §3.2.2.6):
+    // one request would draw a reply from every host on the segment.
+    if is_broadcast_dst(ip_hdr.dst_ip, s.local_ip, s.netmask) {
+        s.drops.icmp_broadcast = s.drops.icmp_broadcast.wrapping_add(1);
+        return;
+    }
+
     // An echo to a workload address follows packet policy, as any packet
     // forwarded to the workload would.
     if local_slot_for_dst(s, ip_hdr.dst_ip).is_some_and(|slot| slot_is_owned(s, slot))
         && !policy_allows(s, ip_hdr.src_ip, ip_hdr.dst_ip, POLICY_PROTO_ICMP, 0)
     {
+        return;
+    }
+    if *data == icmp::ICMP_ECHO_REQUEST && !echo_allowed(s) {
         return;
     }
 
@@ -7451,12 +7809,12 @@ unsafe fn udp_demux(s: &mut IpState, a: &DgAddr, payload: *const u8, payload_len
     }
     let mut i = 0;
     while i < MAX_DG_ENDPOINTS {
+        if s.dg_local_port[i] != dst_port {
+            i += 1;
+            continue;
+        }
         let conn = &*s.tcp_conns.ptr(i);
-        if conn.is_datagram
-            && conn.state == tcp::TcpState::Listen
-            && conn.local_port == dst_port
-            && bind_serves(s, conn.local_slot, conn.owner_tag, dst_slot)
-        {
+        if bind_serves(s, conn.local_slot, conn.owner_tag, dst_slot) {
             let (mut from_ip, mut from_port) = (src_ip, src_port);
             let lane = conn.lane;
             // A reply on one of the endpoint's own flows: shown from the
@@ -7518,16 +7876,30 @@ unsafe fn process_tcp_segment(
     data: *const u8,
     len: usize,
     local_slot: u16,
+    checksum_verified: bool,
 ) {
     let tcp_hdr = match tcp::parse_tcp(data, len) {
         Some(h) => h,
         None => return,
     };
 
-    // Verify the pseudo-header checksum before demultiplex or state lookup.
-    // Every branch below this point can change connection state or emit a
-    // frame, so a corrupt segment must not reach any of them.
-    if !ipv4::verify_transport_checksum(ip_hdr.src_ip, ip_hdr.dst_ip, ipv4::PROTO_TCP, data, len) {
+    // A segment to a broadcast destination is for no connection, and a
+    // SYN-ACK to it would be a reflection to whatever source it forged
+    // (RFC 1122 §4.2.3.10): discarded unanswered. A multicast destination
+    // never reaches here: `process_ipv4` admits only our own addresses and
+    // the broadcasts.
+    if is_broadcast_dst(ip_hdr.dst_ip, s.local_ip, s.netmask) {
+        s.drops.tcp_broadcast = s.drops.tcp_broadcast.wrapping_add(1);
+        return;
+    }
+
+    // Verify the pseudo-header checksum before demultiplex or state lookup,
+    // unless the caller verified it over the pseudo-header the segment
+    // arrived under. Every branch below this point can change connection
+    // state or emit a frame, so a corrupt segment must not reach any of them.
+    if !checksum_verified
+        && !ipv4::verify_transport_checksum(ip_hdr.src_ip, ip_hdr.dst_ip, ipv4::PROTO_TCP, data, len)
+    {
         s.drops.cksum_tcp = s.drops.cksum_tcp.wrapping_add(1);
         return;
     }
@@ -7581,9 +7953,17 @@ unsafe fn process_tcp_segment(
                     // Half-open pressure decides whether this SYN costs a
                     // slot. The gauge is maintained at every enter and
                     // leave (`conn_index_insert`, `conn_leave_half_open`,
-                    // `conn_reset`), so it is current here.
-                    let half_open = s.tcp_half_open;
-                    if half_open >= u32::from(tcp::SYN_COOKIE_WATERMARK) {
+                    // `conn_reset`), so it is current here. A SYN that
+                    // finds no backed slot free is answered from a cookie
+                    // too: the table grows — or, at its ceiling, borrows
+                    // the datagram window, or refuses — for the handshake
+                    // it completes, never for the claim.
+                    let slot = if s.tcp_half_open < syn_cookie_watermark(s) {
+                        alloc_slot(s, false)
+                    } else {
+                        None
+                    };
+                    let Some(idx) = slot else {
                         let listener_port = (*s.tcp_conns.ptr(li)).local_port;
                         let local_src = local_ip_for_slot(s, local_slot);
                         if !tcp::cookie_mode_admissible(&tcp_hdr) {
@@ -7613,19 +7993,10 @@ unsafe fn process_tcp_segment(
                             tcp_hdr.seq_num.wrapping_add(1),
                         );
                         s.tcp_syn_cookie_sent = s.tcp_syn_cookie_sent.wrapping_add(1);
+                        s.cookie_minted = true;
+                        s.cookie_epoch_last = epoch;
                         return;
-                    }
-                    let accept_idx: i32 = match alloc_free_slot(s) {
-                        Some(i) => i as i32,
-                        None => NO_SLOT,
                     };
-                    if accept_idx < 0 {
-                        // No free slot — drop the SYN silently and let
-                        // the client retransmit.
-                        s.tcp_half_open_refused = s.tcp_half_open_refused.wrapping_add(1);
-                        return;
-                    }
-                    let idx = accept_idx as usize;
                     let listener_port = (*s.tcp_conns.ptr(li)).local_port;
                     let iss = compute_iss(
                         s,
@@ -7730,7 +8101,9 @@ unsafe fn process_tcp_segment(
 
     // Window updates are taken here, once, for every admitted segment that
     // carries a usable ACK — never from inside a state branch, so no branch
-    // can install a window from a segment the gate would have refused.
+    // can install a window from a segment the gate would have refused. The
+    // window before it tells a duplicate acknowledgement from an update.
+    let snd_wnd_before = (*s.tcp_conns.ptr(conn_idx)).snd_wnd;
     if ack_usable {
         note_window_update(s, conn_idx, &tcp_hdr);
     }
@@ -7748,6 +8121,7 @@ unsafe fn process_tcp_segment(
     const ACTION_FREE_SLOT: u8 = 8;
     const ACTION_RETRANSMIT_SYNACK: u8 = 9;
     const ACTION_RX_DATA_FIN: u8 = 10;
+    const ACTION_RST_CLOSE: u8 = 11;
 
     let mut action: u8 = ACTION_NONE;
     // How a connection this segment closes ended (`continuity::END_*`).
@@ -7819,134 +8193,176 @@ unsafe fn process_tcp_segment(
                     action = ACTION_COMPLETE_CONNECT;
                 }
             }
-            tcp::TcpState::Established => {
-                {
-                    if ack_usable {
-                        let prev_una = conn.snd_una;
-                        if seq_between(conn.snd_una, tcp_hdr.ack_num, conn.snd_nxt.wrapping_add(1))
-                        {
-                            conn.snd_una = tcp_hdr.ack_num;
-                        }
-                        if conn.snd_una != prev_una {
-                            // New data acknowledged.
-                            acked_new = true;
-                            tcp::on_new_ack(conn);
-                            tcp::rtt_ack(conn, tcp_hdr.ack_num, dev_millis(&*s.syscalls) as u32);
-                            if tcp::partial_ack(conn) {
-                                // Recovery is not over: the next hole is
-                                // resent now rather than at another RTO.
-                                net_send_fast_retransmit = true;
-                                net_send_fast_retransmit_conn = conn_idx as u16;
-                                net_send_fast_retransmit_seq = conn.snd_una;
-                            }
-                        } else if tcp_hdr.ack_num == prev_una && tcp_hdr.payload_len == 0 {
-                            // Duplicate ACK (no new data, no new ACK).
-                            if tcp::on_dup_ack(conn) {
-                                // Fast retransmit trigger (`retransmit`).
-                                net_send_fast_retransmit = true;
-                                net_send_fast_retransmit_conn = conn_idx as u16;
-                                net_send_fast_retransmit_seq = conn.snd_una;
-                            }
-                        }
+            tcp::TcpState::Established | tcp::TcpState::CloseWait | tcp::TcpState::FinWait1 => {
+                // Acknowledgements are taken alike wherever bytes of ours
+                // may be in flight (RFC 9293 §3.10.7.4): after the peer's
+                // FIN our half still sends, and after our own FIN the data
+                // before it is still owed an acknowledgement.
+                let st = conn.state;
+                if ack_usable {
+                    let prev_una = conn.snd_una;
+                    if seq_between(conn.snd_una, tcp_hdr.ack_num, conn.snd_nxt.wrapping_add(1)) {
+                        conn.snd_una = tcp_hdr.ack_num;
                     }
-                    // Bytes of this segment already delivered: a retransmit
-                    // that straddles RCV.NXT (sent before a zero window, say)
-                    // carries them ahead of the new data. RFC 9293
-                    // §3.10.7.4 trims and processes the rest; dropping the
-                    // whole segment instead stalls the stream until the
-                    // peer's RTO resends exactly from RCV.NXT.
-                    let already = conn.rcv_nxt.wrapping_sub(tcp_hdr.seq_num);
-                    let straddles = tcp_hdr.payload_len > 0
-                        && (already as i32) > 0
-                        && already < tcp_hdr.payload_len as u32;
-                    if tcp_hdr.payload_len > 0 && tcp_hdr.seq_num == conn.rcv_nxt {
-                        rx_payload_offset = tcp_hdr.payload_offset;
-                        rx_payload_len = tcp_hdr.payload_len;
-                        action = ACTION_RX_DATA;
-                    } else if straddles {
-                        rx_payload_offset = tcp_hdr.payload_offset + already as usize;
-                        rx_payload_len = tcp_hdr.payload_len - already as usize;
-                        s.drops.tcp_overlap_trimmed = s.drops.tcp_overlap_trimmed.wrapping_add(1);
-                        action = ACTION_RX_DATA;
-                    } else if tcp_hdr.payload_len > 0
-                        && seq_between(
-                            conn.rcv_nxt,
-                            tcp_hdr.seq_num,
-                            conn.rcv_nxt.wrapping_add(conn.rcv_wnd as u32),
-                        )
-                    {
-                        // Out-of-order segment within the receive window —
-                        // buffer for reassembly and send a duplicate ACK.
-                        reorder_pending = true;
-                        reorder_seq = tcp_hdr.seq_num;
-                        reorder_offset = tcp_hdr.payload_offset;
-                        reorder_len = tcp_hdr.payload_len;
-                        action = ACTION_SEND_ACK; // duplicate ACK
-                    }
-                    if (tcp_hdr.flags & tcp::FIN) != 0 {
-                        if action == ACTION_RX_DATA {
-                            // Data + FIN: defer the FIN bookkeeping
-                            // to the handler so it only commits if
-                            // the payload was delivered. Advancing
-                            // up-front would strand the segment if
-                            // delivery is backpressure-rejected —
-                            // CloseWait doesn't re-process data.
-                            action = ACTION_RX_DATA_FIN;
-                        } else if tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32)
-                            == conn.rcv_nxt
-                        {
-                            // The FIN sits exactly at our receive
-                            // position (a pure FIN at rcv_nxt, or a
-                            // retransmitted tail whose payload we have
-                            // already delivered): honour it.
-                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                            conn.state = tcp::TcpState::CloseWait;
-                            action = ACTION_SET_CLOSING;
+                    if conn.snd_una != prev_una {
+                        // New data acknowledged.
+                        acked_new = true;
+                        conn.retries = 0;
+                        tcp::on_new_ack(conn);
+                        tcp::rtt_ack(conn, tcp_hdr.ack_num, dev_millis(&*s.syscalls) as u32);
+                        if tcp::partial_ack(conn) {
+                            // Recovery is not over: the next hole is
+                            // resent now rather than at another RTO.
+                            net_send_fast_retransmit = true;
+                            net_send_fast_retransmit_conn = conn_idx as u16;
+                            net_send_fast_retransmit_seq = conn.snd_una;
                         }
-                        // Any other FIN is ahead of undelivered bytes
-                        // (out-of-order under loss, or a burst racing
-                        // the consumer): IGNORE it — honouring it here
-                        // would close the connection and abandon every
-                        // byte the consumer has not yet received. The
-                        // peer retransmits the gap and the FIN until
-                        // the stream completes.
+                    } else if tcp::is_dup_ack(
+                        conn,
+                        tcp_hdr.flags,
+                        tcp_hdr.ack_num,
+                        tcp_hdr.window,
+                        snd_wnd_before,
+                        tcp_hdr.payload_len,
+                    ) {
+                        if tcp::on_dup_ack(conn) {
+                            // Fast retransmit trigger (`retransmit`).
+                            net_send_fast_retransmit = true;
+                            net_send_fast_retransmit_conn = conn_idx as u16;
+                            net_send_fast_retransmit_seq = conn.snd_una;
+                        }
+                    } else if conn.snd_una == conn.snd_nxt {
+                        // Nothing in flight: a keepalive probe's answer, or
+                        // a window update. The peer is there.
+                        conn.retries = 0;
+                    }
+                    if snd_wnd_before == 0 && conn.snd_wnd != 0 {
+                        // The window the probes were asking after reopened.
+                        conn.retries = 0;
                     }
                 }
-            }
-            tcp::TcpState::FinWait1 => {
-                // A FIN is honoured only at the receive position: `SEG.SEQ +
-                // payload == RCV.NXT`. Accepting one that merely fell in the
-                // window would let a segment sequenced ahead of undelivered
-                // bytes close the connection.
-                let fin_at_rcv_nxt = (tcp_hdr.flags & tcp::FIN) != 0
-                    && tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32) == conn.rcv_nxt;
-                if ack_usable {
-                    if seq_between(conn.snd_una, tcp_hdr.ack_num, conn.snd_nxt.wrapping_add(1))
-                        && tcp_hdr.ack_num != conn.snd_una
-                    {
-                        conn.snd_una = tcp_hdr.ack_num;
-                        acked_new = true;
-                    }
-                    if tcp_hdr.ack_num == conn.snd_nxt {
-                        // Our FIN has been acknowledged.
-                        if fin_at_rcv_nxt {
-                            conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                            conn.state = tcp::TcpState::TimeWait;
-                            conn.timewait_timer = 0;
-                            action = ACTION_SEND_ACK;
-                        } else {
-                            conn.state = tcp::TcpState::FinWait2;
+                match st {
+                    tcp::TcpState::Established => {
+                        // Bytes of this segment already delivered: a
+                        // retransmit that straddles RCV.NXT (sent before a
+                        // zero window, say) carries them ahead of the new
+                        // data. RFC 9293 §3.10.7.4 trims and processes the
+                        // rest; dropping the whole segment instead stalls
+                        // the stream until the peer's RTO resends exactly
+                        // from RCV.NXT.
+                        let already = conn.rcv_nxt.wrapping_sub(tcp_hdr.seq_num);
+                        let straddles = tcp_hdr.payload_len > 0
+                            && (already as i32) > 0
+                            && already < tcp_hdr.payload_len as u32;
+                        if tcp_hdr.payload_len > 0 && tcp_hdr.seq_num == conn.rcv_nxt {
+                            rx_payload_offset = tcp_hdr.payload_offset;
+                            rx_payload_len = tcp_hdr.payload_len;
+                            action = ACTION_RX_DATA;
+                        } else if straddles {
+                            rx_payload_offset = tcp_hdr.payload_offset + already as usize;
+                            rx_payload_len = tcp_hdr.payload_len - already as usize;
+                            s.drops.tcp_overlap_trimmed =
+                                s.drops.tcp_overlap_trimmed.wrapping_add(1);
+                            action = ACTION_RX_DATA;
+                        } else if tcp_hdr.payload_len > 0
+                            && seq_between(
+                                conn.rcv_nxt,
+                                tcp_hdr.seq_num,
+                                conn.rcv_nxt.wrapping_add(conn.rcv_wnd as u32),
+                            )
+                        {
+                            // Out-of-order segment within the receive
+                            // window — buffer for reassembly and send a
+                            // duplicate ACK.
+                            reorder_pending = true;
+                            reorder_seq = tcp_hdr.seq_num;
+                            reorder_offset = tcp_hdr.payload_offset;
+                            reorder_len = tcp_hdr.payload_len;
+                            action = ACTION_SEND_ACK; // duplicate ACK
                         }
-                    } else if fin_at_rcv_nxt {
-                        // Simultaneous close: the peer's FIN arrived while
-                        // ours is still outstanding. Acknowledge it and wait
-                        // in CLOSING for the ACK of our own FIN.
-                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
-                        conn.state = tcp::TcpState::Closing;
-                        conn.retransmit_timer = 0;
-                        action = ACTION_SEND_ACK;
+                        if (tcp_hdr.flags & tcp::FIN) != 0 {
+                            if action == ACTION_RX_DATA {
+                                // Data + FIN: defer the FIN bookkeeping to
+                                // the handler so it only commits if the
+                                // payload was delivered. Advancing up-front
+                                // would strand the segment if delivery is
+                                // backpressure-rejected — CloseWait doesn't
+                                // re-process data.
+                                action = ACTION_RX_DATA_FIN;
+                            } else if tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32)
+                                == conn.rcv_nxt
+                            {
+                                // The FIN sits exactly at our receive
+                                // position (a pure FIN at rcv_nxt, or a
+                                // retransmitted tail whose payload we have
+                                // already delivered): honour it.
+                                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                                conn.state = tcp::TcpState::CloseWait;
+                                conn.closewait_timer = 0;
+                                action = ACTION_SET_CLOSING;
+                            }
+                            // Any other FIN is ahead of undelivered bytes
+                            // (out-of-order under loss, or a burst racing
+                            // the consumer): IGNORE it — honouring it here
+                            // would close the connection and abandon every
+                            // byte the consumer has not yet received. The
+                            // peer retransmits the gap and the FIN until
+                            // the stream completes.
+                        }
                     }
-                    // Partial ACK (data ACK'd but not FIN) — stay in FinWait1
+                    tcp::TcpState::CloseWait => {
+                        // The peer has finished sending: segment text after
+                        // its FIN is ignored (RFC 9293 §3.10.7.4), and its
+                        // acknowledgements were taken above.
+                    }
+                    _ => {
+                        // FIN-WAIT-1. The consumer has closed: nothing can
+                        // take the peer's data any more, so data arriving
+                        // after our FIN resets the connection rather than
+                        // sitting unread until the peer gives up (the FIN
+                        // behind it could never reach RCV.NXT). A FIN is
+                        // honoured only at the receive position: accepting
+                        // one that merely fell in the window would let a
+                        // segment sequenced ahead of undelivered bytes
+                        // close the connection.
+                        let fin_at_rcv_nxt = (tcp_hdr.flags & tcp::FIN) != 0
+                            && tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32)
+                                == conn.rcv_nxt;
+                        if tcp_hdr.payload_len > 0
+                            && !tcp::seq_lt(
+                                tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32),
+                                conn.rcv_nxt.wrapping_add(1),
+                            )
+                        {
+                            conn.state = tcp::TcpState::Closed;
+                            action = ACTION_RST_CLOSE;
+                            ended = continuity::END_RESET_OUT;
+                        } else if ack_usable {
+                            if tcp_hdr.ack_num == conn.snd_nxt {
+                                // Our FIN has been acknowledged.
+                                if fin_at_rcv_nxt {
+                                    conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                                    conn.state = tcp::TcpState::TimeWait;
+                                    conn.timewait_timer = 0;
+                                    action = ACTION_SEND_ACK;
+                                } else {
+                                    conn.state = tcp::TcpState::FinWait2;
+                                    conn.idle_timer = 0;
+                                }
+                            } else if fin_at_rcv_nxt {
+                                // Simultaneous close: the peer's FIN arrived
+                                // while ours is still outstanding.
+                                // Acknowledge it and wait in CLOSING for the
+                                // ACK of our own FIN.
+                                conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                                conn.state = tcp::TcpState::Closing;
+                                conn.retransmit_timer = 0;
+                                action = ACTION_SEND_ACK;
+                            }
+                            // Partial ACK (data ACK'd but not FIN) — stay in
+                            // FinWait1
+                        }
+                    }
                 }
             }
             tcp::TcpState::Closing => {
@@ -7960,7 +8376,19 @@ unsafe fn process_tcp_segment(
                 }
             }
             tcp::TcpState::FinWait2 => {
-                if (tcp_hdr.flags & tcp::FIN) != 0
+                // Our FIN is acknowledged; the peer's is awaited at the
+                // receive position. Data after our close has nowhere to go
+                // and resets the connection, as in FIN-WAIT-1.
+                if tcp_hdr.payload_len > 0
+                    && !tcp::seq_lt(
+                        tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32),
+                        conn.rcv_nxt.wrapping_add(1),
+                    )
+                {
+                    conn.state = tcp::TcpState::Closed;
+                    action = ACTION_RST_CLOSE;
+                    ended = continuity::END_RESET_OUT;
+                } else if (tcp_hdr.flags & tcp::FIN) != 0
                     && tcp_hdr.seq_num.wrapping_add(tcp_hdr.payload_len as u32) == conn.rcv_nxt
                 {
                     conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
@@ -8037,7 +8465,7 @@ unsafe fn process_tcp_segment(
                 (*s.tcp_conns.ptr_mut(conn_idx)).pending_close_notify = NOTIFY_CONNECTED;
             }
             let remote_ip = (*s.tcp_conns.ptr(conn_idx)).remote_ip;
-            arp::pin(arp_tab(s), remote_ip);
+            neighbour_pin(s, remote_ip);
         }
         ACTION_COMPLETE_REFUSED => {
             let tag = (*s.tcp_conns.ptr(conn_idx)).connect_tag;
@@ -8054,7 +8482,11 @@ unsafe fn process_tcp_segment(
                 conn.pending_close_notify = NOTIFY_ERROR_REFUSED;
             }
         }
-        ACTION_SET_CLOSED => {
+        ACTION_SET_CLOSED | ACTION_RST_CLOSE => {
+            if action == ACTION_RST_CLOSE && continuity::rst_gate(s, conn_idx) {
+                // Our RST, at the sequence the peer expects.
+                let _ = send_tcp_control(s, conn_idx, tcp::RST | tcp::ACK, false);
+            }
             let remote_ip = (*s.tcp_conns.ptr(conn_idx)).remote_ip;
             // A mirrored connection's provider hears the end first; until it
             // can, the slot stays latched and the sweep asks again.
@@ -8062,7 +8494,7 @@ unsafe fn process_tcp_segment(
                 && net_send_closed(s, conn_idx as u16, CLOSED_GONE);
             if delivered {
                 if remote_ip != 0 {
-                    arp::unpin(arp_tab(s), remote_ip);
+                    neighbour_unpin(s, remote_ip);
                 }
                 release_told_gone(s, conn_idx);
             } else {
@@ -8103,10 +8535,16 @@ unsafe fn process_tcp_segment(
                 conn.delivered_bytes = conn.delivered_bytes.wrapping_add(rx_payload_len as u32);
                 conn.idle_timer = 0;
             }
-            // Drain any reorder slots that are now contiguous. Peek
-            // first so a mid-loop channel-full leaves the payload in
-            // the slot for the next retry — only consume after a
-            // successful `net_send_data`.
+            // Drain any reorder slots that are now contiguous, after
+            // trimming what this segment overlapped. Peek first so a
+            // mid-loop channel-full leaves the payload in the slot for
+            // the next retry — only consume after a successful
+            // `net_send_data`.
+            {
+                let conn = &mut *s.tcp_conns.ptr_mut(conn_idx);
+                let rcv_nxt = conn.rcv_nxt;
+                tcp::reorder_purge(conn, rcv_nxt);
+            }
             loop {
                 let conn = &*s.tcp_conns.ptr(conn_idx);
                 let rcv_nxt = conn.rcv_nxt;
@@ -8158,7 +8596,7 @@ unsafe fn process_tcp_segment(
                 return;
             }
             let remote_ip = (*s.tcp_conns.ptr(conn_idx)).remote_ip;
-            arp::pin(arp_tab(s), remote_ip);
+            neighbour_pin(s, remote_ip);
             // Piggybacked data (e.g. HTTP GET on the third handshake
             // ACK). Same gate as the regular RX_DATA path: don't ACK
             // payload the consumer didn't receive.
@@ -8204,6 +8642,15 @@ unsafe fn process_tcp_segment(
     // to the consumer that retains the bytes.
     report_ack(s, conn_idx, false);
 
+    // An acknowledgement may have opened the window for what is staged, or
+    // for the close owed behind it.
+    if ack_usable
+        && conn_idx < s.tcp_conns.len()
+        && (sbuf_staged(s, conn_idx) != 0 || (*s.tcp_conns.ptr(conn_idx)).fin_pending)
+    {
+        push_enqueue(s, conn_idx);
+    }
+
     // Fast retransmit — send again from `snd_una`.
     if net_send_fast_retransmit {
         retransmit(
@@ -8232,6 +8679,25 @@ unsafe fn send_challenge_ack(s: &mut IpState, conn_idx: usize) -> bool {
     s.chal_ack_budget = s.chal_ack_budget.saturating_sub(1);
     (*s.tcp_conns.ptr_mut(conn_idx)).chal_budget = peer_budget.saturating_sub(1);
     s.drops.tcp_challenge_sent = s.drops.tcp_challenge_sent.wrapping_add(1);
+    send_tcp_control(s, conn_idx, tcp::ACK, false)
+}
+
+/// Acknowledge a segment outside the receive window — an old duplicate, a
+/// keepalive, a zero-window probe — so the peer learns `RCV.NXT`
+/// (RFC 9293 §3.10.7.4), under the connection's own allowance
+/// (`tcp::OLD_SEGMENT_ACK_BUDGET` per refill window). Such a segment is as
+/// cheap to forge as one that draws a challenge, but its ACK goes to the
+/// connection's peer, not to the forger, so it spends none of the global
+/// challenge budget: one connection's flood cannot silence another's
+/// keepalives. A withheld acknowledgement is counted rather than logged.
+unsafe fn send_old_segment_ack(s: &mut IpState, conn_idx: usize) -> bool {
+    let budget = (*s.tcp_conns.ptr(conn_idx)).ack_budget;
+    if budget == 0 {
+        s.drops.tcp_old_ack_suppressed = s.drops.tcp_old_ack_suppressed.wrapping_add(1);
+        return false;
+    }
+    (*s.tcp_conns.ptr_mut(conn_idx)).ack_budget = budget - 1;
+    s.drops.tcp_old_acked = s.drops.tcp_old_acked.wrapping_add(1);
     send_tcp_control(s, conn_idx, tcp::ACK, false)
 }
 
@@ -8324,7 +8790,7 @@ unsafe fn admit_tcp_segment(s: &mut IpState, conn_idx: usize, hdr: &tcp::TcpHead
     }
     if !acceptable {
         s.drops.tcp_unacceptable = s.drops.tcp_unacceptable.wrapping_add(1);
-        send_challenge_ack(s, conn_idx);
+        send_old_segment_ack(s, conn_idx);
         return Admission::Refused;
     }
 
@@ -8528,6 +8994,7 @@ unsafe fn try_cookie_accept(
     if (tcp_hdr.flags & tcp::ACK) == 0
         || (tcp_hdr.flags & (tcp::SYN | tcp::RST | tcp::FIN)) != 0
         || !s.isn_secret_valid
+        || !cookie_may_return(s)
         || !can_reach(s, ip_hdr.src_ip)
         || !tcp::cookie_mode_admissible(tcp_hdr)
     {
@@ -8572,8 +9039,12 @@ unsafe fn try_cookie_accept(
         None => NO_SLOT,
     };
     if accept_idx < 0 {
+        // The table is backed to all the region grants and every slot is
+        // taken: the handshake the cookie answered cannot complete. The
+        // peer believes it is connected, so it is told now with the RST a
+        // segment for no connection draws, not left to find out.
         s.tcp_half_open_refused = s.tcp_half_open_refused.wrapping_add(1);
-        return CookieAccept::Absorbed;
+        return CookieAccept::NotACookie;
     }
 
     // Every field is a constant or a field of this ACK — see the cookie
@@ -8782,7 +9253,8 @@ unsafe fn send_tcp_control(s: &mut IpState, conn_idx: usize, flags: u8, retransm
 
 /// Send a TCP data segment. Returns `true` iff the frame was queued;
 /// on `false` `snd_nxt` is unchanged and the bytes remain the caller's
-/// responsibility (the upstream stash in `pending_cmd_*`).
+/// responsibility (staged in the connection's block, or still in the
+/// command).
 #[inline(never)]
 unsafe fn send_tcp_data(
     s: &mut IpState,
@@ -8811,9 +9283,9 @@ unsafe fn send_tcp_payload(
     payload_len: usize,
 ) -> bool {
     // The frame builder's own precondition: `payload` is copied into the
-    // fixed `tx_frame`, and the caller's stash buffer is larger than that
-    // frame on aarch64. Refuse before the copy rather than trusting the
-    // segmenter's `MSS` cap to stay below the frame ceiling.
+    // fixed `tx_frame`, and a command or a block is larger than that frame.
+    // Refuse before the copy rather than trusting the segmenter's `MSS` cap
+    // to stay below the frame ceiling.
     if payload_len > MAX_TCP_TX_PAYLOAD {
         return false;
     }
@@ -8921,7 +9393,7 @@ fn is_broadcast_dst(dst: u32, local_ip: u32, netmask: u32) -> bool {
 /// translated: it always leaves from the workload's own IPv6 address.
 unsafe fn dg_route(s: &mut IpState, ep: usize, dst_ip: u32, dst_port: u16) -> Result<UdpTo, i8> {
     let v6 = v6t::is_peer(dst_ip);
-    let via = v6t::peer_index(dst_ip).map_or(0, |i| s.v6_peers[i].via_slot);
+    let via = v6t::peer_index(s, dst_ip).map_or(0, |i| v6t::peer_tab(s)[i].via_slot);
     let slot = endpoint_source(s, ep, v6, via)?;
     let (port, lane) = {
         let c = &*s.tcp_conns.ptr(ep);
@@ -9028,6 +9500,7 @@ unsafe fn egress_port_of(s: &mut IpState, ep: usize) -> Result<u16, i8> {
     };
     port_ref_inc(s, p);
     (*s.tcp_conns.ptr_mut(ep)).egress_port = p;
+    dg_index_refresh(s, ep);
     Ok(p)
 }
 
@@ -9037,14 +9510,27 @@ unsafe fn egress_endpoint(s: &IpState, port: u16) -> Option<usize> {
         return None;
     }
     let mut i = 0;
-    while i < MAX_DG_ENDPOINTS && i < s.tcp_conns.len() {
-        let c = &*s.tcp_conns.ptr(i);
-        if c.is_datagram && c.state == tcp::TcpState::Listen && c.egress_port == port {
+    while i < MAX_DG_ENDPOINTS {
+        if s.dg_egress_port[i] == port {
             return Some(i);
         }
         i += 1;
     }
     None
+}
+
+/// Bring slot `idx`'s entries in the datagram endpoint index
+/// (`dg_local_port`, `dg_egress_port`) up to date with its record. Called
+/// wherever a slot below `MAX_DG_ENDPOINTS` is bound, given an egress port
+/// or released.
+unsafe fn dg_index_refresh(s: &mut IpState, idx: usize) {
+    if idx >= MAX_DG_ENDPOINTS || idx >= s.tcp_conns.len() {
+        return;
+    }
+    let c = &*s.tcp_conns.ptr(idx);
+    let listening = c.is_datagram && c.state == tcp::TcpState::Listen;
+    s.dg_local_port[idx] = if listening { c.local_port } else { 0 };
+    s.dg_egress_port[idx] = if listening { c.egress_port } else { 0 };
 }
 
 /// Where a datagram goes, and where it leaves from: the source's local slot
@@ -9197,12 +9683,12 @@ unsafe fn arm_gateway_pin(s: &mut IpState, gw: u32) {
     s.gw_pin_pending = true;
     s.gw_pin_ip = gw;
     s.gw_pin_armed_step = s.step_count;
-    // Issues the request when no other resolution is outstanding; the
-    // periodic maintenance pass retries otherwise.
+    // Issues the request unless one is already outstanding for the gateway;
+    // the periodic maintenance pass retries otherwise.
     let _ = resolve_mac(s, gw, 0);
 }
 
-/// How long an address resolution is waited for before the pending slot is
+/// How long an address resolution is waited for before its pending slot is
 /// released. Wall clock, like every other network timer here, so the wait
 /// does not stretch or shrink with the scheduler's tick; maintenance runs
 /// periodically, so the deadline is a floor and the slot is reclaimed on the
@@ -9211,42 +9697,80 @@ unsafe fn arm_gateway_pin(s: &mut IpState, gw: u32) {
 /// rather than a boot.
 const ARP_PENDING_TIMEOUT_MS: u32 = 1000;
 
-/// Periodic ARP upkeep: expire an unanswered resolution, age the table,
-/// account permanent-pin revalidations, and drive an outstanding gateway pin
+/// Start a resolution of `ip`: its pending slot taken (or its deadline
+/// renewed) and a request sent — broadcast, or unicast to `to` when a
+/// cached mapping is being probed. `false` with no slot free.
+unsafe fn arp_ask(s: &mut IpState, ip: u32, to: Option<[u8; 6]>) -> bool {
+    let now = dev_millis(&*s.syscalls) as u32;
+    if !arp::pending_add(arp_pending(s), ip, now.wrapping_add(ARP_PENDING_TIMEOUT_MS)) {
+        s.drops.arp_pending_full = s.drops.arp_pending_full.wrapping_add(1);
+        return false;
+    }
+    let frame_len = arp::build_arp_to(
+        s.tx_frame.as_mut_ptr(),
+        arp::ARP_REQUEST,
+        &s.mac_addr,
+        s.local_ip,
+        &to.unwrap_or([0; 6]),
+        ip,
+        &to.unwrap_or(eth::BROADCAST_MAC),
+    );
+    send_frame(s, s.tx_frame.as_ptr(), frame_len);
+    true
+}
+
+/// Periodic ARP upkeep: expire unanswered resolutions, age the table, probe
+/// claimed and revalidating mappings, and drive an outstanding gateway pin
 /// to completion.
 unsafe fn step_arp_maintenance(s: &mut IpState) {
-    // There is one pending slot and `resolve_mac` issues no new request
-    // while it is held, so the slot has to be reclaimable without a reply:
-    // a request lost in transit would otherwise refuse every later
-    // resolution for the life of the module.
-    if s.arp_pending_state == arp::ARP_PENDING_WAITING {
-        let now = dev_millis(&*s.syscalls) as u32;
-        if now.wrapping_sub(s.arp_pending_deadline_ms) < 0x8000_0000 {
-            s.arp_pending_state = arp::ARP_PENDING_NONE;
-            s.drops.arp_timeout = s.drops.arp_timeout.wrapping_add(1);
-        }
+    let now = dev_millis(&*s.syscalls) as u32;
+
+    // A resolution nobody answered frees its slot: a request lost in
+    // transit must not refuse the next one for the life of the module.
+    let expired = arp::pending_expire(arp_pending(s), now);
+    if expired > 0 {
+        s.drops.arp_timeout = s.drops.arp_timeout.wrapping_add(expired);
     }
 
-    let revalidations = arp::age_entries(arp_tab(s));
+    let revalidations = arp::age_entries(arp_tab(s), now);
     if revalidations > 0 {
         s.drops.arp_pin_revalidate = s.drops.arp_pin_revalidate.wrapping_add(revalidations);
     }
 
-    // A permanent pin that has gone unconfirmed must be re-earned by a live
-    // exchange rather than trusted indefinitely.
-    if let Some(ip) = arp::revalidation_due(arp_tab(s)) {
-        if ip == s.gateway && s.gateway != 0 && !s.gw_pin_pending {
-            arm_gateway_pin(s, s.gateway);
-            return;
+    // A mapping another station claimed, or a permanent pin past its
+    // revalidation term, is asked at the MAC in hand and kept in use until
+    // that MAC has failed to answer `ARP_PROBE_TRIES` times; only then is
+    // it dropped and resolved afresh — for the gateway, under a new pin.
+    if !s.mac_valid || s.local_ip == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < s.arp_len as usize {
+        let e = arp_tab(s)[i];
+        if !e.valid || !e.probe || now.wrapping_sub(e.probe_ms) < ARP_PENDING_TIMEOUT_MS {
+            i += 1;
+            continue;
         }
+        if e.probe_tries >= arp::ARP_PROBE_TRIES {
+            arp::pending_clear(arp_pending(s), e.ip);
+            if e.pin_count == 255 && e.ip == s.gateway {
+                arm_gateway_pin(s, e.ip);
+            } else {
+                arp::invalidate(arp_tab(s), e.ip);
+            }
+        } else if arp_ask(s, e.ip, Some(e.mac)) {
+            let e = &mut arp_tab(s)[i];
+            e.probe_tries += 1;
+            e.probe_ms = now;
+        }
+        i += 1;
     }
 
-    // Retry an armed pin whose request could not go out because another
-    // resolution held the single pending slot.
+    // Retry an armed pin whose request could not go out.
     if s.gw_pin_pending
         && s.gw_pin_ip != 0
-        && s.arp_pending_state == arp::ARP_PENDING_NONE
         && arp::lookup(arp_tab(s), s.gw_pin_ip).is_none()
+        && !arp::pending_live(arp_pending(s), s.gw_pin_ip, now)
     {
         let gw = s.gw_pin_ip;
         let _ = resolve_mac(s, gw, 0);
@@ -9263,8 +9787,11 @@ unsafe fn step_arp_maintenance(s: &mut IpState) {
 /// destination inside a peer node's prefix goes to that node directly, the
 /// longest matching prefix first.
 fn next_hop(s: &IpState, dst: u32) -> Option<u32> {
-    if dst == 0xFFFF_FFFF || v6t::is_peer(dst) {
+    if dst == 0xFFFF_FFFF {
         return Some(dst);
+    }
+    if v6t::is_peer(dst) {
+        return Some(v6t::next_hop(s, dst));
     }
     if s.netmask == 0 || (dst & s.netmask) == (s.local_ip & s.netmask) {
         return Some(dst);
@@ -9352,22 +9879,18 @@ unsafe fn resolve_next_hop(s: &mut IpState, target_ip: u32, src: u32) -> Option<
         return Some(mac);
     }
 
-    // Send ARP request if not already pending
-    if s.arp_pending_state == arp::ARP_PENDING_NONE && s.mac_valid && s.local_ip != 0 {
-        s.arp_pending_ip = target_ip;
-        s.arp_pending_state = arp::ARP_PENDING_WAITING;
-        s.arp_pending_deadline_ms =
-            (dev_millis(&*s.syscalls) as u32).wrapping_add(ARP_PENDING_TIMEOUT_MS);
-
-        let frame_len = arp::build_arp(
-            s.tx_frame.as_mut_ptr(),
-            arp::ARP_REQUEST,
-            &s.mac_addr,
-            s.local_ip,
-            &eth::BROADCAST_MAC,
-            target_ip,
-        );
-        send_frame(s, s.tx_frame.as_ptr(), frame_len);
+    // Ask, unless a resolution of this target is already outstanding: one
+    // request per target per deadline, each target in its own slot, so no
+    // unanswerable target holds up another's.
+    if s.mac_valid && s.local_ip != 0 {
+        let now = dev_millis(&*s.syscalls) as u32;
+        if !arp::pending_live(arp_pending(s), target_ip, now) {
+            if arp::pending_find(arp_pending(s), target_ip).is_some() {
+                // The last request's deadline passed unanswered.
+                s.drops.arp_timeout = s.drops.arp_timeout.wrapping_add(1);
+            }
+            arp_ask(s, target_ip, None);
+        }
     }
 
     None
@@ -9527,12 +10050,19 @@ unsafe fn step_dhcp(s: &mut IpState) {
                     s.dhcp.xid = 0;
                     s.dhcp.renew_sent = false;
                 } else if elapsed >= lease / 2 && now >= s.dhcp.renew_at_ms {
-                    s.dhcp.renew_sent = true;
-                    send_dhcp_request(s);
+                    // RENEWING asks the lease's server alone, unicast;
+                    // from T2, REBINDING asks any server, broadcast. A
+                    // renewal that cannot go yet — the server's neighbour
+                    // being resolved — is tried again shortly.
                     let t2 = lease / 8 * 7;
-                    let until = if elapsed < t2 { t2 } else { lease };
-                    let wait = ((until - elapsed) / 2).max(dhcp::RENEW_MIN_MS);
-                    s.dhcp.renew_at_ms = now + wait;
+                    if !send_dhcp_renew(s, elapsed < t2) {
+                        s.dhcp.renew_at_ms = now + u64::from(dhcp::RENEW_RETRY_MS);
+                    } else {
+                        s.dhcp.renew_sent = true;
+                        let until = if elapsed < t2 { t2 } else { lease };
+                        let wait = ((until - elapsed) / 2).max(dhcp::RENEW_MIN_MS);
+                        s.dhcp.renew_at_ms = now + wait;
+                    }
                 }
             }
         }
@@ -9548,6 +10078,7 @@ unsafe fn send_dhcp_discover(s: &mut IpState) {
         s.dhcp.xid,
         0,
         0,
+        None,
     );
     send_frame(s, s.tx_frame.as_ptr(), frame_len);
 }
@@ -9560,8 +10091,37 @@ unsafe fn send_dhcp_request(s: &mut IpState) {
         s.dhcp.xid,
         s.dhcp.offered_ip,
         s.dhcp.server_ip,
+        None,
     );
     send_frame(s, s.tx_frame.as_ptr(), frame_len);
+}
+
+/// A REQUEST in the BOUND form (RFC 2131 §4.3.2: `ciaddr` set, no requested
+/// address or server identifier): unicast to the lease's server while
+/// `renewing`, else broadcast. `false` when the server's neighbour is not
+/// resolved yet (a resolution is started) or a lease has no server to ask.
+unsafe fn send_dhcp_renew(s: &mut IpState, renewing: bool) -> bool {
+    let ciaddr = s.local_ip;
+    let (dst_ip, dst_mac) = if renewing && s.dhcp.server_ip != 0 {
+        let server = s.dhcp.server_ip;
+        let Some(mac) = resolve_mac(s, server, ciaddr) else {
+            return false;
+        };
+        (server, mac)
+    } else {
+        (0xFFFF_FFFF, eth::BROADCAST_MAC)
+    };
+    let frame_len = dhcp::build_dhcp_message(
+        s.tx_frame.as_mut_ptr(),
+        dhcp::DHCP_REQUEST,
+        &s.mac_addr,
+        s.dhcp.xid,
+        0,
+        0,
+        Some((ciaddr, dst_ip, dst_mac)),
+    );
+    send_frame(s, s.tx_frame.as_ptr(), frame_len);
+    true
 }
 
 /// Process a DHCP reply (called from UDP handler).
@@ -10175,7 +10735,7 @@ unsafe fn process_cmd_close(s: &mut IpState, conn_id: usize, abort: bool) -> boo
             let _ = send_tcp_control(s, conn_id, tcp::RST | tcp::ACK, false);
             let remote_ip = (*s.tcp_conns.ptr(conn_id)).remote_ip;
             if remote_ip != 0 {
-                arp::unpin(arp_tab(s), remote_ip);
+                neighbour_unpin(s, remote_ip);
             }
             conn_reset(s, conn_id);
             net_send_closed(s, conn_id as u16, CLOSED_GONE);
@@ -10230,7 +10790,7 @@ unsafe fn process_cmd_close(s: &mut IpState, conn_id: usize, abort: bool) -> boo
             }
             let remote_ip = (*s.tcp_conns.ptr(conn_id)).remote_ip;
             if remote_ip != 0 {
-                arp::unpin(arp_tab(s), remote_ip);
+                neighbour_unpin(s, remote_ip);
             }
             conn_reset(s, conn_id);
             net_send_closed(s, conn_id as u16, CLOSED_GONE);
@@ -10239,118 +10799,34 @@ unsafe fn process_cmd_close(s: &mut IpState, conn_id: usize, abort: bool) -> boo
     }
 }
 
-/// Drain a buffered CMD_SEND payload starting at byte `start_off`
-/// (where byte 0 is `conn_id` and bytes 1.. are the data). Emits up
-/// to `MSS` bytes per TCP segment, capped by the peer's effective
-/// send window. Returns the new data offset.
-///
-/// Three terminal cases:
-///   * `data_off == payload_len`: fully drained. Caller clears stash.
-///   * `data_off < payload_len` AND state still allows send: peer
-///     window or NIC backpressure stalled the drain. Caller stashes
-///     (or leaves stash) for retry.
-///   * `data_off < payload_len` AND state no longer allows send:
-///     conn went Closed/RST/FinWait* mid-drain. Returns `payload_len`
-///     so the caller clears the stash — the remaining bytes are
-///     unrecoverable (peer is gone or our FIN already shipped).
-unsafe fn try_send_cmd_payload(
-    s: &mut IpState,
-    conn_id: usize,
-    payload: *const u8,
-    payload_len: usize,
-    start_off: usize,
-) -> usize {
-    let mut data_off = start_off;
-    // Loopback pair: no segmentation, no windows — each chunk becomes
-    // one MSG_DATA tagged with the PEER's conn id, sized to the
-    // net_out scratch frame. A rejected write returns the offset so
-    // the caller's pending-cmd stash resumes next tick, exactly like
-    // a closed TCP window.
-    if s.loopback_peer[conn_id] >= 0 {
-        let peer = s.loopback_peer[conn_id] as u16;
-        let max_chunk = abi::contracts::net::net_proto::data_capacity(NET_OUT_MAX_RECORD);
-        while data_off < payload_len {
-            if s.loopback_peer[conn_id] < 0 {
-                return payload_len; // peer closed mid-send — drop the tail
-            }
-            let chunk = (payload_len - data_off).min(max_chunk);
-            if !net_send_data(s, peer, payload.add(data_off), chunk) {
-                return data_off;
-            }
-            data_off += chunk;
-        }
-        return payload_len;
-    }
-    while data_off < payload_len {
-        let conn_state = (*s.tcp_conns.ptr(conn_id)).state;
-        if !state_allows_send(conn_state) {
-            return payload_len;
-        }
-        let conn = &*s.tcp_conns.ptr(conn_id);
-        let eff_wnd = tcp::effective_snd_wnd(conn) as usize;
-        let in_flight = conn.snd_nxt.wrapping_sub(conn.snd_una) as usize;
-        let avail_wnd = eff_wnd.saturating_sub(in_flight);
-        if avail_wnd == 0 {
-            // Peer's window closed — stash and wait for an ACK to open it.
-            return data_off;
-        }
-        let seq = conn.snd_nxt;
-        // A connection whose consumer keeps no copy is held to what its
-        // send buffer has room for: in flight is the least of the buffer,
-        // the congestion window and the peer's window. No buffer to be had
-        // waits like a closed window.
-        let retained = sbuf_retains(s, conn_id);
-        let room = if retained {
-            sbuf_room(s, conn_id)
-        } else {
-            usize::MAX
-        };
-        let chunk = (payload_len - data_off)
-            .min(v6t::conn_mss(s, conn_id))
-            .min(avail_wnd)
-            .min(room);
-        if chunk == 0 {
-            sbuf_trim(s, conn_id);
-            return data_off;
-        }
-        // A strict mirror sees the allocation, and the bytes this module
-        // keeps, before the wire does.
-        let kept: &[u8] = if retained {
-            core::slice::from_raw_parts(payload.add(data_off), chunk)
-        } else {
-            &[]
-        };
-        if !continuity::send_gate(s, conn_id, seq, chunk as u16, kept) {
-            sbuf_trim(s, conn_id);
-            return data_off;
-        }
-        let ok = send_tcp_data(s, conn_id, payload.add(data_off), chunk);
-        if !ok {
-            // NIC out_chan full or ARP miss. snd_nxt was NOT advanced —
-            // stash the unsent tail and retry next tick.
-            sbuf_trim(s, conn_id);
-            return data_off;
-        }
-        if retained {
-            sbuf_append(s, conn_id, payload.add(data_off), chunk);
-        }
-        continuity::on_sent(s, conn_id, seq, chunk as u16, false, kept);
-        let now_ms = dev_millis(&*s.syscalls) as u32;
-        let conn2 = &mut *s.tcp_conns.ptr_mut(conn_id);
-        tcp::rtt_arm(conn2, seq, now_ms);
-        data_off += chunk;
-    }
-    data_off
-}
-
-// ── Send buffers ────────────────────────────────
+// ── Sending ────────────────────────────────────
 //
-// What a connection has sent and the peer has not acknowledged, kept by
-// this module for every connection whose consumer keeps no copy (one not
-// granted `RETX`), so a lost segment is sent again from here. The buffer
-// holds exactly `[SND.UNA, SND.NXT)` of data: bytes enter it as they first
-// go out and leave as they are acknowledged, and the block goes back to the
-// pool (`send_pool.rs`) when it empties.
+// A connection's send buffer is one pool block (`send_pool.rs`) holding
+// `[sbuf_seq, sbuf_seq + sbuf_len)`: for a connection whose consumer keeps
+// no copy (one not granted `RETX`), the bytes sent and not yet acknowledged
+// from `SND.UNA`, so a lost segment is sent again from here; and for every
+// connection, behind `SND.NXT`, the bytes its consumer handed down that the
+// window, the link or a block had not yet let out — the staged bytes. A
+// `CMD_SEND` goes out at once as far as the window allows and the rest is
+// staged; a command the block cannot take stays on its lane's channel
+// until it can, and the lane reads nothing past it: the channel is the
+// back-pressure, and it is the only time one connection holds its lane. The
+// staged bytes go as acknowledgements open the window and as the link
+// drains, from the push queue (`push_staged`); the orderly close the
+// consumer asked for goes after the last of them (RFC 9293 §3.10.4).
+
+/// What a push left behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Push {
+    /// Nothing staged and no close owed.
+    Drained,
+    /// Bytes or the FIN wait on the peer's window, or a block to be had: an
+    /// acknowledgement moves them.
+    Window,
+    /// Bytes or the FIN wait on the link (the NIC's ring, the neighbour):
+    /// the next step tries again.
+    Link,
+}
 
 /// Whether stream `idx` keeps its own copy of what it sends: a wire
 /// connection (not a fast-path half, not a datagram endpoint) not granted
@@ -10359,6 +10835,19 @@ unsafe fn try_send_cmd_payload(
 unsafe fn sbuf_retains(s: &IpState, idx: usize) -> bool {
     let c = &*s.tcp_conns.ptr(idx);
     !c.is_datagram && c.flags & net_flag::RETX == 0 && *s.loopback_peer.as_ptr().add(idx) < 0
+}
+
+/// The sequence number stream `idx`'s block keeps from: `SND.UNA` when this
+/// module retains the bytes in flight, else `SND.NXT` (the consumer keeps
+/// them, or there is no wire).
+#[inline(always)]
+unsafe fn sbuf_keep_from(s: &IpState, idx: usize) -> u32 {
+    let c = &*s.tcp_conns.ptr(idx);
+    if sbuf_retains(s, idx) {
+        c.snd_una
+    } else {
+        c.snd_nxt
+    }
 }
 
 /// Room for new bytes in stream `idx`'s send buffer, taking a block when it
@@ -10372,18 +10861,13 @@ unsafe fn sbuf_room(s: &mut IpState, idx: usize) -> usize {
     s.send_pool.grant().saturating_sub(c.sbuf_len) as usize
 }
 
-/// Keep `n` bytes just sent at the end of stream `idx`'s buffer (room was
-/// checked by `sbuf_room`).
-unsafe fn sbuf_append(s: &mut IpState, idx: usize, data: *const u8, n: usize) {
-    let c = &mut *s.tcp_conns.ptr_mut(idx);
-    sb_append(&mut s.send_pool, c, core::slice::from_raw_parts(data, n));
-}
-
-/// Release what the peer has acknowledged from stream `idx`'s buffer, and
-/// give the block back when nothing is left in it.
+/// Release what stream `idx` no longer needs from its block — acknowledged
+/// bytes, or sent ones where the consumer keeps them — and give the block
+/// back when nothing is left in it.
 unsafe fn sbuf_trim(s: &mut IpState, idx: usize) {
     if idx < s.tcp_conns.len() {
-        sb_trim(&mut s.send_pool, &mut *s.tcp_conns.ptr_mut(idx));
+        let from = sbuf_keep_from(s, idx);
+        sb_trim(&mut s.send_pool, &mut *s.tcp_conns.ptr_mut(idx), from);
     }
 }
 
@@ -10391,6 +10875,12 @@ unsafe fn sbuf_trim(s: &mut IpState, idx: usize) {
 /// gone).
 unsafe fn sbuf_release(s: &mut IpState, idx: usize) {
     sb_release(&mut s.send_pool, &mut *s.tcp_conns.ptr_mut(idx));
+}
+
+/// Bytes stream `idx` has staged and not yet sent.
+#[inline(always)]
+unsafe fn sbuf_staged(s: &IpState, idx: usize) -> u32 {
+    tcp::staged(&*s.tcp_conns.ptr(idx))
 }
 
 /// Make `c` hold a send block (taking one when it holds none), anchored at
@@ -10434,21 +10924,21 @@ pub(crate) unsafe fn sb_append(
     n as usize
 }
 
-/// Release what the peer acknowledged (below `SND.UNA`) from `c`'s block;
-/// give the block back when it empties.
-pub(crate) fn sb_trim(pool: &mut send_pool::SendPool, c: &mut tcp::TcpConn) {
+/// Release the bytes before `from` from `c`'s block; give the block back
+/// when it empties.
+pub(crate) fn sb_trim(pool: &mut send_pool::SendPool, c: &mut tcp::TcpConn, from: u32) {
     if c.sbuf == tcp::SBUF_NONE {
         return;
     }
     let cap = pool.grant();
-    if tcp::seq_lt(c.sbuf_seq, c.snd_una) {
-        let acked = c.snd_una.wrapping_sub(c.sbuf_seq).min(c.sbuf_len);
-        c.sbuf_seq = c.sbuf_seq.wrapping_add(acked);
-        c.sbuf_len -= acked;
+    if tcp::seq_lt(c.sbuf_seq, from) {
+        let gone = from.wrapping_sub(c.sbuf_seq).min(c.sbuf_len);
+        c.sbuf_seq = c.sbuf_seq.wrapping_add(gone);
+        c.sbuf_len -= gone;
         c.sbuf_head = if cap == 0 {
             0
         } else {
-            (c.sbuf_head + acked) % cap
+            (c.sbuf_head + gone) % cap
         };
     }
     if c.sbuf_len == 0 {
@@ -10466,8 +10956,9 @@ pub(crate) fn sb_release(pool: &mut send_pool::SendPool, c: &mut tcp::TcpConn) {
     }
 }
 
-/// Copy `c`'s kept bytes from sequence `seq` into `out`; the bytes copied
-/// (0 when `seq` is not among them).
+/// Copy `c`'s kept bytes from sequence `seq`, sent ones only (before
+/// `SND.NXT`), into `out`; the bytes copied (0 when `seq` is not among
+/// them).
 pub(crate) unsafe fn sb_read(
     pool: &send_pool::SendPool,
     c: &tcp::TcpConn,
@@ -10478,10 +10969,11 @@ pub(crate) unsafe fn sb_read(
         return 0;
     }
     let skip = seq.wrapping_sub(c.sbuf_seq);
-    if skip >= c.sbuf_len {
+    let sent = c.snd_nxt.wrapping_sub(c.sbuf_seq).min(c.sbuf_len);
+    if skip >= sent {
         return 0;
     }
-    let n = (c.sbuf_len - skip).min(out.len() as u32);
+    let n = (sent - skip).min(out.len() as u32);
     let cap = pool.grant();
     let block = pool.view(c.sbuf);
     let ((a, an), (_, bn)) = send_pool::runs(c.sbuf_head.wrapping_add(skip), n, cap);
@@ -10500,16 +10992,13 @@ unsafe fn resend_own(s: &mut IpState, idx: usize, from_seq: u32) {
         return;
     }
     let skip = from_seq.wrapping_sub(c.sbuf_seq);
-    if skip >= c.sbuf_len {
+    let sent = c.snd_nxt.wrapping_sub(c.sbuf_seq).min(c.sbuf_len);
+    if skip >= sent {
         return;
     }
     let cap = s.send_pool.grant();
     let mss = v6t::conn_mss(s, idx) as u32;
-    let ((at, n), _) = send_pool::runs(
-        c.sbuf_head.wrapping_add(skip),
-        (c.sbuf_len - skip).min(mss),
-        cap,
-    );
+    let ((at, n), _) = send_pool::runs(c.sbuf_head.wrapping_add(skip), (sent - skip).min(mss), cap);
     let p = s.send_pool.view(c.sbuf).as_ptr().add(at);
     resend_cmd_payload(s, idx, from_seq, p, n);
 }
@@ -10567,6 +11056,255 @@ unsafe fn resend_cmd_payload(
         .min(v6t::conn_mss(s, conn_id));
     if send_tcp_payload(s, conn_id, from, data.add(skip), n) {
         s.tcp_resent = s.tcp_resent.wrapping_add(1);
+    }
+}
+
+/// How many of `len` bytes a `CMD_SEND` offers stream `idx` can be taken
+/// now: those the window lets out at once, where the consumer keeps them,
+/// and those the block has room for behind them. A command is read from
+/// the lane only as far as this reaches; the rest waits on the channel.
+unsafe fn send_take(s: &mut IpState, idx: usize, len: usize) -> usize {
+    let now = if sbuf_retains(s, idx) || s.loopback_peer[idx] >= 0 {
+        0
+    } else {
+        let c = &*s.tcp_conns.ptr(idx);
+        let eff_wnd = tcp::effective_snd_wnd(c) as usize;
+        let in_flight = c.snd_nxt.wrapping_sub(c.snd_una) as usize;
+        if tcp::staged(c) == 0 {
+            eff_wnd.saturating_sub(in_flight)
+        } else {
+            0
+        }
+    };
+    if now >= len {
+        return len;
+    }
+    len.min(now + sbuf_room(s, idx))
+}
+
+/// A `CMD_SEND`'s `data` for stream `conn_id`, as much of it as `send_take`
+/// allowed: sent as far as the window allows, the rest staged in the
+/// block; the close the consumer owes, if any, after it.
+unsafe fn send_cmd(s: &mut IpState, conn_id: usize, data: *const u8, len: usize) {
+    let mut off = 0usize;
+    // Bytes the window lets out now go straight from the command when
+    // nothing is staged ahead of them (the stream's order is kept).
+    if sbuf_staged(s, conn_id) == 0 {
+        off = send_now(s, conn_id, data, len, false);
+    }
+    if off < len {
+        let c = &mut *s.tcp_conns.ptr_mut(conn_id);
+        let kept = sb_append(
+            &mut s.send_pool,
+            c,
+            core::slice::from_raw_parts(data.add(off), len - off),
+        );
+        debug_assert!(kept == len - off);
+    }
+    sbuf_trim(s, conn_id);
+    if sbuf_staged(s, conn_id) != 0 || (*s.tcp_conns.ptr(conn_id)).fin_pending {
+        push_enqueue(s, conn_id);
+    }
+}
+
+/// Send `data` on stream `conn_id` from where it stands, segment by
+/// segment, as far as the window, the congestion window, the link and — for
+/// a connection this module retains for — its block allow; the bytes sent.
+/// `in_block` says the bytes are the connection's own staged bytes, already
+/// in its block (`push_staged`); otherwise they are a command's, and what
+/// goes is kept in the block where this module retains.
+unsafe fn send_now(
+    s: &mut IpState,
+    conn_id: usize,
+    data: *const u8,
+    len: usize,
+    in_block: bool,
+) -> usize {
+    let mut off = 0usize;
+    // Fast-path pair: no segmentation, no windows — each chunk becomes one
+    // MSG_DATA tagged with the PEER's conn id, sized to the net_out scratch
+    // frame. A rejected write leaves the rest to be staged.
+    if s.loopback_peer[conn_id] >= 0 {
+        let peer = s.loopback_peer[conn_id] as u16;
+        let max_chunk = abi::contracts::net::net_proto::data_capacity(NET_OUT_MAX_RECORD);
+        while off < len {
+            let chunk = (len - off).min(max_chunk);
+            if !net_send_data(s, peer, data.add(off), chunk) {
+                return off;
+            }
+            // A fast-path half counts what it delivered in `snd_nxt`, as a
+            // wire connection counts what it sent, so the block's staged
+            // part is measured the same way.
+            let c = &mut *s.tcp_conns.ptr_mut(conn_id);
+            c.snd_nxt = c.snd_nxt.wrapping_add(chunk as u32);
+            off += chunk;
+        }
+        return len;
+    }
+    let retained = sbuf_retains(s, conn_id);
+    while off < len {
+        let conn = &*s.tcp_conns.ptr(conn_id);
+        if !state_allows_send(conn.state) {
+            return len;
+        }
+        let eff_wnd = tcp::effective_snd_wnd(conn) as usize;
+        let in_flight = conn.snd_nxt.wrapping_sub(conn.snd_una) as usize;
+        let avail_wnd = eff_wnd.saturating_sub(in_flight);
+        if avail_wnd == 0 {
+            return off;
+        }
+        let seq = conn.snd_nxt;
+        // A connection whose consumer keeps no copy is held to what its
+        // send buffer has room for: in flight is the least of the buffer,
+        // the congestion window and the peer's window.
+        let room = if retained && !in_block {
+            sbuf_room(s, conn_id)
+        } else {
+            usize::MAX
+        };
+        let chunk = (len - off)
+            .min(v6t::conn_mss(s, conn_id))
+            .min(avail_wnd)
+            .min(room);
+        if chunk == 0 {
+            return off;
+        }
+        // A strict mirror sees the allocation, and the bytes this module
+        // keeps, before the wire does.
+        let kept: &[u8] = if retained {
+            core::slice::from_raw_parts(data.add(off), chunk)
+        } else {
+            &[]
+        };
+        if !continuity::send_gate(s, conn_id, seq, chunk as u16, kept) {
+            return off;
+        }
+        if !send_tcp_data(s, conn_id, data.add(off), chunk) {
+            return off;
+        }
+        if retained && !in_block {
+            let c = &mut *s.tcp_conns.ptr_mut(conn_id);
+            sb_append(&mut s.send_pool, c, kept);
+        }
+        continuity::on_sent(s, conn_id, seq, chunk as u16, false, kept);
+        let now_ms = dev_millis(&*s.syscalls) as u32;
+        let conn2 = &mut *s.tcp_conns.ptr_mut(conn_id);
+        tcp::rtt_arm(conn2, seq, now_ms);
+        off += chunk;
+    }
+    len
+}
+
+/// Send what stream `idx` has staged, as far as the window and the link
+/// allow, then the close its consumer owes once nothing is staged.
+unsafe fn push_staged(s: &mut IpState, idx: usize) -> Push {
+    if idx >= s.tcp_conns.len() {
+        return Push::Drained;
+    }
+    let loopback = s.loopback_peer[idx] >= 0;
+    let mut blocked = Push::Drained;
+    while sbuf_staged(s, idx) != 0 {
+        let c = &*s.tcp_conns.ptr(idx);
+        if !loopback && !state_allows_send(c.state) {
+            // The connection can no longer send: what is staged is dropped
+            // with the rest of it.
+            sbuf_release(s, idx);
+            break;
+        }
+        let cap = s.send_pool.grant();
+        let sent = c.snd_nxt.wrapping_sub(c.sbuf_seq);
+        let staged = c.sbuf_len - sent;
+        // One contiguous run of the block from SND.NXT: a run that wraps
+        // the block's end goes as the part up to the end, the rest on the
+        // next turn.
+        let ((at, n), _) = send_pool::runs(c.sbuf_head.wrapping_add(sent), staged, cap);
+        let block = s.send_pool.view(c.sbuf).as_ptr().add(at);
+        let went = send_now(s, idx, block, n, true);
+        if went == 0 {
+            // Nothing moved: the window (an acknowledgement moves it) or
+            // the link (the next step does).
+            let c = &*s.tcp_conns.ptr(idx);
+            let in_flight = c.snd_nxt.wrapping_sub(c.snd_una) as usize;
+            let window_full =
+                loopback || (tcp::effective_snd_wnd(c) as usize).saturating_sub(in_flight) == 0;
+            blocked = if window_full {
+                Push::Window
+            } else {
+                Push::Link
+            };
+            break;
+        }
+        // A fast-path half or a `RETX` connection keeps nothing it sent.
+        sbuf_trim(s, idx);
+    }
+    if blocked != Push::Drained {
+        return blocked;
+    }
+    if (*s.tcp_conns.ptr(idx)).fin_pending {
+        if process_cmd_close(s, idx, false) {
+            if idx < s.tcp_conns.len() {
+                (*s.tcp_conns.ptr_mut(idx)).fin_pending = false;
+            }
+        } else {
+            return Push::Link;
+        }
+    }
+    Push::Drained
+}
+
+/// Put stream `idx` on the push queue for this step's drain. A full queue
+/// leaves it to the timer sweep, which pushes every connection with staged
+/// bytes once a window.
+unsafe fn push_enqueue(s: &mut IpState, idx: usize) {
+    let c = &mut *s.tcp_conns.ptr_mut(idx);
+    if c.queued || idx >= s.tcp_conns.len() {
+        return;
+    }
+    let len = s.push_len as usize;
+    if len >= PUSH_QUEUE {
+        return;
+    }
+    c.queued = true;
+    let at = (s.push_head as usize + len) % PUSH_QUEUE;
+    *s.push_queue.as_mut_ptr().add(at) = idx as u16;
+    s.push_len = (len + 1) as u16;
+}
+
+/// Stream `idx` leaves the push queue (its slot is being released): the
+/// entry stays and is skipped when the drain reaches it.
+unsafe fn push_forget(s: &mut IpState, idx: usize) {
+    if idx < s.tcp_conns.len() {
+        (*s.tcp_conns.ptr_mut(idx)).queued = false;
+    }
+}
+
+/// Try every connection on the push queue once. One that still waits on
+/// the link stays queued for the next step; one that waits on the window
+/// leaves the queue, and the acknowledgement that opens the window puts it
+/// back.
+unsafe fn drain_push_queue(s: &mut IpState) {
+    let mut n = s.push_len as usize;
+    let mut stalled = false;
+    while n > 0 {
+        n -= 1;
+        let idx = *s.push_queue.as_ptr().add(s.push_head as usize) as usize;
+        s.push_head = ((s.push_head as usize + 1) % PUSH_QUEUE) as u16;
+        s.push_len -= 1;
+        if idx >= s.tcp_conns.len() || !(*s.tcp_conns.ptr(idx)).queued {
+            continue;
+        }
+        (*s.tcp_conns.ptr_mut(idx)).queued = false;
+        match push_staged(s, idx) {
+            Push::Drained => {}
+            Push::Window => stalled = true,
+            Push::Link => {
+                stalled = true;
+                push_enqueue(s, idx);
+            }
+        }
+    }
+    if stalled {
+        s.pend_cmd_steps = s.pend_cmd_steps.wrapping_add(1);
     }
 }
 
@@ -10861,7 +11599,7 @@ unsafe fn close_released(s: &mut IpState, idx: usize, kind: u8) {
     if delivered {
         let remote_ip = (*s.tcp_conns.ptr(idx)).remote_ip;
         if remote_ip != 0 && kind == NOTIFY_CLOSED {
-            arp::unpin(arp_tab(s), remote_ip);
+            neighbour_unpin(s, remote_ip);
         }
         if kind == NOTIFY_CLOSED {
             release_told_gone(s, idx);
@@ -11203,8 +11941,8 @@ unsafe fn lanes_active(s: &IpState) -> u32 {
 /// last owner that held the index.
 unsafe fn lane_opened(s: &mut IpState, lane: u8) {
     if let Some(st) = lane_state(s, lane) {
-        st.valid = 0;
-        st.close_valid = 0;
+        st.bytes_read = 0;
+        st.head_done = 0;
     }
 }
 
@@ -11411,10 +12149,6 @@ unsafe fn lane_close(s: &mut IpState, lane: u8) {
         *dns_cache_at(s, c) = DnsCacheEntry::EMPTY;
         c += 1;
     }
-    if let Some(st) = lane_state(s, lane) {
-        st.valid = 0;
-        st.close_valid = 0;
-    }
     let mut idx = 0;
     while idx < s.tcp_conns.len() {
         let (mine, live, dg) = {
@@ -11451,7 +12185,7 @@ unsafe fn lane_close(s: &mut IpState, lane: u8) {
                     state,
                     tcp::TcpState::Listen | tcp::TcpState::SynSent | tcp::TcpState::SynReceived
                 ) {
-                    arp::unpin(arp_tab(s), remote_ip);
+                    neighbour_unpin(s, remote_ip);
                 }
             }
             conn_reset(s, idx);
@@ -11468,9 +12202,9 @@ unsafe fn service_net_channel(s: &mut IpState) {
     if s.net_in_chan < 0 {
         return;
     }
-    let Some(st) = lane_state(s, s.cur_lane) else {
+    if lane_state(s, s.cur_lane).is_none() {
         return;
-    };
+    }
     let sys = &*s.syscalls;
 
     // Pause command intake when outbound headroom is low: each
@@ -11483,41 +12217,6 @@ unsafe fn service_net_channel(s: &mut IpState) {
         return;
     }
 
-    // Resume a stashed CMD_SEND tail before touching `net_in_chan`.
-    // Holding off on the read propagates backpressure to the consumer
-    // (its `channel_write` into `net_in_chan` stalls when the ring
-    // fills).
-    if st.valid != 0 {
-        let conn_id = st.conn as usize;
-        let total_len = st.len as usize;
-        let off = st.off as usize;
-        let new_off = try_send_cmd_payload(s, conn_id, st.buf.as_ptr(), total_len, off);
-        if new_off >= total_len {
-            st.valid = 0;
-            st.off = 0;
-            st.len = 0;
-            s.tx_cmd_items = s.tx_cmd_items.wrapping_add(1);
-        } else {
-            st.off = new_off as u16;
-            s.pend_cmd_steps = s.pend_cmd_steps.wrapping_add(1);
-            return;
-        }
-    }
-
-    // RFC 793 §3.5: CLOSE transmits all queued SENDs first. With the
-    // stash drained, fire any deferred FIN before reading new frames.
-    // If `process_cmd_close` couldn't queue the FIN, leave the slot
-    // valid and retry next tick — state stays sendable until the FIN
-    // is actually on the wire.
-    if st.close_valid != 0 {
-        let conn_id = st.close_conn as usize;
-        if process_cmd_close(s, conn_id, st.close_valid == CLOSE_STASH_ABORT) {
-            st.close_valid = 0;
-        } else {
-            return;
-        }
-    }
-
     // Process up to 32 commands per step. Producers (http, etc.)
     // stage many MSS-sized CMD_SENDs in a single tick; this batch
     // limit caps single-connection throughput at one MSS per command,
@@ -11526,7 +12225,18 @@ unsafe fn service_net_channel(s: &mut IpState) {
     //
     // `frame` holds the largest record `net_in` accepts
     // (`NET_IN_ACCEPTS_RECORD`); the composer refuses a producer that
-    // writes more.
+    // writes more. A command is looked at before it is taken: a `CMD_SEND`
+    // goes to its connection only as far as the window and the block take
+    // it (`send_take`), and stays on the channel — the lane reading nothing
+    // past it — until the last of it has gone.
+    //
+    // The channel is polled before the frame buffer is touched, so a lane
+    // with nothing queued costs a readiness query, not a cleared buffer.
+    let ready = (sys.channel_poll)(s.net_in_chan, POLL_IN);
+    if ready <= 0 || (ready as u32 & POLL_IN) == 0 {
+        return;
+    }
+    let mut frame = [0u8; NET_IN_ACCEPTS_RECORD];
     let mut count = 0;
     while count < 32 {
         // Headroom check has to repeat every iteration: each command
@@ -11535,12 +12245,48 @@ unsafe fn service_net_channel(s: &mut IpState) {
         if lane_intake_paused(s) {
             break;
         }
-        let mut frame = [0u8; NET_IN_ACCEPTS_RECORD];
-        let (msg_type, plen) = net_read_frame(sys, s.net_in_chan, frame.as_mut_ptr(), frame.len());
+        let (msg_type, plen) = net_peek_frame(sys, s.net_in_chan, frame.as_mut_ptr(), frame.len());
         if msg_type == 0 {
             break;
         }
         let buf = &frame[NET_FRAME_HDR..];
+        if msg_type == NET_CMD_SEND && plen >= 3 {
+            let conn_id = u16::from_le_bytes([*buf.as_ptr(), *buf.as_ptr().add(1)]) as usize;
+            if conn_id < s.tcp_conns.len()
+                && lane_may_command(s, msg_type, buf.as_ptr(), plen)
+                && (state_allows_send((*s.tcp_conns.ptr(conn_id)).state)
+                    || s.loopback_peer[conn_id] >= 0)
+            {
+                let done = lane_state(s, s.cur_lane).map_or(0, |st| st.head_done) as usize;
+                let rest = (plen - 2).saturating_sub(done);
+                let take = send_take(s, conn_id, rest);
+                if take < rest {
+                    if take != 0 {
+                        // The part the connection can take goes now; the
+                        // command stays for the rest.
+                        {
+                            let c = &mut *s.tcp_conns.ptr_mut(conn_id);
+                            c.idle_timer = 0;
+                            c.closewait_timer = 0;
+                        }
+                        send_cmd(s, conn_id, buf.as_ptr().add(2 + done), take);
+                        if let Some(st) = lane_state(s, s.cur_lane) {
+                            st.head_done += take as u32;
+                        }
+                    }
+                    s.tcp_send_held = s.tcp_send_held.wrapping_add(1);
+                    break;
+                }
+            }
+        }
+        net_discard_frame(sys, s.net_in_chan, plen);
+        let done = match lane_state(s, s.cur_lane) {
+            Some(st) => {
+                st.bytes_read = st.bytes_read.wrapping_add((NET_FRAME_HDR + plen) as u32);
+                core::mem::replace(&mut st.head_done, 0) as usize
+            }
+            None => 0,
+        };
 
         // A command naming an endpoint acts only on one its own lane
         // opened.
@@ -11563,8 +12309,9 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         continue;
                     }
                     let granted = grant_flags(s, req_flags);
-                    if granted & net_flag::RETX == 0 && s.send_pool.grant() == 0 {
-                        net_send_reply_error(s, answer::WRONG_MODE as i8, 0); // nothing retains it
+                    if s.send_pool.grant() == 0 {
+                        // No block to hold what a stream sends.
+                        net_send_reply_error(s, answer::WRONG_MODE as i8, 0);
                         count += 1;
                         continue;
                     }
@@ -11679,8 +12426,8 @@ unsafe fn service_net_channel(s: &mut IpState) {
                         let granted = grant_flags(s, flags);
                         if sock_type != SOCK_TYPE_STREAM || flags & !net_flag::REQUESTABLE != 0 {
                             net_send_reply_error(s, answer::INVALID as i8, requester_tag);
-                        } else if granted & net_flag::RETX == 0 && s.send_pool.grant() == 0 {
-                            // Nothing would retain what this stream sends.
+                        } else if s.send_pool.grant() == 0 {
+                            // No block to hold what this stream sends.
                             net_send_reply_error(s, answer::WRONG_MODE as i8, requester_tag);
                         } else {
                             s.dial_flags = granted;
@@ -11730,45 +12477,32 @@ unsafe fn service_net_channel(s: &mut IpState) {
             NET_CMD_SEND => {
                 // Stream surface: send TCP payload.
                 // Payload: `[conn_id: u16 LE][data...]`. A single CMD_SEND
-                // can carry many MSS; `try_send_cmd_payload` segments
-                // into MSS-sized writes against the peer window, and
-                // any unsent tail goes into `pending_cmd_*` for the
-                // next tick.
-                if plen >= 3 {
+                // can carry many MSS; `send_cmd` segments into MSS-sized
+                // writes against the peer window and stages the rest in
+                // the connection's block (`send_take` found room for it
+                // before the command was taken; `done` of it went earlier).
+                if plen >= 3 + done {
                     let conn_id =
                         u16::from_le_bytes([*buf.as_ptr(), *buf.as_ptr().add(1)]) as usize;
-                    let total_len = plen;
-                    if conn_id < s.tcp_conns.len() && total_len <= PENDING_CMD_BUF_SIZE {
-                        let conn_state = (*s.tcp_conns.ptr(conn_id)).state;
-                        if state_allows_send(conn_state) {
-                            // A payload the consumer sends is activity for
-                            // the idle close, whether or not it ships now.
-                            (*s.tcp_conns.ptr_mut(conn_id)).idle_timer = 0;
-                            let new_off =
-                                try_send_cmd_payload(s, conn_id, buf.as_ptr(), total_len, 2);
-                            if new_off < total_len {
-                                // Stash the buffer verbatim (conn_id
-                                // at byte 0) so the resume path uses
-                                // the same offsets, and stop reading
-                                // — backpressure must propagate to
-                                // the consumer.
-                                core::ptr::copy_nonoverlapping(
-                                    buf.as_ptr(),
-                                    st.buf.as_mut_ptr(),
-                                    total_len,
-                                );
-                                st.conn = conn_id as u16;
-                                st.off = new_off as u16;
-                                st.len = total_len as u16;
-                                st.valid = 1;
-                                s.pend_cmd_steps = s.pend_cmd_steps.wrapping_add(1);
-                                return;
-                            }
+                    if conn_id < s.tcp_conns.len()
+                        && (state_allows_send((*s.tcp_conns.ptr(conn_id)).state)
+                            || s.loopback_peer[conn_id] >= 0)
+                    {
+                        // A payload the consumer sends is activity for the
+                        // idle close, whether or not it ships now, and a
+                        // consumer still writing after the peer's FIN is
+                        // not one that forgot to close.
+                        {
+                            let c = &mut *s.tcp_conns.ptr_mut(conn_id);
+                            c.idle_timer = 0;
+                            c.closewait_timer = 0;
                         }
-                        // Conn not in a sendable state — drop. Upstream
-                        // owns re-delivery (CMD_CLOSE raced CMD_SEND,
-                        // or peer RST'd before delivery).
+                        send_cmd(s, conn_id, buf.as_ptr().add(2 + done), plen - 2 - done);
+                        s.tx_cmd_items = s.tx_cmd_items.wrapping_add(1);
                     }
+                    // Conn not in a sendable state — drop. Upstream owns
+                    // re-delivery (CMD_CLOSE raced CMD_SEND, or peer RST'd
+                    // before delivery).
                 }
             }
             NET_CMD_RETX_RESEND => {
@@ -11786,24 +12520,24 @@ unsafe fn service_net_channel(s: &mut IpState) {
                 }
             }
             NET_CMD_CLOSE => {
-                // Payload: `[conn_id: u16 LE][how: u8]`. Defer the FIN if
-                // there's stashed CMD_SEND data still draining (RFC 793
-                // §3.5: CLOSE waits for queued SENDs to be transmitted) or
-                // if the FIN frame itself can't be queued; the prelude
-                // retry path resumes once the precondition clears.
+                // Payload: `[conn_id: u16 LE][how: u8]`. An orderly close
+                // waits for the connection's staged bytes to go (RFC 9293
+                // §3.10.4: CLOSE after every queued SEND) and for the FIN
+                // frame to be queued; until then it is owed, and the push
+                // queue pays it (`push_staged`). An abort goes now,
+                // whatever is staged.
                 if let Some((conn_id, abort)) =
                     abi::contracts::net::net_proto::close_parts(&buf[..plen])
                 {
                     let conn_id = conn_id as usize;
-                    if conn_id < s.tcp_conns.len()
-                        && (lane_state(s, s.cur_lane).is_some_and(|st| st.valid != 0)
-                            || !process_cmd_close(s, conn_id, abort))
-                    {
-                        if let Some(st) = lane_state(s, s.cur_lane) {
-                            st.close_valid = if abort { CLOSE_STASH_ABORT } else { 1 };
-                            st.close_conn = conn_id as u16;
+                    if conn_id < s.tcp_conns.len() {
+                        let owed = !abort && sbuf_staged(s, conn_id) != 0;
+                        if (owed || !process_cmd_close(s, conn_id, abort))
+                            && conn_id < s.tcp_conns.len()
+                        {
+                            (*s.tcp_conns.ptr_mut(conn_id)).fin_pending = true;
+                            push_enqueue(s, conn_id);
                         }
-                        return;
                     }
                 }
             }
@@ -11903,6 +12637,7 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             conn.owner_tag = owner_tag;
                             conn.lane = s.cur_lane;
                             conn_index_insert(s, ci);
+                            dg_index_refresh(s, ci);
                             log_info(s, b"[ip] dg bind");
                             dg_send_bound(s, ci as u8, port, tag);
                         }
@@ -11970,7 +12705,17 @@ unsafe fn service_net_channel(s: &mut IpState) {
                             let dst_ip =
                                 u32::from_be_bytes([*ap, *ap.add(1), *ap.add(2), *ap.add(3)]);
                             let dst_port = u16::from_le_bytes([*ap.add(4), *ap.add(5)]);
-                            Some((dst_ip, dst_port, dest_off + DG_V4_DEST_LEN))
+                            // The node's own addresses and 127.0.0.1 are
+                            // delivered in-module; a stand-in or any other
+                            // address no datagram can go to is refused.
+                            if local_delivery_slot(s, dst_ip).is_some()
+                                || wire_destination(dst_ip, true)
+                            {
+                                Some((dst_ip, dst_port, dest_off + DG_V4_DEST_LEN))
+                            } else {
+                                dg_send_error(s, ep_id as u8, answer::INVALID as i8);
+                                None
+                            }
                         } else {
                             None
                         }
@@ -12113,6 +12858,12 @@ unsafe fn connect_v4_to(s: &mut IpState, ip: u32, port: u16, requester_tag: Requ
     // 127.0.0.1) is served entirely in-module — see `loopback_peer`.
     if let Some(dst_slot) = local_delivery_slot(s, ip) {
         connect_loopback(s, dst_slot, port, requester_tag);
+        return;
+    }
+    // Only `v6t::dial` names a stand-in; a literal in that space, or any
+    // other address no connection can be made to, is refused.
+    if !v6t::is_peer(ip) && !wire_destination(ip, false) {
+        net_send_reply_error(s, answer::INVALID as i8, requester_tag);
         return;
     }
 
@@ -12731,6 +13482,14 @@ unsafe fn resolver_rx(s: &mut IpState, a: &DgAddr, data: *const u8, len: usize) 
         dns_wire::parse_answer_a(pkt, id, q)
     };
     match answer {
+        // An answer naming an address no dial can be made to — a stand-in
+        // (`v6t.rs`), loopback, multicast, the zero network — is no
+        // answer: only `v6t::dial` mints a stand-in, and a server cannot
+        // steer a dial to another peer's.
+        dns_wire::AnswerA::Address(a, _) if !wire_destination(u32::from_be_bytes(a), false) => {
+            s.drops.dns_unusable = s.drops.dns_unusable.wrapping_add(1);
+            resolver_fail_group(s, id, answer::NOT_FOUND as i8);
+        }
         dns_wire::AnswerA::Address(a, ttl) => {
             let addr = u32::from_be_bytes(a);
             let now_ms = dev_millis(&*s.syscalls) as u32;
@@ -12898,284 +13657,434 @@ unsafe fn step_tcp_timers(s: &mut IpState) {
     }
 }
 
-/// One slice of the timer sweep: connections `start..end`.
+/// One slice of the timer sweep: connections `start..end`, each record
+/// visited once for its window, its notification latch and its timers.
 unsafe fn sweep_range(s: &mut IpState, start: usize, end: usize) {
-    // Reopen a receive window that consumer backpressure closed. Without
-    // this the admissibility gate — which refuses every data segment while
-    // `rcv_wnd == 0` — would have no path back once the consumer drained.
-    {
-        let mut ci = start;
-        while ci < end {
-            let c = &*s.tcp_conns.ptr(ci);
-            if c.rcv_wnd == 0
-                && matches!(
-                    c.state,
-                    tcp::TcpState::Established | tcp::TcpState::SynReceived
-                )
-            {
-                update_rcv_wnd(s, ci);
-                // Announce the reopened window (RFC 9293 §3.8.6.2.2): the
-                // peer otherwise learns of it only from its persist probe,
-                // which meets the rate-limited challenge path and backs off.
-                if (*s.tcp_conns.ptr(ci)).rcv_wnd != 0 {
-                    s.drops.tcp_window_update = s.drops.tcp_window_update.wrapping_add(1);
-                    let _ = send_tcp_control(s, ci, tcp::ACK, false);
-                }
-            }
-            ci += 1;
-        }
-    }
-
-    // Retry pending close-notifications first. Terminal slots
-    // (`state == Closed`) are freed on successful retry; non-terminal
-    // slots (`CloseWait`, `LastAck`) carried peer-FIN news to the
-    // consumer but the local side may still send data, so the latch
-    // is dropped without disturbing TCP state — the slot frees
-    // naturally when the local side closes.
-    {
-        let mut i = start;
-        while i < end {
-            let conn = &mut *s.tcp_conns.ptr_mut(i);
-            let kind = conn.pending_close_notify;
-            let tag = conn.connect_tag;
-            if kind == NOTIFY_RESET || kind == NOTIFY_RESET_QUIET {
-                // Our RST, once the standby holds it (or at once, unmirrored).
-                if continuity::rst_gate(s, i) {
-                    let _ = send_tcp_control(s, i, tcp::RST | tcp::ACK, false);
-                    let remote_ip = (*s.tcp_conns.ptr(i)).remote_ip;
-                    if remote_ip != 0 {
-                        arp::unpin(arp_tab(s), remote_ip);
-                    }
-                    if kind == NOTIFY_RESET {
-                        let _ = net_send_closed(s, i as u16, CLOSED_GONE);
-                    }
-                    conn_reset(s, i);
-                }
-                i += 1;
-                continue;
-            }
-            if kind == NOTIFY_ID_RESERVED {
-                // Held for the consumer's CMD_CLOSE (`release_told_gone`);
-                // after the grace interval the slot frees without it.
-                conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-                if conn.retransmit_timer >= CLOSE_WAIT_TICKS {
-                    end_id_reservation(s, i);
-                }
-                i += 1;
-                continue;
-            }
-            if kind != NOTIFY_NONE && kind != continuity::NOTIFY_SHADOW_RESERVED {
-                let delivered = match kind {
-                    NOTIFY_CLOSED => {
-                        continuity::end_reported(s, i, continuity::END_CLOSED)
-                            && net_send_closed(s, i as u16, CLOSED_GONE)
-                    }
-                    NOTIFY_PEER_FIN => net_send_closed(s, i as u16, CLOSED_PEER_FIN),
-                    NOTIFY_ERROR_REFUSED => net_send_error(s, i as u16, -111i8, tag),
-                    NOTIFY_ERROR_TIMEOUT => net_send_error(s, i as u16, -110i8, tag),
-                    NOTIFY_ERROR_UNREACH => {
-                        net_send_error(s, i as u16, answer::UNREACHABLE as i8, tag)
-                    }
-                    NOTIFY_CONNECTED => net_send_connected(s, i as u16),
-                    _ => true, // unknown code → drop the latch
-                };
-                if delivered {
-                    let conn = &mut *s.tcp_conns.ptr_mut(i);
-                    if conn.state == tcp::TcpState::Closed {
-                        // Only a connection that was established pinned its
-                        // neighbour; a refused, timed-out or unreachable
-                        // connect never did.
-                        let remote_ip = conn.remote_ip;
-                        if remote_ip != 0 && kind == NOTIFY_CLOSED {
-                            arp::unpin(arp_tab(s), remote_ip);
-                        }
-                        if kind == NOTIFY_CLOSED {
-                            release_told_gone(s, i);
-                        } else {
-                            conn_reset(s, i);
-                        }
-                    } else {
-                        conn.pending_close_notify = NOTIFY_NONE;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-
     let mut i = start;
     while i < end {
-        let conn = &mut *s.tcp_conns.ptr_mut(i);
-        // Challenge-ACK refill lands on a connection when the sweep
-        // reaches it, once per refill epoch.
-        if conn.chal_epoch != s.chal_epoch {
-            conn.chal_epoch = s.chal_epoch;
-            conn.chal_budget = tcp::CHALLENGE_ACK_PEER_BUDGET;
+        sweep_window(s, i);
+        sweep_notify(s, i);
+        sweep_timers(s, i);
+        i += 1;
+    }
+}
+
+/// Reopen a receive window that consumer backpressure closed. Without
+/// this the admissibility gate — which refuses every data segment while
+/// `rcv_wnd == 0` — would have no path back once the consumer drained.
+unsafe fn sweep_window(s: &mut IpState, ci: usize) {
+    let c = &*s.tcp_conns.ptr(ci);
+    if c.rcv_wnd == 0
+        && matches!(
+            c.state,
+            tcp::TcpState::Established | tcp::TcpState::SynReceived
+        )
+    {
+        update_rcv_wnd(s, ci);
+        // Announce the reopened window (RFC 9293 §3.8.6.2.2): the
+        // peer otherwise learns of it only from its persist probe,
+        // which meets the rate-limited challenge path and backs off.
+        if (*s.tcp_conns.ptr(ci)).rcv_wnd != 0 {
+            s.drops.tcp_window_update = s.drops.tcp_window_update.wrapping_add(1);
+            let _ = send_tcp_control(s, ci, tcp::ACK, false);
         }
-        match conn.state {
-            tcp::TcpState::SynSent => {
-                conn.retransmit_timer += 1;
-                // A SYN that never reached the wire (`snd_nxt` still at
-                // `iss`) is not a loss to back off from — it was blocked on
-                // neighbour resolution or NIC backpressure. Retry it every
-                // tick until it ships; the backoff schedule then governs
-                // genuine retransmits.
-                let unsent = conn.snd_nxt == conn.iss;
-                // Retransmit SYN on the exponential-backoff schedule
-                // (0.5/1.5/3.5/7.5 s) so a dropped SYN recovers fast.
-                if unsent || is_syn_retransmit_tick(conn.retransmit_timer) {
-                    send_tcp_control(s, i, tcp::SYN, true);
+    }
+}
+
+/// Retry a pending close-notification. Terminal slots
+/// (`state == Closed`) are freed on successful retry; non-terminal
+/// slots (`CloseWait`, `LastAck`) carried peer-FIN news to the
+/// consumer but the local side may still send data, so the latch
+/// is dropped without disturbing TCP state — the slot frees
+/// naturally when the local side closes.
+unsafe fn sweep_notify(s: &mut IpState, i: usize) {
+    let conn = &mut *s.tcp_conns.ptr_mut(i);
+    let kind = conn.pending_close_notify;
+    let tag = conn.connect_tag;
+    if kind == NOTIFY_RESET || kind == NOTIFY_RESET_QUIET {
+        // Our RST, once the standby holds it (or at once, unmirrored).
+        if continuity::rst_gate(s, i) {
+            let _ = send_tcp_control(s, i, tcp::RST | tcp::ACK, false);
+            let remote_ip = (*s.tcp_conns.ptr(i)).remote_ip;
+            if remote_ip != 0 {
+                neighbour_unpin(s, remote_ip);
+            }
+            if kind == NOTIFY_RESET {
+                let _ = net_send_closed(s, i as u16, CLOSED_GONE);
+            }
+            conn_reset(s, i);
+        }
+        return;
+    }
+    if kind == NOTIFY_ID_RESERVED {
+        // Held for the consumer's CMD_CLOSE (`release_told_gone`);
+        // after the grace interval, once the lane has read past
+        // every command that could name it, the slot frees without
+        // it.
+        conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
+        if reservation_may_end(s, i) {
+            end_id_reservation(s, i);
+        }
+        return;
+    }
+    if kind != NOTIFY_NONE && kind != continuity::NOTIFY_SHADOW_RESERVED {
+        let delivered = match kind {
+            NOTIFY_CLOSED => {
+                continuity::end_reported(s, i, continuity::END_CLOSED)
+                    && net_send_closed(s, i as u16, CLOSED_GONE)
+            }
+            NOTIFY_PEER_FIN => net_send_closed(s, i as u16, CLOSED_PEER_FIN),
+            NOTIFY_ERROR_REFUSED => net_send_error(s, i as u16, -111i8, tag),
+            NOTIFY_ERROR_TIMEOUT => net_send_error(s, i as u16, -110i8, tag),
+            NOTIFY_ERROR_UNREACH => {
+                net_send_error(s, i as u16, answer::UNREACHABLE as i8, tag)
+            }
+            NOTIFY_CONNECTED => net_send_connected(s, i as u16),
+            _ => true, // unknown code → drop the latch
+        };
+        if delivered {
+            let conn = &mut *s.tcp_conns.ptr_mut(i);
+            if conn.state == tcp::TcpState::Closed {
+                // Only a connection that was established pinned its
+                // neighbour; a refused, timed-out or unreachable
+                // connect never did.
+                let remote_ip = conn.remote_ip;
+                if remote_ip != 0 && kind == NOTIFY_CLOSED {
+                    neighbour_unpin(s, remote_ip);
                 }
-                // Connect timeout after ~15 s: emit exactly one TAGGED terminal
-                // result (TIMED_OUT) so the requester completes its connect and
-                // can drop the orphan, then free the slot. Without this the
-                // consumer (HTTP/MQTT/OTLP) would wait forever with no conn_id.
-                if conn.retransmit_timer >= 300 {
-                    let tag = conn.connect_tag;
-                    // Free on delivery; else latch (Closed + retry) so the
-                    // requester always gets exactly one tagged terminal result.
-                    if net_send_error(s, i as u16, answer::TIMED_OUT as i8, tag) {
-                        conn_reset(s, i);
-                    } else {
-                        let conn = &mut *s.tcp_conns.ptr_mut(i);
-                        conn.state = tcp::TcpState::Closed;
-                        conn.pending_close_notify = NOTIFY_ERROR_TIMEOUT;
-                    }
+                if kind == NOTIFY_CLOSED {
+                    release_told_gone(s, i);
+                } else {
+                    conn_reset(s, i);
+                }
+            } else {
+                conn.pending_close_notify = NOTIFY_NONE;
+            }
+        }
+    }
+}
+
+/// The connection's state timers: SYN and FIN retransmission, idle and
+/// keepalive, TIME_WAIT, persist probes and the retransmission timeout.
+unsafe fn sweep_timers(s: &mut IpState, i: usize) {
+    let conn = &mut *s.tcp_conns.ptr_mut(i);
+    // Challenge-ACK refill lands on a connection when the sweep
+    // reaches it, once per refill epoch.
+    if conn.chal_epoch != s.chal_epoch {
+        conn.chal_epoch = s.chal_epoch;
+        conn.chal_budget = tcp::CHALLENGE_ACK_PEER_BUDGET;
+        conn.ack_budget = tcp::OLD_SEGMENT_ACK_BUDGET;
+    }
+    match conn.state {
+        tcp::TcpState::SynSent => {
+            conn.retransmit_timer += 1;
+            // A SYN that never reached the wire (`snd_nxt` still at
+            // `iss`) is not a loss to back off from — it was blocked on
+            // neighbour resolution or NIC backpressure. Retry it every
+            // tick until it ships; the backoff schedule then governs
+            // genuine retransmits.
+            let unsent = conn.snd_nxt == conn.iss;
+            // Retransmit SYN on the exponential-backoff schedule
+            // (0.5/1.5/3.5/7.5 s) so a dropped SYN recovers fast.
+            if unsent || is_syn_retransmit_tick(conn.retransmit_timer) {
+                send_tcp_control(s, i, tcp::SYN, true);
+            }
+            // Connect timeout after ~15 s: emit exactly one TAGGED terminal
+            // result (TIMED_OUT) so the requester completes its connect and
+            // can drop the orphan, then free the slot. Without this the
+            // consumer (HTTP/MQTT/OTLP) would wait forever with no conn_id.
+            if conn.retransmit_timer >= 300 {
+                let tag = conn.connect_tag;
+                // Free on delivery; else latch (Closed + retry) so the
+                // requester always gets exactly one tagged terminal result.
+                if net_send_error(s, i as u16, answer::TIMED_OUT as i8, tag) {
+                    conn_reset(s, i);
+                } else {
+                    let conn = &mut *s.tcp_conns.ptr_mut(i);
+                    conn.state = tcp::TcpState::Closed;
+                    conn.pending_close_notify = NOTIFY_ERROR_TIMEOUT;
                 }
             }
-            tcp::TcpState::SynReceived => {
-                conn.retransmit_timer += 1;
-                // As for SYN-SENT: an unsent SYN-ACK is waiting on neighbour
-                // resolution, not on the peer.
-                let unsent = conn.snd_nxt == conn.iss;
-                // Retransmit SYN-ACK on the exponential-backoff schedule
-                // (0.5/1.5/3.5/7.5 s): a dropped SYN-ACK otherwise stalls
-                // establishment for a whole flat retry interval, and the
-                // early attempts cost little.
-                if unsent || is_syn_retransmit_tick(conn.retransmit_timer) {
-                    send_tcp_control(s, i, tcp::SYN | tcp::ACK, true);
+        }
+        tcp::TcpState::SynReceived => {
+            conn.retransmit_timer += 1;
+            // As for SYN-SENT: an unsent SYN-ACK is waiting on neighbour
+            // resolution, not on the peer.
+            let unsent = conn.snd_nxt == conn.iss;
+            // Retransmit SYN-ACK on the exponential-backoff schedule
+            // (0.5/1.5/3.5/7.5 s): a dropped SYN-ACK otherwise stalls
+            // establishment for a whole flat retry interval, and the
+            // early attempts cost little.
+            if unsent || is_syn_retransmit_tick(conn.retransmit_timer) {
+                send_tcp_control(s, i, tcp::SYN | tcp::ACK, true);
+            }
+            // Timeout after ~15 seconds — free the slot.
+            if conn.retransmit_timer >= 300 {
+                conn_reset(s, i);
+            }
+        }
+        tcp::TcpState::Closing | tcp::TcpState::LastAck => {
+            // Waiting only for the ACK of our own FIN, which is sent
+            // again on the RTO schedule; `tcp_retries` unanswered end
+            // the wait. LastAck joins Closing here — it is the same
+            // wait, reached from CloseWait.
+            conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
+            if tcp::rto_elapsed(conn) {
+                if conn.retries >= s.tcp_retries {
+                    give_up(s, i, false);
+                    return;
                 }
-                // Timeout after ~15 seconds — free the slot.
-                if conn.retransmit_timer >= 300 {
+                conn.retries += 1;
+                conn.retransmit_timer = 0;
+                tcp::rto_backoff(conn);
+                let _ = send_tcp_control(s, i, tcp::FIN | tcp::ACK, true);
+            }
+        }
+        tcp::TcpState::FinWait2 => {
+            // Our FIN is acknowledged and the peer's is awaited. A peer
+            // that never sends it would hold the slot for good:
+            // `tcp_fin_wait_s` bounds the wait, and the connection is
+            // reset at its end.
+            conn.idle_timer = conn.idle_timer.saturating_add(1);
+            if conn.idle_timer >= s.tcp_fin_wait_ticks {
+                s.tcp_fin_wait_expired = s.tcp_fin_wait_expired.wrapping_add(1);
+                give_up(s, i, false);
+            }
+        }
+        tcp::TcpState::TimeWait => {
+            conn.timewait_timer += 1;
+            // Exit after ~2 s (40 × 50 ms). Long enough to cover
+            // stray retransmits, short enough to avoid slot
+            // exhaustion from a single peer at >8 hps. Held until
+            // MSG_CLOSED can be delivered so consumers don't strand.
+            if conn.timewait_timer > 40 {
+                let remote_ip = conn.remote_ip;
+                if continuity::end_reported(s, i, continuity::END_CLOSED)
+                    && net_send_closed(s, i as u16, CLOSED_GONE)
+                {
+                    if remote_ip != 0 {
+                        neighbour_unpin(s, remote_ip);
+                    }
                     conn_reset(s, i);
                 }
             }
-            tcp::TcpState::CloseWait => {
-                // The peer closed; the consumer owes CMD_CLOSE and has the
-                // contract's grace interval to send it. Past that, finish the
-                // close here exactly as its CMD_CLOSE would have: FIN, then
+        }
+        tcp::TcpState::Established | tcp::TcpState::CloseWait | tcp::TcpState::FinWait1 => {
+            let st = conn.state;
+            // Silence, in ticks since the last payload byte moved (RX
+            // commit, CMD_SEND); pure ACKs and window updates do not
+            // count as activity. The idle close and the keepalive both
+            // read it.
+            conn.idle_timer = conn.idle_timer.saturating_add(1);
+            if st == tcp::TcpState::Established
+                && s.tcp_idle_ticks != 0
+                && conn.idle_timer >= s.tcp_idle_ticks
+                && tcp::staged(conn) == 0
+                && !conn.fin_pending
+            {
+                // Idle close. Closing goes the same way a CMD_CLOSE from
+                // Established does — FIN, FinWait1 — and the consumer
+                // learns through an untagged TIMED_OUT, which routes by
+                // connection id like a close does. A mirrored
+                // connection's FIN waits on its standby; until it may
+                // go, the close is asked again each sweep.
+                let seq = conn.snd_nxt;
+                if continuity::fin_gate(s, i)
+                    && send_tcp_control(s, i, tcp::FIN | tcp::ACK, false)
+                {
+                    let conn = &mut *s.tcp_conns.ptr_mut(i);
+                    conn.idle_timer = 0;
+                    conn.retries = 0;
+                    conn.state = tcp::TcpState::FinWait1;
+                    s.tcp_idle_closed = s.tcp_idle_closed.wrapping_add(1);
+                    continuity::on_sent(s, i, seq, 0, true, &[]);
+                    continuity::on_state(s, i);
+                    let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8, 0);
+                }
+                return;
+            }
+            if st == tcp::TcpState::CloseWait {
+                // The peer closed; the consumer owes CMD_CLOSE and has
+                // the contract's grace interval to send it, counted from
+                // its last CMD_SEND. Past that, finish the close here
+                // exactly as its CMD_CLOSE would have: FIN, then
                 // LastAck. Without the bound a CloseWait slot lives until
-                // the consumer closes — forever, for a consumer that never
-                // does.
+                // the consumer closes — forever, for a consumer that
+                // never does.
                 conn.closewait_timer = conn.closewait_timer.saturating_add(1);
-                // A mirrored connection's FIN waits on its standby, as a
-                // consumer's close does.
                 let seq = conn.snd_nxt;
                 if conn.closewait_timer >= CLOSE_WAIT_TICKS
+                    && tcp::staged(conn) == 0
+                    && !conn.fin_pending
                     && continuity::fin_gate(s, i)
                     && send_tcp_control(s, i, tcp::FIN | tcp::ACK, false)
                 {
                     let conn = &mut *s.tcp_conns.ptr_mut(i);
                     conn.state = tcp::TcpState::LastAck;
                     conn.retransmit_timer = 0;
+                    conn.retries = 0;
                     s.tcp_closewait_expired = s.tcp_closewait_expired.wrapping_add(1);
                     continuity::on_sent(s, i, seq, 0, true, &[]);
                     continuity::on_state(s, i);
+                    return;
                 }
             }
-            tcp::TcpState::Closing | tcp::TcpState::LastAck => {
-                // Waiting only for the ACK of our own FIN. Bound the wait so a
-                // peer that vanishes mid-close cannot hold the slot: same
-                // ~15 s ceiling the half-open states use. LastAck joins
-                // Closing here — it is the same wait, reached from CloseWait.
+            // An acknowledgement the consumer's full channel refused
+            // when the segment carrying it arrived.
+            if (*s.tcp_conns.ptr(i)).ack_told != (*s.tcp_conns.ptr(i)).snd_una {
+                report_ack(s, i, false);
+            }
+            // Staged bytes, or an owed close, the push queue had no room
+            // for: tried once a window from here.
+            {
+                let conn = &*s.tcp_conns.ptr(i);
+                if (tcp::staged(conn) != 0 || conn.fin_pending) && !conn.queued {
+                    push_enqueue(s, i);
+                }
+            }
+            let conn = &mut *s.tcp_conns.ptr_mut(i);
+            let in_flight = conn.snd_nxt != conn.snd_una;
+            let window_closed =
+                tcp::staged(conn) != 0 && tcp::effective_snd_wnd(conn) == 0 && !in_flight;
+            if in_flight {
+                // RTO: unacknowledged data and the timer expires —
+                // collapse cwnd, send again from SND.UNA (`retransmit`),
+                // and arm backoff. Karn: don't use the retransmit sample
+                // for RTT. `tcp_retries` of them unanswered give the
+                // connection up.
                 conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-                if conn.retransmit_timer >= 300 {
-                    let remote_ip = conn.remote_ip;
-                    if continuity::end_reported(s, i, continuity::END_CLOSED)
-                        && net_send_closed(s, i as u16, CLOSED_GONE)
-                    {
-                        if remote_ip != 0 {
-                            arp::unpin(arp_tab(s), remote_ip);
-                        }
-                        conn_reset(s, i);
+                if tcp::rto_elapsed(conn) {
+                    if conn.retries >= s.tcp_retries {
+                        give_up(s, i, st != tcp::TcpState::FinWait1);
+                        return;
                     }
-                }
-            }
-            tcp::TcpState::TimeWait => {
-                conn.timewait_timer += 1;
-                // Exit after ~2 s (40 × 50 ms). Long enough to cover
-                // stray retransmits, short enough to avoid slot
-                // exhaustion from a single peer at >8 hps. Held until
-                // MSG_CLOSED can be delivered so consumers don't strand.
-                if conn.timewait_timer > 40 {
-                    let remote_ip = conn.remote_ip;
-                    if continuity::end_reported(s, i, continuity::END_CLOSED)
-                        && net_send_closed(s, i as u16, CLOSED_GONE)
-                    {
-                        if remote_ip != 0 {
-                            arp::unpin(arp_tab(s), remote_ip);
-                        }
-                        conn_reset(s, i);
-                    }
-                }
-            }
-            tcp::TcpState::Established => {
-                // Idle close. `idle_timer` is reset wherever a payload byte
-                // moves (RX commit, CMD_SEND); pure ACKs and window updates do
-                // not count as activity. Closing goes the same way a
-                // CMD_CLOSE from Established does — FIN, FinWait1 — and the
-                // consumer learns through an untagged TIMED_OUT, which routes
-                // by connection id like a close does.
-                if s.tcp_idle_ticks != 0 {
-                    conn.idle_timer = conn.idle_timer.saturating_add(1);
-                    if conn.idle_timer >= s.tcp_idle_ticks {
-                        // A mirrored connection's FIN waits on its standby;
-                        // until it may go, the close is asked again each
-                        // sweep.
-                        let seq = conn.snd_nxt;
-                        if continuity::fin_gate(s, i)
-                            && send_tcp_control(s, i, tcp::FIN | tcp::ACK, false)
-                        {
-                            let conn = &mut *s.tcp_conns.ptr_mut(i);
-                            conn.idle_timer = 0;
-                            conn.state = tcp::TcpState::FinWait1;
-                            s.tcp_idle_closed = s.tcp_idle_closed.wrapping_add(1);
-                            continuity::on_sent(s, i, seq, 0, true, &[]);
-                            continuity::on_state(s, i);
-                            let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8, 0);
-                        }
-                        i += 1;
-                        continue;
-                    }
-                }
-                // An acknowledgement the consumer's full channel refused
-                // when the segment carrying it arrived.
-                if conn.ack_told != conn.snd_una {
-                    report_ack(s, i, false);
-                }
-                let conn = &mut *s.tcp_conns.ptr_mut(i);
-                // RTO: if there is unacknowledged data and the timer expires,
-                // collapse cwnd, send again from SND.UNA (`retransmit`), and arm
-                // backoff. Karn: don't use the retransmit sample for RTT.
-                if conn.snd_nxt != conn.snd_una {
-                    conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
-                    if tcp::rto_elapsed(conn) {
-                        tcp::on_rto(conn);
-                        let seq = conn.snd_una;
-                        conn.retransmit_timer = 0;
-                        // Exponential backoff — double RTO for next timeout.
-                        tcp::rto_backoff(conn);
-                        conn.rtt_active = false; // Karn's algorithm
+                    conn.retries += 1;
+                    tcp::on_rto(conn);
+                    let seq = conn.snd_una;
+                    conn.retransmit_timer = 0;
+                    // Exponential backoff — double RTO for next timeout.
+                    tcp::rto_backoff(conn);
+                    conn.rtt_active = false; // Karn's algorithm
+                    if st == tcp::TcpState::FinWait1 && seq.wrapping_add(1) == conn.snd_nxt {
+                        // Only our FIN is outstanding: it goes again at
+                        // its own sequence number.
+                        let _ = send_tcp_control(s, i, tcp::FIN | tcp::ACK, true);
+                    } else {
                         retransmit(s, i, seq);
                     }
-                } else {
-                    conn.retransmit_timer = 0;
                 }
+            } else if window_closed {
+                // Persist (RFC 9293 §3.8.6.1): the peer's window is
+                // closed on staged bytes, and the acknowledgement that
+                // reopens it may have been lost — one byte is sent past
+                // the window on the RTO schedule to draw a fresh one.
+                // A window that stays closed through `tcp_retries`
+                // probes ends the connection: a peer that will not
+                // read is holding a block and, past the block, its
+                // lane.
+                conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
+                if tcp::rto_elapsed(conn) {
+                    if conn.retries >= s.tcp_retries {
+                        give_up(s, i, true);
+                        return;
+                    }
+                    conn.retries += 1;
+                    conn.retransmit_timer = 0;
+                    tcp::rto_backoff(conn);
+                    s.tcp_persist_probes = s.tcp_persist_probes.wrapping_add(1);
+                    send_window_probe(s, i);
+                }
+            } else if s.tcp_keepalive_ticks != 0
+                && st != tcp::TcpState::FinWait1
+                && conn.idle_timer >= s.tcp_keepalive_ticks
+            {
+                // Keepalive: silence past `tcp_keepalive_s` with nothing
+                // in flight. A probe every RTO, without backoff (there is
+                // no congestion to back off from); `tcp_retries` of them
+                // unanswered end the connection. An acknowledgement
+                // clears the count.
+                conn.retransmit_timer = conn.retransmit_timer.saturating_add(1);
+                if tcp::rto_elapsed(conn) {
+                    if conn.retries >= s.tcp_retries {
+                        give_up(s, i, true);
+                        return;
+                    }
+                    conn.retries += 1;
+                    conn.retransmit_timer = 0;
+                    s.tcp_keepalive_probes = s.tcp_keepalive_probes.wrapping_add(1);
+                    let _ = send_tcp_keepalive(s, i);
+                }
+            } else {
+                conn.retransmit_timer = 0;
             }
-            _ => {}
         }
-        i += 1;
+        _ => {}
     }
+}
+
+/// Give connection `i` up: its peer has not answered `tcp_retries`
+/// retransmissions or probes, or FIN-WAIT-2 ran out. The connection is
+/// reset — the peer, if it is there, learns it at once — and the consumer
+/// is told `TIMED_OUT` (`timed_out`, when it has not closed itself) and then
+/// `CLOSED_GONE` through the close-notification latch, which frees the slot
+/// under the id-reservation rule as any other end does.
+unsafe fn give_up(s: &mut IpState, i: usize, timed_out: bool) {
+    s.tcp_retries_exhausted = s.tcp_retries_exhausted.wrapping_add(1);
+    if continuity::rst_gate(s, i) {
+        let _ = send_tcp_control(s, i, tcp::RST | tcp::ACK, false);
+    }
+    if timed_out && !(*s.tcp_conns.ptr(i)).consumer_closed {
+        let _ = net_send_error(s, i as u16, answer::TIMED_OUT as i8, 0);
+    }
+    sbuf_release(s, i);
+    let c = &mut *s.tcp_conns.ptr_mut(i);
+    c.state = tcp::TcpState::Closed;
+    c.fin_pending = false;
+    c.pending_close_notify = NOTIFY_CLOSED;
+}
+
+/// A zero-window probe for connection `i`: one byte of its staged bytes,
+/// sent past the peer's window at `SND.NXT` (RFC 9293 §3.8.6.1). The peer
+/// either takes it, acknowledging it with its window, or refuses it with an
+/// acknowledgement carrying its window; either answer is what was wanted.
+/// The byte is allocated as any sent byte is: kept here when this module
+/// retains, and resent on the RTO schedule if it is lost.
+unsafe fn send_window_probe(s: &mut IpState, i: usize) {
+    let c = &*s.tcp_conns.ptr(i);
+    if c.sbuf == tcp::SBUF_NONE || tcp::staged(c) == 0 || s.loopback_peer[i] >= 0 {
+        return;
+    }
+    let cap = s.send_pool.grant();
+    let sent = c.snd_nxt.wrapping_sub(c.sbuf_seq);
+    let ((at, _), _) = send_pool::runs(c.sbuf_head.wrapping_add(sent), 1, cap);
+    let seq = c.snd_nxt;
+    let retained = sbuf_retains(s, i);
+    let byte = [*s.send_pool.view(c.sbuf).as_ptr().add(at)];
+    let kept: &[u8] = if retained { &byte } else { &[] };
+    if !continuity::send_gate(s, i, seq, 1, kept) || !send_tcp_data(s, i, byte.as_ptr(), 1) {
+        return;
+    }
+    continuity::on_sent(s, i, seq, 1, false, kept);
+    // The byte left the staged part of the block: it is now in flight
+    // (kept, when this module retains) or gone (the consumer keeps it).
+    sbuf_trim(s, i);
+}
+
+/// A keepalive probe for connection `i` (RFC 1122 §4.2.3.6): an empty
+/// segment one before `SND.NXT`, which the peer answers with an
+/// acknowledgement whether or not it has anything to say.
+unsafe fn send_tcp_keepalive(s: &mut IpState, i: usize) -> bool {
+    let c = &mut *s.tcp_conns.ptr_mut(i);
+    if s.loopback_peer[i] >= 0 || c.is_datagram {
+        return false;
+    }
+    // `send_tcp_control` sends at `SND.NXT`; the probe sits one behind it,
+    // so the number is stepped back around the send and restored.
+    let nxt = c.snd_nxt;
+    c.snd_nxt = nxt.wrapping_sub(1);
+    let sent = send_tcp_control(s, i, tcp::ACK, false);
+    (*s.tcp_conns.ptr_mut(i)).snd_nxt = nxt;
+    sent
 }
 
 // ============================================================================
@@ -13192,7 +14101,19 @@ pub mod test_helpers {
     //! exercised directly. Using them outside of `cfg(test)` is a
     //! contract violation — the kernel should never need them.
 
-    use super::{arp, arp_tab, tcp, IpDrops, IpState};
+    use super::{arp, arp_pending, arp_tab, csum, dev_millis, tcp, v6t, IpDrops, IpState};
+
+    /// The Internet checksum of `data` as the module computes it.
+    pub fn internet_checksum(data: &[u8]) -> u16 {
+        // SAFETY: the slice's pointer and length.
+        unsafe { csum::finish(csum::sum(0, data.as_ptr(), data.len())) }
+    }
+
+    /// `adjust` as the module uses it to move a transport checksum between
+    /// pseudo-headers.
+    pub fn checksum_adjust(field: u16, removed: u32, added: u32) -> u16 {
+        csum::adjust(field, removed, added)
+    }
 
     /// How many entries of the connection index are occupied.
     ///
@@ -13441,7 +14362,12 @@ pub mod test_helpers {
 
     /// Half-open occupancy at which cookie mode engages, for a test that must
     /// cross it without restating the derivation.
-    pub const SYN_COOKIE_WATERMARK: u16 = tcp::SYN_COOKIE_WATERMARK;
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `IpState`.
+    pub unsafe fn syn_cookie_watermark(state: *const u8) -> u32 {
+        super::syn_cookie_watermark(&*(state as *const IpState))
+    }
 
     /// Local port latched on a connection slot.
     ///
@@ -13478,6 +14404,8 @@ pub mod test_helpers {
         pub rcv_wnd: u16,
         pub dup_ack_count: u8,
         pub chal_budget: u8,
+        /// Reorder slots holding a segment.
+        pub reorder_slots: u8,
         pub is_datagram: bool,
         pub local_slot: u16,
         pub owner_tag: u16,
@@ -13487,6 +14415,14 @@ pub mod test_helpers {
         pub flags: u8,
         /// Bytes this module keeps of what the connection sent.
         pub sbuf_len: u32,
+        /// Bytes handed down and not yet sent.
+        pub staged: u32,
+        /// A close owed behind the staged bytes.
+        pub fin_pending: bool,
+        /// Unanswered retransmissions or probes.
+        pub retries: u8,
+        /// The close notification latched on the slot (`NOTIFY_*`).
+        pub notify: u8,
     }
 
     /// The send pool: `(blocks backed, blocks free, takes, misses)`.
@@ -13636,6 +14572,7 @@ pub mod test_helpers {
             rcv_wnd: c.rcv_wnd,
             dup_ack_count: c.dup_ack_count,
             chal_budget: c.chal_budget,
+            reorder_slots: c.reorder_slots.iter().filter(|r| r.valid).count() as u8,
             is_datagram: c.is_datagram,
             local_slot: c.local_slot,
             owner_tag: c.owner_tag,
@@ -13646,6 +14583,10 @@ pub mod test_helpers {
             } else {
                 c.sbuf_len
             },
+            staged: tcp::staged(c),
+            fin_pending: c.fin_pending,
+            retries: c.retries,
+            notify: c.pending_close_notify,
         }
     }
 
@@ -13694,6 +14635,7 @@ pub mod test_helpers {
             rcv_wnd: c.rcv_wnd,
             dup_ack_count: c.dup_ack_count,
             chal_budget: c.chal_budget,
+            reorder_slots: c.reorder_slots.iter().filter(|r| r.valid).count() as u8,
             is_datagram: c.is_datagram,
             local_slot: c.local_slot,
             owner_tag: c.owner_tag,
@@ -13704,6 +14646,10 @@ pub mod test_helpers {
             } else {
                 c.sbuf_len
             },
+            staged: tcp::staged(c),
+            fin_pending: c.fin_pending,
+            retries: c.retries,
+            notify: c.pending_close_notify,
         }
     }
 
@@ -13732,7 +14678,7 @@ pub mod test_helpers {
         let s = &*(state as *const IpState);
         for e in arp_tab(s).iter() {
             if e.valid && e.ip == ip {
-                return Some((e.mac, e.pinned, e.pin_count, e.revalidate));
+                return Some((e.mac, e.pinned, e.pin_count, e.probe));
             }
         }
         None
@@ -13745,23 +14691,52 @@ pub mod test_helpers {
     /// `state` must point to an initialised `IpState`.
     pub unsafe fn seed_arp(state: *mut u8, ip: u32, mac: [u8; 6]) {
         let s = &mut *(state as *mut IpState);
-        arp::insert(arp_tab(s), ip, mac, 0);
+        let now = dev_millis(&*s.syscalls) as u32;
+        arp::insert(arp_tab(s), ip, mac, now);
     }
 
-    /// Force ARP aging forward by `passes` maintenance ticks.
+    /// Addresses with a resolution outstanding.
     ///
     /// # Safety
     /// `state` must point to an initialised `IpState`.
-    pub unsafe fn age_arp(state: *mut u8, passes: u32) -> u32 {
-        let s = &mut *(state as *mut IpState);
-        let mut revalidations = 0;
-        let mut i = 0;
-        while i < passes {
-            revalidations += arp::age_entries(arp_tab(s));
-            i += 1;
+    pub unsafe fn arp_pending_count(state: *const u8) -> u32 {
+        let s = &*(state as *const IpState);
+        arp::pending_count(arp_pending(s))
+    }
+
+    /// IPv6 peer view for `addr`: `(mac, state, pins, probe)`.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `IpState`.
+    pub unsafe fn v6_peer(state: *const u8, addr: &[u8; 16]) -> Option<([u8; 6], u8, u16, u8)> {
+        let s = &*(state as *const IpState);
+        for p in v6t::peer_tab(s).iter() {
+            if p.state != v6t::PEER_FREE && p.addr == *addr {
+                return Some((p.mac, p.state, p.pins, p.probe));
+            }
         }
-        s.drops.arp_pin_revalidate = s.drops.arp_pin_revalidate.wrapping_add(revalidations);
-        revalidations
+        None
+    }
+
+    /// IPv6 peer entries in use, and the table's size.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `IpState`.
+    pub unsafe fn v6_peers(state: *const u8) -> (usize, usize) {
+        let s = &*(state as *const IpState);
+        let used = v6t::peer_tab(s)
+            .iter()
+            .filter(|p| p.state != v6t::PEER_FREE)
+            .count();
+        (used, s.v6_peer_len as usize)
+    }
+
+    /// The IPv6 translation counters.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `IpState`.
+    pub unsafe fn v6t_stats(state: *const u8) -> v6t::V6tStats {
+        (*(state as *const IpState)).v6t_stats
     }
 
     /// Drive one periodic ARP maintenance pass.
@@ -13788,6 +14763,14 @@ pub mod test_helpers {
     /// `state` must point to an initialised `IpState`.
     pub unsafe fn dhcp_xid(state: *const u8) -> u32 {
         (*(state as *const IpState)).dhcp.xid
+    }
+
+    /// The resolver address in use.
+    ///
+    /// # Safety
+    /// `state` must point to an initialised `IpState`.
+    pub unsafe fn dns_server(state: *const u8) -> u32 {
+        (*(state as *const IpState)).dns_server
     }
 
     /// Overwrite the DHCP client's exchange state so a test can drive a
@@ -13901,7 +14884,7 @@ pub mod test_helpers {
     /// only for the call; tests run single-threaded so no aliasing.
     /// Free slots the allocator's stack currently names.
     pub unsafe fn free_stack_len(state: *const u8) -> usize {
-        (*(state as *const IpState)).free_top as usize
+        (*(state as *const IpState)).free_len as usize
     }
 
     /// Slots examined by the allocator's rebuild and window scans so far.

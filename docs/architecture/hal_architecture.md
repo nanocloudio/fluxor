@@ -51,7 +51,7 @@ logic — lives in modules.
 |                          (PIC modules)                             |
 +--------------------------------------------------------------------+
 |                          Driver Layer                              |
-|        cyw43, enc28j60, virtio_net, sd, st7701s, gt911, i2s ...    |
+|   cyw43, rp1_gem, enc28j60, virtio_net, sd, st7701s, gt911, i2s ...|
 |                          (PIC modules)                             |
 +--------------------------------------------------------------------+
                     Stable Syscall ABI (provider_open/call/query/close)
@@ -245,9 +245,21 @@ a clear diagnostic.
 ### UART
 
 Byte-stream serial I/O. Used by drivers for hardware that exposes a
-serial command interface (for example the CH9120 TCP/IP offload chip)
-and by the kernel itself for log output. Like SPI and I2C, UART buses
-are declared in the config and brought up before module instantiation.
+serial command interface (for example the CH9120 TCP/IP offload chip),
+by `link` for its audio and control frames, and by the kernel itself for
+log output. Like SPI and I2C, UART buses are declared in the config and
+brought up before module instantiation.
+
+The contract (`crates/fluxor-abi/src/contracts/hal/uart.rs`) keeps a
+transmit and a receive ring per bus in the provider. `READ` and `WRITE`
+share one form, `uart::io`: the bytes travel in `data` and nothing in
+`arg` (a provider refuses a call that carries one), and the answer is the
+count moved from the front of `data` — a `WRITE` queues a prefix and
+answers its length (0 when the ring is full), a `READ` fills a prefix and
+answers its length (0 when nothing has arrived). Nothing waits; a caller
+resumes from the count. `POLL` answers the bytes queued and not yet on the
+wire. The harness suite `uart_pl011_io` round-trips the form through the
+provider's own dispatch.
 
 ### Timers
 

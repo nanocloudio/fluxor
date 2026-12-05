@@ -122,6 +122,7 @@ const OFF_SESSION_ID: usize = 0;
 const OFF_RESULT: usize = 4;
 const OFF_FLAGS: usize = 24;
 const OFF_FP_LEN: usize = 29;
+const OFF_PRINCIPAL_LEN: usize = 30;
 
 /// Session id: the connection id in the low 16 bits, and in the high 16 the
 /// session's generation — the one its `MSG_ACCEPTED` / `MSG_CONNECTED`
@@ -200,6 +201,28 @@ pub fn fingerprint(payload: &[u8]) -> Option<&[u8]> {
         return None;
     }
     Some(&payload[PAYLOAD_FIXED..PAYLOAD_FIXED + n])
+}
+
+/// The principal the handshake verified — under a URI profile the SAN that
+/// satisfied it (a SPIFFE ID, say) — or `None` when this record does not
+/// bind an identity, names no principal, or is truncated.
+///
+/// Whole or nothing, as [`fingerprint`]: the writer drops a principal it
+/// did not verify, so one present here was checked, and half of one is
+/// another name.
+#[inline]
+pub fn principal(payload: &[u8]) -> Option<&[u8]> {
+    if !binds_identity(payload) {
+        return None;
+    }
+    let fp = payload[OFF_FP_LEN] as usize;
+    let n =
+        u16::from_le_bytes([payload[OFF_PRINCIPAL_LEN], payload[OFF_PRINCIPAL_LEN + 1]]) as usize;
+    let at = PAYLOAD_FIXED + fp;
+    if n == 0 || n > MAX_PRINCIPAL || payload.len() < at + n {
+        return None;
+    }
+    Some(&payload[at..at + n])
 }
 
 /// Split a framed record into `(msg_type, payload)`, or `None` when the frame

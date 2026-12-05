@@ -235,10 +235,50 @@ protection is the AES-ECB mask. A client rejects any other suite in
 the ServerHello.
 
 Features beyond the base transport: Retry with HMAC retry tokens
-(`require_retry`), 0-RTT with single-use tickets (`enable_0rtt`), ALPN
-configuration (`alpn`), connection migration with
+(`require_retry`), one-round-trip resumption with single-use tickets (a
+client dials again with the ticket its authority issued; no early data
+is offered or accepted, and `enable_0rtt` is refused at construction),
+ALPN configuration (`alpn`), connection migration with
 PATH_CHALLENGE / PATH_RESPONSE (enabled unless `disable_migration`),
-key update, and RFC 9221 datagrams.
+key update, stateless reset, and RFC 9221 datagrams.
+
+What the module holds itself to on the wire, independent of
+configuration:
+
+- A client authenticates the server it dials or its graph says that it
+  does not: `peer_auth: ca_dns` verifies the chain to `trust` and the
+  name to the authority, `peer_auth: insecure_no_verify` encrypts to the
+  peer without authenticating it and is logged at construction, and a
+  client with neither profile refuses to construct.
+- No datagram exceeds `SEND_DATAGRAM_MAX` (1200 bytes, the floor every
+  path carries) or the peer's `max_udp_payload_size`, whichever is
+  smaller; a peer advertising less than 1200 is a transport-parameter
+  error. A stateless refusal is padded to the datagram that drew it and
+  never beyond it.
+- Key updates follow RFC 9001 §6: a second update before a packet of the
+  current phase has been acknowledged, or a packet of the retired phase
+  numbered above the current one's first, ends the connection with
+  `KEY_UPDATE_ERROR`; the sender rotates before `AEAD_CONFIDENTIALITY_LIMIT`
+  packets under one key and the receiver ends the connection at the
+  `AEAD_INTEGRITY_LIMIT` of failed authentications (`AEAD_LIMIT_REACHED`
+  when neither is possible).
+- A connection slot taken again before its ephemeral key was renewed
+  draws a fresh one: no key pair serves two connections.
+- A receiver holds the sender to its windows (RFC 9000 §4): data past a
+  stream's or the connection's window is `FLOW_CONTROL_ERROR`; data past
+  a declared final size, a FIN at another size, or a RESET_STREAM below
+  what has arrived is `FINAL_SIZE_ERROR`.
+- A connection ends the way RFC 9000 §10 describes: after sending
+  CONNECTION_CLOSE the endpoint is closing for three probe timeouts and
+  answers a late packet with the close again, at most once a probe
+  timeout; after receiving one (or a stateless reset) it drains, sending
+  nothing. Every connection ID this endpoint issues carries a stateless
+  reset token derived from the ID under an instance secret, so a
+  datagram for a connection it no longer holds draws a reset shorter
+  than the datagram, and a reset from the peer ends the connection.
+- CRYPTO data is reassembled incrementally: a packet's frames are placed
+  and the contiguous run delivered once per packet, so a packet of many
+  small frames costs its bytes, not a pass over the hold per frame.
 
 Channel surface: `net_in` / `net_out` carry datagram-contract frames
 to the network provider; `app_in` / `app_out` carry the mux-contract

@@ -30,6 +30,7 @@ pub mod crypto {
     pub mod sha256;
     pub mod sha3;
     pub mod sha384;
+    pub mod siphash;
     pub mod zeroize;
 }
 

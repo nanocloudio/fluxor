@@ -14,13 +14,15 @@
 // The same layering as `p256.rs`, and the same claims: field and scalar
 // arithmetic run fixed trip counts with masked corrections; point
 // addition and doubling compute the generic case, the doubling and the
-// identity outcomes and select between them under masks; the ladder is
-// one addition and one doubling per bit with a masked swap; the Fermat
+// identity outcomes and select between them under masks; `k · G` is a
+// four-tooth comb over `G384_COMB` and `k · P` a fixed window with a
+// scanning table lookup, both with a fixed schedule; the Fermat
 // inversions run the public exponents `p - 2` and `n - 2`. The named
 // exceptions are the same too: the RFC 6979 retry, the admission checks
 // that report their decision, the low-s branch on a published value, and
-// ECDSA verification, which handles only public inputs and uses a
-// variable-time inversion for them.
+// ECDSA verification, which handles only public inputs and walks
+// `u1 · G + u2 · Q` jointly with direct table indexing and a variable-time
+// inversion.
 //
 // This file is mounted beside `p256.rs` in one scope, so every
 // curve-specific identifier carries `384` or `p384`. `der_int_into` is
@@ -28,6 +30,7 @@
 // name.
 
 use crate::crypto::hmac::{hmac, HashAlg};
+use crate::crypto::p256::ct_eq_u64;
 use crate::crypto::zeroize::zeroize;
 
 pub type U384 = [u64; 6];
@@ -444,6 +447,7 @@ pub fn fn384_mul_plain(a: &U384, b: &U384) -> U384 {
 // Points, Jacobian coordinates, all field elements in Montgomery form.
 // ============================================================================
 
+#[derive(Clone, Copy)]
 pub struct Jacobian384 {
     pub x: U384,
     pub y: U384,
@@ -455,23 +459,6 @@ pub fn ct_select_point384(a: &Jacobian384, b: &Jacobian384, mask: u64) -> Jacobi
         x: ct_select_u384(&a.x, &b.x, mask),
         y: ct_select_u384(&a.y, &b.y, mask),
         z: ct_select_u384(&a.z, &b.z, mask),
-    }
-}
-
-pub fn ct_swap384(a: &mut Jacobian384, b: &mut Jacobian384, condition: u8) {
-    let mask = (condition as u64).wrapping_neg();
-    let mut i = 0;
-    while i < 6 {
-        let tx = mask & (a.x[i] ^ b.x[i]);
-        a.x[i] ^= tx;
-        b.x[i] ^= tx;
-        let ty = mask & (a.y[i] ^ b.y[i]);
-        a.y[i] ^= ty;
-        b.y[i] ^= ty;
-        let tz = mask & (a.z[i] ^ b.z[i]);
-        a.z[i] ^= tz;
-        b.z[i] ^= tz;
-        i += 1;
     }
 }
 
@@ -658,16 +645,543 @@ pub fn p384_decode_private_scalar(private_key: &[u8; 48]) -> Option<U384> {
 }
 
 // ============================================================================
-// Resumable scalar multiplication: the Montgomery ladder, `bits_per_step`
-// bits per call, then the Fermat inversion of the result's `z` behind it
-// so the affine conversion of a secret result is stepped too.
+// Fixed-base tables for G, in the Montgomery form: x limbs then y limbs,
+// little-endian. Scalar tables of integers are PIC-safe.
 // ============================================================================
 
-pub struct ScalarMulState384 {
+/// The four-tooth comb for `k · G`: entry `idx` is the affine point `sum
+/// of 2^(96t) · G over the set bits t of idx`. Entry 0 would be the
+/// identity; the comb never adds it.
+static G384_COMB: [[u64; 12]; 16] = [
+    [
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+    ],
+    [
+        0x3dd0756649c0b528,
+        0x20e378e2a0d6ce38,
+        0x879c3afc541b4d6e,
+        0x6454868459a30eff,
+        0x812ff723614ede2b,
+        0x4d3aadc2299e1513,
+        0x23043dad4b03a4fe,
+        0xa1bfa8bf7bb4a9ac,
+        0x8bade7562e83b050,
+        0xc6c3521968f4ffd9,
+        0xdd8002263969a840,
+        0x2b78abc25a15c5e9,
+    ],
+    [
+        0x24480c57f26feef9,
+        0xc31a26943a0e1240,
+        0x735002c3273e2bc7,
+        0x8c42e9c53ef1ed4c,
+        0x028babf67f4948e8,
+        0x6a502f438a978632,
+        0xf5f13a46b74536fe,
+        0x1d218babd8a9f0eb,
+        0x30f36bcc37232768,
+        0xc5317b31576e8c18,
+        0xef1d57a69bbcb766,
+        0x917c4930b3e3d4dc,
+    ],
+    [
+        0x11426e2ee349ddd0,
+        0x9f117ef99b2fc250,
+        0xff36b480ec0174a6,
+        0x4f4bde7618458466,
+        0x2f2edb6d05806049,
+        0x8adc75d119dfca92,
+        0xa619d097b7d5a7ce,
+        0x874275e5a34411e9,
+        0x5403e0470da4b4ef,
+        0x2ebaafd977901d8f,
+        0x5e63ebcea747170f,
+        0x12a369447f9d8036,
+    ],
+    [
+        0x378205de2f9fbe67,
+        0xc4afcb837f728e44,
+        0xdbcec06c682e00f1,
+        0xf2a145c3114d5423,
+        0xa01d98747a52463e,
+        0xfc0935b17d717b0a,
+        0x9653bc4fd4d01f95,
+        0x9aa83ea89560ad34,
+        0xf77943dcaf8e3f3f,
+        0x70774a10e86fe16e,
+        0x6b62e6f1bf9ffdcf,
+        0x8a72f39e588745c9,
+    ],
+    [
+        0x73ade4da2341c342,
+        0xdd326e54ea704422,
+        0x336c7d983741cef3,
+        0x1eafa00d59e61549,
+        0xcd3ed892bd9a3efd,
+        0x03faf26cc5c6c7e4,
+        0x087e2fcf3045f8ac,
+        0x14a65532174f1e73,
+        0x2cf84f28fe0af9a7,
+        0xddfd7a842cdc935b,
+        0x4c0f117b6929c895,
+        0x356572d64c8bcfcc,
+    ],
+    [
+        0xfab086073f3b236f,
+        0x19e9d41d81e221da,
+        0xf3f6571e3927b428,
+        0x4348a9337550f1f6,
+        0x7167b996a85e62f0,
+        0x62d437597f5452bf,
+        0xd85feb9ef2955926,
+        0x440a561f6df78353,
+        0x389668ec9ca36b59,
+        0x052bf1a1a22da016,
+        0xbdfbff72f6093254,
+        0x94e50f28e22209f3,
+    ],
+    [
+        0x90b2e5b33062e8af,
+        0xa8572375e8a3d369,
+        0x3fe1b00b201db7b1,
+        0xe926def0ee651aa2,
+        0x6542c9beb9b10ad7,
+        0x098e309ba2fcbe74,
+        0x779deeb3fff1d63f,
+        0x23d0e80a20bfd374,
+        0x8452bb3b8768f797,
+        0xcf75bb4d1f952856,
+        0x8fe6b40029ea3faa,
+        0x12bd3e4081373a53,
+    ],
+    [
+        0x070d34e116973cf4,
+        0x20aee08b7e4f34f7,
+        0x269af9b95eb8ad29,
+        0xdde0a036a6a45dda,
+        0xa18b528e63df41e0,
+        0x03cc71b2a260df2a,
+        0x24a6770aa06b1dd7,
+        0x5bfa9c119d2675d3,
+        0x73c1e2a196844432,
+        0x3660558d131a6cf0,
+        0xb0289c832ee79454,
+        0xa6aefb01c6d8ddcd,
+    ],
+    [
+        0xba1464b401ab5245,
+        0x9b8d0b6dc48d93ff,
+        0x939867dc93ad272c,
+        0xbebe085eae9fdc77,
+        0x73ae5103894ea8bd,
+        0x740fc89a39ac22e1,
+        0x5e28b0a328e23b23,
+        0x2352722ee13104d0,
+        0xf4667a18b0a2640d,
+        0xac74a72e49bb37c3,
+        0x79f734f0e81e183a,
+        0xbffe5b6c3fd9c0eb,
+    ],
+    [
+        0x03cf292200623f3b,
+        0x095c71115f29ebff,
+        0x42d7224780aa6823,
+        0x044c7ba17458c0b0,
+        0xca62f7ef0959ec20,
+        0x40ae2ab7f8ca929f,
+        0xb8c5377aa927b102,
+        0x398a86a0dc031771,
+        0x04908f9dc216a406,
+        0xb423a73a918d3300,
+        0x634b0ff1e0b94739,
+        0xe29de7252d69f697,
+    ],
+    [
+        0x744d14008435af04,
+        0x5f255b1dfec192da,
+        0x1f17dc12336dc542,
+        0x5c90c2a7636a68a8,
+        0x960c9eb77704ca1e,
+        0x9de8cf1e6fb3d65a,
+        0xc60fee0d511d3d06,
+        0x466e2313f9eb52c7,
+        0x743c0f5f206b0914,
+        0x42f55bac2191aa4d,
+        0xcefc7c8fffebdbc2,
+        0xd4fa6081e6e8ed1c,
+    ],
+    [
+        0x867db63998683186,
+        0xfb5cf424ddcc4ea9,
+        0xcc9a7ffed4f0e7bd,
+        0x7c57f71c7a779f7e,
+        0x90774079d6b25ef2,
+        0x90eae903b4081680,
+        0xdf2aae5e0ee1fceb,
+        0x3ff1da24e86c1a1f,
+        0x80f587d6ca193edf,
+        0xa5695523dc9b9d6a,
+        0x7b84090085920303,
+        0x1efa4dfcba6dbdef,
+    ],
+    [
+        0xfbd838f9e0540015,
+        0x2c323946c39077dc,
+        0x8b1fb9e6ad619124,
+        0x9612440c0ca62ea8,
+        0x9ad9b52c2dbe00ff,
+        0xf52abaa1ae197643,
+        0xd0e898942cac32ad,
+        0xdfb79e4262a98f91,
+        0x65452ecf276f55cb,
+        0xdb1ac0d27ad23e12,
+        0xf68c5f6ade4986f0,
+        0x389ac37b82ce327d,
+    ],
+    [
+        0xcd96866db8a9e8c9,
+        0xa11963b85bb8091e,
+        0xc7f90d53045b3cd2,
+        0x755a72b580f36504,
+        0x46f8b39921d3751c,
+        0x4bffdc9153c193de,
+        0xcd15c049b89554e7,
+        0x353c6754f7a26be6,
+        0x79602370bd41d970,
+        0xde16470b12b176c0,
+        0x56ba117540c8809d,
+        0xe2db35c3e435fb1e,
+    ],
+    [
+        0xd71e4aab6328e33f,
+        0x5486782baf8136d1,
+        0x07a4995f86d57231,
+        0xf1f0a5bd1651a968,
+        0xa5dc5b2476803b6d,
+        0x5c587cbc42dda935,
+        0x2b6cdb32bae8b4c0,
+        0x66d1598bb1331138,
+        0x4a23b2d25d7e9614,
+        0x93e402a674a8c05d,
+        0x45ac94e6da7ce82e,
+        0xeb9f8281e463d465,
+    ],
+];
+
+/// `i · G` for `i` in `0..16`: the fixed-base half of the verification
+/// walk, which indexes it directly (public inputs). Entry 0 is unused.
+static G384_WINDOW: [[u64; 12]; 16] = [
+    [
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+    ],
+    [
+        0x3dd0756649c0b528,
+        0x20e378e2a0d6ce38,
+        0x879c3afc541b4d6e,
+        0x6454868459a30eff,
+        0x812ff723614ede2b,
+        0x4d3aadc2299e1513,
+        0x23043dad4b03a4fe,
+        0xa1bfa8bf7bb4a9ac,
+        0x8bade7562e83b050,
+        0xc6c3521968f4ffd9,
+        0xdd8002263969a840,
+        0x2b78abc25a15c5e9,
+    ],
+    [
+        0xc8229e55783dde91,
+        0x8e6c8f2e022b53f0,
+        0x3504e6f0ff9d48a1,
+        0xda821495f0687f50,
+        0x9c90a4fd2de4b506,
+        0xdb93b776427460c3,
+        0x42ea84633140bfda,
+        0xe8e8e4a8c2aaccd8,
+        0x15e4f18bdc588258,
+        0x09f1fe415172bad9,
+        0x070d430900b0e684,
+        0xe34947f7123df0c2,
+    ],
+    [
+        0x05e4dbe6c1dc4073,
+        0xc54ea9fff04f779c,
+        0x6b2034e9a170ccf0,
+        0x3a48d732d51c6c3e,
+        0xe36f7e2d263aa470,
+        0xd283fe68e7c1c3ac,
+        0x7e284821c04ee157,
+        0x92d789a77ae0e36d,
+        0x132663c04ef67446,
+        0x68012d5ad2e1d0b4,
+        0xf6db68b15102b339,
+        0x465465fc983292af,
+    ],
+    [
+        0x0aae8477ebb68f2c,
+        0x30594ccbee0421e3,
+        0x2e4f153b0aecac46,
+        0x078358d4736400ad,
+        0xfb40f647d685d979,
+        0xcfeee6dd34179228,
+        0x54f3e8e79b3a03b2,
+        0xe74bb7f17bfec97e,
+        0x8e3e61a34c542ad1,
+        0x147162d30418c693,
+        0xe607b9e33820017d,
+        0x50946875303df319,
+    ],
+    [
+        0xbb595eba68f1f0df,
+        0xc185c0cbcc873466,
+        0x7f1eb1b5293c703b,
+        0x60db2cf5aacc05e6,
+        0xc676b987e2e8e4c6,
+        0xe1bb26b11d178ffb,
+        0x2b694ba07073fa21,
+        0x22c16e2e72f34566,
+        0x80b61b3101c35b99,
+        0x4b237faf982c0411,
+        0xe6c5944024de236d,
+        0x4db1c9d6e209e4a3,
+    ],
+    [
+        0x7eb5c9317d56dad8,
+        0xcb2454b339d3413a,
+        0xec52930f580d57f2,
+        0x2a33f6661bdf6015,
+        0x4f0f6a962b02d33b,
+        0xc482e189f0430c40,
+        0x3f62b16ea7b08203,
+        0x739ac69d5b3d4dce,
+        0x8bd4bffcb79e33b0,
+        0x93c9e5f61b546f05,
+        0x586d8ededf21559a,
+        0xc9962152af2a9eba,
+    ],
+    [
+        0xdf13b9d17d69222b,
+        0x4ce6415f874774b1,
+        0x731edcf8211faa95,
+        0x5f4215d1659753ed,
+        0xf893db589db2df55,
+        0x932c9f811c89025b,
+        0x0996b2207706a61e,
+        0x135349d5a8641c79,
+        0x65aad76f50130844,
+        0x0ff37c0401fff780,
+        0xf57f238e693b0706,
+        0xd90a16b6af6c9b3e,
+    ],
+    [
+        0x23f60a05dd9bcbba,
+        0x9e336de5ae9b587a,
+        0x1c5c2e7193d7e30f,
+        0x1d9aebd64f3ddb37,
+        0x1c7b5fe116b66423,
+        0x5db4f184349cd9b1,
+        0x0d2cfe83e6655a44,
+        0x836dbb36b7e55e87,
+        0x701754bf7d8686e4,
+        0xe9923263a42dbba2,
+        0x7008d943c48ecf0e,
+        0x3c0c6dd70d27ef61,
+    ],
+    [
+        0x2f5d200e2353b92f,
+        0xe35d87293fd7e4f9,
+        0x26094833a96d745d,
+        0xdc351dc13cbfff3f,
+        0x26d464c6dad54d6a,
+        0x5cab1d1d53636c6a,
+        0xf2813072b18ec0b0,
+        0x3777e270d742aa2f,
+        0x27f061c7033ca7c2,
+        0xa6ecaccc68ead0d8,
+        0x7d9429f4ee69a754,
+        0xe770633431e8f5c6,
+    ],
+    [
+        0x845539d3c8d99c02,
+        0x2a15a9a6e58d6787,
+        0xe9f6368eab225fa3,
+        0x54a612d7eb32cabe,
+        0xc2f646025c4845ec,
+        0xa91a5280db1c212e,
+        0xbb971f78e67b5fce,
+        0x03a530eb13b9e85c,
+        0x592ac0ba794eabfd,
+        0x81961b8ccfd7fd1d,
+        0x3e03370a47a9b8aa,
+        0x6eb995bec80174e8,
+    ],
+    [
+        0xc7708b19b68b8c7d,
+        0x4532077c44377aba,
+        0x0dcc67706cdad64f,
+        0x01b8bf56147b6602,
+        0xf8d89885f0561d79,
+        0x9c19e9fc7ba9c437,
+        0x764eb146bdc4ba25,
+        0x604fe46bac144b83,
+        0x3ce813298a77e780,
+        0x2e070f36fe9e682e,
+        0x41821d0c3a53287a,
+        0x9aa62f9f3533f918,
+    ],
+    [
+        0x3db8477270313de0,
+        0xd4258cc55d970420,
+        0x03aced26c8edfee1,
+        0xf67eb42235d77d83,
+        0x523c40dbcf9ab45c,
+        0x627b415f9c35b26d,
+        0xfacc45e48be55ed8,
+        0x80d60af627aa651a,
+        0x8c79848fd0e102ac,
+        0x40c64a4e66bed5af,
+        0x0329eab1f7942f0e,
+        0x0c6e430ef9c4af3d,
+    ],
+    [
+        0x9b7aeb7e75ccbdfb,
+        0xb25e28c5f6749a95,
+        0x8a7a8e4633b7d4ae,
+        0xdb5203a8d9c1bd56,
+        0xd2657265ed22df97,
+        0xb51c56e18cf23c94,
+        0xf4d394596c3d812d,
+        0xd8e88f1a87cae0c2,
+        0x789a2a48cf4d0fe3,
+        0xb7feac2dfec38d60,
+        0x81fdbd1c3b490ec3,
+        0x4617adb7cc6979e1,
+    ],
+    [
+        0x5865e5018f75244c,
+        0xd02225fb01ec909f,
+        0xca6b1af8b1f85c2a,
+        0x44ce05ff88957166,
+        0x8058994c5710c0c9,
+        0x46d227c432f6b1ba,
+        0xbe4b4a9003cb68e5,
+        0x540b8b82730a99d1,
+        0x1ecc8585e11dbbbf,
+        0x72445345d9c3b691,
+        0x647d24db13690a74,
+        0x4429839ddefbadf5,
+    ],
+    [
+        0x446ad8884709f4a9,
+        0x2b7210e2ec3dabd8,
+        0x83ccf19550e07b34,
+        0x59500917789b3075,
+        0x0fc01fd4eb085993,
+        0xfb62d26f4903026b,
+        0x2309cc9d6fe989bb,
+        0x61609cbd144bd586,
+        0x4b23d3a0de06610c,
+        0xdddc2866d898f470,
+        0x8733fc41400c5797,
+        0x5a68c6fed0bc2716,
+    ],
+];
+
+/// `G384_COMB[idx]` without branching on `idx` or using it as an address:
+/// every entry is read and the match is selected under a mask.
+pub fn ct_lookup_comb384(idx: u64) -> (U384, U384) {
+    let mut x = U384_ZERO;
+    let mut y = U384_ZERO;
+    let mut i = 0;
+    while i < 16 {
+        let mask = ct_eq_u64(i as u64, idx);
+        let e = &G384_COMB[i];
+        x = ct_select_u384(&x, &[e[0], e[1], e[2], e[3], e[4], e[5]], mask);
+        y = ct_select_u384(&y, &[e[6], e[7], e[8], e[9], e[10], e[11]], mask);
+        i += 1;
+    }
+    (x, y)
+}
+
+/// Column `i` of the comb: bits `i`, `96+i`, `192+i` and `288+i` of `k`.
+#[inline(always)]
+pub fn comb384_index(k: &U384, i: u32) -> u64 {
+    let bit = |b: u32| (k[(b >> 6) as usize] >> (b & 63)) & 1;
+    bit(i) | (bit(96 + i) << 1) | (bit(192 + i) << 2) | (bit(288 + i) << 3)
+}
+
+/// One comb column: `2·acc + G384_COMB[idx]`, with `idx` from column `i`
+/// of `k`. A zero column computes the addition anyway and keeps the
+/// doubling under a mask, so every column costs the same.
+pub fn comb384_column(acc: &Jacobian384, k: &U384, i: u32) -> Jacobian384 {
+    let d = acc.double();
+    let idx = comb384_index(k, i);
+    let (qx, qy) = ct_lookup_comb384(idx);
+    let sum = d.add_affine(&qx, &qy);
+    ct_select_point384(&sum, &d, ct_eq_u64(idx, 0))
+}
+
+/// `table[idx]` without branching on `idx` or using it as an address.
+pub fn ct_lookup_table384_16(table: &[Jacobian384; 16], idx: usize) -> Jacobian384 {
+    let mut out = Jacobian384 {
+        x: U384_ZERO,
+        y: U384_ZERO,
+        z: U384_ZERO,
+    };
+    let mut i = 0u64;
+    while i < 16 {
+        let mask = ct_eq_u64(i, idx as u64);
+        let entry = &table[i as usize];
+        out.x = ct_select_u384(&out.x, &entry.x, mask);
+        out.y = ct_select_u384(&out.y, &entry.y, mask);
+        out.z = ct_select_u384(&out.z, &entry.z, mask);
+        i += 1;
+    }
+    out
+}
+
+// ============================================================================
+// Resumable scalar multiplication: `k · G` by the comb and `k · P` by the
+// fixed window, `bits_per_step` budget bits per call, then the Fermat
+// inversion of the result's `z` behind it so the affine conversion of a
+// secret result is stepped too.
+//
+// The comb is `G384_COMB`, four teeth 96 bits apart: one doubling and one
+// mixed addition per column, 96 columns. The window walk is the one
+// `p256.rs` documents on `scalar_mul_ct`: a sixteen-entry table `i · P`,
+// built one entry per piece, then 96 nibbles of four doublings and one
+// addition each with a scanning lookup. Constant-time in the scalar on the
+// same terms. Budget: a nibble spends four bits, a column or a table entry
+// one.
+// ============================================================================
+
+/// `k · G` by the comb, stepped.
+pub struct CombMulState384 {
     pub r0: Jacobian384,
-    pub r1: Jacobian384,
     pub k: U384,
-    /// Next ladder bit, 383 down to 0; -1 = done.
+    /// Next comb column (or, under `ScalarMulState384`, nibble), 95 down
+    /// to 0; -1 = done.
     pub bit_index: i16,
     pub bits_per_step: u8,
     pub initialised: u8,
@@ -680,11 +1194,10 @@ pub struct ScalarMulState384 {
 pub const FERMAT384_BITS_PER_LADDER_BIT: u16 = 4;
 pub const INV384_DONE: u16 = 384;
 
-impl ScalarMulState384 {
+impl CombMulState384 {
     pub const fn empty() -> Self {
         Self {
             r0: Jacobian384::identity(),
-            r1: Jacobian384::identity(),
             k: U384_ZERO,
             bit_index: -1,
             bits_per_step: 0,
@@ -696,15 +1209,12 @@ impl ScalarMulState384 {
         }
     }
 
-    /// `k · P` for plain-form affine `P`. `bits_per_step == 0` runs the
-    /// whole ladder in one `step`.
-    pub fn new(k: &U384, px: &U384, py: &U384, bits_per_step: u8) -> Self {
-        let p = Jacobian384::from_affine_mont(&fp384_to_mont(px), &fp384_to_mont(py));
+    /// `k · G`. `bits_per_step == 0` runs the whole walk in one `step`.
+    pub fn new_base(k: &U384, bits_per_step: u8) -> Self {
         Self {
             r0: Jacobian384::identity(),
-            r1: p,
             k: *k,
-            bit_index: 383,
+            bit_index: 95,
             bits_per_step,
             initialised: 1,
             inv_result: U384_ZERO,
@@ -712,10 +1222,6 @@ impl ScalarMulState384 {
             inv_bit: 0,
             want_affine: 1,
         }
-    }
-
-    pub fn new_base(k: &U384, bits_per_step: u8) -> Self {
-        Self::new(k, &GX384, &GY384, bits_per_step)
     }
 
     /// The caller converts the (public) result its own way.
@@ -733,6 +1239,25 @@ impl ScalarMulState384 {
             && (self.want_affine == 0 || self.inv_bit >= INV384_DONE)
     }
 
+    fn budget(&self) -> i16 {
+        if self.bits_per_step == 0 {
+            i16::MAX
+        } else {
+            self.bits_per_step as i16
+        }
+    }
+
+    /// After the walk's last piece: the inversion starts from the result's
+    /// `z`, in this call only in run-to-completion mode.
+    fn walk_done(&mut self) {
+        self.inv_base = self.r0.z;
+        self.inv_result = fp384_one();
+        self.inv_bit = 0;
+        if self.bits_per_step == 0 {
+            self.step_inverse();
+        }
+    }
+
     pub fn step(&mut self) -> bool {
         if self.initialised == 0 {
             return false;
@@ -741,28 +1266,14 @@ impl ScalarMulState384 {
             self.step_inverse();
             return self.complete();
         }
-        let mut remaining: i16 = if self.bits_per_step == 0 {
-            i16::MAX
-        } else {
-            self.bits_per_step as i16
-        };
+        let mut remaining = self.budget();
         while remaining > 0 && self.bit_index >= 0 {
-            let bi = self.bit_index as u32;
-            let bit = ((self.k[(bi >> 6) as usize] >> (bi & 63)) & 1) as u8;
-            ct_swap384(&mut self.r0, &mut self.r1, bit);
-            self.r1 = self.r0.add_jacobian(&self.r1);
-            self.r0 = self.r0.double();
-            ct_swap384(&mut self.r0, &mut self.r1, bit);
+            self.r0 = comb384_column(&self.r0, &self.k, self.bit_index as u32);
             self.bit_index -= 1;
             remaining -= 1;
         }
         if self.bit_index < 0 {
-            self.inv_base = self.r0.z;
-            self.inv_result = fp384_one();
-            self.inv_bit = 0;
-            if self.bits_per_step == 0 {
-                self.step_inverse();
-            }
+            self.walk_done();
         }
         self.complete()
     }
@@ -799,11 +1310,7 @@ impl ScalarMulState384 {
     }
 
     pub fn result(&self) -> Jacobian384 {
-        Jacobian384 {
-            x: self.r0.x,
-            y: self.r0.y,
-            z: self.r0.z,
-        }
+        self.r0
     }
 
     pub fn zeroise_scalar(&mut self) {
@@ -813,12 +1320,126 @@ impl ScalarMulState384 {
     }
 }
 
+/// `k · P` by the fixed window, or `k · G` by the comb, stepped.
+pub struct ScalarMulState384 {
+    pub core: CombMulState384,
+    /// `i · P` for the window walk; entries at and past `table_len` are
+    /// not built yet. Unused by the comb.
+    pub table: [Jacobian384; 16],
+    pub table_len: u8,
+    /// 1 for `k · G`: `core` walks the comb columns and `table` is unused.
+    pub comb: u8,
+}
+
+impl ScalarMulState384 {
+    pub const fn empty() -> Self {
+        Self {
+            core: CombMulState384::empty(),
+            table: [Jacobian384::identity(); 16],
+            table_len: 0,
+            comb: 0,
+        }
+    }
+
+    /// `k · P` for plain-form affine `P`. `bits_per_step == 0` runs the
+    /// whole walk in one `step`.
+    pub fn new(k: &U384, px: &U384, py: &U384, bits_per_step: u8) -> Self {
+        let mut s = Self::empty();
+        s.core = CombMulState384::new_base(k, bits_per_step);
+        s.table[1] = Jacobian384::from_affine_mont(&fp384_to_mont(px), &fp384_to_mont(py));
+        s.table_len = 2;
+        s
+    }
+
+    pub fn new_base(k: &U384, bits_per_step: u8) -> Self {
+        let mut s = Self::empty();
+        s.core = CombMulState384::new_base(k, bits_per_step);
+        s.comb = 1;
+        s
+    }
+
+    /// The caller converts the (public) result its own way.
+    pub fn skip_affine(&mut self) {
+        self.core.skip_affine();
+    }
+
+    pub fn is_initialised(&self) -> bool {
+        self.core.is_initialised()
+    }
+
+    pub fn complete(&self) -> bool {
+        self.core.complete()
+    }
+
+    /// Build the next table entry: `2·(i/2)·P` for even `i`, `(i-1)·P + P`
+    /// for odd. Reads only `P` and earlier entries, never the scalar.
+    fn build_table_entry(&mut self) {
+        let i = self.table_len as usize;
+        self.table[i] = if i & 1 == 0 {
+            self.table[i / 2].double()
+        } else {
+            self.table[i - 1].add_jacobian(&self.table[1])
+        };
+        self.table_len += 1;
+    }
+
+    /// One nibble of the window walk: `16·acc + table[nibble]`, the lookup
+    /// scanning every entry.
+    fn window_step(&mut self) {
+        let acc = self.core.r0.double().double().double().double();
+        let bit_pos = (self.core.bit_index as u32) * 4;
+        let w = ((self.core.k[(bit_pos / 64) as usize] >> (bit_pos % 64)) & 0xF) as usize;
+        let pt = ct_lookup_table384_16(&self.table, w);
+        self.core.r0 = acc.add_jacobian(&pt);
+        self.core.bit_index -= 1;
+    }
+
+    pub fn step(&mut self) -> bool {
+        if self.comb != 0 {
+            return self.core.step();
+        }
+        if self.core.initialised == 0 {
+            return false;
+        }
+        if self.core.bit_index < 0 {
+            self.core.step_inverse();
+            return self.core.complete();
+        }
+        let mut remaining = self.core.budget();
+        while remaining > 0 && self.table_len < 16 {
+            self.build_table_entry();
+            remaining -= 1;
+        }
+        while remaining > 0 && self.core.bit_index >= 0 {
+            self.window_step();
+            remaining -= 4;
+        }
+        if self.core.bit_index < 0 {
+            self.core.walk_done();
+        }
+        self.core.complete()
+    }
+
+    /// See `CombMulState384::affine`.
+    pub fn affine(&self) -> (U384, U384) {
+        self.core.affine()
+    }
+
+    pub fn result(&self) -> Jacobian384 {
+        self.core.r0
+    }
+
+    pub fn zeroise_scalar(&mut self) {
+        self.core.zeroise_scalar();
+    }
+}
+
 // ============================================================================
 // ECDH
 // ============================================================================
 
 /// Begin a key pair from 48 random bytes: the scalar (reduced into
-/// `[1, n-1]`) and the ladder for its public point.
+/// `[1, n-1]`) and the comb walk for its public point.
 pub fn ecdh384_keygen_init(
     random_bytes: &[u8; 48],
     bits_per_step: u8,
@@ -833,7 +1454,7 @@ pub fn ecdh384_keygen_init(
     )
 }
 
-/// The public key, `04 || x || y`, once the ladder is complete.
+/// The public key, `04 || x || y`, once the walk is complete.
 pub fn ecdh384_keygen_finalise(state: &ScalarMulState384) -> Option<[u8; 97]> {
     if state.result().is_identity() {
         return None;
@@ -858,7 +1479,7 @@ pub fn ecdh384_shared_secret_init(
     Some(ScalarMulState384::new(&d, &qx, &qy, bits_per_step))
 }
 
-/// The shared x-coordinate, once the ladder is complete.
+/// The shared x-coordinate, once the walk is complete.
 pub fn ecdh384_shared_secret_finalise(state: &ScalarMulState384) -> Option<[u8; 48]> {
     if state.result().is_identity() {
         return None;
@@ -941,7 +1562,7 @@ pub fn p384_rfc6979_nonce(private_key: &[u8; 48], hash: &[u8]) -> U384 {
 }
 
 pub struct Ecdsa384SignState {
-    pub scalar_mul: ScalarMulState384,
+    pub scalar_mul: CombMulState384,
     pub d: U384,
     pub k: U384,
     pub z: U384,
@@ -951,7 +1572,7 @@ pub struct Ecdsa384SignState {
 impl Ecdsa384SignState {
     pub const fn empty() -> Self {
         Self {
-            scalar_mul: ScalarMulState384::empty(),
+            scalar_mul: CombMulState384::empty(),
             d: U384_ZERO,
             k: U384_ZERO,
             z: U384_ZERO,
@@ -970,7 +1591,7 @@ impl Ecdsa384SignState {
     }
 }
 
-/// Begin a signature: the nonce and the ladder for `k · G`.
+/// Begin a signature: the nonce and the comb walk for `k · G`.
 pub fn ecdsa384_sign_init(
     private_key: &[u8; 48],
     hash: &[u8],
@@ -980,7 +1601,7 @@ pub fn ecdsa384_sign_init(
     let k = p384_rfc6979_nonce(private_key, hash);
     let z = p384_hash_to_scalar(hash);
     Some(Ecdsa384SignState {
-        scalar_mul: ScalarMulState384::new_base(&k, bits_per_step),
+        scalar_mul: CombMulState384::new_base(&k, bits_per_step),
         d,
         k,
         z,
@@ -988,7 +1609,7 @@ pub fn ecdsa384_sign_init(
     })
 }
 
-/// `r || s` (96 bytes, low-s) once the ladder is complete. Secrets are
+/// `r || s` (96 bytes, low-s) once the walk is complete. Secrets are
 /// scrubbed before returning.
 pub fn ecdsa384_sign_finalise(mut state: Ecdsa384SignState) -> [u8; 96] {
     let (rx, _) = state.scalar_mul.affine();
@@ -1014,20 +1635,38 @@ pub fn ecdsa384_sign(private_key: &[u8; 48], hash: &[u8]) -> Option<[u8; 96]> {
     Some(ecdsa384_sign_finalise(st))
 }
 
-/// A verification in flight: `u1 · G` and `u2 · Q` on their own ladders.
+/// A verification in flight: `u1 · G + u2 · Q` as one interleaved
+/// fixed-window walk, `bits_per_step` scalar bits per `step` (four a
+/// nibble, one a table entry). Every input is public, so the walk is
+/// VARIABLE-TIME: the table of `i · Q` is indexed directly and a zero
+/// nibble adds nothing. Each of the 96 nibbles costs four doublings and at
+/// most two additions, one from the `Q` table and one mixed addition from
+/// `G384_WINDOW`.
 pub struct Ecdsa384VerifyJob {
-    pub s1: ScalarMulState384,
-    pub s2: ScalarMulState384,
+    pub acc: Jacobian384,
+    /// `i · Q`; entries at and past `table_len` are not built yet.
+    pub table: [Jacobian384; 16],
+    pub table_len: u8,
+    pub u1: U384,
+    pub u2: U384,
     pub r: U384,
+    /// Next nibble, 95 down to 0; -1 once walked.
+    pub window: i16,
+    pub bits_per_step: u8,
     pub initialised: u8,
 }
 
 impl Ecdsa384VerifyJob {
     pub const fn empty() -> Self {
         Self {
-            s1: ScalarMulState384::empty(),
-            s2: ScalarMulState384::empty(),
+            acc: Jacobian384::identity(),
+            table: [Jacobian384::identity(); 16],
+            table_len: 0,
+            u1: U384_ZERO,
+            u2: U384_ZERO,
             r: U384_ZERO,
+            window: -1,
+            bits_per_step: 0,
             initialised: 0,
         }
     }
@@ -1036,25 +1675,53 @@ impl Ecdsa384VerifyJob {
         self.initialised != 0
     }
 
-    /// One ladder step; completion is observed on the call after the
-    /// last ladder bit, so the finalise has a step of its own.
+    /// Advance by up to `bits_per_step` budget bits. True once the walk is
+    /// complete.
     pub fn step(&mut self) -> bool {
         if self.initialised == 0 {
             return false;
         }
-        if !self.s1.complete() {
-            self.s1.step();
-            return false;
+        let mut remaining: i16 = if self.bits_per_step == 0 {
+            i16::MAX
+        } else {
+            self.bits_per_step as i16
+        };
+        while remaining > 0 && self.table_len < 16 {
+            let i = self.table_len as usize;
+            self.table[i] = if i & 1 == 0 {
+                self.table[i / 2].double()
+            } else {
+                self.table[i - 1].add_jacobian(&self.table[1])
+            };
+            self.table_len += 1;
+            remaining -= 1;
         }
-        if !self.s2.complete() {
-            self.s2.step();
-            return false;
+        while remaining > 0 && self.window >= 0 {
+            let bit_pos = (self.window as u32) * 4;
+            let limb = (bit_pos / 64) as usize;
+            let off = bit_pos % 64;
+            let w1 = ((self.u1[limb] >> off) & 0xF) as usize;
+            let w2 = ((self.u2[limb] >> off) & 0xF) as usize;
+            let mut acc = self.acc.double().double().double().double();
+            if w2 != 0 {
+                acc = acc.add_jacobian(&self.table[w2]);
+            }
+            if w1 != 0 {
+                let e = &G384_WINDOW[w1];
+                acc = acc.add_affine(
+                    &[e[0], e[1], e[2], e[3], e[4], e[5]],
+                    &[e[6], e[7], e[8], e[9], e[10], e[11]],
+                );
+            }
+            self.acc = acc;
+            self.window -= 1;
+            remaining -= 4;
         }
-        true
+        self.complete()
     }
 
     pub fn complete(&self) -> bool {
-        self.initialised != 0 && self.s1.complete() && self.s2.complete()
+        self.initialised != 0 && self.window < 0
     }
 }
 
@@ -1079,16 +1746,16 @@ pub fn ecdsa384_verify_init(
     let s_inv = u384_inv_vartime(&s, &N384);
     let u1 = fn384_mul_plain(&z, &s_inv);
     let u2 = fn384_mul_plain(&r, &s_inv);
-    let mut s1 = ScalarMulState384::new_base(&u1, bits_per_step);
-    let mut s2 = ScalarMulState384::new(&u2, &qx, &qy, bits_per_step);
-    s1.skip_affine();
-    s2.skip_affine();
-    Some(Ecdsa384VerifyJob {
-        s1,
-        s2,
-        r,
-        initialised: 1,
-    })
+    let mut job = Ecdsa384VerifyJob::empty();
+    job.table[1] = Jacobian384::from_affine_mont(&fp384_to_mont(&qx), &fp384_to_mont(&qy));
+    job.table_len = 2;
+    job.u1 = u1;
+    job.u2 = u2;
+    job.r = r;
+    job.window = 95;
+    job.bits_per_step = bits_per_step;
+    job.initialised = 1;
+    Some(job)
 }
 
 /// Whether the completed job's signature verifies.
@@ -1096,13 +1763,7 @@ pub fn ecdsa384_verify_finalise(job: &Ecdsa384VerifyJob) -> bool {
     if !job.complete() {
         return false;
     }
-    let p1 = job.s1.result();
-    let p2 = job.s2.result();
-    let (p2x, p2y) = p2.to_affine_vartime();
-    if p2.is_identity() {
-        return false;
-    }
-    let sum = p1.add_affine(&p2x, &p2y);
+    let sum = job.acc;
     if sum.is_identity() {
         return false;
     }

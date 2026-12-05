@@ -25,11 +25,18 @@ pub const QUIC_KEY_LEN: usize = 16; // AES-128-GCM
 pub const QUIC_IV_LEN: usize = 12;
 pub const QUIC_HP_KEY_LEN: usize = 16;
 
+/// One direction's keys at one level, with the AEAD and header-protection
+/// contexts expanded beside the raw material. `aead` and `hp_aes` follow
+/// `key` and `hp`: build with `new`, change hp with `set_hp`.
 #[derive(Clone, Copy)]
 pub struct QuicKeys {
     pub key: [u8; QUIC_KEY_LEN],
     pub iv: [u8; QUIC_IV_LEN],
     pub hp: [u8; QUIC_HP_KEY_LEN],
+    /// AES-128-GCM under `key`.
+    pub aead: AesGcm,
+    /// AES-128 under `hp`.
+    pub hp_aes: Aes128Hp,
 }
 
 impl QuicKeys {
@@ -38,7 +45,26 @@ impl QuicKeys {
             key: [0; QUIC_KEY_LEN],
             iv: [0; QUIC_IV_LEN],
             hp: [0; QUIC_HP_KEY_LEN],
+            aead: AesGcm::zeroed(),
+            hp_aes: Aes128Hp::zeroed(),
         }
+    }
+
+    /// Keys from their raw material, contexts expanded.
+    pub fn new(key: [u8; QUIC_KEY_LEN], iv: [u8; QUIC_IV_LEN], hp: [u8; QUIC_HP_KEY_LEN]) -> Self {
+        Self {
+            key,
+            iv,
+            hp,
+            aead: AesGcm::new_128(&key),
+            hp_aes: Aes128Hp::new(&hp),
+        }
+    }
+
+    /// Replace the header-protection key and its context.
+    pub fn set_hp(&mut self, hp: [u8; QUIC_HP_KEY_LEN]) {
+        self.hp = hp;
+        self.hp_aes = Aes128Hp::new(&hp);
     }
 }
 
@@ -80,11 +106,13 @@ pub fn derive_initial_keys(dcid: &[u8]) -> (QuicKeys, QuicKeys) {
 /// traffic secret. Used for Initial / Handshake / 1-RTT levels —
 /// same derivation, the caller picks the source secret per level.
 pub fn secret_to_keys(secret: &[u8]) -> QuicKeys {
-    let mut keys = QuicKeys::empty();
-    hkdf_expand_label(HashAlg::Sha256, secret, b"quic key", &[], &mut keys.key);
-    hkdf_expand_label(HashAlg::Sha256, secret, b"quic iv", &[], &mut keys.iv);
-    hkdf_expand_label(HashAlg::Sha256, secret, b"quic hp", &[], &mut keys.hp);
-    keys
+    let mut key = [0u8; QUIC_KEY_LEN];
+    let mut iv = [0u8; QUIC_IV_LEN];
+    let mut hp = [0u8; QUIC_HP_KEY_LEN];
+    hkdf_expand_label(HashAlg::Sha256, secret, b"quic key", &[], &mut key);
+    hkdf_expand_label(HashAlg::Sha256, secret, b"quic iv", &[], &mut iv);
+    hkdf_expand_label(HashAlg::Sha256, secret, b"quic hp", &[], &mut hp);
+    QuicKeys::new(key, iv, hp)
 }
 
 /// RFC 9001 §6.1 — derive the next-phase 1-RTT traffic secret from
@@ -101,17 +129,11 @@ pub fn next_traffic_secret(current: &[u8], out: &mut [u8]) {
 /// Derive next-phase keys: key + iv update; hp_key inherited from
 /// `prev_hp` per RFC 9001 §6.1.
 pub fn next_keys(next_secret: &[u8], prev_hp: [u8; QUIC_HP_KEY_LEN]) -> QuicKeys {
-    let mut keys = QuicKeys::empty();
-    hkdf_expand_label(
-        HashAlg::Sha256,
-        next_secret,
-        b"quic key",
-        &[],
-        &mut keys.key,
-    );
-    hkdf_expand_label(HashAlg::Sha256, next_secret, b"quic iv", &[], &mut keys.iv);
-    keys.hp = prev_hp;
-    keys
+    let mut key = [0u8; QUIC_KEY_LEN];
+    let mut iv = [0u8; QUIC_IV_LEN];
+    hkdf_expand_label(HashAlg::Sha256, next_secret, b"quic key", &[], &mut key);
+    hkdf_expand_label(HashAlg::Sha256, next_secret, b"quic iv", &[], &mut iv);
+    QuicKeys::new(key, iv, prev_hp)
 }
 
 // ----------------------------------------------------------------------
@@ -234,9 +256,7 @@ pub fn quic_encrypt_payload(
     tag_out: &mut [u8; 16],
 ) {
     let nonce = quic_nonce(&keys.iv, pn);
-    let gcm = AesGcm::new_128(&keys.key);
-    let tag = gcm.encrypt(&nonce, aad, payload);
-    *tag_out = tag;
+    *tag_out = keys.aead.encrypt(&nonce, aad, payload);
 }
 
 /// Decrypt `payload` in place with AES-128-GCM and verify the tag.
@@ -249,8 +269,7 @@ pub fn quic_decrypt_payload(
     tag: &[u8; 16],
 ) -> bool {
     let nonce = quic_nonce(&keys.iv, pn);
-    let gcm = AesGcm::new_128(&keys.key);
-    gcm.decrypt(&nonce, aad, payload, tag)
+    keys.aead.decrypt(&nonce, aad, payload, tag)
 }
 
 /// RFC 9001 Appendix A.1 test vectors — DCID

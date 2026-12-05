@@ -1,11 +1,12 @@
 //! UART Driver — PIC module provider
 //!
-//! Manages UART peripheral access using kernel register bridge.
-//! Registers as the HAL_UART provider (contract id 0x0D).
-//! FIFO-based polling for TX/RX through a transmit and a receive ring per
-//! bus; every op copies between a ring and the caller's `data`.
+//! Drives the PL011 through the kernel's raw register claims and serves the
+//! `uart` contract (`abi::contracts::hal::uart`, id 0x000A): a transmit and
+//! a receive ring per bus, pumped against the FIFOs each step. `READ` and
+//! `WRITE` take the contract's one `io` form — bytes in `data`, no `arg`,
+//! the count moved as the answer — and copy between a ring and `data`.
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
@@ -216,9 +217,9 @@ const UART_CONFIGURE: u32 = abi::registry::uart::CONFIGURE;
 /// module's `module_new` initialised, `arg` points to `arg_len` bytes and
 /// `data` to `data_len` bytes (either may be null when its length is 0),
 /// both valid for the call.
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_provider_dispatch"]
-#[export_name = "module_provider_dispatch"]
-pub unsafe extern "C" fn uart_dispatch(
+pub unsafe extern "C" fn module_provider_dispatch(
     state: *mut u8,
     handle: i32,
     opcode: u32,
@@ -270,7 +271,12 @@ pub unsafe extern "C" fn uart_dispatch(
             s.handles[idx].in_use = 0;
             0
         }
+        // `uart::io`: the bytes are `data`, an `arg` is a call on another
+        // form and is refused before any byte moves.
         UART_WRITE => {
+            if arg.len() != abi::contracts::hal::uart::io::ARG_LEN {
+                return answer::INVALID;
+            }
             if data.is_null() || data_len == 0 {
                 return 0;
             }
@@ -278,6 +284,9 @@ pub unsafe extern "C" fn uart_dispatch(
             ring_put(&mut s.buses[bus as usize], src) as i32
         }
         UART_READ => {
+            if arg.len() != abi::contracts::hal::uart::io::ARG_LEN {
+                return answer::INVALID;
+            }
             if data.is_null() || data_len == 0 {
                 return 0;
             }
@@ -308,7 +317,7 @@ fluxor_rt::module_facts! { state: UartState }
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
@@ -342,7 +351,7 @@ pub unsafe extern "C" fn module_new(
 /// # Safety
 /// Kernel module-ABI entry point: `state` is the instance block this module's
 /// `module_new` initialised, live and exclusively this module's for the call.
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut UartState);

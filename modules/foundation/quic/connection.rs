@@ -18,6 +18,30 @@ pub const MAX_TICKET_LEN: usize = 160;
 
 pub const QUIC_DGRAM_MAX: usize = 1500;
 pub const INITIAL_MIN_DATAGRAM_LEN: usize = 1200;
+/// The largest datagram sent on a path whose MTU has not been probed: the
+/// smallest maximum every QUIC path allows (RFC 9000 §14.1, §14.2). The
+/// peer's `max_udp_payload_size` lowers it, never raises it.
+pub const SEND_DATAGRAM_MAX: usize = 1200;
+/// Packets protected under one AES-GCM key before the key must change
+/// (RFC 9001 §6.6).
+pub const AEAD_CONFIDENTIALITY_LIMIT: u32 = 1 << 23;
+/// Packets that fail authentication over a connection's life before it
+/// ends (RFC 9001 §6.6, AES-GCM).
+pub const AEAD_INTEGRITY_LIMIT: u64 = 1 << 52;
+/// A receive half whose final size the peer has not yet declared (by a
+/// FIN or a RESET_STREAM).
+pub const FINAL_SIZE_UNKNOWN: u64 = u64::MAX;
+/// How many probe timeouts a closed connection's state is kept for
+/// (RFC 9000 §10.2): long enough to answer the peer's late packets with
+/// the close again, or to let its own close drain.
+pub const CLOSE_DRAIN_PTOS: u64 = 3;
+/// A stateless reset this endpoint sends (RFC 9000 §10.3): one byte of
+/// short-header shape, unpredictable bytes and the 16-byte token, cut to
+/// below the datagram that drew it.
+pub const STATELESS_RESET_LEN: usize = 43;
+/// The shortest datagram that could be a stateless reset: five
+/// unpredictable bytes and the token (RFC 9000 §10.3).
+pub const STATELESS_RESET_MIN: usize = 21;
 pub const QUIC_CRYPTO_BUF: usize = 4096;
 
 /// How long the previous key phase's read keys are retained after a key
@@ -87,9 +111,12 @@ pub struct CryptoReassembler {
     pub buf: [u8; CRYPTO_HOLD_LEN],
     /// `seen[i]` bit i = 1 if byte at relative offset i is in `buf`.
     pub seen: [u8; CRYPTO_HOLD_LEN / 8],
-    /// Highest contiguous-from-base byte index buffered (one past the
-    /// last contiguous byte). Used to short-circuit the bitmap scan.
+    /// One past the last contiguous-from-zero byte buffered: what may be
+    /// delivered. Advanced incrementally as fragments land.
     pub contiguous_high: usize,
+    /// One past the highest byte written: bounds every shift to the bytes
+    /// the hold actually carries.
+    pub filled_high: usize,
 }
 
 impl Default for CryptoReassembler {
@@ -104,6 +131,7 @@ impl CryptoReassembler {
             buf: [0; CRYPTO_HOLD_LEN],
             seen: [0; CRYPTO_HOLD_LEN / 8],
             contiguous_high: 0,
+            filled_high: 0,
         }
     }
 
@@ -114,6 +142,7 @@ impl CryptoReassembler {
             i += 1;
         }
         self.contiguous_high = 0;
+        self.filled_high = 0;
     }
 
     /// Insert a fragment whose first byte is at relative offset
@@ -122,7 +151,8 @@ impl CryptoReassembler {
     /// to the driver and shifts the buffer), and whether the whole
     /// fragment fitted: one that runs past the hold is kept only up to
     /// it, and the packet that carried it must not be acknowledged, so
-    /// the peer sends the rest again.
+    /// the peer sends the rest again. The cost is the fragment's length
+    /// plus the contiguous run it completes, never the hold's size.
     pub fn insert(&mut self, rel_off: usize, data: &[u8]) -> (usize, bool) {
         if data.is_empty() {
             return (self.contiguous_high, true);
@@ -134,12 +164,9 @@ impl CryptoReassembler {
             CRYPTO_HOLD_LEN.saturating_sub(rel_off)
         };
         self.write_range(rel_off, &data[..n]);
-
-        // Recompute the contiguous-from-zero high water mark.
-        while self.contiguous_high < CRYPTO_HOLD_LEN {
+        while self.contiguous_high < self.filled_high {
             let bit = self.contiguous_high;
-            let byte = self.seen[bit / 8];
-            if byte & (1u8 << (bit % 8)) == 0 {
+            if self.seen[bit / 8] & (1u8 << (bit % 8)) == 0 {
                 break;
             }
             self.contiguous_high += 1;
@@ -155,45 +182,52 @@ impl CryptoReassembler {
             self.seen[bit / 8] |= 1u8 << (bit % 8);
             i += 1;
         }
+        let end = (rel_off + i).min(CRYPTO_HOLD_LEN);
+        if end > self.filled_high {
+            self.filled_high = end;
+        }
     }
 
-    /// Drain `n` bytes from the front of the hold, shifting buffered
-    /// data + bitmap down by `n` bytes. Caller has already fed the
-    /// drained bytes into the driver.
+    /// Drain `n` bytes from the front of the hold, shifting the buffered
+    /// bytes and the bitmap down by `n`. Caller has already fed the drained
+    /// bytes into the driver. Moves only the bytes the hold carries, and
+    /// the bitmap a byte at a time.
     pub fn shift(&mut self, n: usize) {
         if n == 0 {
             return;
         }
-        let n = if n > CRYPTO_HOLD_LEN {
-            CRYPTO_HOLD_LEN
-        } else {
-            n
-        };
+        if n >= self.filled_high {
+            self.reset();
+            return;
+        }
+        let keep = self.filled_high - n;
+        // SAFETY: both ranges lie within `buf` (`n + keep == filled_high
+        // <= CRYPTO_HOLD_LEN`); `copy` allows them to overlap.
         unsafe {
-            core::ptr::copy(
-                self.buf.as_ptr().add(n),
-                self.buf.as_mut_ptr(),
-                CRYPTO_HOLD_LEN - n,
-            );
+            core::ptr::copy(self.buf.as_ptr().add(n), self.buf.as_mut_ptr(), keep);
         }
-        // Shift the bitmap.
+        let byte_shift = n / 8;
+        let bit_shift = (n % 8) as u32;
+        let words = CRYPTO_HOLD_LEN / 8;
+        let live_words = self.filled_high.div_ceil(8);
         let mut i = 0;
-        while i + n < CRYPTO_HOLD_LEN {
-            let src_bit = i + n;
-            let bit = (self.seen[src_bit / 8] >> (src_bit % 8)) & 1;
-            let dst_byte = i / 8;
-            let dst_bit = i % 8;
-            self.seen[dst_byte] = (self.seen[dst_byte] & !(1u8 << dst_bit)) | (bit << dst_bit);
-            i += 1;
-        }
-        // Clear the trailing bits.
-        while i < CRYPTO_HOLD_LEN {
-            let dst_byte = i / 8;
-            let dst_bit = i % 8;
-            self.seen[dst_byte] &= !(1u8 << dst_bit);
+        while i < words {
+            let src = i + byte_shift;
+            let lo = if src < live_words { self.seen[src] } else { 0 };
+            let hi = if src + 1 < live_words {
+                self.seen[src + 1]
+            } else {
+                0
+            };
+            self.seen[i] = if bit_shift == 0 {
+                lo
+            } else {
+                (lo >> bit_shift) | (hi << (8 - bit_shift))
+            };
             i += 1;
         }
         self.contiguous_high = self.contiguous_high.saturating_sub(n);
+        self.filled_high = keep;
     }
 }
 
@@ -412,9 +446,24 @@ pub const FLOW_UPDATE_DIVISOR: u64 = 2;
 
 /// Send-buffer size of a bidirectional stream, and of the transparent
 /// stream. The buffer holds every byte from the acknowledged prefix onward,
-/// so it bounds how much of one stream can be in flight: a few packets per
-/// round trip, while a lost packet's bytes are still here to send again.
+/// so it bounds how much of one stream can be in flight per round trip
+/// while a lost packet's bytes are still here to send again: 16 KiB on
+/// aarch64 (a dozen full packets), 4 KiB on the RPs.
+#[cfg(target_arch = "aarch64")]
+pub const BIDI_SEND_BUF: usize = 16384;
+#[cfg(not(target_arch = "aarch64"))]
 pub const BIDI_SEND_BUF: usize = 4096;
+/// Receive staging of a bidirectional stream: in-order bytes taken from
+/// STREAM frames until the application channel takes them, once a step.
+/// 32 KiB on aarch64 holds the step's datagram budget for one stream; one
+/// datagram's worth on the RPs.
+#[cfg(target_arch = "aarch64")]
+pub const BIDI_RECV_BUF: usize = 32768;
+#[cfg(not(target_arch = "aarch64"))]
+pub const BIDI_RECV_BUF: usize = 1500;
+/// The longest application command a session holds: a stream write of
+/// `MUX_QUIC_STREAM_SEND_MAX` bytes with its session and stream prefix.
+pub const APP_HELD_MAX: usize = mux::STREAM_DATA_PREFIX + mux::MUX_QUIC_STREAM_SEND_MAX;
 /// Send-buffer size of a locally-opened unidirectional stream.
 pub const UNI_SEND_BUF: usize = 256;
 
@@ -595,6 +644,11 @@ pub struct UniStream {
     pub recv_buf: [u8; 256],
     pub recv_buf_len: usize,
     pub recv_fin: bool,
+    /// One past the highest offset the peer has sent on this stream: what
+    /// its flow-control window has been spent on (RFC 9000 §4.1).
+    pub recv_high: u64,
+    /// The stream's final size once declared, else `FINAL_SIZE_UNKNOWN`.
+    pub recv_final: u64,
 
     pub app: AppStreamView,
     pub abort: StreamAbort,
@@ -612,6 +666,8 @@ impl UniStream {
             recv_buf: [0; 256],
             recv_buf_len: 0,
             recv_fin: false,
+            recv_high: 0,
+            recv_final: FINAL_SIZE_UNKNOWN,
             app: AppStreamView::empty(),
             abort: StreamAbort::empty(),
             flow: StreamFlow::empty(LOCAL_STREAM_WINDOW),
@@ -633,9 +689,14 @@ pub struct BidiStream {
     pub send: SendHalf<BIDI_SEND_BUF>,
 
     pub recv_off: u64,
-    pub recv_buf: [u8; 1500],
+    pub recv_buf: [u8; BIDI_RECV_BUF],
     pub recv_buf_len: usize,
     pub recv_fin: bool,
+    /// One past the highest offset the peer has sent on this stream: what
+    /// its flow-control window has been spent on (RFC 9000 §4.1).
+    pub recv_high: u64,
+    /// The stream's final size once declared, else `FINAL_SIZE_UNKNOWN`.
+    pub recv_final: u64,
 
     pub app: AppStreamView,
     pub abort: StreamAbort,
@@ -650,9 +711,11 @@ impl BidiStream {
             locally_initiated: false,
             send: SendHalf::empty(),
             recv_off: 0,
-            recv_buf: [0; 1500],
+            recv_buf: [0; BIDI_RECV_BUF],
             recv_buf_len: 0,
             recv_fin: false,
+            recv_high: 0,
+            recv_final: FINAL_SIZE_UNKNOWN,
             app: AppStreamView::empty(),
             abort: StreamAbort::empty(),
             flow: StreamFlow::empty(LOCAL_STREAM_WINDOW),
@@ -687,7 +750,15 @@ impl SentPacket {
     }
 }
 
+/// Ack-eliciting packets tracked in flight per packet-number space: the
+/// connection's in-flight ceiling in packets. 64 on aarch64, where the
+/// congestion window reaches it; 16 on the RPs.
+#[cfg(target_arch = "aarch64")]
+pub const SENT_PACKET_RING: usize = 64;
+#[cfg(not(target_arch = "aarch64"))]
 pub const SENT_PACKET_RING: usize = 16;
+// Acknowledged and lost entries are gathered in one 64-bit mask per pass.
+const _: () = assert!(SENT_PACKET_RING <= 64);
 
 /// Which stream a [`SentChunk`] belongs to: none, the transparent stream,
 /// a bidirectional slot, or a unidirectional slot.
@@ -779,11 +850,16 @@ const _: () = assert!(CTRL_UNI_BLOCKED + MAX_UNI_STREAMS as u32 <= 128);
 pub const RETIRE_QUEUE: usize = 4;
 
 /// QUIC transport error codes this endpoint closes with (RFC 9000 §20.1).
+pub const ERR_FLOW_CONTROL: u64 = 0x03;
 pub const ERR_STREAM_LIMIT: u64 = 0x04;
+pub const ERR_FINAL_SIZE: u64 = 0x06;
+pub const ERR_FRAME_ENCODING: u64 = 0x07;
 pub const ERR_TRANSPORT_PARAMETER: u64 = 0x08;
 pub const ERR_STREAM_STATE: u64 = 0x05;
 pub const ERR_CONNECTION_ID_LIMIT: u64 = 0x09;
 pub const ERR_PROTOCOL_VIOLATION: u64 = 0x0a;
+pub const ERR_KEY_UPDATE: u64 = 0x0e;
+pub const ERR_AEAD_LIMIT: u64 = 0x0f;
 
 /// What a tracked 1-RTT packet carried that has to be sent again if it is
 /// lost. Held beside its `SentPacket`, at the same ring index.
@@ -844,6 +920,9 @@ pub struct PnSpace {
     /// + drive the NewReno controller. Older entries roll out as new
     ///   packets are sent.
     pub sent_packets: [SentPacket; SENT_PACKET_RING],
+    /// Live entries of `sent_packets`: the timeout scans skip a space with
+    /// none.
+    pub tracked: u16,
     pub sent_head: usize,
 
     // ── Key update (RFC 9001 §6) — only meaningful at OneRtt ───────
@@ -899,6 +978,7 @@ impl PnSpace {
             peer_acked_largest: 0,
             peer_acked_seen: false,
             sent_packets: [SentPacket::empty(); SENT_PACKET_RING],
+            tracked: 0,
             sent_head: 0,
             key_phase: 0,
             read_secret: [0; 48],
@@ -944,6 +1024,9 @@ impl PnSpace {
             idx = found;
         }
         self.sent_packets[idx] = pkt;
+        if pkt.live {
+            self.tracked += 1;
+        }
         self.sent_head = (idx + 1) % SENT_PACKET_RING;
         Some(idx)
     }
@@ -980,8 +1063,43 @@ impl PnSpace {
 
     /// Mark the entry at index `idx` as no longer live (acked or lost).
     pub fn clear_sent(&mut self, idx: usize) {
-        self.sent_packets[idx].live = false;
+        if self.sent_packets[idx].live {
+            self.sent_packets[idx].live = false;
+            self.tracked -= 1;
+        }
     }
+}
+
+/// What a connection's handshake established about its peer, as its
+/// `peer_identity` record reports it (`emit_session_events`): the result,
+/// the credential kind, the checks that ran, the leaf's key fingerprint
+/// (SHA-256 of its subjectPublicKey) and validity window. Fixed when the
+/// handshake completes; a client resuming on a ticket carries the facts of
+/// the handshake that issued it.
+#[derive(Clone, Copy)]
+pub struct PeerFacts {
+    pub result: u8,
+    pub kind: u8,
+    pub profile: u16,
+    pub flags: u32,
+    pub fp_len: u8,
+    pub fp: [u8; peer_identity::MAX_FINGERPRINT],
+    pub not_before: u64,
+    pub not_after: u64,
+}
+
+impl PeerFacts {
+    /// No credential was presented, and no check ran.
+    pub const NONE: PeerFacts = PeerFacts {
+        result: peer_identity::result::NO_CREDENTIAL,
+        kind: peer_identity::credential::NONE,
+        profile: 0,
+        flags: 0,
+        fp_len: 0,
+        fp: [0; peer_identity::MAX_FINGERPRINT],
+        not_before: 0,
+        not_after: 0,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -1191,6 +1309,14 @@ pub struct QuicConnection {
     /// to validate the server's `retry_source_cid` matches the SCID it
     /// observed in the Retry packet.
     pub used_retry: bool,
+    /// Whether a packet from the peer has been authenticated on this
+    /// connection. Until one has, a client acts on a Retry or on a Version
+    /// Negotiation packet; after, neither changes anything (RFC 9000
+    /// §6.2, §17.2.5.2).
+    pub rx_authenticated: bool,
+    /// Packets whose number this connection had already received, dropped
+    /// before their frames (RFC 9000 §12.3).
+    pub rx_duplicates: u32,
     /// The SCID the server placed in the Retry packet. On the server
     /// side this == `our_cid` post-retry; on the client side it's
     /// captured when the Retry is received.
@@ -1228,22 +1354,8 @@ pub struct QuicConnection {
     /// resumption + recompute the binder).
     pub psk_identity: [u8; MAX_TICKET_LEN],
     pub psk_identity_len: u8,
-    /// Whether the client offered 0-RTT in its CH and the server has
-    /// accepted (EE has early_data ext). False for both sides until
-    /// confirmed.
-    pub zero_rtt_accepted: bool,
-    /// Whether the client offered 0-RTT (independent of acceptance).
-    pub zero_rtt_offered: bool,
     /// Whether the server selected our (single) PSK identity.
     pub psk_selected: bool,
-    /// 0-RTT (early-traffic) packet protection keys, derived from the
-    /// `client_early_traffic_secret`. Both sides install symmetrically.
-    pub zero_rtt_keys: QuicKeys,
-    pub zero_rtt_keys_set: bool,
-    /// Bytes the client wants to send as 0-RTT app data, forwarded
-    /// to `stream_send_buf` once the handshake confirms.
-    pub zero_rtt_payload: [u8; 256],
-    pub zero_rtt_payload_len: usize,
     /// Whether NewSessionTicket has been emitted (server) or received
     /// (client). One-shot per connection.
     pub session_ticket_handled: bool,
@@ -1353,6 +1465,53 @@ pub struct QuicConnection {
     /// inbound datagram before the first is drained overwrites it.
     pub dgram_rx: [u8; QUIC_MAX_DATAGRAM_SIZE],
     pub dgram_rx_len: usize,
+    /// An application write for this session that cannot be staged yet —
+    /// its stream's send buffer or flow-control window has no room. Held
+    /// here, by the session it belongs to, so other sessions' commands
+    /// keep flowing; applied once there is room, in order before anything
+    /// else this session is sent.
+    /// The largest datagram this connection sends: `SEND_DATAGRAM_MAX`,
+    /// lowered to the peer's `max_udp_payload_size`.
+    pub send_dgram_max: u16,
+    /// RFC 9001 §6.1: the peer may update keys again only once we have
+    /// acknowledged a packet of its current phase. True until a rotation
+    /// arrives, true again once an ACK of this phase goes out.
+    pub peer_phase_acked: bool,
+    /// The first number received in the current read phase: a packet of
+    /// the previous phase numbered above it is a KEY_UPDATE_ERROR (§6.4).
+    pub phase_first_recv_pn: u64,
+    /// Packets that failed authentication, against the AEAD integrity
+    /// limit (§6.6).
+    pub aead_failures: u64,
+    /// The sum over the peer's streams of the highest offset it has sent:
+    /// what it has spent of the connection window (RFC 9000 §4.1).
+    pub recv_high_total: u64,
+    /// The stateless reset token the peer's transport parameters gave for
+    /// its first connection ID (RFC 9000 §10.3.1); set when it sent one.
+    pub peer_reset_token: [u8; 16],
+    pub peer_reset_token_set: bool,
+    /// This endpoint sent a CONNECTION_CLOSE: the closing state, in which
+    /// a late packet from the peer draws the close again (§10.2.1).
+    pub close_sent: bool,
+    /// The peer ended the connection (its CONNECTION_CLOSE or a stateless
+    /// reset): the draining state, in which nothing more is sent (§10.2.2).
+    pub close_received: bool,
+    /// When the closing or draining state ends and the slot is freed; 0
+    /// until the first sweep after the close.
+    pub close_at_ms: u64,
+    /// When the close was last sent, so a flood of late packets draws it
+    /// again no more than once a probe timeout.
+    pub close_resend_ms: u64,
+    /// The code the CONNECTION_CLOSE carried, for sending it again.
+    pub close_code: u64,
+    pub app_held: bool,
+    pub app_held_type: u8,
+    pub app_held_len: u16,
+    /// When the hold began: a peer that widens no window and acknowledges
+    /// nothing for the idle timeout in force has stalled the sender, and
+    /// the connection ends rather than hold the write for good.
+    pub app_held_since_ms: u64,
+    pub app_held_payload: [u8; APP_HELD_MAX],
     pub dgram_rx_pending: bool,
 
     // ── Connection migration (RFC 9000 §9) ────────────────────────
@@ -1580,6 +1739,12 @@ pub struct QuicConnection {
     /// Whether the post-handshake `MSG_MUX_PEER_IDENTITY` (mux 0xC8) has
     /// been emitted to the app surface.
     pub peer_identity_sent: bool,
+    /// What that record says; see `PeerFacts`.
+    pub peer_facts: PeerFacts,
+    /// Server under `verify_peer: 2`: the client answered the
+    /// CertificateRequest with an empty Certificate and is admitted with no
+    /// identity.
+    pub anonymous_peer: bool,
 
     // ── Alternate connection IDs (RFC 9000 §5.1.1 / §19.15) ────────
     /// One spare local CID issued to the peer post-handshake via
@@ -1605,8 +1770,13 @@ pub struct QuicConnection {
     /// locally (the honest local, non-durable mode); once a grant arrives
     /// on `cont_in` only granted values emit and exhaustion stalls.
     pub send_pn_res: NonceReservation,
-    /// True once a durable grant from the directory has been installed —
-    /// self-granting stops and emission is bounded by the granted blocks.
+    /// The directory has ever granted this connection's numbers: a grant
+    /// installed on `cont_in`, or a takeover that resumed from the
+    /// directory's floor. Never cleared. From then on the connection emits
+    /// only inside the blocks the directory granted, takes a fresh block
+    /// from it when one runs out, and when none comes stops sending rather
+    /// than grant itself one: a number it chose could be one the directory
+    /// hands the next owner.
     pub pn_res_durable: bool,
     /// End of the identity space self-granted locally so far (local
     /// The module's 16-byte name for this connection on the continuity /
@@ -1641,8 +1811,22 @@ pub struct QuicConnection {
     /// from here is mirrored as a delta. Set when the relayed
     /// CHECKPOINT_COMMITTED arrives, cleared when the mirror is abandoned.
     pub cont_mirror: bool,
-    /// Generation of the checkpoint the delta chain hangs off.
+    /// Generation of the checkpoint the delta chain hangs off: the one the
+    /// standby last committed.
     pub cont_ckpt_gen: u32,
+    /// Generation of the last checkpoint this connection exported. Strictly
+    /// increasing per flow, so two checkpoints are never told apart by the
+    /// deltas between them alone.
+    pub cont_export_gen: u32,
+    /// QUIESCE_BEGIN took effect: inbound 1-RTT packets are dropped unread
+    /// (the peer resends them to whoever owns the flow next), nothing is
+    /// delivered to the application and its writes wait. What is already
+    /// staged still drains. Ends with the pairing: a relayed
+    /// CHECKPOINT_COMMITTED under the crash-continuous profile, or ABORT.
+    pub cont_quiesced: bool,
+    /// The CR_ACTIVATED this connection owes the coordinator did not leave
+    /// `cont_out`; the per-step service sends it until it goes.
+    pub cont_activated_owed: bool,
     /// Digest of the last delta's data: the chain link the next one
     /// carries as `prev_digest`.
     pub cont_last_digest: [u8; 32],
@@ -2016,7 +2200,7 @@ impl QuicConnection {
             if space.sent_packets[p].live && space.sent_packets[p].in_flight {
                 in_flight += space.sent_packets[p].bytes as u64;
             }
-            space.sent_packets[p].live = false;
+            space.clear_sent(p);
             p += 1;
         }
         space.discarded = true;
@@ -2072,6 +2256,25 @@ impl QuicConnection {
     pub fn fail(&mut self, code: u64) {
         self.close_error = code;
         self.phase = ConnPhase::Errored;
+    }
+
+    /// Whether `tail`, the last 16 bytes of a datagram that did not
+    /// decrypt, is a stateless reset token the peer gave this connection
+    /// (RFC 9000 §10.3.1): the one in its transport parameters, or the one
+    /// carried by its NEW_CONNECTION_ID.
+    pub fn is_peer_reset_token(&self, tail: &[u8]) -> bool {
+        if tail.len() != 16 {
+            return false;
+        }
+        let mut tp_eq = self.peer_reset_token_set;
+        let mut spare_eq = self.spare_peer_cid_len > 0;
+        let mut i = 0;
+        while i < 16 {
+            tp_eq &= self.peer_reset_token[i] == tail[i];
+            spare_eq &= self.spare_peer_reset_token[i] == tail[i];
+            i += 1;
+        }
+        tp_eq || spare_eq
     }
 
     /// Move our sending onto the peer's spare connection ID, keeping the
@@ -2168,6 +2371,8 @@ impl QuicConnection {
             stream_recv_buf_len: 0,
             test_sent: false,
             used_retry: false,
+            rx_authenticated: false,
+            rx_duplicates: 0,
             retry_source_cid: [0; MAX_CID_LEN],
             retry_source_cid_len: 0,
             retry_token: [0; MAX_RETRY_TOKEN_LEN],
@@ -2182,13 +2387,7 @@ impl QuicConnection {
             psk_len: 0,
             psk_identity: [0; MAX_TICKET_LEN],
             psk_identity_len: 0,
-            zero_rtt_accepted: false,
-            zero_rtt_offered: false,
             psk_selected: false,
-            zero_rtt_keys: QuicKeys::empty(),
-            zero_rtt_keys_set: false,
-            zero_rtt_payload: [0; 256],
-            zero_rtt_payload_len: 0,
             session_ticket_handled: false,
             uni_streams: [UniStream::empty(); MAX_UNI_STREAMS],
             bidi_streams: [BidiStream::empty(); MAX_BIDI_STREAMS],
@@ -2218,6 +2417,23 @@ impl QuicConnection {
             dgram_tx_pending: false,
             dgram_rx: [0; QUIC_MAX_DATAGRAM_SIZE],
             dgram_rx_len: 0,
+            send_dgram_max: SEND_DATAGRAM_MAX as u16,
+            peer_phase_acked: true,
+            phase_first_recv_pn: 0,
+            aead_failures: 0,
+            recv_high_total: 0,
+            peer_reset_token: [0; 16],
+            peer_reset_token_set: false,
+            close_sent: false,
+            close_received: false,
+            close_at_ms: 0,
+            close_resend_ms: 0,
+            close_code: 0,
+            app_held: false,
+            app_held_type: 0,
+            app_held_len: 0,
+            app_held_since_ms: 0,
+            app_held_payload: [0; APP_HELD_MAX],
             dgram_rx_pending: false,
             path_validating: false,
             path_challenge_data: [0; 8],
@@ -2300,6 +2516,8 @@ impl QuicConnection {
             session_opened_sent: false,
             session_closed_sent: false,
             peer_identity_sent: false,
+            peer_facts: PeerFacts::NONE,
+            anonymous_peer: false,
             alt_cid: [0; MAX_CID_LEN],
             alt_cid_len: 0,
             alt_cid_seq: 0,
@@ -2317,6 +2535,9 @@ impl QuicConnection {
             cont_emission_held: false,
             cont_mirror: false,
             cont_ckpt_gen: 0,
+            cont_export_gen: 0,
+            cont_quiesced: false,
+            cont_activated_owed: false,
             cont_last_digest: [0; 32],
             cont_held_delta: 0,
             cont_held_confirmed: false,
@@ -2409,12 +2630,14 @@ impl QuicConnection {
         self.bytes_in_flight.saturating_add(size) <= self.congestion_window
     }
 
-    /// Whether a 1-RTT packet-number value is available to emit next
-    ///. In local mode a self-grant block is refilled
-    /// ahead of exhaustion so the gate never blocks a healthy sender; in
-    /// durable mode `false` means the directory's granted blocks are spent
-    /// and emission must stall (`reservation_exhausted_stall`) rather than
-    /// reuse a number. Reservations are NOT reset on key update.
+    /// Whether a 1-RTT packet-number value is available to emit next. A
+    /// connection the directory has never granted refills its own block
+    /// ahead of exhaustion, so the gate never blocks a healthy local
+    /// sender; one the directory has ever granted (`pn_res_durable`) is
+    /// never refilled here — `false` means its granted blocks are spent and
+    /// emission stalls (`reservation_exhausted_stall`) until the directory
+    /// grants another, rather than reuse or invent a number. Reservations
+    /// are NOT reset on key update.
     pub fn one_rtt_pn_ok(&mut self) -> bool {
         if !self.pn_res_durable && self.send_pn_res.needs_refill(LOCAL_PN_REFILL_LOW) {
             // A self-granted block starts where the last one ended. The
@@ -2436,18 +2659,27 @@ impl QuicConnection {
         let _ = self.send_pn_res.next_value();
     }
 
-    /// Install a durable reservation grant for the
-    /// 1-RTT send space: a lower epoch is refused (stale), a higher epoch
-    /// fences outstanding blocks, and the send counter resumes at or above
-    /// the block start so no value is ever re-emitted. Once a
-    /// grant lands the connection leaves local self-grant mode.
+    /// Install a durable reservation grant for the 1-RTT send space: a
+    /// lower epoch is refused (stale), a higher epoch fences outstanding
+    /// blocks, and the send counter resumes at or above the block start so
+    /// no value is ever re-emitted. The first grant ends self-granting for
+    /// good: what was left of the block the connection granted itself is
+    /// given up first, since the directory's floor for the flow's next
+    /// owner is the end of what the directory granted, and nothing else.
     pub fn install_pn_grant(
         &mut self,
         epoch: u32,
         start: u64,
         len: u64,
     ) -> Result<(), ReservationError> {
-        self.send_pn_res.grant(epoch, start, len)?;
+        if !self.pn_res_durable && !self.send_pn_res.is_voided() {
+            let hw = self.send_pn_res.high_water().max(self.one_rtt.next_send_pn);
+            let mut fresh = NonceReservation::resume(self.send_pn_res.epoch(), hw);
+            fresh.grant(epoch, start, len)?;
+            self.send_pn_res = fresh;
+        } else {
+            self.send_pn_res.grant(epoch, start, len)?;
+        }
         self.pn_res_durable = true;
         if epoch > self.cont_epoch {
             self.cont_epoch = epoch;
@@ -2702,10 +2934,11 @@ pub const TP_RETRY_SOURCE_CID: u64 = 0x10;
 /// We advertise the largest datagram we can stage inbound.
 pub const TP_MAX_DATAGRAM_FRAME_SIZE: u64 = 0x20;
 
-/// The largest DATAGRAM frame we advertise we can receive (RFC 9221 §3).
-/// Bounds the inbound staging copy; sized to a single QUIC packet's
-/// worth of payload so a datagram fits one 1-RTT packet.
-pub const QUIC_MAX_DATAGRAM_SIZE: usize = 1200;
+/// The largest DATAGRAM frame we advertise we can receive and will send
+/// (RFC 9221 §3). Bounds the staging copies; sized so a frame fits one
+/// `SEND_DATAGRAM_MAX` packet beside its header, tag, an ACK and the
+/// credit frames a packet may carry.
+pub const QUIC_MAX_DATAGRAM_SIZE: usize = 1024;
 
 /// `max_ack_delay` when the peer does not send one (RFC 9000 §18.2).
 pub const DEFAULT_MAX_ACK_DELAY_MS: u32 = 25;
@@ -2831,6 +3064,7 @@ pub unsafe fn build_transport_params_client(
 /// The encoder writes without bounds checks of its own: `out` must hold
 /// the whole encoding. [`TP_BUF_LEN`] bytes suffices for connection IDs
 /// of at most 20 bytes each (RFC 9000's maximum).
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn build_transport_params_server(
     scid: &[u8],
     original_dcid: &[u8],
@@ -2838,11 +3072,13 @@ pub unsafe fn build_transport_params_server(
     disable_migration: bool,
     idle_ms: u64,
     max_ack_delay_ms: u64,
+    reset_token: &[u8; 16],
     out: &mut [u8],
 ) -> usize {
     let mut pos = 0;
     tp_put_bytes(out, &mut pos, TP_ORIGINAL_DESTINATION_CID, original_dcid);
     tp_put_bytes(out, &mut pos, TP_INITIAL_SOURCE_CID, scid);
+    tp_put_bytes(out, &mut pos, TP_STATELESS_RESET_TOKEN, reset_token);
     if let Some(rsc) = retry_source_cid {
         tp_put_bytes(out, &mut pos, TP_RETRY_SOURCE_CID, rsc);
     }
@@ -2924,6 +3160,12 @@ pub struct PeerTransportLimits {
     pub max_ack_delay: u64,
     /// `ack_delay_exponent`; 3 when absent.
     pub ack_delay_exponent: u64,
+    /// `max_udp_payload_size`; 65527 when absent (RFC 9000 §18.2).
+    pub max_udp_payload_size: u64,
+    /// `stateless_reset_token` for the peer's first connection ID, and
+    /// whether one was sent (a server's parameter).
+    pub reset_token: [u8; 16],
+    pub reset_token_set: bool,
 }
 
 impl PeerTransportLimits {
@@ -2943,6 +3185,9 @@ impl PeerTransportLimits {
             max_idle_timeout: 0,
             max_ack_delay: DEFAULT_MAX_ACK_DELAY_MS as u64,
             ack_delay_exponent: DEFAULT_ACK_DELAY_EXPONENT as u64,
+            max_udp_payload_size: 65527,
+            reset_token: [0; 16],
+            reset_token_set: false,
         }
     }
 }
@@ -2976,6 +3221,13 @@ pub unsafe fn parse_peer_transport_limits(payload: &[u8]) -> PeerTransportLimits
         }
         let value = &payload[pos..pos + vlen];
         pos += vlen;
+        if id == TP_STATELESS_RESET_TOKEN {
+            if value.len() == 16 {
+                out.reset_token.copy_from_slice(value);
+                out.reset_token_set = true;
+            }
+            continue;
+        }
         let v = match varint_decode(value.as_ptr(), value.len()) {
             Some((v, _)) => v,
             None => continue,
@@ -3000,6 +3252,8 @@ pub unsafe fn parse_peer_transport_limits(payload: &[u8]) -> PeerTransportLimits
             out.max_ack_delay = v;
         } else if id == TP_ACK_DELAY_EXPONENT {
             out.ack_delay_exponent = v;
+        } else if id == TP_MAX_UDP_PAYLOAD_SIZE {
+            out.max_udp_payload_size = v;
         }
     }
     out
@@ -3034,6 +3288,13 @@ pub fn apply_peer_transport_limits(conn: &mut QuicConnection, lim: &PeerTranspor
     conn.idle_timeout_ms = negotiated_idle_timeout(conn.idle_timeout_ms, lim.max_idle_timeout);
     // Validated below 2^14 with the rest of the parameters, so it fits.
     conn.peer_max_ack_delay_ms = lim.max_ack_delay.min(MAX_ACK_DELAY_LIMIT - 1) as u32;
+    // Validated at or above 1200 with the rest, so the smaller of the two
+    // is what every packet to this peer fits (RFC 9000 §14.1).
+    conn.send_dgram_max = lim.max_udp_payload_size.min(SEND_DATAGRAM_MAX as u64) as u16;
+    if lim.reset_token_set {
+        conn.peer_reset_token = lim.reset_token;
+        conn.peer_reset_token_set = true;
+    }
     conn.peer_ack_delay_exponent = lim.ack_delay_exponent.min(ACK_DELAY_EXPONENT_MAX) as u8;
     // Streams allocated before the peer's parameters arrived (a 0-RTT
     // write, a stream the peer opened inside its first flight) were
@@ -3177,6 +3438,11 @@ pub unsafe fn validate_transport_params(
                     _ => return false,
                 }
             }
+            // Below the smallest datagram every path must carry (§18.2).
+            x if x == TP_MAX_UDP_PAYLOAD_SIZE => match varint_decode(value.as_ptr(), value.len()) {
+                Some((v, n)) if n == value.len() && v >= INITIAL_MIN_DATAGRAM_LEN as u64 => {}
+                _ => return false,
+            },
             _ => {
                 // Unknown / non-mandatory — ignored per RFC 9000 §7.4.
             }

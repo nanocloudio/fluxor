@@ -71,6 +71,9 @@ const STEP_SEND_BUDGET: usize = 16;
 const STEP_REAP_BUDGET: usize = 16;
 /// Steps between `CMD_BIND` attempts until the transport answers.
 const BIND_RETRY_STEPS: u16 = 256;
+/// A client that has not finished the handshake this long after connecting
+/// is dropped, so a silent connection cannot hold the export's one seat.
+pub const HANDSHAKE_DEADLINE_MS: u64 = 10_000;
 
 /// The largest transport frame read, header included
 /// (`NET_IN_ACCEPTS_RECORD`): whatever a transport's `net_out` may carry.
@@ -230,6 +233,9 @@ pub struct NbdState {
     read_only: u8,
     queue_depth: u8,
     max_request: u32,
+    /// `idle_timeout_s`: a client in transmission that sends nothing this
+    /// long is closed (0: never).
+    idle_timeout_s: u32,
     name_len: u8,
     _pad0: [u8; 3],
     name: [u8; EXPORT_NAME_CAP],
@@ -276,12 +282,16 @@ pub struct NbdState {
     ctrl_len: u16,
     next_seq: u64,
     next_stamp: u64,
+    /// When the client's last bytes arrived (its connection, before any).
+    last_rx_ms: u64,
 
     // Counters, logged per client.
     pub clients: u32,
     pub replies: u32,
     pub errors: u32,
     pub refused: u32,
+    /// Clients dropped at the handshake deadline or the idle timeout.
+    pub timed_out: u32,
 
     acc: [u8; 32],
     ctrl: [u8; CTRL_CAP],
@@ -327,6 +337,9 @@ mod params_def {
 
         5, max_request, u32, 33554432
             => |s, d, len| { s.max_request = p_u32(d, len, 0, 33554432); };
+
+        6, idle_timeout_s, u32, 0
+            => |s, d, len| { s.idle_timeout_s = p_u32(d, len, 0, 0); };
     }
 }
 
@@ -1015,11 +1028,12 @@ fn handle_option(s: &mut NbdState) -> bool {
             if len != 0 {
                 ctrl_rep(s, opt, REP_ERR_INVALID, 0);
             } else {
-                let n = s.name_len as usize;
-                ctrl_rep(s, opt, REP_SERVER, 4 + n as u32);
-                ctrl_push(s, &(n as u32).to_be_bytes());
-                let name = s.name;
-                ctrl_push(s, &name[..n]);
+                // A required export name is a secret the client must
+                // know: only the unnamed export is listed.
+                if s.name_len == 0 {
+                    ctrl_rep(s, opt, REP_SERVER, 4);
+                    ctrl_push(s, &0u32.to_be_bytes());
+                }
                 ctrl_rep(s, opt, REP_ACK, 0);
             }
             expect(s, PS_OPT_HDR, 16);
@@ -1392,12 +1406,37 @@ unsafe fn accept(s: &mut NbdState, id: u16) {
     s.ctrl_off = 0;
     s.next_seq = 0;
     s.next_stamp = 0;
+    s.last_rx_ms = dev_millis(s.sys());
     s.clients = s.clients.wrapping_add(1);
     expect(s, PS_CLIENT_FLAGS, 4);
     ctrl_push(s, &NBDMAGIC.to_be_bytes());
     ctrl_push(s, &IHAVEOPT.to_be_bytes());
     ctrl_push(s, &(FLAG_FIXED_NEWSTYLE | FLAG_NO_ZEROES).to_be_bytes());
     log(s, b"[nbd] client connected");
+}
+
+/// Drop a client that is silent past its deadline: one still in the
+/// handshake after [`HANDSHAKE_DEADLINE_MS`] goes at once (nothing of its
+/// is with the source); one in transmission idle past `idle_timeout_s`
+/// closes in order.
+unsafe fn deadlines(s: &mut NbdState) {
+    if s.phase == PH_IDLE || s.closing != 0 {
+        return;
+    }
+    let idle = dev_millis(s.sys()).saturating_sub(s.last_rx_ms);
+    if s.phase == PH_HANDSHAKE && idle >= HANDSHAKE_DEADLINE_MS {
+        s.timed_out = s.timed_out.wrapping_add(1);
+        log(s, b"[nbd] client dropped: handshake deadline");
+        abort_conn(s);
+    } else if s.phase == PH_TRANSMIT
+        && s.idle_timeout_s != 0
+        && idle >= u64::from(s.idle_timeout_s) * 1_000
+    {
+        s.timed_out = s.timed_out.wrapping_add(1);
+        log(s, b"[nbd] client closed: idle timeout");
+        s.closing = 1;
+        s.pstate = PS_STOP;
+    }
 }
 
 fn any_active(s: &NbdState) -> bool {
@@ -1509,6 +1548,7 @@ unsafe fn service_net(s: &mut NbdState) {
             NET_MSG_DATA if ours && plen > np::DATA_HEAD => {
                 s.rx_off = (3 + np::DATA_HEAD) as u16;
                 s.rx_len = (plen - np::DATA_HEAD) as u16;
+                s.last_rx_ms = dev_millis(sys);
             }
             NET_MSG_CLOSED | NET_MSG_ERROR if ours && gone => {
                 s.peer_gone = 1;
@@ -1601,6 +1641,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         service_net(s);
+        deadlines(s);
         if s.phase != PH_IDLE {
             build_post_flushes(s);
             build_chunks(s);

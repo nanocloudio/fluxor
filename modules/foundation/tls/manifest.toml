@@ -300,7 +300,7 @@ content_type = "OctetStream"
 # construct.
 [capacities]
 heap_per_param = { base = 256, params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 35206, aarch64 = 66766 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 40718, aarch64 = 72534 } },
     { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
 ] }
 # The continuity surface, only when a graph wires it: its frame scratch and
@@ -310,7 +310,7 @@ heap_per_param = { base = 256, params = [
 # one surface — the module refuses to construct with one wired and not the
 # other — so the rule names one of them.
 heap_when_wired = [
-    { port = "cont_in", bytes = { default = 26488, aarch64 = 628632 }, params = [{ tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 8324, aarch64 = 8236 } }] },
+    { port = "cont_in", bytes = { default = 26544, aarch64 = 628688 }, params = [{ tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 8324, aarch64 = 8236 } }] },
 ]
 
 # Module-scope observability (optional); wired to observe.telemetry.

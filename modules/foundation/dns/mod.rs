@@ -66,7 +66,10 @@
 //! unanswered (its client retries, and a retry of the update in flight is
 //! answered from the transaction cache once it lands); `volatile` acknowledges immediately and loses the zone on
 //! restart. A repeated authenticated transaction (same key and MAC) inside
-//! `TXN_RETAIN_MS` is answered from the cached response.
+//! `TXN_RETAIN_MS` — the whole span the signing window admits a message
+//! over — is answered from the cached response, and a message signed before
+//! the latest its key signed is refused BADTIME, so a captured UPDATE cannot
+//! be applied twice.
 //!
 //! # DNS over TLS (RFC 7858)
 //!
@@ -103,10 +106,14 @@
 //! There is no fallback to UDP/53: with no connection up, a forward is
 //! refused and its client answered SERVFAIL. The server side keeps answering
 //! UDP/53 throughout, and locally configured names are answered as ever.
-//! A length of 0 or above `DNS_MAX_PACKET`, or a body with no room left in
-//! `DOT_RX_BYTES`, makes this module forget the connection and dial a fresh
-//! one. `DNS_MAX_PACKET` is 512 — the UDP ceiling — so a TCP answer larger
-//! than that, which RFC 7858 permits, is read here as lost framing.
+//! `DNS_MAX_PACKET` is 512 — the UDP ceiling — and as much as this module
+//! relays; a TCP answer longer than that, which RFC 7858 permits, is read as
+//! far as its head, correlated like any other, answered to its client as
+//! truncated, and the rest of it discarded as it arrives, so one large
+//! answer costs its own query and nothing else on the connection. A
+//! zero-length message, or a body with no room left in `DOT_RX_BYTES`,
+//! is lost framing: the connection is closed (`CMD_CLOSE`, so the leg
+//! releases its session) and a fresh one dialled.
 //!
 //! # Supported profile
 //!
@@ -119,12 +126,31 @@
 //! A forwarded query carries a CSPRNG-drawn upstream transaction id, never the
 //! client's own — two clients that pick the same id stay distinct
 //! conversations, and an off-path guess must also match the rest of the tuple.
-//! The pending slot retains the client id and endpoint, the upstream endpoint,
-//! the question (QNAME hash, QTYPE, QCLASS), the opcode, and a deadline; an
-//! answer is relayed only after reproducing all of them, and the slot is
-//! consumed as it is relayed so a duplicate cannot re-fire. Only free or
-//! expired slots are taken: with every slot live the NEW query is answered
-//! SERVFAIL rather than displacing work already accepted.
+//! Over UDP it also leaves from the datagram endpoint of its pending slot,
+//! which is closed once the slot is released and bound afresh — on a new
+//! ephemeral port the provider draws — before the slot is used again, so the
+//! source port is as fresh as the id (`UPSTREAM_PORTS`). The pending slot
+//! retains the client id and endpoint, the upstream endpoint, the question
+//! (QNAME whole, QTYPE, QCLASS), the opcode, and a deadline; an answer is
+//! relayed only after reproducing all of them and arriving on the slot's own
+//! endpoint, and the slot is released as it is relayed so a duplicate cannot
+//! re-fire. Only free slots with a bound endpoint are taken: with every slot
+//! live the NEW query is answered SERVFAIL rather than displacing work
+//! already accepted.
+//!
+//! An answer longer than `DNS_MAX_PACKET` — the client's OPT may have
+//! advertised 1232 or 4096 bytes; the forwarded copy's is capped at 512, so a
+//! truthful upstream truncates such an answer itself — is correlated by its
+//! head, consumes its slot and is answered to the client as TC from the
+//! question, so the client retries over TCP with its own resolver.
+//!
+//! # Who may recurse
+//!
+//! Locally configured names and the update zone are answered to any source.
+//! A query that would be forwarded is accepted from a source inside an
+//! `allow` prefix, or, with none configured, from the non-global IPv4
+//! ranges the node's own workloads are addressed from (the translator's
+//! `nat_v4_is_global` test); any other source is answered REFUSED.
 //!
 //! # Architecture
 //!
@@ -137,9 +163,12 @@
 //!   inbound client queries arrive as `MSG_DG_RX_FROM` carrying the client
 //!   address; replies go out as `CMD_DG_SEND_TO` to the captured client
 //!   address.
-//! - **Upstream endpoint** — `CMD_DG_BIND` on port 0 (ephemeral) allocates
-//!   `upstream_ep`; forwarded queries go out as `CMD_DG_SEND_TO` to the
-//!   upstream DNS server; upstream responses arrive as `MSG_DG_RX_FROM`.
+//! - **Upstream endpoints** — `CMD_DG_BIND` on port 0 (ephemeral) allocates
+//!   each of `upstream_eps`, one per pending slot where the provider has the
+//!   endpoints for it; a forwarded query goes out as `CMD_DG_SEND_TO` to the
+//!   upstream DNS server from its slot's endpoint, the answer arrives on it
+//!   as `MSG_DG_RX_FROM`, and the endpoint is closed (`CMD_DG_CLOSE`) and
+//!   bound again between queries.
 //!
 //! Frames share the 3-byte TLV header with net_proto; the registry's
 //! `net_tlv` msgset gives each surface its own range of message types, so a
@@ -167,6 +196,7 @@
 //! | 15  | upstream_path | str | /dns-query | DoH endpoint path (RFC 8484 makes it server-specific) |
 //! | 16  | dnssec | u8 enum | off | `off` \| `validate`; under `validate` an answer whose signature fails is refused with SERVFAIL |
 //! | 17  | dnssec_anchor | str | (none) | Trust anchor, `"<zone> <flags> <protocol> <algorithm> <base64 key>"` (repeatable, `MAX_ANCHORS`); the key must be the DNSKEY that signs the zone's answers |
+//! | 18  | allow | str | non-global | Source prefix entitled to recursion, `"a.b.c.d/n"` (repeatable, `MAX_ALLOW_PREFIXES`); when absent the non-global IPv4 ranges, where the node's workloads are addressed |
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -224,6 +254,21 @@ const MAX_HOSTS: usize = 16;
 
 /// Maximum pending upstream queries
 const MAX_PENDING: usize = 8;
+
+/// Upstream datagram endpoints. A forwarded query leaves from the endpoint
+/// of its pending slot; the endpoint is closed once the slot is released and
+/// bound afresh before the slot is used again, so a query's source port is
+/// as fresh as its transaction id and an off-path forger has both to guess.
+/// Where the provider has the endpoints for it, that is one per slot. An
+/// MCU's `ip` holds a handful of endpoints in all, so there every slot shares
+/// one, rebound whenever no query is in flight.
+#[cfg(target_arch = "aarch64")]
+pub const UPSTREAM_PORTS: usize = MAX_PENDING;
+#[cfg(not(target_arch = "aarch64"))]
+pub const UPSTREAM_PORTS: usize = 1;
+
+/// Source prefixes `allow` may name as entitled to recursion.
+const MAX_ALLOW_PREFIXES: usize = 8;
 
 /// Longest upstream authority, `host[:port]`.
 const UPSTREAM_AUTHORITY_MAX: usize = 64;
@@ -357,9 +402,15 @@ const TSIG_ERR_BADKEY: u16 = 17;
 const TSIG_ERR_BADTIME: u16 = 18;
 
 /// Authenticated transactions whose response is retained (none in the
-/// `resolver` variant), and for how long.
+/// `resolver` variant), and for how long: the whole span a signed message
+/// is acceptable over, `MAX_TSIG_FUDGE_S` either side of its `time_signed`,
+/// so a retained transaction outlives every replay of it the time check
+/// would admit. Beside the cache each key keeps the latest `time_signed` it
+/// accepted; a message signed earlier is refused BADTIME, so the cache only
+/// has to retain the transactions of that one second.
 const MAX_TXN_CACHE: usize = if RESOLVER { 0 } else { 4 };
-const TXN_RETAIN_MS: u32 = 30000;
+const TXN_RETAIN_MS: u32 = 600_000;
+const _: () = assert!(TXN_RETAIN_MS as u64 == 2 * MAX_TSIG_FUDGE_S * 1000);
 
 /// Longest committed-generation file path.
 const MAX_ZONE_PATH: usize = 96;
@@ -555,6 +606,18 @@ mod params_def {
         // signer. Two entries for one zone do not make a rollover work.
         17, dnssec_anchor, str, 0
             => |s, d, len| { super::parse_dnssec_anchor(s, d, len); };
+
+        // Who may recurse: a source prefix, `"a.b.c.d/n"` (repeatable,
+        // `MAX_ALLOW_PREFIXES`). A query from any other source is answered
+        // locally when a configured host or the update zone answers it, and
+        // REFUSED when it would have to be forwarded. With no entry the
+        // forwarder serves the node's own workloads: sources in the
+        // non-global IPv4 ranges (the translator's `nat_v4_is_global` test —
+        // private, loopback, link-local, shared address space), which is
+        // where a node's workloads are addressed from. `0.0.0.0/0` makes
+        // the resolver open on purpose.
+        18, allow, str, 0
+            => |s, d, len| { super::parse_allow(s, d, len); };
     }
 }
 
@@ -725,6 +788,11 @@ struct TsigKey {
     type_count: u8,
     /// `1` when the entry admits every record type (`*`).
     any_type: u8,
+    /// The latest `time_signed` accepted under this key. A message signed
+    /// earlier is a replay or out of order, and is refused BADTIME either
+    /// way; one signed in the same second is admitted only while the
+    /// transaction cache can retain it.
+    last_time_signed: u64,
     types: [u16; MAX_ALLOW_TYPES],
     /// Key name, dotted lowercase, no trailing dot.
     name: [u8; MAX_ZONE_NAME],
@@ -740,6 +808,7 @@ impl TsigKey {
             suffix_len: 0,
             type_count: 0,
             any_type: 0,
+            last_time_signed: 0,
             types: [0; MAX_ALLOW_TYPES],
             name: [0; MAX_ZONE_NAME],
             suffix: [0; MAX_ZONE_NAME],
@@ -752,6 +821,10 @@ impl TsigKey {
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct TxnEntry {
+    /// The request's `time_signed`: an entry signed before its key's
+    /// `last_time_signed` is already refused by that mark and may be
+    /// displaced; one signed in that very second is what the cache is for.
+    time_signed: u64,
     stored_ms: u32,
     reply_len: u16,
     key_idx: u8,
@@ -763,6 +836,7 @@ struct TxnEntry {
 impl TxnEntry {
     const fn empty() -> Self {
         Self {
+            time_signed: 0,
             stored_ms: 0,
             reply_len: 0,
             key_idx: 0,
@@ -817,6 +891,23 @@ struct ClientQuery {
     port: u16,
 }
 
+/// What an upstream exchange is keyed on besides its question: the id the
+/// query carried upstream and its opcode.
+#[derive(Clone, Copy)]
+struct UpstreamKey {
+    id: u16,
+    opcode: u8,
+}
+
+/// Where an upstream answer arrived from: the sender and, over UDP, the
+/// endpoint it came in on (`None` for the stream leg).
+#[derive(Clone, Copy)]
+struct UpstreamSource {
+    ip: u32,
+    port: u16,
+    ep: Option<u8>,
+}
+
 /// An UPDATE's zone section (RFC 2136 §2.3): the zone's name, its type and
 /// class, and the offset of the first byte after it.
 #[derive(Clone, Copy)]
@@ -853,12 +944,22 @@ struct DnsState {
     host_count: u8,
 
     /// Datagram endpoints (shared `datagram_endpoint` core). `server_ep` binds
-    /// `listen_port` for client queries; `upstream_ep` binds an ephemeral port
-    /// to forward to / receive from the upstream DNS server. They share one
-    /// channel and are demuxed by the provider-assigned ep_id; bound
-    /// sequentially (server, then upstream).
+    /// `listen_port` for client queries; `upstream_eps[i]` binds an ephemeral
+    /// port to forward from and receive on for the pending slots that map to
+    /// it (`slot % UPSTREAM_PORTS`). They share one channel and are demuxed
+    /// by the provider-assigned ep_id; bound one at a time (server first),
+    /// since every bind carries the same tag and asks for port 0.
     server_ep: DatagramEndpoint,
-    upstream_ep: DatagramEndpoint,
+    upstream_eps: [DatagramEndpoint; UPSTREAM_PORTS],
+    /// `1` once an endpoint has carried a query: it is closed as soon as no
+    /// slot on it is live, and bound again before the next.
+    upstream_retire: [u8; UPSTREAM_PORTS],
+    /// `1` once the first upstream endpoint bound: the module is serving.
+    serving: u8,
+    /// Sources entitled to recursion (`allow`), `(network, mask)` in host
+    /// order; none means the non-global ranges.
+    allow: [(u32, u32); MAX_ALLOW_PREFIXES],
+    allow_count: u8,
 
     // ── DNS over TLS (RFC 7858) ──
     /// How a forwarded query travels: `udp`, `tls` (RFC 7858) or `https`
@@ -909,6 +1010,10 @@ struct DnsState {
     /// one frame.
     dot_rx: [u8; DOT_RX_BYTES],
     dot_rx_len: u16,
+    /// Bytes of the current stream message still to discard: the tail of an
+    /// answer longer than `DNS_MAX_PACKET`, whose head was correlated and
+    /// whose client was answered TC. The connection outlives the answer.
+    dot_skip: u32,
     /// Queries sent and answers taken over the stream leg, for the heartbeat.
     dot_sent: u32,
     dot_received: u32,
@@ -982,6 +1087,12 @@ struct DnsState {
     /// Client queries refused with SERVFAIL because every pending slot was
     /// live, or because no upstream transaction id could be drawn.
     forward_refusals: u32,
+    /// Forwards answered REFUSED because the source is not entitled to
+    /// recursion (`allow`).
+    recursion_refused: u32,
+    /// Upstream answers longer than this module relays, answered to their
+    /// clients as truncated.
+    answers_truncated: u32,
 
     // Module-scope telemetry: cumulative byte counters + last emit timestamp
     // (cadence gated on the wallclock since dns has no per-step counter).
@@ -1016,7 +1127,11 @@ impl DnsState {
         self.listen_port = 53;
         self.host_count = 0;
         self.server_ep = DatagramEndpoint::new();
-        self.upstream_ep = DatagramEndpoint::new();
+        self.upstream_eps = [DatagramEndpoint::new(); UPSTREAM_PORTS];
+        self.upstream_retire = [0; UPSTREAM_PORTS];
+        self.serving = 0;
+        self.allow = [(0, 0); MAX_ALLOW_PREFIXES];
+        self.allow_count = 0;
         self.upstream_transport = TRANSPORT_UDP;
         self.upstream_authority_len = 0;
         self.upstream_path_len = 0;
@@ -1033,12 +1148,15 @@ impl DnsState {
         self.dot_connecting = 0;
         self.dot_attempt_ms = 0;
         self.dot_rx_len = 0;
+        self.dot_skip = 0;
         self.dot_sent = 0;
         self.dot_received = 0;
         self.queries_local = 0;
         self.queries_forwarded = 0;
         self.upstream_drops = 0;
         self.forward_refusals = 0;
+        self.recursion_refused = 0;
+        self.answers_truncated = 0;
         let mut i = 0;
         while i < MAX_PENDING {
             self.pending[i] = PendingQuery::empty();
@@ -1471,13 +1589,6 @@ unsafe fn build_nxdomain(query_pkt: *const u8, question_end: usize, tx: *mut u8)
     begin_local_response(query_pkt, question_end, RCODE_NXDOMAIN, 0, 0, tx)
 }
 
-/// Build a SERVFAIL response — the answer to a query the resolver accepted but
-/// cannot forward, so the client learns to retry instead of waiting out its own
-/// timeout.
-unsafe fn build_servfail(query_pkt: *const u8, question_end: usize, tx: *mut u8) -> usize {
-    begin_local_response(query_pkt, question_end, RCODE_SERVFAIL, 0, 0, tx)
-}
-
 /// Send `dns_data[..dns_len]` from `ep` to an IPv4 dst via the shared
 /// `datagram_endpoint` core, bumping the module's `bytes_out` counter on a
 /// successful (whole-datagram) write. Uses the raw state pointer so `net_buf`
@@ -1680,6 +1791,7 @@ unsafe fn dot_pump(s: &mut DnsState) {
                     s.dot_present = 1;
                     s.dot_connecting = 0;
                     s.dot_rx_len = 0;
+                    s.dot_skip = 0;
                     let m: &[u8] = b"[dns] upstream connected over TLS";
                     dev_log(sys, 3, m.as_ptr(), m.len());
                 }
@@ -1692,22 +1804,25 @@ unsafe fn dot_pump(s: &mut DnsState) {
                     // Another consumer's connection on a shared lane.
                     continue;
                 }
+                // The tail of an oversize message is discarded as it
+                // arrives, never buffered.
+                let skip = core::cmp::min(body.len(), s.dot_skip as usize);
+                s.dot_skip -= skip as u32;
+                let body = &body[skip..];
+                if body.is_empty() {
+                    continue;
+                }
                 let room = DOT_RX_BYTES - s.dot_rx_len as usize;
                 if body.len() > room {
                     // `DOT_RX_BYTES` is two whole messages; more than that
                     // unparsed means this module is not keeping up with its
                     // own upstream, which it has no way to slow down.
                     // Abandon the connection rather than silently lose the
-                    // middle of the stream: the state is cleared and the
-                    // next dial opens a new one. No `CMD_CLOSE` is sent, so
-                    // tearing the old one down is left to the leg and to
-                    // the peer, and any late frame on it no longer matches
-                    // `dot_conn_id`.
-                    s.dot_rx_len = 0;
-                    s.dot_present = 0;
-                    s.dot_conn_id = 0;
-                    let m: &[u8] = b"[dns] upstream outran the reassembly buffer; reconnecting";
-                    dev_log(sys, 1, m.as_ptr(), m.len());
+                    // middle of the stream: the next dial opens a new one.
+                    dot_abandon(
+                        s,
+                        b"[dns] upstream outran the reassembly buffer; reconnecting",
+                    );
                     continue;
                 }
                 core::ptr::copy_nonoverlapping(
@@ -1730,6 +1845,7 @@ unsafe fn dot_pump(s: &mut DnsState) {
                 s.dot_connecting = 0;
                 s.dot_conn_id = 0;
                 s.dot_rx_len = 0;
+                s.dot_skip = 0;
             }
             _ => {}
         }
@@ -1752,28 +1868,15 @@ unsafe fn ensure_do_bit(s: &DnsState, buf: *mut u8, pkt_len: usize, question_end
         Some(h) => h,
         None => return pkt_len,
     };
-    // Walk the additional section for an existing OPT.
-    let skip = usize::from(header.ancount) + usize::from(header.nscount);
-    if let Some(mut at) = skip_rrs(buf, pkt_len, question_end, skip) {
-        let mut i = 0u16;
-        let mut name_buf = [0u8; MAX_NAME_LEN + 1];
-        while i < header.arcount && i < MAX_SECTION_RRS as u16 {
-            let Some(rr) = parse_rr(buf, pkt_len, at, name_buf.as_mut_ptr()) else {
-                break;
-            };
-            if rr.rtype == QTYPE_OPT {
-                // The flags are the low 16 bits of the TTL field, which
-                // starts 4 bytes before the RDLEN at `rdata_off - 2`.
-                let flags_at = rr.rdata_off - 4;
-                let flags = u16::from_be_bytes([*buf.add(flags_at), *buf.add(flags_at + 1)]);
-                let set = (flags | EDNS_DO).to_be_bytes();
-                *buf.add(flags_at) = set[0];
-                *buf.add(flags_at + 1) = set[1];
-                return pkt_len;
-            }
-            at = rr.next;
-            i += 1;
-        }
+    if let Some(rdata_off) = find_opt(buf, pkt_len, question_end) {
+        // The flags are the low 16 bits of the TTL field, which starts 4
+        // bytes before the RDLEN at `rdata_off - 2`.
+        let flags_at = rdata_off - 4;
+        let flags = u16::from_be_bytes([*buf.add(flags_at), *buf.add(flags_at + 1)]);
+        let set = (flags | EDNS_DO).to_be_bytes();
+        *buf.add(flags_at) = set[0];
+        *buf.add(flags_at + 1) = set[1];
+        return pkt_len;
     }
     // No OPT: append one. `[root][type][class=udpsize][ttl][rdlen=0]`.
     const OPT_LEN: usize = 11;
@@ -1809,6 +1912,50 @@ unsafe fn ensure_do_bit(s: &DnsState, buf: *mut u8, pkt_len: usize, question_end
     *buf.add(10) = arcount[0];
     *buf.add(11) = arcount[1];
     at
+}
+
+/// The OPT record of the query in `buf`, as the offset of its first RDATA
+/// byte (the fixed fields sit just before: type at -10, the UDP payload
+/// size at -8, the extended flags at -4). `None` when the additional
+/// section has none, or does not parse.
+///
+/// # Safety
+/// `buf` is valid for `pkt_len` bytes and holds a query whose question
+/// ends at `question_end`.
+unsafe fn find_opt(buf: *const u8, pkt_len: usize, question_end: usize) -> Option<usize> {
+    let header = read_header(core::slice::from_raw_parts(buf, pkt_len))?;
+    let skip = usize::from(header.ancount) + usize::from(header.nscount);
+    let mut at = skip_rrs(buf, pkt_len, question_end, skip)?;
+    let mut i = 0u16;
+    let mut name_buf = [0u8; MAX_NAME_LEN + 1];
+    while i < header.arcount && i < MAX_SECTION_RRS as u16 {
+        let rr = parse_rr(buf, pkt_len, at, name_buf.as_mut_ptr())?;
+        if rr.rtype == QTYPE_OPT {
+            return Some(rr.rdata_off);
+        }
+        at = rr.next;
+        i += 1;
+    }
+    None
+}
+
+/// Cap the UDP payload size the forwarded query advertises at what this
+/// module relays, `DNS_MAX_PACKET`. The client's own OPT may promise 1232 or
+/// 4096 bytes, but an answer longer than 512 cannot reach it through here;
+/// told the truth, the upstream truncates such an answer itself and the
+/// client retries over TCP with its own resolver.
+///
+/// # Safety
+/// `buf` is writable for `pkt_len` bytes and holds a query whose question
+/// ends at `question_end`.
+unsafe fn clamp_edns_size(buf: *mut u8, pkt_len: usize, question_end: usize) {
+    if let Some(rdata_off) = find_opt(buf, pkt_len, question_end) {
+        let size_at = rdata_off - 8;
+        let size = u16::from_be_bytes([*buf.add(size_at), *buf.add(size_at + 1)]);
+        if usize::from(size) > DNS_MAX_PACKET {
+            put_u16(buf.add(size_at), DNS_MAX_PACKET as u16);
+        }
+    }
 }
 
 /// Parse one trust anchor in presentation format:
@@ -2237,7 +2384,7 @@ unsafe fn doh_drain_responses(s: &mut DnsState) {
         let Some(head_end) = find_ci(buf, b"\r\n\r\n") else {
             // The head has not all arrived yet.
             if have >= DOT_RX_BYTES {
-                doh_drop(s, b"[dns] upstream response head too large; reconnecting");
+                dot_abandon(s, b"[dns] upstream response head too large; reconnecting");
             }
             return;
         };
@@ -2249,7 +2396,7 @@ unsafe fn doh_drain_responses(s: &mut DnsState) {
         // eventually refuses it.
         let status_ok = head.len() >= 12 && &head[9..12] == b"200";
         let Some(cl_at) = find_ci(head, b"content-length:") else {
-            doh_drop(
+            dot_abandon(
                 s,
                 b"[dns] upstream response has no Content-Length (chunked is not accepted); reconnecting",
             );
@@ -2261,26 +2408,27 @@ unsafe fn doh_drain_responses(s: &mut DnsState) {
         }
         let mut body_len = 0usize;
         let mut digits = 0usize;
-        while i < head.len() && head[i].is_ascii_digit() {
+        while i < head.len() && head[i].is_ascii_digit() && digits < 8 {
             body_len = body_len * 10 + usize::from(head[i] - b'0');
             i += 1;
             digits += 1;
-            if body_len > DNS_MAX_PACKET {
-                break;
-            }
         }
-        if digits == 0 || body_len == 0 || body_len > DNS_MAX_PACKET {
-            doh_drop(
+        if digits == 0 || digits >= 8 || body_len == 0 {
+            dot_abandon(
                 s,
                 b"[dns] upstream response body is not a DNS message; reconnecting",
             );
             return;
         }
-        let total = head_end + 4 + body_len;
+        // A body longer than this module relays is read as far as its
+        // head — enough to correlate it and answer its client TC — and the
+        // rest is discarded as it arrives. The connection is kept.
+        let take = core::cmp::min(body_len, DNS_MAX_PACKET);
+        let total = head_end + 4 + take;
         if have < total {
             // The body is still arriving.
             if have >= DOT_RX_BYTES {
-                doh_drop(
+                dot_abandon(
                     s,
                     b"[dns] upstream outran the reassembly buffer; reconnecting",
                 );
@@ -2291,14 +2439,11 @@ unsafe fn doh_drain_responses(s: &mut DnsState) {
         core::ptr::copy_nonoverlapping(
             s.dot_rx.as_ptr().add(head_end + 4),
             message.as_mut_ptr(),
-            body_len,
+            take,
         );
         // Consume before dispatch, as the length-prefixed path does.
-        let left = have - total;
-        if left > 0 {
-            core::ptr::copy(s.dot_rx.as_ptr().add(total), s.dot_rx.as_mut_ptr(), left);
-        }
-        s.dot_rx_len = left as u16;
+        dot_consume(s, total);
+        s.dot_skip = (body_len - take) as u32;
         if !status_ok {
             let m: &[u8] = b"[dns] upstream answered a DoH query with a non-200 status";
             dev_log(s.sys(), 1, m.as_ptr(), m.len());
@@ -2308,16 +2453,50 @@ unsafe fn doh_drain_responses(s: &mut DnsState) {
         let ip = s.upstream_ip;
         let port = s.upstream_port;
         s.dot_received = s.dot_received.wrapping_add(1);
-        handle_upstream_response(s, ip, port, message.as_ptr(), body_len);
+        handle_upstream_response(s, ip, port, None, message.as_ptr(), take, body_len);
+        if s.dot_skip > 0 {
+            // Whatever follows in the buffer is the tail being discarded;
+            // the pump takes the rest as it arrives.
+            let have = s.dot_rx_len as usize;
+            let skip = core::cmp::min(have, s.dot_skip as usize);
+            dot_consume(s, skip);
+            s.dot_skip -= skip as u32;
+        }
     }
 }
 
-/// Drop the DoH connection with a reason. The next step redials.
-unsafe fn doh_drop(s: &mut DnsState, message: &[u8]) {
+/// Give up the stream connection with a reason: `CMD_CLOSE` to the leg, so
+/// the `tls` instance releases its session rather than holding it until the
+/// peer times out, then the state cleared. The next step redials.
+unsafe fn dot_abandon(s: &mut DnsState, message: &[u8]) {
+    if s.dot_present != 0 && s.tls_out_chan >= 0 {
+        let payload = net_proto::close(s.dot_conn_id, true);
+        let mut scratch = [0u8; NET_FRAME_HDR + net_proto::CLOSE_LEN];
+        net_write_frame(
+            s.sys(),
+            s.tls_out_chan,
+            net_proto::CMD_CLOSE,
+            payload.as_ptr(),
+            payload.len(),
+            scratch.as_mut_ptr(),
+            scratch.len(),
+        );
+    }
     s.dot_rx_len = 0;
+    s.dot_skip = 0;
     s.dot_present = 0;
     s.dot_conn_id = 0;
     dev_log(s.sys(), 1, message.as_ptr(), message.len());
+}
+
+/// Drop the first `n` buffered stream bytes.
+unsafe fn dot_consume(s: &mut DnsState, n: usize) {
+    let have = s.dot_rx_len as usize;
+    let left = have - n;
+    if left > 0 {
+        core::ptr::copy(s.dot_rx.as_ptr().add(n), s.dot_rx.as_mut_ptr(), left);
+    }
+    s.dot_rx_len = left as u16;
 }
 
 /// Take whole length-prefixed messages out of the stream accumulator and
@@ -2338,51 +2517,60 @@ unsafe fn dot_drain_messages(s: &mut DnsState) {
     }
     loop {
         let have = s.dot_rx_len as usize;
+        if s.dot_skip > 0 {
+            // The tail of an oversize message: discarded, never parsed.
+            let skip = core::cmp::min(have, s.dot_skip as usize);
+            dot_consume(s, skip);
+            s.dot_skip -= skip as u32;
+            if s.dot_rx_len == 0 {
+                return;
+            }
+            continue;
+        }
         if have < 2 {
             return;
         }
         let want = ((s.dot_rx[0] as usize) << 8) | (s.dot_rx[1] as usize);
-        if want == 0 || want > DNS_MAX_PACKET {
-            // A length this stream cannot carry — zero, or above the 512
-            // bytes `DNS_MAX_PACKET` holds, which is the UDP ceiling and
-            // below what RFC 7858 allows a TCP answer. Either way the
-            // framing can no longer be followed, so the connection is
-            // abandoned (locally: no `CMD_CLOSE`) rather than guessing
-            // where the next message starts, and the next dial replaces
-            // it.
-            s.dot_rx_len = 0;
-            s.dot_present = 0;
-            s.dot_conn_id = 0;
-            let msg: &[u8] = b"[dns] upstream framing lost; reconnecting";
-            dev_log(s.sys(), 1, msg.as_ptr(), msg.len());
+        if want == 0 {
+            // A zero-length message is no message: the framing can no
+            // longer be followed, so the connection is abandoned rather
+            // than guessing where the next message starts.
+            dot_abandon(s, b"[dns] upstream framing lost; reconnecting");
             return;
         }
-        if have < 2 + want {
+        // RFC 7858 lets a TCP answer run past the 512 bytes this module
+        // relays. Such an answer is read as far as its head — enough to
+        // correlate it and answer its client TC — and the rest is skipped
+        // as it arrives, so one large answer costs its own query and
+        // nothing else on the connection.
+        let take = core::cmp::min(want, DNS_MAX_PACKET);
+        if have < 2 + take {
             return;
         }
         let ip = s.upstream_ip;
         let port = s.upstream_port;
         let mut message = [0u8; DNS_MAX_PACKET];
-        core::ptr::copy_nonoverlapping(s.dot_rx.as_ptr().add(2), message.as_mut_ptr(), want);
+        core::ptr::copy_nonoverlapping(s.dot_rx.as_ptr().add(2), message.as_mut_ptr(), take);
         // Consume before dispatch: the handler may send, and it must never
         // see a buffer that still holds what it is being given.
-        let consumed = 2 + want;
-        let left = have - consumed;
-        if left > 0 {
-            core::ptr::copy(s.dot_rx.as_ptr().add(consumed), s.dot_rx.as_mut_ptr(), left);
-        }
-        s.dot_rx_len = left as u16;
+        dot_consume(s, 2 + take);
+        s.dot_skip = (want - take) as u32;
         s.dot_received = s.dot_received.wrapping_add(1);
-        handle_upstream_response(s, ip, port, message.as_ptr(), want);
+        handle_upstream_response(s, ip, port, None, message.as_ptr(), take, want);
     }
 }
 
 /// Send a DNS query to the configured upstream resolver: over the stream
-/// leg under an encrypted transport, otherwise from the upstream datagram
-/// endpoint to `upstream_ip:upstream_port`. There is no crossing between
-/// the two —
+/// leg under an encrypted transport, otherwise from the datagram endpoint
+/// of pending slot `slot` to `upstream_ip:upstream_port`. There is no
+/// crossing between the two —
 /// a TLS forward that cannot go is refused, never retried in the clear.
-unsafe fn send_upstream_query(state: *mut DnsState, dns_data: *const u8, dns_len: usize) -> bool {
+unsafe fn send_upstream_query(
+    state: *mut DnsState,
+    slot: usize,
+    dns_data: *const u8,
+    dns_len: usize,
+) -> bool {
     if (*state).upstream_transport == TRANSPORT_HTTPS {
         return send_upstream_query_https(&mut *state, dns_data, dns_len);
     }
@@ -2391,27 +2579,98 @@ unsafe fn send_upstream_query(state: *mut DnsState, dns_data: *const u8, dns_len
     }
     let upstream_ip = (*state).upstream_ip;
     let upstream_port = (*state).upstream_port;
-    dg_send_from(
-        state,
-        &(*state).upstream_ep,
-        upstream_ip,
-        upstream_port,
-        dns_data,
-        dns_len,
-    )
+    let ep = (*state).upstream_eps.as_ptr().add(slot % UPSTREAM_PORTS);
+    dg_send_from(state, &*ep, upstream_ip, upstream_port, dns_data, dns_len)
 }
 
-/// Index of a slot that is free or whose deadline has passed. A LIVE slot is
-/// never recycled: accepted work is only ever displaced by its own timeout.
-unsafe fn free_pending_slot(s: &DnsState, now_ms: u32) -> Option<usize> {
+/// Index of a free slot whose endpoint can carry a query now. A LIVE slot is
+/// never recycled: accepted work is only ever displaced by its own timeout,
+/// and the sweep at the top of the step is what releases it. Over UDP the
+/// slot's endpoint must be bound: one closed after its last query and not
+/// yet rebound leaves its slot out of the running for a step or two.
+unsafe fn free_pending_slot(s: &DnsState) -> Option<usize> {
     let p = s.pending.as_ptr();
     let mut i = 0;
     while i < MAX_PENDING {
         let slot = &*p.add(i);
-        if slot.active == 0 || deadline_passed(now_ms, slot.deadline_ms) {
+        if slot.active == 0
+            && (s.upstream_transport != TRANSPORT_UDP
+                || s.upstream_eps[i % UPSTREAM_PORTS].is_ready())
+        {
             return Some(i);
         }
         i += 1;
+    }
+    None
+}
+
+/// Release slot `i`. Its endpoint has carried a query, so it is retired: closed
+/// once no slot on it is live, and bound afresh before it carries another.
+unsafe fn release_slot(s: &mut DnsState, i: usize) {
+    (*s.pending.as_mut_ptr().add(i)).active = 0;
+    s.upstream_retire[i % UPSTREAM_PORTS] = 1;
+}
+
+/// True while a live slot maps to upstream endpoint `e`.
+unsafe fn endpoint_busy(s: &DnsState, e: usize) -> bool {
+    let p = s.pending.as_ptr();
+    let mut i = e;
+    while i < MAX_PENDING {
+        if (*p.add(i)).active != 0 {
+            return true;
+        }
+        i += UPSTREAM_PORTS;
+    }
+    false
+}
+
+/// Drive the upstream endpoints one step: close the retired ones no live
+/// slot still uses, then bind — one at a time, since every bind of this
+/// module carries the same tag and asks for port 0 — the first that is not
+/// bound. Only over UDP; the encrypted transports forward on the stream leg
+/// and bind nothing here.
+unsafe fn upstream_endpoints_step(s: &mut DnsState) {
+    if s.upstream_transport != TRANSPORT_UDP || !s.server_ep.is_ready() {
+        return;
+    }
+    let sys = &*s.syscalls;
+    let net_out = s.net_out_chan;
+    let buf = s.net_buf.as_mut_ptr();
+    let mut e = 0;
+    while e < UPSTREAM_PORTS {
+        if s.upstream_retire[e] != 0
+            && !endpoint_busy(s, e)
+            && s.upstream_eps[e].close(sys, net_out, buf, NET_BUF_SIZE)
+        {
+            s.upstream_retire[e] = 0;
+        }
+        e += 1;
+    }
+    e = 0;
+    while e < UPSTREAM_PORTS {
+        if s.upstream_eps[e].phase == BindPhase::WaitBound {
+            return;
+        }
+        e += 1;
+    }
+    e = 0;
+    while e < UPSTREAM_PORTS {
+        if !s.upstream_eps[e].is_ready() && s.upstream_retire[e] == 0 {
+            s.upstream_eps[e].poll_bind(sys, net_out, 0, buf, NET_BUF_SIZE);
+            return;
+        }
+        e += 1;
+    }
+}
+
+/// The upstream endpoint that owns `ep_id`, if any.
+fn upstream_endpoint_for(s: &DnsState, ep_id: u8) -> Option<usize> {
+    let mut e = 0;
+    while e < UPSTREAM_PORTS {
+        if s.upstream_eps[e].owns(ep_id) {
+            return Some(e);
+        }
+        e += 1;
     }
     None
 }
@@ -2453,27 +2712,29 @@ unsafe fn alloc_upstream_id(s: &DnsState, now_ms: u32) -> Option<u16> {
     None
 }
 
-/// Record a forwarded query in `slot`.
+/// Record a forwarded query in `slot`; `name` is its dotted lowercase QNAME.
 unsafe fn store_pending(
     s: &mut DnsState,
     slot: usize,
-    upstream_id: u16,
+    key: UpstreamKey,
     client: ClientQuery,
     q: &Question,
-    opcode: u8,
+    name: &[u8],
     now_ms: u32,
 ) {
     let e = &mut *s.pending.as_mut_ptr().add(slot);
-    e.upstream_id = upstream_id;
+    e.upstream_id = key.id;
     e.client_id = client.id;
     e.client_ip = client.ip;
     e.client_port = client.port;
     e.qname_hash = q.qname_hash;
+    copy_bytes(e.qname.as_mut_ptr(), name.as_ptr(), name.len());
+    e.qname_len = name.len() as u8;
     e.qtype = q.qtype;
     e.qclass = q.qclass;
     e.upstream_ip = s.upstream_ip;
     e.upstream_port = s.upstream_port;
-    e.opcode = opcode;
+    e.opcode = key.opcode;
     e.deadline_ms = now_ms.wrapping_add(PENDING_TIMEOUT_MS);
     e.start_ms = now_ms;
     e.phase = PHASE_RELAY;
@@ -2482,39 +2743,53 @@ unsafe fn store_pending(
     e.chain_rrs = 0;
     e.has_soa = 0;
     e.neg_ttl = 0;
-    e.qname_len = 0;
     e.term_len = 0;
     e.active = 1;
 }
 
 /// Consume the live pending slot an upstream answer correlates to. Every field
-/// the answer must reproduce is checked here, and the slot is cleared before
-/// returning, so a duplicate or late copy finds nothing and cannot re-fire.
+/// the answer must reproduce is checked here — over UDP that includes the
+/// endpoint it arrived on, which is the slot's own, and the question name
+/// whole, not its hash — and the slot is released before returning, so a
+/// duplicate or late copy finds nothing and cannot re-fire.
 unsafe fn take_pending(
     s: &mut DnsState,
     now_ms: u32,
-    upstream_id: u16,
-    src_ip: u32,
-    src_port: u16,
-    opcode: u8,
+    key: UpstreamKey,
+    src: UpstreamSource,
     q: &Question,
+    name: &[u8],
 ) -> Option<(u16, u32, u16, usize)> {
     let p = s.pending.as_mut_ptr();
     let mut i = 0;
     while i < MAX_PENDING {
-        let slot = &mut *p.add(i);
+        let slot = &*p.add(i);
+        let on_own_endpoint = match src.ep {
+            Some(id) => s.upstream_eps[i % UPSTREAM_PORTS].owns(id),
+            None => true,
+        };
+        // The name the upstream was asked: the terminal owner in the
+        // DNS64 A phase, the client's question otherwise.
+        let (asked, asked_len) = if slot.phase == PHASE_A {
+            (slot.term.as_ptr(), slot.term_len as usize)
+        } else {
+            (slot.qname.as_ptr(), slot.qname_len as usize)
+        };
         if slot.active != 0
             && !deadline_passed(now_ms, slot.deadline_ms)
-            && slot.upstream_id == upstream_id
-            && slot.upstream_ip == src_ip
-            && slot.upstream_port == src_port
-            && slot.opcode == opcode
+            && slot.upstream_id == key.id
+            && slot.upstream_ip == src.ip
+            && slot.upstream_port == src.port
+            && on_own_endpoint
+            && slot.opcode == key.opcode
             && slot.qname_hash == q.qname_hash
             && slot.qtype == q.qtype
             && slot.qclass == q.qclass
+            && names_equal(asked, asked_len, name.as_ptr(), name.len())
         {
-            slot.active = 0;
-            return Some((slot.client_id, slot.client_ip, slot.client_port, i));
+            let found = (slot.client_id, slot.client_ip, slot.client_port, i);
+            release_slot(s, i);
+            return Some(found);
         }
         i += 1;
     }
@@ -2524,12 +2799,11 @@ unsafe fn take_pending(
 /// Release pending slots whose deadline has passed.
 unsafe fn expire_pending(s: &mut DnsState) {
     let now = dev_millis(s.sys()) as u32;
-    let p = s.pending.as_mut_ptr();
     let mut i = 0;
     while i < MAX_PENDING {
-        let slot = &mut *p.add(i);
+        let slot = &*s.pending.as_ptr().add(i);
         if slot.active != 0 && deadline_passed(now, slot.deadline_ms) {
-            slot.active = 0;
+            release_slot(s, i);
         }
         i += 1;
     }
@@ -2627,7 +2901,7 @@ unsafe fn handle_query(
     // Only handle IN class
     if question.qclass != QCLASS_IN {
         // Forward unknown classes
-        forward_to_upstream(s, client, &question, pkt, pkt_len);
+        forward_to_upstream(s, client, &question, &name_buf[..name_len], pkt, pkt_len);
         return;
     }
 
@@ -2701,7 +2975,7 @@ unsafe fn handle_query(
                 }
                 None => {
                     // Forward to upstream
-                    forward_to_upstream(s, client, &question, pkt, pkt_len);
+                    forward_to_upstream(s, client, &question, &name_buf[..name_len], pkt, pkt_len);
                 }
             }
         }
@@ -2737,7 +3011,7 @@ unsafe fn handle_query(
                     pkt_len,
                 );
             } else {
-                forward_to_upstream(s, client, &question, pkt, pkt_len);
+                forward_to_upstream(s, client, &question, &name_buf[..name_len], pkt, pkt_len);
             }
         }
         QTYPE_PTR => {
@@ -2760,13 +3034,13 @@ unsafe fn handle_query(
                     }
                 }
                 None => {
-                    forward_to_upstream(s, client, &question, pkt, pkt_len);
+                    forward_to_upstream(s, client, &question, &name_buf[..name_len], pkt, pkt_len);
                 }
             }
         }
         _ => {
             // Forward all other types to upstream
-            forward_to_upstream(s, client, &question, pkt, pkt_len);
+            forward_to_upstream(s, client, &question, &name_buf[..name_len], pkt, pkt_len);
         }
     }
 }
@@ -2774,6 +3048,29 @@ unsafe fn handle_query(
 /// Build an empty response (NOERROR, 0 answers) for local hosts with no matching record type.
 unsafe fn build_empty_response(query_pkt: *const u8, question_end: usize, tx: *mut u8) -> usize {
     begin_local_response(query_pkt, question_end, 0, 0, 0, tx)
+}
+
+/// Answer a query with `rcode` and no records, from its own header and
+/// question.
+unsafe fn answer_with_rcode(
+    s: &mut DnsState,
+    client_ip: u32,
+    client_port: u16,
+    pkt: *const u8,
+    question_end: usize,
+    rcode: u16,
+) {
+    let tx_ptr = s.tx_buf.as_mut_ptr();
+    let len = begin_local_response(pkt, question_end, rcode, 0, 0, tx_ptr);
+    if len > 0 {
+        send_server_reply(
+            s as *mut DnsState,
+            client_ip,
+            client_port,
+            tx_ptr as *const u8,
+            len,
+        );
+    }
 }
 
 /// Answer a query the resolver accepted but cannot forward with SERVFAIL, so
@@ -2786,42 +3083,59 @@ unsafe fn refuse_with_servfail(
     question_end: usize,
 ) {
     s.forward_refusals = s.forward_refusals.wrapping_add(1);
-    let tx_ptr = s.tx_buf.as_mut_ptr();
-    let len = build_servfail(pkt, question_end, tx_ptr);
-    if len > 0 {
-        send_server_reply(
-            s as *mut DnsState,
-            client_ip,
-            client_port,
-            tx_ptr as *const u8,
-            len,
-        );
+    answer_with_rcode(s, client_ip, client_port, pkt, question_end, RCODE_SERVFAIL);
+}
+
+/// Whether a query from `ip` may be forwarded: a source inside an `allow`
+/// prefix, or, with none configured, inside the non-global IPv4 ranges the
+/// node's own workloads are addressed from.
+fn recursion_allowed(s: &DnsState, ip: u32) -> bool {
+    if s.allow_count == 0 {
+        return !nat_core::nat_v4_is_global(ip.to_be_bytes());
     }
+    let mut i = 0;
+    while i < s.allow_count as usize {
+        let (net, mask) = s.allow[i];
+        if ip & mask == net {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Forward a query to the upstream DNS server under a fresh, unpredictable
-/// transaction id. The client's own id never reaches the wire: it is retained
-/// in the pending slot and restored when the matching answer is relayed back.
+/// transaction id, from the endpoint of a pending slot that is the query's
+/// own for its lifetime. The client's own id never reaches the wire: it is
+/// retained in the pending slot and restored when the matching answer is
+/// relayed back.
 ///
-/// A pending slot is taken before the send, and only free or expired slots are
-/// taken — accepted work is never displaced. With no slot, no id, or no bound
-/// upstream endpoint the query is refused with SERVFAIL. Returns the slot
-/// the query occupies.
+/// A source not entitled to recursion (`allow`) is answered REFUSED. A pending
+/// slot is taken before the send, and only a free slot with a bound endpoint
+/// is taken — accepted work is never displaced. With no slot, no id, or no
+/// bound endpoint the query is refused with SERVFAIL. Returns the slot the
+/// query occupies.
 unsafe fn forward_to_upstream(
     s: &mut DnsState,
     client: ClientQuery,
     question: &Question,
+    name: &[u8],
     pkt: *const u8,
     pkt_len: usize,
 ) -> Option<usize> {
     let (client_ip, client_port) = (client.ip, client.port);
-    if !s.upstream_ep.is_ready() || pkt_len > DNS_MAX_PACKET {
+    if !recursion_allowed(s, client_ip) {
+        s.recursion_refused = s.recursion_refused.wrapping_add(1);
+        answer_with_rcode(s, client_ip, client_port, pkt, question.end, RCODE_REFUSED);
+        return None;
+    }
+    if pkt_len > DNS_MAX_PACKET {
         refuse_with_servfail(s, client_ip, client_port, pkt, question.end);
         return None;
     }
 
     let now = dev_millis(s.sys()) as u32;
-    let slot = match free_pending_slot(s, now) {
+    let slot = match free_pending_slot(s) {
         Some(i) => i,
         None => {
             refuse_with_servfail(s, client_ip, client_port, pkt, question.end);
@@ -2837,8 +3151,9 @@ unsafe fn forward_to_upstream(
     };
 
     // Copy the query into the work buffer and stamp the upstream id over the
-    // client's. The rest of the query — including any EDNS additional records —
-    // is forwarded unchanged.
+    // client's. The rest of the query is forwarded as it came, but for the
+    // UDP payload size an OPT record advertises, which is capped at what
+    // this module can relay.
     let tx_ptr = s.tx_buf.as_mut_ptr();
     let mut i = 0;
     while i < pkt_len {
@@ -2848,10 +3163,15 @@ unsafe fn forward_to_upstream(
     let idb = upstream_id.to_be_bytes();
     *tx_ptr = idb[0];
     *tx_ptr.add(1) = idb[1];
+    clamp_edns_size(tx_ptr, pkt_len, question.end);
 
     let opcode = ((u16::from_be_bytes([*pkt.add(2), *pkt.add(3)]) & FLAG_OPCODE_MASK)
         >> FLAG_OPCODE_SHIFT) as u8;
-    store_pending(s, slot, upstream_id, client, question, opcode, now);
+    let key = UpstreamKey {
+        id: upstream_id,
+        opcode,
+    };
+    store_pending(s, slot, key, client, question, name, now);
 
     // Ask for the signatures when this resolver validates. Without the DO
     // bit an upstream strips every RRSIG and the answer arrives unsigned,
@@ -2863,11 +3183,11 @@ unsafe fn forward_to_upstream(
         pkt_len
     };
 
-    // Send query to upstream via CMD_DG_SEND_TO on the upstream endpoint. A
+    // Send query to upstream via CMD_DG_SEND_TO on the slot's endpoint. A
     // rejected write means the query was never forwarded, so the slot is
     // released again and the client is refused rather than left to time out.
-    if !send_upstream_query(s as *mut DnsState, tx_ptr as *const u8, pkt_len) {
-        (*s.pending.as_mut_ptr().add(slot)).active = 0;
+    if !send_upstream_query(s as *mut DnsState, slot, tx_ptr as *const u8, pkt_len) {
+        release_slot(s, slot);
         refuse_with_servfail(s, client_ip, client_port, pkt, question.end);
         return None;
     }
@@ -2887,7 +3207,7 @@ unsafe fn forward_dns64(
     pkt: *const u8,
     pkt_len: usize,
 ) {
-    let slot = match forward_to_upstream(s, client, question, pkt, pkt_len) {
+    let slot = match forward_to_upstream(s, client, question, name, pkt, pkt_len) {
         Some(i) => i,
         None => return,
     };
@@ -2895,8 +3215,6 @@ unsafe fn forward_dns64(
     let e = &mut *s.pending.as_mut_ptr().add(slot);
     e.phase = PHASE_AAAA;
     e.client_flags = client_flags;
-    copy_bytes(e.qname.as_mut_ptr(), name.as_ptr(), name_len);
-    e.qname_len = name_len as u8;
     copy_bytes(e.term.as_mut_ptr(), name.as_ptr(), name_len);
     e.term_len = name_len as u8;
 }
@@ -2931,9 +3249,13 @@ unsafe fn forward_dns64(
 ///   the last RRSIG in the section covering the question's type. A zone
 ///   publishing two signatures through a key rollover can land on the one
 ///   the single anchor does not match, and that reads as `Bogus`.
-/// - The signer is NOT checked to be the owner's zone or an ancestor of it
-///   (RFC 4035 §5.3.1), and the owner is not checked against the question.
-///   An anchored zone's key therefore validates an RRset at any name.
+/// - The RRset judged is the one AT THE QUESTION NAME: every member and the
+///   RRSIG share that owner, and a record of the right type at another
+///   name is not a member. An answer reached through a CNAME therefore has
+///   no RRset at the question name and is `Indeterminate`, never `Secure`.
+/// - The signer must be the owner's zone or an ancestor of it (RFC 4035
+///   §5.3.1): an anchored zone's key found signing a name outside that
+///   zone is `Bogus`, however well the signature verifies.
 /// - An anchored zone signing with an algorithm that has no verifier here
 ///   (RSASHA1, RSASHA512) is `Bogus` rather than `Indeterminate`: its
 ///   answers are refused, not merely left unvalidated.
@@ -2956,16 +3278,16 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
         return Verdict::Indeterminate;
     }
     let mut scratch = [0u8; MAX_NAME_LEN + 1];
-    let Some((question, _)) = parse_question(pkt, pkt_len, scratch.as_mut_ptr()) else {
+    let Some((question, qname_len)) = parse_question(pkt, pkt_len, scratch.as_mut_ptr()) else {
         return Verdict::Indeterminate;
     };
-    // Walk the answer section once: the RRset of the queried type, and the
-    // RRSIG covering it. Membership is by TYPE alone — the owner is not
-    // compared to the question or between members, so a record of the
-    // right type at another name joins the set and is signed over under
-    // the first member's owner. A section longer than `MAX_SECTION_RRS`,
-    // or an RRset longer than `MAX_RRSET`, is read only as far as those
-    // reach; what is missed cannot verify.
+    // Walk the answer section once: the RRset of the queried type AT THE
+    // QUESTION NAME, and the RRSIG at that name covering it. A record of
+    // the right type at another owner is not a member and does not join the
+    // signed form; a signature at another owner covers some other RRset. A
+    // section longer than `MAX_SECTION_RRS`, or an RRset longer than
+    // `MAX_RRSET`, is read only as far as those reach; what is missed
+    // cannot verify.
     let mut members = [RrsetMember {
         rdata_off: 0,
         rdlen: 0,
@@ -2981,7 +3303,10 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
         let Some(rr) = parse_rr(pkt, pkt_len, at, name_buf.as_mut_ptr()) else {
             return Verdict::Indeterminate;
         };
-        if rr.rtype == question.qtype {
+        let at_question = names_equal(name_buf.as_ptr(), rr.owner_len, scratch.as_ptr(), qname_len);
+        if !at_question {
+            // Another owner's record: neither a member nor its signature.
+        } else if rr.rtype == question.qtype {
             if member_count == 0 {
                 owner_off = rr.start;
             }
@@ -3044,6 +3369,27 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
     // From here a failure is BOGUS, not indeterminate: an anchor covers
     // this signer, so a signature that does not verify is one that should
     // have.
+    //
+    // The signer must be the zone the owner lives in — the owner itself or
+    // an ancestor (RFC 4035 §5.3.1). An anchored zone's key signing a name
+    // outside the zone is a key used beyond its authority, whatever the
+    // signature says.
+    let mut signer_dotted = [0u8; MAX_NAME_LEN + 1];
+    let Some((signer_dotted_len, _)) =
+        read_name(pkt, pkt_len, sig.signer_off, signer_dotted.as_mut_ptr())
+    else {
+        return Verdict::Bogus;
+    };
+    let in_zone = signer_dotted_len == 0
+        || name_within(
+            scratch.as_ptr(),
+            qname_len,
+            signer_dotted.as_ptr(),
+            signer_dotted_len,
+        );
+    if !in_zone {
+        return Verdict::Bogus;
+    }
     if key_rdata.len() < 4 || key_rdata[3] != sig.algorithm {
         return Verdict::Bogus;
     }
@@ -3080,14 +3426,33 @@ unsafe fn validate_answer(s: &mut DnsState, pkt: *const u8, pkt_len: usize) -> V
     }
 }
 
+/// Process an upstream answer: `pkt[..pkt_len]` is what arrived — the whole
+/// message, or the head of one `wire_len` bytes long that the transport or
+/// this module's buffers cut short. `ep` is the datagram endpoint it arrived
+/// on, or `None` off the stream leg.
+///
+/// An answer longer than `DNS_MAX_PACKET`, which is as much as this module
+/// relays, is correlated by its head like any other — it consumes its slot —
+/// and its client is answered TC from the question, so the client retries
+/// over TCP with its own resolver instead of waiting out a slot that would
+/// otherwise stay pinned until its deadline.
 unsafe fn handle_upstream_response(
     s: &mut DnsState,
     src_ip: u32,
     src_port: u16,
+    ep: Option<u8>,
     pkt: *const u8,
     pkt_len: usize,
+    wire_len: usize,
 ) {
-    if !(DNS_HEADER_LEN..=DNS_MAX_PACKET).contains(&pkt_len) {
+    if pkt_len < DNS_HEADER_LEN || wire_len < pkt_len {
+        s.upstream_drops = s.upstream_drops.wrapping_add(1);
+        return;
+    }
+    let oversize = wire_len > DNS_MAX_PACKET;
+    if !oversize && pkt_len != wire_len {
+        // A message cut short by something other than this module's own
+        // relay ceiling is no answer.
         s.upstream_drops = s.upstream_drops.wrapping_add(1);
         return;
     }
@@ -3103,8 +3468,8 @@ unsafe fn handle_upstream_response(
     }
 
     let mut name_buf = [0u8; MAX_NAME_LEN + 1];
-    let question = match parse_question(pkt, pkt_len, name_buf.as_mut_ptr()) {
-        Some((q, _)) => q,
+    let (question, name_len) = match parse_question(pkt, pkt_len, name_buf.as_mut_ptr()) {
+        Some(v) => v,
         None => {
             s.upstream_drops = s.upstream_drops.wrapping_add(1);
             return;
@@ -3112,8 +3477,14 @@ unsafe fn handle_upstream_response(
     };
 
     let now_ms = dev_millis(s.sys()) as u32;
+    let key = UpstreamKey { id, opcode };
+    let src = UpstreamSource {
+        ip: src_ip,
+        port: src_port,
+        ep,
+    };
     let (client_id, client_ip, client_port, slot_idx) =
-        match take_pending(s, now_ms, id, src_ip, src_port, opcode, &question) {
+        match take_pending(s, now_ms, key, src, &question, &name_buf[..name_len]) {
             Some(v) => v,
             None => {
                 s.upstream_drops = s.upstream_drops.wrapping_add(1);
@@ -3122,6 +3493,31 @@ unsafe fn handle_upstream_response(
         };
 
     let phase = (*s.pending.as_ptr().add(slot_idx)).phase;
+    if oversize {
+        s.answers_truncated = s.answers_truncated.wrapping_add(1);
+        if phase != PHASE_RELAY {
+            // A DNS64 phase synthesizes from a whole answer or not at all.
+            let slot = *s.pending.as_ptr().add(slot_idx);
+            servfail_slot(s as *mut DnsState, &slot);
+            return;
+        }
+        let tx_ptr = s.tx_buf.as_mut_ptr();
+        let len = begin_local_response(pkt, question.end, FLAG_TC, 0, 0, tx_ptr);
+        if len > 0 {
+            put_u16(tx_ptr, client_id);
+            // Not this module's authority: the upstream's answer, cut.
+            let flags = u16::from_be_bytes([*tx_ptr.add(2), *tx_ptr.add(3)]) & !FLAG_AA;
+            put_u16(tx_ptr.add(2), flags);
+            send_server_reply(
+                s as *mut DnsState,
+                client_ip,
+                client_port,
+                tx_ptr as *const u8,
+                len,
+            );
+        }
+        return;
+    }
     if phase == PHASE_A {
         // The slot is consumed; the answer is built from its copy.
         let slot = *s.pending.as_ptr().add(slot_idx);
@@ -3422,8 +3818,35 @@ unsafe fn parse_ipv6_prefix_text(data: *const u8, len: usize, out: &mut [u8; 16]
 
 /// Parse one `dns64_exclude` entry `"a.b.c.d/n"` (or `"a.b.c.d"` for /32).
 unsafe fn parse_dns64_exclude(s: &mut DnsState, data: *const u8, len: usize) {
-    if len == 0 || s.dns64_exclude_count as usize >= MAX_DNS64_EXCLUDES {
+    if s.dns64_exclude_count as usize >= MAX_DNS64_EXCLUDES {
         return;
+    }
+    if let Some(prefix) = parse_v4_prefix(data, len) {
+        let idx = s.dns64_exclude_count as usize;
+        s.dns64_exclude[idx] = prefix;
+        s.dns64_exclude_count += 1;
+    }
+}
+
+/// `allow`: a source prefix entitled to recursion, `"a.b.c.d/n"`.
+unsafe fn parse_allow(s: &mut DnsState, data: *const u8, len: usize) {
+    if s.allow_count as usize >= MAX_ALLOW_PREFIXES {
+        return;
+    }
+    if let Some(prefix) = parse_v4_prefix(data, len) {
+        let idx = s.allow_count as usize;
+        s.allow[idx] = prefix;
+        s.allow_count += 1;
+    }
+}
+
+/// An IPv4 prefix in `"a.b.c.d/n"` text (`/32` when the length is absent),
+/// as `(network, mask)` in host order. `None` for an empty value, a length
+/// past 32 or not a number, and a bare `0.0.0.0` with no length (an unparsed
+/// address reads as zero, and only `/0` means everything on purpose).
+unsafe fn parse_v4_prefix(data: *const u8, len: usize) -> Option<(u32, u32)> {
+    if len == 0 {
+        return None;
     }
     let slash = find_byte(data, len, b'/');
     let ip = parse_ipv4(data, slash);
@@ -3432,31 +3855,29 @@ unsafe fn parse_dns64_exclude(s: &mut DnsState, data: *const u8, len: usize) {
         bits = 0;
         let mut i = slash + 1;
         if i >= len {
-            return;
+            return None;
         }
         while i < len {
             let c = *data.add(i);
             if !c.is_ascii_digit() {
-                return;
+                return None;
             }
             bits = bits * 10 + (c - b'0') as u32;
             if bits > 32 {
-                return;
+                return None;
             }
             i += 1;
         }
     }
     if ip == 0 && bits != 0 && slash == len {
-        return;
+        return None;
     }
     let mask = if bits == 0 {
         0
     } else {
         u32::MAX << (32 - bits)
     };
-    let idx = s.dns64_exclude_count as usize;
-    s.dns64_exclude[idx] = (ip & mask, mask);
-    s.dns64_exclude_count += 1;
+    Some((ip & mask, mask))
 }
 
 /// True when `ip` (host order) must not be translated: it matches a
@@ -3978,7 +4399,7 @@ unsafe fn start_a_phase(state: *mut DnsState, slot_idx: usize, now_ms: u32) -> b
     e.qtype = QTYPE_A;
     e.qname_hash = fnv1a_lower(e.term.as_ptr(), term_len);
     e.active = 1;
-    if !send_upstream_query(state, tx_ptr as *const u8, pos) {
+    if !send_upstream_query(state, slot_idx, tx_ptr as *const u8, pos) {
         e.active = 0;
         return false;
     }
@@ -5277,7 +5698,15 @@ unsafe fn zone_commit_finish(s: &mut DnsState, committed: bool) {
         return;
     }
     let now_ms = dev_millis(s.sys()) as u32;
-    txn_store(s, info.key_idx, &info.mac, tx as *const u8, len, now_ms);
+    txn_store(
+        s,
+        info.key_idx,
+        &info.mac,
+        info.time_signed,
+        tx as *const u8,
+        len,
+        now_ms,
+    );
     send_server_reply(state, s.pend_ip, s.pend_port, tx as *const u8, len);
 }
 
@@ -5436,33 +5865,46 @@ unsafe fn txn_lookup(
     })
 }
 
-/// Retain a response, displacing the oldest entry.
+/// A cache entry that may be displaced: one not live, one past retention,
+/// or one its key's `last_time_signed` already refuses a replay of. An
+/// entry signed in its key's latest second is pinned — the cache is what
+/// refuses a replay of it — so with every entry pinned there is none.
+unsafe fn txn_victim(s: &DnsState, now_ms: u32) -> Option<usize> {
+    let mut i = 0;
+    while i < MAX_TXN_CACHE {
+        let e = &s.txn_cache[i];
+        if e.live == 0 || now_ms.wrapping_sub(e.stored_ms) >= TXN_RETAIN_MS {
+            return Some(i);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < MAX_TXN_CACHE {
+        let e = &s.txn_cache[i];
+        if e.time_signed < s.keys[e.key_idx as usize].last_time_signed {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Retain a response in a slot `txn_victim` names.
 unsafe fn txn_store(
     s: &mut DnsState,
     key_idx: usize,
     mac: &[u8; TSIG_MAC_LEN],
+    time_signed: u64,
     reply: *const u8,
     reply_len: usize,
     now_ms: u32,
 ) {
-    let mut victim = None;
-    let mut oldest_age = 0u32;
-    for (i, e) in s.txn_cache.iter().enumerate() {
-        if e.live == 0 {
-            victim = Some(i);
-            break;
-        }
-        let age = now_ms.wrapping_sub(e.stored_ms);
-        if victim.is_none() || age >= oldest_age {
-            oldest_age = age;
-            victim = Some(i);
-        }
-    }
-    let Some(e) = victim.and_then(|i| s.txn_cache.get_mut(i)) else {
+    let Some(e) = txn_victim(s, now_ms).and_then(|i| s.txn_cache.get_mut(i)) else {
         return;
     };
     e.live = 1;
     e.key_idx = key_idx as u8;
+    e.time_signed = time_signed;
     e.stored_ms = now_ms;
     e.mac = *mac;
     copy_bytes(e.reply.as_mut_ptr(), reply, reply_len);
@@ -5487,6 +5929,39 @@ unsafe fn begin_update_response(
     put_u16(tx.add(8), 0);
     put_u16(tx.add(10), 0);
     question_end
+}
+
+/// Signed NOTAUTH with the TSIG error BADTIME, carrying the server's time
+/// (RFC 8945 §5.2.3), for a request outside its signing window or behind the
+/// latest its key signed.
+unsafe fn answer_bad_time(
+    s: &mut DnsState,
+    client_ip: u32,
+    client_port: u16,
+    pkt: *const u8,
+    question_end: usize,
+    info: &TsigInfo,
+    now_secs: u64,
+) {
+    let state = s as *mut DnsState;
+    let tx = s.tx_buf.as_mut_ptr();
+    let n = begin_update_response(pkt, question_end, RCODE_NOTAUTH, tx);
+    if n == 0 {
+        return;
+    }
+    let t = now_secs.to_be_bytes();
+    let mut other = [0u8; 6];
+    copy_bytes(other.as_mut_ptr(), t.as_ptr().add(2), 6);
+    let vars = TsigVars {
+        time_signed: info.time_signed,
+        fudge: info.fudge,
+        error: TSIG_ERR_BADTIME,
+        other: &other,
+    };
+    let len = append_tsig(s, info.key_idx, true, &info.mac, &vars, tx, n);
+    if len > 0 {
+        send_server_reply(state, client_ip, client_port, tx as *const u8, len);
+    }
 }
 
 /// Process an UPDATE (opcode 5). The order is RFC 2136 §3 with RFC 8945
@@ -5565,24 +6040,15 @@ unsafe fn handle_update(
             return;
         }
         TsigVerdict::BadTime => {
-            // Signed NOTAUTH carrying the server's time (RFC 8945 §5.2.3).
-            let n = begin_update_response(pkt, question_end, RCODE_NOTAUTH, tx);
-            if n == 0 {
-                return;
-            }
-            let t = now_secs.to_be_bytes();
-            let mut other = [0u8; 6];
-            copy_bytes(other.as_mut_ptr(), t.as_ptr().add(2), 6);
-            let vars = TsigVars {
-                time_signed: info.time_signed,
-                fudge: info.fudge,
-                error: TSIG_ERR_BADTIME,
-                other: &other,
-            };
-            let len = append_tsig(s, info.key_idx, true, &info.mac, &vars, tx, n);
-            if len > 0 {
-                send_server_reply(state, client_ip, client_port, tx as *const u8, len);
-            }
+            answer_bad_time(
+                s,
+                client_ip,
+                client_port,
+                pkt,
+                question_end,
+                &info,
+                now_secs,
+            );
             return;
         }
         TsigVerdict::Ok => {}
@@ -5597,6 +6063,26 @@ unsafe fn handle_update(
         send_server_reply(state, client_ip, client_port, tx as *const u8, len);
         return;
     }
+
+    // Replay. A message signed before the latest this key signed is one
+    // already seen or one overtaken, and is refused as out of its window;
+    // one signed in that same second is new only while the cache can hold
+    // it, since the cache is what would recognise its replay. BADTIME is
+    // the answer either way: the client signs again with a later time.
+    let last = (*s.keys.as_ptr().add(info.key_idx)).last_time_signed;
+    if info.time_signed < last || (info.time_signed == last && txn_victim(s, now_ms).is_none()) {
+        answer_bad_time(
+            s,
+            client_ip,
+            client_port,
+            pkt,
+            question_end,
+            &info,
+            now_secs,
+        );
+        return;
+    }
+    (*s.keys.as_mut_ptr().add(info.key_idx)).last_time_signed = info.time_signed;
 
     // One commit at a time: the candidate is in use until it is decided.
     // The update is dropped unanswered; the client's retry finds the
@@ -5639,7 +6125,15 @@ unsafe fn handle_update(
     if len == 0 {
         return;
     }
-    txn_store(s, info.key_idx, &info.mac, tx as *const u8, len, now_ms);
+    txn_store(
+        s,
+        info.key_idx,
+        &info.mac,
+        info.time_signed,
+        tx as *const u8,
+        len,
+        now_ms,
+    );
     send_server_reply(state, client_ip, client_port, tx as *const u8, len);
 }
 
@@ -5982,11 +6476,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             dot_pump(s);
         }
 
+        // Slots past their deadline are released before any query of this
+        // step can ask for one, so an expired slot's endpoint is retired —
+        // never reused with its port — before the slot is offered again.
+        expire_pending(s);
+
         s.server_ep
             .poll_bind(sys, net_out, s.listen_port, buf, NET_BUF_SIZE);
-        if s.server_ep.is_ready() {
-            s.upstream_ep.poll_bind(sys, net_out, 0, buf, NET_BUF_SIZE);
-        }
+        upstream_endpoints_step(s);
 
         let mut did_work = commit_moved;
         if let Some(ev) = dg_recv(sys, net_in, buf, NET_BUF_SIZE) {
@@ -5998,11 +6495,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 } => {
                     // Sequential binds: exactly one endpoint is in WaitBound;
                     // each claims only its own tag (and asked-for port).
-                    let _ = s.server_ep.on_bound(ep_id, local_port, requester_tag)
-                        || s.upstream_ep.on_bound(ep_id, local_port, requester_tag);
+                    let mut claimed = s.server_ep.on_bound(ep_id, local_port, requester_tag);
+                    let mut e = 0;
+                    while !claimed && e < UPSTREAM_PORTS {
+                        claimed = s.upstream_eps[e].on_bound(ep_id, local_port, requester_tag);
+                        e += 1;
+                    }
                     if s.server_ep.owns(ep_id) {
                         log_info(s, b"[dns] server bound");
-                    } else if s.upstream_ep.owns(ep_id) {
+                    } else if claimed && s.serving == 0 {
+                        s.serving = 1;
                         log_info(s, b"[dns] serving");
                     }
                     did_work = true;
@@ -6019,9 +6521,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         s.tlm.bytes_in = s.tlm.bytes_in.wrapping_add(len as u32);
                         if s.server_ep.owns(ep_id) {
                             handle_query(s, src_ip, src_port, data, len, full_len);
-                        } else if s.upstream_ep.owns(ep_id) && len == full_len {
-                            // A truncated answer is no answer.
-                            handle_upstream_response(s, src_ip, src_port, data, len);
+                        } else if upstream_endpoint_for(s, ep_id).is_some() {
+                            handle_upstream_response(
+                                s,
+                                src_ip,
+                                src_port,
+                                Some(ep_id),
+                                data,
+                                len,
+                                full_len,
+                            );
                         }
                         did_work = true;
                     }
@@ -6033,15 +6542,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 } => {
                     // A refused bind on our tag — the endpoint in WaitBound
                     // backs off + retries.
-                    let _ = s.server_ep.on_error(sys, ep_id, requester_tag)
-                        || s.upstream_ep.on_error(sys, ep_id, requester_tag);
+                    let mut claimed = s.server_ep.on_error(sys, ep_id, requester_tag);
+                    let mut e = 0;
+                    while !claimed && e < UPSTREAM_PORTS {
+                        claimed = s.upstream_eps[e].on_error(sys, ep_id, requester_tag);
+                        e += 1;
+                    }
                 }
-                DgEvent::Closed { .. } => {}
+                DgEvent::Closed { ep_id } => {
+                    // The provider closed an endpoint of its own accord (its
+                    // address left the node): bound again from the step. An
+                    // endpoint this module closed is already unbound here and
+                    // claims nothing.
+                    if s.server_ep.owns(ep_id) {
+                        s.server_ep = DatagramEndpoint::new();
+                    } else if let Some(e) = upstream_endpoint_for(s, ep_id) {
+                        s.upstream_eps[e] = DatagramEndpoint::new();
+                    }
+                }
             }
         }
-
-        // Expire old pending queries periodically.
-        expire_pending(s);
 
         if did_work {
             StepReturn::Burst

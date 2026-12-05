@@ -116,6 +116,7 @@ pub enum DgEvent {
 /// the port it asked for when it asked for one; a lane may be shared with
 /// other modules' endpoints. Bound endpoints are told apart by the
 /// provider-stamped `ep_id`.
+#[derive(Clone, Copy)]
 pub struct DatagramEndpoint {
     pub phase: BindPhase,
     /// endpoint id from MSG_DG_BOUND (`NO_ENDPOINT` = unallocated).
@@ -274,6 +275,47 @@ impl DatagramEndpoint {
             self.backoff_until_micros = dev_micros(sys).wrapping_add(BIND_BACKOFF_MICROS);
         }
         ours
+    }
+
+    /// Release the endpoint: `CMD_DG_CLOSE` for a bound one, then back to
+    /// `Unbound`, so the next [`poll_bind`](Self::poll_bind) opens a fresh
+    /// endpoint on a fresh ephemeral port. An endpoint that never bound has
+    /// nothing to close and is only reset. Returns false — the endpoint left
+    /// as it was, for the caller to ask again — while a bind is outstanding
+    /// (there is no id to close yet) or when the channel refused the frame.
+    ///
+    /// # Safety
+    /// `scratch` must be valid for writes of `scratch_max` bytes; `sys` is
+    /// the live syscall table.
+    pub unsafe fn close(
+        &mut self,
+        sys: &SyscallTable,
+        net_out: i32,
+        scratch: *mut u8,
+        scratch_max: usize,
+    ) -> bool {
+        if self.phase == BindPhase::WaitBound {
+            return false;
+        }
+        if self.phase == BindPhase::Bound
+            && self.ep_id != abi::contracts::net::datagram::NO_ENDPOINT
+        {
+            let payload = [self.ep_id];
+            let wrote = net_write_frame(
+                sys,
+                net_out,
+                DG_CMD_CLOSE,
+                payload.as_ptr(),
+                payload.len(),
+                scratch,
+                scratch_max,
+            );
+            if wrote == 0 {
+                return false;
+            }
+        }
+        *self = Self::new();
+        true
     }
 
     /// Send-only / single-endpoint convenience: drive the whole bind handshake

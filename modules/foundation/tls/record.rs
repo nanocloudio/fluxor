@@ -135,13 +135,34 @@ impl CipherSuite {
     }
 }
 
-/// Per-direction traffic keys
+/// Which key `TrafficKeys::aead` was expanded from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AeadKind {
+    None,
+    Aes128,
+    Aes256,
+}
+
+/// Per-direction traffic keys, with the AES-GCM context expanded once per
+/// key and reused for every record under it.
 #[derive(Clone)]
 pub struct TrafficKeys {
     pub key: [u8; 32], // max key length
     pub iv: [u8; 12],
     pub key_len: usize,
     pub seq: u64,
+    /// Built from `key` by `aes128`/`aes256` on first use, so a holder
+    /// that fills `key` directly needs no further step.
+    aead: AesGcm,
+    aead_kind: AeadKind,
+}
+
+impl Drop for TrafficKeys {
+    fn drop(&mut self) {
+        zeroize(&mut self.key);
+        zeroize(&mut self.iv);
+        self.wipe_aead();
+    }
 }
 
 impl TrafficKeys {
@@ -151,7 +172,51 @@ impl TrafficKeys {
             iv: [0; 12],
             key_len: 0,
             seq: 0,
+            aead: AesGcm::zeroed(),
+            aead_kind: AeadKind::None,
         }
+    }
+
+    /// The AES-128-GCM context, built from `key[..16]` when not held yet.
+    pub fn aes128(&mut self) -> &AesGcm {
+        if self.aead_kind != AeadKind::Aes128 {
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&self.key[..16]);
+            self.wipe_aead();
+            self.aead = AesGcm::new_128(&key);
+            self.aead_kind = AeadKind::Aes128;
+            zeroize(&mut key);
+        }
+        &self.aead
+    }
+
+    /// The AES-256-GCM context, built from `key` when not held yet.
+    pub fn aes256(&mut self) -> &AesGcm {
+        if self.aead_kind != AeadKind::Aes256 {
+            self.wipe_aead();
+            self.aead = AesGcm::new_256(&self.key);
+            self.aead_kind = AeadKind::Aes256;
+        }
+        &self.aead
+    }
+
+    /// Expand the AEAD context for `suite` now rather than on first use.
+    pub fn expand_aead(&mut self, suite: CipherSuite) {
+        match suite {
+            CipherSuite::ChaCha20Poly1305 => {}
+            CipherSuite::Aes128Gcm => {
+                let _ = self.aes128();
+            }
+            CipherSuite::Aes256Gcm => {
+                let _ = self.aes256();
+            }
+        }
+    }
+
+    /// Volatile-zero the expanded context.
+    fn wipe_aead(&mut self) {
+        self.aead.wipe();
+        self.aead_kind = AeadKind::None;
     }
 
     /// Derive traffic keys from a traffic secret under the TLS 1.3 prefix.
@@ -175,6 +240,7 @@ impl TrafficKeys {
             &mut keys.key[..keys.key_len],
         );
         hkdf_expand_label_prefixed(alg, prefix, secret, b"iv", &[], &mut keys.iv);
+        keys.expand_aead(suite);
         keys
     }
 
@@ -322,33 +388,17 @@ pub fn encrypt_record_in_place(
             }
             zeroize(&mut key);
         }
-        CipherSuite::Aes128Gcm => {
-            let mut key = [0u8; 16];
-            // SAFETY: keys.key holds the AES-128-GCM key in its first 16 bytes.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 16);
-            }
-            let gcm = AesGcm::new_128(&key);
+        CipherSuite::Aes128Gcm | CipherSuite::Aes256Gcm => {
+            let gcm = if matches!(suite, CipherSuite::Aes128Gcm) {
+                keys.aes128()
+            } else {
+                keys.aes256()
+            };
             let tag = gcm.encrypt(&nonce, &aad, &mut buf[..data_len]);
             // SAFETY: bounds check at function entry guarantees data_len + 16 ≤ buf.len().
             unsafe {
                 core::ptr::copy_nonoverlapping(tag.as_ptr(), buf.as_mut_ptr().add(data_len), 16);
             }
-            zeroize(&mut key);
-        }
-        CipherSuite::Aes256Gcm => {
-            let mut key = [0u8; 32];
-            // SAFETY: keys.key is a 32-byte array.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 32);
-            }
-            let gcm = AesGcm::new_256(&key);
-            let tag = gcm.encrypt(&nonce, &aad, &mut buf[..data_len]);
-            // SAFETY: bounds check at function entry guarantees data_len + 16 ≤ buf.len().
-            unsafe {
-                core::ptr::copy_nonoverlapping(tag.as_ptr(), buf.as_mut_ptr().add(data_len), 16);
-            }
-            zeroize(&mut key);
         }
     }
 
@@ -427,30 +477,8 @@ pub fn decrypt_record(
             zeroize(&mut key);
             r
         }
-        CipherSuite::Aes128Gcm => {
-            let mut key = [0u8; 16];
-            // SAFETY: pointer arithmetic over the TLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 16);
-            }
-            let gcm = AesGcm::new_128(&key);
-            let r = gcm.decrypt(&nonce, record_header, data, &tag);
-            zeroize(&mut key);
-            r
-        }
-        CipherSuite::Aes256Gcm => {
-            let mut key = [0u8; 32];
-            // SAFETY: pointer arithmetic over the TLS record buffer; bounds
-            // checked against record length before each deref.
-            unsafe {
-                core::ptr::copy_nonoverlapping(keys.key.as_ptr(), key.as_mut_ptr(), 32);
-            }
-            let gcm = AesGcm::new_256(&key);
-            let r = gcm.decrypt(&nonce, record_header, data, &tag);
-            zeroize(&mut key);
-            r
-        }
+        CipherSuite::Aes128Gcm => keys.aes128().decrypt(&nonce, record_header, data, &tag),
+        CipherSuite::Aes256Gcm => keys.aes256().decrypt(&nonce, record_header, data, &tag),
     };
 
     zeroize(&mut tag);

@@ -75,18 +75,34 @@ described in `manifest.toml`.
 - `expected_dhcp_server` — accept replies only from this server (0 = any).
 - `trace_sample_permille` — ingress head-sampling rate (default 1000).
 - `tcp_idle_s` — close an established connection silent this many seconds
-  (default 0: never).
-- `tcp_send_buf` (65536 / 2920 / 1460 bytes) — the send buffer a connection
-  whose consumer keeps no copy is held to (see Retransmission); 0 keeps
-  nothing, allowed only when no consumer of `net_out` leaves retention here.
-- `tcp_send_pool` — the bytes of all the send buffers, as many
-  `tcp_send_buf` blocks as it holds (at most 128 on aarch64, 2 on an
-  MCU-class target). Derived by the composer from the graph when unset: 0
-  where every consumer of `net_out` retains its own copy (`retains_send`) or
-  opens no stream (`datagram_only`) and `lanes` is 0, else the default
-  pool's blocks of `tcp_send_buf`. On an MCU-class target the heap grows by
-  it (`heap_per_param`); a pool below one block or past the table refuses
-  the instance.
+  (default 0: never). Silence is counted from the last payload byte moved;
+  acknowledgements and probes are not activity.
+- `tcp_retries` (8) — retransmissions of a segment or a FIN, zero-window
+  probes or keepalive probes the peer may leave unanswered before the
+  connection is given up: reset, and the consumer told `TIMED_OUT` and then
+  `CLOSED`. On the doubling RTO schedule (1, 2, 4 … 60 s) the default is
+  about four minutes.
+- `tcp_fin_wait_s` (60) — how long FIN-WAIT-2 waits for the peer's FIN once
+  ours is acknowledged; at its end the connection is reset and its slot
+  freed, so a peer that never closes its half cannot hold the slot.
+- `tcp_keepalive_s` (60 / 0) — seconds of silence on an established
+  connection before a keepalive probe asks whether the peer is still there;
+  probes repeat every RTO, without backoff, and count against `tcp_retries`.
+  0 sends none, the MCU-class default: there the idle close and the
+  consumer's own lifetime bound the table.
+- `tcp_send_buf` (65536 / 2920 bytes) — the send block a connection holds
+  (see Retransmission): what this module keeps in flight for a consumer
+  that keeps no copy, and behind it what any consumer's closed window will
+  not yet take; 0 holds nothing, allowed only when every consumer of
+  `net_out` is `datagram_only`.
+- `tcp_send_pool` — the bytes of all the send blocks, as many `tcp_send_buf`
+  blocks as it holds (at most 128 on aarch64, 2 on an MCU-class target).
+  Derived by the composer from the graph when unset: 0 where no consumer of
+  `net_out` opens a stream (`datagram_only`) and `lanes` is 0; one block
+  where every stream consumer retains its own copy (`retains_send`) and
+  `lanes` is 0; else the default pool's blocks of `tcp_send_buf`. On an
+  MCU-class target the heap grows by it (`heap_per_param`); a pool below one
+  block or past the table refuses the instance.
 - `dhcp_compat` — admit BOOTP replies and an ACK with no preceding OFFER
   (default 0 = strict). Both accept an address assignment the client cannot
   correlate to a selection it made.
@@ -104,11 +120,12 @@ Defaults are aarch64's, with the MCU-class figure after the slash:
 
 - `lanes` (16 / 0) — workload lanes, to which the composer adds the node
   graph's, read by the kernel as the module is instantiated; on an
-  MCU-class target each takes `LANE_HEAP_BYTES` (3548 B) of heap;
+  MCU-class target each takes `LANE_HEAP_BYTES` (1948 B) of heap;
   `lane_endpoints` (16) — datagram endpoints per lane; `lane_pairs` (16) —
   same-node stream halves per lane; `lane_events` (8) — each lane's own
   event queue.
-- `max_peers` (0) — peer nodes (ARP table and peer routes); `max_segments`
+- `max_peers` (0) — peer nodes (ARP table, its pending set, the IPv6 peer
+  table and peer routes); `max_segments`
   (4 / 0), `max_held` (0) — the `net.route` tables realized. Entries the
   node's tables hold past these are reported `refused(table_full)`.
 - `max_dg_flows` (1024 / 4), `dg_flow_floor` (16 / 1 per lane),
@@ -306,24 +323,54 @@ says so through `channel::FACTS`); a workload lane never has it.
 
 ## Retransmission
 
-`ip` retransmits every connection. For a connection not granted `RETX` it
-keeps what it sent in a send buffer of `tcp_send_buf` bytes (default 1460 on
-RP2040, 2920 on RP2350, 64 KiB on aarch64), taken from one pool when a burst
-starts and given back when the peer has acknowledged all of it — granted on
-demand from the elastic region on aarch64, taken from the module heap at
-construction on an MCU-class target, as many as `tcp_send_pool` holds. A
-graph whose consumers of `net_out` all retain or send datagrams only, and
-that serves no workload lane, holds none and pays nothing for them. What is
-in flight is the least of the buffer, the congestion window and the peer's
-window. A send that finds the buffer full, or no block to be had, waits in
-its lane's stash exactly as it waits for a closed window: the lane stops
-reading commands, and the consumer's own writes into `net_in` back up. Three
-duplicate ACKs (early retransmit with two or three segments out), the RTO and
-each partial acknowledgement in recovery send again from that copy, from
-`SND.UNA`. `tcp_send_buf: 0` or `tcp_send_pool: 0` keeps nothing, and a
-graph may set either only when no consumer leaves retention here (the
-composer refuses it otherwise; a connection that would need a copy is
-refused `EOPNOTSUPP`).
+`ip` retransmits every connection. A connection's send block
+(`tcp_send_buf` bytes: 2920 on an MCU-class target, 64 KiB on aarch64)
+holds, for one not granted `RETX`, what it sent and the peer has not yet
+acknowledged, and behind that, for every connection, what its consumer
+handed down and the window has not yet let out. The block comes from one
+pool — granted on demand from the elastic region on aarch64, taken from the
+module heap at construction on an MCU-class target, as many as
+`tcp_send_pool` holds — when a send cannot go whole, or for a connection
+this module retains for, when a burst starts, and goes back when everything
+in it is acknowledged and sent. What is in flight is the least of the block,
+the congestion window and the peer's window. A `CMD_SEND` is read from its
+lane only as far as the window and the block take it: the rest stays on the
+lane's channel, which reads nothing past it until the connection can take
+more, so the consumer's own writes into `net_in` back up — the one time a
+connection holds its lane, and bounded by that connection's own give-up
+(below). Every other connection on the lane keeps flowing from what it
+staged. Three duplicate ACKs (early retransmit with two or three segments
+out), the RTO and each partial acknowledgement in recovery send again from
+the kept copy, from `SND.UNA`. `tcp_send_buf: 0` or `tcp_send_pool: 0` holds
+nothing, and a graph may set either only when every consumer is
+`datagram_only` (the composer refuses it otherwise; a stream bind or dial
+is refused `EOPNOTSUPP`).
+
+The timers that bound a connection, all on the sweep's 50 ms ticks:
+
+- **Retransmission.** The RTO is RFC 6298's (one-second floor, sixty-second
+  ceiling, doubled per expiry); `tcp_retries` expiries in a row with no new
+  acknowledgement give the connection up.
+- **Zero window.** Staged bytes behind a closed window are probed with one
+  byte past the window on the RTO schedule (RFC 9293 §3.8.6.1), so a lost
+  window update is found; a window that stays closed through `tcp_retries`
+  probes gives the connection up — a peer that will not read is holding a
+  block and, past it, a lane.
+- **Keepalive.** With `tcp_keepalive_s` set, silence past it with nothing
+  in flight sends an empty segment one before `SND.NXT` every RTO; a reply
+  clears the count, `tcp_retries` without one give the connection up.
+- **Close.** A FIN is retransmitted like data, in FIN-WAIT-1, CLOSING and
+  LAST-ACK, and `tcp_retries` of them unanswered give up. FIN-WAIT-2 waits
+  `tcp_fin_wait_s` for the peer's FIN. CLOSE-WAIT gives the consumer the
+  contract's grace interval (5 s, counted from its last send) to close, and
+  then closes for it; acknowledgements, duplicate acknowledgements and the
+  RTO are processed there as in ESTABLISHED. Data arriving after our FIN has
+  nowhere to go and resets the connection.
+
+Giving up resets the connection (RST), tells the consumer `TIMED_OUT` where
+it has not closed itself, then `CLOSED`, and frees the slot under the
+id-reservation rule. A CMD_CLOSE with bytes still staged is honoured in
+order: the FIN goes once the last of them has.
 
 A connection granted `RETX` — its consumer (`tls`) keeps the exact bytes it
 handed down — gets no buffer here: the consumer is told what the peer
@@ -343,8 +390,15 @@ IPv6 serves TCP, UDP, neighbour discovery and echo only, from no multicast,
 loopback or IPv4-mapped source; off-subnet traffic leaves by the longest
 matching peer route whose peer is on the link, else by the configured
 gateway, and with neither is not sent; ARP mappings are created only by a
-correlated ARP reply; one transmit frame per datagram, no packet past the
-1500-byte link MTU (`MESSAGE_TOO_LONG` past it). `net.policy` tables name IPv4
+correlated ARP reply and IPv6 neighbours only by the advertisement
+answering a solicitation (a claim for either probes the address in hand
+and keeps it until the probes go unanswered); a packet from one of the
+node's own addresses, loopback, multicast, reserved or broadcast space is
+dropped before policy, and no dial or datagram goes to one; echo to a
+broadcast address is not answered and echo replies are bounded per second;
+a DHCP renewal is unicast to the lease's server in the BOUND form; one
+transmit frame per datagram, no packet past the 1500-byte link MTU
+(`MESSAGE_TOO_LONG` past it). `net.policy` tables name IPv4
 addresses: while one judges packets, an IPv6 flow it would judge is dropped.
 See the module doc comment and [network.md](../../../docs/architecture/network.md).
 
@@ -352,7 +406,13 @@ Inbound TCP segments pass one admissibility gate before any state branch:
 receive-window acceptability over the segment's full sequence extent,
 RFC 5961 RST classification, and `SEG.ACK` range validation. Challenge ACKs
 are rate-limited by a global and a per-connection bucket so the defence
-cannot be used for reflection; suppressions are counted, not logged.
+cannot be used for reflection; the acknowledgement owed to a segment outside
+the receive window — an old duplicate, a keepalive, a zero-window probe — is
+sent under the connection's own allowance alone, so one connection's flood
+silences no other's keepalives; suppressions are counted, not logged. A
+segment to a broadcast destination is discarded unanswered. A
+reorder slot the receive sequence passes is dropped, or trimmed to what is
+still ahead of it.
 
 ## Datagram endpoint identity
 
@@ -390,12 +450,18 @@ are the graph owner's, and a lane is one workload's.
 ## SYN resource defence
 
 Passive open spends a connection slot per SYN only while half-open occupancy
-is below `MAX_TCP_CONNS / 2`. Below that line behaviour is unchanged, SYN-ACK
-retransmission included. At or above it the SYN is answered with a cookie ISS
-— the ISN secret keyed over the four-tuple and a ~65.5 s epoch, the epoch's
-low two bits carried in the cookie — and no slot is allocated; the returning
+is below half the slots the table has backed, and only from the slots backed:
+a SYN never grows the table. Below that line behaviour is unchanged, SYN-ACK
+retransmission included. At or above it, or when no backed slot is free, the
+SYN is answered with a cookie ISS
+— SipHash-2-4 under the per-boot ISN secret over the four-tuple and a
+~65.5 s epoch, the epoch's low two bits carried in the cookie — and no slot
+is allocated; the returning
 ACK's cookie is validated against the current or preceding epoch before the
-RST path, and the connection is reconstructed from the ACK alone. There is no
+RST path — and only while a cookie minted in one of those epochs could be
+returning, so a bare ACK at a listening port is otherwise the segment for no
+connection it has always been — and the connection is reconstructed from the
+ACK alone. There is no
 SYN cache and nothing is swept.
 
 The reconstruction is complete only because the stack negotiates no TCP

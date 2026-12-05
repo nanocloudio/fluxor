@@ -13,9 +13,11 @@ timer_class = "agnostic"
 # running it once at the *start* of every scheduler pass (rather
 # than at its `exec_order` slot) shortens the RX-to-input-channel
 # hop by ~one full pass, attacking the 797 µs fixed per-request
-# overhead measured at [[body_size_scaling]]. Step time is bounded
-# (~1 µs in current builds) so it fits comfortably under the
-# combined pre-pass budget (`PRE_PASS_BUDGET_SHARE` of the domain tick).
+# overhead measured at [[body_size_scaling]]. A step's work is bounded by
+# the rings: at most one ring of received frames handed to the channel in
+# place (no copy out of the arena) and one ring of transmit descriptors
+# programmed, so it fits under the combined pre-pass budget
+# (`PRE_PASS_BUDGET_SHARE` of the domain tick).
 pre_pass = true
 
 # `net_tx_drain` is served on `frames_tx` to the stack wired there: a fence

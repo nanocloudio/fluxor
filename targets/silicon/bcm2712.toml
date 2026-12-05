@@ -72,7 +72,7 @@ buffer_arena_kb = 16384
 # hold in runtime-grown chunks at once, a ceiling inside the state arena
 # rather than memory of its own. Deliberately oversubscribable: modules' pool
 # maxima may add up to more, and contention is a counted denial.
-elastic_region_kb = 16384
+elastic_region_kb = 65536
 # The code region's room for workload packs, in 64 KiB granules. Where the
 # kernel takes update images, the plan adds room for two of them (the live
 # one and one being streamed) on top.

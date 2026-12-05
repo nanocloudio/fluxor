@@ -56,7 +56,7 @@ opcodes, arg payloads, and response semantics.
 | `HAL_SPI` | `0x0007` | PIC (`spi_pl022`) | Open with freq/mode/cs, async transfers |
 | `HAL_I2C` | `0x0008` | PIC (`i2c_dw`) | Write / read / write-read with slave addr |
 | `HAL_PIO` | `0x0009` | PIC (`pio_rp`) | Stream alloc, register bridge, cmd transfer |
-| `HAL_UART` | `0x000A` | PIC (`uart_pl011`) | Open / configure / write / read / poll |
+| `HAL_UART` | `0x000A` | PIC (`uart_pl011`) | Open / configure / write / read / poll; `READ` and `WRITE` take the `io` form (bytes in `data`, no `arg`, the count moved as the answer) |
 | `HAL_ADC` | `0x000B` | PIC (`adc_rp`) | Open / configure / read / poll |
 | `HAL_PWM` | `0x000C` | PIC (`pwm_rp`) | Open / configure / set duty |
 
@@ -721,7 +721,7 @@ serve, and the seam the runtime implements itself.
 
 Touch hardware directly. Use HAL contracts (`HAL_SPI`, `HAL_PIO`, …)
 or platform raw-register bridges. Named after what they drive
-(`cyw43`, `ch9120`, `nvme`, `rp1_gem`, `st7701s`, `enc28j60`, …).
+(`cyw43`, `ch9120`, `nvme`, `rp1_gem`, `st7701s`, `enc28j60`, `ena`, …).
 Platform-coupled by design; not expected to be portable.
 
 Providers for HAL contracts also live here (`spi_pl022`, `i2c_dw`,

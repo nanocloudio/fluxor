@@ -785,10 +785,8 @@ mod tests {
             &half_delta(&flow(), 1, sc::DELTA_TCP_RECV, &rx),
         );
         assert!(a.deltas().is_empty(), "nothing before the bytes");
-        let mut whole = tls_layout().recv;
-        whole.extend(std::iter::repeat_n(0xAB, 45 - whole.len()));
-        let mut rb = (whole.len() as u32).to_le_bytes().to_vec();
-        rb.extend_from_slice(&whole);
+        let held = tls_layout().recv.len();
+        let rb = recv_bytes(held, &vec![0xAB; 45 - held]);
         a.feed_half(
             TcsPort::Tls,
             &half_delta(&tf, 1, sc::DELTA_TLS_RECV_BYTES, &rb),
@@ -857,6 +855,9 @@ mod tests {
         imported: Option<Vec<u8>>,
         armed: bool,
         activated: Option<(u32, u32, Option<u16>)>,
+        /// The lease PAIR_PREPARE carried, and the floor ACTIVATE carried.
+        lease: Option<u32>,
+        floor: Option<u64>,
         retired: bool,
         sent: VecDeque<Vec<u8>>,
         ip: bool,
@@ -928,7 +929,13 @@ mod tests {
             let epoch = u32::from_le_bytes(p[16..20].try_into().expect("epoch"));
             match t {
                 sc::CMD_SC_PAIR_PREPARE => {
+                    assert_eq!(
+                        p.len(),
+                        sc::PAIR_PREPARE_PAYLOAD_LEN,
+                        "PAIR_PREPARE payload"
+                    );
                     self.profile = p[21];
+                    self.lease = Some(u32::from_le_bytes(p[54..58].try_into().expect("lease")));
                     let body: Vec<u8> = if self.live.is_some() {
                         let mut b = vec![p[20], p[21], 0, 0];
                         if self.ip {
@@ -1037,7 +1044,9 @@ mod tests {
                         return self.reply(flow, epoch, sc::CR_ACTIVATED, st, &[0; 6]);
                     }
                     let fence = u32::from_le_bytes(p[20..24].try_into().expect("fence"));
-                    let conn = (p.len() == 26).then(|| u16::from_le_bytes([p[24], p[25]]));
+                    self.floor = Some(u64::from_le_bytes(p[24..32].try_into().expect("floor")));
+                    let conn = (p.len() == sc::ACTIVATE_PAYLOAD_LEN + 2)
+                        .then(|| u16::from_le_bytes([p[32], p[33]]));
                     self.activated = Some((epoch, fence, conn));
                     let mut b = epoch.to_le_bytes().to_vec();
                     b.extend_from_slice(&9u16.to_le_bytes());
@@ -1159,6 +1168,7 @@ mod tests {
                 transport: TcTransport::TcpTls,
                 mirror_generation: 1,
                 service_id: [0x5A; 16],
+                lease_ms: 0,
             }
             .encode(&mut b);
             [&[0u8; 8][..], &b].concat()
@@ -1283,6 +1293,7 @@ mod tests {
             transport: TcTransport::TcpTls,
             mirror_generation: 1,
             service_id: [0x5A; 16],
+            lease_ms: 2_000,
         }
         .encode(&mut b);
         [&[0u8; 8][..], &b].concat()
@@ -1403,7 +1414,15 @@ mod tests {
         // The token check goes to the authority, and only its verdict
         // activates.
         let cap = [0xCA; 16];
-        let body = [&hb[..], &2u32.to_le_bytes(), &1u32.to_le_bytes(), &cap].concat();
+        let floor = 0x1234u64;
+        let body = [
+            &hb[..],
+            &2u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &floor.to_le_bytes(),
+            &cap,
+        ]
+        .concat();
         b.op(tc_op::ACTIVATE, &body);
         let req = b.out.auth.pop_front().expect("token check");
         assert_eq!(req[0], TCS_MSG_TOKEN_CHECK);
@@ -1431,6 +1450,11 @@ mod tests {
             Some((2, 1, Some(9))),
             "tls bound to ip's connection"
         );
+        assert_eq!(
+            (b.ip.floor, b.tls.floor),
+            (Some(floor), Some(floor)),
+            "the directory's floor reaches both halves"
+        );
         let f = b.p.flow(&flow()).expect("flow");
         assert!(f.active && f.role == TcRole::Primary && f.layer_epoch == 2);
 
@@ -1451,6 +1475,7 @@ mod tests {
                 &hb[..],
                 &epoch.to_le_bytes(),
                 &fence.to_le_bytes(),
+                &0u64.to_le_bytes(),
                 &[0xCA; 16],
             ]
             .concat()
@@ -1490,6 +1515,7 @@ mod tests {
             &hb[..],
             &2u32.to_le_bytes(),
             &1u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
             &[0xCA; 16],
         ]
         .concat();
@@ -1522,6 +1548,7 @@ mod tests {
             &hb[..],
             &2u32.to_le_bytes(),
             &1u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
             &[0xCA; 16],
         ]
         .concat();
@@ -1563,6 +1590,7 @@ mod tests {
             &hb[..],
             &2u32.to_le_bytes(),
             &1u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
             &[0xCA; 16],
         ]
         .concat();
@@ -1588,7 +1616,14 @@ mod tests {
             &pair(TcRole::Standby, TcMode::PlannedOnly),
         );
         let hb = handle_of(&b.status(tc_op::PAIR_PREPARE));
-        let body = [&hb[..], &2u32.to_le_bytes(), &1u32.to_le_bytes(), &[0; 16]].concat();
+        let body = [
+            &hb[..],
+            &2u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &0u64.to_le_bytes(),
+            &[0; 16],
+        ]
+        .concat();
         b.op(tc_op::ACTIVATE, &body);
         let s = b.status(tc_op::ACTIVATE);
         assert_eq!(
@@ -1850,6 +1885,15 @@ mod tests {
         f
     }
 
+    /// A tls RECV_BYTES delta: `bytes` appended to a partial record
+    /// `offset` long.
+    fn recv_bytes(offset: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut rb = (offset as u32).to_le_bytes().to_vec();
+        rb.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        rb.extend_from_slice(bytes);
+        rb
+    }
+
     impl Host {
         fn feed_half(&mut self, port: TcsPort, frame: &[u8]) {
             self.p.layer(port, frame, self.now, &mut self.out);
@@ -1954,10 +1998,8 @@ mod tests {
         let tf = tls_flow();
         // In: the rest of the partial record arrives (tls RECV_BYTES, and
         // ip's receive transition), then the record is opened.
-        let mut whole = tls_layout().recv;
-        whole.extend(std::iter::repeat_n(0xAB, 45 - whole.len()));
-        let mut rb = (whole.len() as u32).to_le_bytes().to_vec();
-        rb.extend_from_slice(&whole);
+        let held = tls_layout().recv.len();
+        let rb = recv_bytes(held, &vec![0xAB; 45 - held]);
         a.feed_half(
             TcsPort::Tls,
             &half_delta(&tf, 1, sc::DELTA_TLS_RECV_BYTES, &rb),
@@ -2133,10 +2175,8 @@ mod tests {
     /// (`(inner type, plaintext)`).
     fn receive_two_records_as(a: &mut Host, first: (u8, &[u8]), plain: usize) {
         let tf = tls_flow();
-        let mut whole = tls_layout().recv;
-        whole.extend(std::iter::repeat_n(0xAB, 45 - whole.len()));
-        let mut rb = (whole.len() as u32).to_le_bytes().to_vec();
-        rb.extend_from_slice(&whole);
+        let held = tls_layout().recv.len();
+        let rb = recv_bytes(held, &vec![0xAB; 45 - held]);
         a.feed_half(
             TcsPort::Tls,
             &half_delta(&tf, 1, sc::DELTA_TLS_RECV_BYTES, &rb),
@@ -2176,8 +2216,7 @@ mod tests {
         let mut rec = vec![23u8, 3, 3];
         rec.extend_from_slice(&(body as u16).to_be_bytes());
         rec.extend(std::iter::repeat_n(0x5C, body));
-        let mut rb = (rec.len() as u32).to_le_bytes().to_vec();
-        rb.extend_from_slice(&rec);
+        let rb = recv_bytes(0, &rec);
         a.feed_half(
             TcsPort::Tls,
             &half_delta(&tf, 3, sc::DELTA_TLS_RECV_BYTES, &rb),
@@ -2329,10 +2368,8 @@ mod tests {
     fn a_delivery_the_worker_never_consumed_is_carried_to_the_standby_s_tls() {
         let (mut a, mut b, _ha, hb) = crash_paired();
         let tf = tls_flow();
-        let mut whole = tls_layout().recv;
-        whole.extend(std::iter::repeat_n(0xAB, 45 - whole.len()));
-        let mut rb = (whole.len() as u32).to_le_bytes().to_vec();
-        rb.extend_from_slice(&whole);
+        let held = tls_layout().recv.len();
+        let rb = recv_bytes(held, &vec![0xAB; 45 - held]);
         a.feed_half(
             TcsPort::Tls,
             &half_delta(&tf, 1, sc::DELTA_TLS_RECV_BYTES, &rb),
@@ -2646,10 +2683,12 @@ mod tests {
         assert_eq!(&ask[3..19], &flow()[..]);
         assert_eq!(&ask[23..55], &challenge[..]);
         assert_eq!(&ask[55..], &evidence[..]);
-        let mut v = vec![TCS_MSG_CUSTODY_VERDICT, 49, 0];
+        let signer = [0x51u8; TCS_SIGNER_LEN];
+        let mut v = vec![TCS_MSG_CUSTODY_VERDICT, 49 + TCS_SIGNER_LEN as u8, 0];
         v.extend_from_slice(&flow());
         v.extend_from_slice(&sha256(&evidence));
         v.push(0x21);
+        v.extend_from_slice(&signer);
         a.p.verdict_in(&v, a.now, &mut a.out);
         a.settle();
         let s = a.status(tc_op::CUSTODY_WRAP);
@@ -2659,14 +2698,24 @@ mod tests {
         // The authority accepts: the primary's vault wraps to the recipient.
         a.op(tc_op::CUSTODY_WRAP, &custody_op(&ha, &body));
         let _ = a.out.auth.pop_front().expect("custody check");
-        let n = v.len();
-        v[n - 1] = 0;
+        // A verdict without the signer it vouches for is no verdict.
+        let short = v[..v.len() - TCS_SIGNER_LEN].to_vec();
+        a.p.verdict_in(&short, a.now, &mut a.out);
+        a.settle();
+        assert!(a.tls.custody.is_empty(), "the vault was never asked");
+        v[3 + 48] = 0;
         a.p.verdict_in(&v, a.now, &mut a.out);
         a.settle();
         let cmd = a.tls.custody.last().expect("wrap").clone();
         assert_eq!(&cmd[..16], &tls_flow()[..], "the session tls holds");
         assert_eq!(cmd[20], sc::custody::WRAP);
-        assert_eq!(&cmd[21..], &body[..]);
+        assert_eq!(&cmd[21..53], &challenge[..]);
+        assert_eq!(
+            &cmd[53..53 + TCS_SIGNER_LEN],
+            &signer[..],
+            "the signer the authority vouched for, not the evidence's own"
+        );
+        assert_eq!(&cmd[53 + TCS_SIGNER_LEN..], &evidence[..]);
         let evs = a.events();
         let w = evs
             .iter()
@@ -3113,6 +3162,7 @@ mod tests {
                     &hb[..],
                     &2u32.to_le_bytes(),
                     &1u32.to_le_bytes(),
+                    &0u64.to_le_bytes(),
                     &[0xCA; 16],
                 ]
                 .concat(),
@@ -3245,8 +3295,7 @@ mod tests {
         let mut delivered = 1u64.to_le_bytes().to_vec();
         delivered.extend_from_slice(&0u64.to_le_bytes());
         delivered.extend_from_slice(&0u64.to_le_bytes());
-        let mut recv = 3u32.to_le_bytes().to_vec();
-        recv.extend_from_slice(&[0x17, 3, 3]);
+        let recv = recv_bytes(0, &[0x17, 3, 3]);
         let lates: [(u8, Vec<u8>); 5] = [
             (sc::DELTA_TLS_RECORD_OUT, record_out(9, 26, 86)),
             (sc::DELTA_TLS_CLOSE_SENT, Vec::new()),
@@ -3394,6 +3443,130 @@ mod tests {
         }
     }
 
+    /// The standby's lease rides every PAIR_PREPARE the composer sends:
+    /// `ip`'s and `tls`'s at the primary, and both at the standby.
+    #[test]
+    fn the_lease_reaches_every_half_of_both_hosts() {
+        let (a, b, _ha, _hb) = moved_to_armed();
+        assert_eq!(
+            (a.ip.lease, a.tls.lease, b.ip.lease, b.tls.lease),
+            (Some(2_000), Some(2_000), Some(2_000), Some(2_000))
+        );
+    }
+
+    /// A half of a planned flow that lets its cut go on its own
+    /// (`CONTINUITY{ABORTED}` the composer did not ask for) is reported to
+    /// the anchor by name; the other half is left to the anchor's ABORT, and
+    /// a half's answer to that ABORT is not reported again.
+    #[test]
+    fn a_half_that_lets_a_planned_cut_go_is_reported_by_name() {
+        let (mut a, _b, ha, _hb) = moved_to_armed();
+        assert!(a.p.flow(&flow()).expect("primary").has_state);
+        let mut p = tls_flow().to_vec();
+        p.extend_from_slice(&EPOCH.to_le_bytes());
+        p.extend_from_slice(&[sc::CR_ABORTED, sc::STATUS_OK, sc::ABORT_HORIZON_BUDGET]);
+        a.feed_half(TcsPort::Tls, &sc_frame(sc::MSG_SC_CONTINUITY, &p));
+        let s = a.status(tc_op::ABORT);
+        assert_eq!(
+            (s.status, s.reason, s.value),
+            (
+                tc_st::UNSUPPORTED,
+                tcs_why::MIRROR | tcs_lost::LAYER,
+                u64::from(sc::CT_TLS) << 8 | u64::from(sc::ABORT_HORIZON_BUDGET)
+            )
+        );
+        let f = a.p.flow(&flow()).expect("still paired");
+        assert!(f.live && !f.has_state, "the cut no longer holds");
+        assert!(
+            a.ip.aborts.is_empty(),
+            "the other half is the anchor's to end"
+        );
+        // The anchor ends the pairing; the halves' answers are its own.
+        a.op(tc_op::ABORT, &ha);
+        assert_eq!(a.status(tc_op::ABORT).status, tc_st::OK);
+        assert!(a.events().is_empty());
+        // A half's refusal of an abort it never held is no report either.
+        let mut p = tls_flow().to_vec();
+        p.extend_from_slice(&EPOCH.to_le_bytes());
+        p.extend_from_slice(&[sc::CR_ABORTED, sc::STATUS_UNKNOWN_SESSION, 0]);
+        a.feed_half(TcsPort::Tls, &sc_frame(sc::MSG_SC_CONTINUITY, &p));
+        assert!(a.events().is_empty());
+    }
+
+    /// A strict primary's lease heartbeat is one delta of the stream that
+    /// moves nothing, acknowledged to `tls` like any other once the standby
+    /// holds it.
+    #[test]
+    fn a_lease_renewal_crosses_as_a_delta_that_moves_nothing() {
+        let (mut a, mut b, ha, hb) = crash_paired();
+        let before = b.p.flow(&flow()).expect("standby").st;
+        a.feed_half(
+            TcsPort::Tls,
+            &half_delta(&tls_flow(), 1, sc::DELTA_LEASE_RENEW, &[]),
+        );
+        let d = a.deltas();
+        assert_eq!(
+            d.iter()
+                .map(|f| md_parse(f).expect("a delta").0.kind)
+                .collect::<Vec<_>>(),
+            vec![MdKind::Lease]
+        );
+        assert!(
+            a.tls.acks.is_empty(),
+            "acknowledged once the standby holds it"
+        );
+        assert_eq!(relay(&mut b, &hb, &d), 1);
+        assert!(
+            b.p.flow(&flow()).expect("standby").st == before,
+            "nothing moved"
+        );
+        a.op(tc_op::DELTA_ACK, &[&ha[..], &1u64.to_le_bytes()].concat());
+        assert_eq!(a.tls.acks, vec![1]);
+        assert!(a.p.flow(&flow()).expect("primary").mirroring);
+        // A heartbeat with a body is not one.
+        a.feed_half(
+            TcsPort::Tls,
+            &half_delta(&tls_flow(), 2, sc::DELTA_LEASE_RENEW, &[0]),
+        );
+        assert_eq!(
+            a.status(tc_op::ABORT).reason,
+            tcs_why::MIRROR | tcs_lost::UNREPRESENTABLE
+        );
+    }
+
+    /// RECV_BYTES carries the appended bytes at the offset they go: one
+    /// that does not continue the record's partial diverges from it.
+    #[test]
+    fn recv_bytes_must_continue_the_partial_record() {
+        let (mut a, _b, _ha, _hb) = crash_paired();
+        let held = tls_layout().recv.len();
+        a.feed_half(
+            TcsPort::Tls,
+            &half_delta(
+                &tls_flow(),
+                1,
+                sc::DELTA_TLS_RECV_BYTES,
+                &recv_bytes(held + 1, &[0xAB; 4]),
+            ),
+        );
+        assert_eq!(
+            a.status(tc_op::ABORT).reason,
+            tcs_why::MIRROR | tcs_lost::DIVERGED
+        );
+        let (mut a, _b, _ha, _hb) = crash_paired();
+        let mut rb = recv_bytes(held, &[0xAB; 4]);
+        rb.pop();
+        a.feed_half(
+            TcsPort::Tls,
+            &half_delta(&tls_flow(), 1, sc::DELTA_TLS_RECV_BYTES, &rb),
+        );
+        assert_eq!(
+            a.status(tc_op::ABORT).reason,
+            tcs_why::MIRROR | tcs_lost::DIVERGED,
+            "a length the bytes do not match"
+        );
+    }
+
     /// A crash-continuous standby charges each timer the time since its
     /// remainder was current — the checkpoint's commit, or the delta that set
     /// it — and imports what remains, not a restarted timer. `ip`'s timers
@@ -3434,10 +3607,8 @@ mod tests {
             "nothing before the bytes before the FIN"
         );
         let tf = tls_flow();
-        let mut whole = tls_layout().recv;
-        whole.extend(std::iter::repeat_n(0xAB, 45 - whole.len()));
-        let mut rb = (whole.len() as u32).to_le_bytes().to_vec();
-        rb.extend_from_slice(&whole);
+        let held = tls_layout().recv.len();
+        let rb = recv_bytes(held, &vec![0xAB; 45 - held]);
         a.feed_half(
             TcsPort::Tls,
             &half_delta(&tf, 1, sc::DELTA_TLS_RECV_BYTES, &rb),

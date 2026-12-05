@@ -25,11 +25,12 @@ The manifest's parameter table states each in full.
 | 4 | `authority` | — | `dial`: `host[:port]` (port 9100 when omitted), at most 128 bytes |
 | 5 | `channels` | — | The channel table ([Channels](#channels)); may be empty with `exchange` set |
 | 6 | `require_peer` | 1 | A session is used only once the transport's peer identity binds, and belongs to that peer |
+| 15 | `peers` | — | Who may hold a session: key fingerprints (64 hex digits) and URI principals (`spiffe://…`), separated by commas, in the 255 bytes a string parameter holds; empty admits every peer the transport verified. Needs `require_peer` |
 | 7 | `redial_ms` | 1000 | `dial`: wait after a close or a failed dial |
 | 8 | `exchange` | `none` | `near`, `far` or `none` ([Exchange endpoint](#exchange-endpoint)) |
 | 9 | `resume` | 0 | 1: number, retain and resume records across sessions ([Resume](#resume)) |
 | 10 | `window` | 0 | `resume`: retained bytes per channel; 0 is four records at the channel's maximum |
-| 11 | `keepalive_ms` | 1000 | `resume`: idle acknowledgement period; three silent periods end the session. 0: never |
+| 11 | `keepalive_ms` | 1000 | An open session silent this long sends a proof of life (`ACK` under `resume`, `PING` otherwise); one that hears nothing for three of these is ended. 0: never |
 | 12 | `sessions` | 1 | `net` `listen`: sessions served at once, 1..=`SESSIONS_MAX` |
 | 13 | `peer_tag` | 0 | 1: every local record carries a 32-byte peer fingerprint prefix |
 | 14 | `retain_ms` | derived | `resume` with several sessions: how long a peer with no session keeps its slot |
@@ -86,6 +87,25 @@ never shuts its own peer out. The listener holds one transport session more
 than it serves for exactly that. A peer arriving to find every session in
 use is closed (`sessions_refused`). Without `require_peer` the sessions are
 anonymous and never replace one another.
+
+`peers` names who may hold a session at all: a verified peer whose key
+fingerprint, or whose verified principal (the URI SAN a `ca_uri` handshake
+matched — a SPIFFE ID), is an entry. One that is neither is closed before a
+byte of its session is used (`peers_refused`). Without `peers`, every peer
+the transport's trust admits may hold one.
+
+What a listener holds for a peer — its reassembly rings, and under `resume`
+its retained windows — is held for that peer's fingerprint and never
+crosses to another: with one session as with several, a different peer
+taking the slot finds nothing of the last one's (`peers_evicted`; what was
+retained is counted `lost`), and a peer back on its own slot resumes its
+own streams.
+
+An open session that hears nothing for three `keepalive_ms` is given up,
+and one with nothing else to send for one `keepalive_ms` sends a proof of
+life (`ACK` under `resume`, `PING` otherwise), so a link that died without
+a close — on either carrier, resumed or not — frees the session it held for
+the next peer, or the same one redialling.
 
 Each session has its own reassembly ring per channel and its own credit, so
 a slow session holds up only itself. What the local side sees depends on
@@ -146,8 +166,7 @@ replay, one past it as a gap, an acknowledgement of a record never sent or
 behind one released ends the session, and so does a resume point outside
 the retained window (`refuse::SEQUENCE`). An idle session acknowledges
 every `keepalive_ms`; one that hears nothing for three of those is ended,
-and the next resumes it — a link that died without a close on this end
-cannot hold the one session for ever. A resume prints
+and the next resumes it. A resume prints
 `[remote_channel] resumed: records going again=<n>`.
 
 Beside an exchange endpoint `resume` numbers, retains and resumes the
@@ -324,7 +343,8 @@ The exchange contract's LINK is the requester's whole account of a session.
 
 | Limit | Value | On reaching it |
 |---|---|---|
-| `OPEN_EXCHANGES_MAX` | 256 on host-class targets, 32 on MCUs, across every session | a request HEAD past it is answered `BUSY`, marked RAISED, and never reaches the provider; records that follow for it are dropped |
+| `OPEN_EXCHANGES_MAX` | 256 on host-class targets, 32 on MCUs, across every session; each peer's share is `OPEN_EXCHANGES_MAX / sessions` | a request HEAD past either is answered `BUSY`, marked RAISED, and never reaches the provider; records that follow for it are dropped |
+| `PEERS_MAX` | 2 × `SESSIONS_MAX` entries in `peers` | a longer list is refused at construction |
 | `SESSIONS_MAX` | 8 on host-class targets, 4 on MCUs | `sessions` past it is refused at construction |
 | record | the exchange contract's `RECORD_MAX` | a larger record is refused by the edge, never cut |
 | channels | `PORT_CHANNELS`, 8, beside an endpoint as without one (the table holds `MAX_CHANNELS`, 10) | a longer table is refused at construction |
@@ -335,7 +355,7 @@ The exchange contract's LINK is the requester's whole account of a session.
 `x_aborted` (ABORTs written for exchanges a session left open),
 `x_discarded` (records an endpoint dropped as belonging to an ended
 exchange). Per instance: `sessions` (opened, ever), `sessions_replaced`,
-`sessions_refused`, `peers_evicted`, `peers_expired`; per channel `unrouted` (`peer_tag`
+`sessions_refused`, `peers_refused`, `peers_evicted`, `peers_expired`; per channel `unrouted` (`peer_tag`
 records whose prefix named no session) and `lost`.
 
 ## Limitations

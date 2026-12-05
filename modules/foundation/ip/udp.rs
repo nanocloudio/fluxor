@@ -80,23 +80,9 @@ pub unsafe fn build_udp_header(
     // Compute UDP checksum (pseudo-header + header + payload)
     let mut sum = ipv4::pseudo_header_sum(src_ip, dst_ip, ipv4::PROTO_UDP, udp_len);
 
-    // Add UDP header to checksum
-    let mut i = 0;
-    while i + 1 < UDP_HEADER_LEN {
-        sum += ((*dst.add(i) as u32) << 8) | (*dst.add(i + 1) as u32);
-        i += 2;
-    }
-
-    // Add payload to checksum
+    sum = super::csum::sum(sum, dst, UDP_HEADER_LEN);
     if !payload.is_null() {
-        i = 0;
-        while i + 1 < payload_len {
-            sum += ((*payload.add(i) as u32) << 8) | (*payload.add(i + 1) as u32);
-            i += 2;
-        }
-        if i < payload_len {
-            sum += (*payload.add(i) as u32) << 8;
-        }
+        sum = super::csum::sum(sum, payload, payload_len);
     }
 
     let cksum = ipv4::finalize_checksum(sum);

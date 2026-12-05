@@ -452,7 +452,10 @@ fn seal_unit(s: &mut State, idx: usize, arg: &mut [u8], unit: &mut [u8]) -> i32 
         Err(e) => return e,
     };
     let tag = if aes {
-        fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(&key).encrypt(&req.nonce, req.aad, unit)
+        let mut gcm = fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(&key);
+        let tag = gcm.encrypt(&req.nonce, req.aad, unit);
+        gcm.wipe();
+        tag
     } else {
         chacha20_poly1305_encrypt(&key, &req.nonce, req.aad, unit)
     };
@@ -479,8 +482,10 @@ fn open_unit(s: &mut State, idx: usize, arg: &[u8], unit: &mut [u8]) -> i32 {
         Err(e) => return e,
     };
     let ok = if aes {
-        fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(&key)
-            .decrypt(&req.nonce, req.aad, unit, &req.tag)
+        let mut gcm = fluxor_sdk::crypto::aes_gcm::AesGcm::new_256(&key);
+        let ok = gcm.decrypt(&req.nonce, req.aad, unit, &req.tag);
+        gcm.wipe();
+        ok
     } else {
         chacha20_poly1305_decrypt(&key, &req.nonce, req.aad, unit, &req.tag)
     };

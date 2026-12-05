@@ -211,9 +211,17 @@ pub unsafe extern "C" fn module_new(
     _params: *const u8,
     _params_len: usize,
     state: *mut u8,
-    syscalls: *const SyscallTable,
+    state_size: usize,
+    syscalls: *const c_void,
 ) -> i32 {
+    if syscalls.is_null() || state.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < STATE_SIZE {
+        return abi::answer::NO_MEMORY;
+    }
     let s = unsafe { &mut *(state as *mut ParserState) };
+    let syscalls = syscalls as *const SyscallTable;
     s.syscalls = syscalls;
     s.in_chan = in_chan;
     s.out_chan = out_chan;

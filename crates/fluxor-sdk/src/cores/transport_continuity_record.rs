@@ -268,9 +268,10 @@ pub const TS_SEND_MAX: usize = 32 * 1024;
 /// In-order received bytes not yet consumed by the record layer: a whole
 /// protected TLS 1.3 record (2^14 + 256 + 5 = 16 645) fits.
 pub const TS_RECV_MAX: usize = 16_704;
-/// Out-of-order segments held, and the bytes of each.
+/// Out-of-order segments held, and the bytes of each: one full segment
+/// (the Ethernet MSS), so a slot of the aarch64 reorder buffer always fits.
 pub const TS_OOO_MAX: usize = 4;
-pub const TS_OOO_SEG: usize = 512;
+pub const TS_OOO_SEG: usize = 1460;
 /// Pending deliveries (decrypted, handed or to be handed to the worker),
 /// and the plaintext of each: one record's (2^14).
 pub const TS_DELIV_MAX: usize = 8;
@@ -1761,7 +1762,10 @@ tc_wire_enum!(
     /// peer's (`MD_DIR_IN`, the RST it sent, at its sequence number) or ours
     /// (`MD_DIR_OUT`, the RST we send, at ours; a strict primary puts it on
     /// the wire only once its standby holds this delta). It leaves the
-    /// record terminal (`TsTcp::Reset`).
+    /// record terminal (`TsTcp::Reset`). `Lease` carries nothing and changes
+    /// nothing: a strict primary's lease renewal (`session_ctrl`
+    /// `DELTA_LEASE_RENEW`), acknowledged like any delta so the standby's
+    /// mark keeps its lease current at the directory.
     MdKind {
         RxSegment = 1,
         RxRecord = 2,
@@ -1775,6 +1779,7 @@ tc_wire_enum!(
         Timers = 10,
         Reset = 11,
         QuicDelta = 12,
+        Lease = 13,
     }
 );
 
@@ -2492,6 +2497,7 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
             s.timewait_rem_ms = 0;
             Ok(())
         }
+        MdKind::Lease => md_end(&r),
         MdKind::QuicDelta => Err(UnknownField),
     }
 }
@@ -2803,9 +2809,14 @@ pub struct TcPair {
     pub transport: TcTransport,
     pub mirror_generation: u64,
     pub service_id: [u8; 16],
+    /// The standby's lease (`session_ctrl` PAIR_PREPARE `lease_ms`): how
+    /// long after its last acknowledged delta the directory may still
+    /// activate its shadow. Non-zero for a crash-continuous TCP/TLS
+    /// pairing; a QUIC pairing's counter is granted and needs none.
+    pub lease_ms: u32,
 }
 
-pub const TC_PAIR_LEN: usize = 16 + 4 + 3 + 8 + 16;
+pub const TC_PAIR_LEN: usize = 16 + 4 + 3 + 8 + 16 + 4;
 
 // ── QUIC (`TcTransport::Quic`) ───────────────────────────────────────────
 //
@@ -3044,6 +3055,7 @@ impl TcPair {
         out[22] = self.transport.wire();
         out[23..31].copy_from_slice(&self.mirror_generation.to_le_bytes());
         out[31..47].copy_from_slice(&self.service_id);
+        out[47..51].copy_from_slice(&self.lease_ms.to_le_bytes());
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
@@ -3058,6 +3070,7 @@ impl TcPair {
             transport: TcTransport::from_u8(b[22])?,
             mirror_generation: tc_le_u64(b, 23),
             service_id: tc_id16(b, 31),
+            lease_ms: tc_le_u32(b, 47),
         })
     }
 }

@@ -7,28 +7,35 @@
 //! Frames are length-prefixed `[len:u16 LE][frame...]` on both sides, matching
 //! the convention used by ip ⇄ NIC drivers.
 //!
-//! For each frame, parses Ethernet + IPv4 + TCP just enough to identify a
-//! pure SYN (SYN set, ACK clear). For SYNs, increments a per-`(local-address,
-//! source-IP)` counter; if more than `rate_limit_per_ip` SYNs arrive from the
-//! same remote IP at the same local address within `rate_window_ms`, the SYN
-//! is dropped. All non-TCP, non-SYN, and within-budget traffic passes through
-//! unchanged.
+//! For each frame, parses Ethernet + IP (v4, or v6 through its hop-by-hop,
+//! routing and destination-options headers) + TCP just enough to identify
+//! a pure SYN (SYN set, ACK clear). A SYN is admitted by two budgets, both
+//! anchored at the first SYN of their window: an aggregate one over every
+//! source (`rate_limit_total`, by default `rate_table_size ×
+//! rate_limit_per_ip`), so a flood of forged sources meets a ceiling; and a
+//! per-`(local-address, source)` one — more than `rate_limit_per_ip` SYNs
+//! from the same remote at the same local address within `rate_window_ms`
+//! are dropped. All non-TCP, non-SYN, and within-budget traffic passes
+//! through unchanged.
 //!
-//! The rate table is a fixed-size LRU keyed by `(destination IPv4, source
-//! IPv4)`. The destination (local) address is the per-workload owner axis:
-//! one local address maps 1:1 to one owner, so partitioning the SYN budget
-//! by destination IP gives each workload
-//! its own share without any owner_tag plumbing — a flood aimed at one owned
-//! address cannot exhaust another owner's or the host's budget. With a single
-//! local address the destination is invariant and the key collapses to the
-//! source IP alone. On insertion when full,
-//! the least-recently-touched entry is evicted.
+//! The rate table is a fixed-size table keyed by `(destination, source)`,
+//! IPv4 addresses mapped so one table serves both families. The destination
+//! (local) address is the per-workload owner axis: one local address maps
+//! 1:1 to one owner, so partitioning the SYN budget by destination gives
+//! each workload its own share without any owner_tag plumbing — a flood
+//! aimed at one owned address cannot exhaust another owner's or the host's
+//! budget. With a single local address the destination is invariant and
+//! the key collapses to the source alone. A new pair takes a free slot or
+//! one whose window has passed; while every slot is inside its window the
+//! pair is judged by the aggregate budget alone and not recorded, so fresh
+//! sources never clear a counter a live offender is running up.
 //!
 //! Params (TLV):
 //!   tag 1: rate_table_size (u8, default 32, max 32; **0 disables the fuse
 //!          entirely** — `admit_syn` short-circuits, every SYN is admitted)
 //!   tag 2: rate_limit_per_ip (u8, default 16)
 //!   tag 3: rate_window_ms (u16, default 1000)
+//!   tag 4: rate_limit_total (u16, default 0: table size × per-pair limit)
 //!
 //! **The 16 SYN/s/IP default is sized for HOSTILE traffic.** A load probe or
 //! benchmark is indistinguishable from a SYN flood by that measure, so a
@@ -64,7 +71,13 @@ const MAX_FRAME: usize = 1600;
 pub const MAX_TABLE: usize = 32;
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
+const ETHERTYPE_IPV6: u16 = 0x86DD;
 const IPPROTO_TCP: u8 = 6;
+/// IPv6 extension headers walked to reach the transport header.
+const IPV6_EXT_HOP: u8 = 0;
+const IPV6_EXT_ROUTING: u8 = 43;
+const IPV6_EXT_DEST: u8 = 60;
+const IPV6_EXT_MAX: usize = 4;
 const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_ACK: u8 = 0x10;
 
@@ -72,10 +85,22 @@ const TCP_FLAG_ACK: u8 = 0x10;
 // Rate table entry
 // ============================================================================
 
+/// An address as the table keys it: IPv6, or IPv4 mapped (`::ffff:a.b.c.d`).
+pub type Addr = [u8; 16];
+
+/// `ip` as the table keys it.
+pub const fn v4_mapped(ip: u32) -> Addr {
+    let b = ip.to_be_bytes();
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, b[0], b[1], b[2], b[3],
+    ]
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RateEntry {
-    ip: u32, // remote source IP; 0 = empty slot
+    /// The remote source (`live` says whether the slot holds one).
+    ip: Addr,
     /// Local (destination) address the SYN targeted — the per-workload owner
     /// axis. In v1 one local address maps 1:1
     /// to one owner (a workload can only be reached at its own address), so the
@@ -86,7 +111,7 @@ struct RateEntry {
     /// a neighbour's. With a single local address `dst` is constant across
     /// all entries, so the partition structure, eviction and counters are
     /// exactly those of a source-only key.
-    dst: u32,
+    dst: Addr,
     last_ms: u32, // monotonic ms timestamp (truncated)
     /// SYNs seen from this `(dst, ip)` pair inside the current window.
     ///
@@ -96,17 +121,19 @@ struct RateEntry {
     /// documented maximum. The wider counter makes 255 an ordinary limit that
     /// drops the 256th SYN.
     count: u16,
-    _pad: [u8; 2],
+    live: u8,
+    _pad: u8,
 }
 
 impl RateEntry {
     const fn empty() -> Self {
         Self {
-            ip: 0,
-            dst: 0,
+            ip: [0; 16],
+            dst: [0; 16],
             last_ms: 0,
             count: 0,
-            _pad: [0; 2],
+            live: 0,
+            _pad: 0,
         }
     }
 }
@@ -125,12 +152,19 @@ pub struct GuardState {
     rate_table_size: u8,
     rate_limit_per_ip: u8,
     rate_window_ms: u16,
-    _pad: u32,
+    /// SYNs admitted per window across every source (`rate_limit_total`;
+    /// 0 derives `rate_table_size × rate_limit_per_ip`).
+    rate_limit_total: u16,
+    /// SYNs admitted in the aggregate window anchored at `total_ms`.
+    total_count: u16,
+    total_ms: u32,
 
     table: [RateEntry; MAX_TABLE],
 
     passed: u32,
     dropped_syn: u32,
+    /// SYNs dropped by the aggregate budget alone.
+    dropped_total: u32,
     dropped_full: u32,
     step_count: u32,
 
@@ -139,73 +173,89 @@ pub struct GuardState {
     frame_buf: [u8; 2 + MAX_FRAME],
 
     /// Heartbeat line buffer. In state for the same reason `frame_buf` is:
-    /// a stack array in `module_step` wedges this module. 128 bytes so the
-    /// full field set fits at worst-case u32 widths — the previous 96-byte
-    /// stack array had ~103 bytes of worst-case content once the effective
-    /// config fields were added, i.e. it could format past its own end.
-    log_buf: [u8; 128],
+    /// a stack array in `module_step` wedges this module. Sized for the
+    /// full field set at worst-case u32 widths.
+    log_buf: [u8; 160],
 }
 
 // ============================================================================
 // Frame classification
 // ============================================================================
 
-/// Returns `Some((source_ip, dest_ip))` if the frame is a pure TCP SYN (SYN
-/// set, ACK clear), otherwise None. The destination IP is the local address
-/// the SYN targeted — the per-owner partition axis.
-unsafe fn classify_syn(frame: *const u8, len: usize) -> Option<(u32, u32)> {
+/// Returns `Some((source, destination))` if the frame is a pure TCP SYN
+/// (SYN set, ACK clear), otherwise None. The destination is the local
+/// address the SYN targeted — the per-owner partition axis. IPv4 addresses
+/// come back mapped, so one table keys both families.
+unsafe fn classify_syn(frame: *const u8, len: usize) -> Option<(Addr, Addr)> {
     if len < 14 + 20 {
         return None;
     }
-
-    // EtherType (offset 12-13, big-endian)
-    let et = ((*frame.add(12) as u16) << 8) | (*frame.add(13) as u16);
-    if et != ETHERTYPE_IPV4 {
-        return None;
-    }
-
-    // IPv4 header at offset 14
-    let ipv4 = frame.add(14);
-    let vihl = *ipv4;
-    if (vihl >> 4) != 4 {
-        return None;
-    }
-    let ihl_words = (vihl & 0x0F) as usize;
-    if ihl_words < 5 {
-        return None;
-    }
-    let ip_hdr_len = ihl_words * 4;
-    if len < 14 + ip_hdr_len + 20 {
-        return None;
-    }
-
-    // Protocol (offset 9 within IPv4 header)
-    if *ipv4.add(9) != IPPROTO_TCP {
-        return None;
-    }
-
-    // Source IP (offset 12 within IPv4 header), big-endian on the wire.
-    // Store as host-endian u32 for table key (endianness only matters for keying).
-    let src_ip = ((*ipv4.add(12) as u32) << 24)
-        | ((*ipv4.add(13) as u32) << 16)
-        | ((*ipv4.add(14) as u32) << 8)
-        | (*ipv4.add(15) as u32);
-
-    // Destination IP (offset 16 within IPv4 header) — the local address the
-    // SYN is aimed at, i.e. the owner axis. Same host-endian keying as src.
-    let dst_ip = ((*ipv4.add(16) as u32) << 24)
-        | ((*ipv4.add(17) as u32) << 16)
-        | ((*ipv4.add(18) as u32) << 8)
-        | (*ipv4.add(19) as u32);
-
-    // TCP header starts at frame + 14 + ip_hdr_len. Flags at offset 13.
-    let tcp = frame.add(14 + ip_hdr_len);
-    let flags = *tcp.add(13);
-
-    // Pure SYN = SYN set, ACK clear. Treat SYN+ACK and other combos as already
-    // part of an established or in-progress connection.
+    let at = |i: usize| -> u8 { *frame.add(i) };
+    let et = (u16::from(at(12)) << 8) | u16::from(at(13));
+    let (src, dst, tcp) = match et {
+        ETHERTYPE_IPV4 => {
+            let vihl = at(14);
+            if (vihl >> 4) != 4 {
+                return None;
+            }
+            let ihl_words = (vihl & 0x0F) as usize;
+            if ihl_words < 5 || len < 14 + ihl_words * 4 + 20 {
+                return None;
+            }
+            if at(14 + 9) != IPPROTO_TCP {
+                return None;
+            }
+            let word = |o: usize| -> u32 {
+                (u32::from(at(o)) << 24)
+                    | (u32::from(at(o + 1)) << 16)
+                    | (u32::from(at(o + 2)) << 8)
+                    | u32::from(at(o + 3))
+            };
+            (
+                v4_mapped(word(14 + 12)),
+                v4_mapped(word(14 + 16)),
+                14 + ihl_words * 4,
+            )
+        }
+        ETHERTYPE_IPV6 => {
+            if len < 14 + 40 + 20 || (at(14) >> 4) != 6 {
+                return None;
+            }
+            let mut src = [0u8; 16];
+            let mut dst = [0u8; 16];
+            let mut k = 0;
+            while k < 16 {
+                src[k] = at(14 + 8 + k);
+                dst[k] = at(14 + 24 + k);
+                k += 1;
+            }
+            // Walk the extension headers a SYN may carry; anything else
+            // (a fragment, ESP, an unknown header) is not a SYN this fuse
+            // judges.
+            let mut next = at(14 + 6);
+            let mut off = 14 + 40;
+            let mut walked = 0;
+            while next == IPV6_EXT_HOP || next == IPV6_EXT_ROUTING || next == IPV6_EXT_DEST {
+                if walked == IPV6_EXT_MAX || len < off + 8 {
+                    return None;
+                }
+                let ext_len = (usize::from(at(off + 1)) + 1) * 8;
+                next = at(off);
+                off += ext_len;
+                walked += 1;
+            }
+            if next != IPPROTO_TCP || len < off + 20 {
+                return None;
+            }
+            (src, dst, off)
+        }
+        _ => return None,
+    };
+    // Pure SYN = SYN set, ACK clear. SYN+ACK and other combinations belong
+    // to a connection already in progress.
+    let flags = at(tcp + 13);
     if (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0 {
-        Some((src_ip, dst_ip))
+        Some((src, dst))
     } else {
         None
     }
@@ -215,16 +265,32 @@ unsafe fn classify_syn(frame: *const u8, len: usize) -> Option<(u32, u32)> {
 // Rate table
 // ============================================================================
 
-/// Decide whether a SYN from `src_ip` targeting local address `dst_ip` at
+/// SYNs the aggregate budget admits per window.
+fn total_limit(s: &GuardState) -> u16 {
+    if s.rate_limit_total != 0 {
+        s.rate_limit_total
+    } else {
+        u16::from(s.rate_table_size).saturating_mul(u16::from(s.rate_limit_per_ip))
+    }
+}
+
+/// Decide whether a SYN from `src` targeting local address `dst` at
 /// `now_ms` should be admitted. Updates the table in place. Returns true to
 /// admit, false to drop.
 ///
-/// The key is `(dst_ip, src_ip)` — the destination (local address) axis
-/// partitions the per-remote-IP budget per workload: a flood aimed at one
-/// owned address burns that owner's SYN share, not another owner's or the
-/// host's. With a single local address `dst_ip` is invariant, so the key
-/// collapses to `src_ip` alone.
-unsafe fn admit_syn(s: &mut GuardState, src_ip: u32, dst_ip: u32, now_ms: u32) -> bool {
+/// Two budgets, both window-anchored at their first SYN. The aggregate one
+/// (`total_limit`) is spent by every admitted SYN whatever its source, so
+/// a flood of forged sources — each pair new, none ever over its own
+/// share — still meets a ceiling. The per-pair one keys on `(dst, src)`:
+/// the destination (local address) axis partitions the per-remote budget
+/// per workload, so a flood aimed at one owned address burns that owner's
+/// SYN share, not another owner's or the host's. With a single local
+/// address `dst` is invariant, so the key collapses to `src` alone. A new
+/// pair takes a free slot or one whose window has passed; while every slot
+/// is inside its window the pair is judged by the aggregate budget alone
+/// and not recorded, so a burst of fresh sources never resets a counter a
+/// live offender is running up.
+unsafe fn admit_syn(s: &mut GuardState, src: &Addr, dst: &Addr, now_ms: u32) -> bool {
     let table_size = s.rate_table_size as usize;
     if table_size == 0 {
         return true;
@@ -233,54 +299,64 @@ unsafe fn admit_syn(s: &mut GuardState, src_ip: u32, dst_ip: u32, now_ms: u32) -
     let limit = s.rate_limit_per_ip;
     let window = s.rate_window_ms as u32;
 
+    if now_ms.wrapping_sub(s.total_ms) >= window {
+        s.total_ms = now_ms;
+        s.total_count = 0;
+    }
+    if s.total_count >= total_limit(s) {
+        s.dropped_total = s.dropped_total.wrapping_add(1);
+        return false;
+    }
+
     let base = s.table.as_mut_ptr();
 
-    // 1) Look for existing entry for this (dst, src) pair.
+    // 1) An entry for this (dst, src) pair.
     let mut i = 0usize;
     while i < table_size {
         let e = base.add(i);
-        if (*e).ip == src_ip && (*e).dst == dst_ip && src_ip != 0 {
+        if (*e).live != 0 && (*e).ip == *src && (*e).dst == *dst {
             let elapsed = now_ms.wrapping_sub((*e).last_ms);
-            if elapsed >= window {
+            let admit = if elapsed >= window {
                 // Window expired — reset counter for this pair.
                 (*e).count = 1;
                 (*e).last_ms = now_ms;
-                return true;
+                true
             } else {
                 let c = (*e).count.saturating_add(1);
                 (*e).count = c;
-                // Don't update last_ms inside the window — the window is
+                // `last_ms` is not moved inside the window — the window is
                 // anchored at the first SYN of the burst.
-                return c <= limit as u16;
+                c <= u16::from(limit)
+            };
+            if admit {
+                s.total_count = s.total_count.saturating_add(1);
             }
+            return admit;
         }
         i += 1;
     }
 
-    // 2) No entry: evict the oldest (or claim a free slot).
-    let mut victim = 0usize;
-    let mut victim_ms = u32::MAX;
+    // 2) No entry: a free slot, else one whose window has passed. None of
+    //    either: the pair is admitted on the aggregate budget alone.
+    let mut victim = table_size;
     let mut i = 0usize;
     while i < table_size {
         let e = base.add(i);
-        if (*e).ip == 0 {
+        if (*e).live == 0 || now_ms.wrapping_sub((*e).last_ms) >= window {
             victim = i;
             break;
         }
-        let age = now_ms.wrapping_sub((*e).last_ms);
-        // Pick the most-aged entry. Use signed-style compare via wrapping diff.
-        if age >= window || age > victim_ms {
-            victim = i;
-            victim_ms = age;
-        }
         i += 1;
     }
-
-    let e = base.add(victim);
-    (*e).ip = src_ip;
-    (*e).dst = dst_ip;
-    (*e).last_ms = now_ms;
-    (*e).count = 1;
+    if victim < table_size {
+        let e = base.add(victim);
+        (*e).ip = *src;
+        (*e).dst = *dst;
+        (*e).last_ms = now_ms;
+        (*e).count = 1;
+        (*e).live = 1;
+    }
+    s.total_count = s.total_count.saturating_add(1);
     true
 }
 
@@ -392,6 +468,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
         core::ptr::copy_nonoverlapping(f3.as_ptr(), p.add(pos), f3.len());
         pos += f3.len();
         pos += fmt_u32_dec(s.dropped_full, p.add(pos));
+        let f3b = b" drop_total=";
+        core::ptr::copy_nonoverlapping(f3b.as_ptr(), p.add(pos), f3b.len());
+        pos += f3b.len();
+        pos += fmt_u32_dec(s.dropped_total, p.add(pos));
         // EFFECTIVE fuse config, and the clock the window is measured
         // against. Not decoration: a `drop_syn` that climbs on a benchmark
         // configured far below the fuse is only interpretable if you can see
@@ -442,9 +522,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     };
 
     let frame_ptr = buf.add(2) as *const u8;
-    let pass = if let Some((src_ip, dst_ip)) = classify_syn(frame_ptr, frame_len) {
+    let pass = if let Some((src, dst)) = classify_syn(frame_ptr, frame_len) {
         let now_ms = dev_millis(sys) as u32;
-        let admit = admit_syn(s, src_ip, dst_ip, now_ms);
+        let admit = admit_syn(s, &src, &dst, now_ms);
         if !admit {
             s.dropped_syn = s.dropped_syn.wrapping_add(1);
         }
@@ -500,16 +580,31 @@ impl GuardState {
         self.rate_table_size = n;
     }
 
-    /// Run one SYN through the fuse against the `(dst, src)` key. Returns
-    /// whether it is admitted.
-    pub fn admit(&mut self, src_ip: u32, dst_ip: u32, now_ms: u32) -> bool {
-        // SAFETY: touches only `self`'s POD table; no syscalls.
-        unsafe { admit_syn(self, src_ip, dst_ip, now_ms) }
+    /// Set the aggregate budget (0 derives table size × per-pair limit).
+    pub fn set_total_limit(&mut self, n: u16) {
+        self.rate_limit_total = n;
     }
 
-    /// Extract `(src_ip, dst_ip)` from a raw SYN frame, or `None` if it is not
-    /// a pure IPv4 TCP SYN.
-    pub fn classify(frame: &[u8]) -> Option<(u32, u32)> {
+    /// SYNs dropped by the aggregate budget.
+    pub fn dropped_total(&self) -> u32 {
+        self.dropped_total
+    }
+
+    /// Run one IPv4 SYN through the fuse against the `(dst, src)` key.
+    /// Returns whether it is admitted.
+    pub fn admit(&mut self, src_ip: u32, dst_ip: u32, now_ms: u32) -> bool {
+        self.admit_addr(&v4_mapped(src_ip), &v4_mapped(dst_ip), now_ms)
+    }
+
+    /// [`Self::admit`] for any address the table keys.
+    pub fn admit_addr(&mut self, src: &Addr, dst: &Addr, now_ms: u32) -> bool {
+        // SAFETY: touches only `self`'s POD table; no syscalls.
+        unsafe { admit_syn(self, src, dst, now_ms) }
+    }
+
+    /// Extract `(src, dst)` from a raw SYN frame, or `None` if it is not a
+    /// pure TCP SYN (IPv4 mapped).
+    pub fn classify(frame: &[u8]) -> Option<(Addr, Addr)> {
         // SAFETY: `classify_syn` reads at most `frame.len()` bytes.
         unsafe { classify_syn(frame.as_ptr(), frame.len()) }
     }

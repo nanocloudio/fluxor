@@ -21,10 +21,12 @@ server-class workloads.
 |                    Position-Independent Modules                |
 |  drivers        foundation      app (sibling repos)            |
 |  cyw43          ip              consensus                      |
-|  enc28j60       fat32           codecs                         |
-|  e810           tls             synthesis                      |
+|  rp1_gem        fat32           codecs                         |
+|  ena            tls             synthesis                      |
 |  st7701s        dns             emulation                      |
 |  nvme           quic            ...                            |
+|  enc28j60                                                      |
+|  e810                                                          |
 +----------------------------------------------------------------+
 ```
 
@@ -80,7 +82,7 @@ is in [docs/vision.md](docs/vision.md).
 |     ip, fat32, dns, tls, quic, wifi, kv_store, sd, ...         |
 +----------------------------------------------------------------+
 |                      Driver Modules                            |
-|     cyw43, enc28j60, virtio_net, nvme, st7701s, gt911, ...     |
+|  cyw43, rp1_gem, enc28j60, e810, virtio_net, nvme, st7701s, ...|
 +----------------------------------------------------------------+
              Stable Syscall ABI (kernel_abi + HAL contracts)
 +----------------------------------------------------------------+
@@ -297,7 +299,7 @@ fluxor/
 │   ├── kernel/         # Pass-based scheduler, IPC, loader, fault recovery
 │   └── platform/       # Per-target runtime and HAL backends
 ├── modules/            # Position-independent modules
-│   ├── drivers/        # Hardware drivers (cyw43, enc28j60, nvme, st7701s, ...)
+│   ├── drivers/        # Hardware drivers (cyw43, rp1_gem, enc28j60, nvme, st7701s, ...)
 │   ├── foundation/     # Portable services (ip, fat32, dns, tls, quic, ...)
 │   ├── platform/       # Native modules of the linux and wasm hosts (manifests; code in src/platform/)
 │   └── fixtures/       # Probe and demo modules that exercise the surfaces

@@ -212,6 +212,157 @@ pub fn chacha20_block_neon(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u
     out
 }
 
+/// Four ChaCha20 blocks at once via NEON: sixteen row vectors, each
+/// holding one state word of the four blocks (lane `j` is block
+/// `counter + j`), so a quarter round is four vector adds, xors and
+/// rotates with no shuffling between the column and diagonal halves. The
+/// keystream is transposed back to block order and XORed into `data`,
+/// 256 bytes in place. Bit-identical to four calls of `chacha20_block`.
+///
+/// # Safety
+/// `data` must be valid for 256 bytes of reads and writes.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn chacha20_xor4_neon(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: *mut u8) {
+    use core::arch::aarch64::{
+        uint32x4_t, vaddq_u32, vdupq_n_u32, veorq_u32, vld1q_u32, vld1q_u8, vorrq_u32, vqtbl1q_u8,
+        vreinterpretq_u16_u32, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u32_u8,
+        vreinterpretq_u64_u32, vreinterpretq_u8_u32, vrev32q_u16, vshlq_n_u32, vshrq_n_u32,
+        vst1q_u8, vtrn1q_u32, vtrn1q_u64, vtrn2q_u32, vtrn2q_u64,
+    };
+    #[inline(always)]
+    unsafe fn rotl12(v: uint32x4_t) -> uint32x4_t {
+        // SAFETY: NEON intrinsics, always available on aarch64.
+        unsafe { vorrq_u32(vshlq_n_u32::<12>(v), vshrq_n_u32::<20>(v)) }
+    }
+    #[inline(always)]
+    unsafe fn rotl7(v: uint32x4_t) -> uint32x4_t {
+        // SAFETY: NEON intrinsics, always available on aarch64.
+        unsafe { vorrq_u32(vshlq_n_u32::<7>(v), vshrq_n_u32::<25>(v)) }
+    }
+    #[inline(always)]
+    unsafe fn rotl16(v: uint32x4_t) -> uint32x4_t {
+        // SAFETY: NEON intrinsics, always available on aarch64.
+        unsafe { vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(v))) }
+    }
+    #[inline(always)]
+    unsafe fn rotl8(v: uint32x4_t, tbl: core::arch::aarch64::uint8x16_t) -> uint32x4_t {
+        // SAFETY: a byte permutation whose indices are all below 16.
+        unsafe { vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v), tbl)) }
+    }
+    /// One quarter round over the four blocks.
+    #[inline(always)]
+    unsafe fn qr(
+        s: &mut [uint32x4_t; 16],
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        tbl: core::arch::aarch64::uint8x16_t,
+    ) {
+        // SAFETY: pure NEON arithmetic on in-register vectors.
+        unsafe {
+            s[a] = vaddq_u32(s[a], s[b]);
+            s[d] = veorq_u32(s[d], s[a]);
+            s[d] = rotl16(s[d]);
+            s[c] = vaddq_u32(s[c], s[d]);
+            s[b] = veorq_u32(s[b], s[c]);
+            s[b] = rotl12(s[b]);
+            s[a] = vaddq_u32(s[a], s[b]);
+            s[d] = veorq_u32(s[d], s[a]);
+            s[d] = rotl8(s[d], tbl);
+            s[c] = vaddq_u32(s[c], s[d]);
+            s[b] = veorq_u32(s[b], s[c]);
+            s[b] = rotl7(s[b]);
+        }
+    }
+    /// XOR the words `w0..w3` of each block (one vector per word, a lane
+    /// per block) into the data: a 4×4 transpose, then one 16-byte load,
+    /// xor and store per block at byte offset `at` of its 64 bytes.
+    #[inline(always)]
+    unsafe fn xor_rows(
+        w0: uint32x4_t,
+        w1: uint32x4_t,
+        w2: uint32x4_t,
+        w3: uint32x4_t,
+        data: *mut u8,
+        at: usize,
+    ) {
+        // SAFETY: the caller's `data` is valid for 256 bytes; every
+        // offset here is `at + 64·j + 16` ≤ 256 with `at ≤ 48`.
+        unsafe {
+            let t0 = vreinterpretq_u64_u32(vtrn1q_u32(w0, w1));
+            let t1 = vreinterpretq_u64_u32(vtrn2q_u32(w0, w1));
+            let t2 = vreinterpretq_u64_u32(vtrn1q_u32(w2, w3));
+            let t3 = vreinterpretq_u64_u32(vtrn2q_u32(w2, w3));
+            let b0 = vreinterpretq_u8_u32(vreinterpretq_u32_u64(vtrn1q_u64(t0, t2)));
+            let b1 = vreinterpretq_u8_u32(vreinterpretq_u32_u64(vtrn1q_u64(t1, t3)));
+            let b2 = vreinterpretq_u8_u32(vreinterpretq_u32_u64(vtrn2q_u64(t0, t2)));
+            let b3 = vreinterpretq_u8_u32(vreinterpretq_u32_u64(vtrn2q_u64(t1, t3)));
+            let p0 = data.add(at);
+            let p1 = data.add(64 + at);
+            let p2 = data.add(128 + at);
+            let p3 = data.add(192 + at);
+            vst1q_u8(p0, veorq_u8(vld1q_u8(p0), b0));
+            vst1q_u8(p1, veorq_u8(vld1q_u8(p1), b1));
+            vst1q_u8(p2, veorq_u8(vld1q_u8(p2), b2));
+            vst1q_u8(p3, veorq_u8(vld1q_u8(p3), b3));
+        }
+    }
+    use core::arch::aarch64::veorq_u8;
+
+    const TBL: [u8; 16] = [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14];
+    // SAFETY: vector loads from stack arrays of the stated sizes; the data
+    // accesses are the caller's 256-byte contract, delegated to `xor_rows`.
+    unsafe {
+        let tbl = vld1q_u8(TBL.as_ptr());
+        let mut words = [0u32; 16];
+        words[0] = 0x6170_7865;
+        words[1] = 0x3320_646e;
+        words[2] = 0x7962_2d32;
+        words[3] = 0x6b20_6574;
+        let mut i = 0;
+        while i < 8 {
+            words[4 + i] =
+                u32::from_le_bytes([key[i * 4], key[i * 4 + 1], key[i * 4 + 2], key[i * 4 + 3]]);
+            i += 1;
+        }
+        words[12] = counter;
+        words[13] = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
+        words[14] = u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]);
+        words[15] = u32::from_le_bytes([nonce[8], nonce[9], nonce[10], nonce[11]]);
+        let lanes: [u32; 4] = [0, 1, 2, 3];
+        let mut init = [vdupq_n_u32(0); 16];
+        i = 0;
+        while i < 16 {
+            init[i] = vdupq_n_u32(words[i]);
+            i += 1;
+        }
+        init[12] = vaddq_u32(init[12], vld1q_u32(lanes.as_ptr()));
+        let mut s = init;
+        let mut r = 0;
+        while r < 10 {
+            qr(&mut s, 0, 4, 8, 12, tbl);
+            qr(&mut s, 1, 5, 9, 13, tbl);
+            qr(&mut s, 2, 6, 10, 14, tbl);
+            qr(&mut s, 3, 7, 11, 15, tbl);
+            qr(&mut s, 0, 5, 10, 15, tbl);
+            qr(&mut s, 1, 6, 11, 12, tbl);
+            qr(&mut s, 2, 7, 8, 13, tbl);
+            qr(&mut s, 3, 4, 9, 14, tbl);
+            r += 1;
+        }
+        i = 0;
+        while i < 16 {
+            s[i] = vaddq_u32(s[i], init[i]);
+            i += 1;
+        }
+        xor_rows(s[0], s[1], s[2], s[3], data, 0);
+        xor_rows(s[4], s[5], s[6], s[7], data, 16);
+        xor_rows(s[8], s[9], s[10], s[11], data, 32);
+        xor_rows(s[12], s[13], s[14], s[15], data, 48);
+    }
+}
+
 /// XOR 64 bytes of keystream into `data` using NEON `eor` over four
 /// 128-bit `q` registers. The scalar loop pegs at ~3 cycles/byte on
 /// ARMv8; the NEON path is ~0.3 cycles/byte for the XOR proper
@@ -245,13 +396,24 @@ pub unsafe fn xor_64_neon(keystream: *const u8, data: *mut u8) {
     );
 }
 
-/// ChaCha20 encrypt/decrypt (XOR keystream). On aarch64 both halves
-/// — keystream generation and XOR-into-buffer — run vectorised; on
-/// other targets the scalar path is used. Both paths produce the RFC 8439
+/// ChaCha20 encrypt/decrypt (XOR keystream). On aarch64 the keystream is
+/// generated four blocks at a time (`chacha20_xor4_neon`) while 256 bytes
+/// remain, then one block at a time, both halves vectorised; on other
+/// targets the scalar path is used. Every path produces the RFC 8439
 /// keystream byte for byte.
 pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     let mut ctr = counter;
     let mut offset = 0;
+    #[cfg(target_arch = "aarch64")]
+    while data.len() - offset >= 256 {
+        // SAFETY: `data[offset..offset + 256]` is in bounds by the loop
+        // guard.
+        unsafe {
+            chacha20_xor4_neon(key, ctr, nonce, data.as_mut_ptr().add(offset));
+        }
+        offset += 256;
+        ctr += 4;
+    }
     while offset < data.len() {
         #[cfg(target_arch = "aarch64")]
         let block = chacha20_block_neon(key, ctr, nonce);
@@ -307,41 +469,96 @@ pub fn chacha20_block_dispatch(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -
 // Poly1305 MAC (RFC 8439 Section 2.5)
 // ============================================================================
 
-/// 130-bit number represented as 5 × 26-bit limbs
+/// Poly1305 over `2^130 - 5`. On 64-bit targets the key and accumulator
+/// are three limbs of 44, 44 and 42 bits multiplied as `u128` products; on
+/// 32-bit targets five 26-bit limbs with `u64` products. Both carry chains
+/// are straight-line with fixed trip counts.
 pub struct Poly1305 {
-    pub r: [u32; 5],   // clamped key r
-    pub h: [u32; 5],   // accumulator
-    pub pad: [u32; 4], // one-time pad s
-    pub buf: [u8; 16], // partial block buffer
+    /// Clamped key `r`.
+    #[cfg(target_pointer_width = "64")]
+    pub r: [u64; 3],
+    /// `20·r1`, `20·r2`: the folded upper limbs (`2^132 ≡ 20`).
+    #[cfg(target_pointer_width = "64")]
+    pub s: [u64; 2],
+    /// Accumulator.
+    #[cfg(target_pointer_width = "64")]
+    pub h: [u64; 3],
+    /// Clamped key `r`.
+    #[cfg(not(target_pointer_width = "64"))]
+    pub r: [u32; 5],
+    /// Accumulator.
+    #[cfg(not(target_pointer_width = "64"))]
+    pub h: [u32; 5],
+    /// One-time pad `s`.
+    pub pad: [u32; 4],
+    /// Partial block buffer.
+    pub buf: [u8; 16],
     pub buf_len: usize,
 }
 
 impl Drop for Poly1305 {
     fn drop(&mut self) {
-        let rp = self.r.as_mut_ptr();
-        let hp = self.h.as_mut_ptr();
-        let pp = self.pad.as_mut_ptr();
-        // SAFETY: pointer arithmetic over the 64-byte ChaCha20 state and the
-        // caller-supplied input/output buffers; offsets stay within the
-        // documented length.
-        unsafe {
-            let mut i = 0;
-            while i < 5 {
-                core::ptr::write_volatile(rp.add(i), 0);
-                core::ptr::write_volatile(hp.add(i), 0);
-                i += 1;
+        let mut i = 0;
+        while i < self.r.len() {
+            // SAFETY: volatile stores into owned array slots.
+            unsafe {
+                core::ptr::write_volatile(&mut self.r[i], 0);
+                core::ptr::write_volatile(&mut self.h[i], 0);
             }
-            let mut j = 0;
-            while j < 4 {
-                core::ptr::write_volatile(pp.add(j), 0);
-                j += 1;
+            i += 1;
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            // SAFETY: volatile stores into owned array slots.
+            unsafe {
+                core::ptr::write_volatile(&mut self.s[0], 0);
+                core::ptr::write_volatile(&mut self.s[1], 0);
             }
+        }
+        i = 0;
+        while i < 4 {
+            // SAFETY: volatile store into an owned array slot.
+            unsafe { core::ptr::write_volatile(&mut self.pad[i], 0) };
+            i += 1;
         }
         zeroize(&mut self.buf);
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+const POLY_MASK44: u64 = (1 << 44) - 1;
+#[cfg(target_pointer_width = "64")]
+const POLY_MASK42: u64 = (1 << 42) - 1;
+
 impl Poly1305 {
+    #[cfg(target_pointer_width = "64")]
+    pub fn new(key: &[u8; 32]) -> Self {
+        let t0 = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]);
+        let t1 = u64::from_le_bytes([
+            key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+        ]);
+        // `r` clamped (RFC 8439 §2.5) and split into 44, 44 and 42 bits.
+        let r0 = t0 & 0x0ffc_0fff_ffff;
+        let r1 = ((t0 >> 44) | (t1 << 20)) & 0x0fff_ffc0_ffff;
+        let r2 = (t1 >> 24) & 0x000f_ffff_fc0f;
+        Self {
+            r: [r0, r1, r2],
+            s: [r1 * 20, r2 * 20],
+            h: [0; 3],
+            pad: [
+                u32::from_le_bytes([key[16], key[17], key[18], key[19]]),
+                u32::from_le_bytes([key[20], key[21], key[22], key[23]]),
+                u32::from_le_bytes([key[24], key[25], key[26], key[27]]),
+                u32::from_le_bytes([key[28], key[29], key[30], key[31]]),
+            ],
+            buf: [0; 16],
+            buf_len: 0,
+        }
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
     pub fn new(key: &[u8; 32]) -> Self {
         // r = key[0..16] with clamping
         let t0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
@@ -369,7 +586,55 @@ impl Poly1305 {
         }
     }
 
-    pub fn block(&mut self, msg: &[u8], hibit: u32) {
+    /// Fold one 16-byte block into the accumulator; `hibit` is the
+    /// `2^128` bit, set for every block but a final partial one.
+    #[cfg(target_pointer_width = "64")]
+    pub fn block(&mut self, msg: &[u8; 16], hibit: u32) {
+        let t0 = u64::from_le_bytes([
+            msg[0], msg[1], msg[2], msg[3], msg[4], msg[5], msg[6], msg[7],
+        ]);
+        let t1 = u64::from_le_bytes([
+            msg[8], msg[9], msg[10], msg[11], msg[12], msg[13], msg[14], msg[15],
+        ]);
+        let mut h0 = self.h[0];
+        let mut h1 = self.h[1];
+        let mut h2 = self.h[2];
+        h0 += t0 & POLY_MASK44;
+        h1 += ((t0 >> 44) | (t1 << 20)) & POLY_MASK44;
+        h2 += ((t1 >> 24) & POLY_MASK42) | ((hibit as u64) << 40);
+
+        let r0 = self.r[0] as u128;
+        let r1 = self.r[1] as u128;
+        let r2 = self.r[2] as u128;
+        let s1 = self.s[0] as u128;
+        let s2 = self.s[1] as u128;
+        let (h0w, h1w, h2w) = (h0 as u128, h1 as u128, h2 as u128);
+        let d0 = h0w * r0 + h1w * s2 + h2w * s1;
+        let d1 = h0w * r1 + h1w * r0 + h2w * s2;
+        let d2 = h0w * r2 + h1w * r1 + h2w * r0;
+
+        let c = (d0 >> 44) as u64;
+        h0 = (d0 as u64) & POLY_MASK44;
+        let d1 = d1 + c as u128;
+        let c = (d1 >> 44) as u64;
+        h1 = (d1 as u64) & POLY_MASK44;
+        let d2 = d2 + c as u128;
+        let c = (d2 >> 42) as u64;
+        h2 = (d2 as u64) & POLY_MASK42;
+        h0 += c * 5;
+        let c = h0 >> 44;
+        h0 &= POLY_MASK44;
+        h1 += c;
+
+        self.h[0] = h0;
+        self.h[1] = h1;
+        self.h[2] = h2;
+    }
+
+    /// Fold one 16-byte block into the accumulator; `hibit` is the
+    /// `2^128` bit, set for every block but a final partial one.
+    #[cfg(not(target_pointer_width = "64"))]
+    pub fn block(&mut self, msg: &[u8; 16], hibit: u32) {
         let r0 = self.r[0] as u64;
         let r1 = self.r[1] as u64;
         let r2 = self.r[2] as u64;
@@ -387,27 +652,10 @@ impl Poly1305 {
         let mut h3 = self.h[3] as u64;
         let mut h4 = self.h[4] as u64;
 
-        // Add message
-        let t0 = if msg.len() >= 4 {
-            u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]])
-        } else {
-            le_bytes_partial(msg, 0)
-        };
-        let t1 = if msg.len() >= 8 {
-            u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]])
-        } else {
-            le_bytes_partial(msg, 4)
-        };
-        let t2 = if msg.len() >= 12 {
-            u32::from_le_bytes([msg[8], msg[9], msg[10], msg[11]])
-        } else {
-            le_bytes_partial(msg, 8)
-        };
-        let t3 = if msg.len() >= 16 {
-            u32::from_le_bytes([msg[12], msg[13], msg[14], msg[15]])
-        } else {
-            le_bytes_partial(msg, 12)
-        };
+        let t0 = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]);
+        let t1 = u32::from_le_bytes([msg[4], msg[5], msg[6], msg[7]]);
+        let t2 = u32::from_le_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        let t3 = u32::from_le_bytes([msg[12], msg[13], msg[14], msg[15]]);
 
         h0 += (t0 as u64) & 0x03ff_ffff;
         h1 += (((t0 >> 26) | (t1 << 6)) as u64) & 0x03ff_ffff;
@@ -415,14 +663,12 @@ impl Poly1305 {
         h3 += (((t2 >> 14) | (t3 << 18)) as u64) & 0x03ff_ffff;
         h4 += ((t3 >> 8) as u64) | ((hibit as u64) << 24);
 
-        // Multiply
         let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
         let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
         let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
         let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
         let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
 
-        // Carry propagation
         let mut c: u64;
         c = d0 >> 26;
         h0 = d0 & 0x03ff_ffff;
@@ -461,16 +707,7 @@ impl Poly1305 {
             } else {
                 space
             };
-            // SAFETY: pointer arithmetic over the 64-byte ChaCha20 state and the
-            // caller-supplied input/output buffers; offsets stay within the
-            // documented length.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    self.buf.as_mut_ptr().add(self.buf_len),
-                    take,
-                );
-            }
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
             offset = take;
             if self.buf_len == 16 {
@@ -482,42 +719,95 @@ impl Poly1305 {
 
         // Process full blocks
         while offset + 16 <= data.len() {
-            self.block(&data[offset..offset + 16], 1);
+            let mut m = [0u8; 16];
+            m.copy_from_slice(&data[offset..offset + 16]);
+            self.block(&m, 1);
             offset += 16;
         }
 
         // Buffer remainder
         if offset < data.len() {
             let remain = data.len() - offset;
-            // SAFETY: pointer arithmetic over the 64-byte ChaCha20 state and the
-            // caller-supplied input/output buffers; offsets stay within the
-            // documented length.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(offset),
-                    self.buf.as_mut_ptr(),
-                    remain,
-                );
-            }
+            self.buf[..remain].copy_from_slice(&data[offset..]);
             self.buf_len = remain;
         }
     }
 
+    /// The tag: the fully reduced accumulator plus the pad, mod `2^128`.
+    /// The reduction selects between `h` and `h - (2^130 - 5)` by mask.
     pub fn finalize(mut self) -> [u8; 16] {
         // Flush partial buffer
         if self.buf_len > 0 {
             let mut last = [0u8; 16];
-            // SAFETY: pointer arithmetic over the 64-byte ChaCha20 state and the
-            // caller-supplied input/output buffers; offsets stay within the
-            // documented length.
-            unsafe {
-                core::ptr::copy_nonoverlapping(self.buf.as_ptr(), last.as_mut_ptr(), self.buf_len);
-            }
+            last[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
             last[self.buf_len] = 0x01;
             self.block(&last, 0);
         }
+        let (f0, f1) = self.reduced_pair();
 
-        // Final reduction
+        // Add pad
+        let pad_lo = (self.pad[0] as u64) | ((self.pad[1] as u64) << 32);
+        let pad_hi = (self.pad[2] as u64) | ((self.pad[3] as u64) << 32);
+        let (lo, carry) = f0.overflowing_add(pad_lo);
+        let hi = f1.wrapping_add(pad_hi).wrapping_add(carry as u64);
+
+        let mut tag = [0u8; 16];
+        tag[..8].copy_from_slice(&lo.to_le_bytes());
+        tag[8..].copy_from_slice(&hi.to_le_bytes());
+        tag
+    }
+
+    /// The accumulator fully reduced below `2^130 - 5`, as its low and
+    /// high 64 bits (the bits above 128 dropped, as the tag drops them).
+    #[cfg(target_pointer_width = "64")]
+    fn reduced_pair(&self) -> (u64, u64) {
+        let mut h0 = self.h[0];
+        let mut h1 = self.h[1];
+        let mut h2 = self.h[2];
+
+        // Full carry.
+        let mut c = h1 >> 44;
+        h1 &= POLY_MASK44;
+        h2 += c;
+        c = h2 >> 42;
+        h2 &= POLY_MASK42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= POLY_MASK44;
+        h1 += c;
+        c = h1 >> 44;
+        h1 &= POLY_MASK44;
+        h2 += c;
+        c = h2 >> 42;
+        h2 &= POLY_MASK42;
+        h0 += c * 5;
+        c = h0 >> 44;
+        h0 &= POLY_MASK44;
+        h1 += c;
+
+        // g = h - (2^130 - 5) = h + 5 - 2^130.
+        let mut g0 = h0.wrapping_add(5);
+        c = g0 >> 44;
+        g0 &= POLY_MASK44;
+        let mut g1 = h1.wrapping_add(c);
+        c = g1 >> 44;
+        g1 &= POLY_MASK44;
+        let g2 = h2.wrapping_add(c).wrapping_sub(1 << 42);
+
+        // Select g where it did not go negative, else h.
+        let mask = (g2 >> 63).wrapping_sub(1);
+        let nmask = !mask;
+        h0 = (h0 & nmask) | (g0 & mask);
+        h1 = (h1 & nmask) | (g1 & mask);
+        h2 = (h2 & nmask) | (g2 & mask);
+
+        (h0 | (h1 << 44), (h1 >> 20) | (h2 << 24))
+    }
+
+    /// The accumulator fully reduced below `2^130 - 5`, as its low and
+    /// high 64 bits (the bits above 128 dropped, as the tag drops them).
+    #[cfg(not(target_pointer_width = "64"))]
+    fn reduced_pair(&self) -> (u64, u64) {
         let mut h0 = self.h[0] as u64;
         let mut h1 = self.h[1] as u64;
         let mut h2 = self.h[2] as u64;
@@ -575,42 +865,8 @@ impl Poly1305 {
         let f1 = ((h1 >> 6) | (h2 << 20)) & 0xFFFFFFFF;
         let f2 = ((h2 >> 12) | (h3 << 14)) & 0xFFFFFFFF;
         let f3 = ((h3 >> 18) | (h4 << 8)) & 0xFFFFFFFF;
-
-        // Add pad
-        let f0 = f0 + self.pad[0] as u64;
-        let c = f0 >> 32;
-        let f1 = f1 + self.pad[1] as u64 + c;
-        let c = f1 >> 32;
-        let f2 = f2 + self.pad[2] as u64 + c;
-        let c = f2 >> 32;
-        let f3 = f3 + self.pad[3] as u64 + c;
-
-        let mut tag = [0u8; 16];
-        let b0 = (f0 as u32).to_le_bytes();
-        let b1 = (f1 as u32).to_le_bytes();
-        let b2 = (f2 as u32).to_le_bytes();
-        let b3 = (f3 as u32).to_le_bytes();
-        // SAFETY: pointer arithmetic over the 64-byte ChaCha20 state and the
-        // caller-supplied input/output buffers; offsets stay within the
-        // documented length.
-        unsafe {
-            core::ptr::copy_nonoverlapping(b0.as_ptr(), tag.as_mut_ptr(), 4);
-            core::ptr::copy_nonoverlapping(b1.as_ptr(), tag.as_mut_ptr().add(4), 4);
-            core::ptr::copy_nonoverlapping(b2.as_ptr(), tag.as_mut_ptr().add(8), 4);
-            core::ptr::copy_nonoverlapping(b3.as_ptr(), tag.as_mut_ptr().add(12), 4);
-        }
-        tag
+        (f0 | (f1 << 32), f2 | (f3 << 32))
     }
-}
-
-pub fn le_bytes_partial(data: &[u8], start: usize) -> u32 {
-    let mut val = 0u32;
-    let mut i = 0;
-    while i < 4 && start + i < data.len() {
-        val |= (data[start + i] as u32) << (i * 8);
-        i += 1;
-    }
-    val
 }
 
 // ============================================================================

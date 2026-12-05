@@ -52,6 +52,21 @@ impl AckTracker {
     }
 
     /// Note packet `pn` received at `rx_ms` (wall-clock millis).
+    /// Whether `pn` has been received already, as far as the ranges held
+    /// remember.
+    pub fn contains(&self, pn: u64) -> bool {
+        let n = self.count as usize;
+        let mut i = 0;
+        while i < n {
+            let r = &self.ranges[i];
+            if pn >= r.low && pn <= r.high {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     pub fn record(&mut self, pn: u64, rx_ms: u64) {
         // Either extend an existing range or insert a new one. Ranges
         // are kept sorted descending by `high`; this scan is bounded

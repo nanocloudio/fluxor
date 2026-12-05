@@ -318,6 +318,7 @@ mod tests {
             transport: TcTransport::TcpTls,
             mirror_generation: 1,
             service_id: [0x5E; 16],
+            lease_ms: 0,
         }
         .encode(&mut b);
         b
@@ -697,12 +698,12 @@ mod tests {
     #[test]
     fn a_pairing_round_trips_and_is_refused_unless_whole_and_known() {
         let body = pair_body(TcRole::Primary, TcMode::CrashContinuous);
-        assert_eq!(body.len(), 47);
+        assert_eq!(body.len(), 51);
         let p = TcPair::decode(&body).unwrap();
         let mut b = [0u8; TC_PAIR_LEN];
         p.encode(&mut b);
         assert_eq!(b, body);
-        assert!(TcPair::decode(&body[..46]).is_none());
+        assert!(TcPair::decode(&body[..50]).is_none());
         assert!(TcPair::decode(&[&body[..], &[0]].concat()).is_none());
         for (at, bad) in [(20, 3), (21, 0), (22, 9)] {
             let mut x = body;
@@ -1168,7 +1169,14 @@ mod tests {
         );
         assert_eq!((TsTcp::Established.wire(), TsTcp::TimeWait.wire()), (4, 10));
         assert_eq!(TsTcp::Reset.wire(), 11);
-        assert_eq!((MdKind::Reset.wire(), MdKind::QuicDelta.wire()), (11, 12));
+        assert_eq!(
+            (
+                MdKind::Reset.wire(),
+                MdKind::QuicDelta.wire(),
+                MdKind::Lease.wire()
+            ),
+            (11, 12, 13)
+        );
         for v in 0..=u8::MAX {
             for w in [
                 TcRole::from_u8(v).map(TcRole::wire),

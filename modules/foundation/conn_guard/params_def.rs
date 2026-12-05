@@ -18,4 +18,9 @@ fluxor_rt::define_params! {
             let v = p_u16(d, len, 0, 1000);
             s.rate_window_ms = if v == 0 { 1 } else { v };
         };
+
+    // SYNs admitted per window across every source; 0 derives
+    // `rate_table_size × rate_limit_per_ip`.
+    4, rate_limit_total, u16, 0
+        => |s, d, len| { s.rate_limit_total = p_u16(d, len, 0, 0); };
 }

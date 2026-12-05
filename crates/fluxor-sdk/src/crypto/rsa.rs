@@ -391,8 +391,9 @@ pub struct RsaMont<'a> {
 /// A modulus with its Montgomery constants. `r2` is prepared by stepping:
 /// for a modulus whose width is a whole number of limbs, R mod n is one
 /// subtraction, and R² follows from `s` doublings and `j` Montgomery
-/// squarings with `s·2^j = bits` — a dozen products rather than thousands
-/// of doublings. Any other width takes the doubling path from 1.
+/// squarings with `s·2^j = bits`, the split chosen to cost the fewest
+/// units (64 doublings and 5 squarings for 2048 bits) rather than
+/// thousands of doublings. Any other width takes the doubling path from 1.
 pub struct RsaModulus {
     pub n: [RsaLimb; RSA_LIMBS_MAX],
     pub r2: [RsaLimb; RSA_LIMBS_MAX],
@@ -453,9 +454,21 @@ impl RsaModulus {
             let mut r = [0 as RsaLimb; RSA_LIMBS_MAX];
             rsa_sub(&mut r[..len], &zero[..len], &self.n[..len], len);
             self.r2[..len].copy_from_slice(&r[..len]);
-            let j = bits.trailing_zeros() as usize;
-            self.dbl_left = bits >> j;
-            self.sq_left = j;
+            // Of the splits `s · 2^j = bits`, the one costing the fewest
+            // units: `s` doublings and `j` squarings of `len` rows each.
+            let mut j = bits.trailing_zeros() as usize;
+            let mut best = j;
+            let mut best_cost = (bits >> j) + j * len;
+            while j > 0 {
+                j -= 1;
+                let cost = (bits >> j) + j * len;
+                if cost < best_cost {
+                    best = j;
+                    best_cost = cost;
+                }
+            }
+            self.dbl_left = bits >> best;
+            self.sq_left = best;
         } else {
             self.dbl_left = 2 * len * RSA_LIMB_BITS;
             self.sq_left = 0;
@@ -497,6 +510,14 @@ impl RsaModulus {
         }
     }
 
+    /// Take `r2` as prepared for this modulus earlier (`RsaModulusCache`):
+    /// nothing is left to prepare.
+    pub fn adopt_r2(&mut self, r2: &[RsaLimb; RSA_LIMBS_MAX]) {
+        self.r2 = *r2;
+        self.dbl_left = 0;
+        self.sq_left = 0;
+    }
+
     /// Prepare in one call, for hosts and key loads.
     pub fn prepare(&mut self) {
         while self.prepare_step(usize::MAX) == RsaStep::Pending {}
@@ -532,6 +553,81 @@ impl RsaModulus {
     }
 }
 
+// ── Prepared moduli, remembered ───────────────────────────────────────────
+
+/// How many prepared moduli a verify job remembers: a chain's intermediate
+/// and its anchor.
+pub const RSA_MODULUS_CACHE: usize = 2;
+
+/// `R² mod n` and the constants of a modulus seen before, named by the
+/// SHA-256 of its big-endian bytes.
+pub struct RsaPreparedModulus {
+    pub key: [u8; 32],
+    pub r2: [RsaLimb; RSA_LIMBS_MAX],
+    pub n0: RsaLimb,
+    pub len: usize,
+    pub bits: usize,
+    pub live: u8,
+}
+
+impl RsaPreparedModulus {
+    pub const fn empty() -> Self {
+        Self {
+            key: [0; 32],
+            r2: [0; RSA_LIMBS_MAX],
+            n0: 0,
+            len: 0,
+            bits: 0,
+            live: 0,
+        }
+    }
+}
+
+/// The last `RSA_MODULUS_CACHE` moduli a job prepared, replaced oldest
+/// first. The modulus is public; the cache saves its preparation, about a
+/// quarter of a verification, whenever a key is seen again.
+pub struct RsaModulusCache {
+    pub entries: [RsaPreparedModulus; RSA_MODULUS_CACHE],
+    pub next: u8,
+}
+
+impl RsaModulusCache {
+    pub const fn empty() -> Self {
+        Self {
+            entries: [const { RsaPreparedModulus::empty() }; RSA_MODULUS_CACHE],
+            next: 0,
+        }
+    }
+
+    /// Give `m`, just loaded, its `r2` if the modulus named by `key` is
+    /// remembered. True on a hit.
+    pub fn adopt_into(&self, key: &[u8; 32], m: &mut RsaModulus) -> bool {
+        let mut i = 0;
+        while i < RSA_MODULUS_CACHE {
+            let e = &self.entries[i];
+            if e.live != 0 && e.key == *key && e.len == m.len && e.bits == m.bits && e.n0 == m.n0 {
+                m.adopt_r2(&e.r2);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Remember the prepared `m` under `key`.
+    pub fn insert(&mut self, key: &[u8; 32], m: &RsaModulus) {
+        let i = self.next as usize;
+        let e = &mut self.entries[i];
+        e.key = *key;
+        e.r2 = m.r2;
+        e.n0 = m.n0;
+        e.len = m.len;
+        e.bits = m.bits;
+        e.live = 1;
+        self.next = ((i + 1) % RSA_MODULUS_CACHE) as u8;
+    }
+}
+
 // ── Public exponentiation: verification ───────────────────────────────────
 
 pub const RSA_VERIFY_LOAD_BASE: u8 = 0;
@@ -558,6 +654,11 @@ pub struct RsaVerifyJob {
     pub one: [RsaLimb; RSA_LIMBS_MAX],
     pub mul: RsaMul,
     pub em: [u8; RSA_BYTES_MAX],
+    /// Moduli prepared by earlier jobs on this value; `start` adopts a
+    /// remembered `r2` and `step` remembers a freshly prepared one.
+    pub cache: RsaModulusCache,
+    /// SHA-256 of the modulus being prepared, for `cache` once it is.
+    pub modulus_key: [u8; 32],
 }
 
 impl RsaVerifyJob {
@@ -574,6 +675,8 @@ impl RsaVerifyJob {
             one: [0; RSA_LIMBS_MAX],
             mul: RsaMul::new(),
             em: [0; RSA_BYTES_MAX],
+            cache: RsaModulusCache::empty(),
+            modulus_key: [0; 32],
         }
     }
 
@@ -588,6 +691,8 @@ impl RsaVerifyJob {
             self.modulus.zeroize();
             return false;
         }
+        self.modulus_key = sha256(n_be);
+        self.cache.adopt_into(&self.modulus_key, &mut self.modulus);
         rsa_from_be(sig, &mut self.sig);
         let len = self.modulus.len;
         if rsa_lt_mask(&self.sig, &self.modulus.n, len) == 0 {
@@ -625,6 +730,7 @@ impl RsaVerifyJob {
             if self.modulus.prepare_step(left) == RsaStep::Pending {
                 return RsaStep::Pending;
             }
+            self.cache.insert(&self.modulus_key, &self.modulus);
             left = left.saturating_sub(before);
         }
         while left > 0 {

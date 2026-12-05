@@ -522,7 +522,9 @@ the trust source: a chain the platform vouches for under `trust: system`
 is held to it on its leaf all the same. The URI SAN that satisfied the
 check is reported as the session's principal in its `peer_identity`
 record, on TLS and DTLS alike, with the SAN check flag; every other
-profile reports none. The validity flag is set whenever the lifetime was
+profile reports none. A consumer that admits fewer peers than the trust
+does names them by that principal or by key fingerprint
+(`remote_channel`'s `peers`). The validity flag is set whenever the lifetime was
 enforced: under `clock_policy: require`, for both `ca_dns` and
 `ca_uri`. The record's flags name the checks that ran: key possession
 under every profile, the chain and EKU checks only under `ca_dns` and
@@ -634,14 +636,20 @@ Source: `modules/foundation/conn_guard/mod.rs`.
 rp1_gem.frames_rx → conn_guard.frames_rx → ip.frames_rx
 ```
 
-For each frame it parses Ethernet + IPv4 + TCP just enough to identify
-pure SYNs (SYN set, ACK clear). A fixed-size per-source-IP counter table
-(default 32 entries) tracks SYNs within a sliding `rate_window_ms` (1 s
-default). When a source exceeds `rate_limit_per_ip` SYNs in a window
-(default 16) the SYN is dropped; everything else (non-TCP, non-SYN,
-within-budget traffic) passes through unchanged. The table evicts the
-least-recently-touched entry on a full insert, so a flood from one source
-cannot starve unrelated peers.
+For each frame it parses Ethernet + IP (v4, or v6 through its hop-by-hop,
+routing and destination-options headers) + TCP just enough to identify
+pure SYNs (SYN set, ACK clear). Two budgets admit a SYN, both anchored at
+the first SYN of their window (`rate_window_ms`, 1 s default): an
+aggregate one over every source (`rate_limit_total`, by default the
+table's worth of per-pair shares), so a flood of forged sources meets a
+ceiling; and a per-`(local address, source)` one in a fixed-size table
+(default 32 entries) — more than `rate_limit_per_ip` SYNs (default 16)
+from one source at one local address in a window are dropped. Everything
+else (non-TCP, non-SYN, within-budget traffic) passes through unchanged.
+A new pair takes a free slot or one whose window has passed; while every
+slot is inside its window the pair is judged by the aggregate budget alone
+and not recorded, so fresh sources never clear a counter a live offender
+is running up.
 
 The `stacks/net.toml` entry for the Pi 5 ethernet variant injects
 `conn_guard` between `rp1_gem` and `ip` automatically — HTTP/HTTPS YAML
@@ -871,9 +879,9 @@ same boot, either of which starts with an empty store.
 Acceptance is single-use: a claim is retained for the ticket's whole
 acceptance window, and a store with no free slot refuses the resumption
 rather than evicting a live claim, since evicting one would make a
-captured ticket acceptable again. Whether early data is admitted on a
-resumed handshake is a separate decision (`enable_0rtt`); the ticket
-itself only ever buys a one-round-trip resumption.
+captured ticket acceptable again. No early data rides on a resumed
+handshake — the transport offers and accepts none — so the ticket only
+ever buys a one-round-trip resumption.
 
 `BOOT_INCARNATION` (`kernel_abi`, 16 CSPRNG bytes per boot) is the value
 any boot-bound token mixes in, so a token from a previous life of the

@@ -267,21 +267,30 @@ unsafe fn dev_uart_close(sys: &SyscallTable, handle: i32) -> i32 {
     )
 }
 
-/// Queue `len` bytes at `data` for sending; the bytes the UART took.
-unsafe fn dev_uart_write(sys: &SyscallTable, handle: i32, data: *const u8, len: usize) -> i32 {
-    (sys.provider_call)(
+/// Queue `len` bytes at `data` for sending, in the `uart::io` form (bytes in
+/// `data`, no `arg`); the bytes the UART took from the front.
+unsafe fn dev_uart_write(sys: &SyscallTable, handle: i32, data: *const u8, len: usize) -> usize {
+    abi::contracts::hal::uart::io::taken((sys.provider_call)(
         handle,
         DEV_UART_WRITE,
         core::ptr::null_mut(),
-        0,
+        abi::contracts::hal::uart::io::ARG_LEN,
         data as *mut u8,
         len,
-    )
+    ))
 }
 
-/// Take up to `len` received bytes into `buf`; the bytes taken.
+/// Take up to `len` received bytes into `buf`, in the `uart::io` form; the
+/// bytes taken, or the provider's refusal (negative).
 unsafe fn dev_uart_read(sys: &SyscallTable, handle: i32, buf: *mut u8, len: usize) -> i32 {
-    (sys.provider_call)(handle, DEV_UART_READ, core::ptr::null_mut(), 0, buf, len)
+    (sys.provider_call)(
+        handle,
+        DEV_UART_READ,
+        core::ptr::null_mut(),
+        abi::contracts::hal::uart::io::ARG_LEN,
+        buf,
+        len,
+    )
 }
 
 /// Bytes still queued for sending; 0 once all have gone to the UART.
@@ -481,7 +490,7 @@ unsafe fn step_configure(s: &mut Ch9120State) -> StepReturn {
             let len = s.cmd_len as usize;
             let handle = s.uart_handle;
             let sys = &*s.syscalls;
-            if dev_uart_write(sys, handle, s.cmd_buf.as_ptr(), len) == len as i32 {
+            if dev_uart_write(sys, handle, s.cmd_buf.as_ptr(), len) == len {
                 s.cmd_substep = CmdSubstep::WaitWrite;
             }
         }
@@ -530,7 +539,7 @@ unsafe fn step_save_exit(s: &mut Ch9120State) -> StepReturn {
             let handle = s.uart_handle;
             let len = s.cmd_len as usize;
             let sys = &*s.syscalls;
-            if dev_uart_write(sys, handle, s.cmd_buf.as_ptr(), len) == len as i32 {
+            if dev_uart_write(sys, handle, s.cmd_buf.as_ptr(), len) == len {
                 s.save_step = 1;
             }
         }
@@ -550,7 +559,7 @@ unsafe fn step_save_exit(s: &mut Ch9120State) -> StepReturn {
             let handle = s.uart_handle;
             let len = s.cmd_len as usize;
             let sys = &*s.syscalls;
-            if dev_uart_write(sys, handle, s.cmd_buf.as_ptr(), len) == len as i32 {
+            if dev_uart_write(sys, handle, s.cmd_buf.as_ptr(), len) == len {
                 s.save_step = 3;
             }
         }
@@ -650,9 +659,9 @@ unsafe fn step_running(s: &mut Ch9120State) -> StepReturn {
             let bytes = (sys.channel_read)(in_ch, s.tx_buf.as_mut_ptr(), DATA_BUF_SIZE);
             if bytes > 0 {
                 let took = dev_uart_write(sys, uart, s.tx_buf.as_ptr(), bytes as usize);
-                if took < bytes {
+                if took < bytes as usize {
                     s.tx_pending = bytes as u16;
-                    s.tx_offset = if took > 0 { took as u16 } else { 0 };
+                    s.tx_offset = took as u16;
                 }
                 did_work = true;
             }

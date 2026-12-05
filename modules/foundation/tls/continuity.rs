@@ -259,6 +259,8 @@ const CONT_AAD_LEN: usize = sc::FLOW_ID_BYTES + sc::EPOCH_BYTES + 1 + 1 + 4 + 4 
 const AAD_KIND_CHECKPOINT: u8 = 1;
 /// AAD kind: a key-update delta, one direction.
 const AAD_KIND_KEY_UPDATE: u8 = 2;
+/// AAD kind: the plaintext a strict RECORD_IN carries.
+const AAD_KIND_RECORD_IN: u8 = 3;
 /// ALPN and SNI fields.
 const CKPT_ALPN_MAX: usize = 16;
 const CKPT_SNI_MAX: usize = 64;
@@ -357,8 +359,10 @@ const _: () = assert!(DELIV_CARRY_MAX == MAX_PLAINTEXT);
 const DELIV_CARRY_MAX: usize = 512;
 /// RECORD_IN content type: the plaintext was longer than `DELIV_CARRY_MAX`.
 const RECORD_IN_NOT_CARRIED: u8 = 0xFF;
-/// The strict RECORD_IN trailer, at its largest.
-const DELTA_IN_TRAILER_MAX: usize = 1 + 2 + DELIV_CARRY_MAX;
+/// The strict RECORD_IN trailer, at its largest: the content type, the
+/// sealed length and `DELIV_CARRY_MAX` bytes of plaintext under the vault's
+/// AEAD framing.
+const DELTA_IN_TRAILER_MAX: usize = 1 + 2 + DELIV_CARRY_MAX + VAULT_SEAL_OVERHEAD;
 /// `session_ctrl`'s `DELTA_TLS_DELIVERED`: the deliveries the clear-side
 /// consumer has consumed, `[delivered:8 LE][consumer_cursor:8 LE]
 /// [cursor_at:8 LE]`, a cumulative count of the records handed up whose
@@ -440,6 +444,14 @@ const TX_HOLD_SIZE: usize = net_proto::data_capacity(CLEAR_IN_ACCEPTS_RECORD)
 /// and a budget that shrinks as the scheduler speeds up would abandon a
 /// healthy cross-host pair.
 pub const CONT_HORIZON_MS: u64 = 2000;
+/// A standby's lease, read on the primary's clock: `lease_ms` plus this
+/// since the last acknowledgement, and the directory's lease has lapsed too.
+/// The directory's runs from the standby's last mark, which the standby
+/// makes only after a delta of this primary's reached it; the last such
+/// delta left within `CONT_HORIZON_MS` of the last acknowledgement, and
+/// the rest covers the mark's way to the directory and the two clocks'
+/// drift.
+pub const CONT_LEASE_SKEW_MS: u64 = CONT_HORIZON_MS + 1000;
 /// `shadow_slot` reported to a primary, which reserves no shadow.
 const NO_SHADOW_SLOT: u16 = 0xFFFF;
 
@@ -777,6 +789,21 @@ struct SessionContinuity {
     /// confirms within a bounded time; one it never confirms would
     /// otherwise freeze this instance's inputs for every session.
     horizon_since_ms: u64,
+    /// The standby's lease (PAIR_PREPARE `lease_ms`) and `dev_millis` of
+    /// the last acknowledgement it gave (its commit counts as one): the
+    /// primary reads the lease as lapsed `lease_ms + CONT_LEASE_SKEW_MS`
+    /// after that.
+    lease_ms: u32,
+    last_ack_ms: u64,
+    /// The mirror was abandoned and the abort told, and what the horizons
+    /// held stands held still: the coordinator may yet activate the
+    /// shadow, until its verdict (an ABORT naming the flow) or the lapse
+    /// of the standby's lease says it cannot.
+    fenced: bool,
+    /// The lease heartbeat (`DELTA_LEASE_RENEW`) outstanding, by delta
+    /// number (0 for none), and `dev_millis` when the last delta left.
+    renew_delta: u32,
+    last_delta_ms: u64,
     quiescing: bool,
     ckpt_gen: u32,
     next_delta: u32,
@@ -879,6 +906,11 @@ impl SessionContinuity {
             abandon_pending: false,
             abandon_reason: 0,
             horizon_since_ms: 0,
+            lease_ms: 0,
+            last_ack_ms: 0,
+            fenced: false,
+            renew_delta: 0,
+            last_delta_ms: 0,
             quiescing: false,
             ckpt_gen: 0,
             next_delta: 1,
@@ -942,6 +974,11 @@ impl SessionContinuity {
         self.abandon_pending = false;
         self.abandon_reason = 0;
         self.horizon_since_ms = 0;
+        self.lease_ms = 0;
+        self.last_ack_ms = 0;
+        self.fenced = false;
+        self.renew_delta = 0;
+        self.last_delta_ms = 0;
         self.quiescing = false;
         self.ckpt_gen = 0;
         self.next_delta = 0;
@@ -997,16 +1034,22 @@ impl SessionContinuity {
     /// Decrypted plaintext is held for the receive horizon: it may not be
     /// handed up yet.
     fn rx_held(&self) -> bool {
-        self.rx_hold_pending || self.rx_owed
+        self.rx_hold_pending || self.rx_owed || self.abandon_blocks()
     }
 
-    /// A strict mirror was abandoned and the coordinator has not yet been
-    /// told. Until it has, nothing of the session moves — no record is
-    /// written, no input read — because a coordinator that has not been
-    /// told may still activate the shadow, and any record the peer saw in
-    /// the meantime would be one the shadow then seals again under the same
-    /// key and sequence.
+    /// Under the strict profile the inputs of a session whose mirror is over
+    /// stay gated — no record written, no input read — until the
+    /// coordinator cannot activate the shadow: while the abort is still
+    /// owed, and then while the holds are fenced (`fenced`). A record the
+    /// peer saw meanwhile would be one an activated shadow seals again
+    /// under the same key and sequence.
     fn abandon_blocks(&self) -> bool {
+        self.strict() && (self.abandon_pending || self.fenced)
+    }
+
+    /// The abort of an abandoned strict mirror has not left: that is on
+    /// the horizon budget, as a promise the coordinator must take in time.
+    fn abort_owed(&self) -> bool {
         self.abandon_pending && self.strict()
     }
 }
@@ -1054,6 +1097,14 @@ impl Enc {
     }
     fn u64(&mut self, v: u64) {
         self.bytes(&v.to_le_bytes());
+    }
+    /// Account for `n` bytes the caller wrote at `pos` itself.
+    fn skip(&mut self, n: usize) {
+        if !self.ok || n > self.cap - self.pos {
+            self.ok = false;
+            return;
+        }
+        self.pos += n;
     }
 }
 
@@ -1335,6 +1386,48 @@ unsafe fn cont_vault_seal(
 }
 
 /// `AEAD_OPEN` `blob` (`[nonce:12][ciphertext][tag:16]`) under `handle`
+/// with `aad`, in place in `out`, which must hold the ciphertext and tag;
+/// plaintext bytes written to its front, or 0 (with `out` wiped).
+unsafe fn cont_vault_open_into(
+    sys: &SyscallTable,
+    handle: i32,
+    aad: &[u8],
+    blob: &[u8],
+    out: &mut [u8],
+) -> usize {
+    use kv::aead as a;
+    if aad.len() > CONT_AAD_LEN || blob.len() < a::NONCE_LEN + a::TAG_LEN {
+        return 0;
+    }
+    let sealed = blob.len() - a::NONCE_LEN;
+    let pt_len = sealed - a::TAG_LEN;
+    if out.len() < sealed {
+        return 0;
+    }
+    let mut nonce = [0u8; a::NONCE_LEN];
+    nonce.copy_from_slice(&blob[..a::NONCE_LEN]);
+    let mut arg = [0u8; a::HEADER + CONT_AAD_LEN];
+    let Some(n) = a::encode(&mut arg, &nonce, sealed as u32, aad) else {
+        return 0;
+    };
+    let body = &mut out[..sealed];
+    body.copy_from_slice(&blob[a::NONCE_LEN..]);
+    let rc = (sys.provider_call)(
+        handle,
+        kv::AEAD_OPEN,
+        arg.as_mut_ptr(),
+        n,
+        body.as_mut_ptr(),
+        sealed,
+    );
+    if rc != pt_len as i32 {
+        cont_wipe(body);
+        return 0;
+    }
+    pt_len
+}
+
+/// `AEAD_OPEN` `blob` (`[nonce:12][ciphertext][tag:16]`) under `handle`
 /// with `aad`; plaintext bytes written to `out`, or 0.
 unsafe fn cont_vault_open(
     sys: &SyscallTable,
@@ -1575,18 +1668,22 @@ unsafe fn cont_keys_sweep(s: &mut TlsState) {
     }
 }
 
-/// AAD for a checkpoint's secret set. The traffic epochs the set was
-/// sealed at travel in the clear beside it, so they are bound here; the sequence numbers are
-/// sealed inside the set as floors (`read_seq_floor`, `write_seq_floor`),
-/// so a record whose counters were rewound below them does not import.
-/// Without either a standby could be made to resume at a sequence the peer
-/// has already seen under the same key. The sequence fields of the AAD are
-/// zero.
+/// AAD for a checkpoint's secret set: what travels in the clear beside it
+/// and must not be substituted — the traffic epochs the set was sealed at
+/// and the checkpoint generation the record is cut as. The counters the set
+/// was cut under are sealed inside it as floors (`read_seq_floor`,
+/// `write_seq_floor`), so a record whose counters were rewound below them
+/// does not import, while one a mirror moved past its seal (epochs on,
+/// sequences reset) does. A sealed set presented under another generation
+/// does not open; without the floors a standby could be made to resume at
+/// a sequence the peer has already seen under the same key. The last field
+/// is zero.
 fn ckpt_aad(
     flow: &[u8; sc::FLOW_ID_BYTES],
     epoch: u32,
     read_epoch: u32,
     write_epoch: u32,
+    gen: u32,
 ) -> [u8; CONT_AAD_LEN] {
     let mut a = [0u8; CONT_AAD_LEN];
     let mut e = Enc::new(a.as_mut_ptr(), CONT_AAD_LEN);
@@ -1596,20 +1693,47 @@ fn ckpt_aad(
     e.u8(AAD_KIND_CHECKPOINT);
     e.u32(read_epoch);
     e.u32(write_epoch);
-    e.u64(0);
+    e.u64(u64::from(gen));
     e.u64(0);
     a
 }
 
-/// AAD for a key-update delta's secret set: the direction being rotated
-/// and the traffic epoch it rotates into. A delta whose direction byte was
-/// flipped would otherwise reset the other direction's counter to zero
-/// under a key that direction already used from zero.
+/// AAD for the plaintext a strict RECORD_IN carries: the delta it rides in
+/// (generation and number) and the read sequence the record consumed, so a
+/// sealed delivery cannot be moved to another record or replayed into a
+/// later chain.
+fn record_in_aad(
+    flow: &[u8; sc::FLOW_ID_BYTES],
+    epoch: u32,
+    gen: u32,
+    delta_no: u32,
+    read_seq: u64,
+) -> [u8; CONT_AAD_LEN] {
+    let mut a = [0u8; CONT_AAD_LEN];
+    let mut e = Enc::new(a.as_mut_ptr(), CONT_AAD_LEN);
+    e.bytes(flow);
+    e.u32(epoch);
+    e.u8(sc::CT_TLS);
+    e.u8(AAD_KIND_RECORD_IN);
+    e.u32(gen);
+    e.u32(delta_no);
+    e.u64(read_seq);
+    a
+}
+
+/// AAD for a key-update delta's secret set: the direction being rotated,
+/// the traffic epoch it rotates into, and the delta that carries it
+/// (generation and number). A delta whose direction byte was flipped would
+/// otherwise reset the other direction's counter to zero under a key that
+/// direction already used from zero; one moved to another place in the
+/// chain would install a set out of order.
 fn ku_aad(
     flow: &[u8; sc::FLOW_ID_BYTES],
     epoch: u32,
     direction: u8,
     dir_epoch: u32,
+    gen: u32,
+    delta_no: u32,
 ) -> [u8; CONT_AAD_LEN] {
     let mut a = [0u8; CONT_AAD_LEN];
     let mut e = Enc::new(a.as_mut_ptr(), CONT_AAD_LEN);
@@ -1619,6 +1743,8 @@ fn ku_aad(
     e.u8(AAD_KIND_KEY_UPDATE);
     e.u8(direction);
     e.u32(dir_epoch);
+    e.u32(gen);
+    e.u32(delta_no);
     a
 }
 
@@ -1687,7 +1813,13 @@ unsafe fn encode_checkpoint(
 ) -> usize {
     let aad = {
         let sess = &s.sessions[idx];
-        ckpt_aad(flow, epoch, sess.read_epoch, sess.write_epoch)
+        ckpt_aad(
+            flow,
+            epoch,
+            sess.read_epoch,
+            sess.write_epoch,
+            sess.cont.ckpt_gen.wrapping_add(1),
+        )
     };
     let mut sealed = [0u8; TLS_SEALED_LEN];
     if !seal_secret_set(s, idx, &aad, &mut sealed) {
@@ -1784,7 +1916,7 @@ unsafe fn encode_checkpoint(
     // keeps no copy of it.
     e.u8(0);
     e.u32(0);
-    e.raw(sess.recv_buf.as_ptr(), sess.recv_len);
+    e.raw(sess.recv_ptr(), sess.recv_len);
     e.raw(sess.retx_buf.as_ptr(), sess.retx_len as usize);
     e.bytes(&sealed);
     cont_wipe(&mut sealed);
@@ -1881,7 +2013,14 @@ unsafe fn decode_checkpoint(s: &mut TlsState, sh: usize) -> bool {
     let len = (*shadow).record_len as usize;
     let mut d = Dec::new((*shadow).record.as_ptr(), len);
     let ck: *mut TlsCheckpoint = &mut (*shadow).ck;
-    let ok = decode_into(s, &(*shadow).flow_id, (*shadow).epoch, &mut d, &mut *ck);
+    let ok = decode_into(
+        s,
+        &(*shadow).flow_id,
+        (*shadow).epoch,
+        (*shadow).ckpt_gen,
+        &mut d,
+        &mut *ck,
+    );
     if !ok {
         (*ck).wipe();
     }
@@ -1892,6 +2031,7 @@ unsafe fn decode_into(
     s: &mut TlsState,
     flow: &[u8; sc::FLOW_ID_BYTES],
     epoch: u32,
+    gen: u32,
     d: &mut Dec,
     ck: &mut TlsCheckpoint,
 ) -> bool {
@@ -2043,22 +2183,24 @@ unsafe fn decode_into(
         Some(p) => p,
         None => return false,
     };
-    // The deliveries tile their range exactly, each a record's plaintext.
+    // The deliveries tile their range exactly, each a record's plaintext,
+    // none empty, and as many as the count says (at most
+    // `CONT_REDELIVER_COUNT`).
     {
         let dv = core::slice::from_raw_parts(deliv_p, deliv_len);
-        let (mut at, mut n) = (0usize, 0u8);
+        let (mut at, mut n) = (0usize, 0usize);
         while at < dv.len() {
-            if at + 2 > dv.len() {
+            if at + 2 > dv.len() || n >= usize::from(deliv_count) {
                 return false;
             }
             let l = usize::from(u16::from_le_bytes([dv[at], dv[at + 1]]));
-            if l > MAX_PLAINTEXT || at + 2 + l > dv.len() {
+            if l == 0 || l > MAX_PLAINTEXT || at + 2 + l > dv.len() {
                 return false;
             }
             at += 2 + l;
             n += 1;
         }
-        if n != deliv_count {
+        if n != usize::from(deliv_count) {
             return false;
         }
     }
@@ -2067,7 +2209,7 @@ unsafe fn decode_into(
         None => return false,
     };
     let sealed = core::slice::from_raw_parts(sealed_p, sealed_len);
-    let aad = ckpt_aad(flow, epoch, sealed_read, sealed_write);
+    let aad = ckpt_aad(flow, epoch, sealed_read, sealed_write, gen);
     if !open_secret_set(s, flow, epoch, &aad, sealed, &mut ck.secrets) {
         return false;
     }
@@ -2331,8 +2473,10 @@ unsafe fn delta_finish(s: &mut TlsState, idx: usize, payload_len: usize) -> bool
     if !cont_write_scratch(s, sc::FRAME_HDR + plen) {
         return false;
     }
+    let now = dev_millis(&*s.syscalls).max(1);
     let c = &mut s.sessions[idx].cont;
     c.last_digest = digest;
+    c.last_delta_ms = now;
     c.next_delta = c.next_delta.wrapping_add(1);
     c.delta_unacked_bytes = c
         .delta_unacked_bytes
@@ -2380,7 +2524,12 @@ unsafe fn mirror_abandon_for(s: &mut TlsState, idx: usize, reason: u8) {
 }
 
 /// Send the owed abort for an abandoned mirror; answers whether it went.
-/// Its departure is what releases the holds.
+/// Under the strict profile its departure fences the holds rather than
+/// releasing them: the abort tells the coordinator the pair is over, but
+/// until the coordinator says so back (its ABORT) or the standby's lease
+/// lapses, it may still activate the shadow, and what the horizons hold is
+/// exactly what that shadow would seal again. A planned mirror holds
+/// nothing, and goes on at once.
 unsafe fn flush_abandon(s: &mut TlsState, idx: usize) -> bool {
     if !s.sessions[idx].cont.abandon_pending {
         return true;
@@ -2390,18 +2539,25 @@ unsafe fn flush_abandon(s: &mut TlsState, idx: usize) -> bool {
         (c.flow_id, c.epoch, c.abandon_reason)
     };
     if cont_reply(s, &flow, epoch, sc::CR_ABORTED, sc::STATUS_OK, &[reason]) {
-        s.sessions[idx].cont.abandon_pending = false;
-        release_after_abort(s, idx);
+        let c = &mut s.sessions[idx].cont;
+        c.abandon_pending = false;
+        if c.strict() {
+            c.fenced = true;
+        } else {
+            release_after_abort(s, idx);
+        }
         true
     } else {
         false
     }
 }
 
-/// Let go of what the horizons were holding, the pair being over and the
-/// coordinator told. Idempotent: a hold already released stays released.
+/// Let go of what the horizons were holding: the pair is over and the
+/// coordinator can no longer activate the shadow (its verdict, or the
+/// lease). Idempotent: a hold already released stays released.
 unsafe fn release_after_abort(s: &mut TlsState, idx: usize) {
     let c = &mut s.sessions[idx].cont;
+    c.fenced = false;
     c.rx_released = c.rx_released || c.rx_hold_delta != 0;
     if c.tx_hold_len != 0 {
         c.tx_hold_mirrored = c.tx_hold_len;
@@ -2688,16 +2844,19 @@ unsafe fn mirror_retx_ack(s: &mut TlsState, idx: usize, acked_seq: u32, isn: u32
     }
 }
 
-/// Mirror inbound bytes that do not yet form a record, under the strict
-/// profile, so a takeover between two records holds the head of the next
-/// one rather than misframing everything after it.
-unsafe fn mirror_recv_bytes(s: &mut TlsState, idx: usize) -> u32 {
+/// Mirror the `appended` inbound bytes that do not yet form a record,
+/// under the strict profile, so a takeover between two records holds the
+/// head of the next one rather than misframing everything after it. Only
+/// the new bytes travel, at their offset in the partial record.
+unsafe fn mirror_recv_bytes(s: &mut TlsState, idx: usize, appended: usize) -> u32 {
     let no = delta_begin(s, idx, sc::DELTA_TLS_RECV_BYTES);
     let scratch: *mut u8 = s.cont_scratch.as_mut_ptr().add(DELTA_PAYLOAD_OFF);
     let sess = &s.sessions[idx];
+    let off = sess.recv_len - appended;
     let mut e = Enc::new(scratch, DELTA_PAYLOAD_MAX);
-    e.u32(sess.recv_len as u32);
-    e.raw(sess.recv_buf.as_ptr(), sess.recv_len);
+    e.u32(off as u32);
+    e.u32(appended as u32);
+    e.raw(sess.recv_ptr().add(off), appended);
     if !e.ok {
         return 0;
     }
@@ -2708,16 +2867,16 @@ unsafe fn mirror_recv_bytes(s: &mut TlsState, idx: usize) -> u32 {
     }
 }
 
-/// After bytes were appended to a session's inbound buffer.
-unsafe fn continuity_after_recv_append(s: &mut TlsState, idx: usize) {
-    if STREAM_CLIENT {
+/// After `appended` bytes were appended to a session's inbound buffer.
+unsafe fn continuity_after_recv_append(s: &mut TlsState, idx: usize, appended: usize) {
+    if STREAM_CLIENT || appended == 0 {
         return;
     }
     let (mirror, strict) = {
         let c = &s.sessions[idx].cont;
         (c.mirror, c.strict())
     };
-    if mirror && strict && mirror_recv_bytes(s, idx) == 0 {
+    if mirror && strict && mirror_recv_bytes(s, idx, appended) == 0 {
         mirror_abandon(s, idx);
     }
 }
@@ -2749,7 +2908,7 @@ unsafe fn mirror_record_in(s: &mut TlsState, idx: usize, rec_len: usize) -> u32 
     e.u64(sess.read_keys.seq.wrapping_add(1));
     e.u32(sess.recv_expected as u32);
     e.u32(partial as u32);
-    e.raw(sess.recv_buf.as_ptr().add(consumed), partial);
+    e.raw(sess.recv_ptr().add(consumed), partial);
     if !e.ok {
         return 0;
     }
@@ -2765,20 +2924,60 @@ unsafe fn mirror_record_in(s: &mut TlsState, idx: usize, rec_len: usize) -> u32 
 /// out of recv_buf, the read sequence already past it), then its inner
 /// type and plaintext from `record_scratch`.
 unsafe fn mirror_record_in_plain(s: &mut TlsState, idx: usize, ctype: u8, pt_len: usize) -> u32 {
+    let (flow, epoch, gen) = {
+        let c = &s.sessions[idx].cont;
+        (c.flow_id, c.epoch, c.ckpt_gen)
+    };
+    let carried = pt_len <= DELIV_CARRY_MAX;
+    // The plaintext crosses this surface sealed under the flow's key, bound
+    // to this delta and the record it consumed.
+    let handle = if carried {
+        cont_flow_key(s, &flow, epoch)
+    } else {
+        0
+    };
+    if handle < 0 {
+        return 0;
+    }
     let no = delta_begin(s, idx, sc::DELTA_TLS_RECORD_IN);
     let scratch: *mut u8 = s.cont_scratch.as_mut_ptr().add(DELTA_PAYLOAD_OFF);
-    let plain = core::ptr::addr_of!(s.record_scratch) as *const u8;
-    let sess = &s.sessions[idx];
+    let (read_epoch, read_seq, recv_expected, recv_len) = {
+        let sess = &s.sessions[idx];
+        (
+            sess.read_epoch,
+            sess.read_keys.seq,
+            sess.recv_expected as u32,
+            sess.recv_len,
+        )
+    };
     let mut e = Enc::new(scratch, DELTA_PAYLOAD_MAX);
-    e.u32(sess.read_epoch);
-    e.u64(sess.read_keys.seq);
-    e.u32(sess.recv_expected as u32);
-    e.u32(sess.recv_len as u32);
-    e.raw(sess.recv_buf.as_ptr(), sess.recv_len);
-    if pt_len <= DELIV_CARRY_MAX {
+    e.u32(read_epoch);
+    e.u64(read_seq);
+    e.u32(recv_expected);
+    e.u32(recv_len as u32);
+    e.raw(s.sessions[idx].recv_buf.as_ptr(), recv_len);
+    if carried {
+        let sealed_len = pt_len + VAULT_SEAL_OVERHEAD;
         e.u8(ctype);
-        e.u16(pt_len as u16);
-        e.raw(plain, pt_len);
+        e.u16(sealed_len as u16);
+        let at = DELTA_PAYLOAD_OFF + e.pos;
+        if !e.ok || at + sealed_len > CONT_SCRATCH_SIZE {
+            return 0;
+        }
+        let aad = record_in_aad(&flow, epoch, gen, no, read_seq);
+        let plain = core::slice::from_raw_parts(s.record_scratch.as_ptr(), pt_len);
+        let sys: &SyscallTable = &*s.syscalls;
+        let n = cont_vault_seal(
+            sys,
+            handle,
+            &aad,
+            plain,
+            &mut s.cont_scratch[at..at + sealed_len],
+        );
+        if n != sealed_len {
+            return 0;
+        }
+        e.skip(sealed_len);
     } else {
         e.u8(RECORD_IN_NOT_CARRIED);
         e.u16(0);
@@ -2796,16 +2995,22 @@ unsafe fn mirror_record_in_plain(s: &mut TlsState, idx: usize, ctype: u8, pt_len
 /// Mirror a key rotation: the sealed secret set after it and the
 /// epoch of the rotated direction.
 unsafe fn mirror_key_update(s: &mut TlsState, idx: usize, direction: u8) -> u32 {
-    let (flow, epoch, dir_epoch) = {
+    let (flow, epoch, dir_epoch, gen, no) = {
         let sess = &s.sessions[idx];
         let de = if direction == DELTA_DIR_WRITE {
             sess.write_epoch
         } else {
             sess.read_epoch
         };
-        (sess.cont.flow_id, sess.cont.epoch, de)
+        (
+            sess.cont.flow_id,
+            sess.cont.epoch,
+            de,
+            sess.cont.ckpt_gen,
+            sess.cont.next_delta,
+        )
     };
-    let aad = ku_aad(&flow, epoch, direction, dir_epoch);
+    let aad = ku_aad(&flow, epoch, direction, dir_epoch, gen, no);
     let mut sealed = [0u8; TLS_SEALED_LEN];
     if !seal_secret_set(s, idx, &aad, &mut sealed) {
         return 0;
@@ -3109,10 +3314,15 @@ unsafe fn release_tx_hold(s: &mut TlsState, idx: usize) {
 
 /// Advance the session's acknowledged horizon and release what it covers.
 unsafe fn apply_delta_ack(s: &mut TlsState, idx: usize, delta_no: u32) {
+    let now = dev_millis(&*s.syscalls).max(1);
     {
         let c = &mut s.sessions[idx].cont;
         if delta_no > c.acked_delta {
             c.acked_delta = delta_no;
+            c.last_ack_ms = now;
+            if c.renew_delta != 0 && c.renew_delta <= delta_no {
+                c.renew_delta = 0;
+            }
             // The standby answered: the budget measures a standby that has
             // stopped answering, not a connection busy for longer than it.
             // Under sustained traffic one hold follows the next with no step
@@ -3568,7 +3778,8 @@ fn continuity_session_gated_clear(sess: &TlsSession) -> bool {
 
 /// Whether the frame at the head of `clear_in` may be read now: not while
 /// its session is gated, except a consumer acknowledgement for a session
-/// that is only quiescing, which the cut is waiting for.
+/// that is only quiescing, which the cut is waiting for, and a close for a
+/// session whose holds are fenced, which ends it with a transport abort.
 unsafe fn clear_in_head_admitted(s: &TlsState) -> bool {
     let Some((msg_type, conn)) = head_frame(s, s.clear_in) else {
         return true;
@@ -3580,6 +3791,7 @@ unsafe fn clear_in_head_admitted(s: &TlsState) -> bool {
     let sess = &s.sessions[si as usize];
     !continuity_session_gated_clear(sess)
         || (msg_type == NET_CMD_DELIVERED && continuity_acks_admitted(sess))
+        || (msg_type == NET_CMD_CLOSE && sess.cont.fenced)
 }
 
 // ── Primary: lifecycle handlers ─────────────────────────────────────
@@ -3613,9 +3825,13 @@ unsafe fn handle_pair_prepare(s: &mut TlsState, p: &[u8]) {
     let transport = p[20];
     let profile = p[21];
     let digest = &p[22..54];
+    let lease_ms = u32::from_le_bytes([p[54], p[55], p[56], p[57]]);
+    // A strict pair holds what its horizons hold until a verdict or the
+    // lease lapses, so it needs a lease to read.
     let ok_shape = transport == sc::CT_TLS
         && (profile == sc::PROFILE_PLANNED || profile == sc::PROFILE_CRASH_CONTINUOUS)
-        && digest_eq(&tls_codec_digest(), digest);
+        && digest_eq(&tls_codec_digest(), digest)
+        && (profile != sc::PROFILE_CRASH_CONTINUOUS || lease_ms != 0);
     let mut body = [0u8; 4];
     body[0] = sc::CT_TLS;
     body[1] = profile;
@@ -3664,6 +3880,7 @@ unsafe fn handle_pair_prepare(s: &mut TlsState, p: &[u8]) {
             return;
         }
         s.sessions[idx].cont.profile = profile;
+        s.sessions[idx].cont.lease_ms = lease_ms;
         cont_reply(s, flow, epoch, sc::CR_PAIR_PREPARED, sc::STATUS_OK, &body);
         return;
     }
@@ -3800,6 +4017,7 @@ unsafe fn handle_cut_export(s: &mut TlsState, p: &[u8]) {
     if !session_movable(&s.sessions[idx])
         || s.sessions[idx].cont.horizon_outstanding()
         || s.sessions[idx].cont.abandon_pending
+        || s.sessions[idx].cont.fenced
         || tx_stalled(s, idx)
         || undelivered
     {
@@ -3965,10 +4183,15 @@ unsafe fn handle_continuity_reply(s: &mut TlsState, p: &[u8]) {
     {
         return;
     }
-    // The chain starts at delta 1 with a zero previous digest.
+    // The chain starts at delta 1 with a zero previous digest. The commit
+    // is the standby's first acknowledgement, and the lease runs from it.
+    let now = dev_millis(&*s.syscalls).max(1);
     c.last_digest = [0; 32];
     c.cut_pending = false;
     c.mirror = true;
+    c.last_ack_ms = now;
+    c.last_delta_ms = now;
+    c.renew_delta = 0;
     c.consumed_told = c.consumed;
     c.cursor_told = c.consumer_cursor;
     c.cursor_at_told = c.cursor_at;
@@ -4090,7 +4313,8 @@ unsafe fn handle_abort(s: &mut TlsState, p: &[u8]) {
             cont_reply(s, flow, epoch, sc::CR_ABORTED, sc::STATUS_OK, &[reason]);
             return;
         }
-        // The coordinator ended the pair itself, so it is told: what the
+        // The coordinator's verdict: it ended the pair itself, or took this
+        // primary's abort, so it will not activate the shadow. What the
         // horizons held is owed to the peer from here.
         mirror_lost(s, idx);
         s.sessions[idx].cont.abandon_pending = false;
@@ -4340,7 +4564,15 @@ unsafe fn handle_checkpoint_commit(s: &mut TlsState, p: &[u8]) {
 /// the state held, `STATUS_NO_CAPACITY` for a delivery it cannot hold for a
 /// takeover to hand on. Nothing is applied unless it all is.
 unsafe fn shadow_apply_delta(s: &mut TlsState, sh: usize, kind: u8, data: &[u8]) -> u8 {
-    let (flow, epoch) = (s.shadows[sh].flow_id, s.shadows[sh].epoch);
+    let (flow, epoch, gen, no) = {
+        let sd = &s.shadows[sh];
+        (
+            sd.flow_id,
+            sd.epoch,
+            sd.ckpt_gen,
+            sd.delta_no.wrapping_add(1),
+        )
+    };
     let ck: *mut TlsCheckpoint = &mut s.shadows[sh].ck;
     let ck = &mut *ck;
     let strict = s.shadows[sh].profile == sc::PROFILE_CRASH_CONTINUOUS;
@@ -4402,23 +4634,25 @@ unsafe fn shadow_apply_delta(s: &mut TlsState, sh: usize, kind: u8, data: &[u8])
             // crash between the two leaves it with the standby alone, which
             // hands it to its own worker at activation.
             let mut delivers = true;
-            let mut carry: &[u8] = &[];
             if strict {
-                let (Some(ctype), Some(pl)) = (d.u8(), d.u16()) else {
+                let (Some(ctype), Some(sl)) = (d.u8(), d.u16()) else {
                     return sc::STATUS_CORRUPT;
                 };
-                let pl = usize::from(pl);
+                let sl = usize::from(sl);
+                let pl = sl.saturating_sub(VAULT_SEAL_OVERHEAD);
                 let shape_ok = match ctype {
-                    RECORD_IN_NOT_CARRIED => pl == 0,
-                    CT_ALERT => pl == 2,
-                    CT_HANDSHAKE | CT_APPLICATION_DATA => pl <= DELIV_CARRY_MAX,
+                    RECORD_IN_NOT_CARRIED => sl == 0,
+                    CT_ALERT => sl == 2 + VAULT_SEAL_OVERHEAD,
+                    CT_HANDSHAKE | CT_APPLICATION_DATA => {
+                        sl >= VAULT_SEAL_OVERHEAD && pl <= DELIV_CARRY_MAX
+                    }
                     _ => false,
                 };
-                if !shape_ok || d.remaining() != pl {
+                if !shape_ok || d.remaining() != sl {
                     return sc::STATUS_CORRUPT;
                 }
-                let plain = match d.take(pl) {
-                    Some(p) => core::slice::from_raw_parts(p, pl),
+                let sealed = match d.take(sl) {
+                    Some(p) => core::slice::from_raw_parts(p, sl),
                     None => return sc::STATUS_CORRUPT,
                 };
                 // What the primary hands up: application data before the
@@ -4432,32 +4666,47 @@ unsafe fn shadow_apply_delta(s: &mut TlsState, sh: usize, kind: u8, data: &[u8])
                         RECORD_IN_NOT_CARRIED => true,
                         _ => false,
                     };
-                if delivers {
+                if delivers
+                    && (ctype == RECORD_IN_NOT_CARRIED
+                        || ck.deliv_count >= CONT_REDELIVER_COUNT
+                        || ck.deliv_len as usize + 2 + pl > CONT_REDELIVER_MAX)
+                {
                     // A delivery the record cannot hold (too long to carry,
                     // or past the deliveries a record holds) would be lost
                     // at a takeover: the pair cannot promise it.
-                    if ctype == RECORD_IN_NOT_CARRIED
-                        || ck.deliv_count >= CONT_REDELIVER_COUNT
-                        || ck.deliv_len as usize + 2 + pl > CONT_REDELIVER_MAX
-                    {
-                        return sc::STATUS_NO_CAPACITY;
-                    }
-                    carry = plain;
+                    return sc::STATUS_NO_CAPACITY;
                 }
-                if ctype == CT_ALERT && plain[1] == ALERT_CLOSE_NOTIFY {
-                    ck.close_notify |= 2;
+                // The plaintext is opened only where the shadow needs it: a
+                // delivery it keeps for its worker, and an alert for whether
+                // it is the peer's close_notify. It is opened in the
+                // assembly scratch, under this delta's binding.
+                if delivers || ctype == CT_ALERT {
+                    let handle = cont_flow_key(s, &flow, epoch);
+                    if handle < 0 {
+                        return sc::STATUS_CORRUPT;
+                    }
+                    let aad = record_in_aad(&flow, epoch, gen, no, seq);
+                    let sys: &SyscallTable = &*s.syscalls;
+                    let got = cont_vault_open_into(sys, handle, &aad, sealed, &mut s.cont_scratch);
+                    if got != pl {
+                        return sc::STATUS_CORRUPT;
+                    }
+                    if delivers {
+                        let at = ck.deliv_len as usize;
+                        ck.deliv[at..at + 2].copy_from_slice(&(pl as u16).to_le_bytes());
+                        ck.deliv[at + 2..at + 2 + pl].copy_from_slice(&s.cont_scratch[..pl]);
+                        ck.deliv_len = (at + 2 + pl) as u32;
+                        ck.deliv_count += 1;
+                    } else if s.cont_scratch[1] == ALERT_CLOSE_NOTIFY {
+                        ck.close_notify |= 2;
+                    }
+                    cont_wipe(&mut s.cont_scratch[..pl]);
                 }
             } else if d.remaining() != 0 {
                 return sc::STATUS_CORRUPT;
             }
             ck.read_seq = seq;
-            if strict && delivers {
-                let at = ck.deliv_len as usize;
-                ck.deliv[at..at + 2].copy_from_slice(&(carry.len() as u16).to_le_bytes());
-                ck.deliv[at + 2..at + 2 + carry.len()].copy_from_slice(carry);
-                ck.deliv_len = (at + 2 + carry.len()) as u32;
-                ck.deliv_count += 1;
-            } else if delivers {
+            if !strict && delivers {
                 ck.delivered_in = ck.delivered_in.wrapping_add(1);
             }
             ck.recv_expected = expected;
@@ -4534,22 +4783,30 @@ unsafe fn shadow_apply_delta(s: &mut TlsState, sh: usize, kind: u8, data: &[u8])
             );
             sc::STATUS_OK
         }
+        // `[offset:4][len:4][bytes]`: bytes appended to the partial record
+        // held, which must stand exactly at `offset`.
         sc::DELTA_TLS_RECV_BYTES if strict => {
-            let Some(n) = d.u32() else {
+            let (Some(off), Some(n)) = (d.u32(), d.u32()) else {
                 return sc::STATUS_CORRUPT;
             };
-            let n = n as usize;
-            if n > RECV_BUF_SIZE || d.remaining() != n {
+            let (off, n) = (off as usize, n as usize);
+            if off != ck.recv_len as usize
+                || n == 0
+                || off + n > RECV_BUF_SIZE
+                || d.remaining() != n
+            {
                 return sc::STATUS_CORRUPT;
             }
             let Some(src) = d.take(n) else {
                 return sc::STATUS_CORRUPT;
             };
-            cont_wipe(&mut ck.recv[..ck.recv_len as usize]);
-            core::ptr::copy_nonoverlapping(src, ck.recv.as_mut_ptr(), n);
-            ck.recv_len = n as u32;
+            core::ptr::copy_nonoverlapping(src, ck.recv.as_mut_ptr().add(off), n);
+            ck.recv_len = (off + n) as u32;
             sc::STATUS_OK
         }
+        // The primary's lease heartbeat: nothing to apply, something to
+        // acknowledge.
+        sc::DELTA_LEASE_RENEW if data.is_empty() => sc::STATUS_OK,
         sc::DELTA_TLS_KEY_UPDATE => {
             let (dir, ep, n) = match (d.u8(), d.u32(), d.u16()) {
                 (Some(a), Some(b), Some(c)) => (a, b, c as usize),
@@ -4582,7 +4839,7 @@ unsafe fn shadow_apply_delta(s: &mut TlsState, sh: usize, kind: u8, data: &[u8])
                 false
             };
             let mut set = SecretSet::empty();
-            let aad = ku_aad(&flow, epoch, dir, ep);
+            let aad = ku_aad(&flow, epoch, dir, ep, gen, no);
             if !open_secret_set(s, &flow, epoch, &aad, sealed, &mut set) {
                 return sc::STATUS_CORRUPT;
             }
@@ -4993,8 +5250,10 @@ unsafe fn handle_activate(s: &mut TlsState, p: &[u8]) {
     let flow = &p[..16];
     let new_epoch = u32::from_le_bytes([p[16], p[17], p[18], p[19]]);
     let fence_gen = u32::from_le_bytes([p[20], p[21], p[22], p[23]]);
+    // The counter floor (p[24..32]) is a transport's whose counter is on the
+    // wire; a TLS record resumes at the sequence its shadow holds.
     let named_conn = if p.len() == sc::ACTIVATE_PAYLOAD_LEN + 2 {
-        Some(u16::from_le_bytes([p[24], p[25]]))
+        Some(u16::from_le_bytes([p[32], p[33]]))
     } else {
         None
     };
@@ -5072,16 +5331,18 @@ unsafe fn handle_activate(s: &mut TlsState, p: &[u8]) {
 // P-256 agreement key (never persisted, never wrappable) and has the vault
 // attest it (`ATTEST_KEY`) over the transfer's challenge, signed by this
 // host's custody identity (`tls-custody`, P-256, persisted). A primary's WRAP
-// checks the evidence — it answers the challenge, names an ephemeral
-// agreement key whose thumbprint is the public key carried, and its
-// signature verifies under its signer in the vault — and wraps the flow's
+// carries, beside the evidence, the custody identity the coordinator's
+// authority vouched for as the standby host's; it checks the evidence — it
+// answers the challenge, names an ephemeral agreement key whose thumbprint
+// is the public key carried, names that vouched identity as its signer, and
+// its signature verifies under it in the vault — and wraps the flow's
 // sealing key to that recipient, bound to the composition the record
 // attests (`KEY_WRAP`). The standby's UNWRAP opens it with the recipient
 // (`KEY_UNWRAP`: only that key, and only while this composition is the one
 // attested) into a key this instance holds for the flow until its shadow
-// has imported with it. Whether the signer is the host the transfer was
-// decided for is not this module's question: the coordinator's authority
-// answers it before a WRAP is sent.
+// has imported with it. Which host the transfer was decided for is the
+// authority's question; which key that host signs with is its answer, and
+// this module holds the evidence to it.
 
 /// `CONTINUITY{CUSTODY}`: `[op][reason][bytes]`.
 unsafe fn custody_reply(
@@ -5315,10 +5576,17 @@ unsafe fn custody_wrap(
 ) -> CustodyResult {
     use sc::custody as cu;
     let refuse = |why| Err((sc::STATUS_CORRUPT, why));
-    if body.len() < 32 + cu::SIG + 1 || body.len() > 32 + cu::EVIDENCE_MAX {
+    if body.len() < 32 + cu::PUB_LEN + cu::SIG + 1
+        || body.len() > 32 + cu::PUB_LEN + cu::EVIDENCE_MAX
+    {
         return refuse(cu::why::EVIDENCE);
     }
-    let (challenge, ev) = body.split_at(32);
+    let challenge = &body[..32];
+    // The custody identity the coordinator's authority vouched for: the
+    // evidence must be signed by it, and name it. The key the evidence
+    // carries decides nothing by itself.
+    let vouched = &body[32..32 + cu::PUB_LEN];
+    let ev = &body[32 + cu::PUB_LEN..];
     let sig_len = u16::from_le_bytes([ev[cu::SIG_LEN], ev[cu::SIG_LEN + 1]]) as usize;
     if sig_len != cu::SIG_MAX || cu::SIG + sig_len != ev.len() {
         return refuse(cu::why::EVIDENCE);
@@ -5327,6 +5595,9 @@ unsafe fn custody_wrap(
     let recipient = &ev[cu::RECIPIENT..cu::RECIPIENT + cu::PUB_LEN];
     let signer = &ev[cu::SIGNER..cu::SIGNER + cu::PUB_LEN];
     let sig = &ev[cu::SIG..];
+    if signer != vouched {
+        return refuse(cu::why::SIGNATURE);
+    }
     use kv::attest_key as ak;
     if record[..4] != ak::MAGIC {
         return refuse(cu::why::EVIDENCE);
@@ -5421,7 +5692,8 @@ unsafe fn custody_unwrap(
     if body.len() != 16 + cu::WRAPPED_LEN {
         return Err((sc::STATUS_CORRUPT, cu::why::EVIDENCE));
     }
-    let (name, blob) = body.split_at(16);
+    let name = &body[..16];
+    let blob = &body[16..];
     let Some(ri) = cont_key_find(s, &[KEY_RECIPIENT], name, epoch) else {
         return Err((sc::STATUS_UNKNOWN_SESSION, cu::why::NO_RECIPIENT));
     };
@@ -5618,6 +5890,34 @@ unsafe fn local_close_step(s: &mut TlsState, idx: usize) -> bool {
     true
 }
 
+/// An idle strict mirror keeps its lease alive: every half lease with no
+/// delta sent, a `DELTA_LEASE_RENEW` goes, and is acknowledged like any
+/// other — so a standby that has gone is noticed within the horizon budget
+/// of the heartbeat, not only at the next record, and a standby that still
+/// answers has heard from its primary and may renew its mark.
+unsafe fn lease_renew_step(s: &mut TlsState, idx: usize, now: u64) -> bool {
+    {
+        let c = &s.sessions[idx].cont;
+        if !c.strict()
+            || c.lease_ms == 0
+            || c.cut_pending
+            || c.abandon_pending
+            || c.renew_delta != 0
+            || c.acked_delta.wrapping_add(1) != c.next_delta
+            || now.wrapping_sub(c.last_delta_ms) < u64::from(c.lease_ms) / 2
+        {
+            return false;
+        }
+    }
+    let no = delta_begin(s, idx, sc::DELTA_LEASE_RENEW);
+    if delta_finish(s, idx, 0) {
+        s.sessions[idx].cont.renew_delta = no;
+        true
+    } else {
+        false
+    }
+}
+
 // ── Step entry ──────────────────────────────────────────────────────
 
 /// Drain cont_in and service outstanding holds. Runs before the data
@@ -5635,6 +5935,19 @@ unsafe fn continuity_step(s: &mut TlsState) -> bool {
     // Held records whose horizon is confirmed but whose write bounced.
     let mut i = 0;
     while i < s.sessions.len() {
+        if s.sessions[i].cont.fenced {
+            // Fenced holds: the lease, on this clock, since the standby's
+            // last acknowledgement. Past it the directory refuses to
+            // activate the shadow, and the holds are owed to the peer.
+            let c = &s.sessions[i].cont;
+            let lapse = u64::from(c.lease_ms).saturating_add(CONT_LEASE_SKEW_MS);
+            if now.wrapping_sub(c.last_ack_ms) >= lapse {
+                let msg: &[u8] = b"[tls] continuity lease lapsed; held records released";
+                dev_log(&*s.syscalls, 2, msg.as_ptr(), msg.len());
+                release_after_abort(s, i);
+                did_work = true;
+            }
+        }
         if session_movable(&s.sessions[i]) {
             if s.sessions[i].state == SessionState::Ready
                 && s.sessions[i].cont.ku_answer_owed
@@ -5662,6 +5975,9 @@ unsafe fn continuity_step(s: &mut TlsState) -> bool {
             if s.sessions[i].cont.mirror {
                 continuity_rx_owed(s, i);
                 mirror_consumed(s, i);
+                if lease_renew_step(s, i, now) {
+                    did_work = true;
+                }
             }
             if local_close_step(s, i) {
                 did_work = true;
@@ -5672,13 +5988,16 @@ unsafe fn continuity_step(s: &mut TlsState) -> bool {
         }
         {
             let c = &mut s.sessions[i].cont;
-            // Three promises are counted on the same budget: a horizon the
-            // standby has not answered, a cut whose commit has not come
-            // back, and a strict mirror's abort the coordinator has not
-            // taken.
-            let waiting = (c.mirror && c.strict() && c.horizon_outstanding())
-                || c.cut_pending
-                || c.abandon_blocks();
+            // Four promises are counted on the same budget: a horizon the
+            // standby has not answered, its lease heartbeat it has not
+            // answered, a strict cut whose commit has not come back, and a
+            // strict mirror's abort the coordinator has not taken. A planned
+            // cut is not budgeted: its transport half holds the window shut
+            // for as long as the move takes, and the session stays cut until
+            // the coordinator's ABORT, RETIRE or ACTIVATE says how it ended.
+            let strict_wait =
+                (c.mirror && (c.horizon_outstanding() || c.renew_delta != 0)) || c.cut_pending;
+            let waiting = (c.strict() && strict_wait) || c.abort_owed();
             if !waiting {
                 c.horizon_since_ms = 0;
             } else if c.horizon_since_ms == 0 {
@@ -5687,7 +6006,7 @@ unsafe fn continuity_step(s: &mut TlsState) -> bool {
         }
         let since = s.sessions[i].cont.horizon_since_ms;
         if since != 0 && now.wrapping_sub(since) > CONT_HORIZON_MS {
-            if s.sessions[i].cont.abandon_blocks() {
+            if s.sessions[i].cont.abort_owed() {
                 // The abort cannot reach the coordinator, and the session
                 // cannot wait on it for ever. Nor may it go on: whatever it
                 // wrote now could be sealed again by a shadow the coordinator

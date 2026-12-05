@@ -1,19 +1,29 @@
 # nbd_serve — a `storage.block` source published over NBD
 
 `nbd_serve` consumes the `storage.block` v1 source wired to its `blocks`
-input and serves it to an NBD client over a `net_proto` stream
-transport: the host net provider on a process host, `ip` on bare metal.
-`nbd-client` attaches the export as `/dev/nbdN`, so a kernel filesystem, `fsck` or SQLite
+input and serves it to an NBD client over a `net_proto` stream. `nbd-client`
+attaches the export as `/dev/nbdN`, so a kernel filesystem, `fsck` or SQLite
 runs on the source unchanged. Stacked over `crypt_block` it publishes the
 decrypted device; over a Loam volume provider, the remote volume.
 
-A graph wires `nbd.net_in` / `nbd.net_out` to its node network (the
-platform's `net` stack brings it) and `nbd.blocks` to the source; a worked
-graph for each process host is in its docs under
+## Trust
+
+NBD authenticates nothing: whoever reaches the stream reads and writes the
+device, and an export name is at most a secret the client must know. The
+module therefore speaks its stream to a `tls` server instance that requires
+a client certificate (`mode: 1`, `verify_peer: 1`, the CA under `trust`),
+and the node network to that instance: `net -> tls.cipher_in`,
+`tls.cipher_out -> net`, `tls.clear_out -> nbd.net_in`, `nbd.net_out ->
+tls.clear_in`. The composer refuses a graph that wires the network to the
+export directly, or through a `tls` that does not verify its client. The
+TLS session is the transport from the first byte (the NBD `STARTTLS` option
+is answered `ERR_UNSUP`), so a client whose NBD tool speaks only plain TCP
+reaches the export through a TLS tunnel on its own host; a worked graph and
+the client side are in each process host's docs under
 [docs/hosts/](../../../docs/hosts/). Then, as root on the client host:
 
 ```sh
-nbd-client -N '' -b 512 <host> 10809 /dev/nbd0
+nbd-client -N '' -b 512 127.0.0.1 10809 /dev/nbd0   # through the local tunnel
 ```
 
 `-b` must be the source's logical block size (the handshake reports it to a
@@ -23,11 +33,12 @@ client that asks with `NBD_INFO_BLOCK_SIZE`).
 
 | Tag | Name | Default | Meaning |
 | --- | --- | --- | --- |
-| 1 | `port` | 10809 | TCP port. The address is the transport's: the host net provider listens on every interface, `ip` on its own |
-| 2 | `export` | empty | Export name a client must ask for; empty accepts any name |
+| 1 | `port` | 10809 | TCP port, bound through the `tls` instance below the module |
+| 2 | `export` | empty | Export name a client must ask for (`LIST` then names nothing); empty accepts any name and lists the one export |
 | 3 | `read_only` | 0 | 1 publishes the export read-only whatever the source supports |
 | 4 | `queue_depth` | 8 | Chunks in flight to a pipelining source, at most `MAX_SLOTS` (8) and the source's own depth |
 | 5 | `max_request` | 32 MiB | Largest read or write accepted, rounded down to the block size |
+| 6 | `idle_timeout_s` | 0 | A client in transmission that sends nothing this long is closed in order; 0 never (an idle mounted device sends nothing). The handshake has its own deadline, `HANDSHAKE_DEADLINE_MS` (10 s) |
 
 ## Ports
 
@@ -41,7 +52,7 @@ client that asks with `NBD_INFO_BLOCK_SIZE`).
 
 Fixed newstyle, `NO_ZEROES` offered. Options: `EXPORT_NAME`, `GO`, `INFO`,
 `LIST`, `ABORT`; anything else is answered `ERR_UNSUP` and haggling
-continues. `GO`/`INFO` answer `NBD_INFO_EXPORT` and, when asked,
+continues. `LIST` names the export only when no name is required. `GO`/`INFO` answer `NBD_INFO_EXPORT` and, when asked,
 `NBD_INFO_BLOCK_SIZE` (minimum = the source's logical block size, preferred
 4 KiB or the block size, maximum = `max_request`). Replies are simple replies;
 structured replies are not offered.
@@ -89,10 +100,13 @@ does not listen until `CAPS` answers. Transmission flags follow the source:
 ## Connections
 
 One client at a time: a second connection is closed as it arrives, so the
-export has one writer. When the client goes, or the stream becomes unusable,
-nothing more is sent; the module reaps every request still with the source —
-which holds the module's buffers until then — and only then closes the
-connection and accepts the next client.
+export has one writer. A client that has not finished the handshake
+`HANDSHAKE_DEADLINE_MS` after connecting is dropped, so a silent connection
+cannot hold the seat; one in transmission is closed after `idle_timeout_s`
+of silence when the graph sets it. When the client goes, or the stream
+becomes unusable, nothing more is sent; the module reaps every request
+still with the source — which holds the module's buffers until then — and
+only then closes the connection and accepts the next client.
 
 ## NBD and ublk
 
@@ -104,6 +118,6 @@ host's frontends are in its docs under [docs/hosts/](../../../docs/hosts/).
 
 Registered in [limit_register.md](../../../docs/architecture/limit_register.md): `MAX_SLOTS` (8),
 `SLOT_SIZE` (16 KiB), `MAX_REQUESTS` (16), `MAX_REQUEST_BYTES` (32 MiB),
-`EXPORT_NAME_CAP`, `OPT_BUF_SIZE`, `OUT_DATA_MAX`, and the per-step frame
-and reap budgets. The pool and frame buffers are module state (about 140 KiB),
+`EXPORT_NAME_CAP`, `OPT_BUF_SIZE`, `OUT_DATA_MAX`, `HANDSHAKE_DEADLINE_MS`,
+and the per-step frame and reap budgets. The pool and frame buffers are module state (about 140 KiB),
 admitted at compose time.

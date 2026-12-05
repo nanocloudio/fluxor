@@ -4,7 +4,7 @@
 //! **Ingress end.** A director that finds a flow's anchor on another host
 //! disposes its packet `TUNNEL` with `[anchor_id:u16 LE][flow_epoch:u32 LE]`;
 //! `ip` hands the frame to its forward port, and this module (directly, or
-//! behind `fwd_split`) seals the IP packet whole (`cores/rescue_tunnel.rs`:
+//! behind `fwd_split`) seals the IP packet whole (`tunnel.rs`:
 //! the service, the route generation, the flow epoch, the anchor and the
 //! original ingress host — this one — under the cell's key and this host's
 //! next sequence) and sends it over `ip`'s datagram surface to UDP `RT_PORT`
@@ -16,12 +16,15 @@
 //! refused (`malformed`).
 //!
 //! The sequence starts at this host's wall-clock time in milliseconds
-//! shifted left by 20 bits and counts up from there, so an ingress host
-//! that starts again carries on above the sequence its previous run reached
-//! (unless that run averaged over 2^20 packets a millisecond) and the
-//! anchor's window for it takes its packets. A platform with no real-time
-//! clock starts at 1, and says so: after a restart there, the anchor refuses
-//! this host's packets as replays until its own window is reset.
+//! shifted left by 20 bits, the low 20 bits drawn from the kernel's random
+//! pool, and counts up from there, so an ingress host that starts again
+//! carries on above the sequence its previous run reached (unless that run
+//! averaged over 2^20 packets a millisecond) and the anchor's window for it
+//! takes its packets. A host whose clock was stepped back, or a platform
+//! with no real-time clock (which starts below 2^20, and says so), is below
+//! the anchor's window after a restart: the anchor refuses its packets as
+//! replays until that window has been idle `RT_WINDOW_IDLE_S`, then takes
+//! them again.
 //!
 //! The sealed datagram is the IP packet plus `RT_OVERHEAD` bytes, inside
 //! UDP and IP on the fabric, and `ip` sends no datagram larger than one
@@ -35,13 +38,16 @@
 //! 64-packet window, it is for this host's service (`service_id`) and its
 //! anchor is one this host serves (`serve`), and the inner packet's own
 //! length is the length the header gives it; then the inner packet is
-//! handed to this host's `ip` as an Ethernet frame on
-//! `frames_out` (wired into `ip.frames_rx` through the NIC's merge), as if it
-//! had arrived here. Everything else is refused and counted by reason.
+//! handed to this host's `ip` as an Ethernet frame on `frames_out`, as if
+//! it had arrived here: wired where the NIC's frames enter — ahead of
+//! `pkt_filter` and `conn_guard` when the graph has them, so a tunnelled
+//! packet is judged as an arriving one is (the composer refuses a tunnel
+//! wired past a filter). Everything else is refused and counted by reason.
 //!
 //! Ports: in[0] `fwd_in` (forward records), in[1] `dg_in` (from `ip`'s
 //! `net_out`: the datagram surface); out[0] `dg_out` (to `ip.net_in`),
-//! out[1] `frames_out` (to `ip.frames_rx`, `[len:u16 LE][frame]`).
+//! out[1] `frames_out` (`[len:u16 LE][frame]`, to the filter's input or
+//! `ip.frames_rx`).
 //!
 //! Params: `key` (64 hex: the cell's rescue key) or `key_label` (the cell's
 //! HMAC-SHA256 key provisioned in this host's vault under that label: the
@@ -68,6 +74,8 @@ const HDR: usize = 3;
 pub const FRAME_MAX: usize = 1600;
 const ANCHORS: usize = 16;
 const PER_STEP: usize = 32;
+/// Steps after an unanswered bind before it is sent again.
+const BIND_RETRY_STEPS: u32 = 256;
 const LOG_PERIOD: u32 = 4096;
 
 const MSG_PKT_FORWARD: u8 = 0x65;
@@ -138,6 +146,8 @@ pub struct RtState {
     ep_id: u8,
     bound: bool,
     bind_sent: bool,
+    /// The step the bind went out on.
+    bind_step: u32,
     seq: u64,
     windows: RtWindows,
     step_count: u32,
@@ -477,6 +487,10 @@ unsafe fn write_frame(
 
 /// Bind the tunnel's port on `ip`'s datagram surface, once.
 unsafe fn bind(s: &mut RtState) {
+    if s.bind_sent && !s.bound && s.step_count.wrapping_sub(s.bind_step) >= BIND_RETRY_STEPS {
+        // Unanswered: `ip` was not up to take it, or the answer was lost.
+        s.bind_sent = false;
+    }
     if s.bind_sent || s.dg_out < 0 {
         return;
     }
@@ -491,6 +505,7 @@ unsafe fn bind(s: &mut RtState) {
         &mut f,
     ) {
         s.bind_sent = true;
+        s.bind_step = s.step_count;
     }
 }
 
@@ -614,6 +629,7 @@ unsafe fn ingress(s: &mut RtState) {
 /// answer.
 unsafe fn anchor(s: &mut RtState) {
     let sys = &*s.syscalls;
+    let now_s = (dev_millis(sys) / 1_000) as u32;
     for _ in 0..PER_STEP {
         if s.dg_in < 0 || (sys.channel_peek)(s.dg_in, s.rx.as_mut_ptr(), HDR) < HDR as i32 {
             return;
@@ -658,9 +674,9 @@ unsafe fn anchor(s: &mut RtState) {
                     let data = &s.rx[data_off..total];
                     let opened = if s.cell_key >= 0 {
                         let h = s.cell_key;
-                        rt_open_mac(&mut |d| vault_hmac(sys, h, d), data, &mut s.windows)
+                        rt_open_mac(&mut |d| vault_hmac(sys, h, d), data, &mut s.windows, now_s)
                     } else {
-                        rt_open(&s.key, data, &mut s.windows)
+                        rt_open(&s.key, data, &mut s.windows, now_s)
                     };
                     match opened {
                         Ok(o) => {
@@ -827,10 +843,17 @@ pub unsafe extern "C" fn module_new(
         return abi::answer::INVALID;
     }
     // Above anything an earlier run of this host can have sent (see the
-    // module docs): wall-clock milliseconds, 2^20 sequence numbers each.
-    s.seq = dev_unix_millis(sys) << 20;
-    if s.seq == 0 && s.anchors != 0 {
-        let m = b"[rescue_tunnel] no real-time clock: after a restart the anchor refuses this host's packets until its window is reset";
+    // module docs): wall-clock milliseconds, 2^20 sequence numbers each,
+    // the low bits from the pool so the start is not the clock alone.
+    let mut low = [0u8; 4];
+    let low = if dev_csprng_fill(sys, low.as_mut_ptr(), 4) == 0 {
+        u32::from_le_bytes(low) & 0x000F_FFFF
+    } else {
+        0
+    };
+    s.seq = (dev_unix_millis(sys) << 20) | u64::from(low);
+    if s.seq >> 20 == 0 && s.anchors != 0 {
+        let m = b"[rescue_tunnel] no real-time clock: after a restart the anchor refuses this host's packets until its window has been idle RT_WINDOW_IDLE_S";
         dev_log(sys, 2, m.as_ptr(), m.len());
     }
     0

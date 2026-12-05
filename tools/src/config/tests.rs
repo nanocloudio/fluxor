@@ -9482,24 +9482,30 @@ mod record_limit_tests {
     }
 
     #[test]
-    fn no_send_buffer_needs_every_consumer_to_retain() {
-        check(Some(0), &[(1483, true)]).unwrap();
+    fn no_send_buffer_needs_every_consumer_to_send_datagrams_only() {
         check(Some(1460), &[(1483, false)]).unwrap();
         check(None, &[(1483, false)]).unwrap();
+        // A retaining stream consumer still stages behind a closed window.
+        let e = check(Some(0), &[(1483, true)]).unwrap_err().to_string();
+        assert!(
+            e.contains("tcp_send_buf: 0") && e.contains("datagram_only"),
+            "{e}"
+        );
         let e = check(Some(0), &[(1483, true), (1483, false)])
             .unwrap_err()
             .to_string();
-        assert!(
-            e.contains("tcp_send_buf: 0") && e.contains("retains_send"),
-            "{e}"
-        );
+        assert!(e.contains("tcp_send_buf: 0"), "{e}");
     }
 
     #[test]
     fn a_datagram_only_or_retaining_graph_derives_no_send_pool() {
         let ip = || serde_json::json!({"name": "ip"});
         assert_eq!(derived_pool(ip(), vec![datagram_consumer()]), Some(0));
-        assert_eq!(derived_pool(ip(), vec![consumer(1483, true)]), Some(0));
+        assert_eq!(
+            derived_pool(ip(), vec![consumer(1483, true)]),
+            Some(1460),
+            "a retaining stream consumer takes one block, to stage behind a closed window"
+        );
         assert_eq!(derived_pool(ip(), vec![]), Some(0), "nothing consumes it");
         assert_eq!(
             derived_pool(ip(), vec![datagram_consumer(), consumer(1483, false)]),

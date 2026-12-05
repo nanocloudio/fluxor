@@ -560,8 +560,8 @@ unsafe fn custody_attest_step(s: &mut QuicState) {
     }
 }
 
-/// WRAP `[challenge:32][evidence]`: the flow's sealing key, wrapped to the
-/// attested recipient.
+/// WRAP `[challenge:32][signer:65][evidence]`: the flow's sealing key,
+/// wrapped to the attested recipient.
 unsafe fn custody_wrap(
     s: &mut QuicState,
     flow: &[u8; CONT_FLOW_ID_BYTES],
@@ -570,10 +570,17 @@ unsafe fn custody_wrap(
 ) -> CustodyResult {
     use sc::custody as cu;
     let refuse = |why| Err((sc::STATUS_CORRUPT, why));
-    if body.len() < 32 + cu::SIG + 1 || body.len() > 32 + cu::EVIDENCE_MAX {
+    if body.len() < 32 + cu::PUB_LEN + cu::SIG + 1
+        || body.len() > 32 + cu::PUB_LEN + cu::EVIDENCE_MAX
+    {
         return refuse(cu::why::EVIDENCE);
     }
-    let (challenge, ev) = body.split_at(32);
+    let challenge = &body[..32];
+    // The custody identity the coordinator's authority vouched for: the
+    // evidence must be signed by it, and name it. The key the evidence
+    // carries decides nothing by itself.
+    let vouched = &body[32..32 + cu::PUB_LEN];
+    let ev = &body[32 + cu::PUB_LEN..];
     let sig_len = u16::from_le_bytes([ev[cu::SIG_LEN], ev[cu::SIG_LEN + 1]]) as usize;
     if sig_len != cu::SIG_MAX || cu::SIG + sig_len != ev.len() {
         return refuse(cu::why::EVIDENCE);
@@ -582,6 +589,9 @@ unsafe fn custody_wrap(
     let recipient = &ev[cu::RECIPIENT..cu::RECIPIENT + cu::PUB_LEN];
     let signer = &ev[cu::SIGNER..cu::SIGNER + cu::PUB_LEN];
     let sig = &ev[cu::SIG..];
+    if signer != vouched {
+        return refuse(cu::why::SIGNATURE);
+    }
     use kv::attest_key as ak;
     if record[..4] != ak::MAGIC {
         return refuse(cu::why::EVIDENCE);
@@ -672,7 +682,8 @@ unsafe fn custody_unwrap(
     if body.len() != 16 + cu::WRAPPED_LEN {
         return Err((sc::STATUS_CORRUPT, cu::why::EVIDENCE));
     }
-    let (name, blob) = body.split_at(16);
+    let name = &body[..16];
+    let blob = &body[16..];
     let Some(ri) = cont_key_find(s, &[KEY_RECIPIENT], name, epoch) else {
         return Err((sc::STATUS_UNKNOWN_SESSION, cu::why::NO_RECIPIENT));
     };

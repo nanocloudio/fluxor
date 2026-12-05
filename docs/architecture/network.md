@@ -242,23 +242,36 @@ own copy (§Send retention).
 
 ### Send retention
 
-`ip` owns TCP retransmission for every connection. A connection takes a
-send buffer from one byte pool of fixed blocks (`tcp_send_buf` bytes each:
-1460 on RP2040, 2920 on RP2350, 64 KiB on aarch64; on aarch64 the blocks
-come from the elastic region on demand, on the RPs from the module heap)
-when a burst starts and returns it once everything in it is acknowledged.
-Bytes enter the block when they are first sent; in flight is the least of
-the block, the congestion window and the peer's window; duplicate ACKs
-(three, or one fewer than outstanding with two or three segments out —
-early retransmit, RFC 5827), the RTO and each partial acknowledgement in
-recovery (RFC 6582) resend from it at the bytes' own sequence numbers. A
-send with no block to take, or a full one, waits in its lane's command
-stash, which stops the lane reading commands until it drains — the same
-back-pressure a full NIC ring applies. The RTO is RFC 6298's, in
+`ip` owns TCP retransmission for every connection. A connection's send
+block comes from one byte pool of fixed blocks (`tcp_send_buf` bytes each:
+2920 on the RPs, 64 KiB on aarch64; on aarch64 the blocks come from the
+elastic region on demand, on the RPs from the module heap). The block holds
+two things in sequence order: for a connection whose consumer keeps no
+copy, the bytes sent and not yet acknowledged (`[SND.UNA, SND.NXT)`); and
+for every connection, behind them, the bytes its consumer handed down that
+the window has not yet let out (staged, from `SND.NXT`). A connection takes
+its block when a send cannot go whole — a short or closed window, a full
+link — or, where it retains, when a burst starts, and returns it once
+everything in it is sent and acknowledged. In flight is the least of the
+block, the congestion window and the peer's window; duplicate ACKs (three,
+or one fewer than outstanding with two or three segments out — early
+retransmit, RFC 5827), the RTO and each partial acknowledgement in recovery
+(RFC 6582) resend from the kept copy at the bytes' own sequence numbers. A
+`CMD_SEND` is looked at before it is taken from the lane and taken only as
+far as the window and the block's room reach; the rest stays on the lane's
+channel, and the lane reads nothing past it until the connection can take
+more — the same back-pressure a full NIC ring applies, confined to the one
+connection that cannot make progress and bounded by its give-up: every
+other connection on the lane sends from what it staged, as acknowledgements
+open their windows (a push queue tries each once per step; the sweep
+catches the rest). A connection whose peer's window stays closed probes it
+with one byte past the window on the RTO schedule (RFC 9293 §3.8.6.1), and
+`tcp_retries` unanswered probes end it. The RTO is RFC 6298's, in
 milliseconds of the module's clock: SRTT and RTTVAR from Karn-filtered
 samples, RTO = SRTT + max(G, 4·RTTVAR) with G the 50 ms sweep window, one
 second before any sample and never below it, doubled on each expiry up to
-sixty seconds.
+sixty seconds; `tcp_retries` expiries with no new acknowledgement end the
+connection.
 
 A consumer that already keeps what it sends — `tls`, whose retransmission
 window holds the encrypted records — declares `retains_send` on its input
@@ -280,14 +293,15 @@ for them.
 
 The pool is `tcp_send_pool` bytes, as many blocks as it holds, and the
 composer derives it from the graph (`send_pool_param` on the port): none
-where every consumer of `ip.net_out` retains (`retains_send`) or opens no
-stream (`datagram_only` on its input — `dns`, `quic`, `sntp`) and `ip`
-serves no workload lane, else the default pool's blocks of the instance's
-`tcp_send_buf`. On the RPs the heap grows by the pool, so a datagram-only
-graph pays nothing for it. `tcp_send_buf: 0` or `tcp_send_pool: 0` gives
-`ip` no blocks. The composer refuses either when a consumer of `ip.net_out`
-leaves retention to it (`send_buffer_param`, `send_pool_param` on the
-port), and at run time a bind or dial that was not granted `RETX` is
+where no consumer of `ip.net_out` opens a stream (`datagram_only` on its
+input — `dns`, `quic`, `sntp`) and `ip` serves no workload lane; one block
+where every stream consumer retains (`retains_send` — `tls`, which still
+stages behind a closed window) and no lane is served; else the default
+pool's blocks of the instance's `tcp_send_buf`. On the RPs the heap grows
+by the pool, so a datagram-only graph pays nothing for it. `tcp_send_buf:
+0` or `tcp_send_pool: 0` gives `ip` no blocks. The composer refuses either
+when a consumer of `ip.net_out` may open a stream (`send_buffer_param`,
+`send_pool_param` on the port), and at run time a stream bind or dial is
 refused EOPNOTSUPP. A continuity checkpoint of a connection `ip` retains
 for carries its unacknowledged bytes (§Transport continuity).
 
@@ -451,7 +465,7 @@ interface upward is uniform.
 | Driver | Bus / Interface | Targets | Notes |
 |--------|----------------|---------|-------|
 | `cyw43` | PIO gSPI | RP2040, RP2350 (Pico W, Pico 2 W) | Onboard WiFi; paired with the `wifi` control module |
-| `rp1_gem` | RP1 GEM | Pi 5 | Onboard gigabit Ethernet |
+| `rp1_gem` | RP1 GEM | Pi 5 | Onboard Ethernet; link, speed and duplex read from the PHY over MDIO; frames stored without FCS and handed up in place |
 | `enc28j60` | SPI | Any | Discrete Ethernet PHY |
 | `virtio_net` | MMIO | aarch64 (QEMU virt, QEMU UEFI) | Paravirtualised NIC |
 | `ena` | PCIe | aarch64 UEFI (EC2) | Elastic Network Adapter; one polled queue pair |
@@ -463,7 +477,16 @@ None of the frame drivers contain TCP, ARP, or any IP-layer code.
 On WiFi targets the `cyw43` driver handles the chip; the separate
 `wifi` module (`modules/foundation/wifi/`) drives association over the
 `wifi_ctrl` / `status` channel pair, with credentials supplied as module
-params (`ssid`, `password`, `security`).
+params (`ssid`, `password`, `security`). The driver reports `connected`
+once the firmware has both brought the link up (`WLC_E_LINK`, link flag
+set) and installed the keys (`WLC_E_PSK_SUP`); the same link event with
+the flag clear, a deauth or a failed handshake takes the interface down.
+An AP's Association Comeback time is honoured up to a clamp, and a new
+command on `wifi_ctrl` pre-empts a comeback wait. On the bus, a frame to
+send takes its turn after a bounded number of receive reads, so a flood
+of received packets cannot starve transmission (the limits are rows in
+the [limit register](limit_register.md); the behaviour is described in
+the module's [README](../../modules/drivers/cyw43/README.md)).
 
 ### Interface state
 
@@ -503,10 +526,12 @@ Source: `modules/foundation/conn_guard/mod.rs`.
 
 Between the NIC driver and the IP module the Pi 5 network stack
 (`stacks/net.toml`) inserts a stateless admission filter. It parses
-Ethernet + IPv4 + TCP headers just far enough to identify pure SYNs and
-rate-limits them per `(destination IPv4, source IPv4)` pair in a
-fixed-size LRU table, so a flood aimed at one local address cannot
-exhaust another workload's budget. Defaults: 32-entry table
+Ethernet + IP (v4 or v6) + TCP headers just far enough to identify pure
+SYNs and admits them by two budgets: an aggregate one over every source
+(`rate_limit_total`, by default the table's worth of per-pair shares), and
+one per `(destination, source)` pair in a fixed-size table, so a flood
+aimed at one local address cannot exhaust another workload's budget and a
+flood of forged sources meets a ceiling. Defaults: 32-entry table
 (`rate_table_size`, 0 disables the guard), 16 SYNs
 (`rate_limit_per_ip`) per 1000 ms window (`rate_window_ms`). Non-TCP,
 non-SYN, and within-budget traffic passes through untouched.
@@ -541,8 +566,25 @@ interoperability constraints, not gaps awaiting opportunistic patching:
 - **ARP mappings are created only by ARP.** Ordinary IPv4 traffic may
   refresh an existing mapping whose MAC is unchanged; installing a new
   mapping, or moving one to a different MAC, requires a correlated ARP
-  reply. First contact with a new peer therefore costs one ARP round
-  trip even when that peer has just sent traffic.
+  reply — an answer to a request the stack sent, from the pending set
+  (one slot per neighbour, sized with the table). First contact with a
+  new peer therefore costs one ARP round trip even when that peer has
+  just sent traffic. An unsolicited claim for a cached address, or a
+  permanent pin reaching its revalidation term, probes the MAC in hand
+  (unicast, three tries a timeout apart) and keeps it in use until those
+  go unanswered; only then is the mapping dropped and resolved afresh.
+  Entries age by the clock, not by steps. Another station claiming one
+  of this node's addresses is answered with one gratuitous reply per ten
+  seconds per address, and the address's owner told once.
+- **Inbound sources are validated before policy.** A packet from one of
+  this node's own addresses, from loopback, multicast, reserved space, a
+  broadcast address or (but for a DHCP reply) the unspecified address is
+  dropped as a martian before any lookup, so no wire sender is judged as
+  the workload whose address it claims. Before the stack has an address,
+  only the DHCP reply that gives it one is taken. No dial, datagram or
+  resolver answer goes to such an address either (`INVALID`; a resolver
+  answer naming one fails the dial `NOT_FOUND`). Echo to a broadcast
+  address is not answered, and echo replies are bounded per second.
 - **One transmit frame per datagram.** There is no transmit-side
   fragmentation: a UDP payload whose packet would pass the 1500-byte link
   MTU (1472 bytes over IPv4, 1452 over IPv6) is refused with `MESSAGE_TOO_LONG`
@@ -560,11 +602,17 @@ interoperability constraints, not gaps awaiting opportunistic patching:
   itself (`MSG_DG_RX_FROM` / `CMD_DG_SEND_TO` with `af = 6`); `MSG_PEER`
   reports `AF_INET6`. Stand-ins never leave the module: an IPv4 packet
   naming 240.0.0.0/7 is dropped first. IPv6 segments at 1440 bytes (a SYN's
-  MSS clamped on the way out). A peer's link-layer address comes from the
-  frame that introduced it or from a neighbour advertisement answering our
-  solicitation (outbound dials, imported connections); only an override
-  advertisement moves it, and never the router's. `gateway6` names the
-  router every IPv6 peer is reached through (unset: on-link). Neighbour
+  MSS clamped on the way out). A peer's link-layer address comes only from
+  the neighbour advertisement answering the stack's solicitation, never
+  from the frame that introduced it: a packet from a new neighbour draws a
+  solicitation and waits. An unsolicited override naming another MAC
+  probes the one in hand (unicast, three tries a second apart), which
+  stays in use until those go unanswered; the router's is treated the same.
+  Peers backing no connection age out after a minute idle; a flood of new
+  sources evicts resolving entries before valid ones, never a pinned entry
+  or the router's; the table is `max_peers` plus the segment's entries.
+  `gateway6` names the router every IPv6 peer is reached through (unset:
+  on-link). Neighbour
   discovery is validated as RFC 4861 §7.1 asks (hop limit 255, code 0, the
   ICMPv6 checksum, a unicast target, well-formed options, no solicited
   advertisement to a group); a packet from a multicast, loopback or
@@ -603,6 +651,24 @@ control blocks, UDP socket bindings, the ARP cache, the routing table
 (typically a single default route), and port allocation. Other modules
 see only the frames they receive on their channels.
 
+Every TCP state is bounded in time, so no peer and no consumer can hold a
+slot for good. Acknowledgements are processed alike in ESTABLISHED,
+CLOSE-WAIT and FIN-WAIT-1 (RFC 9293 §3.10.7.4): the RTO, with `tcp_retries`
+expiries, bounds bytes in flight; a FIN is retransmitted the same way in
+FIN-WAIT-1, CLOSING and LAST-ACK; FIN-WAIT-2 waits `tcp_fin_wait_s` for the
+peer's FIN; CLOSE-WAIT gives the consumer the contract's grace interval to
+answer the peer's close, counted from its last send, and then closes for
+it; TIME-WAIT is two seconds; a zero window is probed and a silent peer,
+where `tcp_keepalive_s` is set, is asked after, each `tcp_retries` times.
+Data arriving after our FIN resets the connection. A connection given up is
+reset, its consumer told `TIMED_OUT` (unless it has closed) and `CLOSED`,
+and its slot released under the id-reservation rule: held until the
+consumer's `CMD_CLOSE` or the grace interval, and then until its lane has
+read every command written before the release (the lane's channel has run
+empty, or it has read a ring's worth), so a `CMD_SEND` written for the old
+connection can never reach the next one in the slot. Freed slots are
+reused oldest first.
+
 ### Receive windows
 
 Every TCP connection delivers into its lane's events ring, so receive
@@ -613,9 +679,10 @@ op) and
 computes each connection's share: an equal part of that room among the
 connections of the lane that received in the current or previous 50 ms
 epoch, less
-1/16 for `MSG_DATA` framing, capped at `MAX_RCV_WND` (4 KiB on aarch64,
-where that cap keeps the sum of windows inside the 32 KiB `frames_rx`
-ring; 8 KiB elsewhere). A share under 536 bytes — one default-MSS
+1/16 for `MSG_DATA` framing, capped at `MAX_RCV_WND` (44 segments, 64,240
+bytes, on aarch64, where the lane's 64 KiB consumer ring is what the shares
+divide and the 256 KiB `frames_rx` ring holds four lanes' windows at once;
+8 KiB elsewhere). A share under 536 bytes — one default-MSS
 segment — is zero rather than a sliver (receiver-side silly window
 avoidance). A channel with no ring to measure (a mailbox) is judged by
 writability alone: writable offers the full cap, otherwise zero.
@@ -999,8 +1066,10 @@ logs that the zone is lost on restart; `durable` commits the candidate
 through the `fs` contract (temp → write → fsync → close → rename) before
 acknowledging and recovers the last complete committed generation at
 construct. A repeated authenticated transaction (same key and MAC) inside
-`TXN_RETAIN_MS` is answered from the retained response. Messages are UDP,
-at most 512 bytes.
+`TXN_RETAIN_MS` — the whole span the signing window admits a message over —
+is answered from the retained response, and a message signed before the
+latest its key signed is refused BADTIME, so a captured UPDATE cannot be
+applied twice. Messages are UDP, at most 512 bytes.
 
 ## Network Functions: NAT, Mirrors, Chains, Attachment Tunnels
 
@@ -1066,10 +1135,12 @@ consumer's.
   stack's own transport (the seam address is a local IPv6 address,
   `v6t.rs`); anything else they release counted (`v6_no_local`).
 - **RSS shards** (`seam_shard`). Up to four director shards behind one
-  seam: each decision record goes to the shard a symmetric hash of its
-  canonical tuple names — both directions of a flow, every packet of it,
-  one shard, the software equivalent of a NIC's symmetric receive-side
-  hash — its `rx_queue` byte set to the shard; `ip`'s later word on a
+  seam: each decision record goes to the shard a keyed symmetric hash of
+  its canonical tuple names — both directions of a flow, every packet of
+  it, one shard, the software equivalent of a NIC's symmetric receive-side
+  hash; SipHash-2-4 under a key drawn from the CSPRNG at construction, so
+  no sender can steer its flows onto one shard — its `rx_queue` byte set
+  to the shard; `ip`'s later word on a
   packet (`CLONED`, `EXPIRED`, `MIRROR_LOST`) goes to the shard given it,
   also after that shard disposed of it, and a clone is the same shard's
   packet. The shards' dispositions merge back whole, the shards served in
@@ -1092,12 +1163,16 @@ consumer's.
   host over `ip`'s datagram surface (IPv4 or IPv6 fabric); the anchor end
   opens it only under the key, inside the window, for its service and an
   anchor it serves, and hands the inner packet (IPv4 or IPv6, its own
-  length the header's) to its own `ip` as a frame (`frames_out` merged into
-  `ip.frames_rx`). The header's interface and queue fields are 0: a forward
-  record does not carry them. The ingress host's sequence starts at its
-  wall-clock time (milliseconds, shifted left 20 bits), so a restarted
-  ingress host carries on above its last run; without a real-time clock it
-  starts at 1 and the anchor refuses it after a restart. The sealed
+  length the header's) to its own `ip` as a frame (`frames_out` merged with
+  the NIC's where they enter: ahead of `pkt_filter` / `conn_guard` when the
+  node has one — the composer refuses a tunnel wired past a filter). The
+  header's interface and queue fields are 0: a forward record does not
+  carry them. The ingress host's sequence starts at its wall-clock time
+  (milliseconds, shifted left 20 bits, the low bits from the random pool),
+  so a restarted ingress host carries on above its last run; a host below
+  its window (its clock stepped back, or no real-time clock) is refused
+  until the anchor's window for it has been idle `RT_WINDOW_IDLE_S`
+  (300 s), after which it starts again. The sealed
   datagram is the packet plus 70 bytes and `ip` neither fragments it nor
   sends more than one frame, so the fabric's frame must exceed the
   service's by that much (a datagram `ip` refuses is counted,
@@ -1349,17 +1424,46 @@ FIN, TLS record or QUIC packet is not handed to the wire before its send
 delta is confirmed, and a key update is a barrier. The wait is bounded
 by the peer's window, never by a queue, and by time: a horizon the standby
 has not confirmed within `CONT_HORIZON_MS` (two seconds of wall clock) ends
-the pair, the coordinator told before what the horizon held goes to the
-peer. `tls` counts that budget in milliseconds, not steps — how many steps
+the pair, and the coordinator is told. What the horizon held does not go to
+the peer yet: a `tls` record counter is implicit, so a record the peer saw
+is exactly the one a shadow the coordinator still activates would seal
+again under the same key and sequence. The holds stand fenced until one of
+two things says the shadow cannot be activated — the coordinator's verdict
+(its own `ABORT` naming the flow), or the lapse of the standby's lease:
+PAIR_PREPARE carries `lease_ms` (required, non-zero, for a strict CT_TLS
+pair), the directory refuses to activate a shadow whose lease lapsed
+without renewal (the `session.reservation` authority, beside its fence
+generation check; the standby's mark renews it, and only after a delta of
+the primary's reached it), and the primary releases its holds once
+`lease_ms + CONT_LEASE_SKEW_MS` have passed on its own clock since the
+standby's last acknowledgement. Meanwhile the session takes no input and
+seals no record; one that must end — its consumer closes it, or it fails —
+ends with a transport abort (`CLOSE_ABORT`, the consumer told
+`CLOSED_TRUNCATED`), never a `close_notify`, which is itself a record at
+the contested counter. An idle strict mirror keeps the lease readable:
+every half lease without a delta the primary sends `DELTA_LEASE_RENEW`,
+which the standby acknowledges like any other, so a standby that has gone
+is noticed within the horizon budget of the heartbeat. `quic` needs none of
+this: its packet number is on the wire and drawn from a reservation, so it
+continues inside the block it holds, takes a fresh block from the directory
+when it runs out and never grants itself one, and its ACTIVATE carries the
+directory's floor. `tls` counts the horizon budget in milliseconds, not steps — how many steps
 a second holds depends on the graph's tick and load, and a budget in steps
 would shrink as the scheduler sped up and abandon a healthy cross-host
 pair whose mirror link is reconnecting. `quic` counts its strict horizon the
 same way (`CONT_HORIZON_MS`, 2000 ms of `dev_millis`). Under it `tls` opens an inbound
 record before mirroring it: its RECORD_IN carries the record's inner type
-and its plaintext — a whole record's (2^14) on aarch64, up to 512 bytes on
-the small targets (`[type][len u16][plain]` after the partial record; type
-0xFF when not carried) — and the plaintext is held
-undelivered until the delta is acknowledged. What the clear-side consumer
+and its plaintext, sealed under the flow's key and bound to the delta and
+the record it consumed — a whole record's (2^14) on aarch64, up to 512
+bytes on the small targets (`[type][sealed_len u16][sealed]` after the
+partial record; type 0xFF when not carried) — and the plaintext is held
+undelivered until the delta is acknowledged. Nothing on this surface is
+plaintext of the session: the carrier (a kernel channel, or between hosts
+the authenticated resumed remote channel) sees ciphertext only, and every
+sealed object — the checkpoint's secret set, a key update's, a carried
+record — binds its flow, ownership epoch, checkpoint generation and
+counter (or delta number) in its AEAD's associated data, so none can be
+re-presented under another. What the clear-side consumer
 has consumed goes out as `DELTA_TLS_DELIVERED` (0x81, `[consumed u64]
 [consumer_cursor u64][cursor_at u64]`): on a connection granted `CURSORS`
 the consumer says so with `CMD_CURSOR_DELIVERED` (0xD6, exactly
@@ -1472,9 +1576,12 @@ KeyUpdate asked for (`key_update_owed`).
 
 **Timers.** Beside the retransmission interval (`rto_ms`) and the idle
 period (`idle_ms`) the record carries what remains of every timer the
-connection runs — the retransmission timer, the idle close, the persist
-timer (0 from `ip`, which leaves zero-window probing to its peer), the
-CLOSE-WAIT bound, the CLOSING / LAST-ACK bound and TIME-WAIT — each 0 when
+connection runs — the retransmission timer in whichever role is running
+(retransmission, the zero-window probe, the keepalive probe), the idle
+close, the CLOSE-WAIT bound, the closing bound (CLOSING / LAST-ACK's wait of
+one RTO for the acknowledgement of our FIN, or FIN-WAIT-2's `tcp_fin_wait_s`
+for the peer's) and TIME-WAIT; the count of unanswered retransmissions does
+not travel, so a connection taken over starts it afresh — each 0 when
 disarmed and at least `TS_TIMER_DUE` (1 ms: due) when armed, never past
 `TS_TIMER_MAX_MS` (an hour), and armed only in the states that run it
 (`ts_validate`). The transitions keep them as a stack does (`md_apply`):
@@ -1689,8 +1796,8 @@ Crash continuity: a `CrashContinuous` primary pairs both halves strict. Its
 checkpoint is taken quiesced, then each half is told its checkpoint is held
 — which turns its mirror on and ends its quiesce — and from then on each
 per-layer delta becomes deltas on the primary's stream: `tls`'s
-RECV_BYTES the `RxSegment` of what it holds past the record's receive buffer, its
-RECORD_IN (with the plaintext) an `RxRecord`, its consumption a
+RECV_BYTES the `RxSegment` of the bytes it appended to the partial record, its
+RECORD_IN (its plaintext opened) an `RxRecord`, its consumption a
 `DeliveryAck`, its RECORD_OUT a `TxRecord`, its KEY_UPDATE a `KeyUpdate`
 naming the next secret by reference into the wrapped object (none is sent;
 the standby's `tls` derives it at import, and a write rotation stays `tls`'s
@@ -1853,10 +1960,11 @@ sealed while the retransmit window is full joins the hold behind the
 records sealed before it rather than going ahead of them, and each held
 record's RECORD_OUT names its own write sequence. A strict mirror stops
 reading `cipher_in` while the deltas it has written and the standby has not
-acknowledged, plus one more at its largest, could overrun `cont_out` — each
-inbound segment's RECV_BYTES carries the partial record as it stands, up to
-a whole protected record — since a delta the channel refuses ends the
-pair.
+acknowledged, plus one more at its largest, could overrun `cont_out` — a
+RECORD_IN carries the partial record left behind it and the record's sealed
+plaintext, up to a whole protected record of each — since a delta the
+channel refuses ends the pair. An inbound segment's RECV_BYTES carries only
+the bytes it appended, at their offset in the partial record.
 
 A client session — one this host opened — is the record with
 `TS_FLAG_CLIENT` set, composed with `client_*` this host's end and
@@ -1989,7 +2097,8 @@ it is also ordered and reliable across sessions:
 - an idle session sends an acknowledgement every `keepalive_ms`, and one that
   hears nothing for three of those is ended and resumed by the next, so a
   link that died without a close on this end (a reset that reached only the
-  other) cannot hold the one session for ever.
+  other) cannot hold the one session for ever (a session without `resume`
+  sends a `PING` on the same clock and is given up the same way).
 
 The transport authenticates: mutual `tls` (`peer_auth: ca_uri`) whose
 identity is a P-256 key born in the host's vault (`identity_label`) and
@@ -1998,7 +2107,15 @@ the host, from the enrolment authority the graph trusts; each end verifies
 the other names the one peer it expects (`verify_uri`), and `remote_channel`
 (`require_peer`) uses no session its transport did not bind. A host with
 another authority's certificate (`unknown-ca`), or with this authority's
-for another host (`name-mismatch`), gets no session.
+for another host (`name-mismatch`), gets no session. Where the trust the
+transport verifies against admits more hosts than the channel is for,
+`remote_channel`'s `peers` names the ones that may hold a session — key
+fingerprints or verified URI principals (SPIFFE IDs) — and closes any other
+before a byte of its session is used; what it retains for a peer is held
+for that peer's fingerprint and never goes to another. On the `mux`
+carrier `quic` reports the same record once it has verified a chain — a
+server's clients under `verify_peer`, a client's server under `ca_dns` —
+so `require_peer` binds there as over `tls`.
 `modules/fixtures/frame_split` hands each port of a graph whose frames
 arrive multiplexed on one stream (a runtime's stdin) only the frames that
 are its own.

@@ -5,9 +5,10 @@ timer_class = "agnostic"
 
 # Software receive-side scaling for `ip`'s pre-transport decision seam: up
 # to four director shards behind one seam. Each decision record goes to the
-# shard a symmetric hash of its canonical tuple names (both directions of a
-# flow, every packet of it, one shard), its `rx_queue` byte set to that
-# shard; `ip`'s later word on a packet (`CLONED`, `EXPIRED`, `MIRROR_LOST`)
+# shard a keyed symmetric hash of its canonical tuple names (both directions
+# of a flow, every packet of it, one shard; SipHash-2-4 under a per-boot
+# key, so no sender can steer its flows to one shard), its `rx_queue` byte
+# set to that shard; `ip`'s later word on a packet (`CLONED`, `EXPIRED`, `MIRROR_LOST`)
 # goes to the shard that was given it, a clone becoming that shard's packet
 # too. The shards' dispositions merge back to `ip.packet_in` whole, the
 # shards served in turn; a record for a packet the shard was not given, or

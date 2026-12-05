@@ -57,9 +57,13 @@ const QCS_INFLIGHT: usize = 32;
 pub const QCS_MSG_TOKEN_CHECK: u8 = 0xC2;
 pub const QCS_MSG_TOKEN_VERDICT: u8 = 0xC3;
 /// The authority's custody check: `[flow 16][epoch u32][challenge 32]
-/// [evidence]`, verdict `[flow 16][sha256(evidence) 32][verdict u8]`.
+/// [evidence]`, verdict `[flow 16][sha256(evidence) 32][verdict u8]
+/// [signer 65]` — the signer is the custody identity the authority holds
+/// for the standby's host, which the vault wraps for.
 pub const QCS_MSG_CUSTODY_CHECK: u8 = 0xC4;
 pub const QCS_MSG_CUSTODY_VERDICT: u8 = 0xC5;
+/// The custody signer a verdict names (uncompressed P-256).
+pub const QCS_SIGNER_LEN: usize = 65;
 
 /// Where a frame goes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +135,9 @@ pub struct QcsFlow {
     pub armed: bool,
     pub new_epoch: u32,
     pub fence_gen: u32,
+    /// The directory's committed floor for the flow's packet numbers,
+    /// handed down with ACTIVATE and forwarded to `quic`.
+    pub floor: u64,
     pub token: [u8; TC_FLOW_TOKEN_LEN],
     pub custody_challenge: [u8; 32],
     pub custody_ev: [u8; tc_custody::EVIDENCE_MAX],
@@ -185,6 +192,7 @@ impl QcsFlow {
             armed: false,
             new_epoch: 0,
             fence_gen: 0,
+            floor: 0,
             token: [0; TC_FLOW_TOKEN_LEN],
             custody_challenge: [0; 32],
             custody_ev: [0; tc_custody::EVIDENCE_MAX],
@@ -309,9 +317,9 @@ pub fn qcs_view(layer: &[u8]) -> Option<TcQuicView> {
     // that one's sequence and token, the peer DCID sequence; retirements.
     r.take(16)?;
     qcs_cid(&mut r)?;
-    r.take(8 + 16 + 1 + 8)?;
+    r.take(8 + 1 + 8)?;
     qcs_cid(&mut r)?;
-    r.take(8 + 16 + 8)?;
+    r.take(8 + 8)?;
     let retire = usize::from(r.u8()?);
     r.take(8 * retire)?;
     // Stream numbering (six u64 and the handle counter), the idle timeout
@@ -405,11 +413,12 @@ impl QcStack {
         qcs_status(out, op, status, reason, h, value, flow);
     }
 
-    /// The deadlines of per-layer replies.
+    /// The deadlines of replies waited for: a layer's, or the authority's
+    /// verdict on a token.
     pub fn tick<O: QcsOut>(&mut self, now: u64, out: &mut O) {
         for i in 0..self.flows.len() {
             let c = &self.flows[i];
-            if c.live && c.step != QcsStep::Idle && c.step != QcsStep::Token && now > c.deadline {
+            if c.live && c.step != QcsStep::Idle && now > c.deadline {
                 self.counters.timeouts += 1;
                 self.done(i, tc_st::NOT_READY, 0, 0, out);
             }
@@ -510,6 +519,18 @@ impl QcStack {
                 let _ = qcs_evt_h(out, tc_evt::CUT, h, &b);
                 qcs_status(out, op, tc_st::OK, 0, h, 0, flow);
             }
+            tc_op::ABORT => {
+                // An abort waits on nothing: a step still pending ends
+                // first, unanswered by its layer, then the pairing goes.
+                if busy {
+                    self.done(i, tc_st::NOT_READY, 0, 0, out);
+                }
+                let reason = [0u8; 1];
+                let _ = qcs_layer(out, sc::CMD_SC_ABORT, &flow, epoch, &[&reason]);
+                let c = &mut self.flows[i];
+                c.live = false;
+                qcs_status(out, op, tc_st::OK, 0, h, 0, flow);
+            }
             _ if busy => qcs_status(out, op, tc_st::NOT_READY, 0, h, 0, flow),
             tc_op::CHECKPOINT_BEGIN if body.len() == 8 && self.flows[i].role == TcRole::Primary => {
                 let c = &mut self.flows[i];
@@ -571,8 +592,12 @@ impl QcStack {
                     self.layer_cut_import(i, out);
                 }
             }
-            tc_op::ACTIVATE if body.len() == 4 + 4 + 16 => {
-                let (ne, fg) = (le::read_u32(body, 0), le::read_u32(body, 4));
+            tc_op::ACTIVATE if body.len() == 4 + 4 + 8 + 16 => {
+                let (ne, fg, floor) = (
+                    le::read_u32(body, 0),
+                    le::read_u32(body, 4),
+                    le::read_u64(body, 8),
+                );
                 let c = &self.flows[i];
                 let why = if !c.armed {
                     Some(tc_act::NOT_ARMED)
@@ -588,7 +613,7 @@ impl QcStack {
                     return qcs_status(out, op, tc_st::UNAUTHORIZED, why, h, 0, flow);
                 }
                 let mut cap = [0u8; 16];
-                cap.copy_from_slice(&body[8..24]);
+                cap.copy_from_slice(&body[16..32]);
                 let mut t = [0u8; TC_FLOW_TOKEN_LEN];
                 TcFlowToken {
                     flow_id: flow,
@@ -602,6 +627,7 @@ impl QcStack {
                 let c = &mut self.flows[i];
                 c.new_epoch = ne;
                 c.fence_gen = fg;
+                c.floor = floor;
                 c.token = t;
                 if !qcs_frame(out, QcsPort::Auth, QCS_MSG_TOKEN_CHECK, &[&t]) {
                     self.done(i, tc_st::UNAUTHORIZED, 0, 0, out);
@@ -610,13 +636,6 @@ impl QcStack {
             tc_op::EMISSION_DISABLE | tc_op::RETIRE => {
                 self.begin(i, op, QcsStep::Retire, now);
                 let _ = qcs_layer(out, sc::CMD_SC_RETIRE, &flow, epoch, &[]);
-            }
-            tc_op::ABORT => {
-                let reason = [0u8; 1];
-                let _ = qcs_layer(out, sc::CMD_SC_ABORT, &flow, epoch, &[&reason]);
-                let c = &mut self.flows[i];
-                c.live = false;
-                qcs_status(out, op, tc_st::OK, 0, h, 0, flow);
             }
             // Vault-to-vault custody of the flow's continuity key, as for
             // `tls` (`quic/custody.rs`): the standby attests a recipient,
@@ -738,12 +757,14 @@ impl QcStack {
         } else {
             sc::PROFILE_PLANNED
         };
+        // No lease: a QUIC flow's counter is granted by the directory, so
+        // ownership under partition needs none.
         let _ = qcs_layer(
             out,
             sc::CMD_SC_PAIR_PREPARE,
             &flow,
             pair.flow_epoch,
-            &[&[sc::CT_QUIC, profile], &[0; 32]],
+            &[&[sc::CT_QUIC, profile], &[0; 32], &0u32.to_le_bytes()],
         );
     }
 
@@ -923,12 +944,20 @@ impl QcStack {
         }
         self.begin(i, tc_op::ACTIVATE, QcsStep::Activate, now);
         let c = &self.flows[i];
-        let (flow, ne, fg) = (c.flow, c.new_epoch, c.fence_gen);
-        let _ = qcs_layer(out, sc::CMD_SC_ACTIVATE, &flow, ne, &[&fg.to_le_bytes()]);
+        let (flow, ne, fg, floor) = (c.flow, c.new_epoch, c.fence_gen, c.floor);
+        // The directory's floor goes down with the fence: `quic` resumes
+        // its packet numbers from it, never from the shadow's own view.
+        let _ = qcs_layer(
+            out,
+            sc::CMD_SC_ACTIVATE,
+            &flow,
+            ne,
+            &[&fg.to_le_bytes(), &floor.to_le_bytes()],
+        );
     }
 
     fn custody_verdict<O: QcsOut>(&mut self, frame: &[u8], now: u64, out: &mut O) {
-        if frame.len() != TC_FRAME_HDR + 16 + 32 + 1 {
+        if frame.len() != TC_FRAME_HDR + 16 + 32 + 1 + QCS_SIGNER_LEN {
             return;
         }
         let p = &frame[TC_FRAME_HDR..];
@@ -944,6 +973,7 @@ impl QcStack {
             self.counters.rejected += 1;
             return self.done(i, tc_st::UNAUTHORIZED, p[48], 0, out);
         }
+        let signer = &p[49..49 + QCS_SIGNER_LEN];
         self.begin(i, tc_op::CUSTODY_WRAP, QcsStep::CustodyWrap, now);
         let c = &self.flows[i];
         let (flow, epoch, ch, ev, n) = (
@@ -953,12 +983,13 @@ impl QcStack {
             c.custody_ev,
             c.custody_ev_len,
         );
+        // The vault wraps for the signer the authority vouched for.
         let _ = qcs_layer(
             out,
             sc::CMD_SC_CUSTODY,
             &flow,
             epoch,
-            &[&[sc::custody::WRAP], &ch, &ev[..n]],
+            &[&[sc::custody::WRAP], &ch, signer, &ev[..n]],
         );
     }
 

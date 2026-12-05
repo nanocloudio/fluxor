@@ -9,7 +9,7 @@
 use super::abi::kernel_abi::timer as dev_timer;
 use super::constants::*;
 use super::gspi;
-use super::Cyw43State;
+use super::{Cyw43State, IOCTL_UNANSWERED};
 
 /// Get monotonic time in milliseconds via provider_call.
 unsafe fn get_millis(s: &Cyw43State) -> u64 {
@@ -28,7 +28,35 @@ unsafe fn get_millis(s: &Cyw43State) -> u64 {
 
 /// Longest the connect sequence waits for the firmware to answer its
 /// security CDC commands before it gives up.
-const IOCTL_BARRIER_MS: u64 = 2000;
+pub const IOCTL_BARRIER_MS: u64 = 2000;
+
+/// Longest a scan waits for the firmware's end-of-scan event after the
+/// escan request has gone. An escan of every 2.4 GHz channel ends within a
+/// few seconds; past this the op fails and the control channel is read
+/// again.
+pub const SCAN_COLLECT_MS: u64 = 10000;
+
+/// Longest the driver honours an Association Comeback time from the air.
+/// The Timeout Interval IE arrives in an unprotected association response,
+/// so its 32-bit value is an input anyone in radio range chooses; the
+/// comeback an AP asks for in practice is around a second.
+pub const COMEBACK_MAX_MS: u32 = 3000;
+
+/// Margin the comeback wait adds over the AP's time: the IE counts TUs
+/// (1.024 ms), and the firmware's own retry needs a moment to land.
+pub const COMEBACK_MARGIN_MS: u64 = 200;
+
+/// Association attempts one CONNECT command makes, counting every retry a
+/// join failure, a deauth or a comeback wait starts. Past it the state
+/// stays where the firmware left it and the owner's next CONNECT begins
+/// again.
+pub const ASSOC_RETRY_MAX: u8 = 3;
+
+/// How long a comeback wait runs for an IE value: the value clamped to
+/// `COMEBACK_MAX_MS`, plus the margin.
+pub fn comeback_wait_ms(ie_value: u32) -> u64 {
+    ie_value.min(COMEBACK_MAX_MS) as u64 + COMEBACK_MARGIN_MS
+}
 
 // ============================================================================
 // WiFi Operation State
@@ -108,9 +136,8 @@ pub unsafe fn ioctl_set(s: &mut Cyw43State, cmd: u32, payload: &[u8]) -> i32 {
 
     let total = hdr_len + payload.len();
     s.pending_cmd_id = s.sdpcm_seq as u16; // CDC id = seq before increment
-    s.pending_ioctl_status = -1; // no response yet
+    s.pending_ioctl_status = IOCTL_UNANSWERED;
     s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
-    s.ioctl_send_count = s.ioctl_send_count.wrapping_add(1);
 
     // Send via WLAN function
     gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total)
@@ -149,9 +176,8 @@ pub unsafe fn ioctl_set_var(s: &mut Cyw43State, name: &[u8], value: &[u8]) -> i3
 
     let total = hdr_len + payload_len;
     s.pending_cmd_id = s.sdpcm_seq as u16;
-    s.pending_ioctl_status = -1;
+    s.pending_ioctl_status = IOCTL_UNANSWERED;
     s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
-    s.ioctl_send_count = s.ioctl_send_count.wrapping_add(1);
 
     gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total)
 }
@@ -196,9 +222,8 @@ pub unsafe fn ioctl_get_var(s: &mut Cyw43State, name: &[u8], buf_len: usize) -> 
 
     let total = hdr_len + payload_len;
     s.pending_cmd_id = s.sdpcm_seq as u16;
-    s.pending_ioctl_status = -1;
+    s.pending_ioctl_status = IOCTL_UNANSWERED;
     s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
-    s.ioctl_send_count = s.ioctl_send_count.wrapping_add(1);
 
     gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total)
 }
@@ -228,10 +253,11 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
                 super::log_error(s, b"cyw43: open networks not supported");
                 return super::abi::answer::FAILED;
             }
-            s.ioctl_send_count = 0;
-            s.ioctl_recv_count = 0;
             s.ioctl_error_seen = false;
+            s.sequence_first_id = s.sdpcm_seq as u16;
             s.comeback_ms = 0;
+            s.link_up = false;
+            s.keyed = false;
             let r = ioctl_set_var(s, IOVAR_AMPDU_BA_WSIZE, &8u32.to_le_bytes());
             if r < 0 {
                 return r;
@@ -435,15 +461,14 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
         // ── Barrier: wait for all CDC command responses before join ──────
         ConnectStep::WaitIoctlBarrier => {
             // The firmware processes CDC commands asynchronously. txn_poll only
-            // confirms the SPI write reached the chip FIFO. Wait until
-            // channel-0 responses arrive for every sent CDC command, proving
-            // the firmware has fully applied the security config.
-            // Wrapping-safe: (send - recv) small and positive is answers
-            // still owed. Negative is an answer to a CDC command sent before the
-            // counts were reset (the DISASSOC a comeback ends with), which
-            // owes nothing here.
-            let pending = s.ioctl_send_count.wrapping_sub(s.ioctl_recv_count) as i8;
-            if pending > 0 {
+            // confirms the SPI write reached the chip FIFO. The firmware
+            // answers CDC commands in the order it took them, so the answer
+            // to the last one sent (matched on its CDC id in
+            // `process_rx_frame`) proves every earlier one has been applied.
+            // An answer to a command from before this sequence (the DISASSOC
+            // a comeback ends with) carries another id and is not taken for
+            // it.
+            if s.pending_ioctl_status == IOCTL_UNANSWERED {
                 // An answer that never comes would hold the op, and with it
                 // every later connect, for ever: give up, and the caller's
                 // retry starts the sequence again.
@@ -487,15 +512,17 @@ pub unsafe fn step_connect(s: &mut Cyw43State) -> i32 {
         // Wait out the AP's comeback window, then abort the firmware's own
         // retries with DISASSOC and restart the association from SetInfra.
         ConnectStep::WaitComeback => {
-            // The window is the AP's comeback time plus a margin (TUs are
-            // ~1.024 ms). While it runs the firmware is retrying on its own;
-            // if it succeeds, the link event cancels this op before it gets
-            // here again. Only once the window has closed with no link is
-            // the association abandoned and restarted — and the DISASSOC is
-            // sent then, to a firmware that is genuinely stuck, not to one
-            // that was about to succeed.
+            // The window is the AP's comeback time, clamped to
+            // `COMEBACK_MAX_MS`, plus a margin (`comeback_wait_ms`). While
+            // it runs the firmware is retrying on its own; if it succeeds,
+            // the link event cancels this op before it gets here again, and
+            // a new command on the control channel pre-empts it
+            // (`step_wifi_ops`). Only once the window has closed with no
+            // link is the association abandoned and restarted — and the
+            // DISASSOC is sent then, to a firmware that is genuinely stuck,
+            // not to one that was about to succeed.
             let now = get_millis(s);
-            let wait = (s.comeback_ms as u64) + 200;
+            let wait = comeback_wait_ms(s.comeback_ms);
             if now.wrapping_sub(s.delay_start) < wait {
                 return 0;
             }
@@ -656,6 +683,7 @@ pub unsafe fn step_scan(s: &mut Cyw43State) -> i32 {
             }
 
             s.wifi_substep = ScanStep::Collecting as u8;
+            s.delay_start = get_millis(s);
             0
         }
         ScanStep::Collecting => {
@@ -664,6 +692,13 @@ pub unsafe fn step_scan(s: &mut Cyw43State) -> i32 {
             if !s.scan_active {
                 s.wifi_substep = ScanStep::Done as u8;
                 return 1;
+            }
+            // An end-of-scan event that never comes would hold the op, and
+            // the control channel with it, for ever.
+            if get_millis(s).wrapping_sub(s.delay_start) > SCAN_COLLECT_MS {
+                s.scan_active = false;
+                super::log_error(s, b"cyw43: scan end event missing");
+                return super::abi::answer::FAILED;
             }
             0
         }

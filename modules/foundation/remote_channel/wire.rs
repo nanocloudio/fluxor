@@ -19,6 +19,7 @@
 //! | `MORE` | `[bytes]` | the record in progress on `channel` continues |
 //! | `ACK` | `[seq:8 LE]` | (resume) every record on `channel` through `seq` has arrived whole |
 //! | `RBEGIN` | `[record_len:4 LE][seq:8 LE][first bytes]` | (resume) record `seq` starts on `channel` |
+//! | `PING` | — | the sender is alive and has had nothing else to send for `keepalive_ms` (a resume session sends `ACK` instead) |
 //!
 //! A record's bytes, and a fixed charge of four bytes per record (the length
 //! the receiver files it under), are counted against the credit the receiver
@@ -92,6 +93,10 @@ pub const KIND_MORE: u8 = 5;
 pub const KIND_ACK: u8 = 6;
 /// Resume sessions only: a numbered record starts.
 pub const KIND_RBEGIN: u8 = 7;
+/// An open session's proof of life, with no body: sent when it has had
+/// nothing else to send for `keepalive_ms` (a resume session sends an
+/// `ACK` instead, which proves the same and says more).
+pub const KIND_PING: u8 = 8;
 
 /// The channel byte of a `net` carrier's `HELLO` and `REFUSE`.
 pub const CONTROL: u8 = 0xFF;
@@ -373,6 +378,8 @@ pub enum Event<'a> {
     RBegin(u8, u32, u64),
     /// Resume: every record through `seq` arrived whole.
     Ack(u8, u64),
+    /// The peer is alive and had nothing else to say.
+    Ping,
     /// Record bytes on the channel.
     Data(u8, &'a [u8]),
     /// Not a frame this protocol has; the stream cannot be resynchronised.
@@ -454,6 +461,7 @@ impl Parser {
                 KIND_REFUSE if len == 1 => {}
                 KIND_CREDIT if len == 4 => {}
                 KIND_ACK if len == 8 => {}
+                KIND_PING if len == 0 => return (used, Event::Ping),
                 KIND_MORE if len > 0 => {}
                 KIND_RBEGIN if len >= RBEGIN_PREFIX => {
                     let h = &self.hdr;

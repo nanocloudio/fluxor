@@ -30,6 +30,7 @@ by board:
 |----------|-------------|-------|
 | cyw43 (WiFi, raw frames) | cyw43 + wifi + ip | 3 |
 | enc28j60 (Ethernet, raw frames) | enc28j60 + ip | 2 |
+| virtio_net (QEMU, raw frames) | virtio_net + ip | 2 |
 | rp1_gem (Pi 5 Ethernet) | rp1_gem + conn_guard + ip | 3 |
 
 The application module is identical in every case: it speaks the `NetProto`

@@ -2109,6 +2109,80 @@ impl DeferredLink {
     };
 }
 
+/// How many verified links a session slot remembers: two chains of three.
+pub const VERIFIED_LINKS: usize = 6;
+
+/// Links whose signatures verified, named by `link_digest`, remembered
+/// across the handshakes of one session slot so a static intermediate is
+/// not re-verified on every connection. Only the signature is remembered:
+/// names, constraints and lifetimes are judged again on every walk.
+/// Replaced oldest first.
+pub struct VerifiedLinks {
+    pub digests: [[u8; 32]; VERIFIED_LINKS],
+    pub len: u8,
+    pub next: u8,
+}
+
+impl VerifiedLinks {
+    pub const fn empty() -> Self {
+        Self {
+            digests: [[0; 32]; VERIFIED_LINKS],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    pub fn contains(&self, digest: &[u8; 32]) -> bool {
+        let mut i = 0;
+        while i < self.len as usize {
+            if self.digests[i] == *digest {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn insert(&mut self, digest: [u8; 32]) {
+        if self.contains(&digest) {
+            return;
+        }
+        let i = self.next as usize;
+        self.digests[i] = digest;
+        self.next = ((i + 1) % VERIFIED_LINKS) as u8;
+        if (self.len as usize) < VERIFIED_LINKS {
+            self.len += 1;
+        }
+    }
+}
+
+/// The name of a link: SHA-256 over the subject's `tbsCertificate`, its
+/// signature and the issuer's `subjectPublicKey`, each preceded by its
+/// length as two big-endian bytes so no two triples share an encoding.
+/// Equal digests mean the same signature over the same bytes under the
+/// same key, so one verdict serves both.
+pub fn link_digest(tbs: &[u8], sig: &[u8], key: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    let parts: [&[u8]; 3] = [tbs, sig, key];
+    let mut i = 0;
+    while i < 3 {
+        h.update(&(parts[i].len() as u16).to_be_bytes());
+        h.update(parts[i]);
+        i += 1;
+    }
+    h.finalize()
+}
+
+/// `link_digest` of a deferred link, from the bytes it names.
+pub fn deferred_link_digest(
+    link: &DeferredLink,
+    message: &[u8],
+    anchor: &[u8],
+) -> Option<[u8; 32]> {
+    let (tbs, sig, key) = deferred_link_bytes(link, message, anchor)?;
+    Some(link_digest(tbs, sig, key))
+}
+
 /// The links a walk deferred, in chain order.
 ///
 /// While [`pending`](Self::pending) is true the chain is accepted only
@@ -2134,6 +2208,10 @@ pub struct DeferredLinks {
     /// anchor the walk never judged. Left 0 by a caller whose anchors are
     /// never replaced.
     pub generation: u32,
+    /// Links verified by earlier walks and jobs of this slot; a link the
+    /// walk finds here is neither verified nor recorded. Kept across
+    /// `clear`.
+    pub verified: VerifiedLinks,
 }
 
 impl DeferredLinks {
@@ -2144,9 +2222,11 @@ impl DeferredLinks {
             next: 0,
             anchor: 0,
             generation: 0,
+            verified: VerifiedLinks::empty(),
         }
     }
 
+    /// Forget the links of the last walk, not the verdicts remembered.
     pub fn clear(&mut self) {
         self.len = 0;
         self.next = 0;
@@ -2210,12 +2290,22 @@ impl LinkMode<'_> {
         let defer = steppable
             && self.deferred.is_some()
             && (issuer_source != LINK_IN_ANCHOR || self.defer_anchor_link);
+        // A link this slot verified before, under exactly these bytes, is
+        // accepted without a second verification.
+        let digest = link_digest(subject.tbs_raw, subject.signature, issuer.public_key);
+        if let Some(d) = self.deferred.as_deref() {
+            if d.verified.contains(&digest) {
+                return CERT_OK;
+            }
+        }
         if !defer {
-            return if verify_cert_signature(subject_der, issuer.key_suite, issuer.public_key) {
-                CERT_OK
-            } else {
-                CERT_ERR_SIGNATURE
-            };
+            if !verify_cert_signature(subject_der, issuer.key_suite, issuer.public_key) {
+                return CERT_ERR_SIGNATURE;
+            }
+            if let Some(d) = self.deferred.as_deref_mut() {
+                d.verified.insert(digest);
+            }
+            return CERT_OK;
         }
         // What the job does not re-derive is checked here: the key is one
         // that makes this signature, and is well formed. The signature's

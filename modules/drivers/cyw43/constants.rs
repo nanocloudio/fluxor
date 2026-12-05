@@ -76,6 +76,14 @@ pub const BP_WIN_MASK: u32 = 0x7FFF;
 /// Flag OR'd into backplane address for 32-bit reads
 pub const BP_32BIT_FLAG: u32 = 0x8000;
 
+/// gSPI frame control (function 1 wrapper register). Writing `RF_TERM`
+/// discards the F2/F3 packet at the head of the chip's read queue without
+/// reading it, so a packet this driver cannot take does not stay there,
+/// advertised on every status word, holding every later one behind it.
+pub const REG_BP_FRAME_CONTROL: u32 = 0x1000D;
+/// Frame control bit 0: terminate the pending read frame.
+pub const FRAME_CONTROL_RF_TERM: u8 = 0x01;
+
 /// ALP (Active Low Power) clock enable
 pub const REG_BP_CHIP_CLOCK_CSR: u32 = 0x1000E;
 
@@ -353,18 +361,47 @@ pub const WLC_E_DEAUTH_IND: u32 = 6;
 pub const WLC_E_DISASSOC: u32 = 11;
 pub const WLC_E_DISASSOC_IND: u32 = 12;
 pub const WLC_E_LINK: u32 = 16;
+/// Internal supplicant outcome: the WPA handshake's result.
+pub const WLC_E_PSK_SUP: u32 = 46;
+/// Association response IEs (carries the Timeout Interval IE of a comeback).
+pub const WLC_E_ASSOC_RESP_IE: u32 = 88;
 
 pub const WLC_E_STATUS_SUCCESS: u32 = 0;
 pub const WLC_E_STATUS_PARTIAL: u32 = 8;
 pub const WLC_E_ESCAN_RESULT: u32 = 69;
 
+/// `WLC_E_PSK_SUP` status: the pairwise and group keys are installed.
+pub const WLC_SUP_KEYED: u32 = 6;
+/// `WLC_E_PSK_SUP` statuses the supplicant ends a failed handshake with.
+pub const WLC_SUP_KEYXCHANGE: u32 = 4;
+pub const WLC_SUP_KEYXCHANGE_WAIT_M1: u32 = 8;
+pub const WLC_SUP_KEYXCHANGE_PREP_M4: u32 = 10;
+/// `WLC_E_PSK_SUP` reason that makes one of those statuses a failure.
+pub const WLC_E_SUP_WPA_PSK_TMO: u32 = 15;
+
+/// Event message `flags` bit: a `WLC_E_LINK` whose link is up. Clear, the
+/// same event reports the link lost.
+pub const WLC_EVENT_MSG_LINK: u16 = 0x01;
+
+/// Timeout Interval IE (802.11 element 56) and its Association Comeback type.
+pub const IE_TIMEOUT_INTERVAL: u8 = 0x38;
+pub const TIE_ASSOC_COMEBACK: u8 = 3;
+
 /// Event message offsets within event payload (after BDC header + ETH header).
 /// ETH header is 14 bytes (dst_mac[6] + src_mac[6] + ethertype[2]).
 /// Event structure: subtype(2 BE) + length(2 BE) + version(1) + oui(3) + usr_subtype(2 BE)
-///                  + event_type(4 BE) + flags(2 BE) + status(4 BE) + reason(4 BE)
+///                  + version(2 BE) + flags(2 BE) + event_type(4 BE) + status(4 BE)
+///                  + reason(4 BE) + auth_type(4 BE) + datalen(4 BE) + addr(6) + ifname(16)
+///                  + ifidx(1) + bsscfgidx(1)
 pub const EVT_ETH_HDR_LEN: usize = 14;
-pub const EVT_MSG_PREAMBLE: usize = 10; // bytes before event_type field
+pub const EVT_MSG_PREAMBLE: usize = 10; // bytes before the event message
 pub const EVT_MSG_MIN_LEN: usize = 48; // full EventMessage struct
+/// Offsets within the event message (after the preamble).
+pub const EVT_FLAGS_OFF: usize = 2;
+pub const EVT_TYPE_OFF: usize = 4;
+pub const EVT_STATUS_OFF: usize = 8;
+pub const EVT_REASON_OFF: usize = 12;
+pub const EVT_DATALEN_OFF: usize = 20;
 
 // ============================================================================
 // Netif Constants
