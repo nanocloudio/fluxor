@@ -778,6 +778,9 @@ pub fn rsa_verify_pump_core(
             if !ok {
                 return RsaPump::Failed;
             }
+            if let Some(digest) = deferred_link_digest(&link, &driver.scratch[4..held], anchor) {
+                driver.deferred_links.verified.insert(digest);
+            }
             driver.deferred_links.next += 1;
             if driver.deferred_links.pending() {
                 return RsaPump::Progress;

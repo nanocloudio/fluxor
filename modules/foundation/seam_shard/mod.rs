@@ -6,7 +6,9 @@
 //! of it) reach the same shard and each shard owns its flows' state alone:
 //! the software equivalent of a NIC's symmetric receive-side hash, the shard
 //! index written into the record's `rx_queue` byte as an RSS queue's would
-//! be. What `ip` says later about a packet (`MSG_PKT_CLONED`,
+//! be. The hash is SipHash-2-4 under a key drawn from the kernel CSPRNG at
+//! construction, so a sender choosing its ports cannot aim every flow at one
+//! shard; until the key is drawn the decision stream waits. What `ip` says later about a packet (`MSG_PKT_CLONED`,
 //! `MSG_PKT_EXPIRED`, `MSG_PKT_MIRROR_LOST`) goes to the shard that was given
 //! it — also after that shard has disposed of it, since `ip` answers a clone
 //! request and reports a lost mirror copy after the disposition that
@@ -38,6 +40,7 @@ use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
+use fluxor_sdk::crypto::siphash::siphash24;
 
 pub const SHARDS: usize = 4;
 const HDR: usize = 3;
@@ -84,6 +87,12 @@ pub struct ShardState {
     skip: [u32; 1 + SHARDS],
     next_merge: u8,
     step_count: u32,
+    /// The flow hash's key, once `keyed`.
+    pub key: [u8; 16],
+    keyed: bool,
+    key_warned: bool,
+    /// Steps the decision stream waited for the key.
+    pub held_unkeyed: u32,
     pub routed: [u32; SHARDS],
     pub merged: u32,
     pub foreign: u32,
@@ -93,28 +102,32 @@ pub struct ShardState {
     buf: [u8; REC_MAX],
 }
 
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^ (x >> 33)
-}
-
-/// The symmetric hash of a flow: the same whichever endpoint is the source.
-/// `a`/`b` are the endpoints' addresses (4 or 16 bytes), `pa`/`pb` their
-/// ports, `proto` the transport.
-pub fn flow_hash(a: &[u8], pa: u16, b: &[u8], pb: u16, proto: u8) -> u64 {
-    let end = |addr: &[u8], port: u16| -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &x in addr {
-            h = (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
-        }
-        mix64(h ^ (u64::from(port) << 48))
+/// The symmetric keyed hash of a flow: the same whichever endpoint is the
+/// source. `a`/`b` are the endpoints' addresses (4 or 16 bytes, both the
+/// same), `pa`/`pb` their ports, `proto` the transport. The endpoints are
+/// put in one order — the lower address, then port, first — and SipHash-2-4
+/// taken over the transport, the address length and the ordered tuple.
+pub fn flow_hash(key: &[u8; 16], a: &[u8], pa: u16, b: &[u8], pb: u16, proto: u8) -> u64 {
+    let n = a.len().min(b.len()).min(16);
+    let (a, b) = (&a[..n], &b[..n]);
+    let ((lo, lp), (hi, hp)) = if (a, pa) <= (b, pb) {
+        ((a, pa), (b, pb))
+    } else {
+        ((b, pb), (a, pa))
     };
-    let (x, y) = (end(a, pa), end(b, pb));
-    // Commutative: sum and xor of the two ends.
-    mix64(x.wrapping_add(y) ^ (x ^ y).rotate_left(17) ^ u64::from(proto))
+    let mut m = [0u8; 2 + 2 * 18];
+    m[0] = proto;
+    m[1] = n as u8;
+    let mut at = 2;
+    m[at..at + n].copy_from_slice(lo);
+    at += n;
+    m[at..at + 2].copy_from_slice(&lp.to_le_bytes());
+    at += 2;
+    m[at..at + n].copy_from_slice(hi);
+    at += n;
+    m[at..at + 2].copy_from_slice(&hp.to_le_bytes());
+    at += 2;
+    siphash24(key, &m[..at])
 }
 
 /// The shard of `hash` among `n` (multiply-shift: no division).
@@ -123,7 +136,7 @@ pub fn shard_of(hash: u64, n: u8) -> u8 {
 }
 
 /// The shard a decision record goes to, `None` if it is not one.
-pub fn record_shard(kind: u8, p: &[u8], n: u8) -> Option<u8> {
+pub fn record_shard(key: &[u8; 16], kind: u8, p: &[u8], n: u8) -> Option<u8> {
     let (alen, ports) = match kind {
         MSG_PKT_DECIDE if p.len() == DECIDE_LEN => (4, 14),
         MSG_PKT_DECIDE6 if p.len() == DECIDE6_LEN => (16, 38),
@@ -133,7 +146,7 @@ pub fn record_shard(kind: u8, p: &[u8], n: u8) -> Option<u8> {
     let dst = &p[6 + alen..6 + 2 * alen];
     let sp = u16::from_le_bytes([p[ports], p[ports + 1]]);
     let dp = u16::from_le_bytes([p[ports + 2], p[ports + 3]]);
-    Some(shard_of(flow_hash(src, sp, dst, dp, p[5]), n))
+    Some(shard_of(flow_hash(key, src, sp, dst, dp, p[5]), n))
 }
 
 unsafe fn write_whole(sys: &SyscallTable, ch: i32, b: &[u8]) -> bool {
@@ -186,7 +199,7 @@ unsafe fn route(s: &mut ShardState) {
             u32::MAX
         };
         let slot = pkt::pkt_slot(id);
-        let target = match record_shard(kind, &s.buf[HDR..total], s.shards) {
+        let target = match record_shard(&s.key, kind, &s.buf[HDR..total], s.shards) {
             Some(k) => {
                 let at = HDR
                     + if kind == MSG_PKT_DECIDE {
@@ -369,7 +382,29 @@ pub unsafe extern "C" fn module_new(
         return abi::answer::INVALID;
     }
     s.shards = n;
+    take_key(s);
     0
+}
+
+/// Draw the flow hash's key from the kernel CSPRNG; `false` while the pool
+/// is still seeding (`RETRY`), which is a wait, not a failure. Any other
+/// refusal is logged once and retried the same way.
+unsafe fn take_key(s: &mut ShardState) -> bool {
+    if s.keyed {
+        return true;
+    }
+    let sys = &*s.syscalls;
+    let rc = dev_csprng_fill(sys, s.key.as_mut_ptr(), 16);
+    if rc < 0 {
+        if rc != abi::answer::RETRY && !s.key_warned {
+            s.key_warned = true;
+            let m = b"[seam_shard] no entropy: the decision stream waits for a key";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+        }
+        return false;
+    }
+    s.keyed = true;
+    true
 }
 
 /// # Safety
@@ -380,7 +415,11 @@ pub unsafe extern "C" fn module_new(
 pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let s = &mut *(state as *mut ShardState);
     s.step_count = s.step_count.wrapping_add(1);
-    route(s);
+    if take_key(s) {
+        route(s);
+    } else {
+        s.held_unkeyed = s.held_unkeyed.wrapping_add(1);
+    }
     merge(s);
     if s.step_count.is_multiple_of(LOG_PERIOD) {
         heartbeat(s);

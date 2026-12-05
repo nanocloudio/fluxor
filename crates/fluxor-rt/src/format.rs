@@ -148,9 +148,10 @@ pub fn track_pending(written: i32, total: usize, pending_out: &mut u16, pending_
 /// it, so no module declares its own. A module ends here in a trap the
 /// kernel attributes to it, carrying the panic's location in the argument
 /// registers (`kernel_abi::trap::PANIC`): the file path's offset in the
-/// image and its length, the line and the column. The path's pointer is an
-/// image offset because the loader relocates no data; the kernel, which
-/// knows the module's image base, reads and logs it. The message is not
+/// image and its length, the line and the column. The path is named as the
+/// module addresses it: an image offset where the image runs in place, the
+/// mapped address where it is position-independent; the kernel, which knows
+/// the module's image base, reads and logs it. The message is not
 /// formatted: `core::fmt` is not linked into a module.
 #[cfg(target_os = "none")]
 #[panic_handler]
@@ -164,32 +165,7 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         ),
         None => (0, 0, 0, 0),
     };
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: a breakpoint instruction with the location in x0-x3; it does
-    // not return.
-    unsafe {
-        core::arch::asm!(
-            "brk #0xF1",
-            in("x0") file,
-            in("x1") len,
-            in("x2") line as u64,
-            in("x3") col as u64,
-            options(noreturn)
-        )
-    }
-    #[cfg(target_arch = "arm")]
-    // SAFETY: a permanently undefined instruction with the location in
-    // r0-r3; it does not return.
-    unsafe {
-        core::arch::asm!(
-            "udf #0xF1",
-            in("r0") file,
-            in("r1") len,
-            in("r2") line,
-            in("r3") col,
-            options(noreturn)
-        )
-    }
+    crate::intrinsics::trap_located(file, len, line, col)
 }
 
 /// On wasm the module logs its own location (its pointers are linear-memory

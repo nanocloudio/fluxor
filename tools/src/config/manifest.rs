@@ -476,12 +476,15 @@ fn leaves_retention(in_port: &crate::manifest::PortSpec) -> bool {
 /// Size every send pool from the graph (`send_pool_param` on an output).
 ///
 /// An instance that sets the param keeps its figure. One that leaves it
-/// unset gets 0 when no consumer of the port leaves retention to it (each
-/// keeps its own copy, or opens no stream) and it serves no workload lane
-/// (`send_pool_lanes_param`, the graph's value else the schema default);
-/// otherwise the buffers its type's default pool holds, each of the
-/// instance's `send_buffer_param`. The value is written into the entry, so
-/// it is packed, and a `heap_per_param` rule over it grows the heap by it.
+/// unset gets 0 when no consumer of the port opens a stream (each is
+/// `datagram_only`) and it serves no workload lane (`send_pool_lanes_param`,
+/// the graph's value else the schema default); one block — a stream stages
+/// what a closed window will not take in a block whether or not its
+/// consumer keeps a copy for retransmission — when every stream consumer
+/// retains its own (`retains_send`) and no lane is served; otherwise the
+/// buffers its type's default pool holds, each of the instance's
+/// `send_buffer_param`. The value is written into the entry, so it is
+/// packed, and a `heap_per_param` rule over it grows the heap by it.
 /// `default_of(entry, param)` is the param's default in the module the
 /// entry is built from (its schema, for the target); a param with none
 /// refuses the graph, since no pool can be derived from a figure that
@@ -528,19 +531,25 @@ fn derive_send_pools(
             if entry_param(module, pool_param).is_some() {
                 continue;
             }
-            let stream_consumer = edges.iter().any(|&(from, to, to_port, fpi, tpi)| {
-                from as usize == i
-                    && fpi == out_port.index
-                    && manifests
-                        .get(&module_names[to as usize])
-                        .and_then(|m| m.find_port_spec(if to_port == 1 { 2 } else { 0 }, tpi))
-                        .is_some_and(leaves_retention)
+            let consumers = edges.iter().filter_map(|&(from, to, to_port, fpi, tpi)| {
+                (from as usize == i && fpi == out_port.index)
+                    .then(|| {
+                        manifests
+                            .get(&module_names[to as usize])
+                            .and_then(|m| m.find_port_spec(if to_port == 1 { 2 } else { 0 }, tpi))
+                    })
+                    .flatten()
             });
+            let (mut streams, mut leaving) = (false, false);
+            for in_port in consumers {
+                streams |= !in_port.datagram_only;
+                leaving |= leaves_retention(in_port);
+            }
             let lanes = match out_port.send_pool_lanes_param.as_deref() {
                 Some(p) => value_of(module, p)?,
                 None => 0,
             };
-            let pool = if stream_consumer || lanes > 0 {
+            let pool = if leaving || lanes > 0 {
                 let missing = |param: &str| {
                     Error::Config(format!(
                         "module `{name}`: its port declares `{param}` for its send pool, but \
@@ -553,6 +562,8 @@ fn derive_send_pools(
                     default_of(module, buf_param).ok_or_else(|| missing(buf_param))?;
                 let buffers = pool_default.checked_div(buf_default).unwrap_or(0);
                 value_of(module, buf_param)? * buffers
+            } else if streams {
+                value_of(module, buf_param)?
             } else {
                 0
             };
@@ -570,10 +581,11 @@ fn derive_send_pools(
 ///    included) must not exceed the consumer port's `accepts_record` (the
 ///    largest it reads). Checked per wiring entry, so every consumer of a
 ///    fanned output is held to it.
-/// 2. An output that names a `send_buffer_param` retains what it sends for
-///    consumers that do not: an instance that sets that parameter — or its
-///    `send_pool_param` — to 0 may only feed consumers whose input declares
-///    `retains_send` or `datagram_only`.
+/// 2. An output that names a `send_buffer_param` holds what its streams
+///    send in blocks of it — for retransmission where the consumer keeps no
+///    copy, and behind a closed window for every consumer: an instance that
+///    sets that parameter — or its `send_pool_param` — to 0 may only feed
+///    consumers whose input declares `datagram_only`.
 fn validate_record_limits(
     config: &Value,
     edges: &[(u16, u16, u8, u8, u8)],
@@ -624,12 +636,12 @@ fn validate_record_limits(
             .iter()
             .chain(out_port.send_pool_param.iter());
         for param in retention_params {
-            if leaves_retention(in_port) && instance_param(from_name, param) == Some(0) {
+            if !in_port.datagram_only && instance_param(from_name, param) == Some(0) {
                 return Err(Error::Config(format!(
-                    "wiring[{i}] ({} → {}): `{from_name}` sets `{param}: 0`, so it keeps no \
-                     copy of what its consumers send, but `{}` does not retain what it sends \
-                     (`retains_send`) and may open a stream — a segment lost on the wire could \
-                     never be sent again. Give `{param}` a size or wire only retaining consumers.",
+                    "wiring[{i}] ({} → {}): `{from_name}` sets `{param}: 0`, so it has no block \
+                     to hold what a stream sends — for retransmission, or behind a closed \
+                     window — but `{}` may open a stream (it is not `datagram_only`). Give \
+                     `{param}` a size or wire only datagram consumers.",
                     from_specs[i], to_specs[i], to_specs[i]
                 )));
             }

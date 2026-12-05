@@ -597,6 +597,12 @@ fn generate_config_impl(
     // validate-time failure.
     validate_required_inputs_wired(&edges, &module_names, &manifests)?;
 
+    // The shape of the graph around a service: an export reached only
+    // through a tls server that verifies its client, and a tunnel whose
+    // frames enter ahead of the frame filters.
+    validate_service_ingress(config, &edges, &module_names, &manifests)?;
+    validate_tunnel_ahead_of_filters(config, &edges, &module_names, &manifests)?;
+
     // A module no wire touches is not reported: standalone modules
     // (`debug`, a monitor, an alive heartbeat) are legitimate, and nothing
     // in a manifest tells them apart from a module left unwired by mistake.
@@ -1425,7 +1431,14 @@ fn apply_heap_plan(
         let tlv = tlv.ok_or_else(|| {
             Error::Config(format!("module '{}': no packed params to size", h.name))
         })?;
-        patch_heap_cap(&h.name, &h.module, Some(&h.manifest), tlv, plan, &h.wired_ports)?;
+        patch_heap_cap(
+            &h.name,
+            &h.module,
+            Some(&h.manifest),
+            tlv,
+            plan,
+            &h.wired_ports,
+        )?;
     }
     Ok(())
 }

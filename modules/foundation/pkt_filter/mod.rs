@@ -8,9 +8,12 @@
 //!   ip.frames_tx  → pkt_filter.egress_rx → [egress_tx] → nic.frames_tx
 //!
 //! Frames are length-prefixed `[len:u16 LE][frame…]` on every port, the
-//! convention between `ip` and the NIC drivers. A frame that is not IPv4
-//! passes unjudged, as the tables are IPv4 only; a VLAN-tagged frame is
-//! dropped in policy mode, since what it carries cannot be judged.
+//! convention between `ip` and the NIC drivers. The tables are IPv4 only:
+//! in policy mode a VLAN-tagged frame is dropped, since what it carries
+//! cannot be judged, and an IPv6 frame is dropped unless the graph admits
+//! the family unjudged (`ipv6 = accept`); every other ethertype (ARP) passes.
+//! The static rules judge IPv6 as they judge IPv4, by protocol and
+//! destination port.
 //!
 //! # net.policy mode (`table`)
 //!
@@ -24,10 +27,13 @@
 //! generation it applied in full, so the table's READ state reports
 //! ENFORCED only while what is in force here is what the store holds.
 //!
-//! **Fail closed.** A table larger than [`POLICY_BUF`] (stored before this
-//! module bound) is enforced closed: every new flow is dropped (counted
-//! `closed_dropped`) until a read of it fits, and nothing is reported
-//! applied. The copy held before is never left in force in its place.
+//! **Fail closed.** From construction until the store first answers — the
+//! table, or that there is none under that name — the module is enforced
+//! closed: every new flow is dropped (counted `closed_dropped`), so nothing
+//! passes unjudged while the store is still to be read. A table larger than
+//! [`POLICY_BUF`] (stored before this module bound) is enforced closed the
+//! same way until a read of it fits, and nothing is reported applied. The
+//! copy held before is never left in force in its place.
 //!
 //! **Stateful.** Verdicts are flows', by the contract's flow model
 //! (`net::policy::flow`, `flows.rs`): a packet that matches a recorded flow
@@ -36,8 +42,10 @@
 //! host's rendering) — an ACK without SYN that matches no flow is judged like any
 //! first packet, so a default-deny table drops it, and a TCP segment whose
 //! flags TCP never sends matches no flow at all. A passed first packet
-//! records its flow (a TCP segment only when it may open one); a table full
-//! of live flows refuses the new one: its packet is dropped and counted
+//! records its flow (a TCP segment only when it may open one); when the
+//! table is full a flow nothing has answered gives up its record first
+//! (`flows_evicted`, `flows.rs`), and only a table full of answered flows
+//! refuses the new one: its packet is dropped and counted
 //! (`flows_refused`). Rejected traffic is dropped: this module originates
 //! nothing. An ICMP error whose embedded packet belongs to a recorded flow,
 //! sent back to that packet's source, passes as related.
@@ -120,6 +128,7 @@ const ACTION_ACCEPT: u8 = 1;
 
 const ETH_HLEN: usize = 14;
 const ETHERTYPE_IPV4: u16 = 0x0800;
+const ETHERTYPE_IPV6: u16 = 0x86DD;
 const ETHERTYPE_VLAN: u16 = 0x8100;
 const ETHERTYPE_QINQ: u16 = 0x88A8;
 
@@ -178,14 +187,22 @@ pub struct FilterState {
     default_action: u8,
     /// `max_flows` (param): the flow table's records.
     max_flows: u16,
+    /// `ipv6` (param): what a policy-mode IPv6 frame meets (drop, or pass
+    /// unjudged).
+    ipv6: u8,
     rules: [FilterRule; MAX_RULES],
 
     // ---- counters ----
     accepted: u32,
     dropped: u32,
-    /// New flows refused: the table held no free record.
+    /// New flows refused: the table held no free record and no unreplied
+    /// one to give up.
     flows_refused: u32,
     flows_expired: u32,
+    /// Unreplied flows given up to make room for a new one.
+    flows_evicted: u32,
+    /// IPv6 frames dropped in policy mode (`ipv6 = drop`).
+    v6_dropped: u32,
     /// Later fragments of a datagram whose first fragment did not pass.
     frag_dropped: u32,
     /// IPv4 frames whose headers do not hold together.
@@ -202,8 +219,9 @@ pub struct FilterState {
     attached: u8,
     /// Which buffer is in force; a read lands in the other.
     live: u8,
-    /// The store holds more of the table than [`POLICY_BUF`]: enforced
-    /// closed.
+    /// Enforced closed: no new flow passes. From construction until the
+    /// store first answers (a table it holds, or none under that name),
+    /// and whenever the store holds more of the table than [`POLICY_BUF`].
     closed: bool,
     len: u16,
     _pad: u16,
@@ -628,6 +646,12 @@ unsafe fn judge_policy(s: &mut FilterState, f: &[u8], now: u32) -> bool {
     match b16(f, 12) {
         ETHERTYPE_IPV4 => {}
         ETHERTYPE_VLAN | ETHERTYPE_QINQ => return false,
+        // The table judges IPv4 alone: an IPv6 frame passes only where the
+        // graph admits the family unjudged.
+        ETHERTYPE_IPV6 if s.ipv6 == ACTION_DROP => {
+            s.v6_dropped = s.v6_dropped.wrapping_add(1);
+            return false;
+        }
         _ => return true,
     }
     let Some(ip) = ip4_at(f, ETH_HLEN) else {
@@ -696,24 +720,50 @@ unsafe fn judge_packet(s: &mut FilterState, seen: &Seen, now: u32) -> bool {
     }
 }
 
+/// An IPv6 packet's transport header at `at`: `(next header, destination
+/// port)`, the port 0 unless the header is TCP or UDP reached through
+/// hop-by-hop, routing or destination options alone. A fragment or any
+/// other header is judged by its protocol number with port 0, as an IPv4
+/// packet without ports is.
+fn ip6_transport(f: &[u8], at: usize) -> (u8, u16) {
+    if b8(f, at) >> 4 != 6 || at + 40 > f.len() {
+        return (0, 0);
+    }
+    let mut next = b8(f, at + 6);
+    let mut off = at + 40;
+    let mut walked = 0;
+    while (next == 0 || next == 43 || next == 60) && walked < 4 && off + 8 <= f.len() {
+        let ext_len = (usize::from(b8(f, off + 1)) + 1) * 8;
+        next = b8(f, off);
+        off += ext_len;
+        walked += 1;
+    }
+    if (next == np::rule::PROTO_TCP || next == np::rule::PROTO_UDP) && off + 4 <= f.len() {
+        (next, b16(f, off + 2))
+    } else {
+        (next, 0)
+    }
+}
+
 /// The static rules' verdict on the frame in `f`.
 fn judge_static(s: &FilterState, f: &[u8]) -> bool {
     if s.rule_count == 0 {
         return s.default_action != ACTION_DROP;
     }
-    let (proto, dport) = match (b16(f, 12) == ETHERTYPE_IPV4)
-        .then(|| ip4_at(f, ETH_HLEN))
-        .flatten()
-    {
-        Some(ip)
-            if ip.frag_off == 0
-                && (ip.proto == np::rule::PROTO_TCP || ip.proto == np::rule::PROTO_UDP)
-                && ip.l4_len >= 4 =>
-        {
-            (ip.proto, b16(f, ip.l4 + 2))
-        }
-        Some(ip) => (ip.proto, 0),
-        None => (0, 0),
+    let (proto, dport) = match b16(f, 12) {
+        ETHERTYPE_IPV4 => match ip4_at(f, ETH_HLEN) {
+            Some(ip)
+                if ip.frag_off == 0
+                    && (ip.proto == np::rule::PROTO_TCP || ip.proto == np::rule::PROTO_UDP)
+                    && ip.l4_len >= 4 =>
+            {
+                (ip.proto, b16(f, ip.l4 + 2))
+            }
+            Some(ip) => (ip.proto, 0),
+            None => (0, 0),
+        },
+        ETHERTYPE_IPV6 => ip6_transport(f, ETH_HLEN),
+        _ => (0, 0),
     };
     let mut i = 0usize;
     while i < s.rule_count as usize && i < MAX_RULES {
@@ -825,6 +875,9 @@ pub unsafe extern "C" fn module_new(
         s.tx_out = -1;
     }
     if s.table_len > 0 {
+        // Closed until the store answers: nothing passes unjudged while
+        // the table is still to be read.
+        s.closed = true;
         let mut seed = [0u8; 4];
         // The flow table's hash seed: one an attacker could predict lets
         // them aim collisions at a bucket, so without the pool's bytes the
@@ -893,6 +946,8 @@ pub struct Counters {
     pub dropped: u32,
     pub flows_refused: u32,
     pub flows_expired: u32,
+    pub flows_evicted: u32,
+    pub v6_dropped: u32,
     pub frag_dropped: u32,
     pub malformed: u32,
     pub closed_dropped: u32,
@@ -910,6 +965,8 @@ pub unsafe fn counters(state: *const u8) -> Counters {
         dropped: s.dropped,
         flows_refused: s.flows_refused,
         flows_expired: s.flows_expired,
+        flows_evicted: s.flows_evicted,
+        v6_dropped: s.v6_dropped,
         frag_dropped: s.frag_dropped,
         malformed: s.malformed,
         closed_dropped: s.closed_dropped,

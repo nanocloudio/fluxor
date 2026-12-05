@@ -66,23 +66,63 @@ pub enum TxnStep {
     Done = 2,
 }
 
+/// Where a write's data sits in `txn_buf`: after the transfer's word count
+/// and the command word. A frame built here goes to the bus with no further
+/// copy (`txn_write_prepared`).
+pub const TXN_DATA_OFF: usize = 8;
+
+/// The data region of `txn_buf`, for a caller building a frame in place.
+/// Valid only while no transaction is in flight (`txn_step == Idle`): the
+/// buffer is the DMA source until then. Holds `MAX_FRAME_SIZE` bytes.
+pub fn txn_data_ptr_mut(s: &mut Cyw43State) -> *mut u8 {
+    // SAFETY: `TXN_DATA_OFF + MAX_FRAME_SIZE + 4 == TXN_BUF_LEN`, so the
+    // region lies inside the buffer.
+    unsafe { s.txn_buf.as_mut_ptr().add(TXN_DATA_OFF) }
+}
+
 /// Start a gSPI write transaction.
 ///
-/// Builds command + data into the TX buffer, asserts CS and starts the
-/// transfer, which runs on DMA. Returns 0 once started, <0 on error.
+/// Copies `data` into the TX buffer and starts the transfer
+/// (`txn_write_prepared`). Returns 0 once started, <0 on error.
+pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &[u8]) -> i32 {
+    if s.txn_step != TxnStep::Idle {
+        return super::abi::answer::FAILED; // Transaction already in progress
+    }
+    let size = data.len();
+    if size > MAX_FRAME_SIZE {
+        return super::abi::answer::NOT_FOUND;
+    }
+    let dst = s.txn_buf.as_mut_ptr().add(TXN_DATA_OFF);
+    let mut i = 0;
+    while i < size {
+        *dst.add(i) = *data.as_ptr().add(i);
+        i += 1;
+    }
+    txn_write_prepared(s, function, address, size)
+}
+
+/// Start a gSPI write transaction whose `size` data bytes are already at
+/// `txn_buf[TXN_DATA_OFF..]` (`txn_data_ptr_mut`).
+///
+/// Builds the words around the data, asserts CS and starts the transfer,
+/// which runs on DMA. Returns 0 once started, <0 on error.
 ///
 /// TX buffer layout: [tx_words(4)] [cmd(4)] [data(padded)] [rx_words=0(4)]
 ///
 /// Leaves txn_step = WaitPio; `txn_poll()` collects the result on a later
 /// step and releases CS.
-pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &[u8]) -> i32 {
+pub unsafe fn txn_write_prepared(
+    s: &mut Cyw43State,
+    function: u32,
+    address: u32,
+    size: usize,
+) -> i32 {
     let sys = &*s.syscalls;
 
     if s.txn_step != TxnStep::Idle {
         return super::abi::answer::FAILED; // Transaction already in progress
     }
 
-    let size = data.len();
     // The frame, padded to a word, plus the transfer's three header words
     // must fit the transaction buffer.
     let data_padded = (size + 3) & !3;
@@ -111,16 +151,10 @@ pub unsafe fn txn_write(s: &mut Cyw43State, function: u32, address: u32, data: &
     s.txn_buf[6] = cmd_bytes[2];
     s.txn_buf[7] = cmd_bytes[3];
 
-    // Copy data after command
-    let mut i = 0;
-    while i < size {
-        s.txn_buf[8 + i] = data[i];
-        i += 1;
-    }
-
-    // Zero-pad to 4-byte boundary
+    // Zero-pad the data to a 4-byte boundary
+    let mut i = size;
     while i < data_padded {
-        s.txn_buf[8 + i] = 0;
+        s.txn_buf[TXN_DATA_OFF + i] = 0;
         i += 1;
     }
 
@@ -588,6 +622,30 @@ pub fn rxn_u8(s: &Cyw43State) -> u8 {
     unsafe { *p }
 }
 
+/// The status word the chip clocks out after every read response
+/// (`STATUS_ENABLE` in `BUS_CONFIG_INIT`): the same register a status read
+/// returns, as of the end of this transfer. Taking it from a completed
+/// F2/F3 read says whether another packet waits, and how long it is,
+/// without a transaction of its own.
+pub fn rxn_status(s: &Cyw43State) -> u32 {
+    status_word_at(
+        &s.rxn_buf,
+        s.txn_rx_skip_words as usize,
+        s.txn_rx_payload_len as usize,
+    )
+}
+
+/// The trailing status word of a read response laid out in `buf`:
+/// `skip_words` padding words, `payload_len` bytes padded to a word, then
+/// the status. Zero when the buffer is too short to hold it.
+pub fn status_word_at(buf: &[u8], skip_words: usize, payload_len: usize) -> u32 {
+    let off = skip_words * 4 + ((payload_len + 3) & !3);
+    if off + 4 > buf.len() {
+        return 0;
+    }
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
 // ============================================================================
 // Backplane Operations
 // ============================================================================
@@ -816,19 +874,17 @@ pub unsafe fn build_ioctl_header_get(
     SDPCM_HEADER_LEN + CDC_HEADER_LEN
 }
 
-/// Build an SDPCM data frame header (for TX ethernet frames).
+/// Build an SDPCM data frame header (for TX ethernet frames) at `p`, ahead
+/// of a payload the caller has already placed at `p + SDPCM_HEADER_LEN +
+/// BDC_HEADER_LEN`.
 ///
 /// Returns the total header length (SDPCM + BDC).
 ///
 /// # Safety
-/// `buf` must point to a writable frame buffer.
-pub unsafe fn build_data_header(
-    buf: &mut [u8; super::MAX_FRAME_SIZE],
-    sdpcm_seq: u8,
-    payload_len: usize,
-) -> usize {
+/// `p` must point to at least `SDPCM_HEADER_LEN + BDC_HEADER_LEN` writable
+/// bytes.
+pub unsafe fn build_data_header(p: *mut u8, sdpcm_seq: u8, payload_len: usize) -> usize {
     let total_len = SDPCM_HEADER_LEN + BDC_HEADER_LEN + payload_len;
-    let p = buf.as_mut_ptr();
 
     *p.add(0) = (total_len & 0xFF) as u8;
     *p.add(1) = ((total_len >> 8) & 0xFF) as u8;

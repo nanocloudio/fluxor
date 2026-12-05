@@ -23,8 +23,8 @@ grants = ["timer.discipline"]
 # at most half the kernel's 1 h anchor staleness). A round that does not
 # anchor retries after `retry_s` (at least 15 s), doubling per consecutive
 # failure up to `poll_s`. A kiss-o'-death answering our request is obeyed:
-# `DENY` / `RSTR` stop all requests to that server, `RATE` holds it off for
-# a poll interval.
+# `DENY` / `RSTR` hold that server off for an hour (`KOD_DENY_HOLD_S`), `RATE`
+# for a poll interval.
 #
 # Privileged (`timer.discipline`): DISCIPLINE decides every validity window on
 # the node. Unauthenticated NTP is the same trust a desktop OS gives its time daemon

@@ -25,19 +25,45 @@
 // that may be the reason the path is in doubt.
 //
 // A standby that stops answering does not hold the connection silent for
-// ever: past `CONT_HORIZON_MS` of wall clock the mirror is abandoned, the coordinator
-// is told, and the packet the horizon was holding still goes to the peer,
-// a packet number having been spent on it.
+// ever: past `CONT_HORIZON_MS` of wall clock the mirror is abandoned, the
+// coordinator is told, and the packet the horizon was holding still goes
+// to the peer, a packet number having been spent on it. The connection
+// then runs on inside the block the directory granted it, and when that
+// runs out it waits for the next grant: a primary never grants itself a
+// number once the directory has been the one granting them, because the
+// directory's floor for the next owner is the end of what it granted.
+//
+// ─── Ownership ────────────────────────────────────────────────────────
+//
+// Every command names the flow's epoch, and the connection compares it:
+// RETIRE below the connection's epoch is stale and refused; CUT_EXPORT,
+// QUIESCE and ABORT must name the epoch exactly (a lower one is
+// STATUS_STALE_EPOCH, a higher one STATUS_CORRUPT — epochs advance only
+// through ACTIVATE). ACTIVATE carries the directory's floor for the flow's
+// 1-RTT numbers — the end of every block it ever granted — and the
+// activated connection resumes from it, never from the shadow's mirrored
+// view (a floor below that view is refused: the directory cannot be behind
+// what the primary emitted). A retired flow leaves a tombstone, flow and
+// epoch, and no PAIR_PREPARE or ACTIVATE at or below that epoch is
+// accepted for it again.
 //
 // ─── Canonical checkpoint record (CT_QUIC) ─────────────────────────────
 //
 // One connection's continuity state, serialized into a bounded buffer and
 // chunked over `cont_out` (CHECKPOINT_CHUNK_MAX bytes/chunk, CRC32 over the
-// chunk stream, SHA-256 over the whole record). Live secrets NEVER appear
-// raw: the traffic-secret set is sealed with the vault AEAD under the
-// labelled key `quic-continuity`, AAD = flow_id ‖ epoch, and only a vault
-// holding the same key opens it. CIDs are preserved verbatim — a takeover
-// that re-minted them would be unroutable to the peer.
+// chunk stream, SHA-256 over the whole record). The record is a clear part
+// — what the anchor surface reads to route and place the flow
+// (`quic_continuity`'s view) — followed by one sealed set holding
+// everything only the next owner may see: the traffic secrets and PSK, the
+// stateless-reset tokens, the retained last-emitted packet and every
+// stream's buffered bytes. The set is sealed with the vault AEAD under the
+// flow's `quic-continuity` key, in place in the record, with AAD =
+// flow_id ‖ epoch ‖ CT_QUIC ‖ CONT_SEAL_CHECKPOINT ‖ ckpt_gen ‖ floor ‖
+// SHA-256(clear part): a sealed set opens only against the clear part it
+// was sealed with, under the checkpoint generation and the packet-number
+// floor the record was cut at, so neither a lowered floor nor a re-presented
+// older record under a later generation opens. CIDs are preserved verbatim
+// — a takeover that re-minted them would be unroutable to the peer.
 //
 //   magic          [4]  = b"QKRC"
 //   flow_id        [16]
@@ -48,10 +74,10 @@
 //   original_dcid  u8 len + len bytes          preserved verbatim (Initial keys)
 //   peer_ip        [16] peer_port u16  (IPv6, or IPv4 IPv4-mapped)
 //   connection IDs: our_cid_seq u64, next_cid_seq u64,
-//     alt_cid (u8 len + bytes), alt_cid_seq u64, alt_reset_token [16],
+//     alt_cid (u8 len + bytes), alt_cid_seq u64,
 //     alt flags u8 (bit0 issued, bit1 NEW_CONNECTION_ID owed),
 //     peer_cid_seq u64, spare_peer_cid (u8 len + bytes), spare_seq u64,
-//     spare_reset_token [16], peer_dcid_seq u64,
+//     peer_dcid_seq u64,
 //     retire_count u8, then count × seq u64
 //   stream numbering: next_bidi_idx u64, next_uni_idx u64,
 //     peer_bidi_finished base u64 + bits u64, peer_uni_finished base u64 +
@@ -76,17 +102,21 @@
 //   congestion (exported; the importer starts afresh):
 //     congestion_window u64, ssthresh u64, bytes_in_flight u64
 //   key_phase u8, secret_len u8
-//   retained last_emitted: last_emitted_pn u64, len u16, bytes
-//   streams: count u8, then each
-//     kind u8 (1=uni,2=bidi), locally_initiated u8, stream_id u64, handle u32,
-//     send_base u64, send_sent u64, recv_off u64, send_fin u8, recv_fin u8,
-//     flow_send_max u64, flow_recv_max u64, flow_recv_consumed u64,
-//     send_buf_len u16 + bytes, recv_buf_len u16 + bytes
-//   sealed secret set: sealed_len u16 + sealed bytes, whose plaintext is
+//   ── end of the clear part; its SHA-256 is in the seal's AAD ──
+//   sealed set: sealed_len u16, then nonce [12] ‖ ciphertext ‖ tag [16],
+//     whose plaintext is
+//     alt_reset_token [16] ‖ spare_reset_token [16]
 //     read_secret[secret_len] ‖ write_secret ‖ next_read_secret ‖
-//     next_write_secret ‖ read_hp ‖ write_hp ‖ prev_read_valid u8 ‖
-//     prev_read key ‖ iv ‖ hp ‖ psk_len u8 ‖ psk[48] ‖ psk_id_len u16 ‖
-//     psk_id
+//       next_write_secret ‖ read_hp ‖ write_hp ‖ prev_read_valid u8 ‖
+//       prev_read key ‖ iv ‖ hp ‖ psk_len u8 ‖ psk[48] ‖ psk_id_len u16 ‖
+//       psk_id
+//     retained last_emitted: last_emitted_pn u64, len u16, bytes
+//     streams: count u8, then each
+//       kind u8 (1=uni,2=bidi), locally_initiated u8, stream_id u64,
+//       handle u32, send_base u64, send_sent u64, recv_off u64,
+//       send_fin u8, recv_fin u8, flow_send_max u64, flow_recv_max u64,
+//       flow_recv_consumed u64, send_buf_len u16 + bytes,
+//       recv_buf_len u16 + bytes
 //
 // Import validates the magic, every length as it decodes (a short read is
 // STATUS_CORRUPT), and impossible relations (largest_recv > next_send_pn,
@@ -120,11 +150,18 @@ pub const CHECKPOINT_RECORD_MAX: usize = 49152;
 pub const CONT_LABEL: &[u8] = b"quic-continuity";
 /// Bytes the vault adds to a sealed plaintext: a 12-byte nonce and a
 /// 16-byte tag.
-const CONT_SEAL_OVERHEAD: usize = 12 + 16;
-/// Sealed-secret plaintext ceiling: 4×48 traffic secrets + psk + identity.
-/// Largest sealed plaintext: four traffic secrets, both header-protection
-/// keys, the previous read phase's keys and whether they are live, the PSK
-/// and its identity.
+const CONT_SEAL_OVERHEAD: usize = kv::aead::NONCE_LEN + kv::aead::TAG_LEN;
+/// The kind byte in a seal's AAD naming a checkpoint record's sealed set.
+const CONT_SEAL_CHECKPOINT: u8 = 1;
+/// Seal AAD: flow ‖ epoch ‖ CT_QUIC ‖ kind ‖ ckpt_gen ‖ floor ‖ SHA-256 of
+/// the record's clear part.
+const CONT_AAD_LEN: usize = CONT_FLOW_ID_BYTES + 4 + 1 + 1 + 4 + 8 + 32;
+/// Retired flows remembered, flow and epoch: a PAIR_PREPARE or ACTIVATE at
+/// or below a tombstone's epoch is stale.
+const CONT_TOMBSTONES: usize = 8;
+/// The sealed set's secret portion: four traffic secrets, both
+/// header-protection keys, the previous read phase's keys and whether they
+/// are live, the PSK and its identity.
 pub const CONT_SECRET_PT_MAX: usize = 4 * 48
     + 2 * QUIC_HP_KEY_LEN
     + (QUIC_KEY_LEN + QUIC_IV_LEN + QUIC_HP_KEY_LEN)
@@ -203,6 +240,11 @@ pub struct ContinuityState {
     last_fence_gen: u32,
     /// Activations that began validating the client's path.
     pub path_checks: u32,
+    /// Flows retired here and the epoch each was retired at, a ring the
+    /// oldest entry leaves first. Nothing for a flow is prepared or
+    /// activated at or below its tombstone's epoch.
+    tombstones: [([u8; CONT_FLOW_ID_BYTES], u32); CONT_TOMBSTONES],
+    tombstone_next: u8,
     /// Continuity keys (`custody.rs`): per-flow derived, unwrapped and
     /// recipient keys; the master and the custody identity.
     keys: [ContKey; QCONT_KEYS],
@@ -251,6 +293,8 @@ unsafe fn continuity_init(s: &mut QuicState) {
     }
     s.continuity.last_fence_gen = 0;
     s.continuity.path_checks = 0;
+    s.continuity.tombstones = [([0; CONT_FLOW_ID_BYTES], 0); CONT_TOMBSTONES];
+    s.continuity.tombstone_next = 0;
     s.continuity.keys = [EMPTY_CONT_KEY; QCONT_KEYS];
     s.continuity.key_stamp = 0;
     s.continuity.master = -1;
@@ -374,12 +418,152 @@ unsafe fn cont_vault_key(s: &mut QuicState, flow: &[u8; CONT_FLOW_ID_BYTES], epo
     cont_flow_key(s, flow, epoch)
 }
 
-/// AAD binding a sealed secret set to its flow and ownership epoch.
-fn cont_aad(flow_id: &[u8; CONT_FLOW_ID_BYTES], epoch: u32) -> [u8; CONT_FLOW_ID_BYTES + 4] {
-    let mut aad = [0u8; CONT_FLOW_ID_BYTES + 4];
-    aad[..CONT_FLOW_ID_BYTES].copy_from_slice(flow_id);
-    aad[CONT_FLOW_ID_BYTES..].copy_from_slice(&epoch.to_le_bytes());
+/// AAD binding a sealed set to its flow, ownership epoch, transport, kind,
+/// checkpoint generation, packet-number floor and the clear part of the
+/// record it rides in.
+fn cont_aad(
+    flow_id: &[u8; CONT_FLOW_ID_BYTES],
+    epoch: u32,
+    kind: u8,
+    ckpt_gen: u32,
+    floor: u64,
+    clear: &[u8],
+) -> [u8; CONT_AAD_LEN] {
+    let mut aad = [0u8; CONT_AAD_LEN];
+    let mut p = 0;
+    aad[p..p + CONT_FLOW_ID_BYTES].copy_from_slice(flow_id);
+    p += CONT_FLOW_ID_BYTES;
+    aad[p..p + 4].copy_from_slice(&epoch.to_le_bytes());
+    p += 4;
+    aad[p] = sc::CT_QUIC;
+    p += 1;
+    aad[p] = kind;
+    p += 1;
+    aad[p..p + 4].copy_from_slice(&ckpt_gen.to_le_bytes());
+    p += 4;
+    aad[p..p + 8].copy_from_slice(&floor.to_le_bytes());
+    p += 8;
+    aad[p..p + 32].copy_from_slice(&record_sha256(clear));
     aad
+}
+
+/// Seal the plaintext at `buf[NONCE_LEN..NONCE_LEN + pt_len]` in place
+/// under `handle` with `aad`: `buf` then holds `nonce ‖ ciphertext ‖ tag`,
+/// so it must hold at least `pt_len + CONT_SEAL_OVERHEAD` bytes. Answers
+/// the sealed length, or 0 — the plaintext zeroized — when the vault
+/// refused.
+unsafe fn seal_in_place(
+    sys: &SyscallTable,
+    handle: i32,
+    aad: &[u8],
+    buf: &mut [u8],
+    pt_len: usize,
+) -> usize {
+    use kv::aead as a;
+    let need = pt_len + CONT_SEAL_OVERHEAD;
+    if buf.len() < need || pt_len > a::MAX_LEN - a::TAG_LEN {
+        let n = buf.len().min(a::NONCE_LEN + pt_len);
+        zero_bytes(&mut buf[..n]);
+        return 0;
+    }
+    // The vault seals where the plaintext lies and appends the tag; the
+    // nonce it drew goes in front, in the room left for it.
+    let mut arg = [0u8; a::MAX_ARG];
+    let Some(n) = a::encode(&mut arg, &[0; a::NONCE_LEN], pt_len as u32, aad) else {
+        zero_bytes(&mut buf[..need]);
+        return 0;
+    };
+    let body = &mut buf[a::NONCE_LEN..need];
+    let rc = (sys.provider_call)(
+        handle,
+        kv::AEAD_SEAL,
+        arg.as_mut_ptr(),
+        n,
+        body.as_mut_ptr(),
+        body.len(),
+    );
+    let Some(nonce) = a::nonce(&arg) else {
+        zero_bytes(&mut buf[..need]);
+        return 0;
+    };
+    if rc != (pt_len + a::TAG_LEN) as i32 {
+        zero_bytes(&mut buf[..need]);
+        return 0;
+    }
+    buf[..a::NONCE_LEN].copy_from_slice(&nonce);
+    need
+}
+
+/// Open `buf` (`nonce ‖ ciphertext ‖ tag`, as [`seal_in_place`] left it)
+/// in place under `handle` with `aad`. Answers the plaintext length, the
+/// plaintext at `buf[NONCE_LEN..]`, or 0 when the tag does not verify.
+unsafe fn open_in_place(sys: &SyscallTable, handle: i32, aad: &[u8], buf: &mut [u8]) -> usize {
+    use kv::aead as a;
+    if buf.len() < CONT_SEAL_OVERHEAD || buf.len() - a::NONCE_LEN > a::MAX_LEN {
+        return 0;
+    }
+    let mut nonce = [0u8; a::NONCE_LEN];
+    nonce.copy_from_slice(&buf[..a::NONCE_LEN]);
+    let sealed_len = buf.len() - a::NONCE_LEN;
+    let mut arg = [0u8; a::MAX_ARG];
+    let Some(n) = a::encode(&mut arg, &nonce, sealed_len as u32, aad) else {
+        return 0;
+    };
+    let body = &mut buf[a::NONCE_LEN..];
+    let rc = (sys.provider_call)(
+        handle,
+        kv::AEAD_OPEN,
+        arg.as_mut_ptr(),
+        n,
+        body.as_mut_ptr(),
+        body.len(),
+    );
+    if rc < 0 || rc as usize != sealed_len - a::TAG_LEN {
+        return 0;
+    }
+    rc as usize
+}
+
+/// Zeroize a buffer that held plaintext secrets.
+fn zero_bytes(buf: &mut [u8]) {
+    let mut z = 0;
+    while z < buf.len() {
+        // SAFETY: `z` is inside `buf`; the volatile write keeps the
+        // zeroing from being elided as a dead store.
+        unsafe { core::ptr::write_volatile(&mut buf[z], 0) };
+        z += 1;
+    }
+}
+
+/// Remember that `flow` was retired at `epoch`.
+fn tombstone_add(s: &mut QuicState, flow: &[u8; CONT_FLOW_ID_BYTES], epoch: u32) {
+    let t = &mut s.continuity;
+    let mut i = 0;
+    while i < CONT_TOMBSTONES {
+        if t.tombstones[i].0 == *flow {
+            if epoch > t.tombstones[i].1 {
+                t.tombstones[i].1 = epoch;
+            }
+            return;
+        }
+        i += 1;
+    }
+    let at = t.tombstone_next as usize % CONT_TOMBSTONES;
+    t.tombstones[at] = (*flow, epoch);
+    t.tombstone_next = ((at + 1) % CONT_TOMBSTONES) as u8;
+}
+
+/// Whether `flow` was retired here at `epoch` or later.
+fn tombstoned(s: &QuicState, flow: &[u8], epoch: u32) -> bool {
+    let mut i = 0;
+    while i < CONT_TOMBSTONES {
+        let (f, e) = &s.continuity.tombstones[i];
+        if flow_eq(f, flow) && *f != [0; CONT_FLOW_ID_BYTES] && epoch <= *e {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 // ─── SHA-256 helper ────────────────────────────────────────────────────
@@ -395,15 +579,17 @@ fn record_sha256(data: &[u8]) -> [u8; 32] {
 
 // ─── Serialize a live connection into a checkpoint record ──────────────
 
-/// Encode connection `idx`'s continuity state into `out`, sealing its
-/// secret set under the `quic-continuity` key. Returns the record length,
-/// or 0 on refusal (handshake-in-progress / closing state, vault refusal,
-/// or an oversize record).
+/// Encode connection `idx`'s continuity state into the scratch as the
+/// checkpoint of generation `ckpt_gen`, sealing its secret set under the
+/// `quic-continuity` key. Returns the record length, or 0 on refusal
+/// (handshake-in-progress / closing state, vault refusal, or an oversize
+/// record).
 unsafe fn serialize_checkpoint(
     s: &mut QuicState,
     idx: usize,
     flow_id: &[u8; CONT_FLOW_ID_BYTES],
     epoch: u32,
+    ckpt_gen: u32,
 ) -> usize {
     if idx >= MAX_CONNS {
         return 0;
@@ -419,6 +605,8 @@ unsafe fn serialize_checkpoint(
             || c.path_validating
             || c.old_path_validating
             || c.peer_cid_starved
+            || c.one_rtt.secret_len == 0
+            || c.psk_identity_len as usize > MAX_TICKET_LEN
         {
             return 0;
         }
@@ -428,69 +616,6 @@ unsafe fn serialize_checkpoint(
         return 0;
     }
     let sys = &*s.syscalls;
-
-    // Seal the traffic-secret set first so its length is known before the
-    // record body is written.
-    let hl = s.conns[idx].one_rtt.secret_len as usize;
-    if hl == 0 {
-        return 0;
-    }
-    let mut pt = [0u8; CONT_SECRET_PT_MAX];
-    let mut pp = 0;
-    {
-        let c = &s.conns[idx];
-        pt[pp..pp + hl].copy_from_slice(&c.one_rtt.read_secret[..hl]);
-        pp += hl;
-        pt[pp..pp + hl].copy_from_slice(&c.one_rtt.write_secret[..hl]);
-        pp += hl;
-        pt[pp..pp + hl].copy_from_slice(&c.one_rtt.next_read_secret[..hl]);
-        pp += hl;
-        pt[pp..pp + hl].copy_from_slice(&c.one_rtt.next_write_secret[..hl]);
-        pp += hl;
-        // Header-protection keys are phase-invariant (RFC 9001 §6.1): they
-        // are NOT re-derivable from a rotated traffic secret, so seal them
-        // explicitly alongside the secrets.
-        pt[pp..pp + QUIC_HP_KEY_LEN].copy_from_slice(&c.one_rtt.read_keys.hp);
-        pp += QUIC_HP_KEY_LEN;
-        pt[pp..pp + QUIC_HP_KEY_LEN].copy_from_slice(&c.one_rtt.write_keys.hp);
-        pp += QUIC_HP_KEY_LEN;
-        // The previous read phase, retained across a key update so a
-        // reordered packet still decrypts: a takeover in that window would
-        // otherwise fail the peer's straggler and, with it, the connection.
-        pt[pp] = u8::from(c.one_rtt.prev_read_valid);
-        pp += 1;
-        pt[pp..pp + QUIC_KEY_LEN].copy_from_slice(&c.one_rtt.prev_read_keys.key);
-        pp += QUIC_KEY_LEN;
-        pt[pp..pp + QUIC_IV_LEN].copy_from_slice(&c.one_rtt.prev_read_keys.iv);
-        pp += QUIC_IV_LEN;
-        pt[pp..pp + QUIC_HP_KEY_LEN].copy_from_slice(&c.one_rtt.prev_read_keys.hp);
-        pp += QUIC_HP_KEY_LEN;
-        pt[pp] = c.psk_len;
-        pp += 1;
-        pt[pp..pp + 48].copy_from_slice(&c.psk);
-        pp += 48;
-        let idlen = c.psk_identity_len as usize;
-        if idlen > MAX_TICKET_LEN {
-            return 0;
-        }
-        pt[pp..pp + 2].copy_from_slice(&(idlen as u16).to_le_bytes());
-        pp += 2;
-        pt[pp..pp + idlen].copy_from_slice(&c.psk_identity[..idlen]);
-        pp += idlen;
-    }
-    let aad = cont_aad(flow_id, epoch);
-    let mut sealed = [0u8; CONT_SECRET_PT_MAX + 32];
-    let sealed_len = vault_seal(sys, handle, &aad, &pt[..pp], &mut sealed);
-    // Zeroize the plaintext secret staging.
-    let mut z = 0;
-    while z < pp {
-        core::ptr::write_volatile(&mut pt[z], 0);
-        z += 1;
-    }
-    if sealed_len == 0 {
-        return 0;
-    }
-
     let now_ms = dev_millis(sys);
     let c = &s.conns[idx];
     let mut w = Writer::new(&mut s.continuity.scratch);
@@ -505,16 +630,15 @@ unsafe fn serialize_checkpoint(
     w.u16(c.peer.port);
     // Connection IDs (RFC 9000 §5.1): ours with its sequence, the spare we
     // issued, the peer's in use and its spare, and retirements still owed.
+    // The reset tokens are in the sealed set.
     w.u64(c.our_cid_seq);
     w.u64(c.next_cid_seq);
     w.cid(&c.alt_cid, c.alt_cid_len);
     w.u64(c.alt_cid_seq);
-    w.bytes(&c.alt_cid_reset_token);
     w.u8(u8::from(c.alt_cid_issued) | u8::from(c.new_cid_tx_pending) << 1);
     w.u64(c.peer_cid_seq);
     w.cid(&c.spare_peer_cid, c.spare_peer_cid_len);
     w.u64(c.spare_peer_cid_seq);
-    w.bytes(&c.spare_peer_reset_token);
     w.u64(c.peer_dcid_seq);
     w.u8(c.retire_len);
     let mut q = 0;
@@ -600,14 +724,49 @@ unsafe fn serialize_checkpoint(
     w.u64(c.congestion_window);
     w.u64(c.ssthresh);
     w.u64(c.bytes_in_flight);
-    // Key phase + retained last-emitted ciphertext for retransmission.
     w.u8(c.one_rtt.key_phase);
     w.u8(c.one_rtt.secret_len);
+    if !w.ok {
+        return 0;
+    }
+    // End of the clear part. The sealed set follows its length field, and
+    // is written as plaintext where its ciphertext will lie, past the room
+    // for the nonce the vault draws, then sealed there: a connection's
+    // buffers never pass through a step's frame.
+    let clear_len = w.pos;
+    let seal_at = clear_len + 2;
+    let pt_at = seal_at + kv::aead::NONCE_LEN;
+    w.pos = pt_at;
+    let hl = c.one_rtt.secret_len as usize;
+    w.bytes(&c.alt_cid_reset_token);
+    w.bytes(&c.spare_peer_reset_token);
+    w.bytes(&c.one_rtt.read_secret[..hl]);
+    w.bytes(&c.one_rtt.write_secret[..hl]);
+    w.bytes(&c.one_rtt.next_read_secret[..hl]);
+    w.bytes(&c.one_rtt.next_write_secret[..hl]);
+    // Header-protection keys are phase-invariant (RFC 9001 §6.1): they are
+    // NOT re-derivable from a rotated traffic secret, so they travel
+    // alongside the secrets.
+    w.bytes(&c.one_rtt.read_keys.hp);
+    w.bytes(&c.one_rtt.write_keys.hp);
+    // The previous read phase, retained across a key update so a reordered
+    // packet still decrypts: a takeover in that window would otherwise fail
+    // the peer's straggler and, with it, the connection.
+    w.u8(u8::from(c.one_rtt.prev_read_valid));
+    w.bytes(&c.one_rtt.prev_read_keys.key);
+    w.bytes(&c.one_rtt.prev_read_keys.iv);
+    w.bytes(&c.one_rtt.prev_read_keys.hp);
+    w.u8(c.psk_len);
+    w.bytes(&c.psk);
+    let idlen = c.psk_identity_len as usize;
+    w.u16(idlen as u16);
+    w.bytes(&c.psk_identity[..idlen]);
+    // Retained last-emitted ciphertext for retransmission.
     w.u64(c.one_rtt.last_emitted_pn);
     let lel = c.one_rtt.last_emitted_len.min(c.one_rtt.last_emitted.len());
     w.u16(lel as u16);
     w.bytes(&c.one_rtt.last_emitted[..lel]);
-    // Streams (open uni + bidi).
+    // Streams (open uni + bidi), buffers included.
     let mut count = 0u8;
     let mut k = 0;
     while k < MAX_UNI_STREAMS {
@@ -672,29 +831,49 @@ unsafe fn serialize_checkpoint(
         }
         k += 1;
     }
-    // Sealed secret set (traffic secrets + live PSK), never raw.
-    w.u16(sealed_len as u16);
-    w.bytes(&sealed[..sealed_len]);
-    if !w.ok {
+    let pt_len = w.pos - pt_at;
+    let ok = w.ok;
+    let scratch = &mut s.continuity.scratch;
+    if !ok || pt_at + pt_len + kv::aead::TAG_LEN > scratch.len() {
+        let end = scratch.len().min(pt_at + pt_len);
+        zero_bytes(&mut scratch[pt_at..end]);
         return 0;
     }
-    w.pos
+    let Some((clear, rest)) = scratch.split_at_mut_checked(seal_at) else {
+        return 0;
+    };
+    let aad = cont_aad(
+        flow_id,
+        epoch,
+        CONT_SEAL_CHECKPOINT,
+        ckpt_gen,
+        hw,
+        &clear[..clear_len],
+    );
+    let sealed_len = seal_in_place(sys, handle, &aad, rest, pt_len);
+    if sealed_len == 0 {
+        return 0;
+    }
+    clear[clear_len..seal_at].copy_from_slice(&(sealed_len as u16).to_le_bytes());
+    seal_at + sealed_len
 }
 
 // ─── Import a checkpoint record into a shadow connection ───────────────
 
-/// Validate and deserialize `record` into shadow `conn`, opening the sealed
-/// secret set under the `quic-continuity` key. Returns a `sc::STATUS_*`
-/// code; anything but `STATUS_OK` means the shadow is discarded whole
-///. The staged connection is left NON-EMITTING (a shadow phase) —
-/// it becomes live only at ACTIVATE.
+/// Validate and deserialize `record` — the checkpoint of generation
+/// `ckpt_gen` — into shadow `conn`, opening its sealed set in place under
+/// the `quic-continuity` key. Returns a `sc::STATUS_*` code; anything but
+/// `STATUS_OK` means the shadow is discarded whole. The sealed region of
+/// `record` is zeroized whichever way it ends. The staged connection is
+/// left NON-EMITTING (a shadow phase) — it becomes live only at ACTIVATE.
 unsafe fn import_checkpoint(
     sys: &SyscallTable,
     handle: i32,
     conn: &mut QuicConnection,
     flow_id: &[u8; CONT_FLOW_ID_BYTES],
     epoch: u32,
-    record: &[u8],
+    ckpt_gen: u32,
+    record: &mut [u8],
 ) -> u8 {
     if handle < 0 {
         return sc::STATUS_CORRUPT;
@@ -775,10 +954,6 @@ unsafe fn import_checkpoint(
         None => return sc::STATUS_CORRUPT,
     }
     rd_u64!(conn.alt_cid_seq);
-    match r.take(16) {
-        Some(t) => conn.alt_cid_reset_token.copy_from_slice(t),
-        None => return sc::STATUS_CORRUPT,
-    }
     let alt_flags = match r.u8() {
         Some(v) if v <= 3 => v,
         _ => return sc::STATUS_CORRUPT,
@@ -791,10 +966,6 @@ unsafe fn import_checkpoint(
         None => return sc::STATUS_CORRUPT,
     }
     rd_u64!(conn.spare_peer_cid_seq);
-    match r.take(16) {
-        Some(t) => conn.spare_peer_reset_token.copy_from_slice(t),
-        None => return sc::STATUS_CORRUPT,
-    }
     rd_u64!(conn.peer_dcid_seq);
     let retire_len = match r.u8() {
         Some(v) if v as usize <= RETIRE_QUEUE => v,
@@ -940,6 +1111,119 @@ unsafe fn import_checkpoint(
         return sc::STATUS_CORRUPT;
     }
     conn.one_rtt.secret_len = secret_len;
+    // End of the clear part. The sealed set's length comes from the
+    // record, and is held to what the record has left before anything is
+    // opened; the AAD binds the set to the clear part just read, to the
+    // generation this import is of, and to the floor it carries.
+    let clear_len = r.pos;
+    let sealed_len = match r.u16() {
+        Some(v) => v as usize,
+        None => return sc::STATUS_CORRUPT,
+    };
+    let seal_at = r.pos;
+    if sealed_len < CONT_SEAL_OVERHEAD || seal_at + sealed_len != record.len() {
+        return sc::STATUS_CORRUPT;
+    }
+    let Some((clear, sealed)) = record.split_at_mut_checked(seal_at) else {
+        return sc::STATUS_CORRUPT;
+    };
+    let aad = cont_aad(
+        flow_id,
+        epoch,
+        CONT_SEAL_CHECKPOINT,
+        ckpt_gen,
+        next_send_pn,
+        &clear[..clear_len],
+    );
+    let n = open_in_place(sys, handle, &aad, sealed);
+    if n == 0 {
+        return sc::STATUS_CORRUPT;
+    }
+    let pt = &mut sealed[kv::aead::NONCE_LEN..kv::aead::NONCE_LEN + n];
+    let st = import_sealed_set(conn, secret_len as usize, pt);
+    zero_bytes(pt);
+    if st != sc::STATUS_OK {
+        return st;
+    }
+    // An exported connection is past its handshake (RFC 9001 §4.9).
+    conn.initial.discarded = true;
+    conn.handshake.discarded = true;
+    // Staged but NON-EMITTING: phase stays Idle until ACTIVATE promotes it.
+    // The reservation is seeded with the checkpoint's high-water as its
+    // floor and carries no grant, so no value can emit before ACTIVATE
+    // installs the post-takeover epoch and the directory's floor.
+    conn.handshake_confirmed = true;
+    conn.framed_app_surface = true;
+    conn.send_pn_res = NonceReservation::resume(epoch, next_send_pn);
+    conn.cont_epoch = epoch;
+    sc::STATUS_OK
+}
+
+/// Decode the opened sealed set `pt` into `conn`: the reset tokens, the
+/// secret set (`hl`-byte secrets), the retained last-emitted packet and the
+/// streams. The caller zeroizes `pt` afterwards.
+fn import_sealed_set(conn: &mut QuicConnection, hl: usize, pt: &[u8]) -> u8 {
+    let mut r = Reader::new(pt);
+    match r.take(16) {
+        Some(t) => conn.alt_cid_reset_token.copy_from_slice(t),
+        None => return sc::STATUS_CORRUPT,
+    }
+    match r.take(16) {
+        Some(t) => conn.spare_peer_reset_token.copy_from_slice(t),
+        None => return sc::STATUS_CORRUPT,
+    }
+    macro_rules! rd_bytes {
+        ($dst:expr, $n:expr) => {
+            match r.take($n) {
+                Some(b) => $dst.copy_from_slice(b),
+                None => return sc::STATUS_CORRUPT,
+            }
+        };
+    }
+    rd_bytes!(conn.one_rtt.read_secret[..hl], hl);
+    rd_bytes!(conn.one_rtt.write_secret[..hl], hl);
+    rd_bytes!(conn.one_rtt.next_read_secret[..hl], hl);
+    rd_bytes!(conn.one_rtt.next_write_secret[..hl], hl);
+    let mut read_hp = [0u8; QUIC_HP_KEY_LEN];
+    rd_bytes!(read_hp, QUIC_HP_KEY_LEN);
+    let mut write_hp = [0u8; QUIC_HP_KEY_LEN];
+    rd_bytes!(write_hp, QUIC_HP_KEY_LEN);
+    let prev_valid = match r.u8() {
+        Some(v) => v & 1 == 1,
+        None => return sc::STATUS_CORRUPT,
+    };
+    let mut prev_key = [0u8; QUIC_KEY_LEN];
+    let mut prev_iv = [0u8; QUIC_IV_LEN];
+    let mut prev_hp = [0u8; QUIC_HP_KEY_LEN];
+    rd_bytes!(prev_key, QUIC_KEY_LEN);
+    rd_bytes!(prev_iv, QUIC_IV_LEN);
+    rd_bytes!(prev_hp, QUIC_HP_KEY_LEN);
+    let prev = QuicKeys::new(prev_key, prev_iv, prev_hp);
+    conn.psk_len = match r.u8() {
+        Some(v) => v,
+        None => return sc::STATUS_CORRUPT,
+    };
+    rd_bytes!(conn.psk, 48);
+    let idlen = match r.u16() {
+        Some(v) if v as usize <= MAX_TICKET_LEN => v as usize,
+        _ => return sc::STATUS_CORRUPT,
+    };
+    rd_bytes!(conn.psk_identity[..idlen], idlen);
+    conn.psk_identity_len = idlen as u8;
+    // Rebuild the packet-protection keys from the opened secrets, then
+    // restore the phase-invariant header-protection keys (RFC 9001 §6.1):
+    // deriving hp from a rotated traffic secret would not match the peer.
+    conn.one_rtt.read_keys = secret_to_keys(&conn.one_rtt.read_secret[..hl]);
+    conn.one_rtt.read_keys.set_hp(read_hp);
+    conn.one_rtt.write_keys = secret_to_keys(&conn.one_rtt.write_secret[..hl]);
+    conn.one_rtt.write_keys.set_hp(write_hp);
+    conn.one_rtt.next_read_keys = next_keys(&conn.one_rtt.next_read_secret[..hl], read_hp);
+    conn.one_rtt.next_write_keys = next_keys(&conn.one_rtt.next_write_secret[..hl], write_hp);
+    conn.one_rtt.next_keys_ready = true;
+    conn.one_rtt.prev_read_keys = prev;
+    conn.one_rtt.prev_read_valid = prev_valid;
+    conn.one_rtt.keys_set = true;
+    // The retained last-emitted packet.
     let last_pn = match r.u64() {
         Some(v) => v,
         None => return sc::STATUS_CORRUPT,
@@ -951,11 +1235,7 @@ unsafe fn import_checkpoint(
     if lel > conn.one_rtt.last_emitted.len() {
         return sc::STATUS_CORRUPT;
     }
-    let leb = match r.take(lel) {
-        Some(b) => b,
-        None => return sc::STATUS_CORRUPT,
-    };
-    conn.one_rtt.last_emitted[..lel].copy_from_slice(leb);
+    rd_bytes!(conn.one_rtt.last_emitted[..lel], lel);
     conn.one_rtt.last_emitted_len = lel;
     conn.one_rtt.last_emitted_pn = last_pn;
     // Streams.
@@ -1041,8 +1321,6 @@ unsafe fn import_checkpoint(
             Some(b) => b,
             None => return sc::STATUS_CORRUPT,
         };
-        let mut sbuf = [0u8; BIDI_SEND_BUF];
-        sbuf[..sl].copy_from_slice(sbytes);
         let rl = match r.u16() {
             Some(v) => v as usize,
             None => return sc::STATUS_CORRUPT,
@@ -1054,8 +1332,6 @@ unsafe fn import_checkpoint(
             Some(b) => b,
             None => return sc::STATUS_CORRUPT,
         };
-        let mut rbuf = [0u8; 1500];
-        rbuf[..rl].copy_from_slice(rbytes);
         if kind == 1 {
             if uni_i >= MAX_UNI_STREAMS {
                 return sc::STATUS_CORRUPT;
@@ -1072,12 +1348,11 @@ unsafe fn import_checkpoint(
             st.flow.send_max_data = f_send;
             st.flow.recv_max_data = f_recv;
             st.flow.recv_consumed = f_cons;
-            import_send_half(&mut st.send, send_base, send_sent, send_fin, &sbuf[..sl]);
-            let crl = rl.min(st.recv_buf.len());
-            st.recv_buf[..crl].copy_from_slice(&rbuf[..crl]);
-            st.recv_buf_len = crl;
+            import_send_half(&mut st.send, send_base, send_sent, send_fin, sbytes);
+            st.recv_buf[..rl].copy_from_slice(rbytes);
+            st.recv_buf_len = rl;
             uni_i += 1;
-        } else if kind == 2 {
+        } else {
             if bidi_i >= MAX_BIDI_STREAMS {
                 return sc::STATUS_CORRUPT;
             }
@@ -1093,128 +1368,29 @@ unsafe fn import_checkpoint(
             st.flow.send_max_data = f_send;
             st.flow.recv_max_data = f_recv;
             st.flow.recv_consumed = f_cons;
-            import_send_half(&mut st.send, send_base, send_sent, send_fin, &sbuf[..sl]);
-            let crl = rl.min(st.recv_buf.len());
-            st.recv_buf[..crl].copy_from_slice(&rbuf[..crl]);
-            st.recv_buf_len = crl;
+            import_send_half(&mut st.send, send_base, send_sent, send_fin, sbytes);
+            st.recv_buf[..rl].copy_from_slice(rbytes);
+            st.recv_buf_len = rl;
             bidi_i += 1;
-        } else {
-            return sc::STATUS_CORRUPT;
         }
         si += 1;
     }
-    // Sealed secret set. Its length comes from the record, so it is held to
-    // what a seal of the largest secret set can be before it is staged into
-    // a fixed argument buffer.
-    let sealed_len = match r.u16() {
-        Some(v) if v as usize <= CONT_SECRET_PT_MAX + CONT_SEAL_OVERHEAD => v as usize,
-        _ => return sc::STATUS_CORRUPT,
-    };
-    let sealed = match r.take(sealed_len) {
-        Some(b) => b,
-        None => return sc::STATUS_CORRUPT,
-    };
-    let aad = cont_aad(flow_id, epoch);
-    let mut pt = [0u8; CONT_SECRET_PT_MAX];
-    let n = open_sealed::<{ CONT_SECRET_PT_MAX + CONT_SEAL_OVERHEAD }>(
-        sys, handle, &aad, sealed, &mut pt,
-    );
-    if n == 0 {
+    if r.pos != pt.len() {
         return sc::STATUS_CORRUPT;
     }
-    let hl = secret_len as usize;
-    if n < 4 * hl
-        + 2 * QUIC_HP_KEY_LEN
-        + 1
-        + QUIC_KEY_LEN
-        + QUIC_IV_LEN
-        + QUIC_HP_KEY_LEN
-        + 1
-        + 48
-        + 2
-    {
-        // Zeroize before bailing.
-        let mut z = 0;
-        while z < n {
-            core::ptr::write_volatile(&mut pt[z], 0);
-            z += 1;
-        }
-        return sc::STATUS_CORRUPT;
-    }
-    let mut pp = 0;
-    conn.one_rtt.read_secret[..hl].copy_from_slice(&pt[pp..pp + hl]);
-    pp += hl;
-    conn.one_rtt.write_secret[..hl].copy_from_slice(&pt[pp..pp + hl]);
-    pp += hl;
-    conn.one_rtt.next_read_secret[..hl].copy_from_slice(&pt[pp..pp + hl]);
-    pp += hl;
-    conn.one_rtt.next_write_secret[..hl].copy_from_slice(&pt[pp..pp + hl]);
-    pp += hl;
-    let mut read_hp = [0u8; QUIC_HP_KEY_LEN];
-    read_hp.copy_from_slice(&pt[pp..pp + QUIC_HP_KEY_LEN]);
-    pp += QUIC_HP_KEY_LEN;
-    let mut write_hp = [0u8; QUIC_HP_KEY_LEN];
-    write_hp.copy_from_slice(&pt[pp..pp + QUIC_HP_KEY_LEN]);
-    pp += QUIC_HP_KEY_LEN;
-    let prev_valid = pt[pp] & 1 == 1;
-    pp += 1;
-    let mut prev = QuicKeys::empty();
-    prev.key.copy_from_slice(&pt[pp..pp + QUIC_KEY_LEN]);
-    pp += QUIC_KEY_LEN;
-    prev.iv.copy_from_slice(&pt[pp..pp + QUIC_IV_LEN]);
-    pp += QUIC_IV_LEN;
-    prev.hp.copy_from_slice(&pt[pp..pp + QUIC_HP_KEY_LEN]);
-    pp += QUIC_HP_KEY_LEN;
-    conn.psk_len = pt[pp];
-    pp += 1;
-    conn.psk.copy_from_slice(&pt[pp..pp + 48]);
-    pp += 48;
-    let idlen = u16::from_le_bytes([pt[pp], pt[pp + 1]]) as usize;
-    pp += 2;
-    if idlen <= conn.psk_identity.len() && pp + idlen <= n {
-        conn.psk_identity[..idlen].copy_from_slice(&pt[pp..pp + idlen]);
-        conn.psk_identity_len = idlen as u8;
-    }
-    // Rebuild the packet-protection keys from the opened secrets, then
-    // restore the phase-invariant header-protection keys (RFC 9001 §6.1):
-    // deriving hp from a rotated traffic secret would not match the peer.
-    conn.one_rtt.read_keys = secret_to_keys(&conn.one_rtt.read_secret[..hl]);
-    conn.one_rtt.read_keys.hp = read_hp;
-    conn.one_rtt.write_keys = secret_to_keys(&conn.one_rtt.write_secret[..hl]);
-    conn.one_rtt.write_keys.hp = write_hp;
-    conn.one_rtt.next_read_keys = next_keys(&conn.one_rtt.next_read_secret[..hl], read_hp);
-    conn.one_rtt.next_write_keys = next_keys(&conn.one_rtt.next_write_secret[..hl], write_hp);
-    conn.one_rtt.next_keys_ready = true;
-    conn.one_rtt.prev_read_keys = prev;
-    conn.one_rtt.prev_read_valid = prev_valid;
-    conn.one_rtt.keys_set = true;
-    // An exported connection is past its handshake (RFC 9001 §4.9).
-    conn.initial.discarded = true;
-    conn.handshake.discarded = true;
-    // Zeroize the opened plaintext.
-    let mut z = 0;
-    while z < n {
-        core::ptr::write_volatile(&mut pt[z], 0);
-        z += 1;
-    }
-    // Staged but NON-EMITTING: phase stays Idle until ACTIVATE promotes it.
-    // The reservation is seeded with the checkpoint's high-water as its
-    // floor and carries no grant, so no value can emit before ACTIVATE
-    // installs the post-takeover epoch.
-    conn.handshake_confirmed = true;
-    conn.framed_app_surface = true;
-    conn.send_pn_res = NonceReservation::resume(epoch, next_send_pn);
-    conn.cont_epoch = epoch;
     sc::STATUS_OK
 }
 
 /// Promote an imported connection to a live slot under a strictly higher
-/// epoch and a non-zero fence generation. The reservation resumes at the
-/// checkpoint high-water so packet numbers never repeat across the
-/// takeover. The connection is the peer's same connection on the same
-/// validated address; what the standby lacks is the primary's view of the
-/// path, so congestion control and the round-trip estimate start afresh.
-/// Returns the live connection index, or -1 on refusal.
+/// epoch and a non-zero fence generation. `floor` is the directory's: the
+/// end of every 1-RTT block it ever granted the flow, which the reservation
+/// resumes from so packet numbers never repeat across the takeover; one
+/// below the shadow's mirrored view of the old owner's emission is refused,
+/// since the directory cannot have granted less than was emitted. The
+/// connection is the peer's same connection on the same validated address;
+/// what the standby lacks is the primary's view of the path, so congestion
+/// control and the round-trip estimate start afresh. Returns the live
+/// connection index, or -1 on refusal.
 ///
 /// `from` is copied into the live slot, not moved through the stack: a
 /// connection is too large for a step's frame. The caller clears it.
@@ -1228,8 +1404,9 @@ unsafe fn activate_shadow(
     new_epoch: u32,
     fence_gen: u32,
     prior_epoch: u32,
+    floor: u64,
 ) -> i32 {
-    if fence_gen == 0 || new_epoch <= prior_epoch {
+    if fence_gen == 0 || new_epoch <= prior_epoch || floor < shadow_floor(&*from) {
         return abi::answer::FAILED;
     }
     // The new path's challenge, from the CSPRNG or not at all: one an
@@ -1251,10 +1428,7 @@ unsafe fn activate_shadow(
         }
     };
     core::ptr::copy_nonoverlapping(from, core::ptr::addr_of_mut!(s.conns[idx]), 1);
-    // The floor the checkpoint carried, seeded into the shadow's reservation
-    // at import; any delta since may have raised it.
     let c = &mut s.conns[idx];
-    let floor = c.send_pn_res.high_water().max(c.one_rtt.next_send_pn);
     c.phase = ConnPhase::Established;
     c.cont_epoch = new_epoch;
     // A retained read phase is retained from now: the window the primary
@@ -1262,11 +1436,13 @@ unsafe fn activate_shadow(
     if c.one_rtt.prev_read_valid {
         c.one_rtt.prev_read_since_ms = dev_millis(&*s.syscalls);
     }
-    // Resume the send reservation at the floor, fenced by the new epoch.
-    // Every number below it belonged to the dead host's blocks and is never
-    // re-emitted; local self-grant starts from here.
+    // Resume the send reservation at the directory's floor, fenced by the
+    // new epoch. Every number below it belonged to the old owner's blocks
+    // and is never re-emitted; the first emission waits for the directory's
+    // grant under the new epoch — this connection's numbers are the
+    // directory's to give, never its own.
     c.send_pn_res = NonceReservation::resume(new_epoch, floor);
-    c.pn_res_durable = false;
+    c.pn_res_durable = true;
     c.one_rtt.next_send_pn = floor;
     // This host's path to the peer starts from initial congestion and RTT
     // state (RFC 9002 §B.3, §5.3); nothing it sends is in flight yet.
@@ -1311,6 +1487,12 @@ unsafe fn activate_shadow(
     s.continuity.last_fence_gen = fence_gen;
     s.continuity.path_checks = s.continuity.path_checks.wrapping_add(1);
     idx as i32
+}
+
+/// The shadow's view of what the old owner may have emitted: the floor its
+/// checkpoint carried, raised by every mirrored send since.
+fn shadow_floor(c: &QuicConnection) -> u64 {
+    c.send_pn_res.high_water().max(c.one_rtt.next_send_pn)
 }
 
 /// The flow identity of a QUIC connection the anchor surface names
@@ -1501,20 +1683,36 @@ unsafe fn find_live_by_flow(s: &QuicState, flow: &[u8]) -> Option<usize> {
     if flow.iter().all(|b| *b == 0) {
         return None;
     }
-    let mut i = 0;
-    while i < MAX_CONNS {
+    let mut k = 0;
+    while k < usize::from(s.live_n) {
+        let i = usize::from(s.live_slots[k]);
         if s.conns[i].phase != ConnPhase::Idle && &s.conns[i].cont_flow_id[..] == flow {
             return Some(i);
         }
-        i += 1;
+        k += 1;
     }
     None
 }
 
-/// QUIESCE_BEGIN / QUIESCE_STATUS on the primary: stop admitting new
-/// application delivery and report drained state. The pending
-/// counters are the outbound / inbound stream bytes still buffered.
-unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], _begin: bool) {
+/// A command's epoch against the live connection's. `Ok` when they agree;
+/// `Err(status)` with STATUS_STALE_EPOCH for a lower one and STATUS_CORRUPT
+/// for a higher one — epochs advance only through ACTIVATE.
+fn epoch_check(conn: &QuicConnection, epoch: u32) -> Result<(), u8> {
+    if epoch < conn.cont_epoch {
+        Err(sc::STATUS_STALE_EPOCH)
+    } else if epoch > conn.cont_epoch {
+        Err(sc::STATUS_CORRUPT)
+    } else {
+        Ok(())
+    }
+}
+
+/// QUIESCE_BEGIN / QUIESCE_STATUS on the primary. BEGIN stops the
+/// connection's application traffic: inbound 1-RTT packets are dropped
+/// unread, nothing is delivered and writes wait, while what is already
+/// staged drains. Both report the drained state; the pending counters are
+/// the outbound / inbound stream bytes still buffered, on every stream.
+unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], begin: bool) {
     if payload.len() < sc::FLOW_HEADER_LEN {
         return;
     }
@@ -1525,6 +1723,13 @@ unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], _begin: bool) {
         Some(i) => i,
         None => return,
     };
+    if let Err(st) = epoch_check(&s.conns[idx], epoch) {
+        cont_reply(s, &flow, epoch, sc::CR_QUIESCED, st, &[]);
+        return;
+    }
+    if begin {
+        s.conns[idx].cont_quiesced = true;
+    }
     let (out_pending, in_pending) = {
         let c = &s.conns[idx];
         let mut op: u32 = c.stream_send.len as u32;
@@ -1533,6 +1738,12 @@ unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], _begin: bool) {
         while k < MAX_BIDI_STREAMS {
             op += c.bidi_streams[k].send.len as u32;
             ip += c.bidi_streams[k].recv_buf_len as u32;
+            k += 1;
+        }
+        k = 0;
+        while k < MAX_UNI_STREAMS {
+            op += c.uni_streams[k].send.len as u32;
+            ip += c.uni_streams[k].recv_buf_len as u32;
             k += 1;
         }
         (op, ip)
@@ -1549,9 +1760,10 @@ unsafe fn cont_apply_quiesce(s: &mut QuicState, payload: &[u8], _begin: bool) {
     cont_reply(s, &flow, epoch, sc::CR_QUIESCED, sc::STATUS_OK, &body);
 }
 
-/// CUT_EXPORT on the primary: produce the full checkpoint now, emit
-/// CHECKPOINT_BEGIN / NEXT* / COMMIT on `cont_out`, then `CR_CUT` carrying
-/// the manifest (the sealed continuity object rides in the manifest body).
+/// CUT_EXPORT on the primary: produce the full checkpoint now, under the
+/// flow's next checkpoint generation, emit CHECKPOINT_BEGIN / NEXT* /
+/// COMMIT on `cont_out`, then `CR_CUT` carrying the manifest (the sealed
+/// continuity object rides in the record's tail).
 unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
     if payload.len() < sc::FLOW_HEADER_LEN {
         return;
@@ -1563,6 +1775,10 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
         Some(i) => i,
         None => return,
     };
+    if let Err(st) = epoch_check(&s.conns[idx], epoch) {
+        cont_reply(s, &flow, epoch, sc::CR_CUT, st, &[]);
+        return;
+    }
     if s.conns[idx].cont_profile == 0 {
         // Never paired: there is no profile to say whether this host stops
         // emitting at the cut or mirrors on, and either guess is unsafe.
@@ -1583,7 +1799,11 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
     {
         return;
     }
-    let n = serialize_checkpoint(s, idx, &flow, epoch);
+    // Each checkpoint of a flow has its own generation, above every one
+    // before it, so a delta or a record is never mistaken for another
+    // checkpoint's. Taken before the record is built: the seal binds it.
+    let ckpt_gen = s.conns[idx].cont_export_gen.wrapping_add(1).max(1);
+    let n = serialize_checkpoint(s, idx, &flow, epoch, ckpt_gen);
     if n == 0 {
         cont_reply(
             s,
@@ -1595,6 +1815,7 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
         );
         return;
     }
+    s.conns[idx].cont_export_gen = ckpt_gen;
     if s.conns[idx].cont_profile == sc::PROFILE_PLANNED {
         // The record above carries this host's high-water as the floor the
         // standby resumes from. That is a promise about this host: it
@@ -1603,12 +1824,11 @@ unsafe fn cont_apply_cut_export(s: &mut QuicState, payload: &[u8]) {
         // it, rather than trusting the host to stop.
         s.conns[idx].send_pn_res.void_outstanding();
     }
-    let ckpt_gen = s.conns[idx].cont_delta_no.wrapping_add(1);
     let digest = record_sha256(&s.continuity.scratch[..n]);
     let crc = crc32(&s.continuity.scratch[..n]);
     emit_checkpoint_stream(s, &flow, epoch, ckpt_gen, n, &digest, crc);
     // The cut manifest names the record and carries the sealed object
-    // (the sealed secret set already lives inside the record's tail).
+    // (the sealed set already lives inside the record's tail).
     let mut body = [0u8; 4 + 4 + 32 + 1 + 2];
     body[..4].copy_from_slice(&ckpt_gen.to_le_bytes());
     body[4..8].copy_from_slice(&(n as u32).to_le_bytes());
@@ -1720,6 +1940,32 @@ unsafe fn emit_checkpoint_stream(
 
 /// Largest delta this side emits: header, a packet number, and a packet.
 const MIRROR_DELTA_MAX: usize = sc::DELTA_APPLY_HEADER_LEN + 8 + 1500;
+
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The longest payload any `cont_in` command carries: a mirrored send
+/// delta, a checkpoint chunk with its header, a custody command with its
+/// evidence, or one of the fixed-size control records. `cont_pump` reads
+/// into a buffer of this size.
+const CONT_IN_PAYLOAD_MAX: usize = max_usize(
+    max_usize(
+        MIRROR_DELTA_MAX,
+        sc::CHECKPOINT_NEXT_HEADER_LEN + sc::CHECKPOINT_CHUNK_MAX,
+    ),
+    max_usize(
+        max_usize(VAULT_HELD_MAX, CONT_FLOW_ID_BYTES + sc::GRANT_LEN),
+        max_usize(
+            sc::PAIR_PREPARE_PAYLOAD_LEN,
+            sc::CHECKPOINT_BEGIN_PAYLOAD_LEN,
+        ),
+    ),
+);
 
 /// Put one delta on `cont_out` and advance the chain. Answers the delta
 /// number, or 0 when the channel would not take it — the chain is left
@@ -1837,8 +2083,10 @@ pub fn mirror_strict(conn: &QuicConnection) -> bool {
 /// Note an inbound 1-RTT packet under the mirror. Answers whether its
 /// acknowledgement to the peer is deferred: under the strict profile the
 /// number is held until the standby confirms the delta, and released by
-/// [`cont_apply_delta_ack`]. A hold that overflows abandons the mirror —
-/// the coordinator learns of it — rather than silently dropping a number.
+/// [`cont_apply_delta_ack`]. The hold has room, because
+/// [`recv_hold_full`] turned the datagram away before it was read when it
+/// had none; a hold found full here anyway is a transition the mirror
+/// cannot carry, and ends it like one.
 ///
 /// # Safety
 /// `sys` is the kernel's syscall table and `cont_out` a channel this
@@ -1870,6 +2118,14 @@ pub unsafe fn on_one_rtt_received(
     true
 }
 
+/// Whether the strict receive horizon on `conn` can take no further
+/// inbound packet: the pump turns the datagram away unread (the peer
+/// resends it; a loss, not the end of the pairing) rather than take a
+/// number the standby could not be told of.
+pub fn recv_hold_full(conn: &QuicConnection) -> bool {
+    mirror_strict(conn) && conn.cont_recv_hold_len as usize >= CONT_RECV_HOLD
+}
+
 /// The mirror could not carry a transition. The primary runs unmirrored
 /// from here; every hold is released, because a horizon with no standby
 /// behind it protects nothing; and the coordinator is owed an abort so the
@@ -1880,7 +2136,17 @@ pub unsafe fn on_one_rtt_received(
 /// `sys` is the kernel's syscall table and `cont_out` a channel this
 /// module owns (or negative when unwired); the abort is written through it.
 pub unsafe fn mirror_abandon(sys: &SyscallTable, cont_out: i32, conn: &mut QuicConnection) {
+    mirror_end(conn);
+    conn.cont_abandon_pending = true;
+    let _ = flush_abandon(sys, cont_out, conn);
+}
+
+/// The pairing is over for this primary: the mirror stops, every hold is
+/// released and the quiesce lifts. What the coordinator is told, if
+/// anything, is the caller's.
+fn mirror_end(conn: &mut QuicConnection) {
     conn.cont_mirror = false;
+    conn.cont_quiesced = false;
     conn.cont_horizon_since_ms = 0;
     // A held packet spent a packet number, so it is owed to the peer
     // whatever became of the mirror: nothing confirms it now, which is
@@ -1895,8 +2161,6 @@ pub unsafe fn mirror_abandon(sys: &SyscallTable, cont_out: i32, conn: &mut QuicC
         i += 1;
     }
     conn.cont_recv_hold_len = 0;
-    conn.cont_abandon_pending = true;
-    let _ = flush_abandon(sys, cont_out, conn);
 }
 
 /// Send the owed abort for an abandoned mirror; answers whether it went.
@@ -1972,8 +2236,9 @@ unsafe fn release_held(s: &mut QuicState, idx: usize) -> bool {
     sent
 }
 
-/// Per-step service for mirrored connections: owed aborts, held packets
-/// whose release is due, and horizons the standby has stopped answering.
+/// Per-step service for mirrored connections: owed aborts and activation
+/// replies, held packets whose release is due, and horizons the standby
+/// has stopped answering.
 unsafe fn cont_service(s: &mut QuicState) {
     let sys = &*s.syscalls;
     let cont_out = s.cont_out;
@@ -1982,6 +2247,9 @@ unsafe fn cont_service(s: &mut QuicState) {
         if s.conns[i].phase != ConnPhase::Idle {
             if s.conns[i].cont_abandon_pending {
                 let _ = flush_abandon(sys, cont_out, &mut s.conns[i]);
+            }
+            if s.conns[i].cont_activated_owed && reply_activated(s, i) {
+                s.conns[i].cont_activated_owed = false;
             }
             // A confirmed hold is owed to the peer, whether its delta was
             // acknowledged or the mirror ended under it. The release is
@@ -2049,8 +2317,12 @@ pub fn promote_key_phase(c: &mut QuicConnection) {
 }
 
 /// A reply relayed back from the standby. The one the primary acts on is
-/// the committed checkpoint: from then on the connection is mirrored, and
-/// the delta chain starts at 1 against that checkpoint's generation.
+/// the committed checkpoint of its latest export: from then on the
+/// connection is mirrored, the delta chain starts at 1 against that
+/// checkpoint's generation, and under the crash-continuous profile — where
+/// the connection goes on here — a quiesce it was taken under ends. A
+/// planned cut stays quiesced: the connection has nothing more to deliver
+/// here.
 unsafe fn cont_apply_relayed(s: &mut QuicState, payload: &[u8]) {
     if payload.len() < sc::CONTINUITY_HEADER_LEN + 4 {
         return;
@@ -2068,7 +2340,7 @@ unsafe fn cont_apply_relayed(s: &mut QuicState, payload: &[u8]) {
         return;
     };
     let c = &mut s.conns[idx];
-    if c.cont_epoch != epoch || c.cont_profile == 0 || gen != c.cont_delta_no.wrapping_add(1) {
+    if c.cont_epoch != epoch || c.cont_profile == 0 || gen != c.cont_export_gen {
         return;
     }
     c.cont_mirror = true;
@@ -2076,11 +2348,15 @@ unsafe fn cont_apply_relayed(s: &mut QuicState, payload: &[u8]) {
     c.cont_delta_no = 0;
     c.cont_last_digest = [0; 32];
     c.cont_abandon_pending = false;
+    if c.cont_profile == sc::PROFILE_CRASH_CONTINUOUS {
+        c.cont_quiesced = false;
+    }
 }
 
 /// DELTA_APPLY on the standby: apply an ordered mirror delta into the
-/// shadow. Gaps / stale duplicates / prev-digest mismatch are
-/// refused before mutation.
+/// shadow. A delta for another epoch or checkpoint generation, a gap, a
+/// stale duplicate, a prev-digest mismatch or a kind this transport does
+/// not mirror is refused before mutation.
 unsafe fn cont_apply_delta(s: &mut QuicState, payload: &[u8]) {
     if payload.len() < sc::DELTA_APPLY_HEADER_LEN {
         return;
@@ -2088,6 +2364,7 @@ unsafe fn cont_apply_delta(s: &mut QuicState, payload: &[u8]) {
     let mut flow = [0u8; CONT_FLOW_ID_BYTES];
     flow.copy_from_slice(&payload[..CONT_FLOW_ID_BYTES]);
     let epoch = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+    let ckpt_gen = u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
     let delta_no = u32::from_le_bytes([payload[24], payload[25], payload[26], payload[27]]);
     let prev_digest = &payload[28..60];
     let kind = payload[60];
@@ -2108,8 +2385,19 @@ unsafe fn cont_apply_delta(s: &mut QuicState, payload: &[u8]) {
         );
         return;
     }
-    // Ordered, strictly consecutive; prev digest must chain.
-    if delta_no != sh.last_delta_no.wrapping_add(1)
+    if epoch != sh.epoch {
+        let st = if epoch < sh.epoch {
+            sc::STATUS_STALE_EPOCH
+        } else {
+            sc::STATUS_CORRUPT
+        };
+        cont_reply(s, &flow, epoch, sc::CR_DELTA_APPLIED, st, &[]);
+        return;
+    }
+    // Against the committed checkpoint; ordered, strictly consecutive; prev
+    // digest must chain.
+    if ckpt_gen != sh.ckpt_gen
+        || delta_no != sh.last_delta_no.wrapping_add(1)
         || (delta_no > 1 && prev_digest != sh.prev_delta_digest)
     {
         cont_reply(
@@ -2175,7 +2463,17 @@ unsafe fn cont_apply_delta(s: &mut QuicState, payload: &[u8]) {
                 return;
             }
         }
-        _ => {}
+        _ => {
+            cont_reply(
+                s,
+                &flow,
+                epoch,
+                sc::CR_DELTA_APPLIED,
+                sc::STATUS_CORRUPT,
+                &[],
+            );
+            return;
+        }
     }
     sh.last_delta_no = delta_no;
     sh.prev_delta_digest = record_sha256(data);
@@ -2228,7 +2526,10 @@ unsafe fn cont_apply_delta_ack(s: &mut QuicState, payload: &[u8]) {
     }
 }
 
-/// RETIRE the old owner after the new anchor's stability horizon.
+/// RETIRE the old owner after the new anchor's stability horizon. One
+/// below the connection's epoch is stale — a flow that came back here
+/// under a later epoch is not ended by the retirement of its earlier stay
+/// — and refused. The flow is tombstoned at the epoch retired.
 unsafe fn cont_apply_retire(s: &mut QuicState, payload: &[u8]) {
     if payload.len() < sc::FLOW_HEADER_LEN {
         return;
@@ -2237,7 +2538,13 @@ unsafe fn cont_apply_retire(s: &mut QuicState, payload: &[u8]) {
     flow.copy_from_slice(&payload[..CONT_FLOW_ID_BYTES]);
     let epoch = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
     if let Some(idx) = find_live_by_flow(s, &flow) {
+        if epoch < s.conns[idx].cont_epoch {
+            cont_reply(s, &flow, epoch, sc::CR_RETIRED, sc::STATUS_STALE_EPOCH, &[]);
+            return;
+        }
+        let at = epoch.max(s.conns[idx].cont_epoch);
         retire_connection(&mut s.conns[idx]);
+        tombstone_add(s, &flow, at);
     }
     cont_reply(s, &flow, epoch, sc::CR_RETIRED, sc::STATUS_OK, &[]);
 }
@@ -2280,6 +2587,10 @@ unsafe fn cont_apply_grant(s: &mut QuicState, payload: &[u8]) {
     }
 }
 
+/// PAIR_PREPARE, either half. The lease the payload ends with is a
+/// transport's whose counter is not on the wire; CT_QUIC's is, so any value
+/// is taken and none is kept. A flow retired here at this epoch or a later
+/// one is not prepared again under it.
 unsafe fn cont_apply_pair_prepare(s: &mut QuicState, payload: &[u8]) {
     if payload.len() < sc::PAIR_PREPARE_PAYLOAD_LEN {
         return;
@@ -2288,6 +2599,17 @@ unsafe fn cont_apply_pair_prepare(s: &mut QuicState, payload: &[u8]) {
     let epoch = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
     let transport = payload[20];
     let profile = payload[21];
+    if tombstoned(s, flow, epoch) {
+        cont_reply(
+            s,
+            flow,
+            epoch,
+            sc::CR_PAIR_PREPARED,
+            sc::STATUS_STALE_EPOCH,
+            &[],
+        );
+        return;
+    }
     if transport != sc::CT_QUIC {
         cont_reply(
             s,
@@ -2351,7 +2673,9 @@ unsafe fn cont_apply_pair_prepare(s: &mut QuicState, payload: &[u8]) {
     sh.profile = profile;
     sh.codec_digest.copy_from_slice(&payload[22..54]);
     sh.import = HandoffImport::new();
+    sh.ckpt_gen = 0;
     sh.last_delta_no = 0;
+    sh.prev_delta_digest = [0; 32];
     sh.conn.reset();
     let body = [
         transport,
@@ -2396,6 +2720,19 @@ unsafe fn cont_apply_ckpt_begin(s: &mut QuicState, payload: &[u8]) {
             epoch,
             sc::CR_CHECKPOINT_ACK,
             sc::STATUS_CORRUPT,
+            &[],
+        );
+        return;
+    }
+    // Generations only rise: a record older than the one the shadow holds
+    // is not a checkpoint of this flow any more.
+    if ckpt_gen < sh.ckpt_gen {
+        cont_reply(
+            s,
+            flow,
+            epoch,
+            sc::CR_CHECKPOINT_ACK,
+            sc::STATUS_STALE_EPOCH,
             &[],
         );
         return;
@@ -2490,9 +2827,10 @@ unsafe fn cont_apply_ckpt_commit(s: &mut QuicState, payload: &[u8]) {
     }
     // Import the record straight into the shadow's connection, which is
     // not live: a refused import leaves nothing a caller could use.
-    let (fl, ep) = (
+    let (fl, ep, gen) = (
         s.continuity.shadows[slot].flow_id,
         s.continuity.shadows[slot].epoch,
+        s.continuity.shadows[slot].ckpt_gen,
     );
     let handle = cont_vault_key(s, &fl, ep);
     let sys = &*s.syscalls;
@@ -2504,7 +2842,8 @@ unsafe fn cont_apply_ckpt_commit(s: &mut QuicState, payload: &[u8]) {
             &mut sh.conn,
             &flow_arr,
             epoch,
-            &sh.record[..total_len],
+            gen,
+            &mut sh.record[..total_len],
         )
     };
     if st != sc::STATUS_OK {
@@ -2515,9 +2854,12 @@ unsafe fn cont_apply_ckpt_commit(s: &mut QuicState, payload: &[u8]) {
         return;
     }
     {
+        // The delta chain hangs off this checkpoint: it starts over at 1.
         let sh = &mut s.continuity.shadows[slot];
         sh.phase = ShadowPhase::Committed;
         sh.record_digest = expected_digest;
+        sh.last_delta_no = 0;
+        sh.prev_delta_digest = [0; 32];
     }
     let mut body = [0u8; 4 + 32];
     body[..4].copy_from_slice(&s.continuity.shadows[slot].ckpt_gen.to_le_bytes());
@@ -2596,7 +2938,7 @@ unsafe fn cont_apply_emission_arm(s: &mut QuicState, payload: &[u8]) {
 }
 
 unsafe fn cont_apply_activate(s: &mut QuicState, payload: &[u8]) {
-    // [flow_id:16][new_epoch:4][fence_gen:4]
+    // [flow_id:16][new_epoch:4][fence_gen:4][floor:8]
     if payload.len() < sc::ACTIVATE_PAYLOAD_LEN {
         return;
     }
@@ -2607,6 +2949,16 @@ unsafe fn cont_apply_activate(s: &mut QuicState, payload: &[u8]) {
     };
     let new_epoch = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
     let fence_gen = u32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+    let floor = u64::from_le_bytes([
+        payload[24],
+        payload[25],
+        payload[26],
+        payload[27],
+        payload[28],
+        payload[29],
+        payload[30],
+        payload[31],
+    ]);
     let slot = match find_shadow(s, &flow_arr) {
         Some(i) => i,
         None => return,
@@ -2623,7 +2975,24 @@ unsafe fn cont_apply_activate(s: &mut QuicState, payload: &[u8]) {
         );
         return;
     }
-    if fence_gen == 0 || new_epoch <= prior_epoch {
+    if tombstoned(s, &flow_arr, new_epoch) {
+        cont_reply(
+            s,
+            &flow_arr,
+            new_epoch,
+            sc::CR_ACTIVATED,
+            sc::STATUS_STALE_EPOCH,
+            &[],
+        );
+        return;
+    }
+    // The directory's floor is the end of every block it granted the old
+    // owner; the shadow saw what the old owner emitted, which lies inside
+    // those blocks. A floor below that view is not the directory's.
+    if fence_gen == 0
+        || new_epoch <= prior_epoch
+        || floor < shadow_floor(&s.continuity.shadows[slot].conn)
+    {
         cont_reply(
             s,
             &flow_arr,
@@ -2637,7 +3006,7 @@ unsafe fn cont_apply_activate(s: &mut QuicState, payload: &[u8]) {
     // Promote the shadow connection into a live slot.
     s.continuity.shadows[slot].conn.cont_flow_id = flow_arr;
     let from = core::ptr::addr_of_mut!(s.continuity.shadows[slot].conn);
-    let live = activate_shadow(s, from, new_epoch, fence_gen, prior_epoch);
+    let live = activate_shadow(s, from, new_epoch, fence_gen, prior_epoch, floor);
     {
         let sh = &mut s.continuity.shadows[slot];
         sh.phase = ShadowPhase::Free;
@@ -2654,20 +3023,27 @@ unsafe fn cont_apply_activate(s: &mut QuicState, payload: &[u8]) {
         );
         return;
     }
-    let conn_id = live as u16;
-    let mut body = [0u8; 6];
-    body[..4].copy_from_slice(&new_epoch.to_le_bytes());
-    body[4..6].copy_from_slice(&conn_id.to_le_bytes());
-    cont_reply(
-        s,
-        &flow_arr,
-        new_epoch,
-        sc::CR_ACTIVATED,
-        sc::STATUS_OK,
-        &body,
-    );
+    // The connection is live whether or not the reply leaves now; one the
+    // channel would not take is owed, and the per-step service sends it.
+    let live = live as usize;
+    s.conns[live].cont_activated_owed = !reply_activated(s, live);
 }
 
+/// Tell the coordinator connection `idx` is the live one under its epoch:
+/// `CR_ACTIVATED` carrying `[new_epoch:4][conn_id:2]`. Answers whether the
+/// reply left `cont_out`.
+unsafe fn reply_activated(s: &mut QuicState, idx: usize) -> bool {
+    let (flow, epoch) = (s.conns[idx].cont_flow_id, s.conns[idx].cont_epoch);
+    let mut body = [0u8; 6];
+    body[..4].copy_from_slice(&epoch.to_le_bytes());
+    body[4..6].copy_from_slice(&(idx as u16).to_le_bytes());
+    cont_reply(s, &flow, epoch, sc::CR_ACTIVATED, sc::STATUS_OK, &body)
+}
+
+/// ABORT from the coordinator: a shadow is discarded whole; a live primary
+/// ends its pairing — the mirror stops, every hold is released, the
+/// quiesce lifts and the profile is forgotten, so a later CUT_EXPORT needs
+/// a new PAIR_PREPARE. Either must name the epoch: a stale one is refused.
 unsafe fn cont_apply_abort(s: &mut QuicState, payload: &[u8]) {
     if payload.len() < sc::ABORT_PAYLOAD_LEN {
         return;
@@ -2679,7 +3055,28 @@ unsafe fn cont_apply_abort(s: &mut QuicState, payload: &[u8]) {
     };
     let epoch = u32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
     let reason = payload[20];
+    if let Some(idx) = find_live_by_flow(s, &flow_arr) {
+        if let Err(st) = epoch_check(&s.conns[idx], epoch) {
+            cont_reply(s, &flow_arr, epoch, sc::CR_ABORTED, st, &[reason]);
+            return;
+        }
+        mirror_end(&mut s.conns[idx]);
+        s.conns[idx].cont_abandon_pending = false;
+        s.conns[idx].cont_profile = 0;
+        let _ = release_held(s, idx);
+    }
     if let Some(slot) = find_shadow(s, &flow_arr) {
+        if epoch < s.continuity.shadows[slot].epoch {
+            cont_reply(
+                s,
+                &flow_arr,
+                epoch,
+                sc::CR_ABORTED,
+                sc::STATUS_STALE_EPOCH,
+                &[reason],
+            );
+            return;
+        }
         let sh = &mut s.continuity.shadows[slot];
         sh.phase = ShadowPhase::Free;
         // Discard the shadow whole: zeroize any staged secrets.
@@ -2718,12 +3115,12 @@ unsafe fn cont_pump(s: &mut QuicState) {
     // An ATTEST held behind the one being signed, or a command waiting on
     // the vault, stops the drain: the commands after it stay unread, in
     // order, until it is handled.
+    let mut buf = [0u8; NET_FRAME_HDR + CONT_IN_PAYLOAD_MAX];
     while budget < 8 && s.continuity.attest_held_len == 0 && s.continuity.vault_held_len == 0 {
         let poll = (sys.channel_poll)(s.cont_in, POLL_IN);
         if poll <= 0 || (poll as u32 & POLL_IN) == 0 {
             break;
         }
-        let mut buf = [0u8; NET_FRAME_HDR + CHECKPOINT_RECORD_MAX];
         let (mt, plen) = net_read_frame(sys, s.cont_in, buf.as_mut_ptr(), buf.len());
         if mt == 0 && plen == 0 {
             break;
@@ -2732,8 +3129,7 @@ unsafe fn cont_pump(s: &mut QuicState) {
         // disjoint from `s`, so the payload slice can be handed to the
         // dispatcher directly without a copy.
         let payload_end = NET_FRAME_HDR + plen.min(buf.len() - NET_FRAME_HDR);
-        let split = buf.split_at(NET_FRAME_HDR);
-        let payload = &split.1[..payload_end - NET_FRAME_HDR];
+        let payload = &buf[NET_FRAME_HDR..payload_end];
         cont_apply(s, mt, payload);
         budget += 1;
     }

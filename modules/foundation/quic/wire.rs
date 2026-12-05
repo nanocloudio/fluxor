@@ -238,7 +238,28 @@ pub unsafe fn parse_retry_packet(pkt: &[u8], expected_odcid: &[u8]) -> Option<Pa
 /// # Safety
 /// No obligation beyond the signature: every copy lands inside the
 /// `total <= out.len()` bound checked first.
-pub unsafe fn build_version_negotiation(dcid: &[u8], scid: &[u8], out: &mut [u8]) -> usize {
+/// Whether a Version Negotiation packet (`pkt` from its first byte, the
+/// version field zero) lists version 1 among the versions it offers. A
+/// packet too short to carry its connection IDs lists nothing.
+pub fn vn_lists_v1(pkt: &[u8]) -> bool {
+    if pkt.len() < 7 {
+        return false;
+    }
+    let dl = usize::from(pkt[5]);
+    let Some(&sl) = pkt.get(6 + dl) else {
+        return false;
+    };
+    let mut p = 7 + dl + usize::from(sl);
+    while p + 4 <= pkt.len() {
+        if pkt[p..p + 4] == [0, 0, 0, 1] {
+            return true;
+        }
+        p += 4;
+    }
+    false
+}
+
+pub fn build_version_negotiation(dcid: &[u8], scid: &[u8], out: &mut [u8]) -> usize {
     let total = 1 + 4 + 1 + dcid.len() + 1 + scid.len() + 4 + 4;
     if out.len() < total {
         return 0;
@@ -255,11 +276,11 @@ pub unsafe fn build_version_negotiation(dcid: &[u8], scid: &[u8], out: &mut [u8]
     let mut p = 5;
     out[p] = dcid.len() as u8;
     p += 1;
-    core::ptr::copy_nonoverlapping(dcid.as_ptr(), out.as_mut_ptr().add(p), dcid.len());
+    out[p..p + dcid.len()].copy_from_slice(dcid);
     p += dcid.len();
     out[p] = scid.len() as u8;
     p += 1;
-    core::ptr::copy_nonoverlapping(scid.as_ptr(), out.as_mut_ptr().add(p), scid.len());
+    out[p..p + scid.len()].copy_from_slice(scid);
     p += scid.len();
     // Supported versions list: QUIC_V1 + one reserved-greasing.
     out[p] = 0;
@@ -475,14 +496,15 @@ pub unsafe fn parse_long_packet(
         | ((pkt[2] as u32) << 16)
         | ((pkt[3] as u32) << 8)
         | (pkt[4] as u32);
+    // RFC 9000 §17.2: a version 1 connection ID is at most 20 bytes.
     let dcid_len = pkt[5] as usize;
-    if pkt.len() < 6 + dcid_len + 1 {
+    if dcid_len > MAX_CID_LEN || pkt.len() < 6 + dcid_len + 1 {
         return None;
     }
     let dcid_off = 6;
     let scid_len_off = dcid_off + dcid_len;
     let scid_len = pkt[scid_len_off] as usize;
-    if pkt.len() < scid_len_off + 1 + scid_len {
+    if scid_len > MAX_CID_LEN || pkt.len() < scid_len_off + 1 + scid_len {
         return None;
     }
     let scid_off = scid_len_off + 1;

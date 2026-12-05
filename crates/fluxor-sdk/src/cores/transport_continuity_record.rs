@@ -268,13 +268,17 @@ pub const TS_SEND_MAX: usize = 32 * 1024;
 /// In-order received bytes not yet consumed by the record layer: a whole
 /// protected TLS 1.3 record (2^14 + 256 + 5 = 16 645) fits.
 pub const TS_RECV_MAX: usize = 16_704;
-/// Out-of-order segments held, and the bytes of each.
+/// Out-of-order segments held, and the bytes of each: one full segment
+/// (the Ethernet MSS), so a slot of the aarch64 reorder buffer always fits.
 pub const TS_OOO_MAX: usize = 4;
-pub const TS_OOO_SEG: usize = 512;
+pub const TS_OOO_SEG: usize = 1460;
 /// Pending deliveries (decrypted, handed or to be handed to the worker),
-/// and the plaintext of each: one record's (2^14).
+/// and the bytes of each: one record's plaintext (2^14) as the strict
+/// RECORD_IN carries it, sealed under the flow's key (`TS_DELIV_SEAL`: the
+/// seal's nonce and tag).
 pub const TS_DELIV_MAX: usize = 8;
-pub const TS_DELIV_BYTES: usize = 16 * 1024;
+pub const TS_DELIV_SEAL: usize = 12 + 16;
+pub const TS_DELIV_BYTES: usize = 16 * 1024 + TS_DELIV_SEAL;
 /// Outbound TLS records still in the send buffer.
 pub const TS_TXREC_MAX: usize = 32;
 /// Ceiling for any timer the record carries, interval or remainder (ms):
@@ -303,7 +307,7 @@ pub const _: () = assert!(
             + TS_RECV_MAX
             + TS_OOO_MAX * (6 + TS_OOO_SEG)
             + TS_TXREC_MAX * 26
-            + TS_DELIV_MAX * (10 + TS_DELIV_BYTES)
+            + TS_DELIV_MAX * (22 + TS_DELIV_BYTES)
             + 32
 );
 
@@ -394,11 +398,24 @@ pub struct TsOoo {
     pub bytes: [u8; TS_OOO_SEG],
 }
 
+/// A record's plaintext the worker has not consumed, as the strict
+/// RECORD_IN carried it: sealed under the flow's key and bound to the TLS
+/// record it came from (its read epoch and sequence), which only `tls`
+/// opens. `len` counts the sealed bytes; the plaintext is `clear_len`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TsDelivery {
     pub id: u64,
+    pub read_epoch: u32,
+    pub read_seq: u64,
     pub len: u16,
     pub bytes: [u8; TS_DELIV_BYTES],
+}
+
+impl TsDelivery {
+    /// The plaintext bytes the sealed delivery holds.
+    pub fn clear_len(&self) -> u16 {
+        self.len.saturating_sub(TS_DELIV_SEAL as u16)
+    }
 }
 
 /// The canonical replicated state of one TCP/TLS connection.
@@ -460,7 +477,8 @@ pub struct TsState {
     pub persist_rem_ms: u32,
     /// The CLOSE-WAIT bound: our close, owed to a peer that closed.
     pub closewait_rem_ms: u32,
-    /// The CLOSING / LAST-ACK bound: the acknowledgement of our FIN.
+    /// The closing bound: CLOSING / LAST-ACK's wait for the acknowledgement
+    /// of our FIN, or FIN-WAIT-2's for the peer's FIN.
     pub closing_rem_ms: u32,
     /// TIME-WAIT's quiet period.
     pub timewait_rem_ms: u32,
@@ -629,6 +647,8 @@ impl TsState {
             deliv_count: 0,
             deliv: [TsDelivery {
                 id: 0,
+                read_epoch: 0,
+                read_seq: 0,
                 len: 0,
                 bytes: [0; TS_DELIV_BYTES],
             }; TS_DELIV_MAX],
@@ -745,6 +765,8 @@ impl TsState {
             deliv_count: 0,
             deliv: [TsDelivery {
                 id: 0,
+                read_epoch: 0,
+                read_seq: 0,
                 len: 0,
                 bytes: [0; TS_DELIV_BYTES],
             }; TS_DELIV_MAX],
@@ -991,6 +1013,8 @@ pub fn ts_put(s: &TsState, w: &mut TcW<'_>) -> Option<()> {
     w.u8(s.deliv_count)?;
     for d in s.deliveries() {
         w.u64(d.id)?;
+        w.u32(d.read_epoch)?;
+        w.u64(d.read_seq)?;
         w.u16(d.len)?;
         w.bytes(&d.bytes[..usize::from(d.len)])?;
     }
@@ -1158,12 +1182,16 @@ pub fn ts_get(r: &mut TcR<'_>, s: &mut TsState) -> Result<(), CkptError> {
     }
     for i in 0..usize::from(s.deliv_count) {
         let id = r.u64().ok_or(Truncated)?;
+        let read_epoch = r.u32().ok_or(Truncated)?;
+        let read_seq = r.u64().ok_or(Truncated)?;
         let len = r.u16().ok_or(Truncated)?;
-        if usize::from(len) > TS_DELIV_BYTES {
+        if usize::from(len) > TS_DELIV_BYTES || usize::from(len) < TS_DELIV_SEAL {
             return Err(Bounds);
         }
         let d = &mut s.deliv[i];
         d.id = id;
+        d.read_epoch = read_epoch;
+        d.read_seq = read_seq;
         d.len = len;
         d.bytes[..usize::from(len)].copy_from_slice(r.take(usize::from(len)).ok_or(Truncated)?);
     }
@@ -1204,7 +1232,7 @@ pub fn ts_validate(s: &TsState) -> Result<(), CkptError> {
         || usize::from(s.deliv_count) > TS_DELIV_MAX
         || s.deliveries()
             .iter()
-            .any(|d| usize::from(d.len) > TS_DELIV_BYTES)
+            .any(|d| usize::from(d.len) > TS_DELIV_BYTES || usize::from(d.len) < TS_DELIV_SEAL)
     {
         return Err(Bounds);
     }
@@ -1269,7 +1297,8 @@ pub fn ts_validate(s: &TsState) -> Result<(), CkptError> {
             || (s.idle_rem_ms != 0 && (s.tcp != TsTcp::Established || s.idle_rem_ms > s.idle_ms))
             || (s.persist_rem_ms != 0 && s.snd_wnd != 0)
             || (s.closewait_rem_ms != 0 && s.tcp != TsTcp::CloseWait)
-            || (s.closing_rem_ms != 0 && !matches!(s.tcp, TsTcp::Closing | TsTcp::LastAck))
+            || (s.closing_rem_ms != 0
+                && !matches!(s.tcp, TsTcp::Closing | TsTcp::LastAck | TsTcp::FinWait2))
             || (s.timewait_rem_ms != 0 && s.tcp != TsTcp::TimeWait);
         if armed_wrong {
             return Err(SequenceImpossible);
@@ -1761,7 +1790,10 @@ tc_wire_enum!(
     /// peer's (`MD_DIR_IN`, the RST it sent, at its sequence number) or ours
     /// (`MD_DIR_OUT`, the RST we send, at ours; a strict primary puts it on
     /// the wire only once its standby holds this delta). It leaves the
-    /// record terminal (`TsTcp::Reset`).
+    /// record terminal (`TsTcp::Reset`). `Lease` carries nothing and changes
+    /// nothing: a strict primary's lease renewal (`session_ctrl`
+    /// `DELTA_LEASE_RENEW`), acknowledged like any delta so the standby's
+    /// mark keeps its lease current at the directory.
     MdKind {
         RxSegment = 1,
         RxRecord = 2,
@@ -1775,6 +1807,7 @@ tc_wire_enum!(
         Timers = 10,
         Reset = 11,
         QuicDelta = 12,
+        Lease = 13,
     }
 );
 
@@ -2207,6 +2240,9 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
             }
             // Nothing is delivered after the peer's close_notify
             // (RFC 8446 §6.1).
+            if usize::from(plen) < TS_DELIV_SEAL {
+                return Err(SequenceImpossible);
+            }
             if s.close_notify_rcvd
                 || delivery_id != s.next_delivery
                 || usize::from(s.deliv_count) == TS_DELIV_MAX
@@ -2216,6 +2252,8 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
             }
             let d = &mut s.deliv[usize::from(s.deliv_count)];
             d.id = delivery_id;
+            d.read_epoch = epoch;
+            d.read_seq = record_seq;
             d.len = plen;
             d.bytes[..plain.len()].copy_from_slice(plain);
             s.deliv_count += 1;
@@ -2234,7 +2272,7 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
             let mut bytes = 0u64;
             for d in s.deliv[..n].iter() {
                 if d.id <= cursor {
-                    bytes += u64::from(d.len);
+                    bytes += u64::from(d.clear_len());
                 }
             }
             // Whole deliveries only: the acknowledgement may stand inside
@@ -2259,6 +2297,8 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
             for d in s.deliv[keep..n].iter_mut() {
                 *d = TsDelivery {
                     id: 0,
+                    read_epoch: 0,
+                    read_seq: 0,
                     len: 0,
                     bytes: [0; TS_DELIV_BYTES],
                 };
@@ -2441,6 +2481,7 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
                         _ => return Err(SequenceImpossible),
                     };
                     s.idle_rem_ms = 0;
+                    s.closing_rem_ms = 0;
                 }
                 MD_DIR_OUT if !s.fin_queued => {
                     s.fin_queued = true;
@@ -2492,6 +2533,7 @@ pub fn md_apply_raw(s: &mut TsState, kind: MdKind, p: &[u8]) -> Result<(), CkptE
             s.timewait_rem_ms = 0;
             Ok(())
         }
+        MdKind::Lease => md_end(&r),
         MdKind::QuicDelta => Err(UnknownField),
     }
 }
@@ -2803,9 +2845,14 @@ pub struct TcPair {
     pub transport: TcTransport,
     pub mirror_generation: u64,
     pub service_id: [u8; 16],
+    /// The standby's lease (`session_ctrl` PAIR_PREPARE `lease_ms`): how
+    /// long after its last acknowledged delta the directory may still
+    /// activate its shadow. Non-zero for a crash-continuous TCP/TLS
+    /// pairing; a QUIC pairing's counter is granted and needs none.
+    pub lease_ms: u32,
 }
 
-pub const TC_PAIR_LEN: usize = 16 + 4 + 3 + 8 + 16;
+pub const TC_PAIR_LEN: usize = 16 + 4 + 3 + 8 + 16 + 4;
 
 // ── QUIC (`TcTransport::Quic`) ───────────────────────────────────────────
 //
@@ -3044,6 +3091,7 @@ impl TcPair {
         out[22] = self.transport.wire();
         out[23..31].copy_from_slice(&self.mirror_generation.to_le_bytes());
         out[31..47].copy_from_slice(&self.service_id);
+        out[47..51].copy_from_slice(&self.lease_ms.to_le_bytes());
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
@@ -3058,6 +3106,7 @@ impl TcPair {
             transport: TcTransport::from_u8(b[22])?,
             mirror_generation: tc_le_u64(b, 23),
             service_id: tc_id16(b, 31),
+            lease_ms: tc_le_u32(b, 47),
         })
     }
 }

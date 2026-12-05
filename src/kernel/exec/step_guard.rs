@@ -130,8 +130,11 @@ const PANIC_PATH_MAX: usize = 512;
 
 /// The location a `ModuleTrap::Panic` carries in the first four argument
 /// registers: `(file, line, column)`, the file read from the module's image
-/// at `code_base..code_base + code_len`. `None` when the registers do not
-/// describe a path inside the image.
+/// at `code_base..code_base + code_len`. The path is named as the module
+/// sees it: an image offset where the image runs in place (an RP module),
+/// the mapped address where the code is position-independent and the
+/// pointer resolves PC-relative (an aarch64 module). `None` when the
+/// registers describe neither inside the image.
 ///
 /// # Safety
 /// `code_base..code_base + code_len` must be readable.
@@ -140,12 +143,20 @@ pub unsafe fn panic_location(
     code_base: usize,
     code_len: usize,
 ) -> Option<(&'static str, u32, u32)> {
-    let off = usize::try_from(regs[0]).ok()?;
+    let file = usize::try_from(regs[0]).ok()?;
     let len = usize::try_from(regs[1]).ok()?;
-    if len == 0 || len > PANIC_PATH_MAX || off.checked_add(len)? > code_len {
+    if len == 0 || len > PANIC_PATH_MAX {
         return None;
     }
-    let bytes = core::slice::from_raw_parts((code_base + off) as *const u8, len);
+    let end = code_base.checked_add(code_len)?;
+    let addr = if file >= code_base && file.checked_add(len)? <= end {
+        file
+    } else if file.checked_add(len)? <= code_len {
+        code_base + file
+    } else {
+        return None;
+    };
+    let bytes = core::slice::from_raw_parts(addr as *const u8, len);
     let file = core::str::from_utf8(bytes).ok()?;
     Some((file, regs[2] as u32, regs[3] as u32))
 }

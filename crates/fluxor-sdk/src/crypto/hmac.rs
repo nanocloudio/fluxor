@@ -183,8 +183,10 @@ pub fn hkdf_expand(alg: HashAlg, prk: &[u8], info: &[u8], okm: &mut [u8]) {
     let mut t_len = 0usize;
     let mut offset = 0;
 
-    let mut i: u8 = 1;
-    while (i as usize) <= n {
+    // The counter octet runs 1..=255 (RFC 5869 §2.3); `n` is at most 255
+    // for any output a caller of this module asks for.
+    let mut i: usize = 1;
+    while i <= n {
         // HMAC(PRK, T(i-1) || info || i)
         // Build message: previous T || info || counter byte
         let msg_len = t_len + info.len() + 1;
@@ -202,7 +204,7 @@ pub fn hkdf_expand(alg: HashAlg, prk: &[u8], info: &[u8], okm: &mut [u8]) {
         unsafe {
             core::ptr::copy_nonoverlapping(info.as_ptr(), msg.as_mut_ptr().add(t_len), info.len());
         }
-        msg[t_len + info.len()] = i;
+        msg[t_len + info.len()] = i as u8;
 
         hmac(alg, prk, &msg[..msg_len], &mut t[..hash_len]);
         t_len = hash_len;

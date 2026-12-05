@@ -34,7 +34,7 @@ use fluxor_contracts::ring_size;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, PortSpec};
 use crate::target::TargetDescriptor;
 
 /// How many of the largest rings the table lists.
@@ -295,6 +295,67 @@ fn decode(
     })
 }
 
+/// A module that passes one content type straight through — a single input
+/// and a single output port of that type — holds no more than the rings on
+/// either side of it. Its consumer sizes what the link may carry by the ring
+/// it reads (`ip` takes its receive windows from `frames_rx`), so a smaller
+/// ring ahead of the pass-through overruns first, dropping what the wider
+/// one promised, and nothing upstream learns. The build refuses the
+/// narrowing and names the port to widen.
+fn check_pass_through(graph: &Graph, plan: &rings::RingPlan, namer: &Namer<'_>) -> Result<()> {
+    for (m, name) in graph.names.iter().enumerate() {
+        let Some(manifest) = namer.manifests.get(name) else {
+            continue;
+        };
+        let node = RingNode::Module(m as u16);
+        let of = |direction: u8, ty: u8| {
+            manifest
+                .ports
+                .iter()
+                .filter(move |p: &&PortSpec| p.direction == direction && p.content_type == ty)
+        };
+        for input in manifest
+            .ports
+            .iter()
+            .filter(|p| p.direction == rings::DIR_IN)
+        {
+            if input.content_type == 0 || of(rings::DIR_IN, input.content_type).count() != 1 {
+                continue;
+            }
+            let mut outputs = of(rings::DIR_OUT, input.content_type);
+            let (Some(output), None) = (outputs.next(), outputs.next()) else {
+                continue;
+            };
+            let into = plan
+                .rings
+                .iter()
+                .find(|r| r.ends.to == node && !r.ends.ctrl && r.ends.to_port == input.index);
+            let out_of = plan
+                .rings
+                .iter()
+                .find(|r| r.ends.from == node && r.ends.from_port == output.index);
+            let (Some(into), Some(out_of)) = (into, out_of) else {
+                continue;
+            };
+            if into.ring < out_of.ring {
+                return Err(Error::Config(format!(
+                    "{} passes its records through {name} from a {} B ring into the {} B ring of {}: \
+                     the wider ring's consumer takes it as what the link holds, so the narrower one \
+                     overruns first. Size {}.{} to at least {} B, or the wider ring down to the link.",
+                    namer.edge(&into.ends),
+                    into.ring,
+                    out_of.ring,
+                    namer.edge(&out_of.ends),
+                    name,
+                    namer.port(m, rings::DIR_IN, input.index),
+                    out_of.ring
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What sized a ring: its producer port's capacity, its consumer port's, the
 /// edge's `buffer_bytes`, the request they make and the ring granted — what
 /// to look at when a port over-declares.
@@ -434,6 +495,7 @@ fn check_composed(
     let plan = graph
         .plan(platform(target))
         .map_err(|e| Error::Config(refusal(e, &graph.names, manifests, target.runtime())))?;
+    check_pass_through(&graph, &plan, &namer)?;
     let total = plan.total();
     let arena = limit(config, "buffer_arena", kernel_arena, target.runtime());
     // Every ring takes a slot of the channel table, which the kernel sizes to
@@ -697,6 +759,110 @@ mod tests {
         let arena = buffer_arena_bytes(&target).unwrap();
         let composed = fluxor_contracts::graph::decode(blob).unwrap();
         check_composed(config, &composed, facts, manifests, &target, arena)
+    }
+
+    /// `nic -> pass -> sink`, one content type end to end: the NIC's output
+    /// and the pass-through's input ask `narrow`, the pass-through's output
+    /// and the sink's input `wide`.
+    fn chain(narrow: u32, wide: u32) -> (Value, Vec<u8>, HashMap<String, Manifest>) {
+        const FRAMES: u8 = 7;
+        let typed = |direction: u8, index: u8, size: u32| PortSpec {
+            content_type: FRAMES,
+            ..port(direction, index, size)
+        };
+        let nic = Manifest {
+            ports: vec![typed(rings::DIR_OUT, 0, narrow)],
+            ..Default::default()
+        };
+        let pass = Manifest {
+            ports: vec![
+                typed(rings::DIR_IN, 0, narrow),
+                typed(rings::DIR_OUT, 0, wide),
+            ],
+            ..Default::default()
+        };
+        let sink = Manifest {
+            ports: vec![typed(rings::DIR_IN, 0, wide)],
+            ..Default::default()
+        };
+        let records: Vec<ModuleRecord<'_>> = ["nic", "pass", "sink"]
+            .iter()
+            .map(|ty| ModuleRecord {
+                name_hash: fnv1a_hash(ty.as_bytes()),
+                ..ModuleRecord::default()
+            })
+            .collect();
+        let edges = [
+            EdgeRecord {
+                from: Endpoint::New(0),
+                to: Endpoint::New(1),
+                ..EdgeRecord::default()
+            },
+            EdgeRecord {
+                from: Endpoint::New(1),
+                to: Endpoint::New(2),
+                ..EdgeRecord::default()
+            },
+        ];
+        let blob = fluxor_contracts::graph::encode(&GraphSpec {
+            order: &[0, 1, 2],
+            modules: &records,
+            edges: &edges,
+            ..GraphSpec::default()
+        })
+        .unwrap();
+        let config = serde_json::json!({ "modules": [
+            {"name": "nic", "type": "nic"},
+            {"name": "pass", "type": "pass"},
+            {"name": "sink", "type": "sink"},
+        ]});
+        let manifests = HashMap::from([
+            ("nic".to_string(), nic),
+            ("pass".to_string(), pass),
+            ("sink".to_string(), sink),
+        ]);
+        (config, blob, manifests)
+    }
+
+    fn chain_facts(manifests: &HashMap<String, Manifest>) -> HashMap<u32, ModuleFacts<'_>> {
+        manifests
+            .iter()
+            .map(|(name, manifest)| {
+                (
+                    fnv1a_hash(name.as_bytes()),
+                    ModuleFacts {
+                        manifest,
+                        mailbox_safe: false,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The rings on either side of a pass-through of one content type must
+    /// not narrow toward it: the wider ring's consumer sizes the link by it.
+    #[test]
+    fn a_pass_through_narrower_than_its_consumer_s_ring_is_refused() {
+        let (config, blob, manifests) = chain(8192, 262144);
+        let e = run(&config, &blob, &chain_facts(&manifests), &manifests)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(
+                "nic.p1_0 -> pass.p0_0 passes its records through pass from a 8192 B ring into \
+                 the 262144 B ring of pass.p1_0 -> sink.p0_0"
+            ),
+            "{e}"
+        );
+        assert!(e.contains("Size pass.p0_0 to at least 262144 B"), "{e}");
+    }
+
+    #[test]
+    fn a_pass_through_as_wide_as_its_consumer_s_ring_passes() {
+        let (config, blob, manifests) = chain(262144, 262144);
+        run(&config, &blob, &chain_facts(&manifests), &manifests).unwrap();
+        let (config, blob, manifests) = chain(1 << 20, 262144);
+        run(&config, &blob, &chain_facts(&manifests), &manifests).unwrap();
     }
 
     #[test]

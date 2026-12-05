@@ -15,9 +15,28 @@
 //! 2. NIC_RING_CREATE for RX + TX descriptor rings
 //! 3. NIC_RING_INFO to get descriptor/buffer addresses
 //! 4. Program GEM registers (DMA config, MAC address, enable RX/TX)
-//! 5. Return Ready when link is up
+//! 5. Return Ready when the PHY reports link
 //!
 //! Declares `deferred_ready` — gates downstream until link up.
+//!
+//! # Link
+//!
+//! The PHY is read over MDIO one register at a time, each read issued in
+//! one step and collected in a later one, so no step waits on the
+//! management bus. Link state comes from BMSR; the negotiated speed and
+//! duplex are resolved from the link partner's advertisement and programmed
+//! into the MAC and the RP1 clock generator each time the link comes up.
+//! A link lost while running is logged and polled for; frames the MAC
+//! cannot send meanwhile are dropped by it.
+//!
+//! # Receive
+//!
+//! The MAC writes each frame two bytes into its buffer (`NWCFG` receive
+//! buffer offset) without its FCS, so the `[len:u16 LE][frame]` record the
+//! `ip` module reads is written in place in the DMA buffer: one copy, from
+//! the arena to the channel. A frame the channel has no room for is
+//! counted and dropped, and its descriptor returned to the MAC, because
+//! the receiver halts on a buffer-not-available condition.
 
 #![no_std]
 
@@ -79,6 +98,21 @@ const TXSR_LCOL: u32 = 1 << 7; // late collision — frame ABORTED
 // Upper base address registers (64-bit DMA)
 const GEM_RBQPH: usize = 0x04D4; // RX queue base addr high
 const GEM_TBQPH: usize = 0x04C8; // TX queue base addr high
+
+// Network config bits
+const NWCFG_SPEED100: u32 = 1 << 0; // 100 Mb/s (10 Mb/s when clear and GBE clear)
+const NWCFG_FD: u32 = 1 << 1; // full duplex
+const NWCFG_RX1536: u32 = 1 << 8; // receive frames up to 1536 bytes
+const NWCFG_GBE: u32 = 1 << 10; // gigabit
+const NWCFG_RXBUF_OFFSET_SHIFT: u32 = 14; // bits [15:14]: receive buffer offset
+const NWCFG_FCS_REMOVE: u32 = 1 << 17; // frames stored without their FCS
+const NWCFG_MDC_DIV_SHIFT: u32 = 18; // bits [20:18]: MDC clock divisor
+const NWCFG_DBW_SHIFT: u32 = 21; // bits [22:21]: data bus width
+const NWCFG_NO_PAUSE_COPY: u32 = 1 << 23; // pause frames are not stored
+
+/// Bytes the MAC leaves ahead of each received frame in its buffer: the
+/// record's length prefix is written there.
+const RX_OFFSET: usize = 2;
 
 // Network control bits
 const NWCTRL_RXEN: u32 = 1 << 2;
@@ -153,6 +187,29 @@ const BUF_COUNT: u16 = 256; // 192 RX + 64 TX
 /// Maximum Ethernet frame size (MTU 1500 + headers).
 const MAX_FRAME: usize = 1514;
 
+/// Steps between two reads of the PHY's status while the link is being
+/// watched; one read is a few microseconds of MDC clocking collected a
+/// step later.
+const LINK_POLL_STEPS: u32 = 1000;
+
+// IEEE 802.3 clause 22 PHY registers.
+const PHY_BMCR: u8 = 0;
+const PHY_BMSR: u8 = 1;
+const PHY_ID1: u8 = 2;
+const PHY_ANLPAR: u8 = 5;
+const PHY_1000T_STATUS: u8 = 10;
+const BMSR_LINK: u16 = 1 << 2;
+const ANLPAR_100FD: u16 = 1 << 8;
+const ANLPAR_100HD: u16 = 1 << 7;
+const ANLPAR_10FD: u16 = 1 << 6;
+const STATUS_1000T_LP_FD: u16 = 1 << 11;
+const STATUS_1000T_LP_HD: u16 = 1 << 10;
+
+/// Link speed as the RP1 clock generator's `SPEED_OVERRIDE` encodes it.
+const SPEED_10: u8 = 0;
+const SPEED_100: u8 = 1;
+const SPEED_1000: u8 = 2;
+
 // Default MAC address (locally administered)
 const DEFAULT_MAC: [u8; 6] = [0x02, 0xCA, 0xDE, 0x00, 0x00, 0x01];
 
@@ -186,13 +243,35 @@ struct GemState {
     tx_tail: u16,
     mac: [u8; 6],
     phase: u8, // 0=init, 1=wait_link, 2=running
-    _pad: [u8; 3],
+    /// MDIO address of the PHY found at bring-up.
+    phy_addr: u8,
+    /// Non-zero once a PHY answered on MDIO.
+    phy_ok: u8,
+    /// Non-zero while the PHY reports link.
+    link_up: u8,
+    /// PHY register whose read is in flight on the management bus; 0xFF
+    /// when the bus is idle.
+    mdio_reg: u8,
+    /// Negotiated speed (`SPEED_*`) and duplex, as last programmed.
+    speed: u8,
+    full_duplex: u8,
+    _pad: u8,
+    /// The partner's 1000BASE-T status word, kept between the two reads
+    /// that resolve a speed.
+    lp_1000: u16,
+    /// Link transitions seen while running; `lnk=` on the heartbeat.
+    link_changes: u16,
     step_count: u32,
     rx_packets: u32,
     /// Frames received but dropped because `out_chan` (→ conn_guard)
     /// was full. Surfaced as `cdr=N` on the heartbeat.
     rx_chan_drops: u32,
+    /// Frames the MAC stored with a length no record carries (0, or over
+    /// `MAX_FRAME`); dropped, `lbad=` on the heartbeat.
+    rx_len_bad: u32,
     tx_packets: u32,
+    /// TX records whose length prefix no frame has (`note_tx_malformed`).
+    tx_malformed: u32,
     link_poll_counter: u32,
     /// Cumulative RX resource errors (BNA). Cadence GEM RW1Cs the HW
     /// counter on read, so we accumulate into state so the heartbeat
@@ -231,10 +310,6 @@ struct GemState {
     /// 2-byte length header advertised. Should stay zero — atomic
     /// channel writes prevent torn frames in normal operation.
     tx_short_reads: u32,
-    /// Staging buffer for RX length-prefixed frames. Each frame is copied
-    /// out of the DMA pool with a 2-byte LE length header so the byte-stream
-    /// channel to the IP module preserves frame boundaries.
-    rx_stage: [u8; MAX_FRAME + 2],
 }
 
 // ============================================================================
@@ -280,10 +355,14 @@ unsafe fn append_hex32_field(p: *mut u8, pos: &mut usize, tag: &[u8], val: u32) 
     }
 }
 
+/// Bytes a heartbeat line can need: its fixed text with every decimal
+/// field at ten digits and every hex field at eight.
+const HB_LINE: usize = 192;
+
 /// Periodic heartbeat (~5 s). Emits two lines:
 ///
-///   `[rp1_gem] rx=N tx=M rsr=0xHH bna=K ovr=J hwrx=H hwtx=T cdr=C rxrs=R`
-///   `[rp1_gem] th=H tt=T u=U rfb=F shr=S txsr=0xHH txstk=0xHH txrs=R`
+///   `[rp1_gem] rx=N tx=M rsr=0xHH bna=K ovr=J hwrx=H hwtx=T cdr=C lbad=B rxrs=R`
+///   `[rp1_gem] th=H tt=T u=U rfb=F shr=S txsr=0xHH txstk=0xHH txrs=R txbad=B lnk=L`
 ///
 /// `tx` vs `hwtx` is the silent-loss signal: every frame the driver
 /// counted as queued (`tx_packets`) but the MAC never emitted
@@ -315,8 +394,9 @@ unsafe fn heartbeat(s: &mut GemState) {
         .tx_frames_hw_total
         .wrapping_add(gem_read(base, GEM_FRAMES_TX));
 
+    // Each line's fixed text plus every field at its widest fits HB_LINE.
     {
-        let mut msg = [0u8; 128];
+        let mut msg = [0u8; HB_LINE];
         let p = msg.as_mut_ptr();
         let prefix = b"[rp1_gem] rx=";
         core::ptr::copy_nonoverlapping(prefix.as_ptr(), p, prefix.len());
@@ -329,12 +409,13 @@ unsafe fn heartbeat(s: &mut GemState) {
         append_dec_field(p, &mut pos, b" hwrx=", s.rx_frames_hw_total);
         append_dec_field(p, &mut pos, b" hwtx=", s.tx_frames_hw_total);
         append_dec_field(p, &mut pos, b" cdr=", s.rx_chan_drops);
+        append_dec_field(p, &mut pos, b" lbad=", s.rx_len_bad);
         append_dec_field(p, &mut pos, b" rxrs=", s.rx_restarts);
         dev_log(&*s.syscalls, 3, p, pos);
     }
 
     {
-        let mut msg = [0u8; 128];
+        let mut msg = [0u8; HB_LINE];
         let p = msg.as_mut_ptr();
         let prefix = b"[rp1_gem] th=";
         core::ptr::copy_nonoverlapping(prefix.as_ptr(), p, prefix.len());
@@ -348,6 +429,8 @@ unsafe fn heartbeat(s: &mut GemState) {
         append_hex32_field(p, &mut pos, b" txsr=0x", txsr);
         append_hex32_field(p, &mut pos, b" txstk=0x", s.txsr_sticky);
         append_dec_field(p, &mut pos, b" txrs=", s.tx_restarts);
+        append_dec_field(p, &mut pos, b" txbad=", s.tx_malformed);
+        append_dec_field(p, &mut pos, b" lnk=", s.link_changes as u32);
         dev_log(&*s.syscalls, 3, p, pos);
     }
 
@@ -371,9 +454,8 @@ unsafe fn heartbeat(s: &mut GemState) {
 // MDIO (PHY management interface)
 // ============================================================================
 
-/// MDIO read: read PHY register via GEM's PHYMGMT register.
-/// Returns register value (u16), or 0xFFFF on timeout.
-unsafe fn mdio_read(base: usize, phy_addr: u8, reg: u8) -> u16 {
+/// Issue a clause-22 read of PHY register `reg`; `mdio_poll` collects it.
+unsafe fn mdio_start_read(base: usize, phy_addr: u8, reg: u8) {
     // PHYMGMT register format (Cadence GEM / macb):
     // [31:30] = SOF = 0b01 (clause 22 start of frame)
     // [29:28] = RW  = 0b10 (read) or 0b01 (write)
@@ -386,6 +468,22 @@ unsafe fn mdio_read(base: usize, phy_addr: u8, reg: u8) -> u16 {
         | ((reg as u32 & 0x1F) << 18)
         | (0b10 << 16); // turnaround
     gem_write(base, GEM_PHYMGMT, val);
+}
+
+/// The value of a read `mdio_start_read` issued, once the management bus
+/// is idle (NWSR bit 2); `None` while it is still clocking.
+unsafe fn mdio_poll(base: usize) -> Option<u16> {
+    if gem_read(base, GEM_NWSR) & (1 << 2) == 0 {
+        return None;
+    }
+    Some((gem_read(base, GEM_PHYMGMT) & 0xFFFF) as u16)
+}
+
+/// MDIO read: read PHY register via GEM's PHYMGMT register, waiting for
+/// the bus. Bring-up only; the running driver uses `mdio_start_read` and
+/// `mdio_poll`. Returns register value (u16), or 0xFFFF on timeout.
+unsafe fn mdio_read(base: usize, phy_addr: u8, reg: u8) -> u16 {
+    mdio_start_read(base, phy_addr, reg);
 
     // Wait for MDIO idle (NWSR bit 2)
     let mut timeout = 10000u32;
@@ -498,9 +596,10 @@ unsafe fn init_gem(s: &mut GemState) -> bool {
 
     // Network config: GbE, full duplex, 128-bit data bus, MDC /224,
     // unicast hash enable. RX checksum offload disabled (software stack verifies).
-    // 0x00d40502 = FD|UNI_HASH|GBE|MDC_DIV5|DBW128
-    let nwcfg: u32 = 0x00d40502 & !(1 << 24);
-    gem_write(base, GEM_NWCFG, nwcfg);
+    // Gigabit full duplex until the PHY says otherwise (`apply_speed`).
+    s.speed = SPEED_1000;
+    s.full_duplex = 1;
+    gem_write(base, GEM_NWCFG, nwcfg_for(s.speed, s.full_duplex));
 
     // DMA config: RX buffer size, TX_PBUF, RXBMS=3, FBLDO=16, 64-bit bus.
     // TX checksum offload intentionally disabled — software computes it in
@@ -587,33 +686,32 @@ unsafe fn init_gem(s: &mut GemState) -> bool {
     // CLKGEN register (offset 0x14) — RP1 datasheet section 7.1 Table 139:
     //   bit 7: ENABLE, bit 3: SPEED_OVERRIDE_EN, bits 1:0: SPEED_OVERRIDE
     // PHY provides TX and RX delays (rgmii-id) — TXCLKDELEN=0.
-    let cfg_clkgen_val: u32 = (1 << 7)   // ENABLE: start clock generator
-        | (1 << 3)   // SPEED_OVERRIDE_EN: use our speed, not MAC auto
-        | 2; // SPEED_OVERRIDE = 1000M (GbE)
-    write_volatile((cfg_base + 0x14) as *mut u32, cfg_clkgen_val);
+    write_volatile((cfg_base + 0x14) as *mut u32, clkgen_for(s.speed));
 
     // CLK2FC register (offset 0x18) — SEL = rgmii_tx_clk
     write_volatile((cfg_base + 0x18) as *mut u32, 1);
 
     // Probe PHY via MDIO. BCM54213PE is typically at address 1 on Pi 5.
     let mut phy_addr = 0u8;
-    let mut phy_found = false;
+    s.phy_ok = 0;
     while phy_addr < 4 {
-        let id1 = mdio_read(base, phy_addr, 2);
-        let id2 = mdio_read(base, phy_addr, 3);
-        let _ = id2;
+        let id1 = mdio_read(base, phy_addr, PHY_ID1);
         if id1 != 0xFFFF && id1 != 0x0000 {
-            phy_found = true;
+            s.phy_ok = 1;
             break;
         }
         phy_addr += 1;
     }
+    s.phy_addr = phy_addr;
+    s.mdio_reg = 0xFF;
 
-    if phy_found {
+    if s.phy_ok != 0 {
         // Restart auto-negotiation: set BMCR bit 9 (AN enable) + bit 12 (AN restart)
-        let bmcr = mdio_read(base, phy_addr, 0);
+        let bmcr = mdio_read(base, phy_addr, PHY_BMCR);
         let new_bmcr = bmcr | (1 << 12) | (1 << 9);
-        mdio_write(base, phy_addr, 0, new_bmcr);
+        mdio_write(base, phy_addr, PHY_BMCR, new_bmcr);
+    } else {
+        log_msg(sys, b"[rp1_gem] no PHY answers on MDIO; waiting for one");
     }
 
     // Clear OD (output disable) on RGMII pads if needed
@@ -720,38 +818,42 @@ unsafe fn poll_rx(s: &mut GemState) -> u32 {
         let len = (word1 & RX_DESC_LEN_MASK) as usize;
 
         if len > 0 && len <= MAX_FRAME {
-            let buf_addr = s.buf_pool_addr as usize + idx * s.buf_size as usize;
-            let buf_ptr = buf_addr as *const u8;
-
-            // Stage "[len_lo][len_hi][frame...]" in rx_stage so the byte-stream
-            // channel to IP preserves per-frame boundaries (same convention as
-            // the IP→GEM TX path).
-            let sp = s.rx_stage.as_mut_ptr();
-            core::ptr::write_volatile(sp, len as u8);
-            core::ptr::write_volatile(sp.add(1), (len >> 8) as u8);
-            core::ptr::copy_nonoverlapping(buf_ptr, sp.add(2), len);
-
-            // Writes are atomic; a full channel drops the frame and
-            // bumps `rx_chan_drops`. The descriptor is still returned
-            // below so the ring keeps draining.
-            let written = (sys.channel_write)(s.out_chan, sp, 2 + len);
-            if written > 0 {
-                s.rx_packets = s.rx_packets.wrapping_add(1);
+            // The MAC stored the frame `RX_OFFSET` bytes into the buffer:
+            // the record `[len:u16 LE][frame]` is completed in place and
+            // written whole. The channel is asked for room first, so a
+            // frame it cannot take costs no copy; it is dropped and
+            // counted, and its descriptor returned below so the ring
+            // keeps draining.
+            let record = (s.buf_pool_addr as usize + idx * s.buf_size as usize) as *mut u8;
+            let room = (sys.channel_poll)(s.out_chan, POLL_OUT);
+            if room > 0 && (room as u32 & POLL_OUT) != 0 {
+                write_volatile(record, len as u8);
+                write_volatile(record.add(1), (len >> 8) as u8);
+                if (sys.channel_write)(s.out_chan, record, RX_OFFSET + len) > 0 {
+                    s.rx_packets = s.rx_packets.wrapping_add(1);
+                } else {
+                    s.rx_chan_drops = s.rx_chan_drops.wrapping_add(1);
+                }
             } else {
                 s.rx_chan_drops = s.rx_chan_drops.wrapping_add(1);
             }
+        } else {
+            s.rx_len_bad = s.rx_len_bad.wrapping_add(1);
         }
 
-        // Return descriptor to GEM: clear ownership, set DMA buffer address, preserve wrap
+        // Return the descriptor to the MAC: status and address words
+        // first, the ownership word last, so a frame the MAC completes the
+        // moment it owns the descriptor again is never written under a
+        // status clear.
         let buf_dma = s.buf_pool_addr + (idx as u64) * (s.buf_size as u64) + DMA_OFFSET;
         let mut new_word0 = (buf_dma as u32) & 0xFFFF_FFFC;
         if idx == (s.rx_desc_count - 1) as usize {
             new_word0 |= RX_DESC_WRAP;
         }
-        // ownership bit 0 = 0 → owned by GEM again
-        write_volatile(desc_base as *mut u32, new_word0);
         write_volatile((desc_base + 4) as *mut u32, 0); // clear status
         write_volatile((desc_base + 8) as *mut u32, (buf_dma >> 32) as u32); // addr high
+                                                                             // ownership bit 0 = 0 → owned by GEM again
+        write_volatile(desc_base as *mut u32, new_word0);
         s.rx_tail = ring::next(s.rx_tail, s.rx_desc_count);
         processed += 1;
     }
@@ -913,6 +1015,11 @@ unsafe fn poll_tx(s: &mut GemState) {
         }
         let frame_len = (hdr[0] as usize) | ((hdr[1] as usize) << 8);
         if frame_len == 0 || frame_len > MAX_FRAME {
+            // `ip` writes each record whole, so a length no frame has is
+            // a stream out of step, not a record still arriving: it is
+            // counted and reported, and the stream does not find its
+            // records again on its own.
+            note_tx_malformed(s, sys);
             break;
         }
         let n = (sys.channel_read)(s.in_chan, buf_ptr, frame_len) as i32;
@@ -964,12 +1071,156 @@ unsafe fn poll_tx(s: &mut GemState) {
     }
 }
 
-/// Poll link status. Assumes link up after PHY auto-negotiation settle time.
-unsafe fn check_link(s: &mut GemState) -> bool {
-    s.link_poll_counter = s.link_poll_counter.wrapping_add(1);
+/// Count a malformed TX record, and say so: on the first, and at every
+/// power of two after, so a stream gone out of step is visible without
+/// flooding the log.
+unsafe fn note_tx_malformed(s: &mut GemState, sys: &SyscallTable) {
+    s.tx_malformed = s.tx_malformed.wrapping_add(1);
+    if s.tx_malformed.is_power_of_two() {
+        let mut line = [0u8; 48];
+        let head = b"[rp1_gem] tx malformed n=";
+        line[..head.len()].copy_from_slice(head);
+        let n = head.len() + fmt_u32_raw(line.as_mut_ptr().add(head.len()), s.tx_malformed);
+        dev_log(sys, 2, line.as_ptr(), n);
+    }
+}
 
-    // Wait ~100 polls (at 1ms tick = 100ms) for link to settle
-    s.link_poll_counter >= 100
+// ============================================================================
+// Link
+// ============================================================================
+
+/// The network configuration word for a negotiated speed and duplex:
+/// frames to 1536 bytes stored `RX_OFFSET` bytes in without their FCS,
+/// MDC at the clock ÷224, a 128-bit bus, pause frames not stored.
+fn nwcfg_for(speed: u8, full_duplex: u8) -> u32 {
+    let mut v = NWCFG_RX1536
+        | NWCFG_FCS_REMOVE
+        | ((RX_OFFSET as u32) << NWCFG_RXBUF_OFFSET_SHIFT)
+        | (5 << NWCFG_MDC_DIV_SHIFT)
+        | (2 << NWCFG_DBW_SHIFT)
+        | NWCFG_NO_PAUSE_COPY;
+    if full_duplex != 0 {
+        v |= NWCFG_FD;
+    }
+    if speed == SPEED_1000 {
+        v |= NWCFG_GBE;
+    } else if speed == SPEED_100 {
+        v |= NWCFG_SPEED100;
+    }
+    v
+}
+
+/// The RP1 ethernet clock generator word (`CLKGEN`, RP1 datasheet section
+/// 7.1 Table 139) for a speed: ENABLE, SPEED_OVERRIDE_EN and the speed in
+/// `SPEED_OVERRIDE`; the PHY provides the RGMII delays (TXCLKDELEN clear).
+fn clkgen_for(speed: u8) -> u32 {
+    (1 << 7) | (1 << 3) | (speed as u32 & 3)
+}
+
+/// Program the MAC and the clock generator for the speed and duplex the
+/// link partner and this PHY agreed.
+unsafe fn apply_speed(s: &mut GemState, speed: u8, full_duplex: u8) {
+    s.speed = speed;
+    s.full_duplex = full_duplex;
+    gem_write(s.gem_base, GEM_NWCFG, nwcfg_for(speed, full_duplex));
+    write_volatile((s.gem_base + 0x4000 + 0x14) as *mut u32, clkgen_for(speed));
+}
+
+/// The speed and duplex resolved from the partner's advertisement: its
+/// 1000BASE-T status word and its base-page ability word.
+fn resolve_speed(lp_1000: u16, anlpar: u16) -> (u8, u8) {
+    if lp_1000 & STATUS_1000T_LP_FD != 0 {
+        (SPEED_1000, 1)
+    } else if lp_1000 & STATUS_1000T_LP_HD != 0 {
+        (SPEED_1000, 0)
+    } else if anlpar & ANLPAR_100FD != 0 {
+        (SPEED_100, 1)
+    } else if anlpar & ANLPAR_100HD != 0 {
+        (SPEED_100, 0)
+    } else if anlpar & ANLPAR_10FD != 0 {
+        (SPEED_10, 1)
+    } else {
+        (SPEED_10, 0)
+    }
+}
+
+unsafe fn log_link(s: &mut GemState) {
+    let sys = &*s.syscalls;
+    if s.link_up == 0 {
+        log_msg(sys, b"[rp1_gem] link down");
+        return;
+    }
+    let mut line = [0u8; 40];
+    let head = b"[rp1_gem] link up ";
+    line[..head.len()].copy_from_slice(head);
+    let mut n = head.len();
+    let speed: &[u8] = if s.speed == SPEED_1000 {
+        b"1000M"
+    } else if s.speed == SPEED_100 {
+        b"100M"
+    } else {
+        b"10M"
+    };
+    line[n..n + speed.len()].copy_from_slice(speed);
+    n += speed.len();
+    let duplex: &[u8] = if s.full_duplex != 0 {
+        b" full"
+    } else {
+        b" half"
+    };
+    line[n..n + duplex.len()].copy_from_slice(duplex);
+    n += duplex.len();
+    dev_log(sys, 3, line.as_ptr(), n);
+}
+
+/// One step of watching the PHY. Every `LINK_POLL_STEPS` steps BMSR is
+/// read; a link that has come up has its partner's advertisement read next
+/// (two more registers) and the speed applied before `link_up` is set, so
+/// no frame moves at a speed the MAC is not clocked for. Each read is
+/// issued in one step and collected in a later one.
+unsafe fn watch_link(s: &mut GemState) {
+    if s.phy_ok == 0 {
+        return;
+    }
+    let base = s.gem_base;
+    if s.mdio_reg == 0xFF {
+        s.link_poll_counter = s.link_poll_counter.wrapping_add(1);
+        if s.link_poll_counter >= LINK_POLL_STEPS || s.link_up == 0 && s.link_poll_counter >= 16 {
+            s.link_poll_counter = 0;
+            mdio_start_read(base, s.phy_addr, PHY_BMSR);
+            s.mdio_reg = PHY_BMSR;
+        }
+        return;
+    }
+    let value = match mdio_poll(base) {
+        Some(v) => v,
+        None => return,
+    };
+    let reg = s.mdio_reg;
+    s.mdio_reg = 0xFF;
+    if reg == PHY_BMSR {
+        // The link bit is latched low: a loss shows once even after the
+        // link is back, and the next read says what holds now.
+        let up = value & BMSR_LINK != 0;
+        if up && s.link_up == 0 {
+            mdio_start_read(base, s.phy_addr, PHY_1000T_STATUS);
+            s.mdio_reg = PHY_1000T_STATUS;
+        } else if !up && s.link_up != 0 {
+            s.link_up = 0;
+            s.link_changes = s.link_changes.wrapping_add(1);
+            log_link(s);
+        }
+    } else if reg == PHY_1000T_STATUS {
+        s.lp_1000 = value;
+        mdio_start_read(base, s.phy_addr, PHY_ANLPAR);
+        s.mdio_reg = PHY_ANLPAR;
+    } else if reg == PHY_ANLPAR {
+        let (speed, fd) = resolve_speed(s.lp_1000, value);
+        apply_speed(s, speed, fd);
+        s.link_up = 1;
+        s.link_changes = s.link_changes.wrapping_add(1);
+        log_link(s);
+    }
 }
 
 // ============================================================================
@@ -991,9 +1242,15 @@ pub unsafe extern "C" fn module_new(
     _params: *const u8,
     _params_len: usize,
     state: *mut u8,
-    _state_size: usize,
+    state_size: usize,
     syscalls: *const SyscallTable,
 ) -> i32 {
+    if syscalls.is_null() || state.is_null() {
+        return abi::answer::INVALID;
+    }
+    if state_size < core::mem::size_of::<GemState>() {
+        return abi::answer::NO_MEMORY;
+    }
     let s = unsafe { &mut *(state as *mut GemState) };
     s.syscalls = syscalls;
     s.in_chan = in_chan;
@@ -1010,7 +1267,12 @@ pub unsafe extern "C" fn module_new(
     s.tx_packets = 0;
     s.tx_completed = 0;
     s.link_poll_counter = 0;
-    s.link_poll_counter = 0;
+    s.phy_ok = 0;
+    s.link_up = 0;
+    s.mdio_reg = 0xFF;
+    s.link_changes = 0;
+    s.rx_len_bad = 0;
+    s.tx_malformed = 0;
     s.rx_resource_total = 0;
     s.rx_overrun_total = 0;
     s.rx_frames_hw_total = 0;
@@ -1091,8 +1353,9 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             StepReturn::Continue
         }
         1 => {
-            // Phase 1: Wait for link
-            if check_link(s) {
+            // Phase 1: wait for the PHY to report link
+            watch_link(s);
+            if s.link_up != 0 {
                 // Send MAC announcement to downstream (ip module).
                 // Frame format: dst=our_MAC, src=zeros, ethertype=0x0000.
                 // The ip module's process_frame recognizes ethertype=0 as a
@@ -1118,9 +1381,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
             StepReturn::Continue
         }
         _ => {
-            // Phase 2: Running — poll RX and TX
+            // Phase 2: Running — poll RX and TX, and watch the link
             let _ = poll_rx(s);
             poll_tx(s);
+            watch_link(s);
 
             // Heartbeat cadence = 5_000 ticks. At tick_us=100 that's every
             // 0.5 s, matching `[ip] tlm` / `[tls] tlm` / `[http] tlm` so the

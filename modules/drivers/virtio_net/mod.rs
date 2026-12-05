@@ -422,16 +422,20 @@ unsafe fn poll_rx(s: &mut VirtioNetState) {
             // A frame reaches `ip` as one record, `[len:u16 LE][frame]`. The
             // two length bytes go in the virtio-net header just ahead of the
             // frame, which the device wrote and nothing reads now, so the
-            // record is written whole without copying the frame.
+            // record is written whole without copying the frame. A channel
+            // with no room leaves the frame in the used ring for a later
+            // step: the device sees its ring fill and holds, which is the
+            // backpressure the link expects, not a frame silently gone.
+            let poll = (sys.channel_poll)(s.out_chan, POLL_OUT);
+            if poll <= 0 || (poll as u32 & POLL_OUT) == 0 {
+                break;
+            }
             let frame_ptr = (s.rx_bufs_ptr + desc_idx * BUF_SIZE + NET_HDR_SIZE) as *mut u8;
             let frame_len = total_len - NET_HDR_SIZE;
             let record = frame_ptr.sub(2);
             write_volatile(record, frame_len as u8);
             write_volatile(record.add(1), (frame_len >> 8) as u8);
-            let poll = (sys.channel_poll)(s.out_chan, POLL_OUT);
-            if poll > 0 && (poll as u32 & POLL_OUT) != 0 {
-                (sys.channel_write)(s.out_chan, record as *const u8, 2 + frame_len);
-            }
+            (sys.channel_write)(s.out_chan, record as *const u8, 2 + frame_len);
         }
 
         // Recycle descriptor back to avail ring
@@ -473,6 +477,16 @@ unsafe fn poll_tx(s: &mut VirtioNetState) {
         return;
     }
     let sys = &*s.syscalls;
+
+    // One transmit buffer and one descriptor: the frame offered last step
+    // must be in the used ring before the buffer is written again, else
+    // the device could read a frame half overwritten. Until then the next
+    // frame waits in the channel.
+    let ui = used_idx(s.txq.used);
+    if ui != s.txq.next_avail {
+        return;
+    }
+    s.txq.last_used = ui;
 
     // Read one frame from in_chan and transmit
     let poll = (sys.channel_poll)(s.in_chan, POLL_IN);

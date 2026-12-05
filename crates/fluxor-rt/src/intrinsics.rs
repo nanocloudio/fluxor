@@ -34,111 +34,179 @@ pub fn trap() -> ! {
     core::arch::wasm32::unreachable()
 }
 
+/// End the module here at a source location (`kernel_abi::trap::PANIC`),
+/// as a fault the kernel attributes to it: the path as this module
+/// addresses it and its length, the line and the column, in the first four
+/// argument registers for the kernel to read and log.
+#[cfg(target_os = "none")]
+pub fn trap_at(loc: &core::panic::Location<'_>) -> ! {
+    trap_located(
+        loc.file().as_ptr() as usize,
+        loc.file().len(),
+        loc.line(),
+        loc.column(),
+    )
+}
+
+/// [`trap_at`] with the location already taken apart (a panic without a
+/// location passes zeros).
+#[cfg(target_os = "none")]
+pub fn trap_located(file: usize, len: usize, line: u32, col: u32) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a breakpoint instruction with the location in x0-x3; it does
+    // not return.
+    unsafe {
+        core::arch::asm!(
+            "brk #0xF1",
+            in("x0") file,
+            in("x1") len,
+            in("x2") line as u64,
+            in("x3") col as u64,
+            options(noreturn)
+        )
+    }
+    #[cfg(target_arch = "arm")]
+    // SAFETY: a permanently undefined instruction with the location in
+    // r0-r3; it does not return.
+    unsafe {
+        core::arch::asm!(
+            "udf #0xF1",
+            in("r0") file,
+            in("r1") len,
+            in("r2") line,
+            in("r3") col,
+            options(noreturn)
+        )
+    }
+}
+
+/// On wasm the trap carries no registers; the panic handler logs the
+/// location itself, and a core panic ends the module as [`trap`] does.
+#[cfg(target_arch = "wasm32")]
+pub fn trap_at(_loc: &core::panic::Location<'_>) -> ! {
+    trap()
+}
+
 #[cfg(any(target_os = "none", target_arch = "wasm32"))]
 mod _pic_intrinsics {
-    use super::trap;
+    use super::trap_at;
     // The compiler emits mangled calls into core::slice::index and core::panicking.
     // Hash suffixes are toolchain-dependent. If a toolchain upgrade changes them,
     // extract new hashes: readelf -Ws module.o | grep UND
     // thumbv8m soft-float (RP2350 modules; the kernel alone is eabihf):
     #[no_mangle]
     pub extern "C" fn _ZN4core5slice5index16slice_index_fail17h5a64794299811427E(
-        _: usize,
-        _: usize,
+        _start: usize,
+        _end: usize,
+        _len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking18panic_bounds_check17h268a8c2aa49f45fbE(
-        _: usize,
-        _: usize,
+        _index: usize,
+        _len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[export_name = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15copy_from_slice17len_mismatch_fail17h524ae8c903312c68E"]
     pub extern "C" fn copy_from_slice_len_mismatch_fail_524ae8c9(
-        _: usize,
-        _: usize,
-        _: usize,
+        _dst_len: usize,
+        _src_len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[no_mangle]
-    pub extern "C" fn _ZN4core6option13unwrap_failed17h2f70f61eb01c0b91E(_: usize) -> ! {
-        trap()
+    pub extern "C" fn _ZN4core6option13unwrap_failed17h2f70f61eb01c0b91E(
+        loc: &core::panic::Location<'_>,
+    ) -> ! {
+        trap_at(loc)
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking11panic_const23panic_const_rem_by_zero17h8a21932cda67d429E(
-        _: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     // aarch64 (BCM2712 and the aarch64 process hosts):
     #[no_mangle]
     pub extern "C" fn _ZN4core5slice5index16slice_index_fail17hf6dd4a5d97b8b298E(
-        _: usize,
-        _: usize,
+        _start: usize,
+        _end: usize,
+        _len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking18panic_bounds_check17he29bb21320f32a38E(
-        _: usize,
-        _: usize,
+        _index: usize,
+        _len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[export_name = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15copy_from_slice17len_mismatch_fail17h9544aa5fd13c64d5E"]
     pub extern "C" fn copy_from_slice_len_mismatch_fail_9544aa5f(
-        _: usize,
-        _: usize,
-        _: usize,
+        _dst_len: usize,
+        _src_len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[no_mangle]
-    pub extern "C" fn _ZN4core6option13unwrap_failed17h8e8df245a89ec146E(_: usize) -> ! {
-        trap()
+    pub extern "C" fn _ZN4core6option13unwrap_failed17h8e8df245a89ec146E(
+        loc: &core::panic::Location<'_>,
+    ) -> ! {
+        trap_at(loc)
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking11panic_const23panic_const_rem_by_zero17hce913302065341e9E(
-        _: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     // thumbv6m (RP2040):
     #[no_mangle]
     pub extern "C" fn _ZN4core5slice5index16slice_index_fail17h9ac54fc02d7db528E(
-        _: usize,
-        _: usize,
+        _start: usize,
+        _end: usize,
+        _len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking18panic_bounds_check17h1329d9c5a4d8cefbE(
-        _: usize,
-        _: usize,
+        _index: usize,
+        _len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
 
     #[export_name = "_ZN4core5slice29_$LT$impl$u20$$u5b$T$u5d$$GT$15copy_from_slice17len_mismatch_fail17h396727f8030ff04dE"]
     pub extern "C" fn copy_from_slice_len_mismatch_fail_396727f8(
-        _: usize,
-        _: usize,
-        _: usize,
+        _dst_len: usize,
+        _src_len: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     #[no_mangle]
-    pub extern "C" fn _ZN4core6option13unwrap_failed17h339b7cd86bffb061E(_: usize) -> ! {
-        trap()
+    pub extern "C" fn _ZN4core6option13unwrap_failed17h339b7cd86bffb061E(
+        loc: &core::panic::Location<'_>,
+    ) -> ! {
+        trap_at(loc)
     }
     #[no_mangle]
     pub extern "C" fn _ZN4core9panicking11panic_const23panic_const_rem_by_zero17h8ad2c695e82fd7feE(
-        _: usize,
+        loc: &core::panic::Location<'_>,
     ) -> ! {
-        trap()
+        trap_at(loc)
     }
     // ============================================================================
     // Compiler Runtime Intrinsics

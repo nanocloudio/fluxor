@@ -26,6 +26,11 @@ const ROUND_MS: u64 = 2_000;
 /// Read granularity of the clocks the anchor is built from.
 const TICK_ERR_US: u64 = 1_000;
 const HB_MS: u64 = 30_000;
+/// How long a `DENY` or `RSTR` kiss-o'-death holds a server off (RFC 5905
+/// §7.4 asks for no further requests; one forged kiss must not silence a
+/// server for the life of the node). The anchor goes stale after an hour,
+/// so a denied server is asked again as the clock would otherwise be lost.
+pub const KOD_DENY_HOLD_S: u64 = 3_600;
 /// One record `net_in` accepts; also the frame scratch for the requests.
 const SCRATCH: usize = NET_IN_ACCEPTS_RECORD;
 /// Shortest interval between requests to one server: RFC 4330 §10 forbids
@@ -51,12 +56,10 @@ const PH_ROUND: u8 = 2;
 struct Server {
     ip: u32,
     state: u8,
-    /// The server sent a `DENY` or `RSTR` kiss-o'-death: it is never asked
-    /// again (RFC 5905 §7.4).
-    denied: bool,
     nonce: [u8; 8],
     sent_mono_us: u64,
-    /// No request to this server before this uptime (a `RATE` kiss).
+    /// No request to this server before this uptime: a `RATE` kiss holds
+    /// it off for a poll interval, `DENY` / `RSTR` for [`KOD_DENY_HOLD_S`].
     hold_until_ms: u64,
     /// The anchor this server's reply gives: Unix µs at monotonic `mono_us`.
     unix_us: u64,
@@ -67,7 +70,6 @@ struct Server {
 const SERVER0: Server = Server {
     ip: 0,
     state: SV_IDLE,
-    denied: false,
     nonce: [0; 8],
     sent_mono_us: 0,
     hold_until_ms: 0,
@@ -414,7 +416,7 @@ unsafe fn nonce(sys: &SyscallTable, out: &mut [u8; 8]) -> bool {
 unsafe fn send_pending(sys: &SyscallTable, s: &mut State, now_ms: u64) {
     for i in 0..MAX_SERVERS {
         let sv = s.servers[i];
-        if sv.ip == 0 || sv.denied || sv.state != SV_IDLE || now_ms < sv.hold_until_ms {
+        if sv.ip == 0 || sv.state != SV_IDLE || now_ms < sv.hold_until_ms {
             continue;
         }
         let mut n = [0u8; 8];
@@ -445,7 +447,7 @@ unsafe fn send_pending(sys: &SyscallTable, s: &mut State, now_ms: u64) {
 
 /// Whether server `sv` still owes this round a reply.
 fn awaited(sv: &Server, now_ms: u64) -> bool {
-    sv.ip != 0 && !sv.denied && now_ms >= sv.hold_until_ms && sv.state != SV_GOT
+    sv.ip != 0 && now_ms >= sv.hold_until_ms && sv.state != SV_GOT
 }
 
 /// Close the round: anchor the clock if a quorum agrees.
@@ -528,22 +530,28 @@ unsafe fn finish_round(sys: &SyscallTable, s: &mut State, now_ms: u64) {
     s.phase = PH_IDLE;
 }
 
-/// Act on a kiss-o'-death from server `i` (RFC 5905 §7.4): `DENY` and `RSTR`
-/// end all requests to it; `RATE` holds it off for a full poll interval.
-/// Any other code only voids this round's sample.
+/// What a kiss-o'-death `code` does to its server (RFC 5905 §7.4): how
+/// long it is held off, and the action reported. `DENY` and `RSTR` hold
+/// it for [`KOD_DENY_HOLD_S`], `RATE` for a full poll interval; any other
+/// code only voids this round's sample.
+pub fn kiss_hold_ms(code: [u8; 4], poll_s: u32) -> (u64, &'static [u8]) {
+    if code == *b"DENY" || code == *b"RSTR" {
+        (KOD_DENY_HOLD_S * 1_000, b"kod_denied")
+    } else if code == *b"RATE" {
+        (u64::from(poll_s) * 1_000, b"kod_rate")
+    } else {
+        (0, b"kod")
+    }
+}
+
+/// Act on a kiss-o'-death from server `i`.
 unsafe fn on_kiss(sys: &SyscallTable, s: &mut State, i: usize, code: [u8; 4], now_ms: u64) {
-    let poll_ms = s.poll_s as u64 * 1_000;
+    let (hold_ms, action) = kiss_hold_ms(code, s.poll_s);
     let sv = &mut s.servers[i];
     sv.state = SV_IDLE;
-    let action: &[u8] = if code == *b"DENY" || code == *b"RSTR" {
-        sv.denied = true;
-        b"kod_denied"
-    } else if code == *b"RATE" {
-        sv.hold_until_ms = now_ms + poll_ms;
-        b"kod_rate"
-    } else {
-        b"kod"
-    };
+    if hold_ms != 0 {
+        sv.hold_until_ms = now_ms + hold_ms;
+    }
     report(sys, action, &[(b"server", i as i64)]);
 }
 

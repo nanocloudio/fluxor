@@ -39,10 +39,10 @@
 //     four-tooth comb over the 16-entry `G_COMB` table, one doubling
 //     and one mixed addition per column, 64 columns, branchless lookup.
 //   - `ScalarMulState` (resumable, used when the kernel needs to yield
-//     mid-multiplication): the comb columns for `k·G`, and for `k·P` a
-//     per-bit Montgomery ladder, one add and one double per bit with a
-//     branchless swap. The `step()` API processes `bits_per_step`
-//     columns or bits at a time so a concurrent handshake doesn't have
+//     mid-multiplication): the comb columns for `k·G`, and for `k·P` the
+//     same fixed-window walk as `scalar_mul_ct`, its table built one
+//     entry at a time. The `step()` API spends `bits_per_step` scalar
+//     bits of budget at a time so a concurrent handshake doesn't have
 //     to wait for the whole scalar multiplication to finish; how the
 //     work is divided across ticks is a scheduling choice and does not
 //     depend on the scalar.
@@ -59,7 +59,9 @@
 //   - The low-s normalisation in `ecdsa_sign` branches on `s`, which is
 //     half of the signature it is about to publish.
 //   - ECDSA *verification* is deliberately variable-time; it handles
-//     only public inputs (peer public key, message, signature).
+//     only public inputs (peer public key, message, signature), and
+//     `EcdsaVerifyJob` walks `u1·G + u2·Q` jointly with direct table
+//     indexing and no addition for a zero nibble.
 //
 // Not claimed: that the emitted machine code is constant-time. These
 // are source-level properties — no `black_box`-style barriers are
@@ -621,29 +623,11 @@ pub fn zeroize_u256(v: &mut U256) {
 // Point operations (Jacobian coordinates: X, Y, Z where x = X/Z^2, y = Y/Z^3)
 // ============================================================================
 
+#[derive(Clone, Copy)]
 pub struct JacobianPoint {
     pub x: U256,
     pub y: U256,
     pub z: U256,
-}
-
-/// Constant-time conditional swap: swap a and b if condition == 1, no-op if 0.
-/// Branchless: uses arithmetic masking.
-pub fn ct_swap(a: &mut JacobianPoint, b: &mut JacobianPoint, condition: u8) {
-    let mask = (condition as u64).wrapping_neg(); // 0x0000... or 0xFFFF...
-    let mut i = 0;
-    while i < 4 {
-        let tx = mask & (a.x[i] ^ b.x[i]);
-        a.x[i] ^= tx;
-        b.x[i] ^= tx;
-        let ty = mask & (a.y[i] ^ b.y[i]);
-        a.y[i] ^= ty;
-        b.y[i] ^= ty;
-        let tz = mask & (a.z[i] ^ b.z[i]);
-        a.z[i] ^= tz;
-        b.z[i] ^= tz;
-        i += 1;
-    }
 }
 
 impl JacobianPoint {
@@ -1177,6 +1161,172 @@ static G_COMB: [[u64; 8]; 16] = [
     ],
 ];
 
+/// `i·G` for `i` in `0..16`, as x limbs then y limbs, little-endian, in
+/// the Montgomery form: the fixed-base half of the verification walk,
+/// which indexes it directly (public inputs). Entry 0 is unused.
+static G_WINDOW: [[u64; 8]; 16] = [
+    [
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000000000000,
+    ],
+    [
+        0x79e730d418a9143c,
+        0x75ba95fc5fedb601,
+        0x79fb732b77622510,
+        0x18905f76a53755c6,
+        0xddf25357ce95560a,
+        0x8b4ab8e4ba19e45c,
+        0xd2e88688dd21f325,
+        0x8571ff1825885d85,
+    ],
+    [
+        0x850046d410ddd64d,
+        0xaa6ae3c1a433827d,
+        0x732205038d1490d9,
+        0xf6bb32e43dcf3a3b,
+        0x2f3648d361bee1a5,
+        0x152cd7cbeb236ff8,
+        0x19a8fb0e92042dbe,
+        0x78c577510a5b8a3b,
+    ],
+    [
+        0xffac3f904eebc127,
+        0xb027f84a087d81fb,
+        0x66ad77dd87cbbc98,
+        0x26936a3fb6ff747e,
+        0xb04c5c1fc983a7eb,
+        0x583e47ad0861fe1a,
+        0x788208311a2ee98e,
+        0xd5f06a29e587cc07,
+    ],
+    [
+        0x74b0b50d46918dcc,
+        0x4650a6edc623c173,
+        0x0cdaacace8100af2,
+        0x577362f541b0176b,
+        0x2d96f24ce4cbaba6,
+        0x17628471fad6f447,
+        0x6b6c36dee5ddd22e,
+        0x84b14c394c5ab863,
+    ],
+    [
+        0xbe1b8aaec45c61f5,
+        0x90ec649a94b9537d,
+        0x941cb5aad076c20c,
+        0xc9079605890523c8,
+        0xeb309b4ae7ba4f10,
+        0x73c568efe5eb882b,
+        0x3540a9877e7a1f68,
+        0x73a076bb2dd1e916,
+    ],
+    [
+        0x403947373e77664a,
+        0x55ae744f346cee3e,
+        0xd50a961a5b17a3ad,
+        0x13074b5954213673,
+        0x93d36220d377e44b,
+        0x299c2b53adff14b5,
+        0xf424d44cef639f11,
+        0xa4c9916d4a07f75f,
+    ],
+    [
+        0x0746354ea0173b4f,
+        0x2bd20213d23c00f7,
+        0xf43eaab50c23bb08,
+        0x13ba5119c3123e03,
+        0x2847d0303f5b9d4d,
+        0x6742f2f25da67bdd,
+        0xef933bdc77c94195,
+        0xeaedd9156e240867,
+    ],
+    [
+        0x27f14cd19499a78f,
+        0x462ab5c56f9b3455,
+        0x8f90f02af02cfc6b,
+        0xb763891eb265230d,
+        0xf59da3a9532d4977,
+        0x21e3327dcf9eba15,
+        0x123c7b84be60bbf0,
+        0x56ec12f27706df76,
+    ],
+    [
+        0x75c96e8f264e20e8,
+        0xabe6bfed59a7a841,
+        0x2cc09c0444c8eb00,
+        0xe05b3080f0c4e16b,
+        0x1eb7777aa45f3314,
+        0x56af7bedce5d45e3,
+        0x2b6e019a88b12f1a,
+        0x086659cdfd835f9b,
+    ],
+    [
+        0x2c18dbd19dc21ec8,
+        0x98f9868a0fcf8139,
+        0x737d2cd648250b49,
+        0xcc61c94724b3428f,
+        0x0c2b407880dd9e76,
+        0xc43a8991383fbe08,
+        0x5f7d2d65779be5d2,
+        0x78719a54eb3b4ab5,
+    ],
+    [
+        0xea7d260a6245e404,
+        0x9de407956e7fdfe0,
+        0x1ff3a4158dac1ab5,
+        0x3e7090f1649c9073,
+        0x1a7685612b944e88,
+        0x250f939ee57f61c8,
+        0x0c0daa891ead643d,
+        0x68930023e125b88e,
+    ],
+    [
+        0x04b71aa7d2697768,
+        0xabdedef5ca345a33,
+        0x2409d29dee37385e,
+        0x4ee1df77cb83e156,
+        0x0cac12d91cbb5b43,
+        0x170ed2f6ca895637,
+        0x28228cfa8ade6d66,
+        0x7ff57c9553238aca,
+    ],
+    [
+        0xccc425634b2ed709,
+        0x0e356769856fd30d,
+        0xbcbcd43f559e9811,
+        0x738477ac5395b759,
+        0x35752b90c00ee17f,
+        0x68748390742ed2e3,
+        0x7cd06422bd1f5bc1,
+        0xfbc08769c9e7b797,
+    ],
+    [
+        0xa242a35bb0cf664a,
+        0x126e48f77f9707e3,
+        0x1717bf54c6832660,
+        0xfaae7332fd12c72e,
+        0x27b52db7995d586b,
+        0xbe29569e832237c2,
+        0xe8e4193e2a65e7db,
+        0x152706dc2eaa1bbb,
+    ],
+    [
+        0x72bcd8b7bc60055b,
+        0x03cc23ee56e27e4b,
+        0xee337424e4819370,
+        0xe2aa0e430ad3da09,
+        0x40b8524f6383c45d,
+        0xd766355442a41b25,
+        0x64efa6de778a4797,
+        0x2042170a7079adf4,
+    ],
+];
+
 /// Column `i` of the comb: bits `i`, `64+i`, `128+i` and `192+i` of `k`.
 #[inline(always)]
 pub fn comb_index(k: &U256, i: u32) -> u64 {
@@ -1237,41 +1387,46 @@ pub fn scalar_mul(k: &U256, px: &U256, py: &U256) -> JacobianPoint {
 // Resumable scalar multiplication
 // ============================================================================
 //
-// Splits the Montgomery ladder into chunks so a caller can yield
-// between chunks — each ECDH on aarch64 runs long enough that a
-// concurrent handshake otherwise waits for the whole ladder to finish.
+// `k·P` and `k·G` split into pieces a caller can yield between, so that a
+// concurrent handshake does not wait for a whole multiplication.
 //
-// One ladder bit performs: ct_swap, add_jacobian, double, ct_swap. Each
-// step() processes `bits_per_step` ladder bits (clamped to remaining bits);
-// the caller checks `complete()` to know when to extract the result.
+// `CombMulState` is `k·G`: the 64 comb columns of `G_COMB`, one doubling
+// and one mixed addition each, then the Fermat inversion of the result's
+// `z`. `ScalarMulState` adds `k·P` for an arbitrary `P`: the fixed-window
+// walk of `scalar_mul_ct`, whose sixteen-entry table `i·P` is built first,
+// one entry per piece, then the 64 nibbles of `k` are walked from the top,
+// four doublings and one addition per nibble with a scanning table lookup.
+// Both are constant-time in the scalar on the terms documented on
+// `scalar_mul_ct` and `scalar_mul_base`: the table depends on `P` alone,
+// every nibble costs the same whatever its value, and the lookup reads
+// every entry.
 //
-// The ladder shape is regular and `ct_swap` is branchless, so the
-// scalar bit does not select which operations run; `add_jacobian` and
-// `double` have no exceptional-case branches, so leading zero bits of
-// the scalar cost the same as any other bit; and the field arithmetic
-// beneath both has fixed trip counts. The ladder is constant-time in
-// the scalar on the terms documented on `scalar_mul_ct`.
-//
-// How many bits a given `step()` covers is set by the caller through
-// `bits_per_step`, not by the scalar.
+// `bits_per_step` is a budget in scalar bits: a nibble of the window walk
+// spends four, a comb column one, a table entry one. A step runs until the
+// budget is spent or the walk is done, so a budget below four still
+// advances one nibble a step. How the work divides across steps is the
+// caller's choice and never depends on the scalar.
 
-pub struct ScalarMulState {
+/// `k·G` by the comb, stepped: the accumulator, the scalar, the column
+/// cursor and the stepped inversion behind the walk.
+pub struct CombMulState {
+    /// The accumulator.
     pub r0: JacobianPoint,
-    pub r1: JacobianPoint,
     pub k: U256,
-    /// Next ladder bit to process, counted from 255 down to 0. -1 = done.
+    /// Next comb column (or, under `ScalarMulState`, nibble), 63 down to
+    /// 0; -1 = done.
     pub bit_index: i16,
     pub bits_per_step: u8,
-    /// Set to 1 once `new`/`new_base` has populated r0/r1/k. 0 means the
-    /// struct is in its kernel-zeroed initial state and must be (re)initialised
-    /// before stepping.
+    /// Set to 1 once `new_base` (or `ScalarMulState::new`) has populated
+    /// the state. 0 means the struct is in its kernel-zeroed initial state
+    /// and must be (re)initialised before stepping.
     pub initialised: u8,
-    /// The affine conversion, stepped after the ladder. The result's `z`
+    /// The affine conversion, stepped after the walk. The result's `z`
     /// depends on the scalar, so its inverse is the fixed-schedule Fermat
     /// chain — 256 squarings and a multiplication per set bit of `p - 2` —
-    /// which is longer than the ladder's own steps on a core without a
+    /// which is longer than the walk's own steps on a core without a
     /// wide multiplier. It is therefore advanced `FERMAT_BITS_PER_LADDER_BIT`
-    /// bits per ladder bit of the step budget, and `complete()` holds
+    /// bits per budget bit of the step, and `complete()` holds
     /// until it is done. A caller that will convert a PUBLIC result its
     /// own way opts out with `skip_affine`.
     pub inv_result: U256,
@@ -1279,27 +1434,19 @@ pub struct ScalarMulState {
     /// Next bit of `p - 2` to fold in; `INV_DONE` once all are.
     pub inv_bit: u16,
     pub want_affine: u8,
-    /// 1 for `k·G`: `bit_index` walks the 64 comb columns (see
-    /// `comb_column`) instead of the 256 ladder bits, and `r1` is unused.
-    pub comb: u8,
 }
 
-/// Fermat bits per ladder bit of a step: a ladder bit is an addition and
-/// a doubling, about thirty field multiplications; a Fermat bit is at
-/// most two, so four of them keep an inversion step well under a ladder
-/// step and the whole inversion inside sixty-four.
+/// Fermat bits per budget bit of a step: a comb column is a doubling and
+/// a mixed addition, about thirty field multiplications; a Fermat bit is
+/// at most two, so four of them per budget bit keep an inversion step
+/// well under a walk step and the whole inversion inside sixty-four.
 pub const FERMAT_BITS_PER_LADDER_BIT: u16 = 4;
 pub const INV_DONE: u16 = 256;
 
-impl ScalarMulState {
+impl CombMulState {
     pub const fn empty() -> Self {
         Self {
             r0: JacobianPoint {
-                x: ZERO,
-                y: ZERO,
-                z: ZERO,
-            },
-            r1: JacobianPoint {
                 x: ZERO,
                 y: ZERO,
                 z: ZERO,
@@ -1312,42 +1459,11 @@ impl ScalarMulState {
             inv_base: ZERO,
             inv_bit: 0,
             want_affine: 0,
-            comb: 0,
         }
     }
 
-    /// Initialise for `k * P` with arbitrary affine P. `bits_per_step == 0`
-    /// means "process the entire scalar in a single `step()` call", matching
-    /// one-shot `scalar_mul_ct` behaviour.
-    pub fn new(k: &U256, px: &U256, py: &U256, bits_per_step: u8) -> Self {
-        let p_jac = JacobianPoint::from_affine(px, py);
-        Self {
-            r0: JacobianPoint::identity(),
-            r1: JacobianPoint {
-                x: p_jac.x,
-                y: p_jac.y,
-                z: p_jac.z,
-            },
-            k: *k,
-            bit_index: 255,
-            bits_per_step,
-            initialised: 1,
-            inv_result: FP_ONE_MONT,
-            inv_base: ZERO,
-            inv_bit: 0,
-            want_affine: 1,
-            comb: 0,
-        }
-    }
-
-    /// The result will be converted to affine by the caller, from public
-    /// values; the stepped inversion is skipped and `complete()` is the
-    /// ladder alone.
-    pub fn skip_affine(&mut self) {
-        self.want_affine = 0;
-    }
-
-    /// Initialise for `k * G`.
+    /// Initialise for `k * G`. `bits_per_step == 0` runs the whole walk in
+    /// one `step()`.
     pub fn new_base(k: &U256, bits_per_step: u8) -> Self {
         let mut s = Self::empty();
         s.r0 = JacobianPoint::identity();
@@ -1357,8 +1473,14 @@ impl ScalarMulState {
         s.initialised = 1;
         s.want_affine = 1;
         s.inv_result = FP_ONE_MONT;
-        s.comb = 1;
         s
+    }
+
+    /// The result will be converted to affine by the caller, from public
+    /// values; the stepped inversion is skipped and `complete()` is the
+    /// walk alone.
+    pub fn skip_affine(&mut self) {
+        self.want_affine = 0;
     }
 
     pub fn complete(&self) -> bool {
@@ -1367,13 +1489,35 @@ impl ScalarMulState {
             && (self.want_affine == 0 || self.inv_bit >= INV_DONE)
     }
 
-    /// True once `new`/`new_base` has populated the state; false when the
-    /// struct is in its kernel-zeroed empty form.
+    /// True once initialised; false when the struct is in its kernel-zeroed
+    /// empty form.
     pub fn is_initialised(&self) -> bool {
         self.initialised != 0
     }
 
-    /// Advance the ladder by up to `bits_per_step` bits. Returns true when
+    /// The budget of one step: every bit when `bits_per_step == 0`.
+    fn budget(&self) -> i16 {
+        if self.bits_per_step == 0 {
+            i16::MAX
+        } else {
+            self.bits_per_step as i16
+        }
+    }
+
+    /// After the walk's last piece: the inversion starts from the
+    /// result's `z` on the next call, so a step is never a walk piece and
+    /// Fermat bits both — except in run-to-completion mode, whose one call
+    /// is the whole computation.
+    fn walk_done(&mut self) {
+        self.inv_base = self.r0.z;
+        self.inv_result = FP_ONE_MONT;
+        self.inv_bit = 0;
+        if self.bits_per_step == 0 {
+            self.step_inverse();
+        }
+    }
+
+    /// Advance by up to `bits_per_step` comb columns. Returns true when
     /// the multiplication is complete.
     pub fn step(&mut self) -> bool {
         if self.initialised == 0 {
@@ -1383,39 +1527,14 @@ impl ScalarMulState {
             self.step_inverse();
             return self.complete();
         }
-        // bits_per_step == 0 → run to completion in this call.
-        let mut remaining: i16 = if self.bits_per_step == 0 {
-            i16::MAX
-        } else {
-            self.bits_per_step as i16
-        };
-        while remaining > 0 && self.bit_index >= 0 && self.comb != 0 {
+        let mut remaining = self.budget();
+        while remaining > 0 && self.bit_index >= 0 {
             self.r0 = comb_column(&self.r0, &self.k, self.bit_index as u32);
             self.bit_index -= 1;
             remaining -= 1;
         }
-        while remaining > 0 && self.bit_index >= 0 {
-            let bi = self.bit_index as u32;
-            let word = self.k[(bi >> 6) as usize];
-            let bit = ((word >> (bi & 63)) & 1) as u8;
-            ct_swap(&mut self.r0, &mut self.r1, bit);
-            self.r1 = self.r0.add_jacobian(&self.r1);
-            self.r0 = self.r0.double();
-            ct_swap(&mut self.r0, &mut self.r1, bit);
-            self.bit_index -= 1;
-            remaining -= 1;
-        }
         if self.bit_index < 0 {
-            // The ladder is done: the inversion starts from its `z` on the
-            // next call, so a step is never a ladder bit and Fermat bits
-            // both — except in run-to-completion mode, whose one call is
-            // the whole computation.
-            self.inv_base = self.r0.z;
-            self.inv_result = FP_ONE_MONT;
-            self.inv_bit = 0;
-            if self.bits_per_step == 0 {
-                self.step_inverse();
-            }
+            self.walk_done();
         }
         self.complete()
     }
@@ -1457,14 +1576,8 @@ impl ScalarMulState {
     }
 
     /// Extract the result. Caller must ensure `complete()` is true.
-    /// `JacobianPoint` is private to this module; the only caller is
-    /// `ecdh_shared_secret_finalise` further down the same file.
     pub fn result(&self) -> JacobianPoint {
-        JacobianPoint {
-            x: self.r0.x,
-            y: self.r0.y,
-            z: self.r0.z,
-        }
+        self.r0
     }
 
     /// Zeroise the secret scalar via volatile writes. Call once the result
@@ -1476,12 +1589,132 @@ impl ScalarMulState {
     }
 }
 
+/// `k·P` by the fixed window, or `k·G` by the comb, stepped.
+pub struct ScalarMulState {
+    pub core: CombMulState,
+    /// `i·P` for the window walk; entries at and past `table_len` are not
+    /// built yet. Unused by the comb.
+    pub table: [JacobianPoint; 16],
+    pub table_len: u8,
+    /// 1 for `k·G`: `core` walks the comb columns and `table` is unused.
+    pub comb: u8,
+}
+
+impl ScalarMulState {
+    pub const fn empty() -> Self {
+        Self {
+            core: CombMulState::empty(),
+            table: [JacobianPoint::identity(); 16],
+            table_len: 0,
+            comb: 0,
+        }
+    }
+
+    /// Initialise for `k * P` with arbitrary affine P. `bits_per_step == 0`
+    /// means "process the entire scalar in a single `step()` call", matching
+    /// one-shot `scalar_mul_ct` behaviour.
+    pub fn new(k: &U256, px: &U256, py: &U256, bits_per_step: u8) -> Self {
+        let mut s = Self::empty();
+        s.core = CombMulState::new_base(k, bits_per_step);
+        s.table[1] = JacobianPoint::from_affine(px, py);
+        s.table_len = 2;
+        s
+    }
+
+    /// Initialise for `k * G`.
+    pub fn new_base(k: &U256, bits_per_step: u8) -> Self {
+        let mut s = Self::empty();
+        s.core = CombMulState::new_base(k, bits_per_step);
+        s.comb = 1;
+        s
+    }
+
+    /// See `CombMulState::skip_affine`.
+    pub fn skip_affine(&mut self) {
+        self.core.skip_affine();
+    }
+
+    pub fn complete(&self) -> bool {
+        self.core.complete()
+    }
+
+    pub fn is_initialised(&self) -> bool {
+        self.core.is_initialised()
+    }
+
+    /// Build the next table entry: `2·(i/2)·P` for even `i`, `(i-1)·P + P`
+    /// for odd. Reads only `P` and earlier entries, never the scalar.
+    fn build_table_entry(&mut self) {
+        let i = self.table_len as usize;
+        self.table[i] = if i & 1 == 0 {
+            self.table[i / 2].double()
+        } else {
+            self.table[i - 1].add_jacobian(&self.table[1])
+        };
+        self.table_len += 1;
+    }
+
+    /// One nibble of the window walk: `16·acc + table[nibble]`, the lookup
+    /// scanning every entry.
+    fn window_step(&mut self) {
+        let acc = self.core.r0.double().double().double().double();
+        let bit_pos = (self.core.bit_index as u32) * 4;
+        let w = ((self.core.k[(bit_pos / 64) as usize] >> (bit_pos % 64)) & 0xF) as usize;
+        let pt = ct_lookup_table_16(&self.table, w);
+        self.core.r0 = acc.add_jacobian(&pt);
+        self.core.bit_index -= 1;
+    }
+
+    /// Advance by up to `bits_per_step` budget bits. Returns true when
+    /// the multiplication is complete.
+    pub fn step(&mut self) -> bool {
+        if self.comb != 0 {
+            return self.core.step();
+        }
+        if self.core.initialised == 0 {
+            return false;
+        }
+        if self.core.bit_index < 0 {
+            self.core.step_inverse();
+            return self.core.complete();
+        }
+        let mut remaining = self.core.budget();
+        while remaining > 0 && self.table_len < 16 {
+            self.build_table_entry();
+            remaining -= 1;
+        }
+        while remaining > 0 && self.core.bit_index >= 0 {
+            self.window_step();
+            remaining -= 4;
+        }
+        if self.core.bit_index < 0 {
+            self.core.walk_done();
+        }
+        self.core.complete()
+    }
+
+    /// See `CombMulState::affine`.
+    pub fn affine(&self) -> (U256, U256) {
+        self.core.affine()
+    }
+
+    /// Extract the result. Caller must ensure `complete()` is true.
+    pub fn result(&self) -> JacobianPoint {
+        self.core.r0
+    }
+
+    /// See `CombMulState::zeroise_scalar`.
+    pub fn zeroise_scalar(&mut self) {
+        self.core.zeroise_scalar();
+    }
+}
+
 /// Resumable variant of `ecdh_shared_secret`. The caller drives the returned
 /// state with `step()` and finalises with `ecdh_shared_secret_finalise`.
 ///
 /// Admits exactly the same inputs as the one-shot form: the peer point
 /// goes through `decode_public_point` and the private scalar through
-/// `decode_private_scalar` before any ladder state exists. Splitting
+/// `decode_private_scalar` before any walk state exists. Splitting
 /// the multiplication across scheduler ticks changes when the work
 /// happens, never which inputs are acceptable.
 pub fn ecdh_shared_secret_init(
@@ -1510,14 +1743,13 @@ pub fn ecdh_shared_secret_finalise(state: &ScalarMulState) -> Option<[u8; 32]> {
 // ============================================================================
 //
 // Splits the `k * G` scalar mul across ticks so concurrent
-// handshakes can interleave through the heavy ladder without one
+// handshakes can interleave through the heavy walk without one
 // signer locking the scheduler.
 
 pub struct EcdsaSignState {
-    /// Resumable `k * G` scalar mul. The expensive 256-bit
-    /// Montgomery ladder lives here and gets driven by the same
-    /// `step()` API ECDH uses.
-    pub scalar_mul: ScalarMulState,
+    /// Resumable `k * G` by the comb, driven by the same `step()` API
+    /// ECDH uses.
+    pub scalar_mul: CombMulState,
     /// Private signer key (cleared by `ecdsa_sign_finalise` after
     /// the signature is computed).
     pub d: U256,
@@ -1535,7 +1767,7 @@ impl EcdsaSignState {
     /// Empty state. Use `ecdsa_sign_init` to populate.
     pub const fn empty() -> Self {
         Self {
-            scalar_mul: ScalarMulState::empty(),
+            scalar_mul: CombMulState::empty(),
             d: ZERO,
             k: ZERO,
             z: ZERO,
@@ -1550,7 +1782,7 @@ impl EcdsaSignState {
     /// Zeroise the secret scalar + private key. Call after the
     /// signature has been extracted so the keying material isn't
     /// sitting in RAM longer than necessary. Mirrors
-    /// `ScalarMulState::zeroise_scalar`.
+    /// `CombMulState::zeroise_scalar`.
     pub fn zeroise_secrets(&mut self) {
         zeroize_u256(&mut self.k);
         zeroize_u256(&mut self.d);
@@ -1559,9 +1791,9 @@ impl EcdsaSignState {
 }
 
 /// Initialise resumable ECDSA signing. `bits_per_step` is forwarded
-/// to the inner `ScalarMulState` — 0 means "run to completion in one
+/// to the inner `CombMulState` — 0 means "run to completion in one
 /// step" (matches non-incremental `ecdsa_sign`); a small value (e.g.
-/// 32) splits the ladder so each step fits a typical scheduler tick.
+/// 32) splits the walk so each step fits a typical scheduler tick.
 ///
 /// Returns None for a private scalar outside [1, n-1], matching the
 /// one-shot `ecdsa_sign`.
@@ -1591,7 +1823,7 @@ pub fn ecdsa_sign_init(
     };
     let z = mod_n_reduce(&z);
     Some(EcdsaSignState {
-        scalar_mul: ScalarMulState::new_base(&k, bits_per_step),
+        scalar_mul: CombMulState::new_base(&k, bits_per_step),
         d,
         k,
         z,
@@ -1711,7 +1943,7 @@ pub fn ecdh_keygen(random_bytes: &[u8; 32]) -> ([u8; 32], [u8; 65]) {
 /// Reduces `random_bytes` into a valid scalar `k ∈ [1, n-1]` (identical
 /// clamping to `ecdh_keygen`), returns the private-key bytes immediately,
 /// plus a `ScalarMulState` that computes the public point `k·G`
-/// incrementally — `bits_per_step` ladder bits per `step()` call
+/// incrementally — `bits_per_step` budget bits per `step()` call
 /// (`bits_per_step == 0` runs to completion in one call). Drive `step()`
 /// until it returns true, then call `ecdh_keygen_finalise`. The resulting
 /// keypair is byte-identical to `ecdh_keygen(random_bytes)` because both
@@ -1728,7 +1960,7 @@ pub fn ecdh_keygen_init(random_bytes: &[u8; 32], bits_per_step: u8) -> ([u8; 32]
     (priv_key, state)
 }
 
-/// Finalise an `ecdh_keygen_init` ladder into the 65-byte uncompressed
+/// Finalise an `ecdh_keygen_init` walk into the 65-byte uncompressed
 /// public key (`0x04 || X || Y`). The caller must ensure `state.step()`
 /// has returned true. Returns `None` only if the result is the point at
 /// infinity — which `ecdh_keygen_init`'s non-zero `k` clamp already
@@ -2076,93 +2308,54 @@ pub fn ecdsa_sign(private_key: &[u8; 32], hash: &[u8]) -> Option<[u8; 64]> {
     Some(sig)
 }
 
-/// ECDSA verify: check (r, s) over message hash with public key
-/// sig: 64 bytes (r || s), pub_key: 65 bytes (0x04 || X || Y)
+/// ECDSA verify: check (r, s) over message hash with public key.
+/// `sig`: 64 bytes (r || s); `pub_key`: 65 bytes (0x04 || X || Y). The
+/// public point is admitted exactly as in ECDH — an off-curve Q would put
+/// the walk in a group that is not P-256 — and `r`, `s` must lie in
+/// `[1, n-1]`. Variable-time over its public inputs; see `EcdsaVerifyJob`.
 pub fn ecdsa_verify(pub_key: &[u8], hash: &[u8], sig: &[u8]) -> bool {
-    if sig.len() < 64 {
+    let Some(mut job) = ecdsa_verify_init(pub_key, hash, sig, 0) else {
         return false;
-    }
-    // The public point is an untrusted input here exactly as it is in
-    // ECDH: an off-curve Q makes `scalar_mul` operate in a group that
-    // is not P-256, and the verification equation can then be
-    // satisfied by a signature no key holder produced.
-    let (qx, qy) = match decode_public_point(pub_key) {
-        Some(q) => q,
-        None => return false,
     };
-
-    let r = u256_from_be(&sig[..32]);
-    let s = u256_from_be(&sig[32..64]);
-
-    // Check r, s in [1, n-1]
-    let n = load_n();
-    if u256_is_zero(&r) || u256_is_zero(&s) {
-        return false;
-    }
-    if u256_gte(&r, &n) != 0 {
-        return false;
-    }
-    if u256_gte(&s, &n) != 0 {
-        return false;
-    }
-
-    let z = if hash.len() >= 32 {
-        u256_from_be(&hash[..32])
-    } else {
-        let mut buf = [0u8; 32];
-        // SAFETY: pointer arithmetic over fixed-size P-256 field elements
-        // (32 bytes / 8 u32 limbs); offsets bounded by loop invariant.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                hash.as_ptr(),
-                buf.as_mut_ptr().add(32 - hash.len()),
-                hash.len(),
-            );
-        }
-        u256_from_be(&buf)
-    };
-    let z = mod_n_reduce(&z);
-
-    let s_inv = fn_inv_vartime(&s);
-    let u1 = fn_mul(&z, &s_inv);
-    let u2 = fn_mul(&r, &s_inv);
-
-    // u1 * G + u2 * Q
-    let p1 = scalar_mul_base(&u1);
-    let p2 = scalar_mul(&u2, &qx, &qy);
-
-    // Add p1 + p2, both Jacobian: no inversion before the final one.
-    let sum = p1.add_jacobian(&p2);
-
-    if sum.is_identity() {
-        return false;
-    }
-    let (rx, _) = sum.to_affine_vartime();
-    let rx_mod_n = mod_n_reduce(&rx);
-
-    // Check r == rx mod n
-    rx_mod_n == r
+    while !job.step() {}
+    ecdsa_verify_finalise(&job)
 }
 
-/// ECDSA verification as a job: the two scalar multiplications of
-/// `u1·G + u2·Q` run on the resumable ladder, `bits_per_step` bits per
-/// `step`, so a target whose step budget cannot hold a whole verification
-/// spreads it across ticks. The inputs are public, so nothing here needs
-/// the ladder's constant time; it is used because it is the shape that
-/// resumes.
+/// ECDSA verification as a job: `u1·G + u2·Q` as one interleaved
+/// fixed-window walk, `bits_per_step` scalar bits per `step` (four a
+/// nibble, one a table entry), so a target whose step budget cannot hold
+/// a whole verification spreads it across ticks.
+///
+/// Every input is public — the peer's key, the message digest, the
+/// signature — so the walk is VARIABLE-TIME: the table of `i·Q` is
+/// indexed directly, and a zero nibble adds nothing. Each of the 64
+/// nibbles costs four doublings and at most two additions, one from the
+/// `Q` table and one mixed addition from `G_WINDOW`.
 pub struct EcdsaVerifyJob {
-    pub s1: ScalarMulState,
-    pub s2: ScalarMulState,
+    pub acc: JacobianPoint,
+    /// `i·Q`; entries at and past `table_len` are not built yet.
+    pub table: [JacobianPoint; 16],
+    pub table_len: u8,
+    pub u1: U256,
+    pub u2: U256,
     pub r: U256,
+    /// Next nibble, 63 down to 0; -1 once walked.
+    pub window: i16,
+    pub bits_per_step: u8,
     pub initialised: u8,
 }
 
 impl EcdsaVerifyJob {
     pub const fn empty() -> Self {
         Self {
-            s1: ScalarMulState::empty(),
-            s2: ScalarMulState::empty(),
+            acc: JacobianPoint::identity(),
+            table: [JacobianPoint::identity(); 16],
+            table_len: 0,
+            u1: ZERO,
+            u2: ZERO,
             r: ZERO,
+            window: -1,
+            bits_per_step: 0,
             initialised: 0,
         }
     }
@@ -2171,32 +2364,57 @@ impl EcdsaVerifyJob {
         self.initialised != 0
     }
 
-    /// Advance by up to `bits_per_step` bits of one ladder. True once both
-    /// multiplications are complete.
+    /// Advance by up to `bits_per_step` budget bits. True once the walk is
+    /// complete.
     pub fn step(&mut self) -> bool {
         if self.initialised == 0 {
             return false;
         }
-        if !self.s1.complete() {
-            self.s1.step();
-            return false;
+        let mut remaining: i16 = if self.bits_per_step == 0 {
+            i16::MAX
+        } else {
+            self.bits_per_step as i16
+        };
+        while remaining > 0 && self.table_len < 16 {
+            let i = self.table_len as usize;
+            self.table[i] = if i & 1 == 0 {
+                self.table[i / 2].double()
+            } else {
+                self.table[i - 1].add_jacobian(&self.table[1])
+            };
+            self.table_len += 1;
+            remaining -= 1;
         }
-        if !self.s2.complete() {
-            self.s2.step();
-            return false;
+        while remaining > 0 && self.window >= 0 {
+            let bit_pos = (self.window as u32) * 4;
+            let limb = (bit_pos / 64) as usize;
+            let off = bit_pos % 64;
+            let w1 = ((self.u1[limb] >> off) & 0xF) as usize;
+            let w2 = ((self.u2[limb] >> off) & 0xF) as usize;
+            let mut acc = self.acc.double().double().double().double();
+            if w2 != 0 {
+                acc = acc.add_jacobian(&self.table[w2]);
+            }
+            if w1 != 0 {
+                let e = &G_WINDOW[w1];
+                acc = acc.add_affine(&[e[0], e[1], e[2], e[3]], &[e[4], e[5], e[6], e[7]]);
+            }
+            self.acc = acc;
+            self.window -= 1;
+            remaining -= 4;
         }
-        true
+        self.complete()
     }
 
     pub fn complete(&self) -> bool {
-        self.initialised != 0 && self.s1.complete() && self.s2.complete()
+        self.initialised != 0 && self.window < 0
     }
 }
 
 /// Begin verifying `sig` (raw `r || s`) over `hash` under `pub_key`, with
 /// exactly the admission `ecdsa_verify` applies: the point must be on the
-/// curve and `r`, `s` in `[1, n-1]`. `bits_per_step == 0` runs each ladder
-/// whole in one `step`.
+/// curve and `r`, `s` in `[1, n-1]`. `bits_per_step == 0` runs the whole
+/// walk in one `step`.
 pub fn ecdsa_verify_init(
     pub_key: &[u8],
     hash: &[u8],
@@ -2224,16 +2442,16 @@ pub fn ecdsa_verify_init(
     let s_inv = fn_inv_vartime(&s);
     let u1 = fn_mul(&z, &s_inv);
     let u2 = fn_mul(&r, &s_inv);
-    let mut s1 = ScalarMulState::new_base(&u1, bits_per_step);
-    let mut s2 = ScalarMulState::new(&u2, &qx, &qy, bits_per_step);
-    s1.skip_affine();
-    s2.skip_affine();
-    Some(EcdsaVerifyJob {
-        s1,
-        s2,
-        r,
-        initialised: 1,
-    })
+    let mut job = EcdsaVerifyJob::empty();
+    job.table[1] = JacobianPoint::from_affine(&qx, &qy);
+    job.table_len = 2;
+    job.u1 = u1;
+    job.u2 = u2;
+    job.r = r;
+    job.window = 63;
+    job.bits_per_step = bits_per_step;
+    job.initialised = 1;
+    Some(job)
 }
 
 /// Finish a complete job: whether the signature verifies.
@@ -2241,9 +2459,7 @@ pub fn ecdsa_verify_finalise(job: &EcdsaVerifyJob) -> bool {
     if !job.complete() {
         return false;
     }
-    let p1 = job.s1.result();
-    let p2 = job.s2.result();
-    let sum = p1.add_jacobian(&p2);
+    let sum = job.acc;
     if sum.is_identity() {
         return false;
     }

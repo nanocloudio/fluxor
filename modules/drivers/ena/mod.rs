@@ -666,13 +666,18 @@ unsafe fn step_rx(s: &mut EnaState) {
         let offset = usize::from(get_u8(entry, 14));
         let buffer = s.rx_bufs as usize + req * BUF_BYTES + HEADROOM + offset;
         if length != 0 && length <= MAX_FRAME {
+            // A channel with no room leaves this completion, and those
+            // behind it, in the queue for a later step: the posted buffers
+            // absorb the burst and the device holds once they are spent,
+            // which is backpressure rather than a frame silently gone.
+            let room = (sys_table.channel_poll)(chan, POLL_OUT);
+            if room <= 0 || (room as u32 & POLL_OUT) == 0 {
+                break;
+            }
             let record = (buffer - 2) as *mut u8;
             write_volatile(record, length as u8);
             write_volatile(record.add(1), (length >> 8) as u8);
-            let room = (sys_table.channel_poll)(chan, POLL_OUT);
-            if room > 0 && (room as u32 & POLL_OUT) != 0 {
-                (sys_table.channel_write)(chan, record, 2 + length);
-            }
+            (sys_table.channel_write)(chan, record, 2 + length);
         }
         s.rx.cq_head = s.rx.cq_head.wrapping_add(1);
         post_rx(s, req);

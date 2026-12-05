@@ -472,7 +472,7 @@ pub fn run(project_root: &Path, skip: &SkipSet, verbose: bool) -> Result<Vec<Pha
                              registered nor exempt: {}",
                             r.checked,
                             r.rows,
-                            preview(&r.uncovered)
+                            r.uncovered.join(", ")
                         ),
                     )
                 } else if uncovered > 0 {

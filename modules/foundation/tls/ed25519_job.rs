@@ -13,8 +13,9 @@
 //   - `ed25519_verify_init` checks S and computes k, so the message need not
 //     outlive the call;
 //   - each point decode takes a setup step, then raises its square root's
-//     exponent `ED_ROOT_BITS_PER_STEP` bits a step, the root's checks and
-//     the small-order test riding on the last of those steps;
+//     exponent `ED_ROOT_BITS_PER_STEP` bits a step (whole, by the chain of
+//     `fe_pow_p58`), the root's checks and the small-order test riding on
+//     the last of those steps;
 //   - the walk computes [S]B + [k](-A) by Straus–Shamir over the table
 //     {B, -A, B - A}, `bits_per_step` bits of both scalars a step, one
 //     doubling and at most one addition a bit;
@@ -165,8 +166,11 @@ fn ed_decode_step(dec: &mut EdDecode, enc: &[u8; 32], whole: bool) -> EdDecoded 
             return EdDecoded::Pending;
         }
     }
-    let bits = if whole { 256 } else { ED_ROOT_BITS_PER_STEP };
-    if !dec.raise(bits) {
+    if whole {
+        // The whole root at once, by the fixed chain of `fe_pow_p58`.
+        dec.result = fe_pow_p58(&dec.base);
+        dec.bit = 256;
+    } else if !dec.raise(ED_ROOT_BITS_PER_STEP) {
         return EdDecoded::Pending;
     }
     let point = dec.finish();

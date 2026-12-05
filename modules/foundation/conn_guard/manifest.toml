@@ -21,14 +21,14 @@ name = "frames_rx"
 direction = "input"
 content_type = "EthernetFrame"
 required = true
-buffer_size = { default = 2048, aarch64 = 8192 }
+buffer_size = { default = 4096, aarch64 = 262144 }
 
 [[ports]]
 name = "frames_tx"
 direction = "output"
 content_type = "EthernetFrame"
 required = true
-buffer_size = { default = 2048, aarch64 = 8192 }
+buffer_size = { default = 4096, aarch64 = 262144 }
 max_record = 1514
 
 # Module-scope observability — exempt.

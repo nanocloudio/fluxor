@@ -46,6 +46,10 @@ fluxor_rt::define_params! {
     // module heap at construction.
     4, max_flows, u16, flows::FLOWS_DEFAULT
         => |s, d, len| { s.max_flows = p_u16(d, len, 0, flows::FLOWS_DEFAULT); };
+    // net.policy mode: the table judges IPv4 alone, so an IPv6 frame is
+    // dropped unless the graph admits the family unjudged.
+    5, ipv6, u8, 0, enum { drop=0, accept=1 }
+        => |s, d, len| { s.ipv6 = p_u8(d, len, 0, 0); };
     10, rule_0, blob, 0 => |s, d, len| { set_rule(s, 0, d, len); };
     11, rule_1, blob, 0 => |s, d, len| { set_rule(s, 1, d, len); };
     12, rule_2, blob, 0 => |s, d, len| { set_rule(s, 2, d, len); };

@@ -68,6 +68,9 @@ pub const RETX_JITTER_MS: u32 = 1_000;
 pub const REQUEST_RETRIES: u8 = 4;
 /// The shortest wait between renewal REQUESTs (RFC 2131 §4.4.5).
 pub const RENEW_MIN_MS: u64 = 60_000;
+/// How soon a renewal that could not go — the server's neighbour not yet
+/// resolved — is tried again (ms).
+pub const RENEW_RETRY_MS: u32 = 1_000;
 
 /// The wait after `wait_ms` (the next one, doubled and capped).
 pub const fn next_wait(wait_ms: u32) -> u32 {
@@ -174,6 +177,14 @@ pub fn validate_dhcp_config(
 /// Build a DHCP DISCOVER or REQUEST message.
 /// Returns total frame length (eth + ip + udp + dhcp).
 ///
+/// Build a client message. `bound` is the BOUND form of a REQUEST renewing
+/// a lease (RFC 2131 §4.3.2): `(ciaddr, destination address, destination
+/// MAC)` — the address held in `ciaddr` and sourced from, no requested
+/// address or server identifier, unicast to the server while renewing and
+/// broadcast while rebinding. Without it the message is the SELECTING
+/// form: from 0.0.0.0 to the broadcast address, with `requested_ip` and
+/// `server_ip` as options 50 and 54 when nonzero.
+///
 /// # Safety
 /// `buf` must point to at least 400 writable bytes.
 /// `mac` is the client's MAC address.
@@ -184,6 +195,7 @@ pub unsafe fn build_dhcp_message(
     xid: u32,
     requested_ip: u32,
     server_ip: u32,
+    bound: Option<(u32, u32, [u8; 6])>,
 ) -> usize {
     // Leave room for eth + ip + udp headers
     let dhcp_start = eth::ETH_HEADER_LEN + ipv4::IPV4_HEADER_LEN + udp::UDP_HEADER_LEN;
@@ -209,9 +221,19 @@ pub unsafe fn build_dhcp_message(
     *d.add(6) = xid_bytes[2];
     *d.add(7) = xid_bytes[3];
 
-    // secs, flags (broadcast flag)
-    *d.add(10) = 0x80; // Broadcast flag
+    // secs, flags: the broadcast flag asks for a broadcast reply while the
+    // client has no address to take a unicast one at.
+    *d.add(10) = if bound.is_some() { 0x00 } else { 0x80 };
     *d.add(11) = 0x00;
+
+    // ciaddr: the address a bound client holds.
+    if let Some((ciaddr, _, _)) = bound {
+        let c = ciaddr.to_be_bytes();
+        *d.add(12) = c[0];
+        *d.add(13) = c[1];
+        *d.add(14) = c[2];
+        *d.add(15) = c[3];
+    }
 
     // chaddr (client hardware address)
     i = 0;
@@ -235,7 +257,7 @@ pub unsafe fn build_dhcp_message(
     *d.add(opt + 2) = msg_type;
     opt += 3;
 
-    if msg_type == DHCP_REQUEST {
+    if msg_type == DHCP_REQUEST && bound.is_none() {
         // Option 50: Requested IP Address
         if requested_ip != 0 {
             *d.add(opt) = 50;
@@ -297,9 +319,16 @@ pub unsafe fn build_dhcp_message(
     let ip_total = (ipv4::IPV4_HEADER_LEN + udp::UDP_HEADER_LEN + dhcp_len) as u16;
 
     // Ethernet header (14 bytes)
+    let (src_ip, dst_ip, dst_mac) = match bound {
+        Some((ciaddr, dst_ip, dst_mac)) => (ciaddr, dst_ip, dst_mac),
+        None => (0, 0xFFFF_FFFF, [0xFF; 6]),
+    };
     let mut j = 0usize;
     while j < 6 {
-        core::ptr::write_volatile(buf.add(j), 0xFFu8);
+        core::ptr::write_volatile(
+            buf.add(j),
+            core::ptr::read_volatile(dst_mac.as_ptr().add(j)),
+        );
         core::ptr::write_volatile(
             buf.add(6 + j),
             core::ptr::read_volatile(mac.as_ptr().add(j)),
@@ -323,16 +352,18 @@ pub unsafe fn build_dhcp_message(
     core::ptr::write_volatile(ip.add(9), 17u8);
     core::ptr::write_volatile(ip.add(10), 0x00u8);
     core::ptr::write_volatile(ip.add(11), 0x00u8);
-    // src: 0.0.0.0
-    core::ptr::write_volatile(ip.add(12), 0x00u8);
-    core::ptr::write_volatile(ip.add(13), 0x00u8);
-    core::ptr::write_volatile(ip.add(14), 0x00u8);
-    core::ptr::write_volatile(ip.add(15), 0x00u8);
-    // dst: 255.255.255.255
-    core::ptr::write_volatile(ip.add(16), 0xFFu8);
-    core::ptr::write_volatile(ip.add(17), 0xFFu8);
-    core::ptr::write_volatile(ip.add(18), 0xFFu8);
-    core::ptr::write_volatile(ip.add(19), 0xFFu8);
+    // src: 0.0.0.0 until bound, then the address held
+    let sb = src_ip.to_be_bytes();
+    core::ptr::write_volatile(ip.add(12), sb[0]);
+    core::ptr::write_volatile(ip.add(13), sb[1]);
+    core::ptr::write_volatile(ip.add(14), sb[2]);
+    core::ptr::write_volatile(ip.add(15), sb[3]);
+    // dst: 255.255.255.255, or the server renewed at
+    let db = dst_ip.to_be_bytes();
+    core::ptr::write_volatile(ip.add(16), db[0]);
+    core::ptr::write_volatile(ip.add(17), db[1]);
+    core::ptr::write_volatile(ip.add(18), db[2]);
+    core::ptr::write_volatile(ip.add(19), db[3]);
     let cksum = ipv4::checksum(ip, 20);
     core::ptr::write_volatile(ip.add(10), (cksum >> 8) as u8);
     core::ptr::write_volatile(ip.add(11), (cksum & 0xFF) as u8);
@@ -465,8 +496,9 @@ pub unsafe fn parse_dhcp_reply(
                     *data.add(opt_data + 3),
                 ]);
             }
-            3 if opt_len == 4 => {
-                // Router is a list; the first entry is the default gateway.
+            // Router and name server are lists of addresses (RFC 2132 §3.5,
+            // §3.8): the first entry is the one taken.
+            3 if opt_len >= 4 && opt_len.is_multiple_of(4) => {
                 gateway = u32::from_be_bytes([
                     *data.add(opt_data),
                     *data.add(opt_data + 1),
@@ -474,7 +506,7 @@ pub unsafe fn parse_dhcp_reply(
                     *data.add(opt_data + 3),
                 ]);
             }
-            6 if opt_len == 4 => {
+            6 if opt_len >= 4 && opt_len.is_multiple_of(4) => {
                 dns = u32::from_be_bytes([
                     *data.add(opt_data),
                     *data.add(opt_data + 1),

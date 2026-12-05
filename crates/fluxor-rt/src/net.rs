@@ -120,6 +120,50 @@ pub unsafe fn net_read_frame_sized(
     (msg_type, copied, payload_len)
 }
 
+/// Look at the whole net protocol frame at the head of `chan` without
+/// consuming it: `(msg_type, payload_len)` with the payload at `buf[3..]`,
+/// or `(0, 0)` when no whole frame is buffered yet. The reader takes it
+/// with [`net_discard_frame`] once it has a place for it, or leaves it, and
+/// the channel's back-pressure stands in for a buffer of its own. A frame
+/// larger than `buf`, or than the channel's ring, is dropped whole as
+/// [`net_read_frame`] drops it.
+pub unsafe fn net_peek_frame(
+    sys: &SyscallTable,
+    chan: i32,
+    buf: *mut u8,
+    buf_max: usize,
+) -> (u8, usize) {
+    if chan < 0 || buf_max < NET_FRAME_HDR {
+        return (0, 0);
+    }
+    let n = (sys.channel_peek)(chan, buf, NET_FRAME_HDR);
+    if n < NET_FRAME_HDR as i32 {
+        return (0, 0);
+    }
+    let msg_type = *buf;
+    let payload_len = (*buf.add(1) as u16 | ((*buf.add(2) as u16) << 8)) as usize;
+    let total = NET_FRAME_HDR + payload_len;
+    if total <= buf_max {
+        if (sys.channel_peek)(chan, buf, total) == total as i32 {
+            return (msg_type, payload_len);
+        }
+        if (sys.channel_poll)(chan, POLL_OUT) & POLL_OUT as i32 != 0 {
+            return (0, 0);
+        }
+    }
+    (sys.channel_discard)(chan, total);
+    let m = b"[net] frame larger than its reader's buffer dropped";
+    dev_log(sys, 2, m.as_ptr(), m.len());
+    (0, 0)
+}
+
+/// Consume the frame [`net_peek_frame`] showed: its header and `payload_len`
+/// bytes.
+#[inline]
+pub unsafe fn net_discard_frame(sys: &SyscallTable, chan: i32, payload_len: usize) {
+    (sys.channel_discard)(chan, NET_FRAME_HDR + payload_len);
+}
+
 /// What [`eth_read_frame`] found at the head of a frame channel.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrameRead {

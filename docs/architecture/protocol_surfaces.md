@@ -270,11 +270,14 @@ Stream open takes bidi / unidirectional / urgent flags; opened and
 accepted events add a generic initiator bit. Receive credit is
 `CMD_MUX_STREAM_ACK` (0xB5): the consumer's acknowledgement is what
 advances the provider's receive windows. Send backpressure is the command
-channel itself: a `CMD_MUX_STREAM_SEND` the provider has no room for yet
-is held, and the provider reads no further command until it applies, so
-the consumer's own channel write is what waits — a write is never
-dropped, truncated or refused for want of room, only for a stream that
-cannot take it at all. Abrupt termination is `CMD_MUX_STREAM_RESET` (0xB7) /
+channel itself, per session: a `CMD_MUX_STREAM_SEND` the provider has no
+room for yet is held by its session and applied once there is room, while
+other sessions' commands go on; a further write or close for that session
+waits at the channel's head, so the consumer's own channel write is what
+waits — a write is never dropped, truncated or refused for want of room,
+only for a stream that cannot take it at all. A session whose peer leaves
+a held write blocked for the idle timeout in force is closed. Abrupt
+termination is `CMD_MUX_STREAM_RESET` (0xB7) /
 `CMD_MUX_STREAM_STOP_SENDING` (0xB8) outbound and
 `MSG_MUX_STREAM_RESET` (0xCA) / `MSG_MUX_STREAM_STOPPED` (0xCB) inbound,
 each carrying an opaque application error code the provider never

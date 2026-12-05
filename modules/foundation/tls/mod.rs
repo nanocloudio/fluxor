@@ -174,9 +174,9 @@ struct EphKey {
 /// a build on which a session's or a shadow's layout changes fails until
 /// the manifest is corrected.
 const SESSION_HEAP_BYTES: usize = if cfg!(target_arch = "aarch64") {
-    66766
+    72534
 } else {
-    35206
+    40718
 };
 const _: [(); SESSION_HEAP_BYTES] = [(); core::mem::size_of::<TlsSession>()
     + core::mem::size_of::<EphKey>()
@@ -186,9 +186,9 @@ const _: [(); ANCHOR_HEAP_BYTES] = [(); core::mem::size_of::<[u8; MAX_CERT_LEN]>
     + core::mem::size_of::<u16>()
     + if CRED_ROTATE { MAX_CERT_LEN } else { 0 }];
 const CONT_WIRED_HEAP_BYTES: usize = if cfg!(target_arch = "aarch64") {
-    628632
+    629168
 } else {
-    26488
+    26864
 };
 const _: [(); CONT_WIRED_HEAP_BYTES] = [(); 2 * CONT_SCRATCH_SIZE
     + TLS_CKPT_RECORD_MAX
@@ -772,6 +772,11 @@ struct TlsSession {
 
     // Record reassembly buffer
     recv_buf: [u8; RECV_BUF_SIZE],
+    /// Offset of the first unconsumed byte in `recv_buf`; `recv_len` bytes
+    /// follow it. A consumed record moves the head forward, and the bytes
+    /// behind it are moved down only when the tail has no room for a read
+    /// (`recv_tail`).
+    recv_head: usize,
     recv_len: usize,
     recv_expected: usize, // expected record payload size (0 = reading header)
 
@@ -926,6 +931,7 @@ impl TlsSession {
             send_record_max: CLEAR_CHUNK_MAX as u16,
             hs_fragment_max: HS_FRAGMENT_MAX as u16,
             recv_buf: [0; RECV_BUF_SIZE],
+            recv_head: 0,
             recv_len: 0,
             recv_expected: 0,
             retx_buf: [0; RETX_BUF_SIZE],
@@ -968,6 +974,47 @@ impl TlsSession {
         }
     }
 
+    /// The first unconsumed byte of the receive buffer.
+    fn recv_ptr(&self) -> *const u8 {
+        // SAFETY: `recv_head + recv_len <= RECV_BUF_SIZE` is kept by every
+        // writer, so the offset is within the array.
+        unsafe { self.recv_buf.as_ptr().add(self.recv_head) }
+    }
+
+    /// `n` bytes at the head of the receive buffer have been consumed.
+    fn recv_consume(&mut self, n: usize) {
+        self.recv_len -= n;
+        self.recv_head = if self.recv_len == 0 {
+            0
+        } else {
+            self.recv_head + n
+        };
+    }
+
+    /// Where a read appends and how many bytes it may append: the room
+    /// behind the held bytes, after moving them to the front of the buffer
+    /// when nothing is left behind them.
+    fn recv_tail(&mut self) -> (*mut u8, usize) {
+        if self.recv_head + self.recv_len == RECV_BUF_SIZE && self.recv_head > 0 {
+            // SAFETY: both ranges are within `recv_buf`; `copy` allows them
+            // to overlap.
+            unsafe {
+                core::ptr::copy(
+                    self.recv_buf.as_ptr().add(self.recv_head),
+                    self.recv_buf.as_mut_ptr(),
+                    self.recv_len,
+                );
+            }
+            self.recv_head = 0;
+        }
+        let end = self.recv_head + self.recv_len;
+        // SAFETY: `end <= RECV_BUF_SIZE`.
+        (
+            unsafe { self.recv_buf.as_mut_ptr().add(end) },
+            RECV_BUF_SIZE - end,
+        )
+    }
+
     fn reset(&mut self) {
         // Traffic keys and IVs, and the ciphertext still queued for this
         // session; driver.reset() wipes the handshake's own material.
@@ -987,7 +1034,9 @@ impl TlsSession {
                 i += 1;
             }
         }
-        zeroize(&mut self.recv_buf[..self.recv_len.min(RECV_BUF_SIZE)]);
+        let end = (self.recv_head + self.recv_len).min(RECV_BUF_SIZE);
+        zeroize(&mut self.recv_buf[self.recv_head.min(end)..end]);
+        self.recv_head = 0;
         self.driver.reset();
         self.state = SessionState::Idle;
         self.conn_id = 0;
@@ -1401,6 +1450,12 @@ struct TlsState {
 
     // Sessions: the heap table carved for `sessions` (`take_tables`).
     sessions: HeapTable<TlsSession>,
+    /// `conn_id` → seat + 1 for the session bound to it, 0 for none; written
+    /// at allocation and checked against the seat on lookup, so a seat that
+    /// was reset and reused for another conn misses here and falls back to
+    /// the scan. On the RPs (one or two seats) the scan is the lookup.
+    #[cfg(target_arch = "aarch64")]
+    conn_slot: [u16; 1 << 16],
 
     // ------------------------------------------------------------------
     // DTLS mode (`transport == TRANSPORT_UDP`). The fields below are
@@ -1454,8 +1509,8 @@ struct TlsState {
     dgram_oversize_dropped: u32,
     /// The `record_size_limit` and `max_fragment_length` this instance
     /// offers (`RECORD_SIZE_LIMIT_OFFER`, `MAX_FRAGMENT_LENGTH_OFFER`); 0
-    /// offers nothing. The harness lowers them to stand in for a smaller
-    /// peer.
+    /// offers nothing. Lowered under `host-test` to stand in for a peer
+    /// with a smaller receive buffer.
     record_size_limit_offer: u16,
     max_fragment_length_offer: u8,
 
@@ -2693,11 +2748,20 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
             // channel is full `tls_write_or_count` bumps
             // `frame_write_dropped` and the peer / consumer eventually times
             // out.
-            if s.sessions[i].write_keys.key_len != 0 {
+            // A session whose strict holds still stand (its mirror over,
+            // the coordinator's verdict or the lease not yet in) seals
+            // nothing more, the alert included: it ends with a transport
+            // abort.
+            let held = s.sessions[i].cont.abandon_blocks();
+            if s.sessions[i].write_keys.key_len != 0 && !held {
                 send_alert(s, i, alert_for_site(s.sessions[i].err_site), false);
             }
             let cid = s.sessions[i].conn_id;
-            transport_close(s, cid, &HOW_ORDERLY);
+            if held {
+                transport_close(s, cid, &[net_proto::CLOSE_ABORT]);
+            } else {
+                transport_close(s, cid, &HOW_ORDERLY);
+            }
             let _ = tell_session_ended(s, i);
             s.free_error = s.free_error.wrapping_add(1);
             continuity_session_ending(s, i, abi::contracts::net::session_ctrl::END_TRANSPORT);
@@ -3573,6 +3637,16 @@ unsafe fn transport_step(s: &mut TlsState) -> StepReturn {
                 // Send close_notify alert if session is ready
                 if si >= 0 {
                     let idx = si as usize;
+                    if s.sessions[idx].cont.fenced {
+                        // Its holds stand until a verdict or the lease: the
+                        // close_notify would be a record at the contested
+                        // counter, so the session ends with a transport
+                        // abort instead, nothing held written.
+                        s.free_cmd_close = s.free_cmd_close.wrapping_add(1);
+                        s.sessions[idx].reset();
+                        transport_close(s, conn_id, &[net_proto::CLOSE_ABORT]);
+                        continue;
+                    }
                     if s.sessions[idx].state == SessionState::Ready && s.cont_in >= 0 {
                         // With continuity wired our own close moves: the
                         // session stays `Closing` with its retransmit window
@@ -3950,6 +4024,11 @@ fn alloc_session_for_conn(s: &mut TlsState, conn_id: u16) -> Option<usize> {
             };
             s.sessions[i].held_msg_type = 0;
             s.sessions[i].recv_len = 0;
+            #[cfg(target_arch = "aarch64")]
+            {
+                s.conn_slot[conn_id as usize] = (i + 1) as u16;
+            }
+            s.sessions[i].recv_head = 0;
             return Some(i);
         }
         i += 1;
@@ -3963,6 +4042,17 @@ fn alloc_session_for_conn(s: &mut TlsState, conn_id: u16) -> Option<usize> {
 const NO_SESSION: i32 = -1;
 
 fn find_session_by_conn_id(s: &TlsState, conn_id: u16) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let seat = s.conn_slot[conn_id as usize] as usize;
+        if seat != 0
+            && seat <= s.sessions.len()
+            && s.sessions[seat - 1].state != SessionState::Idle
+            && s.sessions[seat - 1].conn_id == conn_id
+        {
+            return (seat - 1) as i32;
+        }
+    }
     let mut i = 0;
     while i < s.sessions.len() {
         if s.sessions[i].state != SessionState::Idle && s.sessions[i].conn_id == conn_id {
@@ -5003,13 +5093,13 @@ const MAX_COMPAT_CCS: u8 = 2;
 /// because a CCS with a body is a TLS 1.2-shaped message and accepting
 /// it would let a peer steer the parser.
 unsafe fn skip_ccs(sess: &mut TlsSession) {
-    while sess.recv_len >= 5 && *sess.recv_buf.as_ptr() == CT_CHANGE_CIPHER_SPEC {
+    while sess.recv_len >= 5 && *sess.recv_ptr() == CT_CHANGE_CIPHER_SPEC {
         if sess.recv_len < CCS_COMPAT_RECORD.len() {
             return; // Incomplete — wait for the remaining bytes.
         }
         let mut i = 0;
         while i < CCS_COMPAT_RECORD.len() {
-            if sess.recv_buf[i] != CCS_COMPAT_RECORD[i] {
+            if *sess.recv_ptr().add(i) != CCS_COMPAT_RECORD[i] {
                 sess.state = SessionState::Error;
                 return;
             }
@@ -5020,16 +5110,7 @@ unsafe fn skip_ccs(sess: &mut TlsSession) {
             return;
         }
         sess.ccs_seen += 1;
-        let consumed = CCS_COMPAT_RECORD.len();
-        let remain = sess.recv_len - consumed;
-        if remain > 0 {
-            core::ptr::copy(
-                sess.recv_buf.as_ptr().add(consumed),
-                sess.recv_buf.as_mut_ptr(),
-                remain,
-            );
-        }
-        sess.recv_len = remain;
+        sess.recv_consume(CCS_COMPAT_RECORD.len());
     }
 }
 
@@ -5401,15 +5482,16 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
     if sess.recv_len < 5 {
         return false;
     }
-    let rec_type = sess.recv_buf[0];
-    let legacy_version = [sess.recv_buf[1], sess.recv_buf[2]];
+    let head = sess.recv_ptr();
+    let rec_type = *head;
+    let legacy_version = [*head.add(1), *head.add(2)];
     if !is_legal_record_type(rec_type) || !legacy_version_ok(&legacy_version) {
         sess.state = SessionState::Error;
         sess.err_site = 7;
         s.last_err_site = 7;
         return false;
     }
-    let rec_len = ((sess.recv_buf[3] as usize) << 8) | (sess.recv_buf[4] as usize);
+    let rec_len = ((*head.add(3) as usize) << 8) | (*head.add(4) as usize);
     if rec_len > MAX_CIPHERTEXT || 5 + rec_len > RECV_BUF_SIZE {
         log_record_overflow(&*s.syscalls, rec_len);
         sess.state = SessionState::Error;
@@ -5462,7 +5544,7 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             }
         }
         core::ptr::copy_nonoverlapping(
-            sess.recv_buf.as_ptr().add(5),
+            sess.recv_ptr().add(5),
             sess.driver.in_buf.as_mut_ptr().add(sess.driver.in_len),
             rec_len,
         );
@@ -5514,8 +5596,8 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             }
         }
         let mut hdr = [0u8; 5];
-        core::ptr::copy_nonoverlapping(sess.recv_buf.as_ptr(), hdr.as_mut_ptr(), 5);
-        core::ptr::copy_nonoverlapping(sess.recv_buf.as_ptr().add(5), rec_scratch, rec_len);
+        core::ptr::copy_nonoverlapping(sess.recv_ptr(), hdr.as_mut_ptr(), 5);
+        core::ptr::copy_nonoverlapping(sess.recv_ptr().add(5), rec_scratch, rec_len);
         // SAFETY: `rec_scratch` is `s.rec_scratch`, `RECV_BUF_SIZE` bytes of
         // module state, and `rec_len` was bounded by `RECV_BUF_SIZE` above.
         // It aliases no part of the session borrow.
@@ -5578,16 +5660,7 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
         }
     }
 
-    let consumed = 5 + rec_len;
-    let remain = sess.recv_len - consumed;
-    if remain > 0 {
-        core::ptr::copy(
-            sess.recv_buf.as_ptr().add(consumed),
-            sess.recv_buf.as_mut_ptr(),
-            remain,
-        );
-    }
-    sess.recv_len = remain;
+    sess.recv_consume(5 + rec_len);
     true
 }
 
@@ -8204,7 +8277,7 @@ unsafe fn hs_append_from_channel(s: &mut TlsState, idx: usize, len: usize) -> us
     let sys = &*s.syscalls;
     let mut taken = 0usize;
     while taken < len {
-        let space = RECV_BUF_SIZE - s.sessions[idx].recv_len;
+        let (tail, space) = s.sessions[idx].recv_tail();
         if space == 0 {
             break;
         }
@@ -8213,14 +8286,7 @@ unsafe fn hs_append_from_channel(s: &mut TlsState, idx: usize, len: usize) -> us
         } else {
             space
         };
-        let got = (sys.channel_read)(
-            s.cipher_in,
-            s.sessions[idx]
-                .recv_buf
-                .as_mut_ptr()
-                .add(s.sessions[idx].recv_len),
-            want,
-        );
+        let got = (sys.channel_read)(s.cipher_in, tail, want);
         // A byte FIFO returns what is available, up to `want`; advance by
         // what it wrote.
         if got <= 0 {
@@ -8230,7 +8296,7 @@ unsafe fn hs_append_from_channel(s: &mut TlsState, idx: usize, len: usize) -> us
         let n = got as usize;
         s.sessions[idx].recv_len += n;
         taken += n;
-        continuity_after_recv_append(s, idx);
+        continuity_after_recv_append(s, idx, n);
     }
     taken
 }
@@ -8321,23 +8387,16 @@ unsafe fn ready_feed_from_channel(s: &mut TlsState, idx: usize, len: usize) -> u
     let sys = &*s.syscalls;
     let mut remaining = len;
     loop {
-        let space = RECV_BUF_SIZE - s.sessions[idx].recv_len;
+        let (tail, space) = s.sessions[idx].recv_tail();
         let to_read = if remaining < space { remaining } else { space };
         let mut short = false;
         if to_read > 0 {
-            let got = (sys.channel_read)(
-                s.cipher_in,
-                s.sessions[idx]
-                    .recv_buf
-                    .as_mut_ptr()
-                    .add(s.sessions[idx].recv_len),
-                to_read,
-            );
+            let got = (sys.channel_read)(s.cipher_in, tail, to_read);
             let got = if got > 0 { got as usize } else { 0 };
             if got > 0 {
                 s.sessions[idx].recv_len += got;
                 remaining -= got;
-                continuity_after_recv_append(s, idx);
+                continuity_after_recv_append(s, idx, got);
             }
             short = got < to_read;
         }
@@ -8373,8 +8432,8 @@ unsafe fn ready_feed_from_channel(s: &mut TlsState, idx: usize, len: usize) -> u
             // Nothing is holding the buffer and still no space freed: the
             // record at its head exceeds RECV_BUF_SIZE and can never
             // decrypt. Fail the session rather than corrupt the stream.
-            let rec_len = ((s.sessions[idx].recv_buf[3] as usize) << 8)
-                | (s.sessions[idx].recv_buf[4] as usize);
+            let head = s.sessions[idx].recv_ptr();
+            let rec_len = ((*head.add(3) as usize) << 8) | (*head.add(4) as usize);
             log_record_overflow(sys, rec_len);
             tls_discard(sys, s.cipher_in, remaining);
             remaining = 0;
@@ -8474,13 +8533,10 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
         return;
     }
 
-    let rec_type = *sess.recv_buf.as_ptr();
-    let legacy_version = [
-        *sess.recv_buf.as_ptr().add(1),
-        *sess.recv_buf.as_ptr().add(2),
-    ];
-    let rec_len = ((*sess.recv_buf.as_ptr().add(3) as usize) << 8)
-        | (*sess.recv_buf.as_ptr().add(4) as usize);
+    let head = sess.recv_ptr();
+    let rec_type = *head;
+    let legacy_version = [*head.add(1), *head.add(2)];
+    let rec_len = ((*head.add(3) as usize) << 8) | (*head.add(4) as usize);
     // The session is Ready, so the compatibility ChangeCipherSpec
     // window has closed and every record must be authenticated. Any
     // other outer type — CCS included — fails the session, as does a
@@ -8516,22 +8572,11 @@ unsafe fn try_decrypt_forward(s: &mut TlsState, idx: usize) {
     // Copy header + ciphertext into the state-resident decrypt scratch:
     // a full record does not fit on the kernel stack.
     let mut hdr = [0u8; 5];
-    core::ptr::copy_nonoverlapping(sess.recv_buf.as_ptr(), hdr.as_mut_ptr(), 5);
+    core::ptr::copy_nonoverlapping(sess.recv_ptr(), hdr.as_mut_ptr(), 5);
     // SAFETY: `record_scratch` and `sessions[idx].recv_buf` are disjoint
     // fields of `TlsState`; the raw copy avoids the double-borrow.
-    core::ptr::copy_nonoverlapping(sess.recv_buf.as_ptr().add(5), ct_ptr, rec_len);
-
-    // Consume record from recv_buf
-    let consumed = 5 + rec_len;
-    let remain = sess.recv_len - consumed;
-    if remain > 0 {
-        core::ptr::copy(
-            sess.recv_buf.as_ptr().add(consumed),
-            sess.recv_buf.as_mut_ptr(),
-            remain,
-        );
-    }
-    sess.recv_len = remain;
+    core::ptr::copy_nonoverlapping(sess.recv_ptr().add(5), ct_ptr, rec_len);
+    sess.recv_consume(5 + rec_len);
 
     // SAFETY: `ct_ptr` covers RECV_BUF_SIZE bytes; rec_len <= RECV_BUF_SIZE.
     let ct = core::slice::from_raw_parts_mut(ct_ptr, RECV_BUF_SIZE);
@@ -8886,6 +8931,17 @@ pub mod test_helpers {
         let s = &*(state as *const TlsState);
         let i = find_session_by_conn_id(s, conn_id);
         i >= 0 && s.sessions[i as usize].cont.abandon_pending
+    }
+
+    /// Whether the session's holds are fenced: its mirror over and told,
+    /// the coordinator's verdict or the lease's lapse awaited.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn cont_fenced(state: *const u8, conn_id: u16) -> bool {
+        let s = &*(state as *const TlsState);
+        let i = find_session_by_conn_id(s, conn_id);
+        i >= 0 && s.sessions[i as usize].cont.fenced
     }
 
     /// Whether the session is still mirroring.
@@ -9371,11 +9427,10 @@ pub mod test_helpers {
         sessions_clean && shadows_clean
     }
 
-    /// Emit a KeyUpdate asking the peer to update too, and rotate this
     /// Offer `record_size_limit` `limit` (0 for none) and
     /// `max_fragment_length` code `mfl` (0 for none) on every handshake
-    /// this instance starts or answers from now: the harness standing in
-    /// for a peer with a smaller receive buffer.
+    /// this instance starts or answers from now, standing in for a peer
+    /// with a smaller receive buffer.
     ///
     /// # Safety
     /// `state` must point to an initialised `TlsState`.

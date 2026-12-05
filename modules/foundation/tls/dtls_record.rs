@@ -260,7 +260,9 @@ pub fn sn_mask(
                 i += 1;
             }
             mask = *sample;
-            AesKey::expand_128(&key).encrypt_block(&mut mask);
+            let mut aes = AesKey::expand_128(&key);
+            aes.encrypt_block(&mut mask);
+            aes.wipe();
             zeroize(&mut key);
         }
         CipherSuite::Aes256Gcm => {
@@ -271,7 +273,9 @@ pub fn sn_mask(
                 i += 1;
             }
             mask = *sample;
-            AesKey::expand_256(&key).encrypt_block(&mut mask);
+            let mut aes = AesKey::expand_256(&key);
+            aes.encrypt_block(&mut mask);
+            aes.wipe();
             zeroize(&mut key);
         }
         CipherSuite::ChaCha20Poly1305 => {
@@ -337,7 +341,7 @@ fn aead_key_ok(suite: CipherSuite, keys: &TrafficKeys) -> bool {
 }
 
 /// AEAD-seal `data` in place with `aad`, returning the tag.
-fn aead_seal(suite: CipherSuite, keys: &TrafficKeys, aad: &[u8], data: &mut [u8]) -> [u8; 16] {
+fn aead_seal(suite: CipherSuite, keys: &mut TrafficKeys, aad: &[u8], data: &mut [u8]) -> [u8; 16] {
     let nonce = keys.nonce();
     match suite {
         CipherSuite::ChaCha20Poly1305 => {
@@ -347,27 +351,15 @@ fn aead_seal(suite: CipherSuite, keys: &TrafficKeys, aad: &[u8], data: &mut [u8]
             zeroize(&mut key);
             tag
         }
-        CipherSuite::Aes128Gcm => {
-            let mut key = [0u8; 16];
-            key.copy_from_slice(&keys.key[..16]);
-            let tag = AesGcm::new_128(&key).encrypt(&nonce, aad, data);
-            zeroize(&mut key);
-            tag
-        }
-        CipherSuite::Aes256Gcm => {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&keys.key);
-            let tag = AesGcm::new_256(&key).encrypt(&nonce, aad, data);
-            zeroize(&mut key);
-            tag
-        }
+        CipherSuite::Aes128Gcm => keys.aes128().encrypt(&nonce, aad, data),
+        CipherSuite::Aes256Gcm => keys.aes256().encrypt(&nonce, aad, data),
     }
 }
 
 /// AEAD-open `data` in place against `aad` and `tag`.
 fn aead_open(
     suite: CipherSuite,
-    keys: &TrafficKeys,
+    keys: &mut TrafficKeys,
     aad: &[u8],
     data: &mut [u8],
     tag: &[u8; 16],
@@ -381,20 +373,8 @@ fn aead_open(
             zeroize(&mut key);
             ok
         }
-        CipherSuite::Aes128Gcm => {
-            let mut key = [0u8; 16];
-            key.copy_from_slice(&keys.key[..16]);
-            let ok = AesGcm::new_128(&key).decrypt(&nonce, aad, data, tag);
-            zeroize(&mut key);
-            ok
-        }
-        CipherSuite::Aes256Gcm => {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&keys.key);
-            let ok = AesGcm::new_256(&key).decrypt(&nonce, aad, data, tag);
-            zeroize(&mut key);
-            ok
-        }
+        CipherSuite::Aes128Gcm => keys.aes128().decrypt(&nonce, aad, data, tag),
+        CipherSuite::Aes256Gcm => keys.aes256().decrypt(&nonce, aad, data, tag),
     }
 }
 

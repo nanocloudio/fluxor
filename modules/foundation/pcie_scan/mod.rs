@@ -59,8 +59,9 @@ const CLASS_NVME: u32 = 0x01_08_02;
 
 // NIC type IDs
 const NIC_RP1_GEM: u8 = 0;
-const NIC_E810: u8 = 1;
+const NIC_ENA: u8 = 1;
 const NIC_CX5: u8 = 2;
+const NIC_E810: u8 = 3;
 const NIC_UNKNOWN: u8 = 0xFF;
 
 // ============================================================================
@@ -86,13 +87,19 @@ fn identify_nic(vendor: u16, device: u16) -> u8 {
     if vendor == 0x1de4 && device == 0x0001 {
         return NIC_RP1_GEM;
     }
-    // Intel E810 100GbE
-    if vendor == 0x8086 && (device == 0x1592 || device == 0x1593) {
-        return NIC_E810;
+    // Amazon Elastic Network Adapter (PF, LLQ PF, VF)
+    if vendor == 0x1D0F
+        && (device == 0xEC20 || device == 0x0EC2 || device == 0x1EC2 || device == 0xEC21)
+    {
+        return NIC_ENA;
     }
     // Mellanox ConnectX-5
     if vendor == 0x15B3 && (device == 0x1017 || device == 0x1019) {
         return NIC_CX5;
+    }
+    // Intel E810 100GbE
+    if vendor == 0x8086 && (device == 0x1592 || device == 0x1593) {
+        return NIC_E810;
     }
     NIC_UNKNOWN
 }

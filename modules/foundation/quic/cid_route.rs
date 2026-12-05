@@ -79,7 +79,7 @@ pub fn cid_route_mint(
     nonce: &[u8; 4],
     route: &[u8; CID_ROUTE_TOKEN],
 ) -> [u8; CID_ROUTE_LEN] {
-    let aes = Aes128Hp::new(key);
+    let mut aes = Aes128Hp::new(key);
     let mut cid = [0u8; CID_ROUTE_LEN];
     let cfg = ((rotation & 3) << 6) | (CID_ROUTE_LEN as u8 - 1);
     cid[0] = cfg;
@@ -87,6 +87,7 @@ pub fn cid_route_mint(
     let tag = cid_tag(&aes, cfg, nonce, route);
     let mut body = *route;
     cid_stream(&aes, cfg, nonce, &tag, &mut body);
+    aes.wipe();
     cid[5..11].copy_from_slice(&body);
     cid[11..].copy_from_slice(&tag);
     cid
@@ -106,12 +107,13 @@ pub fn cid_route_rotation(cid: &[u8]) -> Option<u8> {
 pub fn cid_route_open(key: &[u8; 16], cid: &[u8]) -> Option<[u8; CID_ROUTE_TOKEN]> {
     cid_route_rotation(cid)?;
     let cid = &cid[..CID_ROUTE_LEN];
-    let aes = Aes128Hp::new(key);
+    let mut aes = Aes128Hp::new(key);
     let (cfg, nonce, tag) = (cid[0], &cid[1..5], &cid[11..CID_ROUTE_LEN]);
     let mut route = [0u8; CID_ROUTE_TOKEN];
     route.copy_from_slice(&cid[5..11]);
     cid_stream(&aes, cfg, nonce, tag, &mut route);
     let want = cid_tag(&aes, cfg, nonce, &route);
+    aes.wipe();
     let mut diff = 0u8;
     for (a, b) in want.iter().zip(tag.iter()) {
         diff |= a ^ b;

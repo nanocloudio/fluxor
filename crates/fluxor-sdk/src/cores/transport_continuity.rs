@@ -478,6 +478,28 @@ pub trait TcRecords {
         rec: &[u8],
         out: &mut [u8],
     ) -> Option<(u8, usize)>;
+    /// Seal an opened record's plaintext under the flow key as a delivery
+    /// bound to the record it came from (`read_epoch`, `read_seq`), into
+    /// `out`: `TS_DELIV_SEAL` bytes more than the plaintext. A delivery
+    /// crosses to the standby and back to a worker only in this form.
+    fn seal_delivery(
+        &self,
+        flow: &[u8; 16],
+        read_epoch: u32,
+        read_seq: u64,
+        pt: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>;
+    /// Open a delivery `seal_delivery` sealed into `out`; its plaintext
+    /// length, `None` when it does not authenticate.
+    fn open_delivery(
+        &self,
+        flow: &[u8; 16],
+        read_epoch: u32,
+        read_seq: u64,
+        sealed: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize>;
     /// Derive the next epoch's secret in-vault (KeyUpdate) from the one at
     /// `epoch`; the new secret's reference.
     fn derive_next(&mut self, flow: &[u8; 16], purpose: u8, epoch: u32) -> Option<TsVaultRef>;
@@ -1534,11 +1556,21 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
             };
             let app = rtype == TC_RT_APP;
             let did = if app { c.st.next_delivery } else { 0 };
-            let plain: &[u8] = if app { &pt[..m] } else { &[] };
+            // Application plaintext crosses sealed under the flow key.
+            let mut sealed = [0u8; TS_DELIV_BYTES];
+            let body: &[u8] = if app {
+                let Some(l) = records.seal_delivery(flow, re, rs, &pt[..m], &mut sealed) else {
+                    counters.open_failures += 1;
+                    return;
+                };
+                &sealed[..l]
+            } else {
+                &[]
+            };
             // A KeyUpdate's last byte is its request_update (RFC 8446 §4.6.3).
             let requested = rtype == TC_RT_KEY_UPDATE && m >= 1 && pt[m - 1] == 1;
             let mut p = [0u8; MD_PAYLOAD_MAX];
-            let Some(k) = md_rx_record(&mut p, n as u16, re, rs, did, plain) else {
+            let Some(k) = md_rx_record(&mut p, n as u16, re, rs, did, body) else {
                 return;
             };
             // A KeyUpdate is consumed only together with the rotation it
@@ -1694,8 +1726,15 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
         }
     }
 
-    /// Deliveries the worker may be handed now, in id order.
-    pub fn deliver(&mut self, flow: &[u8; 16], out: &mut dyn FnMut(u64, &[u8])) {
+    /// Deliveries the worker may be handed now, in id order, each opened
+    /// from the sealed form the record holds; one that does not open ends
+    /// the pass (counted as an open failure).
+    pub fn deliver(
+        &mut self,
+        flow: &[u8; 16],
+        records: &dyn TcRecords,
+        out: &mut dyn FnMut(u64, &[u8]),
+    ) {
         let Some(i) = self.slot_of(flow) else {
             return;
         };
@@ -1704,9 +1743,20 @@ impl<const F: usize, const T: usize> TcProvider<F, T> {
             return;
         }
         let mut handed = c.handed;
+        let mut pt = [0u8; TS_DELIV_BYTES];
         for d in c.st.deliveries() {
             if d.id > c.handed && c.gate.may_deliver(d.id) {
-                out(d.id, &d.bytes[..usize::from(d.len)]);
+                let Some(l) = records.open_delivery(
+                    flow,
+                    d.read_epoch,
+                    d.read_seq,
+                    &d.bytes[..usize::from(d.len)],
+                    &mut pt,
+                ) else {
+                    self.counters.open_failures += 1;
+                    break;
+                };
+                out(d.id, &pt[..l]);
                 handed = d.id;
             }
         }

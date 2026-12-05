@@ -233,9 +233,9 @@ mod profile_host {
         /// IP module's TCP-conn slot table size: the ceiling on locally
         /// terminated TCP connections. The net-proto `conn_id` is u16, so
         /// 65,536 slots is exactly the id space. A connection record is
-        /// ~2.2 KiB — most of it the bounded reorder buffer — so the table
-        /// is ~137 MiB and is what the kernel's state arena is sized
-        /// around. Lookup is by hash index (`ip/index.rs`), never a scan,
+        /// ~6 KiB — most of it the reorder buffer of four whole segments —
+        /// so the table is ~375 MiB and is what the kernel's state arena
+        /// is sized around. Lookup is by hash index (`ip/index.rs`), never a scan,
         /// and the timer sweep is sliced across the 50 ms window, so the
         /// a packet pays for the cluster it lands in rather than for the
         /// table, and a step for its slice rather than the whole sweep.

@@ -168,9 +168,6 @@ const TCP_CODEC_LAYOUT: &[u8] = b"fluxor.ip.tcp-checkpoint:FXTC:reorder:ipv6:tim
 
 /// TIME-WAIT length in timer ticks, as the sweep enforces it.
 const TIMEWAIT_TICKS: u16 = 41;
-/// Handshake and closing-state ceiling in timer ticks, as the sweep
-/// enforces it.
-const HANDSHAKE_TICKS: u16 = 300;
 /// How a mirrored connection ended (`end_reported`): the peer's reset, ours,
 /// or its close completed.
 pub(super) const END_RESET_IN: u8 = 1;
@@ -269,7 +266,11 @@ pub struct TcpShadow {
 #[derive(Clone, Copy)]
 pub struct Activation {
     pub live: u8,
-    pub _pad: [u8; 3],
+    /// The state (`TcpState` discriminant + 1) the connection was given up
+    /// in — its retries spent — before its slot was latched Closed; 0 while
+    /// it has not been.
+    pub given_up: u8,
+    pub _pad: [u8; 2],
     pub epoch: u32,
     pub conn_idx: u32,
     pub iss: u32,
@@ -280,7 +281,8 @@ impl Activation {
     pub const fn empty() -> Self {
         Self {
             live: 0,
-            _pad: [0; 3],
+            given_up: 0,
+            _pad: [0; 2],
             epoch: 0,
             conn_idx: u32::MAX,
             iss: 0,
@@ -667,7 +669,11 @@ pub fn codec_digest() -> [u8; 32] {
 
 /// The flow identity of connection `idx`.
 pub(super) unsafe fn flow_id_of(s: &IpState, idx: usize) -> [u8; 16] {
-    let c = &*s.tcp_conns.ptr(idx);
+    flow_id_of_conn(s, &*s.tcp_conns.ptr(idx))
+}
+
+/// The flow identity a connection's ends name, indexed or not.
+fn flow_id_of_conn(s: &IpState, c: &tcp::TcpConn) -> [u8; 16] {
     if let Some((l6, r6)) = v6_ends(s, c) {
         return v6t::flow_id_v6(&l6, &r6, c.local_port, c.remote_port);
     }
@@ -678,6 +684,40 @@ pub(super) unsafe fn flow_id_of(s: &IpState, idx: usize) -> [u8; 16] {
     f[8..10].copy_from_slice(&c.local_port.to_be_bytes());
     f[10..12].copy_from_slice(&c.remote_port.to_be_bytes());
     f
+}
+
+/// The largest send flight an imported connection may hold.
+const FLIGHT_MAX: u32 = (u16::MAX as u32) * 4;
+
+/// What every imported connection state must satisfy, whether it arrives
+/// whole in a record, moves by a delta or goes live at activation: the
+/// send sequence relation and its flight bound, the receive window bound,
+/// the retransmit timeout inside its bounds, and every buffered receive
+/// range ahead of the receive position and inside the window.
+fn validate(conn: &tcp::TcpConn) -> Result<(), u8> {
+    if !tcp::seq_leq(conn.snd_una, conn.snd_nxt)
+        || conn.snd_nxt.wrapping_sub(conn.snd_una) > FLIGHT_MAX
+        || conn.rcv_wnd > tcp::MAX_RCV_WND
+        || conn.rto < tcp::RTO_MIN
+        || conn.rto > tcp::RTO_MAX
+    {
+        return Err(sc::STATUS_CORRUPT);
+    }
+    let limit = conn.rcv_nxt.wrapping_add(u32::from(tcp::MAX_RCV_WND));
+    let mut i = 0;
+    while i < tcp::REORDER_SLOTS {
+        let slot = &conn.reorder_slots[i];
+        if slot.valid
+            && (slot.len == 0
+                || usize::from(slot.len) > tcp::REORDER_SLOT_BYTES
+                || !tcp::seq_lt(conn.rcv_nxt, slot.seq)
+                || !tcp::seq_leq(slot.seq.wrapping_add(u32::from(slot.len)), limit))
+        {
+            return Err(sc::STATUS_CORRUPT);
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn rd_u32_be(b: &[u8], off: usize) -> u32 {
@@ -932,7 +972,12 @@ fn state_of_code(code: u8) -> Option<tcp::TcpState> {
 
 /// What remains of each timer connection `c` runs, as its record carries
 /// it: the retransmit timer in ms, the others in sweep ticks, each 0 when
-/// the state does not run it and at least 1 when it does (1: due).
+/// the state does not run it and at least 1 when it does (1: due). The
+/// retransmit timer is whichever of its roles is running — retransmission,
+/// the zero-window probe or the keepalive probe; `closing` is the wait of
+/// CLOSING and LAST-ACK for the acknowledgement of our FIN (one RTO), or of
+/// FIN-WAIT-2 for the peer's FIN (`tcp_fin_wait_s`). The count of unanswered
+/// retransmissions does not travel: a connection taken over starts it afresh.
 #[derive(Clone, Copy)]
 struct TimerRems {
     retx_ms: u16,
@@ -943,10 +988,23 @@ struct TimerRems {
     idle_period: u16,
 }
 
+/// Whether the retransmit timer runs for `c` in a synchronised state:
+/// bytes in flight, a zero-window probe owed, or a keepalive probe owed.
+fn retx_timer_runs(s: &IpState, c: &tcp::TcpConn) -> bool {
+    c.snd_nxt != c.snd_una
+        || (tcp::staged(c) != 0 && tcp::effective_snd_wnd(c) == 0)
+        || (s.tcp_keepalive_ticks != 0 && c.idle_timer >= s.tcp_keepalive_ticks)
+}
+
 fn timer_rems(s: &IpState, c: &tcp::TcpConn) -> TimerRems {
     let est = c.state == tcp::TcpState::Established;
+    let synced = matches!(
+        c.state,
+        tcp::TcpState::Established | tcp::TcpState::CloseWait | tcp::TcpState::FinWait1
+    );
+    let rto_ticks = c.rto.div_ceil(tcp::RTO_GRANULARITY_MS as u16);
     TimerRems {
-        retx_ms: if est && c.snd_nxt != c.snd_una {
+        retx_ms: if synced && retx_timer_runs(s, c) {
             u32::from(c.rto)
                 .saturating_sub(u32::from(c.retransmit_timer) * tcp::RTO_GRANULARITY_MS)
                 .clamp(1, u32::from(u16::MAX)) as u16
@@ -968,10 +1026,12 @@ fn timer_rems(s: &IpState, c: &tcp::TcpConn) -> TimerRems {
         } else {
             0
         },
-        closing: if matches!(c.state, tcp::TcpState::Closing | tcp::TcpState::LastAck) {
-            HANDSHAKE_TICKS.saturating_sub(c.retransmit_timer).max(1)
-        } else {
-            0
+        closing: match c.state {
+            tcp::TcpState::Closing | tcp::TcpState::LastAck => {
+                rto_ticks.saturating_sub(c.retransmit_timer).max(1)
+            }
+            tcp::TcpState::FinWait2 => s.tcp_fin_wait_ticks.saturating_sub(c.idle_timer).max(1),
+            _ => 0,
         },
         idle_period: s.tcp_idle_ticks,
     }
@@ -1070,20 +1130,25 @@ pub(super) unsafe fn encode_record(
     p
 }
 
-/// The send bytes from `SND.UNA` this module keeps for connection `idx` (0
-/// for one granted `RETX`, whose consumer keeps them).
+/// The sent bytes from `SND.UNA` this module keeps for connection `idx` (0
+/// for one granted `RETX`, whose consumer keeps them). What is staged
+/// behind `SND.NXT` is not in flight and is not among them.
 unsafe fn unacked_kept(s: &IpState, idx: usize) -> u32 {
     let c = &*s.tcp_conns.ptr(idx);
     if c.sbuf == tcp::SBUF_NONE || tcp::seq_lt(c.snd_una, c.sbuf_seq) {
         return 0;
     }
-    c.sbuf_len
-        .saturating_sub(c.snd_una.wrapping_sub(c.sbuf_seq))
+    (c.sbuf_len - tcp::staged(c)).saturating_sub(c.snd_una.wrapping_sub(c.sbuf_seq))
 }
 
 /// Decode a record into a connection, or the status refusing it.
 /// `elapsed_ticks` is the transfer age charged against every timer.
-unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) -> Result<(), u8> {
+unsafe fn decode_record(
+    s: &mut IpState,
+    flow: &[u8; 16],
+    rec: &[u8],
+    conn: &mut tcp::TcpConn,
+) -> Result<(), u8> {
     if rec.len() < REC_FIXED_LEN || rec[..4] != REC_MAGIC {
         return Err(sc::STATUS_CORRUPT);
     }
@@ -1130,7 +1195,7 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
             // The IPv6 address must be one this module holds; the peer gets
             // a stand-in here, its neighbour solicited at first send.
             let slot = v6t::slot_of_v6(s, &l6).ok_or(sc::STATUS_NOT_READY)?;
-            let pi = v6t::peer_for(s, &r6, None).ok_or(sc::STATUS_NO_CAPACITY)?;
+            let pi = v6t::peer_for(s, &r6).ok_or(sc::STATUS_NO_CAPACITY)?;
             (slot, v6t::peer_standin(pi))
         }
         None => {
@@ -1216,14 +1281,12 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
     p += 1;
     let n = rec[p] as usize;
     p += 1;
-    // Impossible relations fail import.
-    if !tcp::seq_leq(conn.snd_una, conn.snd_nxt)
-        || conn.snd_nxt.wrapping_sub(conn.snd_una) > u32::from(u16::MAX) * 4
-        || conn.rcv_wnd > tcp::MAX_RCV_WND
-        || conn.rto < tcp::RTO_MIN
-        || conn.rto > tcp::RTO_MAX
-        || n > tcp::REORDER_SLOTS
-    {
+    if n > tcp::REORDER_SLOTS {
+        return Err(sc::STATUS_CORRUPT);
+    }
+    // The record describes the flow the shadow was prepared for and no
+    // other: its tuple is the one the shadow is keyed on.
+    if flow_id_of_conn(s, conn) != *flow {
         return Err(sc::STATUS_CORRUPT);
     }
     let mut i = 0;
@@ -1237,16 +1300,6 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
         if len == 0 || len > tcp::REORDER_SLOT_BYTES || p + len > rec.len() {
             return Err(sc::STATUS_CORRUPT);
         }
-        // Every buffered range sits ahead of the receive position and
-        // inside the window.
-        if !tcp::seq_lt(conn.rcv_nxt, seq)
-            || !tcp::seq_leq(
-                seq.wrapping_add(len as u32),
-                conn.rcv_nxt.wrapping_add(u32::from(tcp::MAX_RCV_WND)),
-            )
-        {
-            return Err(sc::STATUS_CORRUPT);
-        }
         conn.reorder_slots[i].seq = seq;
         conn.reorder_slots[i].len = len as u16;
         conn.reorder_slots[i].valid = true;
@@ -1255,6 +1308,8 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
         p += len;
         i += 1;
     }
+    // Impossible relations fail import.
+    validate(conn)?;
     if p + 4 > rec.len() {
         return Err(sc::STATUS_CORRUPT);
     }
@@ -1293,7 +1348,10 @@ unsafe fn decode_record(s: &mut IpState, rec: &[u8], conn: &mut tcp::TcpConn) ->
     // Held as whole sweep windows remaining until `convert_timers` (0: the
     // record ran none), the retransmit timer's and the closing bound's in
     // `retransmit_timer` — the one the state runs.
-    conn.retransmit_timer = if matches!(state, tcp::TcpState::Closing | tcp::TcpState::LastAck) {
+    conn.retransmit_timer = if matches!(
+        state,
+        tcp::TcpState::Closing | tcp::TcpState::LastAck | tcp::TcpState::FinWait2
+    ) {
         closing_rem
     } else {
         retx_rem.div_ceil(tcp::RTO_GRANULARITY_MS as u16)
@@ -1333,22 +1391,27 @@ fn convert_timers(s: &IpState, conn: &mut tcp::TcpConn, age_ticks: u16) -> u8 {
     conn.timewait_timer = 0;
     conn.idle_timer = 0;
     conn.closewait_timer = 0;
+    let rto_windows = conn.rto.div_ceil(tcp::RTO_GRANULARITY_MS as u16);
     match conn.state {
-        tcp::TcpState::Established => {
+        tcp::TcpState::Established | tcp::TcpState::CloseWait | tcp::TcpState::FinWait1 => {
             if conn.snd_nxt != conn.snd_una {
-                let rto_windows = conn.rto.div_ceil(tcp::RTO_GRANULARITY_MS as u16);
                 conn.retransmit_timer = rto_windows - run(retx, rto_windows);
             }
-            if s.tcp_idle_ticks != 0 {
+            if conn.state == tcp::TcpState::Established && s.tcp_idle_ticks != 0 {
                 conn.idle_timer = s.tcp_idle_ticks - run(idle, s.tcp_idle_ticks);
             }
+            if conn.state == tcp::TcpState::CloseWait {
+                conn.closewait_timer = CLOSE_WAIT_TICKS - run(cw, CLOSE_WAIT_TICKS);
+            }
         }
-        tcp::TcpState::CloseWait => {
-            conn.closewait_timer = CLOSE_WAIT_TICKS - run(cw, CLOSE_WAIT_TICKS);
-        }
-        // A closing state's wait for the acknowledgement of our FIN.
+        // A closing state's wait for the acknowledgement of our FIN, one
+        // RTO at a time.
         tcp::TcpState::Closing | tcp::TcpState::LastAck => {
-            conn.retransmit_timer = HANDSHAKE_TICKS - run(retx, HANDSHAKE_TICKS);
+            conn.retransmit_timer = rto_windows - run(retx, rto_windows);
+        }
+        // FIN-WAIT-2's wait for the peer's FIN.
+        tcp::TcpState::FinWait2 => {
+            conn.idle_timer = s.tcp_fin_wait_ticks - run(retx, s.tcp_fin_wait_ticks);
         }
         tcp::TcpState::TimeWait => {
             conn.timewait_timer = TIMEWAIT_TICKS - run(tw, TIMEWAIT_TICKS);
@@ -1499,6 +1562,27 @@ unsafe fn flush_recv_delta(s: &mut IpState, mi: usize) {
         m.recv_ring[n] = [m.delta_no, after];
         m.recv_ring_len += 1;
     }
+}
+
+/// Whether `idx`'s segments wait on the standby before the wire: a live
+/// crash-continuous mirror (`send_gate` turns the first attempt back).
+pub(super) fn send_holds(s: &IpState, idx: usize) -> bool {
+    match mirror_of_conn(s, idx) {
+        Some(mi) => {
+            let m = &s.cont.mirrors[mi];
+            m.live != 0 && m.profile == sc::PROFILE_CRASH_CONTINUOUS
+        }
+        None => false,
+    }
+}
+
+/// The segment a send gate on `idx` holds at `seq`, pending or open: its
+/// length. The standby mirrored exactly that segment, so that is what goes
+/// on the wire there, however many bytes were staged behind it since.
+pub(super) fn gated_len(s: &IpState, idx: usize, seq: u32) -> Option<u16> {
+    let mi = mirror_of_conn(s, idx)?;
+    let m = &s.cont.mirrors[mi];
+    (m.gate_kind == GATE_SEND && m.gate_seq == seq).then_some(m.gate_len)
 }
 
 /// May `len` bytes at `seq` be handed to the wire on `idx` now? Under a
@@ -1773,10 +1857,13 @@ pub(super) unsafe fn rst_gate(s: &mut IpState, idx: usize) -> bool {
     if kind == GATE_RST {
         return open;
     }
-    if kind != GATE_NONE || sent {
-        // Another transition waits on the standby first.
+    if sent {
+        // The connection's end is already told; its answer is awaited.
         return false;
     }
+    // A send or a FIN still waiting on the standby is overtaken: the reset
+    // ends the connection whatever was staged behind it, and the standby
+    // reads the reset after the deltas it already holds.
     s.cont.mirrors[mi].end_kind = END_RESET_OUT;
     if !emit_end(s, mi, idx, END_RESET_OUT) {
         return false;
@@ -1802,17 +1889,47 @@ pub(super) unsafe fn note_release(s: &mut IpState, idx: usize) {
     while si < MAX_TCP_SHADOWS {
         let a = s.cont.shadows[si].activated;
         if a.live != 0 && a.conn_idx as usize == idx && a.iss == iss {
-            // Each arm logs its own literal: a `match` returning the
-            // literals would lower to a table of absolute pointers.
-            match state {
-                tcp::TcpState::TimeWait => {
+            // A given-up connection ended in the state its retries ran out
+            // in, not in the Closed its slot waited in afterwards. Each arm
+            // logs its own literal: a `match` returning the literals would
+            // lower to a table of absolute pointers.
+            let ended = if a.given_up != 0 {
+                a.given_up - 1
+            } else {
+                state as u8
+            };
+            match ended {
+                x if x == tcp::TcpState::TimeWait as u8 => {
                     log_info(s, b"[ip] tcp from checkpoint released: time-wait over");
                 }
-                tcp::TcpState::Closing | tcp::TcpState::LastAck => {
+                x if x == tcp::TcpState::Closing as u8 || x == tcp::TcpState::LastAck as u8 => {
                     log_info(s, b"[ip] tcp from checkpoint released: closing bound spent");
+                }
+                x if x == tcp::TcpState::FinWait2 as u8 => {
+                    log_info(
+                        s,
+                        b"[ip] tcp from checkpoint released: fin-wait-2 bound spent",
+                    );
                 }
                 _ => log_info(s, b"[ip] tcp from checkpoint released"),
             }
+            return;
+        }
+        si += 1;
+    }
+}
+
+/// Connection slot `idx` is given up (`give_up`): the state its retries ran
+/// out in is kept for the release note, since the slot waits Closed until
+/// its consumer is told.
+pub(super) unsafe fn note_given_up(s: &mut IpState, idx: usize) {
+    let c = &*s.tcp_conns.ptr(idx);
+    let (state, iss) = (c.state, c.iss);
+    let mut si = 0;
+    while si < MAX_TCP_SHADOWS {
+        let a = &mut s.cont.shadows[si].activated;
+        if a.live != 0 && a.conn_idx as usize == idx && a.iss == iss {
+            a.given_up = state as u8 + 1;
             return;
         }
         si += 1;
@@ -1838,12 +1955,12 @@ pub(super) fn on_conn_released(s: &mut IpState, idx: usize) {
 unsafe fn mirror_drained(s: &IpState, mi: usize) -> bool {
     let m = &s.cont.mirrors[mi];
     let idx = m.conn_idx as usize;
-    let st = lane_state(s, conn_lane(s, idx));
-    let stashed = st
-        .as_ref()
-        .is_some_and(|st| st.valid != 0 && st.conn as usize == idx);
-    let closing = st.is_some_and(|st| st.close_valid != 0 && st.close_conn as usize == idx);
-    !stashed && !closing && s.pending_tx_len == 0 && m.gate_kind == GATE_NONE && m.recv_pending == 0
+    let c = &*s.tcp_conns.ptr(idx);
+    tcp::staged(c) == 0
+        && !c.fin_pending
+        && s.pending_tx_len == 0
+        && m.gate_kind == GATE_NONE
+        && m.recv_pending == 0
 }
 
 // ── Command service ───────────────────────────────────────────────
@@ -1854,13 +1971,16 @@ pub(super) unsafe fn service(s: &mut IpState) {
         return;
     }
     let sys = &*s.syscalls;
+    let ready = (sys.channel_poll)(s.cont.in_chan, POLL_IN);
+    if ready <= 0 || (ready as u32 & POLL_IN) == 0 {
+        return;
+    }
+    let mut frame = [0u8; NET_FRAME_HDR + sc::DELTA_APPLY_HEADER_LEN + sc::CHECKPOINT_CHUNK_MAX];
     let mut count = 0;
     while count < MAX_TCP_SHADOWS * 4 {
         if !flush_reply(s) {
             return;
         }
-        let mut frame =
-            [0u8; NET_FRAME_HDR + sc::DELTA_APPLY_HEADER_LEN + sc::CHECKPOINT_CHUNK_MAX];
         let (msg_type, plen) = net_read_frame(sys, s.cont.in_chan, frame.as_mut_ptr(), frame.len());
         if msg_type == 0 {
             break;
@@ -2513,7 +2633,7 @@ unsafe fn cmd_checkpoint_commit(s: &mut IpState, flow: &[u8; 16], epoch: u32, p:
         // SAFETY: the record is this shadow's, untouched while it decodes
         // (decoding only reads the tables and may make a peer entry).
         let rec = core::slice::from_raw_parts(sh.record.as_ptr(), len);
-        decode_record(s, rec, &mut conn)
+        decode_record(s, flow, rec, &mut conn)
     };
     match decoded {
         Ok(()) => {
@@ -2648,9 +2768,11 @@ unsafe fn cmd_delta_apply(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]
     let applied = {
         let sys = &*s.syscalls;
         let sh = &mut s.cont.shadows[si];
-        apply_delta(&mut s.send_pool, sys, &mut sh.conn, kind, body)
+        apply_delta(&mut s.send_pool, sys, &mut sh.conn, kind, body) && validate(&sh.conn).is_ok()
     };
     if !applied {
+        // The shadow no longer describes a connection this side would
+        // run: it waits for a fresh checkpoint.
         reply(
             s,
             flow,
@@ -2659,6 +2781,7 @@ unsafe fn cmd_delta_apply(s: &mut IpState, flow: &[u8; 16], epoch: u32, p: &[u8]
             sc::STATUS_CORRUPT,
             &ack,
         );
+        discard_shadow_to_prepared(s, si);
         return;
     }
     let sh = &mut s.cont.shadows[si];
@@ -2680,7 +2803,13 @@ unsafe fn apply_delta(
             let seq = le::read_u32(body, 0);
             let len = u32::from(le::read_u16(body, 4));
             let fin = body[6] != 0;
-            if seq != c.snd_nxt {
+            if seq != c.snd_nxt
+                || seq
+                    .wrapping_add(len)
+                    .wrapping_add(fin as u32)
+                    .wrapping_sub(c.snd_una)
+                    > FLIGHT_MAX
+            {
                 return false;
             }
             // The segment's bytes, kept where this side keeps them.
@@ -2735,7 +2864,7 @@ unsafe fn apply_delta(
             c.snd_wnd = le::read_u16(body, 4);
             c.cwnd = le::read_u16(body, 6);
             c.ssthresh = le::read_u16(body, 8);
-            sb_trim(pool, c);
+            sb_trim(pool, c, una);
             true
         }
         sc::DELTA_TCP_TIMERS if body.len() >= TIMERS_DELTA_LEN => {
@@ -2753,7 +2882,10 @@ unsafe fn apply_delta(
             let ms = |k: usize| le::read_u32(body, 11 + 4 * k);
             let ticks =
                 |v: u32| v.div_ceil(tcp::RTO_GRANULARITY_MS).min(u32::from(u16::MAX)) as u16;
-            c.retransmit_timer = if matches!(st, tcp::TcpState::Closing | tcp::TcpState::LastAck) {
+            c.retransmit_timer = if matches!(
+                st,
+                tcp::TcpState::Closing | tcp::TcpState::LastAck | tcp::TcpState::FinWait2
+            ) {
                 ticks(ms(4))
             } else {
                 ticks(ms(0))
@@ -2835,10 +2967,7 @@ unsafe fn quiesce_reply(s: &mut IpState, mi: usize) {
     let idx = s.cont.mirrors[mi].conn_idx as usize;
     let c = &*s.tcp_conns.ptr(idx);
     let pending_out = c.snd_nxt.wrapping_sub(c.snd_una);
-    let pending_in = match lane_state(s, conn_lane(s, idx)) {
-        Some(st) if st.valid != 0 && st.conn as usize == idx => u32::from(st.len),
-        _ => 0,
-    };
+    let pending_in = tcp::staged(c);
     let mut body = [0u8; 9];
     body[0] = drained as u8;
     body[1..5].copy_from_slice(&pending_out.to_le_bytes());
@@ -3071,6 +3200,8 @@ unsafe fn cmd_emission_arm(s: &mut IpState, flow: &[u8; 16], epoch: u32) {
 }
 
 unsafe fn cmd_activate(s: &mut IpState, flow: &[u8; 16], epoch_new: u32, p: &[u8]) {
+    // The floor that follows the fence generation is a granted counter's;
+    // a TCP sequence is not granted, so it is zero here and not read.
     let fence_gen = le::read_u32(p, 20);
     let Some(si) = find_shadow(s, flow) else {
         reply(
@@ -3137,11 +3268,32 @@ unsafe fn cmd_activate(s: &mut IpState, flow: &[u8; 16], epoch_new: u32, p: &[u8
     // SAFETY: a bitwise copy of a plain record with no drop glue.
     let mut conn: tcp::TcpConn = core::ptr::read(&s.cont.shadows[si].conn);
     let _ = convert_timers(s, &mut conn, age_ticks);
+    // What goes live is a connection this side would run, on the flow the
+    // shadow was prepared for, whose tuple nothing here holds live.
+    let live = find_conn_indexed(
+        s,
+        conn.remote_ip,
+        conn.remote_port,
+        conn.local_port,
+        conn.local_slot,
+    );
+    if validate(&conn).is_err() || flow_id_of_conn(s, &conn) != *flow || live.is_some() {
+        reply(
+            s,
+            flow,
+            epoch_new,
+            sc::CR_ACTIVATED,
+            sc::STATUS_NOT_READY,
+            &[0; 6],
+        );
+        return;
+    }
     conn.pending_close_notify = NOTIFY_NONE;
     *s.tcp_conns.ptr_mut(idx) = conn;
     conn_index_insert(s, idx);
+    super::dg_index_refresh(s, idx);
     let remote_ip = (*s.tcp_conns.ptr(idx)).remote_ip;
-    arp::pin(arp_tab(s), remote_ip);
+    neighbour_pin(s, remote_ip);
     // The window the primary advertised at its cut was closed for the
     // quiesce; this side's consumer decides the window from here.
     update_rcv_wnd(s, idx);
@@ -3151,7 +3303,8 @@ unsafe fn cmd_activate(s: &mut IpState, flow: &[u8; 16], epoch_new: u32, p: &[u8
     s.cont.shadows[si].clear();
     s.cont.shadows[si].activated = Activation {
         live: 1,
-        _pad: [0; 3],
+        given_up: 0,
+        _pad: [0; 2],
         epoch: epoch_new,
         conn_idx: idx as u32,
         iss,
@@ -3181,18 +3334,10 @@ unsafe fn cmd_retire(s: &mut IpState, flow: &[u8; 16], epoch: u32) {
     let idx = s.cont.mirrors[mi].conn_idx as usize;
     // The connection leaves silently: no FIN, no RST, no consumer event —
     // the peer is talking to the new anchor now.
-    if let Some(st) = lane_state(s, conn_lane(s, idx)) {
-        if st.valid != 0 && st.conn as usize == idx {
-            st.valid = 0;
-        }
-        if st.close_valid != 0 && st.close_conn as usize == idx {
-            st.close_valid = 0;
-        }
-    }
     if idx < s.tcp_conns.len() {
         let remote_ip = (*s.tcp_conns.ptr(idx)).remote_ip;
         if remote_ip != 0 {
-            arp::unpin(arp_tab(s), remote_ip);
+            neighbour_unpin(s, remote_ip);
         }
         conn_reset(s, idx);
     }

@@ -21,7 +21,9 @@
 //!   `require_peer: 0`); `transport: mux` speaks the mux contract to `quic`,
 //!   one stream per channel, so one channel's loss recovery never blocks
 //!   another's. With `require_peer` set, a session whose transport did not
-//!   bind a peer identity is closed before a byte of it is used.
+//!   bind a peer identity is closed before a byte of it is used, and with
+//!   `peers` set, so is one whose identity names no entry of it (a key
+//!   fingerprint or a verified URI principal).
 //! - Authentication is decided once, when a session attaches, from a
 //!   record that names that session — on `net`, by its connection id and
 //!   the generation the transport numbered it with. The transport reports
@@ -39,7 +41,10 @@
 //!   differ.
 //! - A session that does not finish its setup (identity bound, tables
 //!   exchanged) within `SETUP_TIMEOUT_MS` is closed, so a silent peer cannot
-//!   hold a session this instance serves.
+//!   hold a session this instance serves. An open session that has heard
+//!   nothing for three `keepalive_ms` is given up, and one that has sent
+//!   nothing for one sends a proof of life, so a link that died without a
+//!   close is noticed and the session it held is served again.
 //!
 //! Local channels are read and written with `channel_read` and
 //! `channel_write` only. On a `mailbox` edge one buffer is one record; an
@@ -57,7 +62,9 @@
 //! has one replaces it — the old one is closed, and the new one takes its
 //! place, its resume state included — so a half-dead connection never holds
 //! a peer out. Each peer's session has its own reassembly rings, credit,
-//! and (with `resume`) retained windows.
+//! and (with `resume`) retained windows, and what is retained for a peer is
+//! retained for its fingerprint: a session of another peer, on a listener
+//! with one session as on one with several, never receives it.
 //!
 //! With `peer_tag: 0` the sessions are interchangeable to the local side:
 //! records arriving on any of them are merged onto the channel's output,
@@ -267,6 +274,17 @@ const RETAIN_FLOOR_MS: u32 = 3 * SETUP_TIMEOUT_MS;
 /// A derived `retain_ms` is this many of the larger of `keepalive_ms` and
 /// `redial_ms`.
 const RETAIN_PERIODS: u32 = 30;
+/// Most entries `peers` names: twice the sessions served, so a listener
+/// can name the peers it serves and the ones that may take their place.
+pub const PEERS_MAX: usize = 2 * SESSIONS_MAX;
+/// The `peers` parameter text: a string parameter's width (its length is
+/// one byte on the parameter wire), which holds three fingerprints, or
+/// principals as they fit.
+const PEERS_TEXT_MAX: usize = u8::MAX as usize;
+/// A `peers` entry: a key fingerprint (64 hex digits), or a principal (a
+/// URI, `spiffe://…`) the transport verified.
+const ALLOW_FP: u8 = 1;
+const ALLOW_URI: u8 = 2;
 
 // The instance's own phase: what its listener or dialler is doing.
 const PH_IDLE: u8 = 0;
@@ -460,6 +478,16 @@ struct Peer {
     chans: [PeerChan; MAX_CHANNELS],
 }
 
+/// One `peers` entry: the fingerprint or principal a session's identity
+/// must name.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Allowed {
+    kind: u8,
+    len: u8,
+    bytes: [u8; peer_identity::MAX_PRINCIPAL],
+}
+
 /// One transport session: a connection (`net`) or a QUIC session (`mux`).
 #[repr(C)]
 struct Link {
@@ -473,6 +501,8 @@ struct Link {
     peer_bound: bool,
     fp: [u8; PEER_TAG_LEN],
     fp_len: u8,
+    /// Its identity names a `peers` entry (or the graph names none).
+    listed: bool,
     /// `net`: this side's table is owed, and the peer's has arrived.
     hello_owed: bool,
     hello_rx: bool,
@@ -546,6 +576,8 @@ struct Identity {
     generation: u16,
     bound: bool,
     used: bool,
+    /// The record names a `peers` entry (or the graph names none).
+    listed: bool,
     /// The key fingerprint a binding record names (empty otherwise).
     fp_len: u8,
     fp: [u8; PEER_TAG_LEN],
@@ -566,7 +598,7 @@ impl Identities {
     }
 
     /// Keep `conn`'s record, in place of any it held.
-    fn put(&mut self, conn: u16, generation: u16, bound: bool, fp: &[u8]) {
+    fn put(&mut self, conn: u16, generation: u16, bound: bool, listed: bool, fp: &[u8]) {
         self.clock = self.clock.wrapping_add(1);
         let i = self
             .find(conn)
@@ -577,6 +609,7 @@ impl Identities {
             generation,
             bound,
             used: true,
+            listed,
             fp_len: 0,
             fp: [0; PEER_TAG_LEN],
             arrived: self.clock,
@@ -649,6 +682,13 @@ pub struct State {
     table_text: [u8; TABLE_TEXT_MAX],
     table_text_len: u16,
     table_text_overflow: bool,
+    /// `peers`: as written, and as parsed (`n_allow` entries; none: every
+    /// peer the transport verified).
+    peers_text: [u8; PEERS_TEXT_MAX],
+    peers_text_len: u16,
+    peers_text_overflow: bool,
+    allow: [Allowed; PEERS_MAX],
+    n_allow: u8,
     table: Table,
     ids: Identities,
     links: [Link; LINKS_MAX],
@@ -675,6 +715,8 @@ pub struct State {
     pub sessions_replaced: u32,
     /// Sessions closed because every one this instance serves was in use.
     pub sessions_refused: u32,
+    /// Sessions closed because their verified peer is not in `peers`.
+    pub peers_refused: u32,
     /// `resume`: peers whose retained streams were given up to make room
     /// for a new peer.
     pub peers_evicted: u32,
@@ -690,11 +732,12 @@ pub struct State {
     window: u32,
     /// This instance's incarnation.
     pub incarnation: [u8; INCARNATION_LEN],
-    /// `keepalive_ms`: an open resume session that has sent nothing this
-    /// long sends an acknowledgement, and one that has heard nothing for
-    /// three of these is given up — a link that died without a close
-    /// (a cut that reset only one end, a black hole) ends its session and
-    /// the next one resumes, rather than holding the session for ever.
+    /// `keepalive_ms`: an open session that has sent nothing this long
+    /// sends a proof of life (an acknowledgement under `resume`, a `PING`
+    /// otherwise), and one that has heard nothing for three of these is
+    /// given up — a link that died without a close (a cut that reset only
+    /// one end, a black hole) ends its session, and the next one takes its
+    /// place (resuming, under `resume`), rather than holding it for ever.
     keepalive_ms: u32,
     /// Records refused as replays (a number the receiver already had).
     pub replays_refused: u32,
@@ -812,6 +855,18 @@ mod params_def {
         12, sessions, u8, 1 => |s, d, len| { s.n_peers = p_u8(d, len, 0, 1); };
         13, peer_tag, u8, 0 => |s, d, len| { s.peer_tag = p_u8(d, len, 0, 0); };
         14, retain_ms, u32, 0xFFFF_FFFF => |s, d, len| { s.retain_ms = p_u32(d, len, 0, RETAIN_DERIVED); };
+        15, peers, str, 0 => |s, d, len| {
+            if len > PEERS_TEXT_MAX {
+                s.peers_text_overflow = true;
+            } else {
+                s.peers_text_len = len as u16;
+                let mut i = 0;
+                while i < len {
+                    s.peers_text[i] = unsafe { *d.add(i) };
+                    i += 1;
+                }
+            }
+        };
     }
 }
 
@@ -833,6 +888,94 @@ unsafe fn log(s: &State, level: u8, m: &[u8]) {
 
 fn n_channels(s: &State) -> usize {
     s.table.channels as usize
+}
+
+/// Whether an identity naming `fp` and `principal` is one `peers` admits:
+/// every verified peer when the graph names none, else one whose
+/// fingerprint or principal is an entry, whole.
+fn listed(s: &State, fp: &[u8], principal: &[u8]) -> bool {
+    if s.n_allow == 0 {
+        return true;
+    }
+    let mut k = 0;
+    while k < s.n_allow as usize {
+        let a = &s.allow[k];
+        let named = match a.kind {
+            ALLOW_FP => fp,
+            _ => principal,
+        };
+        if !named.is_empty() && named == &a.bytes[..a.len as usize] {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_separator(c: u8) -> bool {
+    matches!(c, b',' | b';' | b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Parse `peers` into `allow`: entries separated by commas, semicolons or
+/// whitespace, each a key fingerprint (64 hex digits) or a principal — a
+/// URI (`scheme://…`) the transport verifies as the peer's. False for an
+/// entry that is neither, or more entries than `PEERS_MAX`.
+fn parse_peers(s: &mut State) -> bool {
+    let text = s.peers_text;
+    let text = &text[..s.peers_text_len as usize];
+    let mut at = 0;
+    let mut n = 0usize;
+    while at < text.len() {
+        while at < text.len() && is_separator(text[at]) {
+            at += 1;
+        }
+        if at == text.len() {
+            break;
+        }
+        let start = at;
+        while at < text.len() && !is_separator(text[at]) {
+            at += 1;
+        }
+        let entry = &text[start..at];
+        if n == PEERS_MAX {
+            return false;
+        }
+        let a = &mut s.allow[n];
+        if entry.len() == 2 * PEER_TAG_LEN && entry.iter().all(|&c| hex_nibble(c).is_some()) {
+            let mut i = 0;
+            while i < PEER_TAG_LEN {
+                let (Some(h), Some(l)) = (hex_nibble(entry[2 * i]), hex_nibble(entry[2 * i + 1]))
+                else {
+                    return false;
+                };
+                a.bytes[i] = h << 4 | l;
+                i += 1;
+            }
+            a.kind = ALLOW_FP;
+            a.len = PEER_TAG_LEN as u8;
+        } else if entry.len() <= peer_identity::MAX_PRINCIPAL
+            && entry[0].is_ascii_alphabetic()
+            && entry.windows(3).any(|w| w == b"://")
+        {
+            a.bytes[..entry.len()].copy_from_slice(entry);
+            a.kind = ALLOW_URI;
+            a.len = entry.len() as u8;
+        } else {
+            return false;
+        }
+        n += 1;
+    }
+    s.n_allow = n as u8;
+    true
 }
 
 /// The exchange endpoint's request channel.
@@ -1196,8 +1339,9 @@ fn link_of_conn(s: &State, conn: u16) -> Option<usize> {
 }
 
 /// Transport session `l` is up: set it attaching. Its peer is decided
-/// once its identity binds — at once without `require_peer`; on `mux`
-/// the one session serves the one peer slot from the start.
+/// once its identity binds — at once without `require_peer`, else when
+/// the transport's record for it arrives; until then it has no peer slot,
+/// and a frame on it is refused rather than read into any peer's state.
 unsafe fn start_attach(s: &mut State, l: usize) {
     let now = dev_millis(&*s.syscalls) as u32;
     let lk = &mut s.links[l];
@@ -1212,6 +1356,7 @@ unsafe fn start_attach(s: &mut State, l: usize) {
     lk.open_pending = false;
     lk.peer = NO_PEER;
     lk.fp_len = 0;
+    lk.listed = true;
     lk.early_len = 0;
     lk.parser.reset();
     if s.transport == TRANSPORT_MUX {
@@ -1222,8 +1367,8 @@ unsafe fn start_attach(s: &mut State, l: usize) {
             sl.channel = 0xFF;
             sl.parser.reset();
         }
-        attach_peer(s, l, 0);
-    } else if s.links[l].peer_bound {
+    }
+    if s.links[l].peer_bound {
         bind_link(s, l);
     }
 }
@@ -1231,8 +1376,8 @@ unsafe fn start_attach(s: &mut State, l: usize) {
 /// Transport session `l`'s peer is known (its fingerprint in `fp`, empty
 /// without `require_peer`): give it the peer slot that peer holds — ending
 /// that peer's older session — or a free one, or under `resume` the slot of
-/// the peer gone longest. A session with nowhere to go is closed. False
-/// when `l` was closed.
+/// the peer gone longest. A peer `peers` does not name, and a session with
+/// nowhere to go, is closed. False when `l` was closed.
 unsafe fn bind_link(s: &mut State, l: usize) -> bool {
     let fp_len = s.links[l].fp_len as usize;
     let mut fp = [0u8; PEER_TAG_LEN];
@@ -1241,6 +1386,16 @@ unsafe fn bind_link(s: &mut State, l: usize) -> bool {
         let e = &s.peers[p];
         e.used && fp_len > 0 && e.fp_len as usize == fp_len && e.fp[..fp_len] == fp[..fp_len]
     };
+    if s.n_allow > 0 && !s.links[l].listed {
+        s.peers_refused = s.peers_refused.wrapping_add(1);
+        end_link(
+            s,
+            l,
+            true,
+            b"[remote_channel] refused: the peer is not one `peers` names",
+        );
+        return false;
+    }
     if s.require_peer != 0 && fp_len == 0 && (s.n_peers > 1 || s.peer_tag != 0) {
         end_link(
             s,
@@ -1270,6 +1425,20 @@ unsafe fn bind_link(s: &mut State, l: usize) -> bool {
                 true,
                 b"[remote_channel] a newer session of the same peer replaces this one",
             );
+        } else if s.table.resume && s.peers[0].fp_len > 0 && !same(s, 0) {
+            // The one slot's last holder was another peer. What was
+            // retained for it was retained for its fingerprint and goes
+            // to no other: it is given up, counted lost, and the newcomer
+            // is served afresh — its own streams from 1, this side's from
+            // where it says it stands.
+            s.peers_evicted = s.peers_evicted.wrapping_add(1);
+            log(
+                s,
+                2,
+                b"[remote_channel] another peer takes the one session; nothing retained for the last crosses to it",
+            );
+            drop_retained(s, 0);
+            claim_peer(s, 0);
         }
         0
     } else if let Some(p) = (0..s.n_peers as usize).find(|&p| same(s, p)) {
@@ -1406,6 +1575,19 @@ unsafe fn expire_peers(s: &mut State, now: u32) {
 /// it, and one being taken for it, is lost to it and counted. Records of it
 /// still waiting for the local output keep its stamp (`Peer::rx_fp`).
 unsafe fn expire_peer(s: &mut State, p: usize) {
+    drop_retained(s, p);
+    s.peers[p].used = false;
+    s.peers_expired = s.peers_expired.wrapping_add(1);
+    log(
+        s,
+        2,
+        b"[remote_channel] a peer gone past retain_ms gives its slot and retained streams up",
+    );
+}
+
+/// Give up every record retained for peer slot `p` (no session holds it),
+/// and one being taken for it: lost to it and counted.
+fn drop_retained(s: &mut State, p: usize) {
     let bit = 1u8 << p;
     for i in 0..n_channels(s) {
         let pc = &mut s.peers[p].chans[i];
@@ -1430,13 +1612,6 @@ unsafe fn expire_peer(s: &mut State, p: usize) {
         c.tx_mask &= !bit;
         c.lost = c.lost.wrapping_add(lost);
     }
-    s.peers[p].used = false;
-    s.peers_expired = s.peers_expired.wrapping_add(1);
-    log(
-        s,
-        2,
-        b"[remote_channel] a peer gone past retain_ms gives its slot and retained streams up",
-    );
 }
 
 /// Transport session `l` serves peer slot `p` from now: fix what this
@@ -2032,6 +2207,19 @@ unsafe fn on_event(s: &mut State, l: usize, ev: Event<'_>, stream_channel: Optio
             s.peers[p].chans[c].tx_credit = next as u32;
             true
         }
+        Event::Ping => {
+            // Its arrival was the point: the carrier stamped the session.
+            if !open {
+                refuse(
+                    s,
+                    l,
+                    wire::refuse::PROTOCOL,
+                    b"[remote_channel] refused: a ping before the tables",
+                );
+                return false;
+            }
+            true
+        }
         Event::Ack(ch, seq) => {
             let Some(c) = channel_of(s, ch, stream_channel) else {
                 refuse(
@@ -2289,6 +2477,17 @@ unsafe fn feed(s: &mut State, l: usize, slot: Option<usize>, mut input: &[u8]) {
         let stream_channel = match slot {
             None => None,
             Some(i) => {
+                if s.links[l].peer == NO_PEER {
+                    // Nothing on a stream can be read into a peer's state
+                    // before the transport has said whose session it is.
+                    refuse(
+                        s,
+                        l,
+                        wire::refuse::PROTOCOL,
+                        b"[remote_channel] refused: a frame before the session's peer is known",
+                    );
+                    return;
+                }
                 if let Event::Hello(ch, _) = ev {
                     // A stream names its channel with its first table.
                     let c = ch as usize;
@@ -2491,11 +2690,15 @@ unsafe fn read_identity(s: &mut State) {
             continue;
         }
         let p = &buf[3..3 + n];
+        let fp = peer_identity::fingerprint(p).unwrap_or(&[]);
+        let principal = peer_identity::principal(p).unwrap_or(&[]);
+        let is_listed = listed(s, fp, principal);
         s.ids.put(
             peer_identity::conn_id(p),
             peer_identity::generation(p),
             peer_identity::binds_identity(p),
-            peer_identity::fingerprint(p).unwrap_or(&[]),
+            is_listed,
+            fp,
         );
     }
 }
@@ -2531,6 +2734,7 @@ unsafe fn check_net_identity(s: &mut State, l: usize) {
         lk.peer_bound = true;
         lk.fp = rec.fp;
         lk.fp_len = rec.fp_len;
+        lk.listed = rec.listed;
         bind_link(s, l);
     } else {
         end_link(
@@ -2738,22 +2942,15 @@ unsafe fn mux_input(s: &mut State) {
                 }
                 if peer_identity::binds_identity(p) {
                     let fp = peer_identity::fingerprint(p).unwrap_or(&[]);
+                    let principal = peer_identity::principal(p).unwrap_or(&[]);
                     let n = fp.len().min(PEER_TAG_LEN);
+                    let is_listed = listed(s, fp, principal);
                     let lk = &mut s.links[0];
                     lk.peer_bound = true;
                     lk.fp[..n].copy_from_slice(&fp[..n]);
                     lk.fp_len = n as u8;
-                    let e = &mut s.peers[0];
-                    e.fp[..n].copy_from_slice(&fp[..n]);
-                    e.fp_len = n as u8;
-                    if s.peer_tag != 0 && n == 0 {
-                        end_link(
-                            s,
-                            0,
-                            true,
-                            b"[remote_channel] refused: the peer's identity names no fingerprint to tell its session from another's",
-                        );
-                    }
+                    lk.listed = is_listed;
+                    bind_link(s, 0);
                 } else {
                     end_link(
                         s,
@@ -2776,11 +2973,15 @@ unsafe fn mux_input(s: &mut State) {
                     continue;
                 }
                 let k = s.links[0].opening as usize;
+                let pk = s.links[0].peer as usize;
+                if pk >= SESSIONS_MAX {
+                    continue;
+                }
                 s.slots[k].used = true;
                 s.slots[k].stream = stream;
                 s.slots[k].channel = k as u8;
-                s.peers[0].chans[k].stream = stream;
-                s.peers[0].chans[k].has_stream = true;
+                s.peers[pk].chans[k].stream = stream;
+                s.peers[pk].chans[k].has_stream = true;
                 s.links[0].opening += 1;
             }
             mux::MSG_MUX_STREAM_ACCEPTED if plen >= mux::STREAM_DATA_PREFIX => {
@@ -3777,6 +3978,21 @@ fn x_may_send(s: &State, i: usize) -> bool {
     s.table.side == wire::side::NEAR && i == x_req(s) && s.near_state == NS_FORWARD
 }
 
+/// Exchanges the far side holds open for peer slot `p`.
+fn open_of_peer(s: &State, p: usize) -> usize {
+    s.open[..s.n_open as usize]
+        .iter()
+        .filter(|o| o.peer as usize == p)
+        .count()
+}
+
+/// Exchanges one peer may hold open at once: its share of
+/// `OPEN_EXCHANGES_MAX` among the sessions served, so a peer that opens
+/// exchanges and never finishes them leaves the others theirs.
+fn open_per_peer(s: &State) -> usize {
+    (OPEN_EXCHANGES_MAX / (s.n_peers as usize).max(1)).max(1)
+}
+
 /// The open exchange peer `p`'s requester calls `theirs`.
 fn open_by_theirs(s: &State, p: usize, theirs: &xc::ExchangeId) -> Option<usize> {
     s.open[..s.n_open as usize]
@@ -3860,7 +4076,7 @@ unsafe fn x_inbound(s: &mut State, p: usize, stage: usize, len: usize) -> (u8, u
         s.x_discarded = s.x_discarded.wrapping_add(1);
         return (X_CONSUME, len);
     }
-    if s.n_open as usize == OPEN_EXCHANGES_MAX {
+    if s.n_open as usize == OPEN_EXCHANGES_MAX || open_of_peer(s, p) >= open_per_peer(s) {
         far_refuse(s, p, &id, xc::outcome::BUSY);
         return (X_CONSUME, len);
     }
@@ -4281,6 +4497,7 @@ pub unsafe extern "C" fn module_new(
     for lk in s.links.iter_mut() {
         lk.conn = NO_CONN;
         lk.peer = NO_PEER;
+        lk.listed = true;
         lk.parser = Parser::new();
     }
     for e in s.peers.iter_mut() {
@@ -4294,6 +4511,15 @@ pub unsafe extern "C" fn module_new(
     }
     if s.table_text_overflow {
         return refuse_construct(s, b"[remote_channel] refusing to construct: `channels` is longer than its parameter allows");
+    }
+    if s.peers_text_overflow {
+        return refuse_construct(s, b"[remote_channel] refusing to construct: `peers` is longer than PEERS_MAX entries allow");
+    }
+    if !parse_peers(s) {
+        return refuse_construct(s, b"[remote_channel] refusing to construct: a `peers` entry is neither a key fingerprint (64 hex digits) nor a URI principal, or there are more than PEERS_MAX");
+    }
+    if s.n_allow > 0 && s.require_peer == 0 {
+        return refuse_construct(s, b"[remote_channel] refusing to construct: `peers` names verified peers, so it needs `require_peer`");
     }
     let side = s.table.side;
     if side > wire::side::FAR {
@@ -4496,10 +4722,10 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     StepReturn::Continue
 }
 
-/// `resume`: keep an idle session's link proven, and give up on one that
-/// has gone silent.
+/// Keep an idle session's link proven, and give up on one that has gone
+/// silent.
 unsafe fn keepalive(s: &mut State, l: usize, now: u32) {
-    if !s.table.resume || s.keepalive_ms == 0 || s.links[l].phase != PH_OPEN {
+    if s.keepalive_ms == 0 || s.links[l].phase != PH_OPEN {
         return;
     }
     let k = s.keepalive_ms.min(i32::MAX as u32 / 4);
@@ -4514,11 +4740,15 @@ unsafe fn keepalive(s: &mut State, l: usize, now: u32) {
         return;
     }
     if now.wrapping_sub(lk.last_tx_ms) >= k && now.wrapping_sub(lk.last_tx_ms) < 0x8000_0000 {
-        // An acknowledgement of what has arrived — true whenever it is sent,
-        // so it is also the cheapest frame that proves the link.
-        let p = lk.peer as usize;
-        let through = s.peers[p].chans[0].rx_next - 1;
-        frame(s, l, Some(0), wire::KIND_ACK, 0, &through.to_le_bytes());
+        if resumes(s, 0) {
+            // An acknowledgement of what has arrived — true whenever it is
+            // sent, so it is also the cheapest frame that proves the link.
+            let p = lk.peer as usize;
+            let through = s.peers[p].chans[0].rx_next - 1;
+            frame(s, l, Some(0), wire::KIND_ACK, 0, &through.to_le_bytes());
+        } else {
+            frame(s, l, Some(0), wire::KIND_PING, 0, &[]);
+        }
     }
 }
 

@@ -44,8 +44,9 @@ required = true
 # read `ip`'s tables while it feeds `ip` its frames.
 gates_readiness = false
 # ETH rings are the per-tick burst budget for the IP pipeline. aarch64 uses
-# 32 KiB (~21 MSS); rp2350/wasm keep 4 KiB.
-buffer_size = { default = 4096, aarch64 = 32768 }
+# 256 KiB — the 64 KiB receive windows (`MAX_RCV_WND`) of four lanes
+# arriving in one burst; rp2350/wasm keep 4 KiB.
+buffer_size = { default = 4096, aarch64 = 262144 }
 
 [[ports]]
 name = "frames_tx"
@@ -56,24 +57,28 @@ required = true
 # serves no drain query leaves the fence at the ring hand-off.
 contract = "net_tx_drain"
 contract_optional = true
-buffer_size = { default = 4096, aarch64 = 32768 }
+buffer_size = { default = 4096, aarch64 = 262144 }
 
 [[ports]]
 name = "net_out"
 direction = "output"
 content_type = "NetProto"
-# net rings match http's per-call stage: 16 KiB on aarch64, 2 KiB else.
-buffer_size = { default = 2048, aarch64 = 16384 }
+# The consumer ring every connection on a lane delivers into, which
+# `update_rcv_wnd` shares between the lane's receivers: on aarch64 one full
+# receive window (`MAX_RCV_WND`, 64 KiB); 2 KiB else, http's per-call stage.
+buffer_size = { default = 2048, aarch64 = 65536 }
 # A datagram of one link MTU, `[ep_id][af][addr 4][port]` + 1472 B, the
 # longest record written here (`NET_OUT_MAX_RECORD`).
 max_record = 1483
-# What this port's connections send is kept here for every consumer that does
-# not keep it itself (`retains_send`) and may open a stream (not
-# `datagram_only`), in blocks of `tcp_send_buf` from a pool of
-# `tcp_send_pool` bytes. Either at 0 keeps nothing, and may be set only when
-# no consumer leaves retention here. The composer derives the pool from the
-# graph: 0 where no consumer leaves retention here and no workload lane
-# (`lanes`) is served, else the default pool's blocks of `tcp_send_buf`.
+# What this port's streams send is held here in blocks of `tcp_send_buf` from
+# a pool of `tcp_send_pool` bytes: for retransmission where the consumer keeps
+# no copy itself (`retains_send`), and behind a closed window for every
+# consumer that may open a stream (not `datagram_only`). Either at 0 holds
+# nothing, and may be set only when every consumer is `datagram_only`. The
+# composer derives the pool from the graph: 0 where no consumer opens a stream
+# and no workload lane (`lanes`) is served; one block where every stream
+# consumer retains and no lane is served; else the default pool's blocks of
+# `tcp_send_buf`.
 send_buffer_param = "tcp_send_buf"
 send_pool_param = "tcp_send_pool"
 send_pool_lanes_param = "lanes"
@@ -204,11 +209,14 @@ buffer_size = 1024
 # (`send_pool::POOL_DEFAULT`). The decision seam's holds (`packet_holds`) are
 # heap too, `HOLD_BYTES` each, declared only by a graph that turns the seam on.
 # Each lane (`lanes`, the node graph's and its workloads') is heap on an
-# MCU-class target, `LANE_HEAP_BYTES` each at the declared defaults.
-heap_per_param = { base = { default = 1976, aarch64 = 16777216 }, params = [
-    { tag = 34, default = { default = 2920, thumbv8m = 5840, aarch64 = 8388608 }, bytes_each = { default = 1, aarch64 = 0 } },
+# MCU-class target, `LANE_HEAP_BYTES` each at the declared defaults. Each
+# peer (`max_peers`) is an ARP entry (28 B) and its pending-request slot
+# (8 B); the base holds the segment's sixteen.
+heap_per_param = { base = { default = 2240, aarch64 = 16777216 }, params = [
+    { tag = 34, default = { default = 5840, aarch64 = 8388608 }, bytes_each = { default = 1, aarch64 = 0 } },
     { tag = 32, default = 0, bytes_each = { default = 1628, aarch64 = 0 } },
-    { tag = 12, default = { default = 0, aarch64 = 16 }, bytes_each = { default = 3548, aarch64 = 0 } },
+    { tag = 12, default = { default = 0, aarch64 = 16 }, bytes_each = { default = 1948, aarch64 = 0 } },
+    { tag = 14, default = 0, bytes_each = { default = 36, aarch64 = 0 } },
 ] }
 
 [observability]

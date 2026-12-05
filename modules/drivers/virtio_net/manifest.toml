@@ -9,7 +9,7 @@ name = "frames_tx"
 direction = "input"
 content_type = "EthernetFrame"
 # in[0]: frames from ip.
-buffer_size = 4096
+buffer_size = 262144
 
 [[ports]]
 name = "frames_rx"
@@ -17,7 +17,7 @@ direction = "output"
 content_type = "EthernetFrame"
 required = true
 # out[0]: frames to ip.
-buffer_size = 4096
+buffer_size = 262144
 # MAX_FRAME_SIZE — one ethernet frame per write.
 max_record = 1514
 

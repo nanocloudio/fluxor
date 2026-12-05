@@ -1,14 +1,19 @@
-//! The send buffers: one pool of equal blocks, each the bytes one
-//! connection has sent and the peer has not yet acknowledged.
+//! The send buffers: one pool of equal blocks, each one connection's send
+//! buffer — the bytes it has sent and the peer has not yet acknowledged,
+//! and behind them the bytes its consumer handed down that the window has
+//! not yet let out.
 //!
-//! A connection whose consumer keeps no copy of what it sends (one not
-//! granted `RETX`) takes a block when a burst starts and gives it back when
-//! the peer has acknowledged everything in it, so the pool is sized for the
-//! connections sending at once, not for the table. A block is
+//! A connection takes a block when a send cannot go whole — a closed or
+//! short window, a full link — or, for one whose consumer keeps no copy of
+//! what it sends (one not granted `RETX`), when a burst starts, and gives it
+//! back when everything in it is acknowledged and sent; so the pool is
+//! sized for the connections sending at once, not for the table. A block is
 //! `tcp_send_buf` bytes; what a connection keeps in flight is the least of
-//! its block, its congestion window and the peer's window. With no block to
-//! be had, a send waits in its lane's stash exactly as it waits for a closed
-//! window — the lane stops reading commands until a block frees.
+//! its block, its congestion window and the peer's window, and what it
+//! stages behind that is the rest of the block. A command the block cannot
+//! take stays unread on its lane's channel until it can — the only time a
+//! connection holds its lane — and a connection with no block to be had
+//! waits the same way.
 //!
 //! The pool is `tcp_send_pool` bytes, as many blocks as that holds. The
 //! composer derives it from the graph: none at all where no consumer of
@@ -31,13 +36,13 @@ pub const POOL_BLOCKS: usize = 128;
 #[cfg(not(target_arch = "aarch64"))]
 pub const POOL_BLOCKS: usize = 2;
 
-/// A block's bytes when the graph declares none (`tcp_send_buf`): one MSS
-/// on RP2040, two on RP2350, 64 KiB where the region is elastic.
+/// A block's bytes when the graph declares none (`tcp_send_buf`): two MSS
+/// on an MCU-class target — a block must take the largest command the
+/// lane's channel carries (`NET_IN_ACCEPTS_RECORD`) whole, or that command
+/// would never be read — and 64 KiB where the region is elastic.
 #[cfg(target_arch = "aarch64")]
 pub const BLOCK_DEFAULT: u32 = 64 * 1024;
-#[cfg(all(not(target_arch = "aarch64"), fluxor_abi = "thumbv6m"))]
-pub const BLOCK_DEFAULT: u32 = tcp::MSS as u32;
-#[cfg(all(not(target_arch = "aarch64"), not(fluxor_abi = "thumbv6m")))]
+#[cfg(not(target_arch = "aarch64"))]
 pub const BLOCK_DEFAULT: u32 = 2 * tcp::MSS as u32;
 
 /// The pool when the graph declares none (`tcp_send_pool`): every block

@@ -5,7 +5,7 @@ hardware_targets = ["bcm2712", "process"]
 timer_class = "agnostic"
 
 # The ingress cell's authenticated tunnel to a remote anchor, both ends
-# (`mod.rs`, `cores/rescue_tunnel.rs`). Ingress: a forward record a director
+# (`mod.rs`, `tunnel.rs`). Ingress: a forward record a director
 # disposed TUNNEL (`[anchor_id:u16][flow_epoch:u32]`) is sealed whole —
 # service, route generation, flow epoch, anchor and the ingress host under
 # the cell's key — and sent over `ip`'s datagram surface to UDP 4791 on the
@@ -19,8 +19,10 @@ timer_class = "agnostic"
 # datagram `ip` refuses is counted, `send_refused`).
 #
 # Wiring: `ip.packet_fwd -> fwd_in` (or a `fwd_split` output), `dg_out ->
-# ip.net_in`, `ip.net_out -> dg_in`, `frames_out -> ip.frames_rx` (merged
-# with the NIC's).
+# ip.net_in`, `ip.net_out -> dg_in`, `frames_out` to where the NIC's frames
+# enter (merged with them): `pkt_filter.frames_rx` / `conn_guard.frames_rx`
+# when the graph has a filter, else `ip.frames_rx` — a tunnel wired past a
+# filter is refused at compose.
 #
 # ─── Parameters (TLV) ──────────────────────────────────────────────────
 # | Tag | Name       | Type | Default | Description |

@@ -15,8 +15,10 @@
 // correct for every input pair including identity and low-order points,
 // with no identity short-circuit branches at all.
 //
-// Scalar multiplication is fixed-window w=4 with a constant-time
-// 16-entry table lookup — the same shape as `scalar_mul_ct` in p256.rs.
+// Scalar multiplication of an arbitrary point is fixed-window w=4 with
+// a constant-time 16-entry table lookup — the same shape as
+// `scalar_mul_ct` in p256.rs; of the base point it is the four-tooth comb
+// `X25519_COMB`, one doubling and one mixed addition per column.
 // The underlying point formulas here have NO data-dependent branches at
 // all (completeness, above), where p256 reaches the same property by
 // computing every exceptional case and selecting under a mask. The field
@@ -26,7 +28,8 @@
 // branch. Residual non-constant-time surface:
 //
 //   - `ed25519_verify` is VARIABLE-TIME by design: it handles only
-//     public inputs (public key, message, signature).
+//     public inputs (public key, message, signature), and
+//     `ge_scalar_mul_vartime` indexes its table directly for them.
 //
 // Signing is deterministic per RFC 8032 §5.1.6: nonce
 // r = SHA-512(prefix ‖ msg) mod L — no runtime randomness. Verification
@@ -367,6 +370,27 @@ pub fn fe_invert(a: &Fe) -> Fe {
     fe_mul(&fe_sq_n(&z_250_0, 5), &z11)
 }
 
+/// `a^((p-5)/8) = a^(2^252 - 3)`, the exponent of the square root in point
+/// decompression (p ≡ 5 mod 8), by the same chain as `fe_invert` up to
+/// `a^(2^250 - 1)`: 252 squarings and 11 multiplies. The exponent is
+/// public.
+pub fn fe_pow_p58(a: &Fe) -> Fe {
+    let z2 = fe_sq(a);
+    let z8 = fe_sq_n(&z2, 2);
+    let z9 = fe_mul(&z8, a);
+    let z11 = fe_mul(&z9, &z2);
+    let z22 = fe_sq(&z11);
+    let z_5_0 = fe_mul(&z22, &z9);
+    let z_10_0 = fe_mul(&fe_sq_n(&z_5_0, 5), &z_5_0);
+    let z_20_0 = fe_mul(&fe_sq_n(&z_10_0, 10), &z_10_0);
+    let z_40_0 = fe_mul(&fe_sq_n(&z_20_0, 20), &z_20_0);
+    let z_50_0 = fe_mul(&fe_sq_n(&z_40_0, 10), &z_10_0);
+    let z_100_0 = fe_mul(&fe_sq_n(&z_50_0, 50), &z_50_0);
+    let z_200_0 = fe_mul(&fe_sq_n(&z_100_0, 100), &z_100_0);
+    let z_250_0 = fe_mul(&fe_sq_n(&z_200_0, 50), &z_50_0);
+    fe_mul(&fe_sq_n(&z_250_0, 2), a)
+}
+
 /// `a^(2^n)`.
 pub fn fe_sq_n(a: &Fe, n: u32) -> Fe {
     let mut r = *a;
@@ -630,17 +654,72 @@ pub fn ge_scalar_mul_ct(k: &[u8; 32], p: &GeP3) -> GeP3 {
     acc
 }
 
-/// Scalar multiplication of the base point B (By = 4/5, even Bx).
+/// Scalar multiplication of the base point B (By = 4/5, even Bx) by the
+/// four-tooth comb `X25519_COMB`: one doubling and one mixed addition per
+/// column, 64 columns, the lookup scanning every entry. Constant-time in
+/// `k` (a 256-bit little-endian scalar) on the same terms as
+/// `ge_scalar_mul_ct`.
 pub fn ge_scalar_mul_base(k: &[u8; 32]) -> GeP3 {
-    let bx = ed_load_bx();
-    let by = ed_load_by();
-    let b = GeP3 {
-        x: bx,
-        y: by,
-        z: FE_ONE,
-        t: fe_mul(&bx, &by),
-    };
-    ge_scalar_mul_ct(k, &b)
+    let mut acc = GeP3::identity();
+    let mut i: i32 = 63;
+    while i >= 0 {
+        let (ypx, ymx, xy2d) = x25519_comb_lookup(x25519_comb_index(k, i as usize));
+        acc = ge_madd(&ge_double(&acc), &ypx, &ymx, &xy2d);
+        i -= 1;
+    }
+    acc
+}
+
+/// `k · P` for PUBLIC `k` and `P`: the fixed window of `ge_scalar_mul_ct`
+/// with the table indexed directly and no addition for a zero nibble.
+/// VARIABLE-TIME; for verification only.
+pub fn ge_scalar_mul_vartime(k: &[u8; 32], p: &GeP3) -> GeP3 {
+    let mut table: [GeP3; 16] = [
+        GeP3::identity(),
+        p.copy(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+        GeP3::identity(),
+    ];
+    let mut i = 2;
+    while i < 16 {
+        table[i] = if i & 1 == 0 {
+            ge_double(&table[i / 2])
+        } else {
+            ge_add(&table[i - 1], p)
+        };
+        i += 1;
+    }
+    let mut acc = GeP3::identity();
+    let mut w: i32 = 63;
+    while w >= 0 {
+        acc = ge_double(&ge_double(&ge_double(&ge_double(&acc))));
+        let byte = k[(w as usize) / 2];
+        let nibble = ((byte >> ((w as u32 & 1) * 4)) & 0xF) as usize;
+        if nibble != 0 {
+            acc = ge_add(&acc, &table[nibble]);
+        }
+        w -= 1;
+    }
+    acc
+}
+
+/// Whether two projective points are equal: `X1·Z2 = X2·Z1` and
+/// `Y1·Z2 = Y2·Z1`, every `Z` nonzero under the complete addition law.
+pub fn ge_eq_projective(p: &GeP3, q: &GeP3) -> bool {
+    fe_eq(&fe_mul(&p.x, &q.z), &fe_mul(&q.x, &p.z))
+        && fe_eq(&fe_mul(&p.y, &q.z), &fe_mul(&q.y, &p.z))
 }
 
 /// Compress to the RFC 8032 wire form: 255-bit little-endian y with the
@@ -692,8 +771,7 @@ pub fn ge_frombytes_vartime(s: &[u8; 32]) -> Option<GeP3> {
     // Candidate root x = u·v³·(u·v⁷)^((p-5)/8)  (p ≡ 5 mod 8).
     let v3 = fe_mul(&fe_sq(&v), &v);
     let v7 = fe_mul(&fe_sq(&v3), &v);
-    let p58 = ed_load_p58();
-    let pow = fe_pow(&fe_mul(&u, &v7), &p58);
+    let pow = fe_pow_p58(&fe_mul(&u, &v7));
     let mut x = fe_mul(&fe_mul(&u, &v3), &pow);
 
     let vxx = fe_mul(&v, &fe_sq(&x));
@@ -873,11 +951,22 @@ pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
 /// randomness. Returns the 64-byte signature `R ‖ S` (S little-endian,
 /// reduced mod L). Secret intermediates are zeroised before returning.
 pub fn ed25519_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let (mut a, mut prefix) = ed_expand_seed(seed);
+    let a_enc = ed25519_public_key(seed);
+    ed25519_sign_with_public_key(seed, &a_enc, message)
+}
 
-    // Public key A = [a]B (needed inside the challenge hash).
-    let a_point = ge_scalar_mul_base(&a);
-    let a_enc = ge_tobytes(&a_point);
+/// `ed25519_sign` for a caller that already holds the seed's public key
+/// (RFC 8032 §5.1.5), which the challenge hash needs: the derivation
+/// `[a]B` is skipped, so a signature costs one base-point multiplication.
+/// A `public_key` that is not the seed's yields a signature that does not
+/// verify under either.
+pub fn ed25519_sign_with_public_key(
+    seed: &[u8; 32],
+    public_key: &[u8; 32],
+    message: &[u8],
+) -> [u8; 64] {
+    let (mut a, mut prefix) = ed_expand_seed(seed);
+    let a_enc = *public_key;
 
     // r = SHA-512(prefix ‖ M) mod L; R = [r]B.
     let mut hr = Sha512::new();
@@ -951,11 +1040,11 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
     let k = sc_from_hash(&hk.finalize());
     let k_bytes = sc_to_bytes_le(&k);
 
-    // [S]B == R + [k]A (compare compressed encodings — projective-safe).
+    // [S]B == R + [k]A, compared as projective points: no inversion.
     let lhs = ge_scalar_mul_base(&s_bytes);
-    let ka = ge_scalar_mul_ct(&k_bytes, &a_point);
+    let ka = ge_scalar_mul_vartime(&k_bytes, &a_point);
     let rhs = ge_add(&r_point, &ka);
-    ge_tobytes(&lhs) == ge_tobytes(&rhs)
+    ge_eq_projective(&lhs, &rhs)
 }
 
 // ============================================================================

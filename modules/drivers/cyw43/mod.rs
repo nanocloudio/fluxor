@@ -35,7 +35,7 @@
 //! | 4   | cs_pin  | u8   | 25      | Chip select pin       |
 //! | 5   | pwr_pin | u8   | 23      | Power control pin     |
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
@@ -57,6 +57,25 @@ use abi::platform::rp::pio as dev_pio;
 /// The control-request status recorded when the firmware flags an error but carries
 /// no code (a firmware status, not an answer).
 const IOCTL_FAILED_NO_CODE: i16 = -2;
+/// The control-request status while the answer to the CDC command in
+/// `pending_cmd_id` has not arrived.
+const IOCTL_UNANSWERED: i16 = -1;
+/// F2/F3 reads started between two frames sent: the share the receive path
+/// takes of the bus while a frame waits to go. Once this many reads have
+/// gone since the last send, the next turn is the frame's although the
+/// status still shows a packet pending, so a flood of received packets
+/// cannot hold every acknowledgement, ARP reply and lease renewal in the
+/// channel. Two, because a TCP receiver acknowledges every other segment.
+pub const TX_TURN_AFTER_RX: u8 = 2;
+
+/// The pure parts of the driver's decisions, exported under `host-test`.
+#[cfg(feature = "host-test")]
+pub use gspi::status_word_at;
+#[cfg(feature = "host-test")]
+pub use wifi_ops::{
+    comeback_wait_ms, ASSOC_RETRY_MAX, COMEBACK_MARGIN_MS, COMEBACK_MAX_MS, IOCTL_BARRIER_MS,
+    SCAN_COLLECT_MS,
+};
 const HAL_GPIO_CONTRACT: u32 = abi::registry::gpio::ID as u32;
 const HAL_PIO_CONTRACT: u32 = abi::registry::pio::ID as u32;
 
@@ -146,9 +165,13 @@ pub struct Cyw43State {
     pub mac_addr: [u8; 6],
     pub delay_start: u64,
 
-    // Ioctl synchronization: count sent vs firmware-acknowledged
-    pub ioctl_send_count: u8,
-    pub ioctl_recv_count: u8,
+    /// F2/F3 reads started since the last frame sent (`TX_TURN_AFTER_RX`).
+    pub rx_since_tx: u8,
+    /// The firmware reports the link up (`WLC_E_LINK`, link flag set).
+    pub link_up: bool,
+    /// The firmware's supplicant reports the keys installed
+    /// (`WLC_E_PSK_SUP`, `WLC_SUP_KEYED`). Connected is both.
+    pub keyed: bool,
     pub ioctl_error_seen: bool, // CDC error flag seen during connect
 
     // Association Comeback: AP sent Timeout Interval IE (0x38 type 3)
@@ -167,6 +190,9 @@ pub struct Cyw43State {
     pub status_start_rc: i32,
     /// F2 packets announced with a length this driver cannot read.
     pub rx_len_bad: u32,
+    /// F2 packets discarded on the chip (`FRAME_CONTROL_RF_TERM`) because
+    /// their read could not be started.
+    pub rx_aborted: u32,
     /// Consecutive `Burst` returns without a transaction completing.
     pub burst_idle: u32,
     /// When the burst-without-progress state was last reported.
@@ -272,7 +298,11 @@ pub struct Cyw43State {
     _pad8: [u8; 2],
 
     // Ioctl response tracking
-    pub pending_cmd_id: u16,       // CDC id of the last CDC command sent
+    pub pending_cmd_id: u16, // CDC id of the last CDC command sent
+    /// CDC id of the first command of the sequence under way: an errored
+    /// answer counts against the sequence only when its id lies between
+    /// this and `pending_cmd_id` (`cdc_id_in_sequence`).
+    pub sequence_first_id: u16,
     pub pending_ioctl_status: i16, // CDC status from response (-1 = no response yet)
 }
 
@@ -331,6 +361,127 @@ unsafe fn log_info(s: &Cyw43State, msg: &[u8]) {
     dev_log(sys, 3, msg.as_ptr(), msg.len());
 }
 
+// ============================================================================
+// Decisions on bytes and status words, with no state behind them
+// ============================================================================
+
+/// A firmware event message: the fields of the `EVT_MSG_MIN_LEN`-byte
+/// message that follows the `EVT_MSG_PREAMBLE`, big-endian on the wire.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EventMsg {
+    pub event_type: u32,
+    pub flags: u16,
+    pub status: u32,
+    pub reason: u32,
+    /// Bytes of event data after the message.
+    pub datalen: u32,
+}
+
+fn be_u32(b: &[u8], at: usize) -> u32 {
+    ((b[at] as u32) << 24)
+        | ((b[at + 1] as u32) << 16)
+        | ((b[at + 2] as u32) << 8)
+        | (b[at + 3] as u32)
+}
+
+/// Parse the event message in `msg`, the bytes from the preamble on.
+/// `None` when they do not hold a whole message.
+pub fn parse_event_msg(msg: &[u8]) -> Option<EventMsg> {
+    if msg.len() < EVT_MSG_PREAMBLE + EVT_MSG_MIN_LEN {
+        return None;
+    }
+    let m = &msg[EVT_MSG_PREAMBLE..];
+    Some(EventMsg {
+        event_type: be_u32(m, EVT_TYPE_OFF),
+        flags: ((m[EVT_FLAGS_OFF] as u16) << 8) | (m[EVT_FLAGS_OFF + 1] as u16),
+        status: be_u32(m, EVT_STATUS_OFF),
+        reason: be_u32(m, EVT_REASON_OFF),
+        datalen: be_u32(m, EVT_DATALEN_OFF),
+    })
+}
+
+/// Whether a `WLC_E_LINK` event reports the link up. The same event with
+/// the flag clear reports it lost; its status is 0 either way.
+pub fn link_event_up(flags: u16) -> bool {
+    flags & WLC_EVENT_MSG_LINK != 0
+}
+
+/// Whether a `WLC_E_PSK_SUP` event reports the handshake failed: a key
+/// exchange state ended by the supplicant's timeout.
+pub fn sup_event_failed(status: u32, reason: u32) -> bool {
+    (status == WLC_SUP_KEYXCHANGE
+        || status == WLC_SUP_KEYXCHANGE_WAIT_M1
+        || status == WLC_SUP_KEYXCHANGE_PREP_M4)
+        && reason == WLC_E_SUP_WPA_PSK_TMO
+}
+
+/// Connected is the link up and the keys installed: a link without keys
+/// passes no frame, and declaring it would start `ip`'s lease on a link
+/// the handshake may still fail.
+pub fn join_complete(link_up: bool, keyed: bool) -> bool {
+    link_up && keyed
+}
+
+/// The Association Comeback time, in TUs, an association response's
+/// information elements ask for, if they do: the first Timeout Interval
+/// element of the comeback type. The TLV walk stops at the first element
+/// that overruns `ies`.
+pub fn comeback_from_ies(ies: &[u8]) -> Option<u32> {
+    let mut off = 0usize;
+    while off + 2 <= ies.len() {
+        let tag = ies[off];
+        let tlen = ies[off + 1] as usize;
+        if off + 2 + tlen > ies.len() {
+            return None;
+        }
+        if tag == IE_TIMEOUT_INTERVAL && tlen == 5 && ies[off + 2] == TIE_ASSOC_COMEBACK {
+            let v = &ies[off + 3..off + 7];
+            return Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+        }
+        off += 2 + tlen;
+    }
+    None
+}
+
+/// The F2 packet length a status word advertises (0 with none pending).
+pub fn f2_pkt_len(status: u32) -> usize {
+    if status & STATUS_F2_PKT_AVAILABLE == 0 {
+        return 0;
+    }
+    ((status >> STATUS_F2_PKT_LEN_SHIFT) & STATUS_F2_PKT_LEN_MASK) as usize
+}
+
+/// The F3 packet length a status word advertises (0 with none pending).
+pub fn f3_pkt_len(status: u32) -> usize {
+    if status & STATUS_F3_PKT_AVAILABLE == 0 {
+        return 0;
+    }
+    ((status >> STATUS_F3_PKT_LEN_SHIFT) & STATUS_F3_PKT_LEN_MASK) as usize
+}
+
+/// Whether a status word shows a packet pending on F2 or F3.
+pub fn rx_pending(status: u32) -> bool {
+    status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE) != 0
+}
+
+/// Whether the bus turn goes to a waiting frame although `status` shows a
+/// packet pending: the chip takes an F2 write, and `rx_since_tx` reads have
+/// gone since the last frame sent (`TX_TURN_AFTER_RX`). With nothing
+/// pending the frame needs no turn; the gate is open to it.
+pub fn tx_turn(status: u32, rx_since_tx: u8) -> bool {
+    rx_pending(status) && status & STATUS_F2_RX_READY != 0 && rx_since_tx >= TX_TURN_AFTER_RX
+}
+
+/// Whether a CDC answer's `id` belongs to the command sequence whose first
+/// command took `first` and whose latest took `last`. Ids are the SDPCM
+/// sequence byte, so the window is compared in that byte's arithmetic and
+/// survives its wrap.
+pub fn cdc_id_in_sequence(first: u16, last: u16, id: u16) -> bool {
+    let span = (last as u8).wrapping_sub(first as u8);
+    let at = (id as u8).wrapping_sub(first as u8);
+    at <= span
+}
+
 // LED state machine steps — direct backplane GPIO register access.
 // Uses CHIPCOMMON_GPIO_* registers (0x18000064/68/6C) via gSPI backplane
 // function, bypassing firmware CDC commands entirely. No WLC_UP, no SDPCM, no
@@ -368,7 +519,7 @@ fluxor_rt::module_facts! { state: Cyw43State }
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
@@ -425,7 +576,7 @@ pub unsafe extern "C" fn module_new(
             s.cs_pin = 25;
             s.pwr_pin = 23;
         }
-        s.pending_ioctl_status = -1;
+        s.pending_ioctl_status = IOCTL_UNANSWERED;
         s.phase = Cyw43Phase::Init;
         s.substep = 0;
 
@@ -433,7 +584,7 @@ pub unsafe extern "C" fn module_new(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
@@ -2691,16 +2842,40 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
                 }
                 return StepReturn::Continue;
             }
-            let pkt_len = ((status >> STATUS_F2_PKT_LEN_SHIFT) & STATUS_F2_PKT_LEN_MASK) as usize;
-            if pkt_len == 0 || pkt_len > MAX_FRAME_SIZE {
-                return StepReturn::Continue;
-            }
-            let r = gspi::wlan_read_start(s, pkt_len);
+            let pkt_len = f2_pkt_len(status);
+            let r = if pkt_len > 0 && pkt_len <= MAX_FRAME_SIZE {
+                gspi::wlan_read_start(s, pkt_len)
+            } else {
+                abi::answer::NOT_FOUND
+            };
             if r < 0 {
+                // A packet that cannot be read is discarded on the chip
+                // (substep 32), as `try_start_f2_read` does once running,
+                // and counts against the same bound as a wrong answer: the
+                // same packet would otherwise be advertised on every read.
+                s.rx_len_bad = s.rx_len_bad.wrapping_add(1);
+                s.mac_retries += 1;
+                if s.mac_retries > 30 {
+                    s.phase = Cyw43Phase::RegisterNetif;
+                    s.substep = 0;
+                    s.wifi_state = Cyw43WifiState::Ready;
+                    return StepReturn::Continue;
+                }
+                if gspi::wrapper_write8_start(s, REG_BP_FRAME_CONTROL, FRAME_CONTROL_RF_TERM) >= 0 {
+                    s.rx_aborted = s.rx_aborted.wrapping_add(1);
+                    s.substep = 32;
+                }
                 return StepReturn::Continue;
             }
             s.frame_len = pkt_len as u16;
             s.substep = 31;
+            StepReturn::Continue
+        }
+        // The discard of an unreadable packet: back to the status read.
+        32 => {
+            if gspi::txn_poll(s) != 0 {
+                s.substep = 30;
+            }
             StepReturn::Continue
         }
         31 => {
@@ -2772,7 +2947,6 @@ unsafe fn step_init_wifi(s: &mut Cyw43State) -> StepReturn {
                 }
                 dev_log(sys, 1, buf.as_ptr(), p);
             }
-            s.ioctl_recv_count = s.ioctl_recv_count.wrapping_add(1);
             s.phase = Cyw43Phase::RegisterNetif;
             s.substep = 0;
             s.wifi_state = Cyw43WifiState::Ready;
@@ -2830,15 +3004,14 @@ unsafe fn step_register_netif(s: &mut Cyw43State) -> StepReturn {
 /// call. F2 polling runs unconditionally (needed for CDC command responses even in
 /// LED-only mode). LED operations are a state machine interleaved with WiFi I/O.
 ///
-/// `frame_buf` is a staging buffer for building SDPCM frames. `txn_write()`
-/// copies data into `txn_buf` before the synchronous PIO DMA transfer, so
-/// `frame_buf` is free again the moment the call returns: TX frames and CDC command
-/// commands never contend for it.
+/// `frame_buf` stages CDC commands; `txn_write()` copies one into `txn_buf`
+/// when it starts, so `frame_buf` is free again the moment the call returns.
+/// A frame to send is built in `txn_buf` itself (`step_tx`), behind its
+/// headers, on a bus the gate has found idle.
 ///
-/// Ioctl responses are counted via `ioctl_recv_count` in `process_rx_frame`.
-/// Only one CDC command is ever in flight (the `txn_step == Idle` gate enforces it),
-/// so matching responses to requests by sequential count is sufficient;
-/// matching on the CDC id field is what concurrent CDC commands would require.
+/// A CDC command's answer is matched on its CDC id (`pending_cmd_id`) in
+/// `process_rx_frame`, which sets `pending_ioctl_status`.
+///
 /// Poll chip status, start F2/F3 reads, handle read completions.
 unsafe fn step_rx(s: &mut Cyw43State) {
     // ── Collect: the receive path's transaction in flight ──
@@ -2854,19 +3027,34 @@ unsafe fn step_rx(s: &mut Cyw43State) {
             } else if r < 0 {
                 s.frame_pending_rx = false;
             }
-        } else if s.substep == 10 {
-            // An F2 (WiFi) frame read.
+        } else if s.substep == 10 || s.substep == 11 {
+            // An F2 (WiFi) or F3 (BT, a stub: discarded) frame read. The
+            // status word the chip appends to the response is the status
+            // register as of the end of the read, so the next packet, if
+            // one waits, is known and read without a status transaction
+            // between the two.
+            let f2 = s.substep == 10;
             let r = gspi::txn_poll(s);
             if r > 0 {
                 s.substep = 0;
-                process_rx_frame(s);
+                s.last_status = gspi::rxn_status(s);
+                s.status_fresh = true;
+                s.rx_read_due = true;
+                if f2 {
+                    process_rx_frame(s);
+                }
             } else if r < 0 {
                 s.substep = 0;
             }
-        } else if s.substep == 11 {
-            // An F3 (BT) frame read: stub, discarded.
+        } else if s.substep == 12 {
+            // The frame-terminate write (`try_start_f2_read`): the packet
+            // the chip advertised is discarded, and the status that named
+            // it no longer holds.
             if gspi::txn_poll(s) != 0 {
                 s.substep = 0;
+                s.last_status &= !(STATUS_F2_PKT_AVAILABLE
+                    | (STATUS_F2_PKT_LEN_MASK << STATUS_F2_PKT_LEN_SHIFT));
+                s.status_fresh = false;
             }
         } else if !(s.frame_pending_tx || s.op_txn || s.led_txn) {
             // A transaction nobody is waiting for would otherwise hold the
@@ -2884,43 +3072,48 @@ unsafe fn step_rx(s: &mut Cyw43State) {
     if s.txn_step != gspi::TxnStep::Idle || s.bus_used || s.frame_pending_rx || s.substep != 0 {
         return;
     }
+    // A frame waiting to go takes the bus this step (`step_tx`) when the
+    // status shows no packet pending, or when the receive path has had its
+    // share of reads since the last frame sent (`tx_turn`).
+    let tx_wants_bus = s.wifi_active && s.tx_waiting && !s.frame_pending_tx;
     if s.rx_read_due {
         // The status just read announced a frame: read it.
         s.rx_read_due = false;
         let status = s.last_status;
         let f2_avail = status & STATUS_F2_PKT_AVAILABLE != 0;
         let f3_avail = status & STATUS_F3_PKT_AVAILABLE != 0;
-        // Round-robin: even turns → F2 first, odd → F3 first
-        let try_f2_first = s.poll_turn & 1 == 0;
-        let mut started = false;
-        if try_f2_first {
-            if f2_avail {
-                started = try_start_f2_read(s, status);
+        if !(tx_wants_bus && tx_turn(status, s.rx_since_tx)) {
+            // Round-robin: even turns → F2 first, odd → F3 first
+            let try_f2_first = s.poll_turn & 1 == 0;
+            let mut started = false;
+            if try_f2_first {
+                if f2_avail {
+                    started = try_start_f2_read(s, status);
+                }
+                if f3_avail && !started {
+                    started = try_start_f3_read(s, status);
+                }
+            } else {
+                if f3_avail {
+                    started = try_start_f3_read(s, status);
+                }
+                if f2_avail && !started {
+                    started = try_start_f2_read(s, status);
+                }
             }
-            if f3_avail && !started {
-                started = try_start_f3_read(s, status);
+            if started {
+                s.poll_turn = s.poll_turn.wrapping_add(1);
+                s.rx_since_tx = s.rx_since_tx.saturating_add(1);
+                return;
             }
-        } else {
-            if f3_avail {
-                started = try_start_f3_read(s, status);
-            }
-            if f2_avail && !started {
-                started = try_start_f2_read(s, status);
-            }
-        }
-        if started {
-            s.poll_turn = s.poll_turn.wrapping_add(1);
-            return;
         }
     }
     // A frame waiting to go, on a fresh status that takes it: the bus is
     // the TX path's this step (`step_tx`).
-    let tx_ready = s.wifi_active
-        && s.tx_waiting
+    let tx_ready = tx_wants_bus
         && s.status_fresh
-        && !s.frame_pending_tx
         && s.last_status & STATUS_F2_RX_READY != 0
-        && s.last_status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE) == 0;
+        && (!rx_pending(s.last_status) || tx_turn(s.last_status, s.rx_since_tx));
     if tx_ready {
         return;
     }
@@ -2957,9 +3150,15 @@ unsafe fn step_rx(s: &mut Cyw43State) {
 unsafe fn step_wifi_ops(s: &mut Cyw43State) {
     let sys = &*s.syscalls;
 
-    // Check for pending WiFi operations from ctrl channel
+    // Check for pending WiFi operations from ctrl channel. An op that only
+    // waits (a comeback window) has nothing on the bus and holds no
+    // transaction, so a new command pre-empts it rather than queueing
+    // behind a wait the air chose the length of; `process_wifi_command`
+    // replaces it.
+    let op_waiting = s.pending_wifi_op == wifi_ops::WifiOp::Connect
+        && s.wifi_substep == wifi_ops::ConnectStep::WaitComeback as u8;
     if s.ctrl_chan >= 0
-        && s.pending_wifi_op == wifi_ops::WifiOp::None
+        && (s.pending_wifi_op == wifi_ops::WifiOp::None || op_waiting)
         && s.txn_step == gspi::TxnStep::Idle
     {
         let poll = (sys.channel_poll)(s.ctrl_chan, POLL_IN);
@@ -3064,17 +3263,22 @@ unsafe fn step_tx(s: &mut Cyw43State) {
     // behind a gate that is shut.
     let waiting = s.tx_waiting;
 
-    // TX fairness: defer TX when F2/F3 RX packets are pending.
+    // TX shares the bus with RX: the gate is shut while packets are pending
+    // on F2/F3, until the receive path has had `TX_TURN_AFTER_RX` reads
+    // since the last frame sent (`tx_turn`); then one frame goes.
     let gate_open = s.txn_step == gspi::TxnStep::Idle
         && !s.bus_used
         && s.status_fresh
         && !s.frame_pending_tx
         && s.substep == 0
-        && (s.last_status & (STATUS_F2_PKT_AVAILABLE | STATUS_F3_PKT_AVAILABLE)) == 0;
+        && (!rx_pending(s.last_status) || tx_turn(s.last_status, s.rx_since_tx));
 
     if waiting && !gate_open {
         s.tx_gate_blocked = s.tx_gate_blocked.wrapping_add(1);
     } else if waiting {
+        // The turn is taken whether or not a frame goes: a record the
+        // channel cannot yield whole must not hold the receive path.
+        s.rx_since_tx = 0;
         if (s.last_status & STATUS_F2_RX_READY) == 0 {
             // A frame is waiting but the chip is not ready to take an F2
             // write. Leave it in the channel for the next step: writing now
@@ -3093,6 +3297,12 @@ unsafe fn step_tx(s: &mut Cyw43State) {
             // read is one frame out of step. A length this buffer cannot
             // hold, or a body shorter than its prefix promised, is therefore
             // counted and dropped rather than partially consumed.
+            //
+            // The frame is read straight into the bus transaction buffer,
+            // behind the room its SDPCM and BDC headers take, and the
+            // headers are built in front of it: one copy from the channel,
+            // then the DMA. The buffer is free because the gate above
+            // requires an idle bus.
             let hdr_len = SDPCM_HEADER_LEN + BDC_HEADER_LEN;
             let mut fhdr = [0u8; 2];
             let hn = (sys.channel_read)(s.in_chan, fhdr.as_mut_ptr(), 2);
@@ -3102,8 +3312,9 @@ unsafe fn step_tx(s: &mut Cyw43State) {
                 0
             };
             let readable = want > 0 && want <= MAX_FRAME_SIZE - hdr_len;
+            let frame = gspi::txn_data_ptr_mut(s);
             let r = if readable {
-                (sys.channel_read)(s.in_chan, s.frame_buf.as_mut_ptr(), want)
+                (sys.channel_read)(s.in_chan, frame.add(hdr_len), want)
             } else {
                 0
             };
@@ -3116,16 +3327,10 @@ unsafe fn step_tx(s: &mut Cyw43State) {
             } else if r > 0 {
                 s.tx_frames_read = s.tx_frames_read.wrapping_add(1);
                 let eth_len = r as usize;
-                let fb = s.frame_buf.as_mut_ptr();
-                let mut i = eth_len;
-                while i > 0 {
-                    i -= 1;
-                    *fb.add(hdr_len + i) = *fb.add(i);
-                }
-                gspi::build_data_header(&mut s.frame_buf, s.sdpcm_seq, eth_len);
+                gspi::build_data_header(frame, s.sdpcm_seq, eth_len);
                 s.sdpcm_seq = s.sdpcm_seq.wrapping_add(1);
                 let total = hdr_len + eth_len;
-                let r = gspi::wlan_write_start(s, s.frame_buf.as_ptr(), total);
+                let r = gspi::txn_write_prepared(s, FUNC_WLAN, 0, total);
                 if r >= 0 {
                     s.frame_pending_tx = true;
                     s.status_fresh = false;
@@ -3429,9 +3634,18 @@ unsafe fn step_running(s: &mut Cyw43State) -> StepReturn {
 // F2/F3 Read Helpers
 // ============================================================================
 
-/// Try to start an F2 (WiFi) frame read. Returns true if read was started.
+/// Try to start an F2 (WiFi) frame read, or failing that the discard of
+/// the packet on the chip. Returns true if a transaction was started.
+///
+/// The transaction buffers take every length the status word can name
+/// (`RXN_BUF_LEN`), so a read is refused only for a packet of no length or
+/// a bus that will not start it. A packet left unread stays at the head of
+/// the chip's queue, advertised on every status word and holding every
+/// later packet and every frame to send behind it; it is terminated
+/// instead (`FRAME_CONTROL_RF_TERM`), collected at substep 12, and
+/// counted.
 unsafe fn try_start_f2_read(s: &mut Cyw43State, status: u32) -> bool {
-    let pkt_len = ((status >> STATUS_F2_PKT_LEN_SHIFT) & STATUS_F2_PKT_LEN_MASK) as usize;
+    let pkt_len = f2_pkt_len(status);
     if pkt_len > 0 && pkt_len <= MAX_FRAME_SIZE {
         let r = gspi::wlan_read_start(s, pkt_len);
         if r >= 0 {
@@ -3439,14 +3653,20 @@ unsafe fn try_start_f2_read(s: &mut Cyw43State, status: u32) -> bool {
             s.substep = 10; // F2 frame read in progress
             return true;
         }
+    } else {
+        s.rx_len_bad = s.rx_len_bad.wrapping_add(1);
     }
-    s.rx_len_bad = s.rx_len_bad.wrapping_add(1);
+    if gspi::wrapper_write8_start(s, REG_BP_FRAME_CONTROL, FRAME_CONTROL_RF_TERM) >= 0 {
+        s.rx_aborted = s.rx_aborted.wrapping_add(1);
+        s.substep = 12; // F2 packet discard in progress
+        return true;
+    }
     false
 }
 
 /// Try to start an F3 (BT) frame read. Returns true if read was started.
 unsafe fn try_start_f3_read(s: &mut Cyw43State, status: u32) -> bool {
-    let pkt_len = ((status >> STATUS_F3_PKT_LEN_SHIFT) & STATUS_F3_PKT_LEN_MASK) as usize;
+    let pkt_len = f3_pkt_len(status);
     if pkt_len > 0 && pkt_len <= MAX_FRAME_SIZE {
         let r = gspi::bt_read_start(s, pkt_len);
         if r >= 0 {
@@ -3681,8 +3901,7 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
 
     match channel {
         SDPCM_CHAN_CONTROL => {
-            // Ioctl response — count for synchronization barrier
-            s.ioctl_recv_count = s.ioctl_recv_count.wrapping_add(1);
+            // A CDC command's answer, matched on its id below.
             // CDC header at data_offset: cmd(4) + len(4) + flags(2) + id(2) + status(4)
             if data_len >= CDC_HEADER_LEN {
                 let cdc = payload.add(data_offset);
@@ -3701,8 +3920,13 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
                 }
 
                 if flags & 0x01 != 0 {
-                    // CDCF_IOC_ERROR — firmware rejected the CDC command
-                    s.ioctl_error_seen = true;
+                    // CDCF_IOC_ERROR — firmware rejected the CDC command.
+                    // An answer from before the sequence under way (the
+                    // DISASSOC a comeback ends with) is not the sequence's
+                    // failure.
+                    if cdc_id_in_sequence(s.sequence_first_id, s.pending_cmd_id, resp_id) {
+                        s.ioctl_error_seen = true;
+                    }
                     let status = (*cdc.add(12) as u32)
                         | ((*cdc.add(13) as u32) << 8)
                         | ((*cdc.add(14) as u32) << 16)
@@ -3755,224 +3979,185 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
             }
 
             // Event structure: BDC(bdc_total) + ETH(14) + EventHdr(10) + EventMsg(48)
-            let min_evt_len = bdc_total + EVT_ETH_HDR_LEN + EVT_MSG_PREAMBLE + EVT_MSG_MIN_LEN;
-            if data_len >= min_evt_len {
-                // Event message starts after BDC + ethernet header + BCMILCP preamble
-                let evt = payload.add(data_offset + bdc_total + EVT_ETH_HDR_LEN);
-                // EventMessage layout after preamble(10): version(u16) + flags(u16) + event_type(u32 BE) + status(u32 BE)
-                let et = evt.add(EVT_MSG_PREAMBLE + 4); // skip version(2) + flags(2)
-                let event_type = ((*et as u32) << 24)
-                    | ((*et.add(1) as u32) << 16)
-                    | ((*et.add(2) as u32) << 8)
-                    | (*et.add(3) as u32);
-                let st = evt.add(EVT_MSG_PREAMBLE + 8); // skip version(2) + flags(2) + event_type(4)
-                let status = ((*st as u32) << 24)
-                    | ((*st.add(1) as u32) << 16)
-                    | ((*st.add(2) as u32) << 8)
-                    | (*st.add(3) as u32);
-                // Parse reason code (at offset +12 after preamble: version(2)+flags(2)+event_type(4)+status(4))
-                let rp = evt.add(EVT_MSG_PREAMBLE + 12);
-                let reason = ((*rp as u32) << 24)
-                    | ((*rp.add(1) as u32) << 16)
-                    | ((*rp.add(2) as u32) << 8)
-                    | (*rp.add(3) as u32);
-                // The first events of a boot, with their status and reason
-                // codes: what the firmware and the AP said, not what the
-                // driver made of it. A deauth's reason code is the only
-                // thing that says whether the AP or this station ended it.
-                if s.evt_trace < 24 {
-                    s.evt_trace += 1;
-                    let mut line = *b"[cyw43] evt t=000 st=000 rsn=000";
-                    let mut put = |at: usize, v: u32| {
-                        line[at] = b'0' + ((v / 100) % 10) as u8;
-                        line[at + 1] = b'0' + ((v / 10) % 10) as u8;
-                        line[at + 2] = b'0' + (v % 10) as u8;
-                    };
-                    put(14, event_type.min(999));
-                    put(21, status.min(999));
-                    put(29, reason.min(999));
-                    log_info(s, &line);
-                }
+            if data_len < bdc_total + EVT_ETH_HDR_LEN {
+                return;
+            }
+            let evt_off = data_offset + bdc_total + EVT_ETH_HDR_LEN;
+            // SAFETY: `evt_off + evt_len == data_offset + data_len`, which
+            // the SDPCM header check bounded to the frame read into
+            // `rxn_buf`.
+            let evt_bytes = core::slice::from_raw_parts(
+                payload.add(evt_off),
+                data_len - bdc_total - EVT_ETH_HDR_LEN,
+            );
+            let Some(msg) = parse_event_msg(evt_bytes) else {
+                return;
+            };
+            let event_type = msg.event_type;
+            let status = msg.status;
+            let reason = msg.reason;
+            // The first events of a boot, with their status and reason
+            // codes: what the firmware and the AP said, not what the
+            // driver made of it. A deauth's reason code is the only
+            // thing that says whether the AP or this station ended it.
+            if s.evt_trace < 24 {
+                s.evt_trace += 1;
+                let mut line = *b"[cyw43] evt t=000 f=000 st=000 rsn=000";
+                let mut put = |at: usize, v: u32| {
+                    line[at] = b'0' + ((v / 100) % 10) as u8;
+                    line[at + 1] = b'0' + ((v / 10) % 10) as u8;
+                    line[at + 2] = b'0' + (v % 10) as u8;
+                };
+                put(14, event_type.min(999));
+                put(20, (msg.flags as u32).min(999));
+                put(27, status.min(999));
+                put(35, reason.min(999));
+                log_info(s, &line);
+            }
 
-                // Parse IE88 (ASSOC_RESP_IE) for Timeout Interval IE (tag 0x38)
-                // When AP sends Association Comeback (type 3), extract the backoff time.
-                if event_type == 88 {
-                    let dl = evt.add(EVT_MSG_PREAMBLE + 20);
-                    let datalen = ((*dl as u32) << 24)
-                        | ((*dl.add(1) as u32) << 16)
-                        | ((*dl.add(2) as u32) << 8)
-                        | (*dl.add(3) as u32);
-                    let evt_data = evt.add(EVT_MSG_PREAMBLE + EVT_MSG_MIN_LEN);
-                    let avail = if data_len
-                        > bdc_total + EVT_ETH_HDR_LEN + EVT_MSG_PREAMBLE + EVT_MSG_MIN_LEN
+            // An association response's IEs: an AP that answers with an
+            // Association Comeback (Timeout Interval IE, type 3) names how
+            // long to wait before associating again.
+            if event_type == WLC_E_ASSOC_RESP_IE {
+                let ies = &evt_bytes[EVT_MSG_PREAMBLE + EVT_MSG_MIN_LEN..];
+                let ie_len = (msg.datalen as usize).min(ies.len());
+                // Only the first comeback of an attempt arms a wait.
+                if s.comeback_ms == 0 {
+                    if let Some(v) = comeback_from_ies(&ies[..ie_len]) {
+                        s.comeback_ms = v;
+                        if s.wifi_state == Cyw43WifiState::Connecting
+                            && s.pending_wifi_op == wifi_ops::WifiOp::None
+                        {
+                            if s.assoc_retries < wifi_ops::ASSOC_RETRY_MAX {
+                                // Arm the wait. Nothing is sent: the
+                                // firmware retries the comeback on its own
+                                // and usually succeeds within the window; a
+                                // DISASSOC from here lands on that new
+                                // association and the AP then deauths every
+                                // frame after it (reason 7). The op only
+                                // waits, and re-associates if no link has
+                                // come up by the time the window closes
+                                // (`comeback_wait_ms` bounds it, whatever
+                                // the IE said).
+                                s.assoc_retries += 1;
+                                s.wifi_state = Cyw43WifiState::Retrying;
+                                s.pending_wifi_op = wifi_ops::WifiOp::Connect;
+                                s.wifi_substep = wifi_ops::ConnectStep::WaitComeback as u8;
+                                s.delay_start = dev_millis(&*s.syscalls);
+                                log_info(s, b"[cyw43] comeback wait");
+                            } else {
+                                // The attempts this CONNECT has are spent:
+                                // the firmware's own retries run on, and
+                                // the owner's next CONNECT starts afresh.
+                                log_info(s, b"[cyw43] comeback: retries spent");
+                            }
+                        }
+                    }
+                }
+            }
+
+            match event_type {
+                WLC_E_SET_SSID => {
+                    if status != WLC_E_STATUS_SUCCESS
+                        && (s.wifi_state == Cyw43WifiState::Connecting
+                            || s.wifi_state == Cyw43WifiState::Retrying)
+                        && s.assoc_retries < wifi_ops::ASSOC_RETRY_MAX
                     {
-                        data_len - bdc_total - EVT_ETH_HDR_LEN - EVT_MSG_PREAMBLE - EVT_MSG_MIN_LEN
-                    } else {
-                        0
-                    };
-                    let ie_len = (datalen as usize).min(avail);
-                    // Walk IE TLVs: tag(1) + len(1) + data(len)
-                    let mut off = 0usize;
-                    while off + 2 <= ie_len {
-                        let tag = *evt_data.add(off);
-                        let tlen = *evt_data.add(off + 1) as usize;
-                        if off + 2 + tlen > ie_len {
-                            break;
+                        s.assoc_retries += 1;
+                        s.wifi_state = Cyw43WifiState::Retrying;
+                        s.pending_wifi_op = wifi_ops::WifiOp::Connect;
+                        if s.comeback_ms > 0 {
+                            // AP sent comeback timer — backoff then retry
+                            s.wifi_substep = wifi_ops::ConnectStep::WaitComeback as u8;
+                            log_info(s, b"[cyw43] comeback wait");
+                        } else {
+                            s.wifi_substep = 0;
+                            log_info(s, b"[cyw43] join retry");
                         }
-                        // Timeout Interval IE: tag=0x38 (56), len=5, type(1)+value(4)
-                        if tag == 0x38 && tlen == 5 {
-                            let tie_type = *evt_data.add(off + 2);
-                            // Only act on FIRST comeback (comeback_ms==0)
-                            if tie_type == 3 && s.comeback_ms == 0 {
-                                let v = (*evt_data.add(off + 3) as u32)
-                                    | ((*evt_data.add(off + 4) as u32) << 8)
-                                    | ((*evt_data.add(off + 5) as u32) << 16)
-                                    | ((*evt_data.add(off + 6) as u32) << 24);
-                                s.comeback_ms = v;
-                                log_info(s, b"[cyw43] comeback abort");
-                                // Immediately abort: arm WaitComeback to send DISASSOC + backoff
-                                if s.wifi_state == Cyw43WifiState::Connecting
-                                    && s.pending_wifi_op == wifi_ops::WifiOp::None
-                                {
-                                    s.assoc_retries += 1;
-                                    s.wifi_state = Cyw43WifiState::Retrying;
-                                    s.pending_wifi_op = wifi_ops::WifiOp::Connect;
-                                    s.wifi_substep = wifi_ops::ConnectStep::WaitComeback as u8;
-                                    // Nothing is sent. The firmware retries the
-                                    // comeback on its own and usually succeeds within
-                                    // the window; a DISASSOC from here lands on that
-                                    // new association and the AP then deauths every
-                                    // frame after it (reason 7). The op only waits,
-                                    // and re-associates if no link has come up by the
-                                    // time the window closes.
-                                    s.delay_start = dev_millis(&*s.syscalls);
-                                }
-                            }
-                        }
-                        off += 2 + tlen;
                     }
                 }
-
-                match event_type {
-                    WLC_E_SET_SSID => {
-                        if status != WLC_E_STATUS_SUCCESS
-                            && (s.wifi_state == Cyw43WifiState::Connecting
-                                || s.wifi_state == Cyw43WifiState::Retrying)
-                            && s.assoc_retries < 3
-                        {
-                            s.assoc_retries += 1;
-                            s.wifi_state = Cyw43WifiState::Retrying;
-                            s.pending_wifi_op = wifi_ops::WifiOp::Connect;
-                            if s.comeback_ms > 0 {
-                                // AP sent comeback timer — backoff then retry
-                                s.wifi_substep = wifi_ops::ConnectStep::WaitComeback as u8;
-                                log_info(s, b"[cyw43] comeback wait");
-                            } else {
-                                s.wifi_substep = 0;
-                                log_info(s, b"[cyw43] join retry");
-                            }
-                        }
-                    }
-                    WLC_E_LINK => {
+                WLC_E_LINK => {
+                    // The link flag says which way: the same event, status
+                    // 0 either way, reports the link up and reports it
+                    // lost (beacon loss, for one).
+                    if link_event_up(msg.flags) {
                         if status == WLC_E_STATUS_SUCCESS {
-                            s.wifi_state = Cyw43WifiState::Connected;
-                            s.assoc_retries = 0;
-                            let sys = &*s.syscalls;
-                            emit_netif_state(s, NETIF_STATE_NO_ADDRESS);
+                            s.link_up = true;
                             log_info(s, b"[cyw43] link up");
-
-                            // Send MAC to IP module via out_chan as a special frame:
-                            // 14-byte Ethernet header with EtherType=0x0000 (MAC announcement)
-                            // dst=our MAC, src=our MAC, type=0x0000
-                            // Owed until delivered, not attempted once: the
-                            // channel to `ip` may already be full of the
-                            // segment's broadcast traffic when the link
-                            // event arrives, and an announcement dropped
-                            // here leaves `ip` waiting for a MAC that never
-                            // comes while frames pile up behind it.
-                            s.mac_announce_due = 1;
-                            let _ = sys;
-
-                            emit_status_event(s, MSG_CONNECTED, &[]);
+                            declare_connected_if_joined(s);
                         }
+                    } else {
+                        s.link_up = false;
+                        s.keyed = false;
+                        on_link_lost(s);
                     }
-                    WLC_E_DEAUTH | WLC_E_DEAUTH_IND | WLC_E_DISASSOC | WLC_E_DISASSOC_IND => {
-                        if s.wifi_state == Cyw43WifiState::Retrying {
-                            // Stale deauth from previous attempt — ignore
-                        } else if s.wifi_state == Cyw43WifiState::Connecting && s.assoc_retries < 3
-                        {
-                            s.assoc_retries += 1;
-                            s.wifi_state = Cyw43WifiState::Retrying;
-                            s.pending_wifi_op = wifi_ops::WifiOp::Connect;
-                            if s.comeback_ms > 0 {
-                                s.wifi_substep = wifi_ops::ConnectStep::WaitComeback as u8;
-                                log_info(s, b"[cyw43] comeback wait");
-                            } else {
-                                s.wifi_substep = 0;
-                                log_info(s, b"[cyw43] join retry");
+                }
+                WLC_E_PSK_SUP => {
+                    // The internal supplicant's outcome: keys installed, or
+                    // the handshake ended by its timeout.
+                    if status == WLC_SUP_KEYED {
+                        s.keyed = true;
+                        log_info(s, b"[cyw43] keyed");
+                        declare_connected_if_joined(s);
+                    } else if sup_event_failed(status, reason) {
+                        s.keyed = false;
+                        log_error(s, b"[cyw43] handshake failed");
+                        on_link_lost(s);
+                    }
+                }
+                WLC_E_DEAUTH | WLC_E_DEAUTH_IND | WLC_E_DISASSOC | WLC_E_DISASSOC_IND => {
+                    s.link_up = false;
+                    s.keyed = false;
+                    on_link_lost(s);
+                }
+                WLC_E_ESCAN_RESULT => {
+                    if s.scan_active {
+                        if status == WLC_E_STATUS_PARTIAL {
+                            // Parse BSS info from escan result, the event
+                            // data after the message.
+                            let evt_data_start = evt_off + EVT_MSG_PREAMBLE + EVT_MSG_MIN_LEN;
+                            let remaining = frame_len.saturating_sub(evt_data_start);
+
+                            if remaining >= ESCAN_RESULT_HDR_LEN + BSS_RSSI_OFF + 2 {
+                                let erp = payload.add(evt_data_start);
+                                let bss_count = (*erp.add(8) as u16) | ((*erp.add(9) as u16) << 8);
+
+                                if bss_count > 0 {
+                                    let bss = erp.add(ESCAN_RESULT_HDR_LEN);
+                                    let ssid_len = (*bss.add(BSS_SSID_LEN_OFF) as usize).min(32);
+
+                                    let rssi = (*bss.add(BSS_RSSI_OFF) as i16)
+                                        | ((*bss.add(BSS_RSSI_OFF + 1) as i16) << 8);
+
+                                    let chanspec = (*bss.add(BSS_CHANSPEC_OFF) as u16)
+                                        | ((*bss.add(BSS_CHANSPEC_OFF + 1) as u16) << 8);
+                                    let channel = chanspec & 0xFF;
+
+                                    format_scan_result(
+                                        s,
+                                        bss.add(BSS_SSID_OFF),
+                                        ssid_len,
+                                        channel,
+                                        rssi,
+                                    );
+                                    emit_scan_result_binary(
+                                        s,
+                                        bss.add(BSS_SSID_OFF),
+                                        ssid_len,
+                                        channel,
+                                        rssi,
+                                        chanspec,
+                                    );
+                                    s.scan_count += 1;
+                                }
                             }
                         } else {
-                            emit_netif_state(s, NETIF_STATE_DOWN);
-                            s.wifi_state = Cyw43WifiState::Ready;
-                            log_error(s, b"[cyw43] link lost");
-                            emit_status_event(s, MSG_DISCONNECTED, &[1]); // reason=1 (deauth)
+                            // status == 0 or other: scan complete
+                            s.scan_active = false;
                         }
                     }
-                    WLC_E_ESCAN_RESULT => {
-                        if s.scan_active {
-                            if status == WLC_E_STATUS_PARTIAL {
-                                // Parse BSS info from escan result
-                                // Event msg fixed fields: preamble(10) + event_type(4) + flags(2) + status(4) + reason(4) + addr(6) + datalen(4) = 34
-                                let evt_data_start = data_offset
-                                    + bdc_total
-                                    + EVT_ETH_HDR_LEN
-                                    + EVT_MSG_PREAMBLE
-                                    + EVT_MSG_MIN_LEN;
-                                let remaining = frame_len.saturating_sub(evt_data_start);
-
-                                if remaining >= ESCAN_RESULT_HDR_LEN + BSS_RSSI_OFF + 2 {
-                                    let erp = payload.add(evt_data_start);
-                                    let bss_count =
-                                        (*erp.add(8) as u16) | ((*erp.add(9) as u16) << 8);
-
-                                    if bss_count > 0 {
-                                        let bss = erp.add(ESCAN_RESULT_HDR_LEN);
-                                        let ssid_len =
-                                            (*bss.add(BSS_SSID_LEN_OFF) as usize).min(32);
-
-                                        let rssi = (*bss.add(BSS_RSSI_OFF) as i16)
-                                            | ((*bss.add(BSS_RSSI_OFF + 1) as i16) << 8);
-
-                                        let chanspec = (*bss.add(BSS_CHANSPEC_OFF) as u16)
-                                            | ((*bss.add(BSS_CHANSPEC_OFF + 1) as u16) << 8);
-                                        let channel = chanspec & 0xFF;
-
-                                        format_scan_result(
-                                            s,
-                                            bss.add(BSS_SSID_OFF),
-                                            ssid_len,
-                                            channel,
-                                            rssi,
-                                        );
-                                        emit_scan_result_binary(
-                                            s,
-                                            bss.add(BSS_SSID_OFF),
-                                            ssid_len,
-                                            channel,
-                                            rssi,
-                                            chanspec,
-                                        );
-                                        s.scan_count += 1;
-                                    }
-                                }
-                            } else {
-                                // status == 0 or other: scan complete
-                                s.scan_active = false;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         SDPCM_CHAN_DATA => {
@@ -4048,6 +4233,56 @@ unsafe fn process_rx_frame(s: &mut Cyw43State) {
     }
 }
 
+/// Declare the association connected once the link is up and the keys are
+/// installed (`join_complete`), whichever event came last: the interface
+/// is announced to `ip`, the MAC is owed, and the owner is told.
+unsafe fn declare_connected_if_joined(s: &mut Cyw43State) {
+    if !join_complete(s.link_up, s.keyed) || s.wifi_state == Cyw43WifiState::Connected {
+        return;
+    }
+    s.wifi_state = Cyw43WifiState::Connected;
+    s.assoc_retries = 0;
+    emit_netif_state(s, NETIF_STATE_NO_ADDRESS);
+    log_info(s, b"[cyw43] connected");
+    // Send MAC to IP module via out_chan as a special frame: a 14-byte
+    // Ethernet header with EtherType 0x0000, dst and src both our MAC.
+    // Owed until delivered, not attempted once: the channel to `ip` may
+    // already be full of the segment's broadcast traffic when the event
+    // arrives, and an announcement dropped here leaves `ip` waiting for a
+    // MAC that never comes while frames pile up behind it.
+    s.mac_announce_due = 1;
+    emit_status_event(s, MSG_CONNECTED, &[]);
+}
+
+/// The association is gone: a deauth or disassoc, a link-lost `WLC_E_LINK`,
+/// or a failed handshake. While an attempt is under way it is retried
+/// (through the comeback window when the AP asked for one), up to
+/// `ASSOC_RETRY_MAX` times; a loss during a retry's own window is the
+/// previous attempt's and changes nothing; otherwise the interface is
+/// down and the owner is told.
+unsafe fn on_link_lost(s: &mut Cyw43State) {
+    if s.wifi_state == Cyw43WifiState::Retrying {
+        return;
+    }
+    if s.wifi_state == Cyw43WifiState::Connecting && s.assoc_retries < wifi_ops::ASSOC_RETRY_MAX {
+        s.assoc_retries += 1;
+        s.wifi_state = Cyw43WifiState::Retrying;
+        s.pending_wifi_op = wifi_ops::WifiOp::Connect;
+        if s.comeback_ms > 0 {
+            s.wifi_substep = wifi_ops::ConnectStep::WaitComeback as u8;
+            log_info(s, b"[cyw43] comeback wait");
+        } else {
+            s.wifi_substep = 0;
+            log_info(s, b"[cyw43] join retry");
+        }
+        return;
+    }
+    emit_netif_state(s, NETIF_STATE_DOWN);
+    s.wifi_state = Cyw43WifiState::Ready;
+    log_error(s, b"[cyw43] link lost");
+    emit_status_event(s, MSG_DISCONNECTED, &[1]); // reason=1 (deauth)
+}
+
 /// Process an FMP WiFi command from the ctrl channel.
 ///
 /// # Safety
@@ -4097,8 +4332,11 @@ unsafe fn process_wifi_command(s: &mut Cyw43State, msg_type: u32, payload: *cons
             s.scan_active = false;
             s.scan_count = 0;
         }
-        _ => {}
+        _ => return,
     }
+    // A comeback wait this command pre-empted (`step_wifi_ops`) is over.
+    s.comeback_ms = 0;
+    s.delay_start = 0;
 }
 
 // ============================================================================

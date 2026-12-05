@@ -132,6 +132,47 @@ mod tests {
             out.get_mut(..pt.len())?.copy_from_slice(&pt);
             Some((t, pt.len()))
         }
+        fn seal_delivery(
+            &self,
+            flow: &[u8; 16],
+            read_epoch: u32,
+            read_seq: u64,
+            pt: &[u8],
+            out: &mut [u8],
+        ) -> Option<usize> {
+            let k = h(&[b"deliv", flow]);
+            let nonce = h(&[b"nonce", &read_epoch.to_le_bytes(), &read_seq.to_le_bytes()]);
+            let mut ct = pt.to_vec();
+            xor_keystream(&k, read_seq, &mut ct);
+            let tag = h(&[b"dtag", &k, &nonce[..12], &ct]);
+            let o = out.get_mut(..pt.len() + TS_DELIV_SEAL)?;
+            o[..12].copy_from_slice(&nonce[..12]);
+            o[12..12 + ct.len()].copy_from_slice(&ct);
+            o[12 + ct.len()..].copy_from_slice(&tag[..16]);
+            Some(o.len())
+        }
+        fn open_delivery(
+            &self,
+            flow: &[u8; 16],
+            read_epoch: u32,
+            read_seq: u64,
+            sealed: &[u8],
+            out: &mut [u8],
+        ) -> Option<usize> {
+            let k = h(&[b"deliv", flow]);
+            let nonce = h(&[b"nonce", &read_epoch.to_le_bytes(), &read_seq.to_le_bytes()]);
+            let n = sealed.len().checked_sub(TS_DELIV_SEAL)?;
+            let ct = &sealed[12..12 + n];
+            if sealed[..12] != nonce[..12]
+                || h(&[b"dtag", &k, &nonce[..12], ct])[..16] != sealed[12 + n..]
+            {
+                return None;
+            }
+            let mut pt = ct.to_vec();
+            xor_keystream(&k, read_seq, &mut pt);
+            out.get_mut(..n)?.copy_from_slice(&pt);
+            Some(n)
+        }
         fn derive_next(&mut self, flow: &[u8; 16], purpose: u8, epoch: u32) -> Option<TsVaultRef> {
             let s = *self.keys.get(&(*flow, purpose, epoch))?;
             let next = h(&[b"traffic upd", &s]);
@@ -318,6 +359,7 @@ mod tests {
             transport: TcTransport::TcpTls,
             mirror_generation: 1,
             service_id: [0x5E; 16],
+            lease_ms: 0,
         }
         .encode(&mut b);
         b
@@ -443,7 +485,9 @@ mod tests {
         st.deliv_count = 2;
         for (k, d) in st.deliv[..2].iter_mut().enumerate() {
             d.id = k as u64 + 1;
-            d.len = 16_384;
+            d.read_epoch = 3;
+            d.read_seq = 40 + k as u64;
+            d.len = TS_DELIV_BYTES as u16;
             d.bytes.fill(0xD0 + k as u8);
         }
         st
@@ -498,7 +542,7 @@ mod tests {
     }
 
     const TS_REFERENCE_DIGEST: &str =
-        "6a157a7a1c7e0b58a4e7b3ce6432679f8216d3b0932df6c1d1e04f0a5b81deb9";
+        "38452e49e2104068f11bfccf81cd60a0af82fae47f14064a8524553a5c57f4a2";
 
     /// A digest that verifies does not make the record readable: another
     /// version, a reserved flag, an IPv4 address with bytes past its four,
@@ -611,12 +655,20 @@ mod tests {
         let m = ckpt_write_chunk(&older, &rec[..n], 0, &mut ch, &mut c).unwrap();
         assert_eq!(asm.offer(&c[..m]), Err(CkptReject::Stale));
 
-        // A whole record's plaintext delivered, and a whole protected record
-        // written, each one delta.
+        // A whole record's sealed plaintext delivered, and a whole protected
+        // record written, each one delta.
         let mut payload = vec![0u8; MD_PAYLOAD_MAX];
         let consume = 16_645u16;
-        let plain = vec![0xAB; 16_384];
-        let m = md_rx_record(&mut payload, consume, st.read_epoch, st.read_seq, 3, &plain).unwrap();
+        let sealed = vec![0xAB; 16_384 + TS_DELIV_SEAL];
+        let m = md_rx_record(
+            &mut payload,
+            consume,
+            st.read_epoch,
+            st.read_seq,
+            3,
+            &sealed,
+        )
+        .unwrap();
         let mut h = MdHdr {
             kind: MdKind::RxRecord,
             flow_id: st.flow_id,
@@ -633,7 +685,8 @@ mod tests {
         let (hh, pl) = md_parse(&f[..fl]).unwrap();
         md_apply(&mut shadow, &mut scratch, hh.kind, pl).unwrap();
         assert_eq!(shadow.deliv_count, 3);
-        assert_eq!(&shadow.deliv[2].bytes[..], &plain[..]);
+        assert_eq!(&shadow.deliv[2].bytes[..sealed.len()], &sealed[..]);
+        assert_eq!(shadow.deliv[2].clear_len(), 16_384);
         assert_eq!(shadow.recv_len, 0);
         // A delta of another version, or past the payload bound, is refused.
         let mut other = f[..fl].to_vec();
@@ -697,12 +750,12 @@ mod tests {
     #[test]
     fn a_pairing_round_trips_and_is_refused_unless_whole_and_known() {
         let body = pair_body(TcRole::Primary, TcMode::CrashContinuous);
-        assert_eq!(body.len(), 47);
+        assert_eq!(body.len(), 51);
         let p = TcPair::decode(&body).unwrap();
         let mut b = [0u8; TC_PAIR_LEN];
         p.encode(&mut b);
         assert_eq!(b, body);
-        assert!(TcPair::decode(&body[..46]).is_none());
+        assert!(TcPair::decode(&body[..50]).is_none());
         assert!(TcPair::decode(&[&body[..], &[0]].concat()).is_none());
         for (at, bad) in [(20, 3), (21, 0), (22, 9)] {
             let mut x = body;
@@ -750,7 +803,7 @@ mod tests {
         let segs = p.a.tx(0);
         assert!(segs.iter().all(|s| s.1 == 5001), "the exposed ACK is held");
         let mut got = Vec::new();
-        p.a.p.deliver(&FLOW, &mut |id, _| got.push(id));
+        p.a.p.deliver(&FLOW, &p.a.v, &mut |id, _| got.push(id));
         assert!(got.is_empty(), "no delivery before the standby holds it");
         // A production is sealed and journaled, but not emitted.
         let (r, ev) = p.a.produce(1, b"resp");
@@ -937,7 +990,7 @@ mod tests {
         assert!(p.a.tx(10_000).is_empty());
         assert_eq!(p.a.produce(1, b"out").0, TcProduced::NotReady);
         let mut got = 0;
-        p.a.p.deliver(&FLOW, &mut |_, _| got += 1);
+        p.a.p.deliver(&FLOW, &p.a.v, &mut |_, _| got += 1);
         assert_eq!(got, 0);
     }
 
@@ -1092,11 +1145,11 @@ mod tests {
         let mut p = pair(TcMode::CrashContinuous);
         p.client_send(b"held for the standby");
         let mut got = Vec::new();
-        p.a.p.deliver(&FLOW, &mut |id, _| got.push(id));
+        p.a.p.deliver(&FLOW, &p.a.v, &mut |id, _| got.push(id));
         assert!(got.is_empty(), "held while paired");
         let ev = p.a.ctl(&with_handle(tc_op::ABORT, p.ha, &[]), 0);
         assert_eq!(status(&ev, tc_op::ABORT).status, tc_st::OK);
-        p.a.p.deliver(&FLOW, &mut |id, _| got.push(id));
+        p.a.p.deliver(&FLOW, &p.a.v, &mut |id, _| got.push(id));
         assert_eq!(got, vec![1], "delivered once unpaired");
         assert!(
             p.a.tx(0).iter().any(|s| s.1 == p.a.st().rcv_nxt),
@@ -1168,7 +1221,14 @@ mod tests {
         );
         assert_eq!((TsTcp::Established.wire(), TsTcp::TimeWait.wire()), (4, 10));
         assert_eq!(TsTcp::Reset.wire(), 11);
-        assert_eq!((MdKind::Reset.wire(), MdKind::QuicDelta.wire()), (11, 12));
+        assert_eq!(
+            (
+                MdKind::Reset.wire(),
+                MdKind::QuicDelta.wire(),
+                MdKind::Lease.wire()
+            ),
+            (11, 12, 13)
+        );
         for v in 0..=u8::MAX {
             for w in [
                 TcRole::from_u8(v).map(TcRole::wire),

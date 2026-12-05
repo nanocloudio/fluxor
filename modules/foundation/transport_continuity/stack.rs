@@ -229,8 +229,10 @@ pub mod tcs_why {
     pub const CODEC: u8 = 0x60;
     /// The record cannot be imported into `ip` and `tls`.
     pub const IMPORT: u8 = 0x70;
-    /// A crash-continuous pairing ended (STATUS of op `ABORT`, unsolicited):
-    /// the primary runs on unprotected. Low bits: `tcs_lost`.
+    /// A pairing ended of itself (STATUS of op `ABORT`, unsolicited): a
+    /// crash-continuous primary runs on unprotected, or a half of a
+    /// planned flow let its cut go (`tcs_lost::LAYER`). Low bits:
+    /// `tcs_lost`.
     pub const MIRROR: u8 = 0x80;
     /// The flow ended (`tc_evt::ENDED`): there is no connection to arm,
     /// activate, import or export (`tc_end::REFUSED`).
@@ -258,7 +260,9 @@ pub mod tcs_lost {
     /// (`sc::ABORT_*`: the record ceiling, the redelivery caps, the horizon
     /// budget, the mirror lost) in bits 0..8; 0 for an overrun.
     pub const LAYER: u8 = 4;
-    /// A half's delta contradicts the state the deltas so far built.
+    /// A half's delta contradicts the state the deltas so far built. The
+    /// STATUS value names the delta: its kind in the low byte, and bit 8
+    /// set for a `tls` delta, clear for an `ip` one.
     pub const DIVERGED: u8 = 5;
     /// A half's delta is past a bound of the canonical record (`TsState`'s
     /// tables and buffers: `TS_TXREC_MAX`, `TS_SEND_MAX`, `TS_DELIV_MAX`,
@@ -361,9 +365,14 @@ pub const TCS_MSG_TOKEN_VERDICT: u8 = 0xC3;
 /// wraps; what it checks itself (the challenge, the recipient's shape, the
 /// signature under its signer) is checked again, in the vault, by `tls`.
 pub const TCS_MSG_CUSTODY_CHECK: u8 = 0xC4;
-/// `[flow 16][sha256(evidence) 32][verdict u8]`: 0 accepts; anything else
-/// is the authority's refusal, reported as STATUS `UNAUTHORIZED`.
+/// `[flow 16][sha256(evidence) 32][verdict u8][signer 65]`: 0 accepts;
+/// anything else is the authority's refusal, reported as STATUS
+/// `UNAUTHORIZED`. `signer` is the custody identity the authority holds for
+/// the standby's host: the evidence must be signed by it, and the vault
+/// checks that, not the key the evidence carries.
 pub const TCS_MSG_CUSTODY_VERDICT: u8 = 0xC5;
+/// The custody signer an authority's verdict names (uncompressed P-256).
+pub const TCS_SIGNER_LEN: usize = 65;
 
 /// `TsVaultRef::backend` of a key named through the wrapped object.
 pub const TCS_VAULT_BACKEND: u8 = 1;
@@ -654,12 +663,13 @@ pub const CT_PEER_LEN: usize = 19 + 2 + 1 + 1 + 4 + 8 + 8 + 1 + 32 + 1 + 128;
 
 const CT_FIXED: usize = 246 + CT_PEER_LEN;
 /// The unconsumed deliveries a CT_TLS record carries for a standby's `tls`
-/// to hand its worker again (`tls`'s `CONT_REDELIVER_MAX`: four whole
-/// records' plaintext, each `[len:2][plaintext]`, at most eight).
+/// to hand its worker again (`tls`'s `CONT_REDELIVER_WIRE_MAX`: four whole
+/// records' plaintext, at most eight, each sealed and bound to its record,
+/// `[read_epoch:4][read_seq:8][len:2][sealed]`).
 #[cfg(target_arch = "aarch64")]
-pub const TCS_REDELIVER_MAX: usize = 4 * (2 + 16 * 1024);
+pub const TCS_REDELIVER_MAX: usize = 4 * (14 + 16 * 1024 + TS_DELIV_SEAL);
 #[cfg(not(target_arch = "aarch64"))]
-pub const TCS_REDELIVER_MAX: usize = 8 * (2 + 512);
+pub const TCS_REDELIVER_MAX: usize = 8 * (14 + 512 + TS_DELIV_SEAL);
 /// `tls`'s sealed secret set: `[hash_len 1][2 × 48][2 × (1 + 32 + 12)]`,
 /// the two sequence floors `[2 × 8]` and the vault's nonce and tag.
 pub const TCS_SEALED_LEN: usize = 203 + 28;
@@ -843,18 +853,19 @@ pub fn ct_tls_decode(b: &[u8]) -> Result<TlsHalf, CkptError> {
     if h.sealed_at + sealed_len != b.len() {
         return Err(RangeMissing);
     }
-    // The deliveries tile their range: `[len:2][plaintext]` each.
+    // The deliveries tile their range:
+    // `[read_epoch:4][read_seq:8][len:2][sealed]` each.
     let dv = &b[h.deliv_at..h.sealed_at];
     let (mut at, mut n) = (0usize, 0u8);
     while at < dv.len() {
-        if at + 2 > dv.len() || n == h.deliv_count {
+        if at + 14 > dv.len() || n == h.deliv_count {
             return Err(RangeMissing);
         }
-        let l = usize::from(le::read_u16(dv, at));
-        if at + 2 + l > dv.len() {
+        let l = usize::from(le::read_u16(dv, at + 12));
+        if at + 14 + l > dv.len() {
             return Err(RangeMissing);
         }
-        at += 2 + l;
+        at += 14 + l;
         n += 1;
     }
     if n != h.deliv_count {
@@ -865,7 +876,10 @@ pub fn ct_tls_decode(b: &[u8]) -> Result<TlsHalf, CkptError> {
 
 /// The bytes `st`'s deliveries take in a CT_TLS record.
 fn tcs_deliv_bytes(st: &TcsState) -> usize {
-    st.deliveries().iter().map(|d| 2 + usize::from(d.len)).sum()
+    st.deliveries()
+        .iter()
+        .map(|d| 14 + usize::from(d.len))
+        .sum()
 }
 
 /// Write the CT_TLS record for `st` with the identity `wr` carries.
@@ -926,6 +940,8 @@ pub fn ct_tls_encode(st: &TcsState, wr: &TcsWrapped, out: &mut [u8]) -> Option<u
     w.bytes(&st.recv[..usize::from(st.recv_len)])?;
     w.bytes(&st.send[..usize::from(st.send_len)])?;
     for d in st.deliveries() {
+        w.u32(d.read_epoch - TCS_EPOCH_BASE)?;
+        w.u64(d.read_seq)?;
         w.u16(d.len)?;
         w.bytes(&d.bytes[..usize::from(d.len)])?;
     }
@@ -1260,7 +1276,7 @@ pub fn tcs_compose(
     st.idle_rem_ms = in_state(FXTC_ESTABLISHED, ms(tcp.idle_rem)).min(st.idle_ms);
     st.persist_rem_ms = 0;
     st.closewait_rem_ms = in_state(FXTC_CLOSE_WAIT, ms(tcp.cw_rem));
-    st.closing_rem_ms = if matches!(tcp.state, FXTC_CLOSING | FXTC_LAST_ACK) {
+    st.closing_rem_ms = if matches!(tcp.state, FXTC_CLOSING | FXTC_LAST_ACK | FXTC_FIN_WAIT_2) {
         ms(tcp.closing_rem)
     } else {
         0
@@ -1355,15 +1371,17 @@ pub fn tcs_compose(
     let mut at = 0usize;
     let mut n = 0usize;
     while at < dv.len() {
-        let l = usize::from(le::read_u16(dv, at));
-        if l > TS_DELIV_BYTES {
+        let l = usize::from(le::read_u16(dv, at + 12));
+        if !(TS_DELIV_SEAL..=TS_DELIV_BYTES).contains(&l) {
             return Err(TcsRefuse::Unsupported);
         }
         let d = &mut st.deliv[n];
         d.id = th.delivered_in + 1 + n as u64;
+        d.read_epoch = le::read_u32(dv, at).wrapping_add(TCS_EPOCH_BASE);
+        d.read_seq = le::read_u64(dv, at + 4);
         d.len = l as u16;
-        d.bytes[..l].copy_from_slice(&dv[at + 2..at + 2 + l]);
-        at += 2 + l;
+        d.bytes[..l].copy_from_slice(&dv[at + 14..at + 14 + l]);
+        at += 14 + l;
         n += 1;
     }
     st.deliv_count = n as u8;
@@ -1662,6 +1680,17 @@ pub struct TcsFlow {
     pub mode: TcMode,
     /// The ownership epoch both per-layer halves are keyed under.
     pub layer_epoch: u32,
+    /// The standby's lease (`TcPair::lease_ms`): each half's PAIR_PREPARE
+    /// carries it, and the directory refuses ACTIVATE once it lapses
+    /// without renewal.
+    pub lease_ms: u32,
+    /// The directory's committed floor for the flow's send counter, handed
+    /// down with ACTIVATE and forwarded to each half.
+    pub floor: u64,
+    /// ABORTs sent to each half (`ip`, `tls`) outside an operation, whose
+    /// `CONTINUITY{ABORTED}` answers are still to come: those are not a
+    /// half ending its pairing of itself.
+    pub abort_owed: [u8; 2],
     pub carried: TcsCarried,
     pub st: TcsState,
     pub has_state: bool,
@@ -1877,6 +1906,9 @@ impl TcsFlow {
             },
             mode: TcMode::PlannedOnly,
             layer_epoch: 0,
+            lease_ms: 0,
+            floor: 0,
+            abort_owed: [0; 2],
             carried: TcsCarried {
                 flow_id: [0; 16],
                 service_id: [0; 16],
@@ -2424,7 +2456,7 @@ impl TcStack {
         }
         let c = &mut self.flows[i];
         let flow = c.flow_id();
-        let (ne, fg) = (c.new_epoch, c.fence_gen);
+        let (ne, fg, floor) = (c.new_epoch, c.fence_gen, c.floor);
         c.step = TcsStep::ActivateIp;
         c.deadline = now_ms + TCS_JOB_MS;
         if !tcs_layer(
@@ -2433,7 +2465,7 @@ impl TcStack {
             sc::CMD_SC_ACTIVATE,
             &flow,
             ne,
-            &[&fg.to_le_bytes()],
+            &[&fg.to_le_bytes(), &floor.to_le_bytes()],
         ) {
             // Never sent: nothing below changed.
             self.flows[i].step = TcsStep::Idle;
@@ -2516,6 +2548,44 @@ impl TcStack {
             };
             tcs_status(out, tc_op::TOMBSTONE, st, 0, TcHandle::default(), v, f);
             return;
+        }
+        // A half that ended its own pairing (`CONTINUITY{ABORTED}`, not
+        // in answer to ours): a planned flow's cut no longer holds at that
+        // half, so the anchor is told, by name, and decides; the other half
+        // is left for the anchor's own ABORT.
+        if reply && p[20] == sc::CR_ABORTED {
+            let k = usize::from(!on_ip);
+            if let Some(i) = self.flows.iter().position(|c| {
+                let named = if on_ip { c.flow_id() } else { c.tls_flow };
+                c.live && c.step == TcsStep::Idle && c.abort_owed[k] != 0 && named == f
+            }) {
+                // The answer to an ABORT of ours.
+                self.flows[i].abort_owed[k] -= 1;
+                return;
+            }
+        }
+        if reply && p[20] == sc::CR_ABORTED && p[21] == sc::STATUS_OK {
+            if let Some(i) = self.flows.iter().position(|c| {
+                let named = if on_ip { c.flow_id() } else { c.tls_flow };
+                c.live && !c.ended && !c.mirroring && c.step == TcsStep::Idle && named == f
+            }) {
+                let layer = if on_ip { sc::CT_TCP } else { sc::CT_TLS };
+                let reason = p.get(22).copied().unwrap_or(0);
+                let c = &mut self.flows[i];
+                c.has_state = false;
+                let h = c.handle;
+                self.counters.last_refusal = tcs_why::MIRROR | tcs_lost::LAYER;
+                tcs_status(
+                    out,
+                    tc_op::ABORT,
+                    tc_st::UNSUPPORTED,
+                    tcs_why::MIRROR | tcs_lost::LAYER,
+                    h,
+                    u64::from(layer) << 8 | u64::from(reason),
+                    f,
+                );
+                return;
+            }
         }
         // A crash-continuous primary's halves: their deltas, and their own
         // end of the pairing.
@@ -2917,7 +2987,8 @@ impl TcStack {
     }
 
     /// CUSTODY_WRAP `[challenge 32][evidence]`: checked here for its shape,
-    /// then put to the authority; `tls` wraps only on its verdict.
+    /// then put to the authority; `tls` wraps only on its verdict, for the
+    /// signer the verdict names.
     fn custody_wrap<O: TcsOut>(
         &mut self,
         i: usize,
@@ -2969,7 +3040,7 @@ impl TcStack {
 
     /// The authority's verdict on custody evidence.
     fn custody_verdict<O: TcsOut>(&mut self, frame: &[u8], now_ms: u64, out: &mut O) {
-        if frame.len() != TCS_HDR + 16 + 32 + 1 {
+        if frame.len() != TCS_HDR + 16 + 32 + 1 + TCS_SIGNER_LEN {
             return;
         }
         let p = &frame[TCS_HDR..];
@@ -2986,18 +3057,21 @@ impl TcStack {
             self.counters.rejected += 1;
             return self.fail(i, tc_st::UNAUTHORIZED, verdict, now_ms, out);
         }
+        let signer = &p[49..49 + TCS_SIGNER_LEN];
         let c = &mut self.flows[i];
         let (tf, e) = (c.tls_flow, c.layer_epoch);
         c.step = TcsStep::CustodyWrap;
         c.deadline = now_ms + TCS_JOB_MS;
         let (ch, ev, n) = (c.custody_challenge, c.custody_ev, c.custody_ev_len);
+        // The vault wraps for the signer the authority vouched for: the
+        // evidence must be signed by that key, whatever key it carries.
         let ok = tcs_layer(
             out,
             TcsPort::Tls,
             sc::CMD_SC_CUSTODY,
             &tf,
             e,
-            &[&[sc::custody::WRAP], &ch, &ev[..n]],
+            &[&[sc::custody::WRAP], &ch, signer, &ev[..n]],
         );
         if !ok {
             self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
@@ -3010,6 +3084,24 @@ impl TcStack {
         c.step = step;
         c.deadline = now_ms + TCS_JOB_MS;
         c.drained = true;
+    }
+
+    /// ABORT a half outside an operation, owing it the answer.
+    fn abort_half<O: TcsOut>(
+        &mut self,
+        i: usize,
+        port: TcsPort,
+        flow: &[u8; 16],
+        epoch: u32,
+        out: &mut O,
+    ) -> bool {
+        let sent = tcs_abort(out, port, flow, epoch);
+        if sent {
+            let k = usize::from(port != TcsPort::Ip);
+            let c = &mut self.flows[i];
+            c.abort_owed[k] = c.abort_owed[k].saturating_add(1);
+        }
+        sent
     }
 
     /// End flow `i`'s operation with `status`, and run what waited on it.
@@ -3047,9 +3139,10 @@ impl TcStack {
         c.armed = false;
         c.shadow_valid = false;
         self.counters.unwound += 1;
-        let ip = tcs_abort(out, TcsPort::Ip, &flow, ne)
-            && (!ip_unanswered || tcs_abort(out, TcsPort::Ip, &flow, e));
-        let tls = tcs_abort(out, TcsPort::Tls, &tf, e) && tcs_abort(out, TcsPort::Tls, &tf, ne);
+        let ip = self.abort_half(i, TcsPort::Ip, &flow, ne, out)
+            && (!ip_unanswered || self.abort_half(i, TcsPort::Ip, &flow, e, out));
+        let tls = self.abort_half(i, TcsPort::Tls, &tf, e, out)
+            && self.abort_half(i, TcsPort::Tls, &tf, ne, out);
         if !(ip && tls) {
             self.counters.out_full += 1;
         }
@@ -3129,6 +3222,9 @@ impl TcStack {
         c.role = pair.role;
         c.mode = pair.mode;
         c.layer_epoch = pair.flow_epoch;
+        c.lease_ms = pair.lease_ms;
+        c.floor = 0;
+        c.abort_owed = [0; 2];
         self.last_gen = self.last_gen.wrapping_add(1);
         c.handle = TcHandle {
             slot: i as u32 + 1,
@@ -3157,13 +3253,14 @@ impl TcStack {
             TcsStep::ShadowIp
         };
         self.begin(i, op, step, now_ms);
+        let lease = pair.lease_ms.to_le_bytes();
         let ok = tcs_layer(
             out,
             TcsPort::Ip,
             sc::CMD_SC_PAIR_PREPARE,
             &flow,
             pair.flow_epoch,
-            &[&[sc::CT_TCP, profile], &tcs_fxtc_digest()],
+            &[&[sc::CT_TCP, profile], &tcs_fxtc_digest(), &lease],
         );
         if !ok {
             self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
@@ -3302,8 +3399,12 @@ impl TcStack {
                     let dir = payload[0];
                     c.ended = true;
                     let tomb = TCS_ENDED_TOMB_MS.to_le_bytes();
-                    let sent = tcs_abort(out, TcsPort::Ip, &flow, e)
-                        && tcs_layer(out, TcsPort::Ip, TCS_IP_TOMBSTONE, &flow, e, &[&tomb]);
+                    let sent = tcs_abort(out, TcsPort::Ip, &flow, e);
+                    if sent {
+                        c.abort_owed[0] = c.abort_owed[0].saturating_add(1);
+                    }
+                    let sent =
+                        sent && tcs_layer(out, TcsPort::Ip, TCS_IP_TOMBSTONE, &flow, e, &[&tomb]);
                     if !sent {
                         counters.out_full += 1;
                     }
@@ -3388,10 +3489,11 @@ impl TcStack {
     ) {
         let op = tc_op::ACTIVATE;
         let flow = self.flows[i].flow_id();
-        let (Some(new_epoch), Some(fence_gen), Some(cap)) = (
+        let (Some(new_epoch), Some(fence_gen), Some(floor), Some(cap)) = (
             body.get(0..4).map(|b| le::read_u32(b, 0)),
             body.get(4..8).map(|b| le::read_u32(b, 0)),
-            body.get(8..24).and_then(|b| <[u8; 16]>::try_from(b).ok()),
+            body.get(8..16).map(|b| le::read_u64(b, 0)),
+            body.get(16..32).and_then(|b| <[u8; 16]>::try_from(b).ok()),
         ) else {
             tcs_status(out, op, tc_st::INVALID, 0, h, 0, flow);
             return;
@@ -3426,6 +3528,7 @@ impl TcStack {
         let c = &mut self.flows[i];
         c.new_epoch = new_epoch;
         c.fence_gen = fence_gen;
+        c.floor = floor;
         c.token = t;
         let mut f = [0u8; TCS_HDR + TC_FLOW_TOKEN_LEN];
         f[0] = TCS_MSG_TOKEN_CHECK;
@@ -3491,6 +3594,9 @@ impl TcStack {
         };
         let Ok(cond) = cond else {
             let why = cond.unwrap_err();
+            if why == tcs_lost::DIVERGED {
+                self.lost_detail = u64::from(kind) | if on_ip { 0 } else { 1 << 8 };
+            }
             return self.lose_mirror(i, why, out);
         };
         if let Err(why) = self.release_held_timers(i, out) {
@@ -3730,20 +3836,17 @@ impl TcStack {
         use tcs_lost::*;
         let mut pl = [0u8; MD_PAYLOAD_MAX];
         match kind {
-            // `[recv_len 4][bytes]`: the partial record as it now stands;
-            // what it holds past the record's receive buffer is new from `ip`.
-            sc::DELTA_TLS_RECV_BYTES if b.len() >= 4 => {
-                let n = le::read_u32(b, 0) as usize;
-                let bytes = b.get(4..).filter(|x| x.len() == n).ok_or(DIVERGED)?;
-                let (have, held) = {
-                    let st = &self.flows[i].st;
-                    (usize::from(st.recv_len), st.recv)
-                };
-                if n < have || bytes[..have] != held[..have] {
+            // `[offset 4][len 4][bytes]`: bytes appended to the partial
+            // record, `offset` its length before them. The record's own
+            // partial must be exactly that long.
+            sc::DELTA_TLS_RECV_BYTES if b.len() >= 8 => {
+                let (offset, n) = (le::read_u32(b, 0) as usize, le::read_u32(b, 4) as usize);
+                let bytes = b.get(8..).filter(|x| x.len() == n).ok_or(DIVERGED)?;
+                if offset != usize::from(self.flows[i].st.recv_len) {
                     return Err(DIVERGED);
                 }
                 let mut cond = TcsCond::Free;
-                let mut at = have;
+                let mut at = 0;
                 while at < n {
                     let k = (n - at).min(TCS_SEG_CHUNK);
                     let seq = self.flows[i].st.rcv_nxt;
@@ -3755,8 +3858,11 @@ impl TcStack {
                 Ok(cond)
             }
             // `[read_epoch 4][read_seq 8][recv_expected 4][partial_len 4]
-            //  [partial][type 1][plain_len 2][plain]`: one record consumed,
-            // its sequence already past it, and what it opened to.
+            //  [partial][type 1][len 2][bytes]`: one record consumed, its
+            // sequence already past it, and what it opened to: session
+            // plaintext sealed under the flow's key (carried here as the
+            // delivery, opened only by `tls`), an alert's two bytes in the
+            // clear.
             sc::DELTA_TLS_RECORD_IN if b.len() >= 20 => {
                 let (ep, next_seq, part) = (
                     le::read_u32(b, 0),
@@ -3768,11 +3874,18 @@ impl TcStack {
                     .get(20 + part..)
                     .filter(|t| t.len() >= 3)
                     .ok_or(UNREPRESENTABLE)?;
-                let (ctype, plen) = (t[0], usize::from(le::read_u16(t, 1)));
-                let plain = t.get(3..).filter(|x| x.len() == plen).ok_or(DIVERGED)?;
-                if ctype == TCS_NOT_CARRIED || plen > TS_DELIV_BYTES {
+                let (ctype, clen) = (t[0], usize::from(le::read_u16(t, 1)));
+                let carried = t.get(3..).filter(|x| x.len() == clen).ok_or(DIVERGED)?;
+                if ctype == TCS_NOT_CARRIED || clen > TS_DELIV_BYTES {
                     return Err(UNREPRESENTABLE);
                 }
+                // Sealed bytes are at least the seal; the plaintext is what
+                // the worker is handed.
+                let clear = if ctype == TCS_CT_ALERT {
+                    clen
+                } else {
+                    clen.checked_sub(TS_DELIV_SEAL).ok_or(DIVERGED)?
+                };
                 let st = &self.flows[i].st;
                 let have = usize::from(st.recv_len);
                 if part >= have || st.recv[have - part..have] != *partial || next_seq == 0 {
@@ -3781,9 +3894,9 @@ impl TcStack {
                 let consume = (have - part) as u16;
                 // Application data after the peer's close_notify is not
                 // handed up (RFC 8446 §6.1), so it is no delivery.
-                let delivers = ctype == TCS_CT_APPLICATION && plen > 0 && !st.close_notify_rcvd;
+                let delivers = ctype == TCS_CT_APPLICATION && clear > 0 && !st.close_notify_rcvd;
                 let deliv = if delivers { st.next_delivery } else { 0 };
-                let body: &[u8] = if delivers { plain } else { &[] };
+                let body: &[u8] = if delivers { carried } else { &[] };
                 let m = md_rx_record(
                     &mut pl,
                     consume,
@@ -3794,7 +3907,7 @@ impl TcStack {
                 )
                 .ok_or(DIVERGED)?;
                 let mut cond = self.md_emit(i, MdKind::RxRecord, &pl[..m], out)?;
-                if ctype == TCS_CT_ALERT && plain.get(1) == Some(&0) {
+                if ctype == TCS_CT_ALERT && carried.get(1) == Some(&0) {
                     // close_notify.
                     let m = md_dir(&mut pl, MD_DIR_IN).ok_or(DIVERGED)?;
                     cond = self.md_emit(i, MdKind::CloseNotify, &pl[..m], out)?;
@@ -3829,6 +3942,9 @@ impl TcStack {
             }
             // The window slid; the record's send buffer slides on `ip`'s ACKED.
             sc::DELTA_TLS_RETX_ACK => Ok(TcsCond::Free),
+            // The primary's lease heartbeat: nothing moves, but the standby
+            // acknowledges it and its mark at the directory stays current.
+            sc::DELTA_LEASE_RENEW if b.is_empty() => self.md_emit(i, MdKind::Lease, &[], out),
             // Our close_notify, its ciphertext the RECORD_OUT before it.
             sc::DELTA_TLS_CLOSE_SENT if b.is_empty() => {
                 if self.flows[i].st.close_notify_sent {
@@ -4020,8 +4136,12 @@ impl TcStack {
         let (flow, tf, e, h) = (c.flow_id(), c.tls_flow, c.layer_epoch, c.handle);
         let reason = [sc::ABORT_MIRROR_LOST];
         let parts: [&[u8]; 1] = [&reason];
-        let _ = tcs_layer(out, TcsPort::Ip, sc::CMD_SC_ABORT, &flow, e, &parts);
-        let _ = tcs_layer(out, TcsPort::Tls, sc::CMD_SC_ABORT, &tf, e, &parts);
+        if tcs_layer(out, TcsPort::Ip, sc::CMD_SC_ABORT, &flow, e, &parts) {
+            c.abort_owed[0] = c.abort_owed[0].saturating_add(1);
+        }
+        if tcs_layer(out, TcsPort::Tls, sc::CMD_SC_ABORT, &tf, e, &parts) {
+            c.abort_owed[1] = c.abort_owed[1].saturating_add(1);
+        }
         self.counters.mirrors_lost += 1;
         self.counters.last_refusal = tcs_why::MIRROR | why;
         let detail = core::mem::take(&mut self.lost_detail);
@@ -4031,7 +4151,7 @@ impl TcStack {
             tc_st::UNSUPPORTED,
             tcs_why::MIRROR | why,
             h,
-            if matches!(why, tcs_lost::BOUNDS | tcs_lost::LAYER) {
+            if matches!(why, tcs_lost::BOUNDS | tcs_lost::LAYER | tcs_lost::DIVERGED) {
                 detail
             } else {
                 0
@@ -4313,7 +4433,7 @@ impl TcStack {
                 if body.len() < 6 {
                     // `ip` holds no live connection on that tuple and
                     // reserved a shadow: undo it, the flow is not here.
-                    let _ = tcs_abort(out, TcsPort::Ip, &flow, e);
+                    let _ = self.abort_half(i, TcsPort::Ip, &flow, e, out);
                     return self.fail(i, tc_st::NOT_READY, 0, now_ms, out);
                 }
                 let conn = le::read_u16(body, 4);
@@ -4324,17 +4444,18 @@ impl TcStack {
                 }
                 let tf = c.tls_flow;
                 let profile = tcs_profile(c.role, c.mode);
+                let lease = c.lease_ms.to_le_bytes();
                 next!(
                     PrepTls,
                     TcsPort::Tls,
                     sc::CMD_SC_PAIR_PREPARE,
                     &tf,
-                    &[&[sc::CT_TLS, profile], &tcs_ct_tls_digest()]
+                    &[&[sc::CT_TLS, profile], &tcs_ct_tls_digest(), &lease]
                 );
             }
             (PrepTls, false, sc::CR_PAIR_PREPARED) => {
                 if !ok {
-                    let _ = tcs_abort(out, TcsPort::Ip, &flow, e);
+                    let _ = self.abort_half(i, TcsPort::Ip, &flow, e, out);
                     return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
                 }
                 self.done(i, 0, now_ms, out);
@@ -4484,12 +4605,17 @@ impl TcStack {
                 if !ok {
                     return self.fail(i, tc_st::NOT_READY, status, now_ms, out);
                 }
+                let lease = self.flows[i].lease_ms.to_le_bytes();
                 next!(
                     ShadowTls,
                     TcsPort::Tls,
                     sc::CMD_SC_PAIR_PREPARE,
                     &tls_flow,
-                    &[&[sc::CT_TLS, sc::PROFILE_PLANNED], &tcs_ct_tls_digest()]
+                    &[
+                        &[sc::CT_TLS, sc::PROFILE_PLANNED],
+                        &tcs_ct_tls_digest(),
+                        &lease
+                    ]
                 );
             }
             (ShadowTls, false, sc::CR_PAIR_PREPARED) => {
@@ -4608,7 +4734,7 @@ impl TcStack {
                 let conn = le::read_u16(body, 4);
                 let c = &mut self.flows[i];
                 c.conn_id = conn;
-                let (ne, fg) = (c.new_epoch, c.fence_gen);
+                let (ne, fg, floor) = (c.new_epoch, c.fence_gen, c.floor);
                 c.step = ActivateTls;
                 c.deadline = now_ms + TCS_JOB_MS;
                 let ok = tcs_layer(
@@ -4617,7 +4743,7 @@ impl TcStack {
                     sc::CMD_SC_ACTIVATE,
                     &tls_flow,
                     ne,
-                    &[&fg.to_le_bytes(), &conn.to_le_bytes()],
+                    &[&fg.to_le_bytes(), &floor.to_le_bytes(), &conn.to_le_bytes()],
                 );
                 if !ok {
                     self.fail(i, tc_st::NOT_READY, 0, now_ms, out);

@@ -405,6 +405,39 @@ pub use super::super::super::registry::msg::session_ctrl::MSG_SC_RELOCATED;
 // a quiesce the checkpoint was taken under. In the planned profile deltas
 // are asynchronous and the synchronous cut at CUT_EXPORT is what makes the
 // standby exact.
+//
+// Ownership under partition: a primary never writes under a counter its
+// standby may still hold. A strict primary whose standby stops
+// acknowledging (`CONT_HORIZON_MS`) abandons the mirror and tells the
+// coordinator (`CONTINUITY{ABORTED}`), but what its horizons held stays
+// held — and a session that must end meanwhile ends with a transport abort
+// (`net_proto::CLOSE_ABORT`, the consumer told `CLOSED_TRUNCATED`), never a
+// close_notify, which is itself a record at the contested counter — until
+// one of two things frees it: the coordinator's verdict (its own `ABORT`
+// naming the flow), or the standby's lease lapsing: `lease_ms` from
+// PAIR_PREPARE, plus `CONT_LEASE_SKEW_MS`, on the primary's own clock since
+// the last DELTA_ACK. The directory, for its part, refuses ACTIVATE of a
+// shadow whose lease lapsed without renewal (the `session.reservation`
+// authority: the standby's mirror mark renews it, ACTIVATE checks it beside
+// the fence generation).
+// A transport whose counter is on the wire and drawn from a reservation
+// (CT_QUIC) needs none of this: it continues inside the block it holds and
+// takes a fresh block from the directory when it runs out, never granting
+// itself one; ACTIVATE carries the directory's floor.
+//
+// Integrity and confidentiality on this surface: the sealed continuity
+// object binds its flow, ownership epoch, checkpoint generation and
+// counter floor in its AEAD's associated data, and a key-update delta's
+// sealed set binds its delta number, so neither can be re-presented under
+// another generation, number or counter. The frames themselves (chunks,
+// deltas, acknowledgements) carry digests, not keyed tags: their integrity
+// is the carrier's — a kernel channel between two modules of one graph, or
+// between hosts the authenticated resumed remote channel
+// (`transport_continuity::tc_cap::REMOTE_CHANNEL`). Application plaintext
+// crosses this surface only sealed under the flow's key (CT_TLS: the
+// strict RECORD_IN's record body and the deliveries a record carries, each
+// bound to its stream offset; CT_QUIC: the record's stream buffers inside
+// the sealed set) — the carrier sees ciphertext only.
 
 /// Transport codes carried by PAIR_PREPARE and the checkpoint manifest.
 pub const CT_TCP: u8 = 1;
@@ -440,10 +473,14 @@ pub const DELTA_TCP_TIMERS: u8 = 4;
 pub const DELTA_TLS_RECORD_OUT: u8 = 5;
 /// TLS: inbound record consumed — read sequence advanced, partial
 /// record bytes retained. Under the strict profile the record is opened
-/// first, and the delta also carries its inner content type and plaintext
-/// (`[type:1][plain_len:2 LE][plain]` after the partial bytes, type 0xFF
+/// first, and the delta also carries its inner content type and plaintext,
+/// sealed under the flow's key and bound to this delta and the record
+/// (`[type:1][sealed_len:2 LE][sealed]` after the partial bytes, type 0xFF
 /// with none when the plaintext is longer than `tls` carries), which is
-/// held undelivered until acknowledged.
+/// held undelivered until acknowledged. An alert is control, not session
+/// plaintext: its two bytes cross in the clear (`[21][2][level]
+/// [description]`), so the anchor and the shadow read a close_notify
+/// without the flow's key.
 pub const DELTA_TLS_RECORD_IN: u8 = 6;
 /// TLS: key update barrier — new secret installed (sealed) and the
 /// counters reset; the primary does not emit in the new epoch until
@@ -465,8 +502,9 @@ pub const DELTA_QUIC_KEY_PHASE: u8 = 10;
 pub const DELTA_TLS_RETX_ACK: u8 = 11;
 /// TLS, strict profile: inbound bytes received but not yet forming a whole
 /// record. Mirrored on arrival so a takeover between two records does not
-/// lose the head of the next one.
-///   [recv_len: 4 LE][bytes: recv_len]
+/// lose the head of the next one: the bytes appended, at their offset in
+/// the partial record, which the standby must hold exactly that long.
+///   [offset: 4 LE][len: 4 LE][bytes: len]
 pub const DELTA_TLS_RECV_BYTES: u8 = 12;
 /// TLS, strict profile: what the clear-side consumer has consumed, a
 /// cumulative count of records handed up — those whose plaintext ends at or
@@ -493,6 +531,11 @@ pub const DELTA_TCP_CLOSED: u8 = 14;
 /// transport FIN that follows is `ip`'s SEND with its FIN flag. A session
 /// that sent it stays exportable (CT_TLS `close_notify` bit 0).
 pub const DELTA_TLS_CLOSE_SENT: u8 = 16;
+/// Lease renewal (no payload): a strict primary with nothing else to mirror
+/// emits one every half lease so the standby's acknowledgement keeps its
+/// lease current at the directory. A standby applies it as a no-op and
+/// acknowledges it; a relay carries it like any delta.
+pub const DELTA_LEASE_RENEW: u8 = 17;
 // Commands 0x8B and up on `cont_in` are a provider's own too.
 
 /// Abort reasons (`ABORT` `reason`, `CONTINUITY{ABORTED}` body).
@@ -523,6 +566,15 @@ pub const ABORT_HORIZON_BUDGET: u8 = 7;
 ///   [codec_digest: 32]                 SHA-256 of the codec layout the
 ///                                      primary will emit; mismatch is
 ///                                      refused before any bytes move
+///   [lease_ms:      4 LE]              the standby's lease: how long after
+///                                      its last acknowledged delta the
+///                                      directory may still activate its
+///                                      shadow (§Ownership under partition).
+///                                      Required non-zero under
+///                                      PROFILE_CRASH_CONTINUOUS for a
+///                                      transport whose record counter is
+///                                      not on the wire (CT_TLS); zero
+///                                      otherwise
 pub use super::super::super::registry::msg::session_ctrl::CMD_SC_PAIR_PREPARE;
 
 /// Open a checkpoint transfer into a prepared shadow. A generation the
@@ -621,6 +673,16 @@ pub use super::super::super::registry::msg::session_ctrl::CMD_SC_EMISSION_ARM;
 ///   [flow_id:      16 BE]
 ///   [new_epoch:     4 LE]
 ///   [fence_gen:     4 LE]
+///   [floor:         8 LE]              the directory's committed floor for
+///                                      the flow's send counter: the end of
+///                                      every block it ever granted the old
+///                                      emitter (CT_QUIC resumes its
+///                                      1-RTT packet numbers from it, never
+///                                      from the shadow's mirrored view, and
+///                                      refuses a floor below that view);
+///                                      zero for CT_TCP and CT_TLS, whose
+///                                      counters the directory does not
+///                                      grant
 ///   [conn_id:       2 LE]              optional: the live connection id
 ///                                      a layered provider (tls over the
 ///                                      standby's ip) binds the imported
@@ -691,8 +753,13 @@ pub use super::super::super::registry::msg::session_ctrl::CMD_SC_TOMBSTONE;
 ///   [epoch:         4 LE]              the ownership epoch it seals under
 ///   [op:            1]                 custody::ATTEST / WRAP / UNWRAP
 ///   [body: ...]                        ATTEST: [challenge:32]
-///                                      WRAP:   [challenge:32][evidence]
+///                                      WRAP:   [challenge:32][signer:65]
+///                                              [evidence]
 ///                                      UNWRAP: [name:16][wrapped]
+/// WRAP's `signer` is the custody identity the coordinator's authority
+/// vouched for as the standby host's (its verdict carries it): the
+/// evidence must be signed by that key, and name it as its signer. The key
+/// the evidence itself carries decides nothing.
 pub use super::super::super::registry::msg::session_ctrl::CMD_SC_CUSTODY;
 
 /// The custody exchange's operations and bytes (`CMD_SC_CUSTODY`).
@@ -799,7 +866,7 @@ pub const END_CLOSED: u8 = 2;
 
 /// Fixed-size continuity payload lengths.
 pub const FLOW_ID_BYTES: usize = 16;
-pub const PAIR_PREPARE_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 1 + 1 + 32;
+pub const PAIR_PREPARE_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 1 + 1 + 32 + 4;
 pub const CHECKPOINT_BEGIN_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4 + 4 + 32;
 pub const CHECKPOINT_NEXT_HEADER_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4 + 4;
 pub const CHECKPOINT_COMMIT_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4 + 4;
@@ -808,7 +875,7 @@ pub const DELTA_ACK_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4 + 4;
 pub const QUIESCE_BEGIN_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4;
 pub const FLOW_HEADER_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES;
 pub const CUT_IMPORT_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4 + 32;
-pub const ACTIVATE_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4;
+pub const ACTIVATE_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 4 + 8;
 pub const ABORT_PAYLOAD_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 1;
 pub const CONTINUITY_HEADER_LEN: usize = FLOW_ID_BYTES + EPOCH_BYTES + 1 + 1;
 /// Largest checkpoint chunk a provider emits on `cont_out`.

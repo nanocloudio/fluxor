@@ -1,5 +1,7 @@
 //! IPv4 protocol — header parsing, building, and checksum.
 
+use super::csum;
+
 /// IPv4 header minimum length (no options)
 pub const IPV4_HEADER_LEN: usize = 20;
 
@@ -72,19 +74,7 @@ pub unsafe fn parse_ipv4(data: *const u8, len: usize) -> Option<Ipv4Header> {
 /// # Safety
 /// `data` must point to at least `len` valid bytes.
 pub unsafe fn checksum(data: *const u8, len: usize) -> u16 {
-    let mut sum: u32 = 0;
-    let mut i = 0;
-    while i + 1 < len {
-        sum += ((*data.add(i) as u32) << 8) | (*data.add(i + 1) as u32);
-        i += 2;
-    }
-    if i < len {
-        sum += (*data.add(i) as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
+    csum::finish(csum::sum(0, data, len))
 }
 
 /// Build an IPv4 header at `dst`. Does NOT set checksum — call finalize_checksum after.
@@ -183,23 +173,12 @@ pub unsafe fn verify_transport_checksum(
     if len > u16::MAX as usize {
         return false;
     }
-    let mut sum = pseudo_header_sum(src_ip, dst_ip, protocol, len as u16);
-    let mut i = 0;
-    while i + 1 < len {
-        sum += ((*data.add(i) as u32) << 8) | (*data.add(i + 1) as u32);
-        i += 2;
-    }
-    if i < len {
-        sum += (*data.add(i) as u32) << 8;
-    }
-    finalize_checksum(sum) == 0
+    let sum = pseudo_header_sum(src_ip, dst_ip, protocol, len as u16);
+    csum::finish(csum::sum(sum, data, len)) == 0
 }
 
 /// Finalize a checksum accumulator to a 16-bit ones-complement value.
 #[inline(never)]
-pub fn finalize_checksum(mut sum: u32) -> u16 {
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
+pub fn finalize_checksum(sum: u32) -> u16 {
+    csum::finish(sum)
 }

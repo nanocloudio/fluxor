@@ -50,6 +50,7 @@ extern "C" fn trap_signal_handler(sig: i32, _info: *mut libc::siginfo_t, ctx: *m
         };
         let trap = brk_immediate(insn).and_then(ModuleTrap::from_immediate);
         let regs = [mc.regs[0], mc.regs[1], mc.regs[2], mc.regs[3]];
+        let lr = mc.regs[30] as usize;
         let located = match trap {
             // SAFETY: the module's code is mapped for the life of the process.
             Some(ModuleTrap::Panic) => unsafe {
@@ -63,6 +64,12 @@ extern "C" fn trap_signal_handler(sig: i32, _info: *mut libc::siginfo_t, ctx: *m
             }
             (Some(_), None) => {
                 let _ = write!(line, "[trap] module {module} panic at pc=0x{pc:x}");
+                if in_code {
+                    let _ = write!(line, " (image offset 0x{:x})", pc - code_base);
+                }
+                if lr >= code_base && lr < code_base + code_size {
+                    let _ = write!(line, " from image offset 0x{:x}", lr - code_base);
+                }
             }
             (None, _) => {
                 let _ = write!(

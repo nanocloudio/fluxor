@@ -7,9 +7,9 @@
 //! first `CONN_FIRST` connections live inline in module state (always
 //! available — the table's `min`), and further `CONN_CHUNK`-slot chunks are
 //! granted by `resource::ELASTIC_ALLOC` as the allocator runs out (the
-//! `max`). Committing the whole table would cost `MAX_TCP_CONNS × ~2.2 KiB`
-//! — ~137 MiB on aarch64 — of the kernel state arena for a table a typical
-//! graph uses a few dozen slots of; inline it costs ~1.1 MiB.
+//! `max`). Committing the whole table would cost `MAX_TCP_CONNS × ~6 KiB`
+//! — ~375 MiB on aarch64 — of the kernel state arena for a table a typical
+//! graph uses a few dozen slots of; inline it costs ~3 MiB.
 //!
 //! Slots at or past [`ConnArena::len`] are unbacked memory: every access
 //! driven by a slot number that did not come from this module's own
@@ -19,10 +19,10 @@
 //! so `len()` never shrinks and a slot once valid stays valid.
 //!
 //! What can actually be granted is bounded by the elastic region, not by
-//! `MAX_TCP_CONNS`: at 16 MiB on the process hosts and bcm2712 (the kernel's
+//! `MAX_TCP_CONNS`: at 64 MiB on the process hosts and bcm2712 (the kernel's
 //! `ELASTIC_REGION_SIZE` in `kernel::config`, shared with every other elastic-region
-//! pool, TLS sessions among them) a 256-slot chunk rounds to ~576 KiB, so
-//! roughly 28 chunks — ~7k slots on top of the inline block — until that
+//! pool, TLS sessions among them) a 256-slot chunk rounds to ~1.5 MiB, so
+//! roughly 40 chunks — ~10k slots on top of the inline block — until that
 //! kernel constant is raised. A denial is counted and the arrival refused, never a fault.
 //!
 //! On embedded targets the inline block IS the whole table (`CONN_FIRST ==
@@ -38,8 +38,8 @@ pub const CONN_FIRST: usize = 512;
 #[cfg(any(not(target_arch = "aarch64"), feature = "small_table"))]
 pub const CONN_FIRST: usize = tcp::MAX_TCP_CONNS;
 
-/// Connections per elastic grant (~563 KiB, which the kernel rounds up to
-/// nine 64 KiB quanta).
+/// Connections per elastic grant (~1.5 MiB, which the kernel rounds up to
+/// whole 64 KiB quanta).
 #[cfg(all(target_arch = "aarch64", not(feature = "small_table")))]
 const CONN_CHUNK: usize = 256;
 #[cfg(any(not(target_arch = "aarch64"), feature = "small_table"))]

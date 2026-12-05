@@ -35,11 +35,15 @@
 // RFC 4303 §3.4.3), so a replayed packet is refused, a reordered one inside
 // the window is not, and one ingress host's sequence cannot shadow
 // another's. A window is made only for a packet whose tag verified, so a
-// sender outside the cell cannot fill them. The window lives as long as the
-// receiver: a sender that starts again must carry on above the sequence it
-// reached (the module starts from wall-clock time for that), and a receiver
-// that starts again takes any sequence once more — what bounds replay
-// across a receiver restart is the key's lifetime, not the window.
+// sender outside the cell cannot fill them, and a window nothing has
+// opened for `RT_WINDOW_IDLE_S` is given up: to another host when the
+// slots are full, or reset for its own host's next packet, so a sender
+// that starts again below the sequence it reached (its clock stepped back)
+// is taken after that idle rather than refused for the receiver's life. A
+// sender that starts again normally carries on above its last sequence
+// (the module starts from wall-clock time for that). A receiver that
+// starts again takes any sequence once more — what bounds replay across a
+// receiver restart, or across an idle window, is the key's lifetime.
 //
 // Needs `Sha256` in scope. `no_std`, allocation-free.
 
@@ -52,6 +56,8 @@ pub const RT_OVERHEAD: usize = RT_HEAD + RT_TAG;
 pub const RT_PORT: u16 = 4791;
 /// Ingress hosts a receiver holds windows for.
 pub const RT_HOSTS: usize = 16;
+/// Seconds a window nothing has opened for is kept before it is given up.
+pub const RT_WINDOW_IDLE_S: u32 = 300;
 
 /// What the tunnel authenticates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -163,6 +169,8 @@ pub struct RtWindow {
     pub live: bool,
     pub top: u64,
     pub bits: u64,
+    /// When a packet last opened in it.
+    pub last_s: u32,
 }
 
 impl RtWindow {
@@ -206,6 +214,7 @@ impl RtWindows {
                 live: false,
                 top: 0,
                 bits: 0,
+                last_s: 0,
             }; RT_HOSTS],
         }
     }
@@ -217,14 +226,16 @@ impl Default for RtWindows {
     }
 }
 
-/// Verify `b` under `key` and its ingress host's window; the context and
-/// inner packet only if both pass (the window advances only then).
+/// Verify `b` under `key` and its ingress host's window at `now_s`; the
+/// context and inner packet only if both pass (the window advances only
+/// then).
 pub fn rt_open<'a>(
     key: &[u8; 32],
     b: &'a [u8],
     win: &mut RtWindows,
+    now_s: u32,
 ) -> Result<RtOpened<'a>, RtWhy> {
-    rt_open_mac(&mut |d| Some(rt_hmac(key, d)), b, win)
+    rt_open_mac(&mut |d| Some(rt_hmac(key, d)), b, win, now_s)
 }
 
 /// [`rt_open`] with the tag made by `mac` (see [`rt_seal_mac`]).
@@ -232,6 +243,7 @@ pub fn rt_open_mac<'a, M: FnMut(&[u8]) -> Option<[u8; 32]>>(
     mac: &mut M,
     b: &'a [u8],
     win: &mut RtWindows,
+    now_s: u32,
 ) -> Result<RtOpened<'a>, RtWhy> {
     if b.len() < RT_OVERHEAD + 1 || b[0..2] != RT_MAGIC || b[2] != RT_VERSION || b[3] != 0 {
         return Err(RtWhy::Malformed);
@@ -261,25 +273,55 @@ pub fn rt_open_mac<'a, M: FnMut(&[u8]) -> Option<[u8; 32]>>(
     ctx.rx_queue = b[43];
     g.copy_from_slice(&b[44..52]);
     let seq = u64::from_be_bytes(g);
+    let idle = |w: &RtWindow| w.live && now_s.wrapping_sub(w.last_s) >= RT_WINDOW_IDLE_S;
     let slot = match win
         .w
         .iter()
         .position(|w| w.live && w.host == ctx.ingress_host)
     {
+        Some(i) if idle(&win.w[i]) => {
+            // Nothing opened in it for the idle bound: the host starts
+            // its window again.
+            win.w[i].top = 0;
+            win.w[i].bits = 0;
+            i
+        }
         Some(i) => i,
         None => {
-            let i = win.w.iter().position(|w| !w.live).ok_or(RtWhy::Capacity)?;
+            // A free slot, else the one idle longest past the bound.
+            let i = match win.w.iter().position(|w| !w.live) {
+                Some(i) => i,
+                None => {
+                    let mut best = RT_HOSTS;
+                    let mut best_idle = 0u32;
+                    let mut k = 0;
+                    while k < RT_HOSTS {
+                        let since = now_s.wrapping_sub(win.w[k].last_s);
+                        if idle(&win.w[k]) && (best == RT_HOSTS || since > best_idle) {
+                            best = k;
+                            best_idle = since;
+                        }
+                        k += 1;
+                    }
+                    if best == RT_HOSTS {
+                        return Err(RtWhy::Capacity);
+                    }
+                    best
+                }
+            };
             win.w[i] = RtWindow {
                 host: ctx.ingress_host,
                 live: true,
                 top: 0,
                 bits: 0,
+                last_s: now_s,
             };
             i
         }
     };
     win.w[slot].check(seq)?;
     win.w[slot].mark(seq);
+    win.w[slot].last_s = now_s;
     Ok(RtOpened {
         ctx,
         seq,

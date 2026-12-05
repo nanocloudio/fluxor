@@ -85,14 +85,19 @@ impl TcpState {
 /// Reorder buffer: number of slots and bytes per slot.
 // Out-of-order segments are held here until the gap ahead of them arrives; a
 // segment that does not fit is dropped and retransmitted, so depth trades
-// throughput under loss for resident memory rather than correctness. Four
-// 512-byte slots are 2 KiB per connection, which on RP2040 is the difference
-// between `ip` at 28,352 B and 20,600 B — measured.
+// throughput under loss for resident memory rather than correctness. On
+// aarch64 a slot holds a whole segment (one MSS), so a bulk flow with one
+// loss keeps the four segments behind it; four such slots are 5.7 KiB per
+// connection. On the RPs a slot is 512 bytes (256 on RP2040, where four
+// 512-byte slots are the difference between `ip` at 28,352 B and 20,600 B —
+// measured), which holds the small segments those links carry.
 #[cfg(not(fluxor_abi = "thumbv6m"))]
 pub const REORDER_SLOTS: usize = 4;
 #[cfg(fluxor_abi = "thumbv6m")]
 pub const REORDER_SLOTS: usize = 2;
-#[cfg(not(fluxor_abi = "thumbv6m"))]
+#[cfg(target_arch = "aarch64")]
+pub const REORDER_SLOT_BYTES: usize = MSS as usize;
+#[cfg(all(not(target_arch = "aarch64"), not(fluxor_abi = "thumbv6m")))]
 pub const REORDER_SLOT_BYTES: usize = 512;
 #[cfg(fluxor_abi = "thumbv6m")]
 pub const REORDER_SLOT_BYTES: usize = 256;
@@ -198,11 +203,29 @@ pub struct TcpConn {
     /// `tcp_idle_s` (0 = never) so a peer that goes silent is closed rather
     /// than holding its slot until it chooses to leave.
     pub idle_timer: u16,
-    /// 50 ms ticks spent in CloseWait — the peer has closed and the
-    /// consumer has not yet answered with CMD_CLOSE. Bounded by
-    /// `CLOSE_WAIT_TICKS` so a consumer that never closes cannot pin the
-    /// slot (net_proto's release rule, `CLOSED_ID_GRACE_MS`).
+    /// 50 ms ticks spent in CloseWait with the consumer neither sending nor
+    /// closing — the peer has closed and the consumer has not yet answered
+    /// with CMD_CLOSE. Bounded by `CLOSE_WAIT_TICKS` so a consumer that
+    /// never closes cannot pin the slot (net_proto's release rule,
+    /// `CLOSED_ID_GRACE_MS`); a `CMD_SEND` restarts it, since a consumer
+    /// still writing its half is not one that forgot to close.
     pub closewait_timer: u16,
+    /// Consecutive retransmissions, zero-window probes or keepalive probes
+    /// the peer has not answered. An acknowledgement that moves `SND.UNA`,
+    /// opens the window or answers a probe clears it; `tcp_retries` of them
+    /// end the connection (RFC 9293 §3.8.3's R2).
+    pub retries: u8,
+    /// The consumer's orderly close is owed once the staged bytes have gone
+    /// (RFC 9293 §3.10.4: CLOSE after every queued SEND), or the FIN could
+    /// not be queued yet.
+    pub fin_pending: bool,
+    /// On the push queue (`push_queue`): staged bytes or a pending FIN wait
+    /// on this connection, and the step's drain will try them.
+    pub queued: bool,
+    /// What the lane had read when this released id was reserved
+    /// (`release_told_gone`): the id is handed out again only once the lane
+    /// has read past every command that could have named it.
+    pub lane_mark: u32,
 
     // NewReno congestion control
     pub cwnd: u16,         // congestion window (bytes)
@@ -251,11 +274,14 @@ pub struct TcpConn {
     /// module keeps nothing; without it the bytes in flight are held in the
     /// connection's send buffer (`sbuf`).
     pub flags: u8,
-    /// The send buffer: the pool block holding the bytes sent and not yet
-    /// acknowledged (`SBUF_NONE` while the connection holds none), the ring
-    /// offset of its oldest byte, that byte's sequence number and how many
-    /// bytes it holds. A block is taken when a burst starts and given back
-    /// when everything in it is acknowledged (`send_pool.rs`).
+    /// The send buffer: the pool block holding `[sbuf_seq, sbuf_seq +
+    /// sbuf_len)` — the bytes sent and not yet acknowledged, for a
+    /// connection whose consumer keeps no copy, and after `SND.NXT` the
+    /// bytes staged and not yet sent — `SBUF_NONE` while the connection
+    /// holds none; the ring offset of its oldest byte, that byte's sequence
+    /// number and how many bytes it holds. A block is taken when a burst
+    /// starts and given back when everything in it is acknowledged and sent
+    /// (`send_pool.rs`).
     pub sbuf: u16,
     pub sbuf_head: u32,
     pub sbuf_seq: u32,
@@ -274,6 +300,10 @@ pub struct TcpConn {
     /// Bounds how much traffic one connection can make this host emit in
     /// response to spoofed in-window RSTs and SYNs.
     pub chal_budget: u8,
+    /// Acknowledgements left this refill window for segments outside the
+    /// receive window (`OLD_SEGMENT_ACK_BUDGET`, refilled with
+    /// `chal_budget`).
+    pub ack_budget: u8,
 
     /// Observability: monotonic-micros start of this connection's
     /// `tcp.connection` span, latched at accept when the telemetry port is
@@ -323,6 +353,10 @@ impl TcpConn {
             timewait_timer: 0,
             idle_timer: 0,
             closewait_timer: 0,
+            retries: 0,
+            fin_pending: false,
+            queued: false,
+            lane_mark: 0,
             cwnd: INITIAL_CWND,
             ssthresh: 0xFFFF,
             dup_ack_count: 0,
@@ -346,6 +380,7 @@ impl TcpConn {
             connect_tag: 0,
             sampled_flags: 0,
             chal_budget: CHALLENGE_ACK_PEER_BUDGET,
+            ack_budget: OLD_SEGMENT_ACK_BUDGET,
             span_start_us: 0,
             trace_id: [0; 16],
             span_id: [0; 8],
@@ -362,6 +397,36 @@ impl TcpConn {
 /// `TcpConn::sbuf` while the connection holds no send buffer.
 pub const SBUF_NONE: u16 = u16::MAX;
 
+/// Bytes of `c`'s send buffer not yet sent: those from `SND.NXT` to its
+/// end (0 without a buffer).
+#[inline]
+pub fn staged(c: &TcpConn) -> u32 {
+    if c.sbuf == SBUF_NONE {
+        return 0;
+    }
+    let sent = c.snd_nxt.wrapping_sub(c.sbuf_seq);
+    c.sbuf_len.saturating_sub(sent)
+}
+
+/// `tcp_retries` when the graph declares none: the retransmissions, zero
+/// window probes or keepalive probes that go unanswered before the
+/// connection is given up — on the doubling RTO schedule from one second,
+/// about four minutes (RFC 1122 §4.2.3.5 asks for at least 100 s).
+pub const RETRIES_DEFAULT: u8 = 8;
+
+/// `tcp_fin_wait_s` when the graph declares none: how long FIN-WAIT-2 waits
+/// for the peer's FIN once ours is acknowledged.
+pub const FIN_WAIT_S_DEFAULT: u16 = 60;
+
+/// `tcp_keepalive_s` when the graph declares none: a minute of silence
+/// before a probe where the table is large and a dead peer's slot is
+/// cheap to find; none on an MCU-class target, whose few slots the idle
+/// close and the consumer's own lifetime bound.
+#[cfg(target_arch = "aarch64")]
+pub const KEEPALIVE_S_DEFAULT: u16 = 60;
+#[cfg(not(target_arch = "aarch64"))]
+pub const KEEPALIVE_S_DEFAULT: u16 = 0;
+
 /// Path MSS used for cwnd accounting (conservative lower bound below Ethernet MTU).
 pub const MSS: u16 = 1460;
 
@@ -375,23 +440,30 @@ pub const INITIAL_CWND: u16 = 10 * MSS;
 
 /// Receive window advertised from the handshake until the first delivery;
 /// from then on `update_rcv_wnd` sizes it from consumer-ring room, up to
-/// `MAX_RCV_WND`.
+/// `MAX_RCV_WND`. On aarch64 it is a peer's initial congestion window
+/// (RFC 6928, ten segments), so its first flight after the handshake is
+/// taken whole; 2 KiB on the RPs.
+#[cfg(target_arch = "aarch64")]
+pub const INITIAL_RCV_WND: u16 = INITIAL_CWND;
+#[cfg(not(target_arch = "aarch64"))]
 pub const INITIAL_RCV_WND: u16 = 2048;
 
 /// Upper bound on the advertised receive window. Bounds how many bytes
 /// the peer may have in flight to us.
 ///
-/// **aarch64** — 4 KiB. The bound is the frame ring INTO `ip`
-/// (`frames_rx`, 32 KiB on bcm2712): every connection's in-flight window
-/// lands in that one ring, and windows that together exceed it overrun it
-/// under concurrent bulk receive — the NIC drops frames and every connection
-/// waits out a retransmit. `update_rcv_wnd` shares the window against the
-/// consumer ring only, so this ceiling is what keeps the sum of windows
-/// of a few concurrent bulk receivers inside the ingress ring.
+/// **aarch64** — 44 segments (64,240 bytes), the largest whole number of
+/// MSS a 16-bit window holds without scaling. `update_rcv_wnd` sizes the
+/// window from consumer-ring room shared between the lane's active
+/// receivers, so the sum of windows on a lane never exceeds its 64 KiB
+/// consumer ring; the frame ring INTO `ip` (`frames_rx`, 256 KiB on
+/// aarch64) holds the windows of four such lanes arriving at once, and so
+/// does every ring ahead of it on the frame path (the NIC's `frames_rx`,
+/// `conn_guard`'s two ports): a narrower ring there would overrun first,
+/// and the build refuses one (`tools/src/ring_demand.rs`).
 ///
 /// **rp2350 / rp2040 / wasm32** — 8 KiB.
 #[cfg(target_arch = "aarch64")]
-pub const MAX_RCV_WND: u16 = 4096;
+pub const MAX_RCV_WND: u16 = 44 * MSS;
 #[cfg(not(target_arch = "aarch64"))]
 pub const MAX_RCV_WND: u16 = 8192;
 
@@ -419,7 +491,8 @@ pub const RTO_MAX: u16 = 60_000;
 pub const RTO_GRANULARITY_MS: u32 = 50;
 
 /// Maximum TCP connections (incl. LISTEN, ESTABLISHED, FIN_WAIT_*,
-/// TIME_WAIT). Each `TcpConn` is ~2.1 KiB (reorder_buf dominates).
+/// TIME_WAIT). Each `TcpConn` is ~6 KiB on aarch64 and ~2.2 KiB on the RPs
+/// (`reorder_buf` dominates).
 ///
 /// Sized per board like the rest of the system: see `abi::config::ip` for
 /// the per-board profile. Tied to `http::MAX_CONCURRENT_CONNS` —
@@ -429,8 +502,8 @@ pub const RTO_GRANULARITY_MS: u32 = 50;
 pub use super::abi::config::ip::MAX_TCP_CONNS;
 /// The `small_table` variant's table: four slots — three datagram endpoints
 /// and one TCP connection — or the profile's table where that is smaller.
-/// Every slot is a whole connection record, some 2.2 KiB with its reorder
-/// buffer, whatever it ends up carrying, so a graph whose traffic is a few
+/// Every slot is a whole connection record, some 6 KiB on aarch64 and 2.2 KiB
+/// on the RPs with its reorder buffer, whatever it ends up carrying, so a graph whose traffic is a few
 /// datagrams pays for four rather than the profile's table.
 #[cfg(feature = "small_table")]
 pub const MAX_TCP_CONNS: usize = if super::abi::config::ip::MAX_TCP_CONNS < 4 {
@@ -439,17 +512,18 @@ pub const MAX_TCP_CONNS: usize = if super::abi::config::ip::MAX_TCP_CONNS < 4 {
     4
 };
 
-/// Data-offset byte written into every emitted TCP header: five 32-bit
-/// words, a 20-byte header, no option area. This stack negotiates no TCP
-/// option in either direction.
+/// Data-offset byte of an emitted TCP header that carries no option: five
+/// 32-bit words, a 20-byte header. Every segment but a SYN is this shape.
 pub const TCP_DATA_OFFSET_BYTE: u8 = 0x50;
 
-/// Half-open occupancy at which the passive-open path stops spending a
-/// connection slot per SYN and answers with a cookie instead. Derived from
-/// the table size, so a profile that resizes the table resizes the watermark
-/// with it: half the table always stays available to completed connections
-/// and to datagram binds, which share it.
-pub const SYN_COOKIE_WATERMARK: u16 = (MAX_TCP_CONNS / 2) as u16;
+/// An emitted SYN or SYN-ACK carries one option, the maximum segment size
+/// this stack receives (RFC 9293 §3.7.1): kind 2, length 4, the size in
+/// network order. Without it a peer sends the 536-byte default. The header
+/// is six words, 24 bytes.
+pub const OPT_MSS: u8 = 2;
+pub const OPT_MSS_LEN: u8 = 4;
+pub const TCP_SYN_HEADER_LEN: usize = TCP_HEADER_LEN + OPT_MSS_LEN as usize;
+pub const TCP_SYN_DATA_OFFSET_BYTE: u8 = 0x60;
 
 /// Low bits of a SYN cookie that carry its epoch ordinal. Two bits give a
 /// validity window of the current epoch plus the preceding one — longer than
@@ -457,15 +531,20 @@ pub const SYN_COOKIE_WATERMARK: u16 = (MAX_TCP_CONNS / 2) as u16;
 pub const SYN_COOKIE_EPOCH_MASK: u32 = 0x3;
 
 /// A SYN cookie reconstructs the whole connection block from the returning
-/// ACK. That holds only while no SYN option is negotiated: an option's value
-/// is not in the ACK, and 32 bits of ISN cannot carry it honestly.
+/// ACK. That holds only while nothing negotiated in the handshake has to be
+/// remembered: a peer's option value is not in the ACK, and 32 bits of ISN
+/// cannot carry it honestly. The one option this stack emits, its own
+/// receive MSS, is a compile-time constant the reconstruction needs no
+/// record of.
 ///
-/// This assertion is the transmit half of that precondition — emitted
-/// headers are exactly `TCP_HEADER_LEN`, option area empty. Adding an option
-/// to an emitted SYN means changing `TCP_DATA_OFFSET_BYTE`, which fails the
-/// build here rather than silently invalidating every cookie.
-/// `cookie_mode_admissible` is the receive half.
+/// These assertions are the transmit half of that precondition — a plain
+/// header is exactly `TCP_HEADER_LEN`, a SYN's exactly the MSS option more.
+/// Adding an option to an emitted SYN means changing
+/// `TCP_SYN_DATA_OFFSET_BYTE`, which fails the build here rather than
+/// silently invalidating every cookie. `cookie_mode_admissible` is the
+/// receive half.
 const _: () = assert!((TCP_DATA_OFFSET_BYTE >> 4) as usize * 4 == TCP_HEADER_LEN);
+const _: () = assert!((TCP_SYN_DATA_OFFSET_BYTE >> 4) as usize * 4 == TCP_SYN_HEADER_LEN);
 
 /// Parsed TCP header
 pub struct TcpHeader {
@@ -527,9 +606,9 @@ pub fn cookie_mode_admissible(hdr: &TcpHeader) -> bool {
     hdr.data_offset == TCP_HEADER_LEN
 }
 
-/// Build a TCP header at `dst`. Does NOT compute checksum — caller must
-/// call `compute_tcp_checksum` after the full segment (header + payload)
-/// is assembled in the frame buffer.
+/// Build a plain TCP header at `dst`; a SYN then takes `add_mss_option`.
+/// Does NOT compute checksum — caller must call `compute_tcp_checksum` after
+/// the full segment (header + payload) is assembled in the frame buffer.
 ///
 /// # Safety
 /// `dst` must point to at least 20 writable bytes.
@@ -570,10 +649,27 @@ pub unsafe fn build_tcp_header(
     TCP_HEADER_LEN
 }
 
+/// Follow the plain header a SYN or SYN-ACK was built with at `dst` by the
+/// MSS option advertising `mss`, the segment size this stack receives from
+/// the peer, and raise the data offset to it. Returns `TCP_SYN_HEADER_LEN`.
+///
+/// # Safety
+/// `dst` must point to at least 24 writable bytes holding a header
+/// `build_tcp_header` built.
+#[inline(never)]
+pub unsafe fn add_mss_option(dst: *mut u8, mss: u16) -> usize {
+    use core::ptr::write_volatile as wv;
+    wv(dst.add(12), TCP_SYN_DATA_OFFSET_BYTE);
+    wv(dst.add(TCP_HEADER_LEN), OPT_MSS);
+    wv(dst.add(TCP_HEADER_LEN + 1), OPT_MSS_LEN);
+    wv(dst.add(TCP_HEADER_LEN + 2), (mss >> 8) as u8);
+    wv(dst.add(TCP_HEADER_LEN + 3), (mss & 0xFF) as u8);
+    TCP_SYN_HEADER_LEN
+}
+
 /// Compute the TCP checksum over a complete segment (header + payload) that
-/// has already been assembled in the frame buffer. Every byte is loaded
-/// through a volatile read so LLVM cannot rewrite the loop as a NEON/TBL
-/// sequence backed by ADRP — which miscompiles in a PIC module.
+/// has already been assembled in the frame buffer, and write it into the
+/// header.
 ///
 /// # Safety
 /// `tcp_start` must point to at least `tcp_seg_len` valid bytes.
@@ -584,37 +680,12 @@ pub unsafe fn compute_tcp_checksum(
     src_ip: u32,
     dst_ip: u32,
 ) {
-    use core::ptr::{read_volatile as rv, write_volatile as wv};
-
-    wv(tcp_start.add(16), 0u8);
-    wv(tcp_start.add(17), 0u8);
-
-    let mut sum: u32 = 0;
-    sum += (src_ip >> 16) & 0xFFFF;
-    sum += src_ip & 0xFFFF;
-    sum += (dst_ip >> 16) & 0xFFFF;
-    sum += dst_ip & 0xFFFF;
-    sum += ipv4::PROTO_TCP as u32;
-    sum += tcp_seg_len as u32;
-
-    let mut i: usize = 0;
-    while i < tcp_seg_len {
-        let b = rv(tcp_start.add(i)) as u32;
-        if (i & 1) == 0 {
-            sum += b << 8;
-        } else {
-            sum += b;
-        }
-        i += 1;
-    }
-
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    let cksum = !(sum as u16);
-
-    wv(tcp_start.add(16), (cksum >> 8) as u8);
-    wv(tcp_start.add(17), (cksum & 0xFF) as u8);
+    *tcp_start.add(16) = 0;
+    *tcp_start.add(17) = 0;
+    let sum = ipv4::pseudo_header_sum(src_ip, dst_ip, ipv4::PROTO_TCP, tcp_seg_len as u16);
+    let cksum = super::csum::finish(super::csum::sum(sum, tcp_start, tcp_seg_len));
+    *tcp_start.add(16) = (cksum >> 8) as u8;
+    *tcp_start.add(17) = (cksum & 0xFF) as u8;
 }
 
 // ============================================================================
@@ -652,6 +723,16 @@ pub const CHALLENGE_ACK_PEER_BUDGET: u8 = 2;
 
 /// Refill period for both buckets, in 50 ms TCP timer ticks (≈1 s).
 pub const CHALLENGE_ACK_REFILL_TICKS: u8 = 20;
+
+/// Acknowledgements one connection may send per refill window for segments
+/// outside its receive window — old duplicates, keepalives, zero-window
+/// probes — which RFC 9293 §3.10.7.4 answers with the current `RCV.NXT`.
+/// A connection's own allowance, not a share of a global one: the ACK goes
+/// to the connection's peer, so one peer's flood of them reaches no one
+/// else and must not silence another connection's keepalives. A healthy
+/// peer needs a few a second (one keepalive or probe per RTO, a duplicate
+/// per lost ACK); a flood past this is answered no further.
+pub const OLD_SEGMENT_ACK_BUDGET: u8 = 16;
 
 /// Sequence space a segment occupies: its payload plus one for each of SYN
 /// and FIN, which are themselves sequenced (RFC 9293 §3.4).
@@ -811,6 +892,38 @@ pub unsafe fn reorder_insert(conn: &mut TcpConn, seq: u32, payload: *const u8, l
     true
 }
 
+/// Drop every reorder slot `rcv_nxt` has passed, and trim one it has
+/// entered to the bytes still ahead of it. A retransmission that
+/// re-segments across a buffered range, or a drain the consumer refused
+/// midway, leaves a slot starting behind `rcv_nxt`: untrimmed it would be
+/// held for the connection's life and its bytes delivered when the
+/// sequence space wraps onto it.
+///
+/// # Safety
+/// `conn.reorder_buf` backs every valid slot.
+pub unsafe fn reorder_purge(conn: &mut TcpConn, rcv_nxt: u32) {
+    let mut i = 0;
+    while i < REORDER_SLOTS {
+        let (valid, seq, len) = {
+            let slot = &conn.reorder_slots[i];
+            (slot.valid, slot.seq, slot.len as usize)
+        };
+        if valid && seq_lt(seq, rcv_nxt) {
+            let end = seq.wrapping_add(len as u32);
+            if seq_lt(rcv_nxt, end) {
+                let skip = rcv_nxt.wrapping_sub(seq) as usize;
+                let buf = conn.reorder_buf.as_mut_ptr().add(i * REORDER_SLOT_BYTES);
+                core::ptr::copy(buf.add(skip), buf, len - skip);
+                conn.reorder_slots[i].seq = rcv_nxt;
+                conn.reorder_slots[i].len = (len - skip) as u16;
+            } else {
+                conn.reorder_slots[i].valid = false;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Borrow the next contiguous reorder slot without consuming it.
 /// The caller must call `reorder_consume_at(seq)` after the bytes
 /// reach the consumer; if delivery is rejected (channel full) the
@@ -890,8 +1003,54 @@ pub fn on_new_ack(conn: &mut TcpConn) {
     }
 }
 
-/// Handler for a duplicate ACK (ack == snd_una, no new data). Returns true
-/// when fast-retransmit should fire.
+/// Whether a segment is a duplicate acknowledgement (RFC 5681 §2): it
+/// carries no data, no SYN or FIN, acknowledges exactly `SND.UNA` while
+/// data is outstanding, and advertises the window unchanged (`wnd` against
+/// `prev_wnd`, the window before this segment) and open. A window update,
+/// a pure ACK with nothing in flight, or the answer to a zero-window probe
+/// is not one, and counting it would start a recovery with nothing to
+/// resend.
+#[inline]
+/// The peer's FIN, at the receive position and counted into `rcv_nxt`,
+/// closes its half: the state that leaves the connection in, with the
+/// timer the new state runs started. In ESTABLISHED the consumer's close
+/// is now owed (CLOSE-WAIT); after our own FIN only the acknowledgement of
+/// ours is awaited (CLOSING), or nothing but the quiet period (TIME-WAIT).
+pub fn peer_fin(conn: &mut TcpConn) {
+    match conn.state {
+        TcpState::FinWait1 => {
+            conn.state = TcpState::Closing;
+            conn.retransmit_timer = 0;
+        }
+        TcpState::FinWait2 => {
+            conn.state = TcpState::TimeWait;
+            conn.timewait_timer = 0;
+        }
+        _ => {
+            conn.state = TcpState::CloseWait;
+            conn.closewait_timer = 0;
+        }
+    }
+}
+
+pub fn is_dup_ack(
+    conn: &TcpConn,
+    flags: u8,
+    ack: u32,
+    wnd: u16,
+    prev_wnd: u16,
+    payload_len: usize,
+) -> bool {
+    payload_len == 0
+        && flags & (SYN | FIN) == 0
+        && ack == conn.snd_una
+        && conn.snd_una != conn.snd_nxt
+        && wnd == prev_wnd
+        && prev_wnd != 0
+}
+
+/// Handler for a duplicate ACK (`is_dup_ack`). Returns true when
+/// fast-retransmit should fire.
 pub fn on_dup_ack(conn: &mut TcpConn) -> bool {
     if conn.in_recovery {
         // Fast recovery inflates the window by each segment that left the

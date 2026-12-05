@@ -56,6 +56,13 @@ declaration.
 - `dnssec` (`off` | `validate`, default `off`) and `dnssec_anchor`
   (repeatable; presentation format, the text `dig DNSKEY` prints, for
   example `"example.com. 257 3 13 <base64 key>"`)
+- `allow` (repeatable `"a.b.c.d/n"`, up to `MAX_ALLOW_PREFIXES`): who may
+  recurse. Local names and the update zone are answered to any source; a
+  query that would be forwarded is accepted from a source inside an `allow`
+  prefix and answered REFUSED from any other. With no entry the forwarder
+  serves the node's own workloads: sources in the non-global IPv4 ranges
+  (private, loopback, link-local, shared address space), which is where a
+  node's workloads are addressed from. `0.0.0.0/0` opens it on purpose.
 
 ## Supported profile
 
@@ -65,11 +72,21 @@ declaration.
 - Names up to `MAX_NAME_LEN` (255) bytes, labels up to `MAX_LABEL_LEN` (63) —
   both registered in [limit_register.md](../../../docs/architecture/limit_register.md).
 - Forwarded queries carry a CSPRNG-drawn upstream transaction id, not the
-  client's. An upstream answer is relayed only when it arrives from the
-  configured upstream address and port with QR set, the expected opcode, and
-  exactly the forwarded question, against a live pending slot.
+  client's, and over UDP leave from the datagram endpoint of their pending
+  slot, closed once the slot is released and bound afresh — on a new
+  ephemeral port — before the slot is used again (`UPSTREAM_PORTS`, one per
+  slot where the provider has the endpoints, one shared on an MCU). An
+  upstream answer is relayed only when it arrives from the configured
+  upstream address and port, on the slot's own endpoint, with QR set, the
+  expected opcode, and exactly the forwarded question, against a live
+  pending slot.
 - `MAX_PENDING` (8) forwarded queries may be outstanding. With every slot live,
   a new query is answered SERVFAIL; accepted work is never displaced.
+- An answer longer than 512 bytes — as much as this module relays; the
+  forwarded query's OPT advertises no more — consumes its slot and is
+  answered to the client as truncated (TC), so the client retries over TCP
+  with its own resolver. Over the encrypted upstream the connection
+  survives it: the answer is read as far as its head and the rest discarded.
 - An encrypted upstream has no cleartext fallback: with the leg down a
   forwarded query is answered SERVFAIL rather than sent over UDP/53. What it
   buys is confidentiality and integrity of the query. Whether the upstream is
@@ -78,7 +95,11 @@ declaration.
 - Under `dnssec: validate`, a signature is checked only when the RRSIG's
   signer names a zone given as a `dnssec_anchor`. An answer signed by any
   other zone is relayed without the AD bit rather than claimed as checked,
-  and an answer whose signature fails is refused with SERVFAIL.
+  and an answer whose signature fails is refused with SERVFAIL. What is
+  checked is the RRset at the question name — every member and the RRSIG
+  share that owner, so an answer reached through a CNAME is relayed without
+  AD — and the signer must be the zone that name lives in: an anchored key
+  found signing a name outside its zone is refused.
 - An anchor is used as the verifying key directly: no DS or DNSKEY chain is
   walked. So the anchor must be the key the zone actually signs its answers
   with — anchoring a key-signing key of a zone that signs with a separate

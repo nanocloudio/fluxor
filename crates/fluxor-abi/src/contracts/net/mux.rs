@@ -178,11 +178,14 @@ pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_CLOSE;
 ///
 /// Reliable and all-or-nothing: a write is never truncated. One the
 /// provider has no room for yet — its stream's send buffer or flow-control
-/// window is full — is held, and the provider reads no further command
-/// until it applies, so the command channel backs up and the application's
-/// own channel write is what waits. A write that can never apply — an
-/// unknown stream, or one whose send half is closed — is refused with
-/// MSG_MUX_STREAM_ERROR.
+/// window is full — is held by its session and applied once there is
+/// room; commands for other sessions go on. A further write or close for
+/// the same session waits behind it at the head of the command channel,
+/// so the channel backs up and the application's own channel write is
+/// what waits. A session whose peer leaves a held write blocked for the
+/// idle timeout in force is closed. A write that can never apply — an
+/// unknown stream, one whose send half is closed, or one larger than the
+/// stream's whole send buffer — is refused with MSG_MUX_STREAM_ERROR.
 pub use super::super::super::registry::msg::mux::CMD_MUX_STREAM_SEND;
 
 /// Acknowledge a flow-control credit grant from the consumer (consumer

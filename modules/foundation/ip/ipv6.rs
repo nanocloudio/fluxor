@@ -66,19 +66,8 @@ pub unsafe fn parse_ipv6(data: *const u8, len: usize) -> Option<Ipv6Header> {
 ///
 /// # Safety
 /// `data` must point to at least `len` valid bytes.
-pub unsafe fn sum_bytes(mut sum: u32, data: *const u8, len: usize) -> u32 {
-    let mut i = 0;
-    while i + 1 < len {
-        sum += ((*data.add(i) as u32) << 8) | (*data.add(i + 1) as u32);
-        i += 2;
-    }
-    if i < len {
-        sum += (*data.add(i) as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    sum
+pub unsafe fn sum_bytes(sum: u32, data: *const u8, len: usize) -> u32 {
+    super::csum::sum(sum, data, len)
 }
 
 /// The RFC 8200 §8.1 pseudo-header's sum.

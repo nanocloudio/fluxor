@@ -50,10 +50,13 @@ pub mod tc_op {
     /// Standby: `[handle]` → imported state and route identity ready,
     /// transmission still disabled.
     pub const EMISSION_ARM: u8 = 11;
-    /// Standby: `[handle][new_epoch u32][fence_gen u32][capability 16]`:
-    /// the provider rebuilds the per-flow emission token (`TcFlowToken`,
-    /// naming its own anchor) and enables emission only if the verifier it
-    /// was handed accepts it.
+    /// Standby: `[handle][new_epoch u32][fence_gen u32][floor u64]
+    /// [capability 16]`: the provider rebuilds the per-flow emission token
+    /// (`TcFlowToken`, naming its own anchor) and enables emission only if
+    /// the verifier it was handed accepts it. `floor` is the directory's
+    /// committed floor for the flow's send counter — the end of every block
+    /// it ever granted — which a QUIC layer resumes its packet numbers from
+    /// (`session_ctrl` ACTIVATE); zero for a TCP/TLS flow.
     pub const ACTIVATE: u8 = 12;
     /// `[handle]`: destroy transport keys and replicated buffers.
     pub const RETIRE: u8 = 13;
@@ -77,9 +80,10 @@ pub mod tc_op {
     /// decides it, so the evidence is good for that transfer alone.
     pub const CUSTODY_ATTEST: u8 = 17;
     /// Primary: `[handle][challenge 32][evidence]`: the evidence goes to the
-    /// authority the provider was handed; on its verdict the provider's
-    /// vault checks the evidence answers `challenge`, names an ephemeral
-    /// agreement key and is signed by its signer, and wraps the flow's
+    /// authority the provider was handed; on its verdict — which names the
+    /// custody identity the authority holds for the standby's host — the
+    /// provider's vault checks the evidence answers `challenge`, names an
+    /// ephemeral agreement key and is signed by that identity, and wraps the flow's
     /// continuity key to that recipient, bound to the composition it
     /// attests (`KEY_WRAP`) → CUSTODY (`tc_custody::WRAPPED`), then STATUS.
     /// A refusal is STATUS `UNAUTHORIZED` (the authority's code as

@@ -14,7 +14,8 @@
 //! **Params (TLV v2):**
 //!   tag 1: uart_bus (u8, default 0)
 //!   tag 2: baud (u32, default 3000000)
-//!   tag 3: block_size (u16, default 512 — samples per audio block)
+//!   tag 3: block_size (u16, default 512 — samples per audio block, at most
+//!          `MAX_BLOCK_SAMPLES`; a larger or zero value refuses construction)
 //!   tag 4: jitter_depth (u8, default 3 — blocks of jitter buffer, 2-6)
 //!   tag 5: pipeline_latency (u16, default 1024 — TX samples ahead of master)
 //!   tag 6: mode (u8, default 0 — 0=TX, 1=RX, 2=bidir)
@@ -24,8 +25,15 @@
 //!   - out[0]: audio output (RX/bidir)
 //!   - out[1]: forwarded FMP control messages (RX/bidir)
 //!   - ctrl[0]: control input (forwarded to peer)
+//!
+//! A control message crosses the wire as one link frame: the FMP type and
+//! payload of the record read from `control`, and on the far side one FMP
+//! record (6-byte header and payload) written whole into `ctrl_fwd`. The
+//! two rings hold `CTRL_RING_BYTES`, so a payload is at most
+//! `CTRL_PAYLOAD_MAX`; a message that cannot land whole is dropped whole
+//! and counted, never torn.
 
-#![no_std]
+#![cfg_attr(not(feature = "host-test"), no_std)]
 
 use core::ffi::c_void;
 
@@ -51,6 +59,18 @@ const SYNC_PAYLOAD_SIZE: usize = 24;
 // UART opcodes
 const DEV_UART_OPEN: u32 = abi::registry::uart::OPEN;
 const DEV_UART_CONFIGURE: u32 = abi::registry::uart::CONFIGURE;
+const UART_IO_ARG_LEN: usize = abi::contracts::hal::uart::io::ARG_LEN;
+
+/// Bytes the `control` and `ctrl_fwd` rings hold (their manifest
+/// `buffer_size`); an FMP record lands in one whole or not at all.
+const CTRL_RING_BYTES: usize = 256;
+/// An FMP record's header: `[type u32 LE][payload_len u16 LE]`.
+const FMP_HDR_SIZE: usize = 6;
+/// The FMP payload a control message may carry: the largest record a
+/// control ring lands, less its header. A message past it is dropped whole
+/// and counted on the side that saw it.
+const CTRL_PAYLOAD_MAX: usize = 250;
+const _: () = assert!(CTRL_PAYLOAD_MAX + FMP_HDR_SIZE <= CTRL_RING_BYTES);
 
 // Modes
 const MODE_TX: u8 = 0;
@@ -353,6 +373,9 @@ unsafe fn sync_beacon_decode(buf: *const u8) -> (u64, u32, u32, u64) {
 // ============================================================================
 
 const MAX_JITTER_BLOCKS: usize = 6;
+/// Samples an audio block may hold (`block_size`'s ceiling): a jitter slot
+/// is sized to it, and so is the wire frame. Construction refuses a larger
+/// block.
 const MAX_BLOCK_SAMPLES: usize = 512;
 const MAX_BLOCK_BYTES: usize = MAX_BLOCK_SAMPLES * 2;
 
@@ -424,6 +447,10 @@ struct LinkState {
     blocks_received: u16,
     rx_seq_last: u16,
     frames_dropped: u32,
+    /// Control messages off the wire that `ctrl_fwd` could not land whole.
+    ctrl_fwd_dropped: u32,
+    /// Control messages read from `control` too large for one wire frame.
+    ctrl_tx_dropped: u32,
 
     // Beacon state (RX mode: sends beacons to TX peer)
     last_beacon_ms: u64,
@@ -456,7 +483,7 @@ fluxor_rt::module_facts! { state: LinkState }
 /// Kernel module-ABI entry point: `state` is the loader-owned instance block
 /// of `state_size` bytes, `syscalls` the kernel's syscall table, and `params`
 /// the config TLV blob of `params_len` bytes (may be null when it is empty).
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_new"]
 pub unsafe extern "C" fn module_new(
     in_chan: i32,
@@ -493,6 +520,10 @@ pub unsafe extern "C" fn module_new(
         } else {
             params_def::set_defaults(s);
         }
+        if s.block_size == 0 || s.block_size as usize > MAX_BLOCK_SAMPLES {
+            dev_log(&*s.syscalls, 1, b"[link] block_size over cap".as_ptr(), 26);
+            return abi::answer::INVALID;
+        }
 
         // Discover out[1] for control forwarding (RX/bidir modes)
         if s.mode == MODE_RX || s.mode == MODE_BIDIR {
@@ -514,7 +545,7 @@ pub unsafe extern "C" fn module_new(
     }
 }
 
-#[no_mangle]
+#[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
@@ -674,7 +705,12 @@ unsafe fn step_running(s: &mut LinkState) -> StepReturn {
                     if !mailbox_ptr.is_null() {
                         dev_buffer_release_read(&*s.syscalls, in_chan);
                     }
-                    // FIFO path
+                    // FIFO path: the block is staged at the tail of
+                    // `wire_buf`, and the encoder, given the whole buffer,
+                    // builds the raw frame just below it (its payload copy
+                    // runs forward from two bytes above its destination)
+                    // and the COBS output from the head, neither overtaking
+                    // the bytes still to be read.
                     let audio_offset = MAX_WIRE_BUF - block_bytes;
                     let audio_buf = s.wire_buf.as_mut_ptr().add(audio_offset);
                     let read = (channel_read)(in_chan, audio_buf, block_bytes);
@@ -686,11 +722,11 @@ unsafe fn step_running(s: &mut LinkState) -> StepReturn {
                                 flags: 0,
                                 seq: s.tx_seq,
                                 frame_id,
-                                payload_len: read as u16,
+                                payload_len: block_bytes as u16,
                             },
                             audio_buf,
                             s.wire_buf.as_mut_ptr(),
-                            audio_offset,
+                            MAX_WIRE_BUF,
                         );
                         s.tx_seq = s.tx_seq.wrapping_add(1);
                         if wire_len > 0 {
@@ -706,42 +742,64 @@ unsafe fn step_running(s: &mut LinkState) -> StepReturn {
         if ctrl_chan >= 0 && s.wire_pending_len == 0 {
             let ctrl_poll = (channel_poll)(ctrl_chan, POLL_IN);
             if ctrl_poll > 0 && ((ctrl_poll as u32) & POLL_IN) != 0 {
-                let ctrl_offset = MAX_WIRE_BUF - 256;
+                // The message is staged at the tail of `wire_buf`, as an
+                // audio block is: its type word, then the payload.
+                let ctrl_offset = MAX_WIRE_BUF - CTRL_RING_BYTES;
                 let ctrl_buf = s.wire_buf.as_mut_ptr().add(ctrl_offset);
 
-                let mut hdr = [0u8; 6];
-                let n = (channel_read)(ctrl_chan, hdr.as_mut_ptr(), 6);
-                if n >= 6 {
-                    let fmp_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-                    let fmp_payload_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+                let mut hdr = [0u8; FMP_HDR_SIZE];
+                let n = (channel_read)(ctrl_chan, hdr.as_mut_ptr(), FMP_HDR_SIZE);
+                if n >= FMP_HDR_SIZE as i32 {
+                    let fmp_payload_len = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
+                    *ctrl_buf = hdr[0];
+                    *ctrl_buf.add(1) = hdr[1];
+                    *ctrl_buf.add(2) = hdr[2];
+                    *ctrl_buf.add(3) = hdr[3];
 
-                    let tb = fmp_type.to_le_bytes();
-                    *ctrl_buf = tb[0];
-                    *ctrl_buf.add(1) = tb[1];
-                    *ctrl_buf.add(2) = tb[2];
-                    *ctrl_buf.add(3) = tb[3];
-
-                    if fmp_payload_len > 0 {
-                        let to_read = (fmp_payload_len as usize).min(250);
-                        (channel_read)(ctrl_chan, ctrl_buf.add(4), to_read);
+                    // The frame carries what was read, no more: a payload
+                    // the ring cannot have landed whole is drained and
+                    // dropped, so the stream stays in step.
+                    let to_read = fmp_payload_len.min(CTRL_PAYLOAD_MAX);
+                    let got = if to_read > 0 {
+                        let r = (channel_read)(ctrl_chan, ctrl_buf.add(4), to_read);
+                        if r > 0 {
+                            r as usize
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let mut left = fmp_payload_len - got;
+                    while left > 0 {
+                        let mut sink = [0u8; 64];
+                        let want = if left > 64 { 64 } else { left };
+                        let r = (channel_read)(ctrl_chan, sink.as_mut_ptr(), want);
+                        if r <= 0 {
+                            break;
+                        }
+                        left -= r as usize;
                     }
-
-                    let total = 4 + fmp_payload_len as usize;
-                    let wire_len = link_frame_encode(
-                        LinkFrameHeader {
-                            msg_type: LINK_MSG_CONTROL,
-                            flags: 0,
-                            seq: s.tx_seq,
-                            frame_id: 0,
-                            payload_len: total as u16,
-                        },
-                        ctrl_buf,
-                        s.wire_buf.as_mut_ptr(),
-                        ctrl_offset,
-                    );
-                    s.tx_seq = s.tx_seq.wrapping_add(1);
-                    if wire_len > 0 {
-                        send_wire(s, dev_call, wire_len);
+                    if fmp_payload_len > CTRL_PAYLOAD_MAX {
+                        s.ctrl_tx_dropped = s.ctrl_tx_dropped.wrapping_add(1);
+                    } else {
+                        let total = 4 + got;
+                        let wire_len = link_frame_encode(
+                            LinkFrameHeader {
+                                msg_type: LINK_MSG_CONTROL,
+                                flags: 0,
+                                seq: s.tx_seq,
+                                frame_id: 0,
+                                payload_len: total as u16,
+                            },
+                            ctrl_buf,
+                            s.wire_buf.as_mut_ptr(),
+                            MAX_WIRE_BUF,
+                        );
+                        s.tx_seq = s.tx_seq.wrapping_add(1);
+                        if wire_len > 0 {
+                            send_wire(s, dev_call, wire_len);
+                        }
                     }
                 }
             }
@@ -829,22 +887,18 @@ unsafe fn send_wire(s: &mut LinkState, dev_call: DevCallFn, wire_len: usize) {
     tx_flush(s, dev_call);
 }
 
-/// Queue `len` bytes at `p` on the UART; the bytes it took.
+/// Queue `len` bytes at `p` on the UART, in the `uart::io` form (bytes in
+/// `data`, no `arg`); the bytes it took from the front.
 #[inline(always)]
 unsafe fn uart_write(s: &LinkState, dev_call: DevCallFn, p: *mut u8, len: usize) -> u16 {
-    let took = (dev_call)(
+    abi::contracts::hal::uart::io::taken((dev_call)(
         s.uart_tx_handle,
         abi::registry::uart::WRITE,
         core::ptr::null_mut(),
-        0,
+        UART_IO_ARG_LEN,
         p,
         len,
-    );
-    if took > 0 {
-        took as u16
-    } else {
-        0
-    }
+    )) as u16
 }
 
 /// Hand the UART what it has not yet taken of the frame in flight — the
@@ -907,6 +961,13 @@ unsafe fn compute_frame_id(s: &LinkState, dev_call: DevCallFn) -> u32 {
 // UART RX — shared frame accumulator
 // ============================================================================
 
+/// Take what the UART has received into the accumulator and decode every
+/// whole frame in it. Frames travel as `0x00 <cobs> 0x00`; each delimiter
+/// found closes the frame before it (decoded when a frame was open and it
+/// is not empty) and the bytes after it move down to the front, where the
+/// scan resumes from the start — so a read holding the end of one frame and
+/// the start of the next, or several frames, loses none of them. Bytes
+/// before the first delimiter ever seen are not a frame and are discarded.
 unsafe fn poll_uart_rx(s: &mut LinkState, dev_call: DevCallFn) {
     let space = RX_ACCUM_SIZE - s.rx_accum_len as usize;
     if space == 0 {
@@ -915,49 +976,40 @@ unsafe fn poll_uart_rx(s: &mut LinkState, dev_call: DevCallFn) {
         return;
     }
 
-    let result = (dev_call)(
+    let taken = abi::contracts::hal::uart::io::taken((dev_call)(
         s.uart_rx_handle,
         abi::registry::uart::READ,
         core::ptr::null_mut(),
-        0,
+        UART_IO_ARG_LEN,
         s.rx_accum.as_mut_ptr().add(s.rx_accum_len as usize),
         space,
-    );
-    if result <= 0 {
+    ));
+    if taken == 0 {
         return;
     }
-    let bytes = result as usize;
 
-    let start = s.rx_accum_len as usize;
-    let end = start + bytes;
-
-    let mut i = start;
+    let mut end = s.rx_accum_len as usize + taken;
+    let mut i = 0usize;
     while i < end {
-        let byte = *s.rx_accum.as_ptr().add(i);
-
-        if byte == 0x00 {
-            if s.rx_in_frame && i > 0 {
-                decode_frame(s, i);
-            }
-            let remaining = end - i - 1;
-            if remaining > 0 {
-                let mut j = 0usize;
-                while j < remaining {
-                    *s.rx_accum.as_mut_ptr().add(j) = *s.rx_accum.as_ptr().add(i + 1 + j);
-                    j += 1;
-                }
-            }
-            s.rx_accum_len = remaining as u16;
-            s.rx_in_frame = true;
-            return;
+        if *s.rx_accum.as_ptr().add(i) != 0x00 {
+            i += 1;
+            continue;
         }
-        i += 1;
+        if s.rx_in_frame && i > 0 {
+            decode_frame(s, i);
+        }
+        let remaining = end - i - 1;
+        let mut j = 0usize;
+        while j < remaining {
+            *s.rx_accum.as_mut_ptr().add(j) = *s.rx_accum.as_ptr().add(i + 1 + j);
+            j += 1;
+        }
+        end = remaining;
+        i = 0;
+        s.rx_in_frame = true;
     }
 
-    s.rx_accum_len = end as u16;
-    if !s.rx_in_frame {
-        s.rx_accum_len = 0;
-    }
+    s.rx_accum_len = if s.rx_in_frame { end as u16 } else { 0 };
 }
 
 unsafe fn decode_frame(s: &mut LinkState, frame_end: usize) {
@@ -996,7 +1048,7 @@ unsafe fn decode_frame(s: &mut LinkState, frame_end: usize) {
         }
         LINK_MSG_CONTROL => {
             if s.mode == MODE_RX || s.mode == MODE_BIDIR {
-                handle_control(s, &header, decode_buf.add(payload_off));
+                handle_control(s, &header, decode_buf);
             }
         }
         _ => {}
@@ -1052,33 +1104,44 @@ unsafe fn handle_sync(s: &mut LinkState, hdr: &LinkFrameHeader, payload: *const 
     s.sync_valid = true;
 }
 
-unsafe fn handle_control(s: &mut LinkState, hdr: &LinkFrameHeader, payload: *const u8) {
+/// Forward a decoded control frame to `ctrl_fwd` as one FMP record.
+/// `decoded` is the decoded frame — link header, FMP type word, payload,
+/// CRC — scratch once parsed, so the record is assembled in place: the FMP
+/// header lands over the frame header's tail, directly before the payload,
+/// and the ring takes header and payload in a single write, whole or not at
+/// all. A message the ring has no room for, or that could never fit, is
+/// dropped whole and counted; the consumer's stream never holds a header
+/// without its payload.
+unsafe fn handle_control(s: &mut LinkState, hdr: &LinkFrameHeader, decoded: *mut u8) {
     if s.ctrl_out_chan < 0 {
         return;
     }
     if (hdr.payload_len as usize) < 4 {
         return;
     }
+    let fmp_payload_len = hdr.payload_len as usize - 4;
+    if fmp_payload_len > CTRL_PAYLOAD_MAX {
+        s.ctrl_fwd_dropped = s.ctrl_fwd_dropped.wrapping_add(1);
+        return;
+    }
 
     let channel_write = (*s.syscalls).channel_write;
-
+    let type_at = decoded.add(LINK_HDR_SIZE);
     let fmp_type =
-        u32::from_le_bytes([*payload, *payload.add(1), *payload.add(2), *payload.add(3)]);
-    let fmp_payload_len = hdr.payload_len.wrapping_sub(4);
-
-    let mut fmp_hdr = [0u8; 6];
+        u32::from_le_bytes([*type_at, *type_at.add(1), *type_at.add(2), *type_at.add(3)]);
+    let record = decoded.add(LINK_HDR_SIZE + 4 - FMP_HDR_SIZE);
     let tb = fmp_type.to_le_bytes();
-    fmp_hdr[0] = tb[0];
-    fmp_hdr[1] = tb[1];
-    fmp_hdr[2] = tb[2];
-    fmp_hdr[3] = tb[3];
-    let lb = fmp_payload_len.to_le_bytes();
-    fmp_hdr[4] = lb[0];
-    fmp_hdr[5] = lb[1];
-    (channel_write)(s.ctrl_out_chan, fmp_hdr.as_ptr(), 6);
+    *record = tb[0];
+    *record.add(1) = tb[1];
+    *record.add(2) = tb[2];
+    *record.add(3) = tb[3];
+    let lb = (fmp_payload_len as u16).to_le_bytes();
+    *record.add(4) = lb[0];
+    *record.add(5) = lb[1];
 
-    if fmp_payload_len > 0 {
-        (channel_write)(s.ctrl_out_chan, payload.add(4), fmp_payload_len as usize);
+    let record_len = FMP_HDR_SIZE + fmp_payload_len;
+    if (channel_write)(s.ctrl_out_chan, record, record_len) != record_len as i32 {
+        s.ctrl_fwd_dropped = s.ctrl_fwd_dropped.wrapping_add(1);
     }
 }
 
