@@ -14,7 +14,7 @@ use fluxor_abi::answer;
 use fluxor_host_lane::clock::monotonic_us;
 use fluxor_host_lane::provider::{self, Call, Handler, Identity, Outbox, Poll, Provider, Wake};
 use fluxor_host_lane::ring::Push;
-use fluxor_provider_playback::sink::{self, ch, Args, Intake, Mode, Pacer, Piece, Took};
+use fluxor_provider_playback::sink::{self, ch, Args, Intake, Mode, Pace, Pacer, Piece, Took};
 
 /// The output device: its callback pulls from a shared queue and plays
 /// silence where the queue runs dry.
@@ -217,7 +217,13 @@ impl Sink {
                     }
                 }
             }
-            Mode::Wav | Mode::Raw | Mode::Null => self.pacer.take(pcm),
+            Mode::Wav | Mode::Raw | Mode::Null => {
+                self.pacer.take(pcm);
+                if self.args.pace == Pace::Input {
+                    // Due as it arrives: the record lands whole, now.
+                    self.pace();
+                }
+            }
         }
     }
 
@@ -359,8 +365,9 @@ impl Handler for Sink {
     fn wake(&self) -> Wake {
         Wake {
             fd: None,
-            // The paced modes take on the clock; the device pulls on its own.
-            within: if self.paced() {
+            // The clock-paced modes take on the clock; the device pulls on
+            // its own, and an input-paced mode writes as records arrive.
+            within: if self.paced() && self.args.pace == Pace::Clock {
                 Duration::from_millis(5)
             } else {
                 Duration::from_millis(20)

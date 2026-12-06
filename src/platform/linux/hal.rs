@@ -318,6 +318,7 @@ pub(super) static LINUX_HAL_OPS: HalOps = HalOps {
     protection: None,
     metal_device: None,
     host_provider: Some(&super::host_lane::HOST_PROVIDER),
+    step_seam: Some(super::trap::guarded),
 };
 
 fn linux_csprng_fill(buf: &mut [u8]) -> i32 {

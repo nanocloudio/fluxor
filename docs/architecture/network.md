@@ -537,8 +537,8 @@ flood of forged sources meets a ceiling. Defaults: 32-entry table
 non-SYN, and within-budget traffic passes through untouched. Its two frame
 rings are the size of `ip`'s `frames_rx` (256 KiB on aarch64): the receive
 windows `ip` advertises are sized by that ring, and a narrower one ahead of
-it would drop what they let the peers send — the build refuses such a
-pass-through. `security.md` covers the threat model.
+it would drop what they let the peers send — `frames_rx` declares that it
+forwards to `frames_tx`, and the build refuses such a pass-through. `security.md` covers the threat model.
 
 ## The IP Module
 
@@ -566,12 +566,17 @@ interoperability constraints, not gaps awaiting opportunistic patching:
 - **One subnet, one default gateway.** An off-subnet destination with no
   configured gateway is unreachable and returns `UNREACHABLE`. There is
   no route table to populate and no on-link exception.
-- **One TCP option, the MSS, and only on a SYN.** Every SYN and SYN-ACK
+- **One TCP option, the MSS, and only on a SYN.** An active open's SYN
   carries the segment size this stack receives (1460 bytes; 1440 to an
   IPv6 peer), so peers fill the link's frames instead of sending the
-  536-byte default. Nothing else is negotiated: no window scaling, no
-  selective acknowledgement, no timestamps. A peer's own options are
-  parsed past, not acted on.
+  536-byte default; a SYN-ACK carries no more than the SYN it answers did
+  (a path that lowered the SYN's option, such as a tunnel ingress, is the
+  path the peer's segments take, and the peer learns the lowered value
+  even when the reply leaves by another path). The peer's MSS is read
+  from its SYN or SYN-ACK and every segment sent to it is no larger than
+  it — the 536-byte default (1220 over IPv6) when it sent none. Nothing
+  else is negotiated: no window scaling, no selective acknowledgement, no
+  timestamps; a peer's other options are parsed past, not acted on.
 - **ARP mappings are created only by ARP.** Ordinary IPv4 traffic may
   refresh an existing mapping whose MAC is unchanged; installing a new
   mapping, or moving one to a different MAC, requires a correlated ARP
@@ -610,8 +615,8 @@ interoperability constraints, not gaps awaiting opportunistic patching:
   emission fence, continuity — and a datagram endpoint sees an IPv6 peer as
   itself (`MSG_DG_RX_FROM` / `CMD_DG_SEND_TO` with `af = 6`); `MSG_PEER`
   reports `AF_INET6`. Stand-ins never leave the module: an IPv4 packet
-  naming 240.0.0.0/7 is dropped first. IPv6 segments at 1440 bytes (a SYN's
-  MSS clamped on the way out). A peer's link-layer address comes only from
+  naming 240.0.0.0/7 is dropped first. IPv6 segments at no more than 1440
+  bytes (a SYN's MSS clamped on the way out). A peer's link-layer address comes only from
   the neighbour advertisement answering the stack's solicitation, never
   from the frame that introduced it: a packet from a new neighbour draws a
   solicitation and waits. An unsolicited override naming another MAC
@@ -1187,9 +1192,13 @@ consumer's.
   until the anchor's window for it has been idle `RT_WINDOW_IDLE_S`
   (300 s), after which it starts again. The sealed
   datagram is the packet plus 70 bytes and `ip` neither fragments it nor
-  sends more than one frame, so the fabric's frame must exceed the
-  service's by that much (a datagram `ip` refuses is counted,
-  `send_refused`).
+  sends more than one frame (a datagram `ip` refuses is counted,
+  `send_refused`), so the ingress lowers the MSS option of each TCP SYN it
+  seals to what fits, its checksum adjusted (1362 for IPv4 inside an IPv4
+  fabric, 1342 for IPv6 inside IPv4 or IPv4 inside IPv6, 1322 for IPv6
+  inside IPv6; counted `mss_clamped`). The anchor's `ip` answers a SYN
+  with no larger an MSS than it carried, so the client learns the clamp
+  though the anchor's replies never pass back through the tunnel.
   The cell's key is a param, or (`key_label`) an HMAC-SHA256 key
   provisioned in each host's vault, every tag the vault's and the key never
   in the module; the core takes the MAC as a function (`rt_seal_mac` /
@@ -1756,6 +1765,10 @@ The map, field by field, is at the head of `stack.rs`. What it rests on:
   [remote_ip][local_port][remote_port][0;4]`) on both hosts — what survives
   a VIP's connection moving — and `tls`'s by the connection id `ip` reports
   in a primary's `CR_PAIR_PREPARED` (`session_ctrl.rs`).
+- **Segment size.** FXTC carries the connection's send MSS (`[mss u16]`
+  at byte 18: the least of `ip`'s own MSS for the family and the peer's),
+  which is the canonical record's `mss`; the standby's `ip` refuses 0 or
+  one above its own and segments at no more than it.
 - **Send bytes.** `ip` holds none; `tls` retains the ciphertext it handed
   down, so `send[SND.UNA..SND.NXT)` and the outbound records tiling it come
   from `tls`'s retransmit window.

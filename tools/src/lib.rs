@@ -119,6 +119,9 @@ pub mod target_facts;
 #[doc(hidden)]
 pub mod test_host;
 pub mod text_distance;
+// The CLI a fluxor checkout runs: the checkout's own, built and exec'd in
+// place of the store's (the launcher's rule, repeated at CLI startup).
+pub mod tree_cli;
 pub mod trust;
 pub mod trust_anchors;
 pub mod vault;

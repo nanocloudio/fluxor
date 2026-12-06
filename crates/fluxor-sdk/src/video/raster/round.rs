@@ -25,6 +25,48 @@ pub fn quantise(area: u32) -> u32 {
     (area * 255 + 2048) >> 12
 }
 
+/// Euclidean division that cannot panic: every divisor the rasteriser
+/// divides by is one its caller has checked to be non-zero, and a zero (or
+/// `MIN / -1`) gives 0. Written on `checked_div` and `checked_rem`, whose
+/// division is unchecked, so no panic path is left for a module to link.
+pub trait Euclid: Sized {
+    /// `self` divided by `d`, the remainder in `0..|d|`.
+    fn div_by(self, d: Self) -> Self;
+    /// The remainder of [`Euclid::div_by`], in `0..|d|`.
+    fn rem_by(self, d: Self) -> Self;
+}
+
+macro_rules! euclid {
+    ($($t:ty),*) => {$(
+        impl Euclid for $t {
+            #[inline(always)]
+            fn div_by(self, d: Self) -> Self {
+                let (Some(q), Some(r)) = (self.checked_div(d), self.checked_rem(d)) else {
+                    return 0;
+                };
+                if r >= 0 {
+                    q
+                } else if d > 0 {
+                    q.wrapping_sub(1)
+                } else {
+                    q.wrapping_add(1)
+                }
+            }
+
+            #[inline(always)]
+            fn rem_by(self, d: Self) -> Self {
+                match self.checked_rem(d) {
+                    Some(r) if r < 0 => r.wrapping_add(d.wrapping_abs()),
+                    Some(r) => r,
+                    None => 0,
+                }
+            }
+        }
+    )*};
+}
+
+euclid!(i32, i64);
+
 /// One 8-bit colour as RGB565: each channel rounded to nearest, no dither.
 /// `r5 = (r × 31 + 127) / 255` and `g6 = (g × 63 + 127) / 255`, computed
 /// as `(r × 249 + 1014) >> 11` and `(g × 253 + 505) >> 10`, which give the
@@ -45,4 +87,21 @@ pub fn from_rgb565(p: u16) -> [u8; 3] {
     let g = (((p >> 5) & 63) * 255 + 31) / 63;
     let b = ((p & 31) * 255 + 15) / 31;
     [r as u8, g as u8, b as u8]
+}
+
+/// The 4 × 4 Bayer matrix of the RGB565 ordered dither, row `y & 3` then
+/// column `x & 3`: `B(x, y) = BAYER[y & 3][x & 3]`.
+pub const BAYER: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+/// One 8-bit colour as RGB565 under the ordered dither, at device pixel
+/// `(x, y)`: `d = 16 B(x, y) + 8` (8..=248), then `r5 = (r × 31 + d) /
+/// 255`, `g6 = (g × 63 + d) / 255`, `b5 = (b × 31 + d) / 255`, each
+/// rounded down. `to_rgb565` is the same with `d = 127` for every pixel.
+#[inline]
+pub fn to_rgb565_dithered(r: u8, g: u8, b: u8, x: i32, y: i32) -> u16 {
+    let d = 16 * u32::from(BAYER[(y & 3) as usize][(x & 3) as usize]) + 8;
+    let r5 = (u32::from(r) * 31 + d) / 255;
+    let g6 = (u32::from(g) * 63 + d) / 255;
+    let b5 = (u32::from(b) * 31 + d) / 255;
+    ((r5 << 11) | (g6 << 5) | b5) as u16
 }

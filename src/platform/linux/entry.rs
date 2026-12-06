@@ -47,6 +47,10 @@ use crate::platform::linux::stop::stop_requested;
 use crate::platform::linux::stop::StopDrain;
 use crate::platform::linux::trap::install_module_trap;
 
+/// The status a plain run ends with when a module's fault policy terminated
+/// it (`EX_SOFTWARE`): the run's program cannot finish.
+const EXIT_MODULE_TERMINATED: i32 = 70;
+
 use std::env;
 use std::fs;
 use std::os::unix::io::AsRawFd;
@@ -503,6 +507,22 @@ pub fn main() {
         // merged sleep deadline returned.
         let pass = scheduler::pass::tick_all();
         let (result, sleep_us) = (pass.result, pass.deadline_us);
+
+        // A module its fault policy terminated (a `Skip`, an exhausted
+        // `Restart`, a quarantine) ends a plain run: the run cannot finish
+        // without it, and its status says so, naming the module. A node
+        // agent's runtime keeps its other workloads running and reports the
+        // termination through its owner facts.
+        if let Some(idx) = step_guard::take_terminated() {
+            if plan_path.is_none() {
+                let name = scheduler::module_type_name(idx);
+                eprintln!(
+                    "error: module {idx} ({name}) was terminated by its fault policy; the run \
+                     cannot finish"
+                );
+                crate::platform::linux::host_lane::end_run(EXIT_MODULE_TERMINATED);
+            }
+        }
 
         // A plain run ends when every module is done, or when the run's
         // terminal has ended it (`host_lane::run_exit`: the output sink

@@ -1559,7 +1559,10 @@ pub struct PackageArtifact<'a> {
     /// `(file name, bytes)` of each implementation's resource profile and
     /// graph, in that order per implementation, named as
     /// [`crate::workload::implementation_files`] names them:
-    /// `resources.json` and `graph.yaml` for a target's one implementation.
+    /// `resources.json` and `graph.yaml` for a target's one implementation;
+    /// then each build-step stack it pins, as
+    /// [`crate::workload::build_stack_file`] names it (a layer of
+    /// [`MT_FLUXOR_STACK`]).
     pub documents: &'a [(String, Vec<u8>)],
     /// `(module name, .fmod bytes)` for every module an implementation pins.
     pub modules: &'a [(String, Vec<u8>)],
@@ -1853,6 +1856,12 @@ impl OciStore {
                 .entry(resources)
                 .or_default()
                 .push(&imp.resources.digest);
+            for bs in &imp.build_stacks {
+                pinned
+                    .entry(crate::workload::build_stack_file(&bs.binding))
+                    .or_default()
+                    .push(&bs.digest);
+            }
         }
         if b.documents.is_empty() {
             return Err(Error::Config(
@@ -1948,6 +1957,8 @@ impl OciStore {
             layers.push(Descriptor {
                 media_type: if name.starts_with("graph.") {
                     MT_FLUXOR_GRAPH
+                } else if name.starts_with("stack.") {
+                    MT_FLUXOR_STACK
                 } else {
                     MT_FLUXOR_RESOURCES
                 }

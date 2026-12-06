@@ -11,6 +11,7 @@
 //! either gives misses those rows, so no cell changes.
 
 use super::coverage::isqrt;
+use super::round::Euclid;
 use fluxor_abi::contracts::video_draw::path::{Command, Header, Path};
 use fluxor_abi::contracts::video_draw::{
     unit_circle, Transform, CAP_ROUND, CAP_SQUARE, CURVE_SEGMENTS_MAX, JOIN_MITER, JOIN_ROUND,
@@ -26,13 +27,13 @@ pub const FULL: i32 = 8192;
 /// `n / d` rounded down, `d > 0`.
 #[inline(always)]
 fn floor_div(n: i64, d: i64) -> i64 {
-    n.checked_div_euclid(d).unwrap_or(0)
+    n.div_by(d)
 }
 
 /// `n / d` rounded down, `d > 0`, in 32 bits.
 #[inline(always)]
 fn floor_div32(n: i32, d: i32) -> i32 {
-    n.checked_div_euclid(d).unwrap_or(0)
+    n.div_by(d)
 }
 
 /// `n / d` rounded to nearest (the floor of the value plus a half),
@@ -66,6 +67,11 @@ impl Place {
             tx: p(i64::from(t.tx) + i64::from(dx)),
             ty: p(i64::from(t.ty) + i64::from(dy)),
         }
+    }
+
+    /// A composed transform (the paint state's matrix already in it).
+    pub fn of(t: &Transform) -> Place {
+        Place::new(t, 0, 0)
     }
 
     /// Path point `p` in device fx: `((a x + c y + 2^15) >> 16) + tx`.
@@ -551,6 +557,34 @@ fn back(p: [i32; 2], o: [i32; 2]) -> [i32; 2] {
     [p[0] - o[0], p[1] - o[1]]
 }
 
+/// The unit direction, in the path's coordinates, of device segment `p →
+/// q` placed by `place`: the segment through the adjugate of the linear
+/// part (negated for a negative determinant), reduced below 2^15, scaled
+/// to 2^14. `None` for a segment of no length.
+fn direction(place: &Place, p: [i32; 2], q: [i32; 2]) -> Option<Unit> {
+    let (dx, dy) = (
+        i64::from(q[0]) - i64::from(p[0]),
+        i64::from(q[1]) - i64::from(p[1]),
+    );
+    let pl = place;
+    let mut v = [pl.d * dx - pl.c * dy, pl.a * dy - pl.b * dx];
+    if pl.a * pl.d - pl.b * pl.c < 0 {
+        v = neg(v);
+    }
+    while v[0].abs() >= 1 << 15 || v[1].abs() >= 1 << 15 {
+        v = [v[0] >> 1, v[1] >> 1];
+    }
+    // Each part is below 2^15: the squares, the root and the products
+    // with 2^14 fit 32 bits.
+    let (x, y) = (v[0] as i32, v[1] as i32);
+    let len = isqrt((x * x + y * y) as u64) as i32;
+    if len == 0 {
+        return None;
+    }
+    let unit = |c: i32| floor_div32(2 * c * UNIT as i32 + len, 2 * len);
+    Some([i64::from(unit(x)), i64::from(unit(y))])
+}
+
 /// The pen of a stroke.
 pub struct Pen {
     place: Place,
@@ -586,27 +620,7 @@ impl Pen {
 
     /// The direction of device segment `p → q` in the path's coordinates.
     fn dir(&self, p: [i32; 2], q: [i32; 2]) -> Option<Dir> {
-        let (dx, dy) = (
-            i64::from(q[0]) - i64::from(p[0]),
-            i64::from(q[1]) - i64::from(p[1]),
-        );
-        let pl = &self.place;
-        let mut v = [pl.d * dx - pl.c * dy, pl.a * dy - pl.b * dx];
-        if pl.a * pl.d - pl.b * pl.c < 0 {
-            v = neg(v);
-        }
-        while v[0].abs() >= 1 << 15 || v[1].abs() >= 1 << 15 {
-            v = [v[0] >> 1, v[1] >> 1];
-        }
-        // Each part is below 2^15: the squares, the root and the products
-        // with 2^14 fit 32 bits.
-        let (x, y) = (v[0] as i32, v[1] as i32);
-        let len = isqrt((x * x + y * y) as u64) as i32;
-        if len == 0 {
-            return None;
-        }
-        let unit = |c: i32| floor_div32(2 * c * UNIT as i32 + len, 2 * len);
-        let u = [i64::from(unit(x)), i64::from(unit(y))];
+        let u = direction(&self.place, p, q)?;
         let n = [-u[1], u[0]];
         Some(Dir {
             u,
@@ -924,3 +938,280 @@ impl Outline for Stroke<'_, '_> {
         self.reset();
     }
 }
+
+/// Dashes: the reference code of STROKE_PATH_DASHED's measurement. A
+/// pattern of "on" and "off" lengths (path units) is laid along each
+/// subpath of the path's full flattening from the pattern's offset, and
+/// each "on" run is handed on as an open subpath of its own, so the
+/// stroker caps it and joins it at the vertices inside it.
+pub mod dash {
+    use super::{direction, isqrt, round_div, Euclid, Outline, Path, Place};
+    use fluxor_abi::contracts::video_draw::DASH_LENGTH;
+
+    /// A dash pattern: its lengths (`DASH_LENGTH` little-endian fx bytes
+    /// each, path units, none negative) and its offset into the pattern
+    /// at each subpath's start.
+    #[derive(Clone, Copy)]
+    pub struct Pattern<'a> {
+        offset: i32,
+        lengths: &'a [u8],
+    }
+
+    impl<'a> Pattern<'a> {
+        pub fn new(offset: i32, lengths: &'a [u8]) -> Self {
+            Pattern { offset, lengths }
+        }
+
+        fn count(&self) -> usize {
+            self.lengths.len() / DASH_LENGTH
+        }
+
+        /// Length `i`, fx; a negative one (which a validated stream never
+        /// sends) reads as 0.
+        fn length(&self, i: usize) -> i64 {
+            self.lengths
+                .get(i * DASH_LENGTH..(i + 1) * DASH_LENGTH)
+                .map_or(0, |b| {
+                    i64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])).max(0)
+                })
+        }
+
+        /// The pattern's period: the sum of its lengths.
+        fn period(&self) -> i64 {
+            (0..self.count()).map(|i| self.length(i)).sum()
+        }
+
+        /// Whether the pattern strokes solid: every length zero (or no
+        /// lengths), drawn exactly as STROKE_PATH.
+        pub fn solid(&self) -> bool {
+            self.period() == 0
+        }
+
+        /// Where a subpath starts in the pattern: the entry and what is
+        /// left of it. `offset` is taken modulo the period (Euclidean);
+        /// an entry the position lies at or past is passed over, except a
+        /// zero-length entry the position is exactly at (a dot at the
+        /// start).
+        fn start(&self) -> (usize, i64) {
+            let period = self.period();
+            let n = self.count();
+            if period == 0 || n == 0 {
+                return (0, 0);
+            }
+            let mut pos = i64::from(self.offset).rem_by(period);
+            for i in 0..n {
+                let len = self.length(i);
+                if pos < len || (len == 0 && pos == 0) {
+                    return (i, len - pos);
+                }
+                pos -= len;
+            }
+            (0, self.length(0))
+        }
+    }
+
+    /// An outline that cuts the subpaths it is handed into dashes and
+    /// hands the "on" runs to `out`, each as an open subpath. Every
+    /// segment is measured as `measure` says; at most `limit` runs are
+    /// handed on, after which the dasher stops.
+    pub struct Dasher<'o, O: Outline> {
+        out: &'o mut O,
+        place: Place,
+        pattern: Pattern<'o>,
+        /// The pattern entry the position is in, and what is left of it.
+        entry: usize,
+        rem: i64,
+        at: [i32; 2],
+        start: [i32; 2],
+        /// A subpath is open.
+        open: bool,
+        /// "On" runs started.
+        runs: u32,
+        limit: u32,
+    }
+
+    impl<'o, O: Outline> Dasher<'o, O> {
+        /// A dasher of `pattern` (not solid) along paths placed by
+        /// `place`, into `out`, handing on at most `limit` runs.
+        pub fn new(out: &'o mut O, place: Place, pattern: Pattern<'o>, limit: u32) -> Self {
+            Dasher {
+                out,
+                place,
+                pattern,
+                entry: 0,
+                rem: 0,
+                at: [0; 2],
+                start: [0; 2],
+                open: false,
+                runs: 0,
+                limit,
+            }
+        }
+
+        /// "On" runs started: past `limit`, `limit + 1`.
+        pub fn runs(&self) -> u32 {
+            self.runs
+        }
+
+        fn on(&self) -> bool {
+            self.entry.is_multiple_of(2)
+        }
+
+        fn stopped(&self) -> bool {
+            self.runs > self.limit
+        }
+
+        /// An "on" run begins at `p`.
+        fn begin(&mut self, p: [i32; 2]) {
+            self.runs += 1;
+            if !self.stopped() {
+                self.out.start(p);
+            }
+        }
+
+        /// The next entry of the pattern.
+        fn advance(&mut self) {
+            self.entry = (self.entry + 1) % self.pattern.count().max(1);
+            self.rem = self.pattern.length(self.entry);
+        }
+    }
+
+    /// The measurement of device segment `p → q` placed by `place`:
+    /// `(ℓ_path, ℓ_dev, k)`. `u` is the segment's unit direction in path
+    /// space as the pen computes it, `k = isqrt(((a u.x + c u.y) >> 14)² +
+    /// ((b u.x + d u.y) >> 14)²)` the device fx a path fx makes along it
+    /// (16.16), `ℓ_dev = isqrt(d.x² + d.y²)` and `ℓ_path = (ℓ_dev << 16) /
+    /// k`, 0 when `k = 0`.
+    pub fn measure(place: &Place, p: [i32; 2], q: [i32; 2]) -> (i64, i64, i64) {
+        let (dx, dy) = (
+            i64::from(q[0]) - i64::from(p[0]),
+            i64::from(q[1]) - i64::from(p[1]),
+        );
+        let dev = i64::from(isqrt((dx * dx + dy * dy) as u64));
+        let Some(u) = direction(place, p, q) else {
+            return (0, dev, 0);
+        };
+        let fx = (place.a * u[0] + place.c * u[1]) >> 14;
+        let fy = (place.b * u[0] + place.d * u[1]) >> 14;
+        let k = i64::from(isqrt((fx * fx + fy * fy) as u64));
+        if k == 0 {
+            return (0, dev, 0);
+        }
+        ((dev << 16).checked_div(k).unwrap_or(0), dev, k)
+    }
+
+    /// The point `g` path units along device segment `p → q`: at device
+    /// distance `e = (g k + 2^15) >> 16`, `p + round(d e / ℓ_dev)`.
+    fn along(p: [i32; 2], q: [i32; 2], g: i64, dev: i64, k: i64) -> [i32; 2] {
+        if dev == 0 {
+            return p;
+        }
+        let e = ((g * k + (1 << 15)) >> 16).max(0).min(dev);
+        let d = [
+            i64::from(q[0]) - i64::from(p[0]),
+            i64::from(q[1]) - i64::from(p[1]),
+        ];
+        [
+            (i64::from(p[0]) + round_div(d[0] * e, dev)) as i32,
+            (i64::from(p[1]) + round_div(d[1] * e, dev)) as i32,
+        ]
+    }
+
+    impl<O: Outline> Outline for Dasher<'_, O> {
+        fn start(&mut self, p: [i32; 2]) {
+            self.finish();
+            self.at = p;
+            self.start = p;
+            self.open = true;
+            (self.entry, self.rem) = self.pattern.start();
+            if self.on() {
+                self.begin(p);
+            }
+        }
+
+        fn to(&mut self, q: [i32; 2], corner: bool) {
+            if !self.open {
+                return;
+            }
+            let p = self.at;
+            self.at = q;
+            if self.stopped() {
+                return;
+            }
+            let (path, dev, k) = measure(&self.place, p, q);
+            let mut g = 0i64;
+            loop {
+                // A boundary exactly at the segment's end is taken at the
+                // next segment's start, so one at a subpath's end begins
+                // nothing.
+                if self.rem >= path - g {
+                    self.rem -= path - g;
+                    if self.on() {
+                        self.out.to(q, corner);
+                    }
+                    return;
+                }
+                g += self.rem;
+                let point = along(p, q, g, dev, k);
+                if self.on() {
+                    self.out.to(point, false);
+                    self.out.finish();
+                }
+                self.advance();
+                if self.on() {
+                    self.begin(point);
+                    if self.stopped() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn close(&mut self) {
+            if !self.open {
+                return;
+            }
+            let start = self.start;
+            self.to(start, true);
+            self.finish();
+        }
+
+        fn finish(&mut self) {
+            if !self.open {
+                return;
+            }
+            self.open = false;
+            if self.on() && !self.stopped() {
+                self.out.finish();
+            }
+        }
+    }
+
+    /// An outline that keeps nothing.
+    struct Nothing;
+
+    impl Outline for Nothing {
+        fn start(&mut self, _p: [i32; 2]) {}
+        fn to(&mut self, _p: [i32; 2], _corner: bool) {}
+        fn close(&mut self) {}
+        fn finish(&mut self) {}
+    }
+
+    /// The "on" runs `pattern` cuts from `path` placed by `place`, over its
+    /// full flattening; the walk stops past `limit`, answering `limit + 1`.
+    /// A solid pattern cuts none. What a consumer answers
+    /// `Sequence::dashed` with.
+    pub fn count(path: &Path<'_>, place: &Place, pattern: Pattern<'_>, limit: u32) -> u32 {
+        if pattern.solid() {
+            return 0;
+        }
+        let mut nothing = Nothing;
+        let mut dasher = Dasher::new(&mut nothing, *place, pattern, limit);
+        super::flatten(path, place, super::FULL_ROWS, &mut dasher);
+        dasher.runs()
+    }
+}
+
+/// The rows to `flatten` over to take every curve whole: the full
+/// flattening a dash pattern is measured along.
+pub const FULL_ROWS: (i32, i32) = (i32::MIN, i32::MAX);

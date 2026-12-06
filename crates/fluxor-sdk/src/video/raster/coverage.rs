@@ -9,7 +9,7 @@
 //! Lengths are in fx (1/64 pixel). Pixel `p` spans `[64p, 64p + 64)` and its
 //! centre is at `64p + 32`.
 
-use super::round::quantise;
+use super::round::{quantise, Euclid};
 use fluxor_abi::contracts::video_draw::{Radii, Rect};
 
 /// One pixel, in fx.
@@ -91,6 +91,72 @@ fn corner_small(r: u32, dx: u32, dy: u32) -> u32 {
     (outside - root).min(WHOLE)
 }
 
+/// `atan(k / 64)` for `k = 0..=64` in 1/65,536 turn: the table `atan2`
+/// interpolates. `ATAN[64]` is an eighth of a turn.
+const ATAN: [u16; 65] = [
+    0, 163, 326, 489, 651, 813, 975, 1136, 1297, 1457, 1617, 1775, 1933, 2090, 2246, 2401, 2555,
+    2708, 2860, 3010, 3159, 3307, 3453, 3599, 3742, 3884, 4025, 4164, 4302, 4438, 4572, 4705, 4836,
+    4966, 5094, 5220, 5344, 5467, 5589, 5708, 5826, 5943, 6058, 6171, 6282, 6392, 6500, 6607, 6712,
+    6815, 6917, 7018, 7117, 7214, 7310, 7405, 7498, 7589, 7679, 7768, 7856, 7942, 8026, 8110, 8192,
+];
+
+/// The lengths a gradient's arithmetic reduces its inputs below: every
+/// product of two then stays under 2^28 and the conical quadratic's terms
+/// under 2^61.
+pub const REDUCED: i64 = 1 << 14;
+
+/// Shift every value of `v` right (arithmetic) by the one shift that
+/// brings each below `REDUCED` in magnitude; the shift taken.
+pub fn reduce<const N: usize>(v: &mut [i64; N]) -> u32 {
+    let mut s = 0u32;
+    while v.iter().any(|x| x.unsigned_abs() >= REDUCED as u64) {
+        for x in v.iter_mut() {
+            *x >>= 1;
+        }
+        s += 1;
+    }
+    s
+}
+
+/// The angle of `(x, y)` from +x toward +y in 1/65,536 turn, `0..65536`:
+/// the reference function of a sweep gradient. `(0, 0)` answers 0.
+///
+/// Both arguments are first reduced together below `REDUCED` (one
+/// arithmetic shift of both, so the ratio is kept to 2^−14). Then the
+/// point is taken into the first octant (`0 <= y <= x`), `z = (y << 16) /
+/// x` (`0..=65536`) indexes `ATAN` at `z >> 10` with the ten low bits as
+/// the weight of the next entry, `(T[i] (1024 − f) + T[i + 1] f + 512) >>
+/// 10`, and the octant's reflection and offset are undone.
+pub fn atan2(y: i64, x: i64) -> u32 {
+    let mut v = [x, y];
+    reduce(&mut v);
+    let [x, y] = v;
+    if x == 0 && y == 0 {
+        return 0;
+    }
+    let (ax, ay) = (x.abs(), y.abs());
+    // The angle inside the quadrant, 0..=16384, from the nearer axis.
+    let (num, den, swapped) = if ay > ax {
+        (ax, ay, true)
+    } else {
+        (ay, ax, false)
+    };
+    let z = (num << 16).checked_div(den).unwrap_or(0);
+    let i = (z >> 10) as usize;
+    let f = z & 1023;
+    let t0 = i64::from(ATAN[i.min(64)]);
+    let t1 = i64::from(ATAN[(i + 1).min(64)]);
+    let octant = (t0 * (1024 - f) + t1 * f + 512) >> 10;
+    let quadrant = if swapped { 16384 - octant } else { octant };
+    let angle = match (x < 0, y < 0) {
+        (false, false) => quadrant,
+        (true, false) => 32768 - quadrant,
+        (true, true) => 32768 + quadrant,
+        (false, true) => 65536 - quadrant,
+    };
+    (angle & 65535) as u32
+}
+
 /// How much of pixel `p` the span `[lo, hi)` covers along one axis:
 /// `0..=64`.
 #[inline]
@@ -156,17 +222,17 @@ pub fn corner(rx: i32, ry: i32, dx: i32, dy: i32) -> u32 {
         (r + half).saturating_sub(u64::from(isqrt(q))).min(unit)
     } else {
         const ONE: u64 = 1 << 16;
-        let un = ((dx << 16) / rx).min(1 << 24);
-        let vn = ((dy << 16) / ry).min(1 << 24);
+        let un = (dx << 16).checked_div(rx).unwrap_or(0).min(1 << 24);
+        let vn = (dy << 16).checked_div(ry).unwrap_or(0).min(1 << 24);
         let n = u64::from(isqrt(un * un + vn * vn));
         if n == 0 {
             return WHOLE;
         }
         let p = i64::from(isqrt(q));
-        let distance = ((ONE as i64 - n as i64) * p).div_euclid(n as i64);
+        let distance = ((ONE as i64 - n as i64) * p).div_by(n as i64);
         (distance + half as i64).min(unit as i64).max(0) as u64
     };
-    (inside * PIXEL as u64 / unit) as u32
+    (inside * PIXEL as u64).checked_div(unit).unwrap_or(0) as u32
 }
 
 /// The share of a pixel that belongs to the horizontal side (top or
@@ -190,12 +256,12 @@ pub fn join(horizontal: i32, vertical: i32, ex: i32, ey: i32) -> u32 {
     // their difference inside `i32`.
     if ((horizontal | vertical) as u32) < SMALL && (ex.unsigned_abs() | ey.unsigned_abs()) < SMALL {
         let e = ex * horizontal - ey * vertical;
-        return (e.div_euclid(horizontal + vertical) + 32).clamp(0, WHOLE as i32) as u32;
+        return (e.div_by(horizontal + vertical) + 32).clamp(0, WHOLE as i32) as u32;
     }
     let (h, v) = (i64::from(horizontal), i64::from(vertical));
     let e = i64::from(ex) * h - i64::from(ey) * v;
     let sum = h + v;
-    (e.div_euclid(sum) + 32).clamp(0, WHOLE as i64) as u32
+    (e.div_by(sum) + 32).clamp(0, WHOLE as i64) as u32
 }
 
 /// The columns of one pixel row a shape reaches: `lo..hi` may be covered,
@@ -449,6 +515,26 @@ impl Shape {
         Shape::rect(rect, tx, ty).with_radii(radii)
     }
 
+    /// `rect` moved by `(tx, ty)` and outset by `by` fx on every side (a
+    /// negative `by` insets it), with `radii` grown by `by` and clamped at
+    /// 0; a square corner stays square. The overlap rule of `rounded`
+    /// applies to the result. A SHADOW_RRECT's spread shape.
+    pub fn spread(rect: &Rect, radii: &Radii, tx: i32, ty: i32, by: i32) -> Shape {
+        let by = i64::from(by);
+        let x0 = i64::from(rect.x) + i64::from(tx);
+        let y0 = i64::from(rect.y) + i64::from(ty);
+        let x1 = x0 + i64::from(rect.w.max(0));
+        let y1 = y0 + i64::from(rect.h.max(0));
+        let grown = radii.0.map(|r| {
+            if r[0] <= 0 || r[1] <= 0 {
+                [0, 0]
+            } else {
+                r.map(|v| clamp_fx((i64::from(v) + by).max(0)))
+            }
+        });
+        Shape::edges(x0 - by, y0 - by, x1 + by, y1 + by).with_radii(&Radii(grown))
+    }
+
     /// This shape's edges with `radii`, under the overlap rule of
     /// `rounded`.
     pub fn with_radii(mut self, radii: &Radii) -> Shape {
@@ -615,4 +701,154 @@ impl Shape {
             coverage_at!(i64, self, px, py)
         }
     }
+}
+
+/// `Φ(x)`, the Gaussian's cumulative distribution, for `x = 0, 1/16, …, 4`
+/// in 1/65,536, then `T[65] = T[64] = 65536`: the table `shadow`
+/// interpolates. `T[64]` is pinned at 65,536 so the blur ends exactly 4σ
+/// from an edge.
+pub const GAUSS_CDF: [u32; 66] = [
+    32768, 34401, 36028, 37642, 39237, 40807, 42347, 43852, 45316, 46735, 48104, 49422, 50684,
+    51888, 53033, 54116, 55138, 56099, 56997, 57835, 58612, 59331, 59994, 60602, 61158, 61664,
+    62123, 62537, 62911, 63245, 63544, 63810, 64045, 64253, 64435, 64595, 64735, 64856, 64961,
+    65051, 65129, 65195, 65252, 65300, 65341, 65375, 65404, 65428, 65448, 65464, 65478, 65489,
+    65498, 65506, 65512, 65517, 65521, 65524, 65527, 65529, 65530, 65531, 65533, 65533, 65536,
+    65536,
+];
+
+/// The four sample rows a blurred rounded corner is integrated over: each
+/// row's offset from the pixel centre in units of σ and its weight, both
+/// in 1/65,536 (`±0.47 σ` weighing 0.30, `±1.53 σ` weighing 0.20; the
+/// weights sum to 65,536).
+pub const GAUSS_ROWS: [(i64, i64); 4] = [
+    (-100_270, 13_107),
+    (-30_802, 19_661),
+    (30_802, 19_661),
+    (100_270, 13_107),
+];
+
+/// `Φ(z / σ)` in 1/65,536 for a signed distance `z` and a blur `sigma`
+/// (both fx, `sigma > 0`): `u = (|z| << 12) / sigma` (1/256 of a table
+/// step, at most 2^14), `Φ = (T[u >> 8] (256 − f) + T[(u >> 8) + 1] f +
+/// 128) >> 8` with `f = u & 255`, and `65536 − Φ` for `z < 0`.
+fn cdf(z: i64, sigma: i64) -> i64 {
+    let u = ((z.unsigned_abs() << 12) / sigma.max(1) as u64).min(1 << 14) as usize;
+    let (i, f) = (u >> 8, (u & 255) as u32);
+    let phi = (GAUSS_CDF[i] * (256 - f) + GAUSS_CDF[(i + 1).min(65)] * f + 128) >> 8;
+    if z < 0 {
+        65536 - i64::from(phi)
+    } else {
+        i64::from(phi)
+    }
+}
+
+/// The blur of the span `[lo, hi)` along one axis at `at`: `Φ(at − lo) −
+/// Φ(at − hi)`, `0..=65536`.
+fn blur(lo: i64, hi: i64, at: i64, sigma: i64) -> i64 {
+    if lo >= hi {
+        return 0;
+    }
+    cdf(at - lo, sigma) - cdf(at - hi, sigma)
+}
+
+/// The half-width of an elliptical corner of radii `rx`, `ry` at `dy`
+/// (`0 < dy <= ry`) from its centre along y: `isqrt(ry² − dy²) × rx /
+/// ry`, the inputs halved together until each is below 2^30 and the answer
+/// doubled back.
+fn half_width(rx: i64, ry: i64, dy: i64) -> i64 {
+    let (mut rx, mut ry, mut dy) = (rx.max(0), ry.max(1), dy.min(ry).max(0));
+    let mut shift = 0u32;
+    while (rx | ry | dy) >> 30 != 0 {
+        rx >>= 1;
+        ry >>= 1;
+        dy >>= 1;
+        shift += 1;
+    }
+    if ry == 0 {
+        return 0;
+    }
+    let root = i64::from(isqrt((ry * ry - dy * dy) as u64));
+    (root * rx).checked_div(ry).unwrap_or(0) << shift
+}
+
+/// The span `[left, right)` of a rounded shape's row at `y` (fx), with
+/// `y0 <= y < y1`: the corners' ellipses cut its ends.
+fn row_span(s: &Shape, y: i64) -> (i64, i64) {
+    let (x0, y0, x1, y1) = (
+        i64::from(s.x0),
+        i64::from(s.y0),
+        i64::from(s.x1),
+        i64::from(s.y1),
+    );
+    let r = |c: usize| (i64::from(s.radii[c][0]), i64::from(s.radii[c][1]));
+    // How far corner `c` cuts in at `y`: 0 outside its rows.
+    let cut = |c: usize| {
+        let (rx, ry) = r(c);
+        if rx <= 0 || ry <= 0 {
+            return 0;
+        }
+        let dy = if c < 2 { y0 + ry - y } else { y - (y1 - ry) };
+        if dy <= 0 {
+            0
+        } else {
+            rx - half_width(rx, ry, dy)
+        }
+    };
+    (x0 + cut(0).max(cut(3)), x1 - cut(1).max(cut(2)))
+}
+
+/// How much of pixel `(px, py)` the blurred shape `s` covers: `0..=255`.
+/// The reference function of SHADOW_RRECT.
+///
+/// `sigma` 0 is the shape's own coverage (`Shape::at`), which makes an
+/// unblurred shadow a FILL_RRECT. Otherwise, at the pixel centre `(xc,
+/// yc)`, a centre 4σ or more outside an edge answers 0 without evaluating;
+/// else the plain rectangle's blur `v = (E_x(xc) × E_y(yc) + 2^15) >> 16`
+/// with `E(at) = Φ(at − lo) − Φ(at − hi)` over the shape's span on that
+/// axis (`cdf`, the `GAUSS_CDF` table), exact for a Gaussian. A rounded
+/// shape takes away what its corners cut: at each of the four
+/// `GAUSS_ROWS` rows `y_k = yc + (o_k σ >> 16)` inside the shape's rows,
+/// the row's span is the rounded shape's there (the corner's half-width by
+/// the ellipse rule, `half_width`), and `Σ w_k (E_x(span_k) − E_x(full))`,
+/// `(… + 2^15) >> 16`, is added to `v`, which is clamped to `0..=65536`.
+/// The coverage is `(v × 255 + 32768) >> 16`.
+pub fn shadow(s: &Shape, sigma: i32, px: i32, py: i32) -> u32 {
+    if sigma <= 0 {
+        return s.at(px, py);
+    }
+    if s.is_empty() {
+        return 0;
+    }
+    let sigma = i64::from(sigma);
+    let (x0, y0, x1, y1) = (
+        i64::from(s.x0),
+        i64::from(s.y0),
+        i64::from(s.x1),
+        i64::from(s.y1),
+    );
+    let xc = i64::from(px) * PIXEL + PIXEL / 2;
+    let yc = i64::from(py) * PIXEL + PIXEL / 2;
+    let reach = 4 * sigma;
+    if xc <= x0 - reach || xc >= x1 + reach || yc <= y0 - reach || yc >= y1 + reach {
+        return 0;
+    }
+    let ex = blur(x0, x1, xc, sigma);
+    let ey = blur(y0, y1, yc, sigma);
+    let mut v = (ex * ey + (1 << 15)) >> 16;
+    if s.rounded {
+        let mut deficit = 0i64;
+        for (offset, weight) in GAUSS_ROWS {
+            let y = yc + ((offset * sigma) >> 16);
+            if y < y0 || y >= y1 {
+                continue;
+            }
+            let (left, right) = row_span(s, y);
+            if left == x0 && right == x1 {
+                continue;
+            }
+            deficit += weight * (blur(left, right, xc, sigma) - ex);
+        }
+        v = (v + ((deficit + (1 << 15)) >> 16)).clamp(0, 65536);
+    }
+    ((v * 255 + 32768) >> 16) as u32
 }

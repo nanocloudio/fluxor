@@ -299,10 +299,12 @@ connection (`[send_len u32][bytes]` from `SND.UNA`, at most 1460 / 2920 B on
 RP and 16 KiB on aarch64; a cut with more in flight is refused `NOT_READY`
 until acknowledgements bring it under), and a send delta carries its
 segment's bytes, so a standby retransmits them byte for byte; a standby whose
-consumer retains them itself refuses a record that carries any. A record
-lands only on an address of the owner it
-names (0 names none and takes the address's owner); another owner's is
-refused `STATUS_CORRUPT`. An `ABORT` at the epoch a flow was activated
+consumer retains them itself refuses a record that carries any. The
+record carries the connection's send MSS (`[mss u16]`, the least of the
+exporter's own and the peer's; see Segment size), and a standby refuses 0
+or one above its own MSS for the family `STATUS_CORRUPT` and segments at
+no more than it. A record lands only on an address the node holds for
+itself; one a workload owns is refused `STATUS_UNSUPPORTED`. An `ABORT` at the epoch a flow was activated
 under undoes that activation — the connection it made is reset, with an
 RST to the peer — while the connection is still the one activated
 (`transport_continuity` sends it when the layer above refuses the
@@ -382,6 +384,25 @@ number on the same triggers (`MSG_RETX_REQUEST`), and answers with
 allocated anew. The RTO is RFC 6298's in milliseconds (one-second floor,
 sixty-second ceiling, doubled per expiry). See [network.md, Downstream
 messages](../../../docs/architecture/network.md#downstream-messages-provider--consumer).
+
+## Segment size
+
+A SYN or SYN-ACK carries one TCP option, the MSS (kind 2, length 4; RFC
+9293 §3.7.1), and the only option read is the peer's MSS on the SYN or
+SYN-ACK it sends (one below 64 is taken as 64). This stack's own MSS is
+1460 over IPv4 and 1440 over IPv6, the link MTU less the headers. A
+connection's segments are no larger than its send MSS: the least of its
+own MSS for the family and the peer's — the family's default (536 IPv4,
+1220 IPv6) when the peer advertised none.
+
+An active open's SYN advertises its own MSS. A SYN-ACK advertises no more
+than the SYN it answers carried (its own when that SYN carried none):
+something on the path that lowered the SYN's option — a tunnel ingress
+clamping it to what the tunnel carries — sits on the path the peer's
+segments take to this end, and reflecting the lowered value is how the
+peer learns it even when the SYN-ACK and every later segment leave by
+another path. A SYN-ACK sent from a SYN cookie answers a SYN that carried
+no option, and advertises its own MSS.
 
 ## Supported profile
 
@@ -469,6 +490,8 @@ The reconstruction is complete only because nothing negotiated in the
 handshake has to be remembered: the one option the stack emits, its own
 receive MSS on a SYN (`TCP_SYN_DATA_OFFSET_BYTE`, a 24-byte header; every
 other header is the 20-byte `TCP_DATA_OFFSET_BYTE`, both guarded by
-compile-time assertions), is a constant, and a SYN that carries an option
-area is refused rather than answered from a cookie. Counters `tcp_syn_cookie_{sent,ok,bad}`
+compile-time assertions), is a constant for the family, and a SYN that
+carries an option area is refused rather than answered from a cookie — so
+the peer's MSS is the family's default, which the reconstruction needs no
+record of. Counters `tcp_syn_cookie_{sent,ok,bad}`
 and the option refusal print on the `[ip] cookie` line.

@@ -3,8 +3,9 @@
 `fluxor run` compiles a graph into a node image (the binary config and the
 module artefacts it names) and launches the target's runtime on it. On a
 process host — a target whose kernel runs as a process of a host OS — that
-is the host's runtime binary, which `make install` installs beside the
-`fluxor` launcher. Passing `-` as the config argument makes `fluxor run` read the YAML from
+is the host's runtime binary, which `make` builds in a fluxor checkout
+and `make publish` (or the first `make install`) publishes, for `fluxor
+sync` to install everywhere else. Passing `-` as the config argument makes `fluxor run` read the YAML from
 stdin. A graph with no `target:` builds for the project's `[build] target`
 in `fluxor.toml`; with neither, the build refuses it, naming both places.
 

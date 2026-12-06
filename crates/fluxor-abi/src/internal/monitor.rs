@@ -6,10 +6,13 @@
 // public ABI — the opcode numbers may change.
 
 /// Pop the next fault record from the fault ring.
-/// handle=-1, arg=16-byte output buffer (FaultRecord layout:
+/// handle=-1, arg=96-byte output buffer (`step_guard::FaultRecord` layout:
 /// `[module_idx:u16][caused_by:u16][fault_kind:u8][0:u8]
-/// [fault_count:u16][tick:u32][restart_count:u16][0:u16]`, caused_by 0xFFFF
-/// when independent).
+/// [fault_count:u16][tick:u32][restart_count:u16][0:u16]
+/// [line:u32][column:u32][path_len:u16][0:u8;6][path:u8;64]`, caused_by
+/// 0xFFFF when independent; line, column and path name a `PANIC`'s site,
+/// the path's last 64 bytes when `path_len` is longer, and are zero for
+/// every other kind).
 /// Returns 1 if a record was copied, 0 if empty, negative on error.
 pub use super::super::registry::monitor::FAULT_MONITOR_POP;
 /// Subscribe to fault events. handle=event_handle (or -1 to unsubscribe).
@@ -96,8 +99,8 @@ pub mod module_state_flags {
 
 /// Raise a fault against a module. handle=-1,
 /// arg=[module_idx:u16 LE, fault_kind:u8]. Fault kinds mirror
-/// `step_guard::fault_type::*` (TIMEOUT=1, STEP_ERROR=2, MPU_FAULT=4,
-/// DRAIN_TIMEOUT=5). Returns 0 or -answer.
+/// `step_guard::fault_type::*` (TIMEOUT=1, STEP_ERROR=2, PANIC=3,
+/// MPU_FAULT=4, DRAIN_TIMEOUT=5). Returns 0 or -answer.
 pub use super::super::registry::monitor::FAULT_RAISE;
 
 /// Query arena memory usage. handle=-1.

@@ -58,6 +58,44 @@ const STREAM_CLIENT: bool = cfg!(feature = "stream_client");
 /// The signature families x509.rs verifies in this build (each includer of
 /// x509.rs states its own): an unverifiable suite fails the chain.
 const X509_RSA: bool = !STREAM_CLIENT;
+/// The instance's RSA verify jobs (`TlsState::rsa_verify`): one where RSA
+/// chain verification is built, none where it is not.
+const RSA_JOBS: usize = if X509_RSA { 1 } else { 0 };
+/// `TlsState::rec_scratch`: a whole inbound datagram where DTLS is built,
+/// nothing where it is not.
+const DGRAM_SCRATCH: usize = if STREAM_CLIENT { 0 } else { RECV_BUF_SIZE };
+/// `TlsSession::dgram`: one datagram discipline a session where DTLS is
+/// built, none where it is not.
+const DGRAM_PARTS: usize = if STREAM_CLIENT { 0 } else { 1 };
+
+/// A part of a session only some builds carry: `N` is 1 where the variant
+/// builds it and 0 where it does not, so a build without it holds none of
+/// its bytes. It is reached, through `Deref`, only on the paths that build
+/// takes; reaching it in a build without it is a bounds trap, never a value.
+struct Part<T, const N: usize>([T; N]);
+
+impl<T, const N: usize> core::ops::Deref for Part<T, N> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        part_first(&self.0)
+    }
+}
+
+impl<T, const N: usize> core::ops::DerefMut for Part<T, N> {
+    fn deref_mut(&mut self) -> &mut T {
+        part_first_mut(&mut self.0)
+    }
+}
+
+/// The part, by a slice index the build checks at run time: `N` may be 0.
+fn part_first<T>(parts: &[T]) -> &T {
+    &parts[0]
+}
+
+/// The part, mutably; as `part_first`.
+fn part_first_mut<T>(parts: &mut [T]) -> &mut T {
+    &mut parts[0]
+}
 const X509_ML_DSA: bool = !STREAM_CLIENT;
 include!("x509.rs");
 // `cert_file` / `key_file` / `trust` named by path and read at runtime.
@@ -170,13 +208,16 @@ struct EphKey {
 }
 
 /// What the manifest's `[capacities]` charges per session, per anchor, for
-/// the wired continuity surface and per session of it, held to the types:
-/// a build on which a session's or a shadow's layout changes fails until
-/// the manifest is corrected.
-const SESSION_HEAP_BYTES: usize = if cfg!(target_arch = "aarch64") {
-    72534
-} else {
-    40718
+/// the wired continuity surface and per session of it, and for the
+/// `identity_cert` inbox, held to the types: a build on which a session's or
+/// a shadow's layout changes fails until the manifest is corrected. A
+/// `stream_client` session carries no DTLS state, and its manifest restates
+/// the session's cost (`[variant.capacities]`).
+const SESSION_HEAP_BYTES: usize = match (cfg!(target_arch = "aarch64"), STREAM_CLIENT) {
+    (true, false) => 69622,
+    (true, true) => 67902,
+    (false, false) => 37806,
+    (false, true) => 36198,
 };
 const _: [(); SESSION_HEAP_BYTES] = [(); core::mem::size_of::<TlsSession>()
     + core::mem::size_of::<EphKey>()
@@ -185,6 +226,11 @@ const ANCHOR_HEAP_BYTES: usize = MAX_CERT_LEN + 2 + if CRED_ROTATE { MAX_CERT_LE
 const _: [(); ANCHOR_HEAP_BYTES] = [(); core::mem::size_of::<[u8; MAX_CERT_LEN]>()
     + core::mem::size_of::<u16>()
     + if CRED_ROTATE { MAX_CERT_LEN } else { 0 }];
+/// One `identity_cert` frame (`LabelIdentity::inbox`): its net_proto header
+/// and a certificate chain.
+const ID_INBOX_BYTES: usize = NET_FRAME_HDR + MAX_CERT_CHAIN_BYTES;
+const ID_INBOX_HEAP_BYTES: usize = 3075;
+const _: [(); ID_INBOX_HEAP_BYTES] = [(); ID_INBOX_BYTES];
 const CONT_WIRED_HEAP_BYTES: usize = if cfg!(target_arch = "aarch64") {
     629168
 } else {
@@ -257,6 +303,11 @@ unsafe fn carve_tables(s: &mut TlsState, c: &mut Carve) -> HeapTable<u8> {
     s.anchors = c.take(a);
     s.anchor_lens = c.take(a);
     s.cred_stage_trust = c.take(if CRED_ROTATE { a * MAX_CERT_LEN } else { 0 });
+    s.label_id.inbox = c.take(if s.identity_cert_in >= 0 {
+        ID_INBOX_BYTES
+    } else {
+        0
+    });
     if s.cont_in < 0 {
         return HeapTable::EMPTY;
     }
@@ -290,12 +341,12 @@ unsafe fn take_tables(s: &mut TlsState) -> Result<(), &'static [u8]> {
         shadow_init_in_place(&mut s.shadows[i]);
         i += 1;
     }
-    // Slot-initialise the sessions: `empty()` is authoritative — the block
-    // is zeroed, but enum/Option layouts are not promised to be
-    // zero-is-valid. `write` never drops the old bytes.
+    // Slot-initialise the sessions: every field is written — the block is
+    // zeroed, but enum/Option layouts are not promised to be zero-is-valid.
+    // The writes never drop the old bytes.
     let mut i = 0;
     while i < s.sessions.len() {
-        core::ptr::write(&mut s.sessions[i], TlsSession::empty());
+        TlsSession::init_in_place(s.sessions.as_mut_ptr().add(i));
         if !holds.is_empty() {
             // SAFETY: `holds` is `sessions × TX_HOLD_SIZE` bytes of the
             // block; this session's are at `i × TX_HOLD_SIZE`.
@@ -903,27 +954,35 @@ struct TlsSession {
     /// trace context up.
     clear_flags: u8,
     /// The datagram discipline of a DTLS session (dtls.rs): peer address,
-    /// epochs, flights, acknowledgements. Inert on a stream session.
-    dgram: Dgram,
+    /// epochs, flights, acknowledgements. Inert on a stream session, and
+    /// absent from a build without DTLS (`DGRAM_PARTS`).
+    dgram: Part<Dgram, DGRAM_PARTS>,
 }
 
-// A slot is filled with `ptr::write(slot, X::empty())`: the empty value is
-// built in place, as a few stores and memsets over the slot. A session, a
-// DTLS peer and a continuity shadow are tens of kilobytes each, so they are
-// never built on the stack and moved (the module's measured stack admission
-// would refuse the frame), and never held as flash-resident prototypes,
-// which would put their every zero byte in the module image.
+// A session slot is filled field by field where it lies
+// (`TlsSession::init_in_place`, `write_fields_in_place!`): a session is tens
+// of kilobytes, and `ptr::write(slot, TlsSession::empty())` is not built in
+// place on thumb — the compiler assembles the driver and the session in
+// stack temporaries and copies them, a 64 KiB frame under `module_new` that
+// the measured stack admission charges to every graph carrying `tls`. Nor is
+// it held as a flash-resident prototype, which would put its every zero byte
+// in the module image.
 
 impl TlsSession {
-    const fn empty() -> Self {
-        Self {
+    /// Write the empty session into `p` field by field, the driver in place
+    /// too.
+    ///
+    /// # Safety
+    /// `p` is valid for writes of a `TlsSession` and holds no value that
+    /// needs dropping.
+    unsafe fn init_in_place(p: *mut Self) {
+        write_fields_in_place!(p: TlsSession {
             state: SessionState::Idle,
             conn_id: 0,
             held_msg_type: 0,
             peer_closed: 0,
             local_close: 0,
             generation: 0,
-            driver: HandshakeDriver::empty(),
             read_keys: TrafficKeys::empty(),
             write_keys: TrafficKeys::empty(),
             peer_record_size_limit: 0,
@@ -970,8 +1029,10 @@ impl TlsSession {
             wh: WriteHorizon::empty(),
             cipher_flags: 0,
             clear_flags: 0,
-            dgram: Dgram::empty(),
-        }
+            dgram: Part([const { Dgram::empty() }; DGRAM_PARTS]),
+        } nested {
+            driver: HandshakeDriver::init_in_place,
+        });
     }
 
     /// The first unconsumed byte of the receive buffer.
@@ -1083,7 +1144,9 @@ impl TlsSession {
         self.clear_flags = 0;
         self.read_keys = TrafficKeys::empty();
         self.write_keys = TrafficKeys::empty();
-        self.dgram.reset();
+        if DGRAM_PARTS != 0 {
+            self.dgram.reset();
+        }
     }
 }
 
@@ -1108,8 +1171,9 @@ struct TlsState {
     /// The one RSA verify job this instance owns, shared by every session
     /// and by the DTLS peers: it is kilobytes, and a handshake that needs
     /// it waits for the session holding it. `rsa_owner` is that session
-    /// (DTLS peers offset by `RSA_OWNER_DTLS`), or -1 when it is free.
-    rsa_verify: RsaVerifyJob,
+    /// (DTLS peers offset by `RSA_OWNER_DTLS`), or -1 when it is free. A
+    /// build without RSA chain verification holds none (`RSA_JOBS`).
+    rsa_verify: [RsaVerifyJob; RSA_JOBS],
     rsa_owner: i32,
     /// Vault calls the in-flight CertificateVerify signature has taken.
     sign_steps: u16,
@@ -1522,20 +1586,12 @@ struct TlsState {
     /// connection gone, discarded.
     clear_left: u16,
     clear_left_conn: u16,
-    /// One inbound record's ciphertext, for the decrypt path.
-    ///
-    /// In MODULE STATE, not on the stack. A `[0u8; RECV_BUF_SIZE]` local
-    /// in `record_drain_inbound_one` would be 16704 bytes zero-initialised
-    /// into a PIC module stack frame on every inbound record, in a function
-    /// that also holds a session borrow — the hazard that keeps the ECDH
-    /// pre-computation in `module_new`, on the full kernel stack, moved
-    /// onto the per-record path.
-    ///
-    /// The copy itself cannot be avoided by decrypting in place:
-    /// `decrypt_record` needs `&mut sess.read_keys` and `&mut ciphertext`
-    /// at once, and both live under the same session borrow. Moving the
-    /// destination out of the session resolves that without a copy more.
-    rec_scratch: [u8; RECV_BUF_SIZE],
+    /// One inbound datagram, read whole for the DTLS record path. In module
+    /// state, not on the stack: a `RECV_BUF_SIZE` local would sit in a PIC
+    /// module's frame on every datagram. A stream record is opened in place
+    /// in its session's `recv_buf`, so a build without DTLS holds none
+    /// (`DGRAM_SCRATCH`).
+    rec_scratch: [u8; DGRAM_SCRATCH],
     /// Decrypt scratch for one inbound application record (sized like
     /// `recv_buf`); lives in module state, not on the kernel stack.
     record_scratch: [u8; RECV_BUF_SIZE],
@@ -4884,7 +4940,7 @@ unsafe fn pump_rsa_verify(s: &mut TlsState, idx: usize) -> bool {
     // pointers keep the three apart for the call.
     let selected = selected_anchor(s, &s.sessions[idx].driver.deferred_links);
     let anchor = core::slice::from_raw_parts(selected.as_ptr(), selected.len());
-    let job: *mut RsaVerifyJob = &mut s.rsa_verify;
+    let job: *mut [RsaVerifyJob] = &mut s.rsa_verify[..];
     let ec_bits = ec_bits_per_step(s);
     let stage_chain = s.sessions[idx].driver.hs_state == HandshakeState::VerifyChain;
     let outcome = rsa_verify_pump_core(
@@ -5442,10 +5498,6 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
     // disjoint fields of `TlsState`, but the pool's `Index` impl hides
     // that from the borrow checker.
     let deferred: *mut u32 = &mut s.hs_intake_deferred;
-    // Same reason as `deferred`: `rec_scratch` and the session are disjoint
-    // fields of `TlsState`, but the pool's `Index` impl hides that from the
-    // borrow checker.
-    let rec_scratch: *mut u8 = s.rec_scratch.as_mut_ptr();
     let sess = &mut s.sessions[idx];
     skip_ccs(sess);
     if sess.state == SessionState::Error {
@@ -5597,17 +5649,19 @@ unsafe fn record_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
         }
         let mut hdr = [0u8; 5];
         core::ptr::copy_nonoverlapping(sess.recv_ptr(), hdr.as_mut_ptr(), 5);
-        core::ptr::copy_nonoverlapping(sess.recv_ptr().add(5), rec_scratch, rec_len);
-        // SAFETY: `rec_scratch` is `s.rec_scratch`, `RECV_BUF_SIZE` bytes of
-        // module state, and `rec_len` was bounded by `RECV_BUF_SIZE` above.
-        // It aliases no part of the session borrow.
-        let ct = core::slice::from_raw_parts_mut(rec_scratch, RECV_BUF_SIZE);
-        match decrypt_record(
-            sess.driver.suite,
-            &mut sess.read_keys,
-            &hdr,
-            &mut ct[..rec_len],
-        ) {
+        // The record is opened where it lies, in `recv_buf`: it is consumed
+        // below once its plaintext is in `driver.in_buf`, and a record that
+        // fails to open ends the session, so its ciphertext is never read
+        // again.
+        // SAFETY: the whole record, `5 + rec_len` bytes, is held at
+        // `recv_head` (`recv_len >= 5 + rec_len` above, and the receive
+        // buffer keeps its held bytes contiguous). `recv_buf` is a field of
+        // the session disjoint from `driver` and `read_keys`.
+        let ct = core::slice::from_raw_parts_mut(
+            sess.recv_buf.as_mut_ptr().add(sess.recv_head + 5),
+            rec_len,
+        );
+        match decrypt_record(sess.driver.suite, &mut sess.read_keys, &hdr, ct) {
             Some((pt_len, inner_type)) => {
                 if !is_legal_inner_type(inner_type) {
                     sess.state = SessionState::Error;
@@ -8717,7 +8771,7 @@ fluxor_rt::wasm_entry!();
 pub mod test_helpers {
     //! Host-side introspection of session state. Not compiled into PIC firmware.
 
-    use super::{find_session_by_conn_id, SessionState, TlsState};
+    use super::{find_session_by_conn_id, Dgram, SessionState, TlsState, DGRAM_PARTS};
 
     /// A protected record the session for `conn_id` will open next: `body`
     /// of `inner_type`, sealed under a copy of its read keys at their current
@@ -8812,6 +8866,20 @@ pub mod test_helpers {
     pub unsafe fn anchor_capacity(state: *const u8) -> usize {
         let s = &*(state as *const TlsState);
         s.anchors.len()
+    }
+
+    /// The heap the `identity_cert` inbox takes where that port is wired.
+    pub fn identity_inbox_heap_bytes() -> usize {
+        super::ID_INBOX_HEAP_BYTES
+    }
+
+    /// The bytes the instance took for its `identity_cert` inbox.
+    ///
+    /// # Safety
+    /// `state` points to an initialised `TlsState`.
+    pub unsafe fn identity_inbox_len(state: *const u8) -> usize {
+        let s = &*(state as *const TlsState);
+        s.label_id.inbox.len()
     }
 
     /// Heap bytes the manifest's `[capacities]` charges, as the module
@@ -9017,8 +9085,10 @@ pub mod test_helpers {
     pub unsafe fn dtls_drop_counts(state: *const u8) -> (u32, u32, u32) {
         let s = &*(state as *const TlsState);
         let mut queue = 0u32;
-        for sess in s.sessions.iter() {
-            queue = queue.wrapping_add(sess.dgram.queue_dropped);
+        if DGRAM_PARTS != 0 {
+            for sess in s.sessions.iter() {
+                queue = queue.wrapping_add(sess.dgram.queue_dropped);
+            }
         }
         (s.dgram_unroutable, queue, s.dgram_oversize_dropped)
     }
@@ -9037,7 +9107,7 @@ pub mod test_helpers {
             .iter()
             .find(|sess| sess.state != SessionState::Idle && sess.conn_id == conn_id)
             .map(|sess| {
-                let d = &sess.dgram;
+                let d: &Dgram = &sess.dgram;
                 (
                     d.send_epoch,
                     d.recv_epoch,

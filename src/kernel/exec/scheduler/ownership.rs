@@ -421,6 +421,5 @@ pub fn free_module_state(module_idx: usize) {
     sched.step_period[module_idx] = 0;
     sched.step_phase[module_idx] = 0;
     sched.module_next_due_us[module_idx] = 0;
-    sched.module_code_base[module_idx] = 0;
-    sched.module_code_size[module_idx] = 0;
+    sched.set_module_code_region(module_idx, 0, 0);
 }

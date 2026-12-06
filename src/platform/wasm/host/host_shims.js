@@ -4236,6 +4236,16 @@ registerProcessor('pcm-ring', PcmRing);
               return r;
             },
             provider_close: (h) => ex().provider_close(h),
+            // The module's own panic, before it traps: its path is staged
+            // into kernel scratch and the site recorded against the stepping
+            // module, so the trap the invoke catches next is the module's
+            // PANIC fault with its location, under its policy.
+            module_panic: (p, l, line, col) => {
+              const k = l > 0 ? childToKernel(p, l) : 0;
+              if (k < 0) { ex().kernel_module_panic(0, 0, line, col); return; }
+              ex().kernel_module_panic(k, l, line, col);
+              if (k) ex().kernel_heap_free(k);
+            },
           };
           // Every other import is a host function of the binding registered
           // under the module's name, run against the module's own memory and

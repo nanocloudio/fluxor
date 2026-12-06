@@ -24,6 +24,9 @@ enum Commands {
     /// With no argument this is **the lifecycle build**, what `make
     /// build` delegates to: stage `target/fluxor` when the tree mounts
     /// it, build the cargo tree, then build this project's PIC modules.
+    /// In the fluxor checkout it also brings the ABI-surface pin current
+    /// first and builds every runtime `fluxor publish` ships last (the
+    /// CLI, the host runtimes and providers, the wasm and board kernels).
     ///
     /// With a config file or directory: build that config into its
     /// artefacts. `--check` validates against target constraints and
@@ -273,6 +276,10 @@ enum Commands {
         /// manifest: the only modules the graph resolves besides native ones.
         #[arg(long, value_name = "DIR")]
         package_modules: PathBuf,
+        /// The package's verified build-step stacks: the only stacks the
+        /// graph's build steps compose around.
+        #[arg(long, value_name = "DIR")]
+        package_stacks: PathBuf,
         /// The process host runtime the launch runs; its providers are pinned.
         #[arg(long)]
         runtime: PathBuf,

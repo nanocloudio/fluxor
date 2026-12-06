@@ -14,9 +14,10 @@
 //! - [`files`]: `fs` over the volume roots, under the `file_authority`
 //!   privilege (`CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_CHOWN`): every path
 //!   resolved beneath one root with `openat2(RESOLVE_BENEATH |
-//!   RESOLVE_NO_SYMLINKS)`, on a thread of its own that holds no mount
-//!   privilege and confines itself to the roots with Landlock ([`landlock`])
-//!   where the host has it.
+//!   RESOLVE_NO_MAGICLINKS)` — a link that stays beneath the root is
+//!   followed, one that leaves it is `DENIED` — on a thread of its own that
+//!   holds no mount privilege and confines itself to the roots with
+//!   Landlock ([`landlock`]) where the host has it.
 //! - [`trees`]: `host_tree` under the tree root — workload roots built
 //!   entry by entry with their owners, groups and modes, published whole
 //!   and removed whole, on a thread of its own holding `file_authority`'s

@@ -168,6 +168,13 @@ name              = "stream_client"
 features          = ["stream_client"]
 omit_ports        = ["cont_in", "cont_out"]
 omit_capabilities = ["transport.anchor.stream.secure"]
+# A `stream_client` session carries no DTLS datagram state, so a session
+# costs less in its build (`SESSION_HEAP_BYTES`, held to the type there).
+# The count is the module scope's.
+[variant.capacities]
+heap_per_param = { params = [
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 36198, aarch64 = 67902 } },
+] }
 
 # The ip-facing input. `retains_send`: tls keeps every record it sends on a
 # connection the transport grants `stream_retx` (net_proto flag RETX) until
@@ -300,7 +307,7 @@ content_type = "OctetStream"
 # construct.
 [capacities]
 heap_per_param = { base = 256, params = [
-    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 40718, aarch64 = 72534 } },
+    { tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 37806, aarch64 = 69622 } },
     { tag = 31, default = { default = 2, aarch64 = 8 }, bytes_each = { default = 2050, aarch64 = 4098 } },
 ] }
 # The continuity surface, only when a graph wires it: its frame scratch and
@@ -308,9 +315,12 @@ heap_per_param = { base = 256, params = [
 # activated standby and the standby shadows (`CONT_WIRED_HEAP_BYTES`), and
 # one send hold per session (`TX_HOLD_SIZE`). `cont_in` and `cont_out` are
 # one surface — the module refuses to construct with one wired and not the
-# other — so the rule names one of them.
+# other — so the rule names one of them. The `identity_cert` inbox, one certificate
+# chain frame (`ID_INBOX_HEAP_BYTES`), exists only where a graph wires the
+# chain in.
 heap_when_wired = [
     { port = "cont_in", bytes = { default = 26864, aarch64 = 629168 }, params = [{ tag = 30, default = { default = 1, aarch64 = 8 }, bytes_each = { default = 8324, aarch64 = 8236 } }] },
+    { port = "identity_cert", bytes = 3075 },
 ]
 
 # Module-scope observability (optional); wired to observe.telemetry.

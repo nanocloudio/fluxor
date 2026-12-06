@@ -9,24 +9,71 @@ hardware_targets = ["bcm2712", "process"]
 # the file the asset's `from` names.
 #
 # Params (PIC schema via define_params!):
-#   input   the absolute path of the font file
-#   sizes   whole CSS pixel sizes, comma-separated (default "16")
-#   scales  device pixel ratios in eighths, comma-separated (default "1"):
-#           1, 1.25, 1.5, 2, …; one strike per size × scale, rounded to the
-#           nearest whole pixel per em. A scale that is not a whole number
-#           of eighths (1.3) is refused, naming it
-#   format  the pack's variant, a `GLYPH_FORMATS` name: "a8" (default) or
-#           "a1", strikes from the outlines; "rgba8", strikes from the
-#           font's colour bitmaps (`CBDT` or `sbix` PNGs, resampled to each
-#           strike); or "picture", the font's colour outlines (`COLR` with
-#           `CPAL` palette 0) as a picture pack drawn at any size, for which
-#           `sizes` and `scales` are not read
-#   chars   the code points kept, as a CSS unicode-range list
-#           ("U+0020-007E, U+2026"); empty keeps every one the font maps
+#   input       the absolute path of the font file
+#   sizes       whole CSS pixel sizes, comma-separated (default "16")
+#   scales      device pixel ratios in eighths, comma-separated (default
+#               "1"): 1, 1.25, 1.5, 2, …; one strike per size × scale,
+#               rounded to the nearest whole pixel per em. A scale that is
+#               not a whole number of eighths (1.3) is refused, naming it
+#   format      the pack's variant, a `GLYPH_FORMATS` name: "a8" (default)
+#               or "a1", strikes from the outlines; "rgba8", colour strikes:
+#               a `COLR` font's glyphs drawn by `fluxor_sdk::video::raster`
+#               exactly as their `picture` glyphs draw at that ppem and an
+#               integer origin, else the font's colour bitmaps (`CBDT` or
+#               `sbix` PNGs, resampled to each strike), the one format a
+#               bitmap-only font (no `glyf` or `CFF `) bakes; or "picture",
+#               outlines as a picture pack drawn at any size, for which
+#               `sizes` and `scales` are not read: the font's colour
+#               outlines (`COLR` v0 and v1: solids, linear, radial and sweep
+#               gradients, source-over composites as groups, clips; every
+#               `CPAL` palette with its light/dark flags, or palette 0
+#               resolved into the layers when there is one palette) when it
+#               has them, else every glyph's own outline as one layer in the
+#               current colour. A glyph in another composite mode is left
+#               out and named
+#   current_color
+#               the text colour an "rgba8" bake of a `COLR` font paints the
+#               layers that take it in, RGBA hex ("#rrggbb" or "rrggbbaa");
+#               without it such a glyph is left out and named
+#   palettes    palettes appended after the font's (CSS
+#               `@font-palette-values`), `;`-separated, each
+#               `<base>[:<entry>=<colour>,...]`: `<base>` a palette index,
+#               "light" or "dark" (the font's first palette flagged so, else
+#               0; an index past the font's palettes is 0), each override
+#               replacing an entry (one past the entries is ignored); up to
+#               4096 bytes. "light; 3:0=#ff0000,2=00000080"
+#   palette     the palette an "rgba8" bake of a `COLR` font draws in: the
+#               font's, then the derived ones; one past them draws palette
+#               0 (default 0)
+#   chars       the code points kept, as a CSS unicode-range list
+#               ("U+0020-007E, U+2026"), up to 4096 bytes (chunked across
+#               param entries)
+#   chars_from  a UTF-8 text file (`${asset:<name>}` resolves one): every
+#               character in it is kept, the C0 controls skipped; invalid
+#               UTF-8 is refused naming the byte offset. The union with
+#               `chars`; neither given keeps every code point the font maps
+#   raster      how `a1`/`a8` strikes are rasterised: "area" (default),
+#               the baker's exact-area coverage; or "core", the integer
+#               coverage `fluxor_sdk::video::raster` gives a FILL_PATH of
+#               the same outline at an integer origin, so text switching
+#               between a strike and a `picture` glyph does not shift
+#   path_commands, path_edges
+#               the consumer's path limits (`video.draw` facts; default the
+#               contract's ceilings): a `picture` glyph whose path is past
+#               either is left out and named on `diagnostics`
+#   gradient_stops, layer_depth, clip_paths
+#               the rest of the consumer's limits (`video.draw` facts;
+#               default 255): a `picture` glyph with a gradient of more
+#               stops, groups nested deeper or more clips live at once is
+#               left out and named
+#
+# A string param longer than the baker holds is refused, naming it.
 #
 # Ports: `output` carries the pack; `diagnostics` one line per error,
-# `<input>: error: <message>`, or for a pack made, one line per colour glyph
-# left out (a COLR gradient, a bitmap that is not PNG),
+# `<input>: error: <message>`, or for a pack made, one line per glyph left
+# out (a COLR composite mode other than source-over, the text colour in an
+# "rgba8" bake without `current_color`, a bitmap that is not PNG, a path or
+# nesting past the limits),
 # `<input>: warning: glyph <id> <why>; it is left out`; `exit` the exit
 # code (i32 LE), 0 for a pack.
 

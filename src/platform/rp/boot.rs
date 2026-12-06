@@ -334,8 +334,90 @@ core::arch::global_asm!(
 #[cfg(feature = "rp")]
 unsafe extern "C" {
     /// Where a fault goes once decoded. Defined by the runtime, which owns
-    /// the console the report has to reach; this file cannot log.
-    fn fluxor_fault_park(pc: u32, lr: u32, cfsr: u32, hfsr: u32, bfar: u32) -> !;
+    /// the console the report has to reach; this file cannot log. `panic`
+    /// is the stepping module's own trap when the fault is one, else null.
+    fn fluxor_fault_park(
+        pc: u32,
+        lr: u32,
+        cfsr: u32,
+        hfsr: u32,
+        bfar: u32,
+        panic: *const ModulePanic,
+    ) -> !;
+}
+
+/// A privileged (non-isolated) module's own trap, decoded from the fault:
+/// which module, and where it panicked when the trap carried a location
+/// (`file` null and `file_len` 0 when it did not).
+#[cfg(feature = "rp")]
+#[repr(C)]
+pub struct ModulePanic {
+    pub module: usize,
+    pub file: *const u8,
+    pub file_len: usize,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[cfg(feature = "rp")]
+impl ModulePanic {
+    /// The location, when the trap carried one.
+    pub fn location(&self) -> Option<(&str, u32, u32)> {
+        if self.file.is_null() || self.file_len == 0 {
+            return None;
+        }
+        // SAFETY: `file` names `file_len` bytes of the module's image, read
+        // by `panic_location` as UTF-8 when this was built.
+        let bytes = unsafe { core::slice::from_raw_parts(self.file, self.file_len) };
+        Some((core::str::from_utf8(bytes).ok()?, self.line, self.column))
+    }
+}
+
+/// Whether the fault at `pc` is the stepping module's own trap (`udf #imm`,
+/// `kernel_abi::trap`) inside its code, with the location its registers
+/// carry. A privileged module runs on the kernel's privilege, so its trap is
+/// a kernel fault: the report names the module and the location, and the
+/// node parks, where a gated module's trap returns to its step boundary.
+///
+/// # Safety
+/// `frame` is the exception frame the core pushed (r0-r3 are its first
+/// four words).
+#[cfg(feature = "rp")]
+unsafe fn module_panic(frame: *const u32, pc: u32) -> Option<ModulePanic> {
+    use crate::kernel::exec::{scheduler, step_guard};
+    let module = scheduler::current_module_index();
+    let (base, len) = scheduler::module_code_region(module);
+    let len = len as usize;
+    let pc = pc as usize;
+    if len == 0 || pc < base || pc + 2 > base + len {
+        return None;
+    }
+    // SAFETY: inside the module's code (checked).
+    let insn = unsafe { core::ptr::read_volatile(pc as *const u16) };
+    if insn & 0xFF00 != 0xDE00 {
+        return None;
+    }
+    let trap = step_guard::ModuleTrap::from_immediate((insn & 0xFF) as u16)?;
+    // SAFETY: the frame's first four words, per the function's contract.
+    let r = |i: usize| unsafe { core::ptr::read_volatile(frame.add(i)) } as u64;
+    let location = match trap {
+        // SAFETY: the module's code region is mapped and readable.
+        step_guard::ModuleTrap::Panic => unsafe {
+            step_guard::panic_location([r(0), r(1), r(2), r(3)], base, len)
+        },
+        step_guard::ModuleTrap::Abort => None,
+    };
+    let (file, file_len, line, column) = match location {
+        Some((f, l, c)) => (f.as_ptr(), f.len(), l, c),
+        None => (core::ptr::null(), 0, 0, 0),
+    };
+    Some(ModulePanic {
+        module,
+        file,
+        file_len,
+        line,
+        column,
+    })
 }
 
 /// Decode a fault from its stacked frame and the fault status registers.
@@ -377,8 +459,15 @@ pub unsafe extern "C" fn fluxor_fault_report(frame: *const u32) -> ! {
         // SAFETY: the assembly entry in `rp_core1`; it does not return.
         unsafe { crate::platform::rp::core1::fluxor_rp_core1_fault(pc, lr, cfsr, bfar) }
     }
-    // SAFETY: the runtime defines it; the linker enforces that.
-    unsafe { fluxor_fault_park(pc, lr, cfsr, hfsr, bfar) }
+    // SAFETY: `frame` is the stacked exception frame (the function's
+    // contract).
+    let panic = unsafe { module_panic(frame, pc) };
+    let panic = panic
+        .as_ref()
+        .map_or(core::ptr::null(), |p| p as *const ModulePanic);
+    // SAFETY: the runtime defines it; the linker enforces that. `panic`
+    // points at a local that outlives the call, which never returns.
+    unsafe { fluxor_fault_park(pc, lr, cfsr, hfsr, bfar, panic) }
 }
 
 /// One entry in the vector table: either a handler or an absent slot.

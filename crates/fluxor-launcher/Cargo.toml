@@ -10,6 +10,8 @@ description = "Resolving launcher: ~/.cargo/bin/fluxor resolves the CLI's :lates
 # stale — every invocation resolves `fluxor/run/fluxor-<triple>:latest`
 # from the local OCI store and execs the content-addressed blob via an
 # open descriptor, so a GC sweep can never race an in-flight launch.
+# Inside a fluxor checkout it builds and execs that checkout's own CLI
+# instead (`FLUXOR_TREE_CLI=0` keeps the store's).
 
 [lints]
 workspace = true

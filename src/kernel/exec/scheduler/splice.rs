@@ -1561,8 +1561,7 @@ fn instantiate_one(
             Some(host) => {
                 let s = sched();
                 super::set_module_grants(slot, lm.manifest_grants());
-                s.module_code_base[slot] = lm.code_base() as usize;
-                s.module_code_size[slot] = lm.header.code_size;
+                s.set_module_code_region(slot, lm.code_base() as usize, lm.header.code_size);
                 let code = (lm.code_base(), lm.header.code_size as usize);
                 instantiate_native(host, Some((code, &lm.header)), entry, slot)
             }

@@ -80,6 +80,14 @@ A module's `manifest.toml` declares its surfaces in these fields:
   until it has heard on that input. The composer counts a claimant that
   feeds the default provider it reaches as a deadlock only through a
   gating input. Tools-side only, never serialised.
+- `[[ports]].forwards = "<output port>"` (data input ports) — the records
+  this input takes leave on the named output, of the same content type, as
+  they came: the module passes them through. The composer refuses a ring
+  into the input narrower than the ring out of that output, whose consumer
+  sizes the link by the ring it reads. Only the declaration makes a
+  pass-through; an input and an output of one content type do not (a NIC
+  takes frames to send and gives frames received). Tools-side only, never
+  serialised.
 - `[requires]` — target CPU features. A module that declares
   `requires.fpu = true` is rejected at build time from a target without
   hardware floating point.

@@ -711,31 +711,23 @@ fn run_pre_pass_hook(
     }
     step_guard::arm(sched.fault_info[module_idx].effective_deadline_us());
     let result = match (modules[module_idx].as_module_mut(), hook) {
-        (Some(m), PrePassHook::Refill) => m.pipeline_refill(),
-        (Some(m), PrePassHook::Flush) => m.post_tick_flush().map(|()| false),
-        (None, _) => Ok(false),
-    };
-    let (timed_out, protection) = end_step_guard();
+        (Some(m), PrePassHook::Refill) => step_guard::enter(|| m.pipeline_refill()),
+        (Some(m), PrePassHook::Flush) => step_guard::enter(|| m.post_tick_flush().map(|()| false)),
+        (None, _) => Some(Ok(false)),
+    }
+    .unwrap_or(Err(TRAPPED));
+    let guard = end_step_guard();
     let mut admitted = false;
     let site = match hook {
         PrePassHook::Refill => FaultSite::Refill,
         PrePassHook::Flush => FaultSite::Flush,
     };
-    if timed_out {
+    if let Some(kind) = guard.fault() {
         fault::fault(
             sched,
             modules,
             module_idx,
-            FaultKind::Timeout,
-            active_count,
-            FaultSite::Step,
-        );
-    } else if protection {
-        fault::fault(
-            sched,
-            modules,
-            module_idx,
-            FaultKind::Protection,
+            kind,
             active_count,
             FaultSite::Step,
         );
@@ -892,17 +884,61 @@ fn readiness_starvation_sweep(
     }
 }
 
+/// The code a module entry that did not return answers with: its trap was
+/// taken at the step boundary (`step_guard::enter`), and the guard's flags
+/// say which fault it was.
+const TRAPPED: i32 = crate::kernel::sys::answer::FAILED;
+
+/// What the step guard flagged over a guarded call.
+#[derive(Clone, Copy)]
+struct Guarded {
+    timed_out: bool,
+    protection: bool,
+    panic: bool,
+}
+
+impl Guarded {
+    /// The fault the flags describe, for an entry that returned `Continue`
+    /// or did not return: the timeout first (a step finalizes at most once),
+    /// then the module's own trap, then a protection fault.
+    fn fault(self) -> Option<FaultKind> {
+        if self.timed_out {
+            Some(FaultKind::Timeout)
+        } else {
+            self.trap()
+        }
+    }
+
+    /// The trap the flags describe, for an entry whose outcome stands
+    /// unless it trapped: the module's own trap, then a protection fault. An
+    /// EL0 abort returns through the protection flag; a trap with the flag
+    /// also set is one fault, not two.
+    fn trap(self) -> Option<FaultKind> {
+        if self.panic {
+            Some(FaultKind::Panic)
+        } else if self.protection {
+            Some(FaultKind::Protection)
+        } else {
+            None
+        }
+    }
+}
+
 /// End a guarded call: the deadline check (before the disarm: the
-/// cooperative guard records a timeout only while armed), both guard flags
-/// cleared so neither lingers into the next step, then the disarm (a
-/// hardware alarm stays live until told otherwise). Returns `(timed out,
-/// protection fault)`.
-fn end_step_guard() -> (bool, bool) {
+/// cooperative guard records a timeout only while armed), every guard flag
+/// cleared so none lingers into the next step, then the disarm (a hardware
+/// alarm stays live until told otherwise).
+fn end_step_guard() -> Guarded {
     step_guard::post_step_check();
     let timed_out = step_guard::check_and_clear_timeout();
     let protection = step_guard::check_and_clear_mpu_fault();
+    let panic = step_guard::take_panic();
     step_guard::disarm();
-    (timed_out, protection)
+    Guarded {
+        timed_out,
+        protection,
+        panic,
+    }
 }
 
 /// Whether periodic module `module_idx` is due now, anchoring its schedule
@@ -1019,7 +1055,7 @@ pub(crate) fn step_one_module(
     crate::kernel::sys::hal::stack_fence_arm(m.stack_bytes());
     #[cfg(all(feature = "rp", feature = "smp"))]
     crate::platform::rp::trail::mark(crate::platform::rp::trail::Point::Step, module_idx as u32);
-    let outcome = as_module_step(|| m.step());
+    let outcome = as_module_step(|| step_guard::enter(|| m.step())).unwrap_or(Err(TRAPPED));
     #[cfg(all(feature = "rp", feature = "smp"))]
     crate::platform::rp::trail::mark(
         crate::platform::rp::trail::Point::Stepped,
@@ -1036,36 +1072,25 @@ pub(crate) fn step_one_module(
 
     match outcome {
         Ok(StepOutcome::Continue) => {
-            let (timed_out, protection) = end_step_guard();
             // A step finalizes at most once; the timeout wins.
-            if timed_out {
+            if let Some(kind) = end_step_guard().fault() {
                 fault::fault(
                     sched,
                     modules,
                     module_idx,
-                    FaultKind::Timeout,
-                    active_count,
-                    FaultSite::Step,
-                );
-            } else if protection {
-                fault::fault(
-                    sched,
-                    modules,
-                    module_idx,
-                    FaultKind::Protection,
+                    kind,
                     active_count,
                     FaultSite::Step,
                 );
             }
         }
         Ok(StepOutcome::Ready) => {
-            let (_, protection) = end_step_guard();
-            if protection {
+            if let Some(kind) = end_step_guard().trap() {
                 fault::fault(
                     sched,
                     modules,
                     module_idx,
-                    FaultKind::Protection,
+                    kind,
                     active_count,
                     FaultSite::Step,
                 );
@@ -1089,14 +1114,7 @@ pub(crate) fn step_one_module(
             );
         }
         Err(rc) => {
-            let (_, protection) = end_step_guard();
-            // An EL0 abort returns Continue through the protection flag; an
-            // error with the flag also set is one fault, not two.
-            let kind = if protection {
-                FaultKind::Protection
-            } else {
-                FaultKind::Error(rc)
-            };
+            let kind = end_step_guard().trap().unwrap_or(FaultKind::Error(rc));
             fault::fault(
                 sched,
                 modules,
@@ -1218,7 +1236,7 @@ fn step_burst(
             crate::platform::rp::trail::Point::Step,
             module_idx as u32,
         );
-        let outcome = as_module_step(|| m.step());
+        let outcome = as_module_step(|| step_guard::enter(|| m.step())).unwrap_or(Err(TRAPPED));
         #[cfg(all(feature = "rp", feature = "smp"))]
         crate::platform::rp::trail::mark(
             crate::platform::rp::trail::Point::Stepped,
@@ -1232,6 +1250,22 @@ fn step_burst(
                 step_guard::excluded_us().saturating_sub(excluded_before),
             ) as u32,
         );
+        // A re-step the module trapped out of is its fault, whatever the
+        // entry answered with.
+        if step_guard::take_panic() {
+            let kind = FaultKind::Panic;
+            step_guard::disarm();
+            fault::fault(
+                sched,
+                modules,
+                module_idx,
+                kind,
+                active_count,
+                FaultSite::Burst,
+            );
+            ended = true;
+            break;
+        }
         match outcome {
             Ok(StepOutcome::Burst) => continue,
             Ok(StepOutcome::Continue) => break,
@@ -1261,25 +1295,16 @@ fn step_burst(
             }
         }
     }
-    let (timed_out, protection) = end_step_guard();
+    let guard = end_step_guard();
     if ended {
         return;
     }
-    if timed_out {
+    if let Some(kind) = guard.fault() {
         fault::fault(
             sched,
             modules,
             module_idx,
-            FaultKind::Timeout,
-            active_count,
-            FaultSite::Step,
-        );
-    } else if protection {
-        fault::fault(
-            sched,
-            modules,
-            module_idx,
-            FaultKind::Protection,
+            kind,
             active_count,
             FaultSite::Step,
         );

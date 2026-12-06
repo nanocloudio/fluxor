@@ -200,6 +200,7 @@ mod topology_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 

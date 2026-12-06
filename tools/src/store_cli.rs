@@ -282,6 +282,12 @@ pub fn stage_package(
         if docs.join(&graph).is_file() && !documents.iter().any(|(n, _)| *n == graph) {
             documents.push((resources.clone(), read(&resources)?));
             documents.push((graph.clone(), read(&graph)?));
+            for bs in &manifest.implementations[i].build_stacks {
+                let file = fluxor_tools::workload::build_stack_file(&bs.binding);
+                if !documents.iter().any(|(n, _)| *n == file) {
+                    documents.push((file.clone(), read(&file)?));
+                }
+            }
         }
     }
     if documents.is_empty() {

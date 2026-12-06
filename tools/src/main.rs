@@ -94,6 +94,7 @@ pub(crate) use fluxor_tools::target_facts;
 #[cfg(test)]
 pub(crate) use fluxor_tools::test_host;
 pub(crate) use fluxor_tools::text_distance;
+pub(crate) use fluxor_tools::tree_cli;
 pub(crate) use fluxor_tools::trust_anchors;
 mod uefi_disk;
 mod uf2;
@@ -132,6 +133,14 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(1).collect();
             workload_src::exec_applet(&stem, &args, None, None, false);
         }
+    }
+
+    // Inside a fluxor checkout the checkout's own CLI runs, built first
+    // (`tree_cli`): a store CLI reached here hands off rather than meeting a
+    // tree whose ABI pin or link facts it predates.
+    if let Err(e) = tree_cli::handoff() {
+        eprintln!("fluxor: {}", bare(e));
+        std::process::exit(1);
     }
 
     let cli = Cli::parse();
@@ -264,6 +273,7 @@ fn main() {
             graph,
             output,
             package_modules,
+            package_stacks,
             runtime,
             applet,
             assets_dir,
@@ -271,6 +281,7 @@ fn main() {
             &graph,
             &output,
             &package_modules,
+            &package_stacks,
             &runtime,
             applet.as_deref(),
             assets_dir.as_deref(),

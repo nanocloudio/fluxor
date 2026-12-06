@@ -26,13 +26,17 @@ for an ABI the module is no longer built for — in a single locked
 publish, a project's module tags are exactly the set it prepared. It
 never builds. A declared module with no
 artefact on a declared ABI shelf, or one built against a stale
-ABI surface, refuses the whole publish; a runtime binary that is not
-built is skipped.
+ABI surface, refuses the whole publish.
 
-Runtimes are read from `target/<host-triple>/release/`, which
-`make build` does not rebuild: publish ships whatever release binary
-is there. Rebuild the release runtimes (`make install` does) before a
-publish that should carry CLI or host runtime changes.
+Runtimes are read from `target/<host-triple>/release/` and, for board
+kernels, `target/<board>/`. In fluxor, `make` (`fluxor build`) builds
+every one of them — the CLI, the host's runtime binary and providers, the
+wasm kernel with its browser host files, each board's kernel — and
+records the digest of the sources it built them from in
+`target/fluxor/.runtimes.toml`. The publish refuses a runtime that is
+not built, a tree with no such record, and a record whose digest is
+not the tree's (an edit since the last `make`), naming `make` as the
+fix; each published runtime carries that digest.
 Consumers pick up the new state with `fluxor sync` (workspace
 members) or `fluxor update && fluxor sync` (pinned checkouts).
 
@@ -272,18 +276,27 @@ make install
 ```
 
 Bootstrap only — the first build on an empty-store machine. It
-builds the CLI, the launcher, the rig observers, the host's runtime binary
-and the wasm kernel,
-publishes the runtimes (`fluxor publish --only runtime`), installs
+builds the CLI and the launcher, runs that CLI's `fluxor build`
+(everything a publish ships, as `make` does) and its full
+`fluxor publish` (the CLI, the runtimes, the modules and the board
+kernels, at one epoch), installs
 the launcher at `$BINDIR/fluxor` (default `$CARGO_HOME/bin`, else
 `~/.cargo/bin`; it resolves `:latest` and execs the content-addressed
 blob), and links the rig backends under
 `$XDG_DATA_HOME/fluxor/backends` (else `~/.local/share/fluxor/backends`).
 After that there is no installed copy to go stale: every
-`fluxor publish` that covers a rebuilt release CLI repoints `:latest`,
-and the next invocation is the new CLI. An empty store
+`fluxor publish` repoints `:latest`, and the next invocation outside
+a fluxor checkout is the new CLI. An empty store
 reports the path back here:
 ``no fluxor CLI in store — run `make install` from a fluxor checkout``.
+
+Inside a fluxor checkout the launcher does not run the store's CLI:
+it builds the checkout's own (`cargo build --release -p fluxor-tools`,
+incremental) and runs that, so `make`, `make ci` and `make publish`
+run the CLI of the tree they build, after an ABI-surface change too.
+A failed build stops there, naming the tree. The CLI makes the same
+check when it starts, so a store CLI reached any other way hands off
+as well. `FLUXOR_TREE_CLI=0` runs the store's CLI inside a checkout.
 
 ## Daily: keeping downstream projects current
 
@@ -292,11 +305,12 @@ checkout changes only how it resolves, never how you publish.
 
 ```sh
 # in fluxor/, after editing
-make build && make publish  # fluxor build, then fluxor publish
+make && make ci && make publish  # fluxor build, fluxor ci, fluxor publish
 ```
 
-(Plus a release rebuild of the runtimes first when the CLI or a
-host runtime changed; see above.)
+`make` rebuilds the runtimes and kernels as well, so the publish
+carries every CLI, host runtime and kernel change; after an
+ABI-surface change it regenerates the pin first.
 
 - **Publish is always explicit.** Sync never builds or publishes on
   fluxor's behalf. `:latest` means "most recently published digest"
@@ -407,9 +421,11 @@ do anything mechanical.
 
 Cross-artefact compatibility is the epoch — the ABI-surface digest
 annotated on every artefact — not a version number.
-`fluxor abi-regen` is the epoch's single writer; run it when the
-ABI surface genuinely moves (wire structs, opcodes, contract IDs),
-then rebuild and publish. Wire-stable improvements (faster crypto,
+`fluxor abi-regen` is the epoch's single writer, and `make`
+(`fluxor build`) runs it whenever the ABI surface genuinely moves (wire
+structs, opcodes, contract IDs): it regenerates the pin, rebuilds the
+CLI, and builds everything else under the CLI that carries the new
+epoch; `make publish` then moves the whole set to it at once. Wire-stable improvements (faster crypto,
 new modules, better algorithms) leave the epoch untouched and cost
 consumers nothing.
 
@@ -485,6 +501,12 @@ the digest a tag pull reports.
 
 - ``no fluxor CLI in store — run `make install` from a fluxor
   checkout`` — empty store or missing CLI tag; run the bootstrap.
+- **fluxor's runtimes are not all built from this tree** — a runtime
+  is missing, or the tree changed since the last `make`; run `make`
+  (it builds every runtime and kernel), then publish.
+- **Building the CLI of the fluxor tree failed** — the launcher could
+  not build the checkout's CLI; fix the build, or run the store's CLI
+  with `FLUXOR_TREE_CLI=0`.
 - **A live member's artefact has no `:latest` tag** — the member
   has never published; the error names `fluxor publish` in that
   member.

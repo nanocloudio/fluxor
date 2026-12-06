@@ -256,7 +256,13 @@ env.provider_open   →  kernel.exports.provider_open
 env.provider_call   →  kernel.exports.provider_call
 env.provider_query  →  kernel.exports.provider_query
 env.provider_close  →  kernel.exports.provider_close
+env.module_panic    →  kernel.exports.kernel_module_panic
 ```
+
+`module_panic(file, len, line, col)` is the runtime's panic handler telling
+the kernel where the module panicked before it traps; the host catches the
+trap at the invoke and the kernel takes it as the module's `PANIC` fault at
+that site, under the module's fault policy.
 
 The module and the kernel have separate linear memories, so the host
 copies every pointer argument through kernel scratch

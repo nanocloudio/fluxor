@@ -18,8 +18,10 @@
 // - the answer is the kernel's refusal as a registered answer (the Linux
 //   binding's translation), so a missing privilege is `DENIED` rather than
 //   a mount(8) exit status that looks like any other failure;
-// - a symlink inside the mount root is never followed: a directory path
-//   through one is refused with `INVALID`.
+// - a symlink inside the mount root is never followed by these ops: a
+//   directory path through one is refused with `INVALID`. (The provider's
+//   `fs` over a volume root follows a link that stays beneath that root and
+//   refuses one that leaves it; that is how a projection is read.)
 //
 // MOUNT and UMOUNT wait on the device's I/O, and the device may be one this
 // node serves itself, so neither blocks the caller: the first call starts
@@ -136,6 +138,11 @@ pub use super::super::super::registry::host_mount::GROUP_TREE;
 ///   carries it any more; the previous timestamp directory is removed. A
 ///   reader that resolves `..data` once (opens it, then the files beneath)
 ///   sees one projection whole, never a mix of two.
+/// - Read through the volume provider's `fs` (`dir` beneath a volume root),
+///   `dir/name` resolves through `name`'s link and `..data`, both beneath
+///   the root, to one projection's file: an open file is that projection's
+///   whole, whatever swaps in after. A link that leaves the root (one that
+///   climbs out, an absolute one, a magic link) is `DENIED` there.
 /// - A file's `mode` is masked to `0o777`: no setuid, setgid or sticky bit
 ///   is ever written to one. Directories are `0o755`. With a `group` other
 ///   than [`NO_GROUP`], every file and directory is group-owned by it, group

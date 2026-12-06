@@ -167,6 +167,13 @@ fn set_run_exit(status: i32) {
         .get_or_insert(status);
 }
 
+/// End a plain run with `status` from the runtime itself (a module its fault
+/// policy terminated): the first status to end the run stands, as a
+/// terminal's does.
+pub fn end_run(status: i32) {
+    set_run_exit(status);
+}
+
 /// Every live instance, for [`stop_all`].
 static LIVE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 

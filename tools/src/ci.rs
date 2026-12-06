@@ -1301,10 +1301,19 @@ fn host_crates(project_root: &Path) -> Vec<HostCrate> {
     out
 }
 
+/// The package of every host crate ([`host_crates`]): the providers a
+/// process host's runtime finds beside itself.
+pub(crate) fn host_crate_packages(project_root: &Path) -> Vec<String> {
+    host_crates(project_root)
+        .into_iter()
+        .map(|c| c.package)
+        .collect()
+}
+
 /// The process hosts whose runtime binary this machine builds for the
 /// harness: `(rust_target, runtime_bin, cargo_features)` of each catalog
 /// process host declaring `[build] runtime_bin`.
-fn process_runtime_builds() -> Vec<(String, String, Vec<String>)> {
+pub(crate) fn process_runtime_builds() -> Vec<(String, String, Vec<String>)> {
     crate::target::process_hosts()
         .filter_map(|h| {
             Some((

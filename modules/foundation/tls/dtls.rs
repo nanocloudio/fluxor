@@ -329,7 +329,7 @@ unsafe fn dgram_send_raw(s: &mut TlsState, ip: &[u8; 4], port: u16, data: &[u8])
 /// `write_record_now` ends here for a datagram session.
 unsafe fn dgram_send_record(s: &mut TlsState, idx: usize, rec: *const u8, total: usize) -> bool {
     let (ip, port) = {
-        let d = &s.sessions[idx].dgram;
+        let d: &Dgram = &s.sessions[idx].dgram;
         (d.peer_ip, d.peer_port)
     };
     let data = core::slice::from_raw_parts(rec, total);
@@ -347,7 +347,7 @@ unsafe fn dgram_seal_current(
     plaintext_len: usize,
     rec: &mut [u8],
 ) -> Option<usize> {
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     if d.send_epoch == 0 {
         // Plaintext: the payload sits at rec[5..]; the 13-byte header
         // needs it at rec[13..].
@@ -405,7 +405,7 @@ unsafe fn dgram_handshake_keys_installed(sess: &mut TlsSession) {
     } else {
         (&ks.client_hs_secret[..hl], &ks.server_hs_secret[..hl])
     };
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     derive_sn_key(suite, w_secret, &mut d.sn_write);
     derive_sn_key(suite, r_secret, &mut d.sn_read);
     d.send_epoch = DTLS_EPOCH_HANDSHAKE;
@@ -433,7 +433,7 @@ unsafe fn dgram_app_keys_installed(
     } else {
         (&ks.client_app_secret[..hl], &ks.server_app_secret[..hl])
     };
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     d.hs_write_keys = hs_write;
     d.hs_sn_write = d.sn_write;
     d.hs_write_live = true;
@@ -464,7 +464,7 @@ unsafe fn dgram_after_read_rotation(sess: &mut TlsSession, retired: TrafficKeys)
     } else {
         &ks.server_app_secret[..hl]
     };
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     d.prev_read_keys = retired;
     d.prev_sn_read = d.sn_read;
     d.prev_window = d.window;
@@ -490,7 +490,7 @@ unsafe fn dgram_after_write_rotation(sess: &mut TlsSession) {
     } else {
         &ks.client_app_secret[..hl]
     };
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     derive_sn_key(suite, secret, &mut d.sn_write);
     d.send_epoch = d.send_epoch.wrapping_add(1);
     d.hs_write_live = false;
@@ -515,7 +515,7 @@ unsafe fn dgram_drain_outbound(s: &mut TlsState, idx: usize) {
         if total > sess.driver.out_len {
             break;
         }
-        let d = &mut sess.dgram;
+        let d: &mut Dgram = &mut sess.dgram;
         let off = d.flight_bytes as usize;
         if d.flight_len as usize >= DTLS_FLIGHT_MSGS
             || off + total > RETX_BUF_SIZE
@@ -530,7 +530,7 @@ unsafe fn dgram_drain_outbound(s: &mut TlsState, idx: usize) {
             return;
         }
         sess.retx_buf[off..off + total].copy_from_slice(&sess.driver.out_buf[..total]);
-        let d = &mut sess.dgram;
+        let d: &mut Dgram = &mut sess.dgram;
         d.flight[d.flight_len as usize] = FlightMsg {
             off: off as u16,
             len: total as u16,
@@ -599,7 +599,7 @@ unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
             let bound = DTLS_PLAINTEXT_HDR_LEN + DTLS_HS_HEADER_LEN + frag_len.max(16) + 1 + 16;
             if dg_len + bound > DTLS_DATAGRAM_MAX && dg_len > 0 {
                 let (ip, port) = {
-                    let d = &s.sessions[idx].dgram;
+                    let d: &Dgram = &s.sessions[idx].dgram;
                     (d.peer_ip, d.peer_port)
                 };
                 sent_any |= dgram_send_raw(s, &ip, port, &dg[..dg_len]);
@@ -638,12 +638,12 @@ unsafe fn dgram_emit_flight(s: &mut TlsState, idx: usize, resend: bool) {
     }
     if dg_len > 0 {
         let (ip, port) = {
-            let d = &s.sessions[idx].dgram;
+            let d: &Dgram = &s.sessions[idx].dgram;
             (d.peer_ip, d.peer_port)
         };
         sent_any |= dgram_send_raw(s, &ip, port, &dg[..dg_len]);
     }
-    let d = &mut s.sessions[idx].dgram;
+    let d: &mut Dgram = &mut s.sessions[idx].dgram;
     if d.flight_outstanding() && (d.retx_at_ms == 0 || resend) {
         if resend {
             d.retx_ms = d.retx_ms.saturating_mul(2).min(DTLS_RETX_MAX_MS);
@@ -709,7 +709,7 @@ unsafe fn dgram_build_hs_record(
     out[DTLS_UNIFIED_HDR_LEN..DTLS_UNIFIED_HDR_LEN + DTLS_HS_HEADER_LEN].copy_from_slice(&hs_hdr);
     out[DTLS_UNIFIED_HDR_LEN + DTLS_HS_HEADER_LEN..DTLS_UNIFIED_HDR_LEN + plain_len]
         .copy_from_slice(&sess.retx_buf[body_off..body_off + hs.frag_len]);
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     let (keys, sn): (&mut TrafficKeys, &[u8]) = if epoch == d.send_epoch {
         (&mut sess.write_keys, &d.sn_write[..key_len])
     } else if d.hs_write_live && epoch == DTLS_EPOCH_HANDSHAKE {
@@ -925,7 +925,7 @@ unsafe fn dgram_drain_inbound_one(s: &mut TlsState, idx: usize) -> bool {
             let end = off + len;
             // Plaintext is legal only before this side has read keys
             // (RFC 9147 §4.1), and only as a handshake message or an alert.
-            let d = &s.sessions[idx].dgram;
+            let d: &Dgram = &s.sessions[idx].dgram;
             if d.recv_epoch != 0 {
                 dgram_consume(&mut s.sessions[idx], end);
                 return true;
@@ -1025,7 +1025,7 @@ unsafe fn dgram_open(
     let sess = &mut s.sessions[idx];
     let suite = sess.driver.suite;
     let key_len = suite.key_len();
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     let lo = hdr.epoch_lo;
     let which = if d.recv_epoch & 3 == lo as u16 && sess.read_keys.key_len != 0 {
         0
@@ -1124,7 +1124,7 @@ unsafe fn dgram_take_fragment(
     body_off: usize,
 ) {
     let sess = &mut s.sessions[idx];
-    let d = &mut sess.dgram;
+    let d: &mut Dgram = &mut sess.dgram;
     if hs.message_seq < d.next_recv_msg_seq {
         // Already processed: the peer did not see our next flight, or our
         // acknowledgement. Both are repeated (§7).
@@ -1605,7 +1605,7 @@ unsafe fn dgram_cipher_in(s: &mut TlsState, did_work: &mut bool) {
         // A datagram frame is read whole into `rec_scratch`, which is
         // module state rather than stack and holds the largest frame.
         let scratch = s.rec_scratch.as_mut_ptr();
-        let ev = dg_recv(sys, s.cipher_in, scratch, RECV_BUF_SIZE);
+        let ev = dg_recv(sys, s.cipher_in, scratch, s.rec_scratch.len());
         match ev {
             Some(DgEvent::Bound {
                 ep_id,
@@ -1701,7 +1701,7 @@ unsafe fn dgram_step(s: &mut TlsState, did_work: &mut bool) {
         any_live = true;
         if st == SessionState::Handshaking || st == SessionState::Ready {
             let (retx_due, give_up) = {
-                let d = &s.sessions[i].dgram;
+                let d: &Dgram = &s.sessions[i].dgram;
                 (
                     d.flight_outstanding() && d.retx_at_ms != 0 && now >= d.retx_at_ms,
                     d.retx_count >= DTLS_RETX_GIVE_UP,
@@ -1766,7 +1766,7 @@ unsafe fn dgram_step(s: &mut TlsState, did_work: &mut bool) {
 unsafe fn dgram_send_ack(s: &mut TlsState, idx: usize) {
     let mut numbers = [(0u64, 0u64); DTLS_ACK_MAX];
     let count = {
-        let d = &s.sessions[idx].dgram;
+        let d: &Dgram = &s.sessions[idx].dgram;
         let mut i = 0;
         while i < d.ack_len as usize {
             numbers[i] = (u64::from(d.ack_list[i].0), d.ack_list[i].1);

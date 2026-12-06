@@ -8,13 +8,17 @@ MEMORY
     /* The one region a module image links into: its code, its constant
      * data and its parameter schema, on every module ABI. The name is the
      * linker's; on aarch64 the image runs from RAM, on RP in place from
-     * flash. 512 KiB is a ceiling on one module, not a budget of any
-     * target's memory: the largest module (a codec with its tables) is
-     * about half of it. Data larger than that is a program of the
+     * flash. Its length is the ABI's: `fluxor modules build` passes
+     * `--defsym=__fluxor_module_image_length=<bytes>`, the largest
+     * `MAX_MODULE_CODE_SIZE` (src/kernel/config.rs) of any target that
+     * loads the ABI -- 1 MiB on aarch64 and thumbv8m, 384 KiB on thumbv6m
+     * (the RP2040's) -- so a module links as large as some runtime of its
+     * ABI can load, and `fluxor build` holds each image to the ceiling of
+     * the target it packs for. A ceiling on one module, not a budget of
+     * any target's memory. Data larger than that is a program of the
      * instance, carried in the node image and read in place, not part of
-     * the module. The loader's own ceiling on a module's code is
-     * `MAX_MODULE_CODE_SIZE` (src/kernel/config.rs). */
-    FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = 512K
+     * the module. */
+    FLASH (rx)  : ORIGIN = 0x00000000, LENGTH = __fluxor_module_image_length
 }
 
 SECTIONS

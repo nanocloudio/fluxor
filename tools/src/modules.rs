@@ -788,14 +788,14 @@ fn abi_surface_advice(elf: &Path, embedded: &[u8; 32], current: &[u8; 32]) -> &'
     if &pin == current {
         REBUILD
     } else if &pin == embedded && owns_sdk {
-        "this tool is behind the SDK source it is built from — republish it \
-         with `fluxor publish --only runtime` and pack again"
+        "this tool is behind the SDK source it is built from — run `make` \
+         (`fluxor build`) in that tree, which rebuilds the CLI from it, and pack again"
     } else if &pin == embedded {
         "this tool is behind the project's SDK copy — update it with \
          `fluxor update` and pack again"
     } else if owns_sdk {
-        "the SDK source pins neither digest — regenerate it with `fluxor \
-         abi-regen`, then rebuild"
+        "the SDK source pins neither digest — run `make` (`fluxor build`) in \
+         that tree, which regenerates the pin and rebuilds"
     } else {
         "the project's SDK copy is behind this tool — run `fluxor sync` (or \
          `fluxor workspace publish` from the root) and then rebuild"

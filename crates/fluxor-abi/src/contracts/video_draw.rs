@@ -24,8 +24,9 @@
 // EVERY RECORD is a 4-byte header and then `len` payload bytes:
 //
 //   [0]     kind   u8
-//   [1]     flags  u8   zero, or FLAG_CURRENT_COLOR (0x01) on a kind that
-//                       takes it (see CURRENT COLOUR)
+//   [1]     flags  u8   zero, FLAG_CURRENT_COLOR (0x01) on a kind that
+//                       takes it (see CURRENT COLOUR), or FLAG_PAINT (0x02)
+//                       on a kind that takes it (see PAINTS); never both
 //   [2..4]  len    u16  payload bytes; a fixed-size kind has exactly its
 //                       stated len
 //
@@ -69,6 +70,14 @@
 //          so a defined and a referenced path read the same way.
 //   kind 5 PATH_PACK     RES_REF only: a path pack the consumer holds;
 //          `selector` is the 1-based index of the path used (see PATHS).
+//          `format` says where the pack body is: PATH_FX (0) a bare path
+//          pack; PATH_PACK_PICTURE (1) the `path` section of the PPK1
+//          picture pack whose SHA-256 is `digest`; PATH_PACK_GLYPHS (2) the
+//          `path` section of the `pict` section of the GPK1 glyph pack of
+//          format `picture` whose SHA-256 is `digest`. So a glyph's outline
+//          is a path a producer strokes, clips to or lays text along; it
+//          maps glyph to path index through `cglf` when it reads the pack
+//          at build. Bytes that are not such a pack are ResourceUnusable.
 //   kind 6 PICTURE_PACK  RES_REF only, format PICTURE_PPK1, `selector` 0: a
 //          whole `picture_pack` the consumer holds (see PICTURES).
 //
@@ -119,18 +128,187 @@
 //   0x33 CLIP_RRECT  len 48  [rect][radii]
 //   0x34 TRANSLATE   len 8   [dx fx][dy fx]
 //   0x35 CURRENT_COLOR len 4 [colour]
+//   0x36 TRANSFORM   len 24  [transform]
+//   0x37 ALPHA       len 4   [alpha u8][0 u8][0 u16]
+//   0x38 PAINT       len 60 + 12n  [kind u8][extend u8][flags u8][stops u8]
+//                            [transform][geometry 32] then n × [offset i32]
+//                            [kind u8][0 u8][index u16][colour]
+//   0x39 PALETTE     len 4   [index u16][0 u16]
+//   0x3A CLIP_PATH   len 28  [path u16][rule u8][0 u8][transform]
+//   0x3B LAYER_BEGIN len 20  [bounds rect][alpha u8][blend u8][kind u8][0 u8]
+//   0x3C LAYER_END   len 0
 //
-// The state is a translation (initially zero), a current colour
-// (initially opaque black) and a clip: one rectangle (initially the damage
-// region, intersected with the band in a banded stream; each CLIP_RECT
-// intersects it exactly) and an ordered list of rounded rectangles (each
-// CLIP_RRECT appends one; at most `max_depth` live). Clips take their
-// shape in current coordinates; TRANSLATE adds; CURRENT_COLOR sets the
-// current colour; SAVE pushes the whole state and RESTORE pops it. Every
+// The state is a matrix M (initially the identity; see MATRIX), a current
+// colour (initially opaque black), an alpha (initially 255), a paint
+// (initially none), a palette index (initially 0) and a clip: one
+// rectangle (initially the damage region, intersected with the band in a
+// banded stream; each CLIP_RECT intersects it exactly), an ordered list of
+// rounded rectangles (each CLIP_RRECT appends one; at most `max_depth`
+// live) and an ordered list of clip paths (each CLIP_PATH appends one; at
+// most the consumer's `clip_paths` live). Clips take their shape in
+// current coordinates; TRANSLATE and TRANSFORM compose onto M;
+// CURRENT_COLOR, ALPHA, PAINT and PALETTE set their part; SAVE pushes the
+// whole state and RESTORE pops it; FRAME and BAND reset all of it. Every
 // fx sum is computed in i64 and is a fault if it leaves i32.
 //
+// MATRIX. TRANSFORM R sets M ← M·R (post-multiplied: a point maps as
+// M(R(p))). TRANSLATE (dx, dy) is TRANSFORM with the identity linear part
+// and (dx, dy), so under a matrix it is mapped through M's linear part,
+// and a translation-only TRANSFORM gives the bytes TRANSLATE gives. The
+// state's translation is M's (tx, ty). For S and R, M = S·R in i64:
+//
+//   a  = (S.a R.a + S.c R.b + 2^15) >> 16    c  = (S.a R.c + S.c R.d + 2^15) >> 16
+//   b  = (S.b R.a + S.d R.b + 2^15) >> 16    d  = (S.b R.c + S.d R.d + 2^15) >> 16
+//   tx = ((S.a R.tx + S.c R.ty + 2^15) >> 16) + S.tx
+//   ty = ((S.b R.tx + S.d R.ty + 2^15) >> 16) + S.ty
+//
+// (arithmetic shifts; `compose`). The result's linear entries lie within
+// ±MATRIX_MAX (BadGeometry) and its translation within ±PLACE_MAX when the
+// linear part is not the identity, within i32 when it is (FxOverflow).
+// Every record transform (FILL_PATH, STROKE_PATH, STROKE_PATH_DASHED,
+// CLIP_PATH, a picture's computed transform, a PAINT's own) is composed
+// onto M the same way before use, and the composed result is held to
+// MATRIX_MAX and PLACE_MAX; points go through it by the PATHS placing rule.
+// "Non-translation matrix" below means M's linear part is not the identity
+// (a = d = MATRIX_ONE, b = c = 0); a scale-only matrix counts. Under a
+// translation-only M every operation draws as it always has, byte for
+// byte. Under a non-translation M:
+//
+//   FILL_RECT            the four corners through M, filled as a four-point
+//                        path (non-zero, FILL_PATH coverage); needs
+//                        `transform`
+//   CLIP_RECT            the same four-point path as a clip path: needs
+//                        `clip_path`, takes a clip-path slot
+//   FILL_PATH, STROKE_PATH, STROKE_PATH_DASHED, CLIP_PATH, PICTURE,
+//   picture GLYPHS       through M (the pen is already elliptical under a
+//                        non-uniform scale); PICTURE's `dst` clip becomes a
+//                        clip path and needs `clip_path` and a slot
+//   PIXMAP, SURFACE      the pixels of `dst`'s corners through M as a
+//                        non-zero path, each sampled through the inverse of
+//                        M; needs `transform`
+//   LAYER_BEGIN          bounds through M, rounded out
+//   FILL_RRECT, BORDER, CLIP_RRECT, SHADOW_RRECT, a1/a8/rgba8 GLYPHS
+//                        fault UnderTransform: the corner, join and shadow
+//                        coverage functions are axis-aligned and bitmap
+//                        glyphs are pixel grids; a producer lowers a rounded
+//                        rectangle to a path, a border to fills and strokes,
+//                        and places bitmap text unrotated
+//
+// A rectangle (or LAYER_BEGIN bounds) whose corners go through M as path
+// points is held to the path rule: each corner lies within ±PATH_COORD_MAX
+// (FxOverflow otherwise).
+//
+// GROUPS AND MASKS. LAYER_BEGIN opens a group: `bounds` is in current
+// coordinates; its four corners go through M as path points, and their
+// device box rounded out to whole pixels (floor(min / 64), ceil(max / 64)),
+// intersected with the clip rectangle and the band, is the group's extent:
+// the pixels its buffer holds and the only pixels its content can paint. A
+// `bounds` with w or h 0, or an empty extent, opens a group that paints
+// nothing (not a fault; its records are still validated). `kind` is
+// LAYER_GROUP (0, needs `layer`), LAYER_MASK_ALPHA (1) or
+// LAYER_MASK_LUMINANCE (2) (need `mask`); values 3 and above are held for
+// filters and are BadValue until one is specified; `blend` is 0 (Reserved
+// otherwise) until a `blend_modes` fact exists. LAYER_BEGIN pushes the
+// whole state as SAVE does (it costs one `max_depth` level) and marks the
+// stack level; inside, the clip is the group's extent alone (one exact
+// rectangle of whole pixels), ALPHA is 255, and the matrix, current
+// colour, paint and palette carry on. The outer rounded clips and clip
+// paths apply to nothing inside but keep their slots, so the counts
+// against `max_depth` and `clip_paths` continue. The clip and ALPHA in
+// effect at LAYER_BEGIN are applied once, at the composite, never to the
+// content. The group's target is a premultiplied RGBA buffer cleared to
+// transparent; LAYER_END pops to the marked level and composites a kind-0
+// group with coverage div255(div255(alpha × alpha_at_begin) ×
+// clip_at_begin), or reduces a mask group to one byte a pixel (kind 1 the
+// alpha; kind 2 (54 r + 183 g + 19 b + 128) >> 8 of the premultiplied
+// channels). Groups nest up to the consumer's `layer_depth` (LayerDepth),
+// counted apart from `max_depth`. RESTORE at the marked level inside a
+// group, LAYER_END with the stack above the marked level or with no group
+// open (LayerUnbalanced), and a BAND, COMMIT or END with a group open
+// (LayerOpen) are faults: a banded stream keeps every group inside one
+// band. A mask group is followed immediately by LAYER_BEGIN of kind 0 at
+// the same level; any other record between is a fault (MaskUnused). That
+// group's composite is multiplied by the mask, and the mask is released at
+// its LAYER_END; at most `mask_depth` masks live at once (MaskDepth).
+//
+// ALPHA sets the state's alpha, which multiplies every drawing operation's
+// alpha: single-operation opacity with no buffer. At a pixel with shape
+// coverage cov, a1 = the record's colour alpha (under FLAG_PAINT the
+// record's alpha byte; a sampled texel's alpha for PIXMAP, SURFACE and
+// rgba8 glyphs), a2 = div255(a1 × paint alpha) under FLAG_PAINT, a3 =
+// div255(a2 × state alpha), a' = div255(a3 × cov).
+//
+// PAINTS. PAINT sets the state's paint (none at FRAME and every BAND;
+// saved and restored); a record flagged FLAG_PAINT (0x02) takes it; a
+// flagged record with no paint in the state is a fault (NoPaint). `kind`
+// is PAINT_LINEAR (0), PAINT_RADIAL (1), PAINT_SWEEP (2) or PAINT_PATTERN
+// (3), needing `gradient_linear`, `gradient_radial`, `gradient_sweep` or
+// `pattern`; `extend` is EXTEND_PAD (0), EXTEND_REPEAT (1) or
+// EXTEND_REFLECT (2); `flags` bit 0 (PAINT_PREMULTIPLIED) interpolates the
+// stops premultiplied, clear straight, other bits Reserved; `stops` is
+// 1..=`gradient_stops` for a gradient (BadStops past the consumer's fact)
+// and 0 for a pattern (BadStops otherwise); `transform` is the paint's own
+// P, from paint space to the operation's geometry space. `geometry`, 32
+// bytes, unused bytes zero (Reserved):
+//
+//   linear   [x0 fx][y0 fx][x1 fx][y1 fx][0 × 16]: the line from p0 to p1
+//   radial   [cx0 fx][cy0 fx][r0 fx][cx1 fx][cy1 fx][r1 fx][0 × 8]:
+//            two-point conical from circle 0 to circle 1
+//   sweep    [cx fx][cy fx][start i32][end i32][0 × 16]: angles in
+//            1/65,536 turn from +x toward +y (clockwise on the screen); may
+//            exceed a turn
+//   pattern  [res u16][filter u8][0 u8][tile prect][0 × 20]: `tile` of
+//            pixmap `res` (a usable PIXMAP, `tile` inside it with w, h >= 1,
+//            named for the frame as a PIXMAP record names it), one texel
+//            per paint-space pixel, the tile's top-left at the paint-space
+//            origin; `filter` as PIXMAP
+//
+// Coordinates and radii lie within ±PATH_COORD_MAX, radii >= 0
+// (BadGeometry). Stops: `offset` is 16.16, signed, non-decreasing in
+// record order (BadStops); `kind` is STOP_RGBA (0, `colour`), STOP_CURRENT
+// (1, the current colour with `colour.a`; rgb zero) or STOP_PALETTE (2,
+// entry `index` of the selected palette with `colour.a`; rgb zero): a
+// palette stop in a stream PAINT is a fault (BadStops), since the stream
+// has no palette table — the kind exists for a picture pack's `grad`
+// section, which shares this layout. `index` is zero for kinds 0 and 1
+// (Reserved). A current-colour stop resolves at each drawing record that
+// takes the paint. Paint space is the operation's geometry space: path
+// coordinates for FILL_PATH, STROKE_PATH, STROKE_PATH_DASHED and a
+// picture's layers; current coordinates for FILL_RECT, FILL_RRECT, BORDER
+// and GLYPHS (one gradient across a run). A paint-space point reaches the
+// device through M · T_record · P (T_record the record's transform, the
+// identity for the rect kinds and GLYPHS), composed at the drawing record
+// that takes the paint and held to the bounds (BadGeometry, FxOverflow);
+// a singular chain paints nothing (not a fault). A consumer admitting
+// `pattern` admits `pixmap`.
+//
+// FLAG_PAINT is taken by FILL_RECT, FILL_RRECT, BORDER, GLYPHS, FILL_PATH,
+// STROKE_PATH and STROKE_PATH_DASHED (BadFlags elsewhere, and together
+// with FLAG_CURRENT_COLOR). The record paints with the state's paint in
+// place of its colour: the colour field's rgb bytes are zero (Reserved)
+// and its alpha multiplies the paint. BORDER: all four sides take the
+// paint, each side's alpha multiplying. GLYPHS: a1 and a8 glyphs give
+// coverage × paint; rgba8 glyphs give their texel alpha as coverage and
+// their colour is not read; picture glyphs paint every layer with the
+// paint. SHADOW_RRECT and PICTURE do not take the flag.
+//
+// PALETTE selects the palette (initially 0; saved and restored) that a
+// palette paint or stop of a picture pack resolves through, in the `pals`
+// section of the pack being drawn (PICTURE, or GLYPHS of a picture glyph
+// pack). An index at or past the pack's palettes resolves as palette 0.
+// Needs `palette`.
+//
+// CLIP PATHS. CLIP_PATH appends a clip path to the state: a usable PATH or
+// path-pack reference, `rule` as FILL_PATH, its transform composed onto M
+// and held to the bounds. RESTORE pops it with the state. At most
+// `clip_paths` live (ClipPathOverflow). Each live clip path is rasterised
+// once per band into an 8-bit mask with exactly FILL_PATH's coverage, and
+// combines into every pixel's coverage after the rounded clips, in push
+// order, by div255. Under a non-translation matrix CLIP_RECT is a
+// four-point clip path and takes a slot.
+//
 // CURRENT COLOUR. Flag 0x01 on FILL_RECT, FILL_RRECT, GLYPHS, FILL_PATH,
-// STROKE_PATH or PICTURE paints in the current colour instead of the
+// STROKE_PATH, STROKE_PATH_DASHED or PICTURE paints in the current colour instead of the
 // record's own colour field (on PICTURE, in the layers that take the
 // record's colour); on BORDER it replaces all four side colours. The colour
 // bytes it replaces are zero. The flag on any other kind is a fault. A
@@ -148,13 +326,51 @@
 //   0x45 SURFACE     len 28  [input u8][filter u8][0 u16][src prect]
 //                            [dst rect]
 //   0x46 PICTURE     len 28  [res u16][0 u16][entry u32][dst rect][colour]
+//   0x47 SHADOW_RRECT len 64 [rect][radii][sigma fx][spread fx][colour]
+//                            [inset u8][0 u8][0 u16]
+//   0x48 reserved TEXT       held for a record annotating a GLYPHS run with
+//                            its text for exporters; its payload is not
+//                            specified, so the kind is a fault (UnknownKind)
+//                            and the op name `text` is admitted in no `ops`
 //   0x50 FILL_PATH   len 32  [path u16][rule u8][0 u8][colour][transform]
 //   0x51 STROKE_PATH len 40  [path u16][join u8][cap u8][colour][transform]
 //                            [width fx][miter_limit u16][0 u16]
+//   0x52 STROKE_PATH_DASHED  len 48 + 4n  the STROKE_PATH payload then
+//                            [offset fx][count u16][0 u16][length fx × count]
 //
 //   transform  [a i32][b i32][c i32][d i32][tx fx][ty fx], 24 bytes: the
 //              matrix in 16.16 fixed point (MATRIX_ONE is 1.0), SVG's
 //              order: x' = a x + c y + tx, y' = b x + d y + ty.
+//
+// SHADOW_RRECT is a CSS box-shadow: the rounded rectangle `rect`/`radii`
+// outset by `spread` (radii grow by `spread`; a negative spread insets and
+// shrinks them, clamped at 0), blurred with a Gaussian of standard
+// deviation `sigma`, painted in `colour` by the solid rule. `inset` 0
+// paints the blurred shape; 1 paints `rect` (with `radii`) minus the
+// blurred shape inset by `spread`; other values are BadValue. The coverage
+// is the reference `coverage::shadow`, evaluated per pixel (no buffer, so
+// it bands; 0 beyond 4 sigma of the shape's edge). `sigma` is
+// 0..=SHADOW_SIGMA_MAX (256 pixels) and `spread` within ±PATH_COORD_MAX
+// (BadGeometry). sigma = spread = inset = 0 is byte-identical to
+// FILL_RRECT. Faults UnderTransform under a non-translation matrix. Needs
+// `shadow`.
+//
+// DASHES. STROKE_PATH_DASHED strokes as STROKE_PATH does, cut into dashes:
+// `count` is even and 2..=DASH_MAX (BadValue; a producer doubles an odd SVG
+// array); `offset` and every `length` lie within ±PATH_COORD_MAX, lengths
+// >= 0 (BadGeometry). All lengths zero strokes solid, byte for byte as
+// STROKE_PATH. Lengths are in path units; the pattern restarts at each
+// subpath at `offset` into it (modulo the period, Euclidean); each "on"
+// dash is stroked as an open subpath with the record's caps, a dash that
+// spans a vertex takes the join there, a zero-length dash draws the dot of
+// PATHS stroking, and a closed subpath is dashed as the open subpath from
+// its first point round to it. Dashes are measured along the path's full
+// flattening, so every band cuts the same dashes. The dashes one record
+// cuts are bounded by the consumer's `path_edges` (DashLimit), decided at
+// admission: `Sequence` answers `Admitted::Dashed { id }`, the consumer
+// counts the "on" runs by one measurement walk over the path (stopping at
+// `path_edges` + 1) and answers `Sequence::dashed(count)`. Needs `dash`
+// and `stroke_path`.
 //
 // BORDER: widths and colours run top, right, bottom, left; `rect` is the
 // border box. PIXMAP scales `src` of resource `id` into `dst`; `filter` is
@@ -318,9 +534,41 @@
 // glyph's origin plus the translation is within PLACE_MAX. A consumer takes
 // the format only with `picture` and `fill_path` among its operations.
 //
+// PICTURE PACK FEATURES. A pack's layers may carry gradient paints (its
+// `grad` section, each record the PAINT payload above), groups and clip
+// layers (modes 3–5), dashed strokes (its `dash` section) and palette
+// paints (`pals`); `picture_pack` lays them out. PICTURE draws a group as
+// LAYER_BEGIN(view box, alpha, kind 0)/LAYER_END, a clip layer as
+// CLIP_PATH with the picture's transform, a dashed layer as
+// STROKE_PATH_DASHED; a picture glyph the same with the view box through
+// the glyph's transform. The pack's flags say which features it uses and
+// its `Summary` how deep it nests, how many clips it holds live and the
+// most stops of a gradient: at RES_REF each flag needs its op (`layer`,
+// `clip_path`, `dash`, `palette`, the gradient's kind) and each count its
+// fact (NotAdmitted, ResourceLimit); at the drawing record the open
+// groups plus the pack's depth are held to `layer_depth` (LayerDepth) and
+// the live clip paths plus the pack's clips (plus one for the `dst` clip
+// under a non-translation matrix) to `clip_paths` (ClipPathOverflow).
+//
+// FACTS. The consumer's `video.draw` facts behind the limits above:
+// `layer_depth` (groups open at once, kinds 0, 1 and 2 together),
+// `mask_depth` (masks live at once, at most `layer_depth`), `clip_paths`
+// (clip paths live at once, counting CLIP_RECT and PICTURE under a
+// matrix) and `gradient_stops` (the most stops of one PAINT or pack
+// gradient; a consumer admitting any gradient op declares at least 16).
+// Memory: one premultiplied RGBA buffer of band_rows × width × 4 a group
+// level, band_rows × width a mask and a clip path, and the PAINT record
+// per SAVE level; dashes, shadows and transforms need none. DASH_MAX is a
+// constant, not a fact. Refused at manifest parse, not in the stream: an
+// `ops` list breaking an implication (`transform` or `clip_path` admits
+// `fill_path`; `pattern` admits `pixmap`; `dash` admits `stroke_path`;
+// `mask` admits `layer`; `picture` admits `fill_path`), or a gradient op
+// without `gradient_stops` >= 16.
+//
 // FAULTS. On any fault the consumer discards the current frame, keeps its
 // last committed output, counts the fault, and skips records by their
-// `len` until the next STREAM (`resync`). Faults are never repaired.
+// `len` until the next STREAM (`resync`). Faults are never repaired. A
+// group open at a fault is dropped with the frame.
 // `parse` checks a record alone; `Sequence` checks positions, limits and
 // byte accounting. The SHA-256 that makes a resource usable is the
 // caller's to compute: this crate carries no hash.
@@ -354,6 +602,13 @@ pub const KIND_CLIP_RECT: u8 = 0x32;
 pub const KIND_CLIP_RRECT: u8 = 0x33;
 pub const KIND_TRANSLATE: u8 = 0x34;
 pub const KIND_CURRENT_COLOR: u8 = 0x35;
+pub const KIND_TRANSFORM: u8 = 0x36;
+pub const KIND_ALPHA: u8 = 0x37;
+pub const KIND_PAINT: u8 = 0x38;
+pub const KIND_PALETTE: u8 = 0x39;
+pub const KIND_CLIP_PATH: u8 = 0x3A;
+pub const KIND_LAYER_BEGIN: u8 = 0x3B;
+pub const KIND_LAYER_END: u8 = 0x3C;
 pub const KIND_FILL_RECT: u8 = 0x40;
 pub const KIND_FILL_RRECT: u8 = 0x41;
 pub const KIND_BORDER: u8 = 0x42;
@@ -361,11 +616,19 @@ pub const KIND_PIXMAP: u8 = 0x43;
 pub const KIND_GLYPHS: u8 = 0x44;
 pub const KIND_SURFACE: u8 = 0x45;
 pub const KIND_PICTURE: u8 = 0x46;
+pub const KIND_SHADOW_RRECT: u8 = 0x47;
+/// Held for TEXT (a GLYPHS run's text, for exporters): an unknown kind
+/// until its payload is specified, and the op name `text` is admitted in no
+/// `ops` fact.
+pub const KIND_TEXT_RESERVED: u8 = 0x48;
 pub const KIND_FILL_PATH: u8 = 0x50;
 pub const KIND_STROKE_PATH: u8 = 0x51;
+pub const KIND_STROKE_PATH_DASHED: u8 = 0x52;
 
 /// The flag that paints a record in the current colour.
 pub const FLAG_CURRENT_COLOR: u8 = 0x01;
+/// The flag that paints a record with the state's paint.
+pub const FLAG_PAINT: u8 = 0x02;
 
 /// Whether `kind` takes `FLAG_CURRENT_COLOR`.
 pub const fn takes_current_color(kind: u8) -> bool {
@@ -377,7 +640,22 @@ pub const fn takes_current_color(kind: u8) -> bool {
             | KIND_GLYPHS
             | KIND_FILL_PATH
             | KIND_STROKE_PATH
+            | KIND_STROKE_PATH_DASHED
             | KIND_PICTURE
+    )
+}
+
+/// Whether `kind` takes `FLAG_PAINT`.
+pub const fn takes_paint(kind: u8) -> bool {
+    matches!(
+        kind,
+        KIND_FILL_RECT
+            | KIND_FILL_RRECT
+            | KIND_BORDER
+            | KIND_GLYPHS
+            | KIND_FILL_PATH
+            | KIND_STROKE_PATH
+            | KIND_STROKE_PATH_DASHED
     )
 }
 
@@ -407,6 +685,26 @@ pub const TRANSFORM_LEN: usize = 24;
 pub const FILL_PATH_LEN: usize = 32;
 pub const STROKE_PATH_LEN: usize = 40;
 pub const PICTURE_LEN: usize = 28;
+pub const ALPHA_LEN: usize = 4;
+pub const PAINT_FIXED: usize = 60;
+/// Bytes of one PAINT stop.
+pub const PAINT_STOP: usize = 12;
+/// Bytes of a PAINT's geometry.
+pub const PAINT_GEOMETRY: usize = 32;
+pub const PALETTE_LEN: usize = 4;
+pub const CLIP_PATH_LEN: usize = 28;
+pub const LAYER_BEGIN_LEN: usize = 20;
+pub const SHADOW_RRECT_LEN: usize = 64;
+pub const STROKE_PATH_DASHED_FIXED: usize = 48;
+/// Bytes of one dash length.
+pub const DASH_LENGTH: usize = 4;
+
+/// The most lengths one STROKE_PATH_DASHED record (or a pack's dash record)
+/// carries: a contract constant, not a fact, so every consumer admitting
+/// `dash` takes 32.
+pub const DASH_MAX: usize = 32;
+/// The largest standard deviation of a SHADOW_RRECT's blur, fx (256 pixels).
+pub const SHADOW_SIGMA_MAX: i32 = 1 << 14;
 
 /// 1.0 in a transform's 16.16 matrix entries.
 pub const MATRIX_ONE: i32 = 1 << 16;
@@ -439,6 +737,28 @@ pub const JOIN_BEVEL: u8 = 2;
 pub const CAP_BUTT: u8 = 0;
 pub const CAP_ROUND: u8 = 1;
 pub const CAP_SQUARE: u8 = 2;
+
+/// PAINT kinds.
+pub const PAINT_LINEAR: u8 = 0;
+pub const PAINT_RADIAL: u8 = 1;
+pub const PAINT_SWEEP: u8 = 2;
+pub const PAINT_PATTERN: u8 = 3;
+/// Number of allocated paint kinds.
+pub const PAINT_KIND_COUNT: u8 = 4;
+/// PAINT extend modes.
+pub const EXTEND_PAD: u8 = 0;
+pub const EXTEND_REPEAT: u8 = 1;
+pub const EXTEND_REFLECT: u8 = 2;
+/// PAINT flag: the stops interpolate premultiplied.
+pub const PAINT_PREMULTIPLIED: u8 = 0x01;
+/// PAINT stop kinds.
+pub const STOP_RGBA: u8 = 0;
+pub const STOP_CURRENT: u8 = 1;
+pub const STOP_PALETTE: u8 = 2;
+/// LAYER_BEGIN kinds.
+pub const LAYER_GROUP: u8 = 0;
+pub const LAYER_MASK_ALPHA: u8 = 1;
+pub const LAYER_MASK_LUMINANCE: u8 = 2;
 
 /// `sin(k × π / 32) × 2^14`, rounded, for `k` in `0..=16`: a quarter of the
 /// unit circle round joins and caps are drawn from. Point `k` of the
@@ -548,6 +868,55 @@ pub mod off {
     pub const PICTURE_ENTRY: usize = 4;
     pub const PICTURE_DST: usize = 8;
     pub const PICTURE_COLOUR: usize = 24;
+
+    pub const ALPHA_VALUE: usize = 0;
+    pub const ALPHA_RESERVED: usize = 1;
+
+    pub const PAINT_KIND: usize = 0;
+    pub const PAINT_EXTEND: usize = 1;
+    pub const PAINT_FLAGS: usize = 2;
+    pub const PAINT_STOPS: usize = 3;
+    pub const PAINT_TRANSFORM: usize = 4;
+    pub const PAINT_GEOMETRY: usize = 28;
+    pub const PAINT_STOP_ENTRIES: usize = 60;
+    /// Inside one stop.
+    pub const STOP_OFFSET: usize = 0;
+    pub const STOP_KIND: usize = 4;
+    pub const STOP_RESERVED: usize = 5;
+    pub const STOP_INDEX: usize = 6;
+    pub const STOP_COLOUR: usize = 8;
+    /// Inside the geometry of a pattern paint.
+    pub const PATTERN_RES: usize = 0;
+    pub const PATTERN_FILTER: usize = 2;
+    pub const PATTERN_RESERVED: usize = 3;
+    pub const PATTERN_TILE: usize = 4;
+
+    pub const PALETTE_INDEX: usize = 0;
+    pub const PALETTE_RESERVED: usize = 2;
+
+    pub const CLIP_PATH_ID: usize = 0;
+    pub const CLIP_PATH_RULE: usize = 2;
+    pub const CLIP_PATH_RESERVED: usize = 3;
+    pub const CLIP_PATH_TRANSFORM: usize = 4;
+
+    pub const LAYER_BOUNDS: usize = 0;
+    pub const LAYER_ALPHA: usize = 16;
+    pub const LAYER_BLEND: usize = 17;
+    pub const LAYER_KIND: usize = 18;
+    pub const LAYER_RESERVED: usize = 19;
+
+    /// SHADOW_RRECT: `RECT` and `RADII`, then these.
+    pub const SHADOW_SIGMA: usize = 48;
+    pub const SHADOW_SPREAD: usize = 52;
+    pub const SHADOW_COLOUR: usize = 56;
+    pub const SHADOW_INSET: usize = 60;
+    pub const SHADOW_RESERVED: usize = 61;
+
+    /// STROKE_PATH_DASHED: the STROKE_PATH fields, then these.
+    pub const DASH_OFFSET: usize = 40;
+    pub const DASH_COUNT: usize = 44;
+    pub const DASH_RESERVED: usize = 46;
+    pub const DASH_LENGTHS: usize = 48;
 }
 
 /// Resource kinds.
@@ -560,6 +929,14 @@ pub const RES_PICTURE_PACK: u8 = 6;
 
 /// The path format byte: commands in i32 fx.
 pub const PATH_FX: u8 = 0;
+/// RES_REF of a PATH_PACK: the `path` section of the PPK1 picture pack
+/// `digest` names.
+pub const PATH_PACK_PICTURE: u8 = 1;
+/// RES_REF of a PATH_PACK: the `path` section of the `pict` section of the
+/// GPK1 glyph pack of format `picture` `digest` names.
+pub const PATH_PACK_GLYPHS: u8 = 2;
+/// Number of allocated PATH_PACK format bytes.
+pub const PATH_PACK_FORMAT_COUNT: u8 = 3;
 /// The picture pack format byte: `picture_pack`'s layout.
 pub const PICTURE_PPK1: u8 = 0;
 
@@ -583,25 +960,56 @@ pub const FILTER_BILINEAR: u8 = 1;
 
 /// Operation bits, for a consumer's `Limits::ops`: bit positions in
 /// `vocabulary::DRAW_OPS`. SAVE and RESTORE are always admitted.
-/// `OP_CURRENT_COLOR` admits CURRENT_COLOR and the flag.
-pub const OP_FILL_RECT: u32 = 1 << 0;
-pub const OP_FILL_RRECT: u32 = 1 << 1;
-pub const OP_BORDER: u32 = 1 << 2;
-pub const OP_PIXMAP: u32 = 1 << 3;
-pub const OP_GLYPHS: u32 = 1 << 4;
-pub const OP_CLIP_RECT: u32 = 1 << 5;
-pub const OP_CLIP_RRECT: u32 = 1 << 6;
-pub const OP_TRANSLATE: u32 = 1 << 7;
-pub const OP_SURFACE: u32 = 1 << 8;
-pub const OP_RES_REF: u32 = 1 << 9;
-pub const OP_FILL_PATH: u32 = 1 << 10;
-pub const OP_STROKE_PATH: u32 = 1 << 11;
-pub const OP_CURRENT_COLOR: u32 = 1 << 12;
-pub const OP_PICTURE: u32 = 1 << 13;
+/// `OP_CURRENT_COLOR` admits CURRENT_COLOR and the flag; `FLAG_PAINT`
+/// needs the op of the paint in the state, not one of its own. The name
+/// `text` is reserved with `KIND_TEXT_RESERVED` and has no bit until its
+/// record is specified.
+pub const OP_FILL_RECT: u64 = 1 << 0;
+pub const OP_FILL_RRECT: u64 = 1 << 1;
+pub const OP_BORDER: u64 = 1 << 2;
+pub const OP_PIXMAP: u64 = 1 << 3;
+pub const OP_GLYPHS: u64 = 1 << 4;
+pub const OP_CLIP_RECT: u64 = 1 << 5;
+pub const OP_CLIP_RRECT: u64 = 1 << 6;
+pub const OP_TRANSLATE: u64 = 1 << 7;
+pub const OP_SURFACE: u64 = 1 << 8;
+pub const OP_RES_REF: u64 = 1 << 9;
+pub const OP_FILL_PATH: u64 = 1 << 10;
+pub const OP_STROKE_PATH: u64 = 1 << 11;
+pub const OP_CURRENT_COLOR: u64 = 1 << 12;
+pub const OP_PICTURE: u64 = 1 << 13;
+/// TRANSFORM, and every drawing under a non-translation matrix.
+pub const OP_TRANSFORM: u64 = 1 << 14;
+/// LAYER_BEGIN of kind LAYER_GROUP, and LAYER_END.
+pub const OP_LAYER: u64 = 1 << 15;
+pub const OP_ALPHA: u64 = 1 << 16;
+pub const OP_GRADIENT_LINEAR: u64 = 1 << 17;
+pub const OP_GRADIENT_RADIAL: u64 = 1 << 18;
+pub const OP_GRADIENT_SWEEP: u64 = 1 << 19;
+pub const OP_PATTERN: u64 = 1 << 20;
+/// CLIP_PATH, and CLIP_RECT or a PICTURE under a non-translation matrix.
+pub const OP_CLIP_PATH: u64 = 1 << 21;
+pub const OP_DASH: u64 = 1 << 22;
+pub const OP_SHADOW: u64 = 1 << 23;
+/// LAYER_BEGIN of the mask kinds.
+pub const OP_MASK: u64 = 1 << 24;
+/// PALETTE, and a pack with palette paints.
+pub const OP_PALETTE: u64 = 1 << 25;
 /// Number of allocated operation bits.
-pub const OP_COUNT: u8 = 14;
+pub const OP_COUNT: u8 = 26;
 /// Every allocated operation bit.
-pub const OPS_ALL: u32 = (1 << OP_COUNT) - 1;
+pub const OPS_ALL: u64 = (1 << OP_COUNT) - 1;
+
+/// The op a PAINT of `kind` needs, `None` for an unallocated kind.
+pub const fn paint_op(kind: u8) -> Option<u64> {
+    match kind {
+        PAINT_LINEAR => Some(OP_GRADIENT_LINEAR),
+        PAINT_RADIAL => Some(OP_GRADIENT_RADIAL),
+        PAINT_SWEEP => Some(OP_GRADIENT_SWEEP),
+        PAINT_PATTERN => Some(OP_PATTERN),
+        _ => None,
+    }
+}
 
 /// Bytes in one pixel of a pixmap `format`, or `None` for an unallocated
 /// byte.
@@ -652,6 +1060,9 @@ pub struct Transform {
 }
 
 impl Transform {
+    /// The identity.
+    pub const IDENTITY: Transform = Transform::at(0, 0);
+
     /// No scale, no rotation, at `(tx, ty)`.
     pub const fn at(tx: i32, ty: i32) -> Transform {
         Transform {
@@ -663,6 +1074,57 @@ impl Transform {
             ty,
         }
     }
+
+    /// Whether the linear part is the identity: a translation-only matrix.
+    pub const fn is_translation(&self) -> bool {
+        self.a == MATRIX_ONE && self.b == 0 && self.c == 0 && self.d == MATRIX_ONE
+    }
+}
+
+/// `s · r` by the MATRIX rule of the header, in i64 with arithmetic
+/// shifts: a point maps as `s(r(p))`. `BadGeometry` when a linear entry of
+/// the result leaves `MATRIX_MAX`; `FxOverflow` when its translation leaves
+/// `PLACE_MAX` (the linear part not the identity) or i32 (the identity).
+pub fn compose(s: &Transform, r: &Transform) -> Result<Transform, Fault> {
+    let (sa, sb, sc, sd) = (
+        i64::from(s.a),
+        i64::from(s.b),
+        i64::from(s.c),
+        i64::from(s.d),
+    );
+    let (ra, rb, rc, rd) = (
+        i64::from(r.a),
+        i64::from(r.b),
+        i64::from(r.c),
+        i64::from(r.d),
+    );
+    let round = |v: i64| (v + (1 << 15)) >> 16;
+    let a = round(sa * ra + sc * rb);
+    let b = round(sb * ra + sd * rb);
+    let c = round(sa * rc + sc * rd);
+    let d = round(sb * rc + sd * rd);
+    if [a, b, c, d]
+        .iter()
+        .any(|m| m.unsigned_abs() > MATRIX_MAX as u64)
+    {
+        return Err(Fault::BadGeometry);
+    }
+    let tx = round(sa * i64::from(r.tx) + sc * i64::from(r.ty)) + i64::from(s.tx);
+    let ty = round(sb * i64::from(r.tx) + sd * i64::from(r.ty)) + i64::from(s.ty);
+    let m = Transform {
+        a: a as i32,
+        b: b as i32,
+        c: c as i32,
+        d: d as i32,
+        tx: i32::try_from(tx).map_err(|_| Fault::FxOverflow)?,
+        ty: i32::try_from(ty).map_err(|_| Fault::FxOverflow)?,
+    };
+    if !m.is_translation()
+        && (tx.unsigned_abs() > PLACE_MAX as u64 || ty.unsigned_abs() > PLACE_MAX as u64)
+    {
+        return Err(Fault::FxOverflow);
+    }
+    Ok(m)
 }
 
 /// A STREAM record's fields.
@@ -713,6 +1175,9 @@ pub struct Glyphs<'a> {
     pub colour: Colour,
     /// Painted in the current colour; `colour` is then zero.
     pub current: bool,
+    /// Painted with the state's paint; `colour`'s rgb is then zero and its
+    /// alpha multiplies the paint.
+    pub paint: bool,
     pub x: i32,
     pub y: i32,
     /// `GLYPH_ENTRY` bytes a glyph.
@@ -731,6 +1196,7 @@ impl<'a> Glyphs<'a> {
             res,
             colour,
             current: false,
+            paint: false,
             x,
             y,
             entries,
@@ -777,6 +1243,230 @@ pub const fn glyph_entry(glyph: u16, dx: i16, dy: i16) -> [u8; GLYPH_ENTRY] {
     [g[0], g[1], x[0], x[1], y[0], y[1]]
 }
 
+/// A PAINT's geometry, by kind (see PAINTS).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Geometry {
+    /// The line from `(x0, y0)` to `(x1, y1)`, fx.
+    Linear { x0: i32, y0: i32, x1: i32, y1: i32 },
+    /// Two-point conical from circle 0 to circle 1, fx.
+    Radial {
+        cx0: i32,
+        cy0: i32,
+        r0: i32,
+        cx1: i32,
+        cy1: i32,
+        r1: i32,
+    },
+    /// Angles in 1/65,536 turn from +x toward +y.
+    Sweep {
+        cx: i32,
+        cy: i32,
+        start: i32,
+        end: i32,
+    },
+    /// `tile` of pixmap `res`, sampled with `filter`.
+    Pattern { res: u16, filter: u8, tile: PRect },
+}
+
+impl Geometry {
+    /// `PAINT_*`.
+    pub const fn kind(&self) -> u8 {
+        match self {
+            Geometry::Linear { .. } => PAINT_LINEAR,
+            Geometry::Radial { .. } => PAINT_RADIAL,
+            Geometry::Sweep { .. } => PAINT_SWEEP,
+            Geometry::Pattern { .. } => PAINT_PATTERN,
+        }
+    }
+}
+
+/// One stop of a PAINT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    /// 16.16, signed.
+    pub offset: i32,
+    /// `STOP_*`.
+    pub kind: u8,
+    /// A palette entry under `STOP_PALETTE`; zero otherwise.
+    pub index: u16,
+    /// The colour under `STOP_RGBA`; rgb zero and the alpha alone
+    /// otherwise.
+    pub colour: Colour,
+}
+
+/// The twelve bytes of one PAINT stop.
+pub const fn stop_entry(stop: &Stop) -> [u8; PAINT_STOP] {
+    let o = stop.offset.to_le_bytes();
+    let i = stop.index.to_le_bytes();
+    let c = stop.colour;
+    [
+        o[0], o[1], o[2], o[3], stop.kind, 0, i[0], i[1], c[0], c[1], c[2], c[3],
+    ]
+}
+
+/// A PAINT record, borrowing its stops from the read buffer. The same
+/// bytes are a picture pack's gradient record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paint<'a> {
+    /// `EXTEND_*`.
+    pub extend: u8,
+    /// `PAINT_PREMULTIPLIED`.
+    pub premultiplied: bool,
+    /// The paint's own transform, paint space to the geometry space.
+    pub transform: Transform,
+    pub geometry: Geometry,
+    /// `PAINT_STOP` bytes a stop.
+    stops: &'a [u8],
+}
+
+impl<'a> Paint<'a> {
+    /// A paint over `stops`, which is `PAINT_STOP` bytes a stop (written
+    /// with `stop_entry`). `None` when it is not a whole number of stops or
+    /// holds more than a byte counts.
+    pub fn new(
+        extend: u8,
+        premultiplied: bool,
+        transform: Transform,
+        geometry: Geometry,
+        stops: &'a [u8],
+    ) -> Option<Self> {
+        if !stops.len().is_multiple_of(PAINT_STOP)
+            || stops.len() / PAINT_STOP > usize::from(u8::MAX)
+        {
+            return None;
+        }
+        Some(Self {
+            extend,
+            premultiplied,
+            transform,
+            geometry,
+            stops,
+        })
+    }
+
+    /// `PAINT_*`.
+    pub const fn kind(&self) -> u8 {
+        self.geometry.kind()
+    }
+
+    /// Stops in the paint.
+    pub fn count(&self) -> usize {
+        self.stops.len() / PAINT_STOP
+    }
+
+    /// Stop `i`.
+    pub fn stop(&self, i: usize) -> Option<Stop> {
+        let e = self.stops.get(i * PAINT_STOP..(i + 1) * PAINT_STOP)?;
+        Some(Stop {
+            offset: le::read_i32(e, off::STOP_OFFSET),
+            kind: e[off::STOP_KIND],
+            index: le::read_u16(e, off::STOP_INDEX),
+            colour: colour_at(e, off::STOP_COLOUR),
+        })
+    }
+
+    /// The stops, in order.
+    pub fn iter(&self) -> impl Iterator<Item = Stop> + 'a {
+        self.stops.chunks_exact(PAINT_STOP).map(|e| Stop {
+            offset: le::read_i32(e, off::STOP_OFFSET),
+            kind: e[off::STOP_KIND],
+            index: le::read_u16(e, off::STOP_INDEX),
+            colour: colour_at(e, off::STOP_COLOUR),
+        })
+    }
+
+    /// The stops as they sit in the record.
+    pub fn stops(&self) -> &'a [u8] {
+        self.stops
+    }
+}
+
+/// A STROKE_PATH_DASHED record, borrowing its lengths from the read
+/// buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dashed<'a> {
+    pub path: u16,
+    /// `JOIN_*`.
+    pub join: u8,
+    /// `CAP_*`.
+    pub cap: u8,
+    pub colour: Colour,
+    pub current: bool,
+    pub paint: bool,
+    pub transform: Transform,
+    /// fx, in the path's coordinates.
+    pub width: i32,
+    /// 8.8 fixed point.
+    pub miter_limit: u16,
+    /// Into the pattern at each subpath's start, fx in path units.
+    pub offset: i32,
+    /// `DASH_LENGTH` bytes a length, little-endian fx.
+    lengths: &'a [u8],
+}
+
+impl<'a> Dashed<'a> {
+    /// A dashed stroke over `lengths`, which is `DASH_LENGTH` bytes a
+    /// length (each an fx `i32` in little-endian bytes). `None` when it is
+    /// not a whole number of lengths; the count's own rules (even,
+    /// `2..=DASH_MAX`) are `parse`'s and `write`'s.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dashed STROKE_PATH constructor: one argument a field of the record it builds, in wire order"
+    )]
+    pub fn new(
+        path: u16,
+        join: u8,
+        cap: u8,
+        colour: Colour,
+        transform: Transform,
+        width: i32,
+        miter_limit: u16,
+        offset: i32,
+        lengths: &'a [u8],
+    ) -> Option<Self> {
+        if !lengths.len().is_multiple_of(DASH_LENGTH) {
+            return None;
+        }
+        Some(Self {
+            path,
+            join,
+            cap,
+            colour,
+            current: false,
+            paint: false,
+            transform,
+            width,
+            miter_limit,
+            offset,
+            lengths,
+        })
+    }
+
+    /// Lengths in the pattern.
+    pub fn count(&self) -> usize {
+        self.lengths.len() / DASH_LENGTH
+    }
+
+    /// Length `i`, fx.
+    pub fn length(&self, i: usize) -> Option<i32> {
+        self.lengths
+            .get(i * DASH_LENGTH..(i + 1) * DASH_LENGTH)
+            .map(|e| le::read_i32(e, 0))
+    }
+
+    /// The lengths, in order.
+    pub fn iter(&self) -> impl Iterator<Item = i32> + 'a {
+        self.lengths
+            .chunks_exact(DASH_LENGTH)
+            .map(|e| le::read_i32(e, 0))
+    }
+
+    /// The lengths as they sit in the record.
+    pub fn lengths(&self) -> &'a [u8] {
+        self.lengths
+    }
+}
+
 /// One record. Borrowed fields point into the read buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Record<'a> {
@@ -816,17 +1506,38 @@ pub enum Record<'a> {
         dy: i32,
     },
     CurrentColor(Colour),
-    /// `current`: painted in the current colour, `colour` zero.
+    /// `M ← M · transform`.
+    Transform(Transform),
+    Alpha(u8),
+    Paint(Paint<'a>),
+    Palette(u16),
+    ClipPath {
+        path: u16,
+        /// `RULE_*`.
+        rule: u8,
+        transform: Transform,
+    },
+    LayerBegin {
+        bounds: Rect,
+        alpha: u8,
+        /// `LAYER_*`.
+        kind: u8,
+    },
+    LayerEnd,
+    /// `current`: painted in the current colour, `colour` zero. `paint`:
+    /// painted with the state's paint, `colour`'s rgb zero.
     FillRect {
         rect: Rect,
         colour: Colour,
         current: bool,
+        paint: bool,
     },
     FillRRect {
         rect: Rect,
         radii: Radii,
         colour: Colour,
         current: bool,
+        paint: bool,
     },
     Border {
         rect: Rect,
@@ -836,6 +1547,8 @@ pub enum Record<'a> {
         colours: [Colour; 4],
         /// Every side in the current colour, `colours` zero.
         current: bool,
+        /// Every side in the state's paint, each colour's rgb zero.
+        paint: bool,
     },
     Pixmap {
         id: u16,
@@ -856,6 +1569,7 @@ pub enum Record<'a> {
         rule: u8,
         colour: Colour,
         current: bool,
+        paint: bool,
         transform: Transform,
     },
     StrokePath {
@@ -866,12 +1580,14 @@ pub enum Record<'a> {
         cap: u8,
         colour: Colour,
         current: bool,
+        paint: bool,
         transform: Transform,
         /// fx, in the path's coordinates.
         width: i32,
         /// 8.8 fixed point.
         miter_limit: u16,
     },
+    StrokePathDashed(Dashed<'a>),
     Picture {
         /// A picture pack.
         res: u16,
@@ -882,6 +1598,16 @@ pub enum Record<'a> {
         colour: Colour,
         current: bool,
     },
+    ShadowRRect {
+        rect: Rect,
+        radii: Radii,
+        /// The blur's standard deviation, fx, `0..=SHADOW_SIGMA_MAX`.
+        sigma: i32,
+        /// fx, within `PATH_COORD_MAX`; negative insets.
+        spread: i32,
+        colour: Colour,
+        inset: bool,
+    },
 }
 
 /// Why a stream is refused. Every fault ends the frame in progress; the
@@ -890,8 +1616,9 @@ pub enum Record<'a> {
 pub enum Fault {
     /// A kind byte this contract does not allocate.
     UnknownKind,
-    /// A flags byte other than zero, or than `FLAG_CURRENT_COLOR` on a kind
-    /// that takes it.
+    /// A flags byte other than zero, `FLAG_CURRENT_COLOR` on a kind that
+    /// takes it or `FLAG_PAINT` on a kind that takes it; both flags at
+    /// once.
     BadFlags,
     /// A fixed-size kind with another `len`, or a variable one whose `len`
     /// its fields cannot fill.
@@ -902,12 +1629,42 @@ pub enum Fault {
     Oversize,
     /// An enumerated byte outside its values: a filter, a resource kind or
     /// format, a selector on a kind that takes none, a fill rule, join or
-    /// cap, a miter limit outside `MITER_MIN..=MITER_MAX`.
+    /// cap, a miter limit outside `MITER_MIN..=MITER_MAX`, a layer, paint,
+    /// extend or stop kind, a shadow's inset byte, a dash count odd or
+    /// outside `2..=DASH_MAX`.
     BadValue,
     /// A negative extent, radius or width; an empty surface; a pixmap
-    /// source with `w` or `h` 0; a matrix entry past `MATRIX_MAX`; a stroke
-    /// width past `STROKE_WIDTH_MAX`.
+    /// source with `w` or `h` 0; a matrix entry past `MATRIX_MAX` (a
+    /// record's own, or the composition of one onto the state's); a stroke
+    /// width past `STROKE_WIDTH_MAX`; a paint coordinate, dash offset,
+    /// dash length or shadow spread past `PATH_COORD_MAX`, a negative paint
+    /// radius or dash length, a shadow sigma outside `0..=SHADOW_SIGMA_MAX`.
     BadGeometry,
+    /// A gradient with no stops or a pattern with any, stops out of order,
+    /// more than the consumer's `gradient_stops`, or a palette stop in a
+    /// stream PAINT.
+    BadStops,
+    /// A `FLAG_PAINT` record with no paint in the state.
+    NoPaint,
+    /// FILL_RRECT, BORDER, CLIP_RRECT, SHADOW_RRECT or a bitmap GLYPHS run
+    /// under a non-translation matrix.
+    UnderTransform,
+    /// A group opened past `layer_depth`.
+    LayerDepth,
+    /// RESTORE across a group boundary, or LAYER_END over an unrestored
+    /// SAVE or with no group open.
+    LayerUnbalanced,
+    /// BAND, COMMIT or END with a group open.
+    LayerOpen,
+    /// A mask group not followed by a LAYER_BEGIN of kind LAYER_GROUP.
+    MaskUnused,
+    /// A mask opened past `mask_depth`.
+    MaskDepth,
+    /// More than `clip_paths` live clip paths, counting a CLIP_RECT or
+    /// PICTURE under a non-translation matrix and a pack's own clips.
+    ClipPathOverflow,
+    /// A dashed stroke that would cut more dashes than `path_edges`.
+    DashLimit,
     /// A resource definition whose `total_len` its kind and extent do not
     /// give.
     BadResource,
@@ -938,7 +1695,9 @@ pub enum Fault {
     StackOverflow,
     /// More than `max_depth` live rounded clips.
     ClipOverflow,
-    /// An fx sum leaving i32, or a path placed past `PLACE_MAX`.
+    /// An fx sum leaving i32, a composed translation past `PLACE_MAX`, or a
+    /// rectangle's corner past `PATH_COORD_MAX` under a non-translation
+    /// matrix.
     FxOverflow,
     /// An operation, pixmap format or glyph format the consumer does not
     /// admit, or a picture pack whose flags need one.
@@ -946,7 +1705,8 @@ pub enum Fault {
     /// A resource id past `max_resources`, a definition past
     /// `resource_bytes`, a redefinition of a live id, or a path (alone or
     /// in a picture pack) past the consumer's `path_commands` or
-    /// `path_edges`.
+    /// `path_edges`; a picture pack whose depth, clips or stops pass the
+    /// consumer's `layer_depth`, `clip_paths` or `gradient_stops`.
     ResourceLimit,
     /// RES_DATA for a resource that is not being filled, or reaching past
     /// its `total_len`.
@@ -1046,21 +1806,212 @@ const fn fixed_len(kind: u8) -> Option<usize> {
         KIND_PIXMAP => PIXMAP_LEN,
         KIND_SURFACE => SURFACE_LEN,
         KIND_CURRENT_COLOR => CURRENT_COLOR_LEN,
+        KIND_TRANSFORM => TRANSFORM_LEN,
+        KIND_ALPHA => ALPHA_LEN,
+        KIND_PALETTE => PALETTE_LEN,
+        KIND_CLIP_PATH => CLIP_PATH_LEN,
+        KIND_LAYER_BEGIN => LAYER_BEGIN_LEN,
+        KIND_LAYER_END => 0,
         KIND_FILL_PATH => FILL_PATH_LEN,
         KIND_STROKE_PATH => STROKE_PATH_LEN,
         KIND_PICTURE => PICTURE_LEN,
+        KIND_SHADOW_RRECT => SHADOW_RRECT_LEN,
         _ => return None,
     })
 }
 
-/// The colour at `at`, or zero under the current-colour flag, where any
-/// other bytes are a fault.
-fn paint_at(b: &[u8], at: usize, current: bool) -> Result<Colour, Fault> {
+/// Whether `kind` is a variable-length kind.
+const fn variable_len(kind: u8) -> bool {
+    matches!(
+        kind,
+        KIND_RES_DEF | KIND_RES_DATA | KIND_GLYPHS | KIND_PAINT | KIND_STROKE_PATH_DASHED
+    )
+}
+
+/// The colour at `at`: zero under the current-colour flag, rgb zero under
+/// the paint flag, where any other bytes are a fault.
+fn paint_at(b: &[u8], at: usize, current: bool, paint: bool) -> Result<Colour, Fault> {
     let c = colour_at(b, at);
-    if current && c != [0; 4] {
+    if !valid_paint(&c, current, paint) {
         return Err(Fault::Reserved);
     }
     Ok(c)
+}
+
+/// A coordinate within `±PATH_COORD_MAX`.
+const fn coord_ok(v: i32) -> bool {
+    v.unsigned_abs() <= PATH_COORD_MAX as u32
+}
+
+/// The PAINT payload at `p` (the whole payload, so the stop count is held
+/// to `len`): a stream record, or a picture pack's gradient record when
+/// `palette_stops` admits `STOP_PALETTE`.
+pub fn parse_paint(p: &[u8], palette_stops: bool) -> Result<Paint<'_>, Fault> {
+    if p.len() < PAINT_FIXED {
+        return Err(Fault::BadLen);
+    }
+    let kind = p[off::PAINT_KIND];
+    let extend = p[off::PAINT_EXTEND];
+    if kind >= PAINT_KIND_COUNT || extend > EXTEND_REFLECT {
+        return Err(Fault::BadValue);
+    }
+    let flags = p[off::PAINT_FLAGS];
+    if flags & !PAINT_PREMULTIPLIED != 0 {
+        return Err(Fault::Reserved);
+    }
+    let stops = usize::from(p[off::PAINT_STOPS]);
+    if p.len() != PAINT_FIXED + stops * PAINT_STOP {
+        return Err(Fault::BadLen);
+    }
+    if (kind == PAINT_PATTERN) != (stops == 0) {
+        return Err(Fault::BadStops);
+    }
+    let transform = transform_at(p, off::PAINT_TRANSFORM)?;
+    let g = &p[off::PAINT_GEOMETRY..off::PAINT_GEOMETRY + PAINT_GEOMETRY];
+    let used = match kind {
+        PAINT_LINEAR | PAINT_SWEEP => 16,
+        PAINT_RADIAL => 24,
+        _ => 12,
+    };
+    if g[used..].iter().any(|b| *b != 0) {
+        return Err(Fault::Reserved);
+    }
+    let fx = |i: usize| le::read_i32(g, 4 * i);
+    let geometry = match kind {
+        PAINT_LINEAR => {
+            if !(0..4).all(|i| coord_ok(fx(i))) {
+                return Err(Fault::BadGeometry);
+            }
+            Geometry::Linear {
+                x0: fx(0),
+                y0: fx(1),
+                x1: fx(2),
+                y1: fx(3),
+            }
+        }
+        PAINT_RADIAL => {
+            if !(0..6).all(|i| coord_ok(fx(i))) || fx(2) < 0 || fx(5) < 0 {
+                return Err(Fault::BadGeometry);
+            }
+            Geometry::Radial {
+                cx0: fx(0),
+                cy0: fx(1),
+                r0: fx(2),
+                cx1: fx(3),
+                cy1: fx(4),
+                r1: fx(5),
+            }
+        }
+        PAINT_SWEEP => {
+            if !coord_ok(fx(0)) || !coord_ok(fx(1)) {
+                return Err(Fault::BadGeometry);
+            }
+            Geometry::Sweep {
+                cx: fx(0),
+                cy: fx(1),
+                start: fx(2),
+                end: fx(3),
+            }
+        }
+        _ => {
+            if g[off::PATTERN_RESERVED] != 0 {
+                return Err(Fault::Reserved);
+            }
+            let filter = g[off::PATTERN_FILTER];
+            if filter > FILTER_BILINEAR {
+                return Err(Fault::BadValue);
+            }
+            let tile = prect_at(g, off::PATTERN_TILE);
+            if tile.w == 0 || tile.h == 0 {
+                return Err(Fault::BadGeometry);
+            }
+            Geometry::Pattern {
+                res: le::read_u16(g, off::PATTERN_RES),
+                filter,
+                tile,
+            }
+        }
+    };
+    let entries = &p[off::PAINT_STOP_ENTRIES..];
+    let mut last = i32::MIN;
+    for e in entries.chunks_exact(PAINT_STOP) {
+        let offset = le::read_i32(e, off::STOP_OFFSET);
+        if offset < last {
+            return Err(Fault::BadStops);
+        }
+        last = offset;
+        let kind = e[off::STOP_KIND];
+        if kind > STOP_PALETTE {
+            return Err(Fault::BadValue);
+        }
+        if kind == STOP_PALETTE && !palette_stops {
+            return Err(Fault::BadStops);
+        }
+        let index = le::read_u16(e, off::STOP_INDEX);
+        let c = colour_at(e, off::STOP_COLOUR);
+        if e[off::STOP_RESERVED] != 0
+            || (kind != STOP_PALETTE && index != 0)
+            || (kind != STOP_RGBA && (c[0] | c[1] | c[2]) != 0)
+        {
+            return Err(Fault::Reserved);
+        }
+    }
+    Ok(Paint {
+        extend,
+        premultiplied: flags & PAINT_PREMULTIPLIED != 0,
+        transform,
+        geometry,
+        stops: entries,
+    })
+}
+
+/// The dash tail `[offset fx][count u16][0 u16][length fx × count]` at `p`
+/// (the whole tail, so the count is held to it): a STROKE_PATH_DASHED's
+/// last bytes, or a picture pack's dash record. Answers the offset and the
+/// lengths' bytes.
+pub fn parse_dashes(p: &[u8]) -> Result<(i32, &[u8]), Fault> {
+    const FIXED: usize = 8;
+    if p.len() < FIXED {
+        return Err(Fault::BadLen);
+    }
+    if le::read_u16(p, 6) != 0 {
+        return Err(Fault::Reserved);
+    }
+    let count = usize::from(le::read_u16(p, 4));
+    if count < 2 || count > DASH_MAX || !count.is_multiple_of(2) {
+        return Err(Fault::BadValue);
+    }
+    if p.len() != FIXED + count * DASH_LENGTH {
+        return Err(Fault::BadLen);
+    }
+    let offset = le::read_i32(p, 0);
+    let lengths = &p[FIXED..];
+    if !coord_ok(offset)
+        || lengths
+            .chunks_exact(DASH_LENGTH)
+            .any(|e| !(0..=PATH_COORD_MAX).contains(&le::read_i32(e, 0)))
+    {
+        return Err(Fault::BadGeometry);
+    }
+    Ok((offset, lengths))
+}
+
+/// The STROKE_PATH fields at the front of `p`: `(join, cap, width,
+/// miter_limit)` once checked.
+fn stroke_at(p: &[u8]) -> Result<(u8, u8, i32, u16), Fault> {
+    if le::read_u16(p, off::STROKE_RESERVED) != 0 {
+        return Err(Fault::Reserved);
+    }
+    let (join, cap) = (p[off::PATH_JOIN], p[off::PATH_CAP]);
+    let miter_limit = le::read_u16(p, off::STROKE_MITER);
+    if join > JOIN_BEVEL || cap > CAP_SQUARE || !(MITER_MIN..=MITER_MAX).contains(&miter_limit) {
+        return Err(Fault::BadValue);
+    }
+    let width = le::read_i32(p, off::STROKE_WIDTH);
+    if !(0..=STROKE_WIDTH_MAX).contains(&width) {
+        return Err(Fault::BadGeometry);
+    }
+    Ok((join, cap, width, miter_limit))
 }
 
 fn transform_at(b: &[u8], at: usize) -> Result<Transform, Fault> {
@@ -1092,7 +2043,7 @@ fn sample_at(p: &[u8], filter: usize, src: usize, dst: usize) -> Result<(u8, PRe
     Ok((p[filter], s, rect_at(p, dst)?))
 }
 
-fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault> {
+fn parse_payload(kind: u8, current: bool, paint: bool, p: &[u8]) -> Result<Record<'_>, Fault> {
     Ok(match kind {
         KIND_STREAM => {
             if p[off::STREAM_RESERVED] != 0 {
@@ -1201,7 +2152,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                     r.format < GLYPH_FORMAT_COUNT,
                 ),
                 RES_PATH => (r.selector == 0, r.format == PATH_FX),
-                RES_PATH_PACK => (r.selector >= 1, r.format == PATH_FX),
+                RES_PATH_PACK => (r.selector >= 1, r.format < PATH_PACK_FORMAT_COUNT),
                 RES_PICTURE_PACK => (r.selector == 0, r.format == PICTURE_PPK1),
                 _ => return Err(Fault::BadValue),
             };
@@ -1236,14 +2187,81 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
         KIND_CURRENT_COLOR => Record::CurrentColor(colour_at(p, 0)),
         KIND_FILL_RECT => Record::FillRect {
             rect: rect_at(p, off::RECT)?,
-            colour: paint_at(p, off::FILL_RECT_COLOUR, current)?,
+            colour: paint_at(p, off::FILL_RECT_COLOUR, current, paint)?,
             current,
+            paint,
         },
+        KIND_TRANSFORM => Record::Transform(transform_at(p, 0)?),
+        KIND_ALPHA => {
+            if p[off::ALPHA_RESERVED] != 0 || le::read_u16(p, off::ALPHA_RESERVED + 1) != 0 {
+                return Err(Fault::Reserved);
+            }
+            Record::Alpha(p[off::ALPHA_VALUE])
+        }
+        KIND_PAINT => Record::Paint(parse_paint(p, false)?),
+        KIND_PALETTE => {
+            if le::read_u16(p, off::PALETTE_RESERVED) != 0 {
+                return Err(Fault::Reserved);
+            }
+            Record::Palette(le::read_u16(p, off::PALETTE_INDEX))
+        }
+        KIND_CLIP_PATH => {
+            if p[off::CLIP_PATH_RESERVED] != 0 {
+                return Err(Fault::Reserved);
+            }
+            let rule = p[off::CLIP_PATH_RULE];
+            if rule > RULE_EVENODD {
+                return Err(Fault::BadValue);
+            }
+            Record::ClipPath {
+                path: le::read_u16(p, off::CLIP_PATH_ID),
+                rule,
+                transform: transform_at(p, off::CLIP_PATH_TRANSFORM)?,
+            }
+        }
+        KIND_LAYER_BEGIN => {
+            if p[off::LAYER_BLEND] != 0 || p[off::LAYER_RESERVED] != 0 {
+                return Err(Fault::Reserved);
+            }
+            let kind = p[off::LAYER_KIND];
+            if kind > LAYER_MASK_LUMINANCE {
+                return Err(Fault::BadValue);
+            }
+            Record::LayerBegin {
+                bounds: rect_at(p, off::LAYER_BOUNDS)?,
+                alpha: p[off::LAYER_ALPHA],
+                kind,
+            }
+        }
+        KIND_LAYER_END => Record::LayerEnd,
+        KIND_SHADOW_RRECT => {
+            if p[off::SHADOW_RESERVED] != 0 || le::read_u16(p, off::SHADOW_RESERVED + 1) != 0 {
+                return Err(Fault::Reserved);
+            }
+            let inset = p[off::SHADOW_INSET];
+            if inset > 1 {
+                return Err(Fault::BadValue);
+            }
+            let sigma = le::read_i32(p, off::SHADOW_SIGMA);
+            let spread = le::read_i32(p, off::SHADOW_SPREAD);
+            if !(0..=SHADOW_SIGMA_MAX).contains(&sigma) || !coord_ok(spread) {
+                return Err(Fault::BadGeometry);
+            }
+            Record::ShadowRRect {
+                rect: rect_at(p, off::RECT)?,
+                radii: radii_at(p, off::RADII)?,
+                sigma,
+                spread,
+                colour: colour_at(p, off::SHADOW_COLOUR),
+                inset: inset == 1,
+            }
+        }
         KIND_FILL_RRECT => Record::FillRRect {
             rect: rect_at(p, off::RECT)?,
             radii: radii_at(p, off::RADII)?,
-            colour: paint_at(p, off::FILL_RRECT_COLOUR, current)?,
+            colour: paint_at(p, off::FILL_RRECT_COLOUR, current, paint)?,
             current,
+            paint,
         },
         KIND_BORDER => {
             let mut widths = [0i32; 4];
@@ -1253,7 +2271,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 if widths[i] < 0 {
                     return Err(Fault::BadGeometry);
                 }
-                colours[i] = paint_at(p, off::BORDER_COLOURS + 4 * i, current)?;
+                colours[i] = paint_at(p, off::BORDER_COLOURS + 4 * i, current, paint)?;
             }
             Record::Border {
                 rect: rect_at(p, off::RECT)?,
@@ -1261,6 +2279,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 widths,
                 colours,
                 current,
+                paint,
             }
         }
         KIND_PIXMAP => {
@@ -1286,8 +2305,9 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             }
             Record::Glyphs(Glyphs {
                 res: le::read_u16(p, off::GLYPHS_RES),
-                colour: paint_at(p, off::GLYPHS_COLOUR, current)?,
+                colour: paint_at(p, off::GLYPHS_COLOUR, current, paint)?,
                 current,
+                paint,
                 x: le::read_i32(p, off::GLYPHS_X),
                 y: le::read_i32(p, off::GLYPHS_Y),
                 entries: &p[off::GLYPHS_ENTRIES..],
@@ -1317,37 +2337,47 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
             Record::FillPath {
                 path: le::read_u16(p, off::PATH_ID),
                 rule,
-                colour: paint_at(p, off::PATH_COLOUR, current)?,
+                colour: paint_at(p, off::PATH_COLOUR, current, paint)?,
                 current,
+                paint,
                 transform: transform_at(p, off::PATH_TRANSFORM)?,
             }
         }
         KIND_STROKE_PATH => {
-            if le::read_u16(p, off::STROKE_RESERVED) != 0 {
-                return Err(Fault::Reserved);
-            }
-            let (join, cap) = (p[off::PATH_JOIN], p[off::PATH_CAP]);
-            let miter_limit = le::read_u16(p, off::STROKE_MITER);
-            if join > JOIN_BEVEL
-                || cap > CAP_SQUARE
-                || !(MITER_MIN..=MITER_MAX).contains(&miter_limit)
-            {
-                return Err(Fault::BadValue);
-            }
-            let width = le::read_i32(p, off::STROKE_WIDTH);
-            if !(0..=STROKE_WIDTH_MAX).contains(&width) {
-                return Err(Fault::BadGeometry);
-            }
+            let (join, cap, width, miter_limit) = stroke_at(p)?;
             Record::StrokePath {
                 path: le::read_u16(p, off::PATH_ID),
                 join,
                 cap,
-                colour: paint_at(p, off::PATH_COLOUR, current)?,
+                colour: paint_at(p, off::PATH_COLOUR, current, paint)?,
                 current,
+                paint,
                 transform: transform_at(p, off::PATH_TRANSFORM)?,
                 width,
                 miter_limit,
             }
+        }
+        KIND_STROKE_PATH_DASHED => {
+            if p.len() < STROKE_PATH_DASHED_FIXED {
+                return Err(Fault::BadLen);
+            }
+            let (join, cap, width, miter_limit) = stroke_at(p)?;
+            let colour = paint_at(p, off::PATH_COLOUR, current, paint)?;
+            let transform = transform_at(p, off::PATH_TRANSFORM)?;
+            let (offset, lengths) = parse_dashes(&p[off::DASH_OFFSET..])?;
+            Record::StrokePathDashed(Dashed {
+                path: le::read_u16(p, off::PATH_ID),
+                join,
+                cap,
+                colour,
+                current,
+                paint,
+                transform,
+                width,
+                miter_limit,
+                offset,
+                lengths,
+            })
         }
         KIND_PICTURE => {
             if le::read_u16(p, off::PICTURE_RESERVED) != 0 {
@@ -1357,7 +2387,7 @@ fn parse_payload(kind: u8, current: bool, p: &[u8]) -> Result<Record<'_>, Fault>
                 res: le::read_u16(p, off::PICTURE_RES),
                 entry: le::read_u32(p, off::PICTURE_ENTRY),
                 dst: rect_at(p, off::PICTURE_DST)?,
-                colour: paint_at(p, off::PICTURE_COLOUR, current)?,
+                colour: paint_at(p, off::PICTURE_COLOUR, current, paint)?,
                 current,
             }
         }
@@ -1378,13 +2408,20 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
     }
     let kind = buf[0];
     let len = le::read_u16(buf, 2) as usize;
-    match (kind, fixed_len(kind)) {
-        (_, Some(want)) if want != len => return Parse::Fault(Fault::BadLen),
-        (KIND_RES_DEF | KIND_RES_DATA | KIND_GLYPHS, None) | (_, Some(_)) => {}
-        _ => return Parse::Fault(Fault::UnknownKind),
+    match fixed_len(kind) {
+        Some(want) if want != len => return Parse::Fault(Fault::BadLen),
+        Some(_) => {}
+        None if variable_len(kind) => {}
+        None => return Parse::Fault(Fault::UnknownKind),
     }
     let flags = buf[1];
-    if flags != 0 && !(flags == FLAG_CURRENT_COLOR && takes_current_color(kind)) {
+    let current = flags & FLAG_CURRENT_COLOR != 0;
+    let paint = flags & FLAG_PAINT != 0;
+    if flags & !(FLAG_CURRENT_COLOR | FLAG_PAINT) != 0
+        || (current && paint)
+        || (current && !takes_current_color(kind))
+        || (paint && !takes_paint(kind))
+    {
         return Parse::Fault(Fault::BadFlags);
     }
     let total = HEADER + len;
@@ -1394,7 +2431,7 @@ pub fn parse(buf: &[u8], capacity: usize) -> Parse<'_> {
     if buf.len() < total {
         return Parse::NeedMore;
     }
-    match parse_payload(kind, flags != 0, &buf[HEADER..total]) {
+    match parse_payload(kind, current, paint, &buf[HEADER..total]) {
         Ok(record) => Parse::Record {
             record,
             consumed: total,
@@ -1447,13 +2484,74 @@ pub fn resync(buf: &[u8]) -> Resync {
 }
 
 fn put_header(out: &mut [u8], kind: u8, len: usize) {
-    put_flagged(out, kind, false, len);
+    put_flagged(out, kind, false, false, len);
 }
 
-fn put_flagged(out: &mut [u8], kind: u8, current: bool, len: usize) {
+fn put_flagged(out: &mut [u8], kind: u8, current: bool, paint: bool, len: usize) {
     out[0] = kind;
-    out[1] = if current { FLAG_CURRENT_COLOR } else { 0 };
+    out[1] = (if current { FLAG_CURRENT_COLOR } else { 0 }) | (if paint { FLAG_PAINT } else { 0 });
     out[2..4].copy_from_slice(&(len as u16).to_le_bytes());
+}
+
+fn put_colour(p: &mut [u8], at: usize, c: &Colour) {
+    p[at..at + 4].copy_from_slice(c);
+}
+
+/// The PAINT payload of `paint` at the front of `p`, unchecked (`write`
+/// checks before it calls); `p` is `PAINT_FIXED + PAINT_STOP × stops` bytes.
+/// Public so a picture pack writer lays a gradient record out the same
+/// way.
+pub fn put_paint(p: &mut [u8], paint: &Paint<'_>) {
+    p[off::PAINT_KIND] = paint.kind();
+    p[off::PAINT_EXTEND] = paint.extend;
+    p[off::PAINT_FLAGS] = if paint.premultiplied {
+        PAINT_PREMULTIPLIED
+    } else {
+        0
+    };
+    p[off::PAINT_STOPS] = paint.count() as u8;
+    put_transform(p, off::PAINT_TRANSFORM, &paint.transform);
+    let g = &mut p[off::PAINT_GEOMETRY..off::PAINT_GEOMETRY + PAINT_GEOMETRY];
+    g.fill(0);
+    match paint.geometry {
+        Geometry::Linear { x0, y0, x1, y1 } => {
+            for (i, v) in [x0, y0, x1, y1].into_iter().enumerate() {
+                le::put_u32(g, 4 * i, v as u32);
+            }
+        }
+        Geometry::Radial {
+            cx0,
+            cy0,
+            r0,
+            cx1,
+            cy1,
+            r1,
+        } => {
+            for (i, v) in [cx0, cy0, r0, cx1, cy1, r1].into_iter().enumerate() {
+                le::put_u32(g, 4 * i, v as u32);
+            }
+        }
+        Geometry::Sweep { cx, cy, start, end } => {
+            for (i, v) in [cx, cy, start, end].into_iter().enumerate() {
+                le::put_u32(g, 4 * i, v as u32);
+            }
+        }
+        Geometry::Pattern { res, filter, tile } => {
+            le::put_u16(g, off::PATTERN_RES, res);
+            g[off::PATTERN_FILTER] = filter;
+            put_prect(g, off::PATTERN_TILE, &tile);
+        }
+    }
+    p[off::PAINT_STOP_ENTRIES..].copy_from_slice(paint.stops());
+}
+
+/// The dash tail of `offset` and `lengths` at the front of `p`, unchecked;
+/// `p` is `8 + lengths.len()` bytes. Public for a picture pack writer.
+pub fn put_dashes(p: &mut [u8], offset: i32, lengths: &[u8]) {
+    le::put_u32(p, 0, offset as u32);
+    le::put_u16(p, 4, (lengths.len() / DASH_LENGTH) as u16);
+    le::put_u16(p, 6, 0);
+    p[8..].copy_from_slice(lengths);
 }
 
 fn put_rect(p: &mut [u8], at: usize, r: &Rect) {
@@ -1483,6 +2581,30 @@ fn put_transform(p: &mut [u8], at: usize, t: &Transform) {
     }
 }
 
+/// The STROKE_PATH fields at the front of `p`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "writes STROKE_PATH's fixed fields: one argument a field, in the order they sit in the record"
+)]
+fn put_stroke(
+    p: &mut [u8],
+    path: u16,
+    join: u8,
+    cap: u8,
+    colour: &Colour,
+    transform: &Transform,
+    width: i32,
+    miter_limit: u16,
+) {
+    le::put_u16(p, off::PATH_ID, path);
+    p[off::PATH_JOIN] = join;
+    p[off::PATH_CAP] = cap;
+    put_colour(p, off::PATH_COLOUR, colour);
+    put_transform(p, off::PATH_TRANSFORM, transform);
+    le::put_u32(p, off::STROKE_WIDTH, width as u32);
+    le::put_u16(p, off::STROKE_MITER, miter_limit);
+}
+
 /// The payload length `record` encodes to.
 fn payload_len(record: &Record<'_>) -> usize {
     match record {
@@ -1506,9 +2628,330 @@ fn payload_len(record: &Record<'_>) -> usize {
         Record::Glyphs(g) => GLYPHS_FIXED + g.entries.len(),
         Record::Surface { .. } => SURFACE_LEN,
         Record::CurrentColor(_) => CURRENT_COLOR_LEN,
+        Record::Transform(_) => TRANSFORM_LEN,
+        Record::Alpha(_) => ALPHA_LEN,
+        Record::Paint(paint) => PAINT_FIXED + paint.stops.len(),
+        Record::Palette(_) => PALETTE_LEN,
+        Record::ClipPath { .. } => CLIP_PATH_LEN,
+        Record::LayerBegin { .. } => LAYER_BEGIN_LEN,
+        Record::LayerEnd => 0,
         Record::FillPath { .. } => FILL_PATH_LEN,
         Record::StrokePath { .. } => STROKE_PATH_LEN,
+        Record::StrokePathDashed(d) => STROKE_PATH_DASHED_FIXED + d.lengths.len(),
         Record::Picture { .. } => PICTURE_LEN,
+        Record::ShadowRRect { .. } => SHADOW_RRECT_LEN,
+    }
+}
+
+// The value checks `parse` applies to a record's payload, on the record a
+// producer is about to write. `write` refuses what these refuse and nothing
+// else, so a producer never emits a record a consumer faults on without
+// linking the parser. One function a kind, each
+// mirroring that kind's arm of `parse_payload`: a kind added to the contract
+// adds its arm to `valid` and its checks here.
+
+/// Non-negative extents (`Fault::BadGeometry`).
+const fn valid_rect(r: &Rect) -> bool {
+    r.w >= 0 && r.h >= 0
+}
+
+/// No negative radius (`Fault::BadGeometry`).
+fn valid_radii(radii: &Radii) -> bool {
+    radii.0.iter().all(|c| c[0] >= 0 && c[1] >= 0)
+}
+
+/// A colour of zero under the current-colour flag, of zero rgb under the
+/// paint flag (`Fault::Reserved`); never both flags (`Fault::BadFlags`).
+const fn valid_paint(colour: &Colour, current: bool, paint: bool) -> bool {
+    let rgb = colour[0] | colour[1] | colour[2];
+    if current {
+        !paint && (rgb | colour[3]) == 0
+    } else {
+        !paint || rgb == 0
+    }
+}
+
+/// A coordinate within `±PATH_COORD_MAX` (`Fault::BadGeometry`).
+const fn valid_coord(v: i32) -> bool {
+    coord_ok(v)
+}
+
+/// What `parse_paint` accepts of a paint a producer formed: the kinds and
+/// values, the stop count against the kind, the stops' order, kinds and
+/// reserved fields.
+fn valid_paint_record(paint: &Paint<'_>, palette_stops: bool) -> bool {
+    let stops = paint.count();
+    let geometry = match paint.geometry {
+        Geometry::Linear { x0, y0, x1, y1 } => [x0, y0, x1, y1].iter().all(|v| valid_coord(*v)),
+        Geometry::Radial {
+            cx0,
+            cy0,
+            r0,
+            cx1,
+            cy1,
+            r1,
+        } => [cx0, cy0, r0, cx1, cy1, r1].iter().all(|v| valid_coord(*v)) && r0 >= 0 && r1 >= 0,
+        Geometry::Sweep { cx, cy, .. } => valid_coord(cx) && valid_coord(cy),
+        Geometry::Pattern { filter, tile, .. } => {
+            filter <= FILTER_BILINEAR && tile.w != 0 && tile.h != 0
+        }
+    };
+    let mut last = i32::MIN;
+    let stops_ok = paint.iter().all(|s| {
+        let ordered = s.offset >= last;
+        last = s.offset;
+        let rgb = s.colour[0] | s.colour[1] | s.colour[2];
+        ordered
+            && s.kind <= STOP_PALETTE
+            && (s.kind != STOP_PALETTE || palette_stops)
+            && (s.kind == STOP_PALETTE || s.index == 0)
+            && (s.kind == STOP_RGBA || rgb == 0)
+    });
+    paint.extend <= EXTEND_REFLECT
+        && stops <= usize::from(u8::MAX)
+        && (paint.kind() == PAINT_PATTERN) == (stops == 0)
+        && valid_transform(&paint.transform)
+        && geometry
+        && stops_ok
+}
+
+/// What `parse_dashes` accepts: an even count in `2..=DASH_MAX`, the
+/// offset and every length within `PATH_COORD_MAX`, lengths non-negative.
+fn valid_dashes(offset: i32, lengths: &[u8]) -> bool {
+    let count = lengths.len() / DASH_LENGTH;
+    (2..=DASH_MAX).contains(&count)
+        && count.is_multiple_of(2)
+        && valid_coord(offset)
+        && lengths
+            .chunks_exact(DASH_LENGTH)
+            .all(|e| (0..=PATH_COORD_MAX).contains(&le::read_i32(e, 0)))
+}
+
+/// Every matrix entry within `MATRIX_MAX` (`Fault::BadGeometry`).
+fn valid_transform(t: &Transform) -> bool {
+    [t.a, t.b, t.c, t.d]
+        .iter()
+        .all(|m| m.unsigned_abs() <= MATRIX_MAX as u32)
+}
+
+/// A known filter, a source of some extent, a destination of non-negative
+/// extent: what PIXMAP and SURFACE sample.
+const fn valid_sample(filter: u8, src: &PRect, dst: &Rect) -> bool {
+    filter <= FILTER_BILINEAR && src.w != 0 && src.h != 0 && valid_rect(dst)
+}
+
+const fn valid_stream(s: &Stream) -> bool {
+    s.width != 0 && s.height != 0
+}
+
+fn valid_res_def(d: &ResDef) -> bool {
+    match d.kind {
+        RES_GLYPH_STRIKE => {
+            d.format < GLYPH_FORMAT_COUNT
+                && d.format != GLYPH_PICTURE
+                && d.total_len != 0
+                && d.width == 0
+                && d.height == 0
+        }
+        RES_PATH => {
+            d.format == PATH_FX
+                && d.total_len as usize >= path::HEADER
+                && d.width == 0
+                && d.height == 0
+        }
+        RES_PIXMAP => {
+            let Some(bpp) = pixmap_bytes_per_pixel(d.format) else {
+                return false;
+            };
+            d.width != 0
+                && d.height != 0
+                && u64::from(d.total_len)
+                    == u64::from(d.width) * u64::from(d.height) * u64::from(bpp)
+        }
+        _ => false,
+    }
+}
+
+/// Some bytes: a RES_DATA of none is `Fault::BadLen`. What `len` can state
+/// (`RES_DATA_MAX`) is `write`'s own check on the payload.
+const fn valid_res_data(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+}
+
+const fn valid_res_ref(r: &ResRef) -> bool {
+    match r.kind {
+        RES_GLYPH_STRIKE => {
+            r.selector == 0 && r.format < GLYPH_FORMAT_COUNT && r.format != GLYPH_PICTURE
+        }
+        RES_GLYPH_PACK => {
+            r.selector >= 1 && r.selector <= u16::MAX as u32 && r.format < GLYPH_FORMAT_COUNT
+        }
+        RES_PATH => r.selector == 0 && r.format == PATH_FX,
+        RES_PATH_PACK => r.selector >= 1 && r.format < PATH_PACK_FORMAT_COUNT,
+        RES_PICTURE_PACK => r.selector == 0 && r.format == PICTURE_PPK1,
+        _ => false,
+    }
+}
+
+fn valid_border(
+    rect: &Rect,
+    radii: &Radii,
+    widths: &[i32; 4],
+    colours: &[Colour; 4],
+    current: bool,
+    paint: bool,
+) -> bool {
+    valid_rect(rect)
+        && valid_radii(radii)
+        && widths.iter().all(|w| *w >= 0)
+        && colours.iter().all(|c| valid_paint(c, current, paint))
+}
+
+fn valid_fill_path(
+    rule: u8,
+    colour: &Colour,
+    current: bool,
+    paint: bool,
+    transform: &Transform,
+) -> bool {
+    rule <= RULE_EVENODD && valid_paint(colour, current, paint) && valid_transform(transform)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the STROKE_PATH validity rule: one argument each field a parsed record carries"
+)]
+fn valid_stroke_path(
+    join: u8,
+    cap: u8,
+    colour: &Colour,
+    current: bool,
+    paint: bool,
+    transform: &Transform,
+    width: i32,
+    miter_limit: u16,
+) -> bool {
+    join <= JOIN_BEVEL
+        && cap <= CAP_SQUARE
+        && (MITER_MIN..=MITER_MAX).contains(&miter_limit)
+        && (0..=STROKE_WIDTH_MAX).contains(&width)
+        && valid_paint(colour, current, paint)
+        && valid_transform(transform)
+}
+
+fn valid_shadow(rect: &Rect, radii: &Radii, sigma: i32, spread: i32) -> bool {
+    valid_rect(rect)
+        && valid_radii(radii)
+        && (0..=SHADOW_SIGMA_MAX).contains(&sigma)
+        && valid_coord(spread)
+}
+
+/// Whether `parse` accepts `record` as `write` lays it out: the value checks
+/// of its kind. The positional and limit rules are `Sequence`'s.
+pub fn valid(record: &Record<'_>) -> bool {
+    match record {
+        Record::Stream(s) => valid_stream(s),
+        Record::End | Record::Save | Record::Restore | Record::LayerEnd => true,
+        Record::ResDef(d) => valid_res_def(d),
+        Record::ResData { bytes, .. } => valid_res_data(bytes),
+        Record::ResDrop { .. } => true,
+        Record::ResRef(r) => valid_res_ref(r),
+        Record::Frame { .. } | Record::Band { .. } | Record::Commit { .. } => true,
+        Record::ClipRect(rect) => valid_rect(rect),
+        Record::ClipRRect { rect, radii } => valid_rect(rect) && valid_radii(radii),
+        Record::Translate { .. }
+        | Record::CurrentColor(_)
+        | Record::Alpha(_)
+        | Record::Palette(_) => true,
+        Record::Transform(t) => valid_transform(t),
+        Record::Paint(paint) => valid_paint_record(paint, false),
+        Record::ClipPath {
+            rule, transform, ..
+        } => *rule <= RULE_EVENODD && valid_transform(transform),
+        Record::LayerBegin { bounds, kind, .. } => {
+            valid_rect(bounds) && *kind <= LAYER_MASK_LUMINANCE
+        }
+        Record::FillRect {
+            rect,
+            colour,
+            current,
+            paint,
+        } => valid_rect(rect) && valid_paint(colour, *current, *paint),
+        Record::FillRRect {
+            rect,
+            radii,
+            colour,
+            current,
+            paint,
+        } => valid_rect(rect) && valid_radii(radii) && valid_paint(colour, *current, *paint),
+        Record::Border {
+            rect,
+            radii,
+            widths,
+            colours,
+            current,
+            paint,
+        } => valid_border(rect, radii, widths, colours, *current, *paint),
+        Record::Pixmap {
+            filter, src, dst, ..
+        } => valid_sample(*filter, src, dst),
+        Record::Glyphs(g) => valid_paint(&g.colour, g.current, g.paint),
+        Record::Surface {
+            filter, src, dst, ..
+        } => valid_sample(*filter, src, dst),
+        Record::FillPath {
+            rule,
+            colour,
+            current,
+            paint,
+            transform,
+            ..
+        } => valid_fill_path(*rule, colour, *current, *paint, transform),
+        Record::StrokePath {
+            join,
+            cap,
+            colour,
+            current,
+            paint,
+            transform,
+            width,
+            miter_limit,
+            ..
+        } => valid_stroke_path(
+            *join,
+            *cap,
+            colour,
+            *current,
+            *paint,
+            transform,
+            *width,
+            *miter_limit,
+        ),
+        Record::StrokePathDashed(d) => {
+            valid_stroke_path(
+                d.join,
+                d.cap,
+                &d.colour,
+                d.current,
+                d.paint,
+                &d.transform,
+                d.width,
+                d.miter_limit,
+            ) && valid_dashes(d.offset, d.lengths)
+        }
+        Record::Picture {
+            dst,
+            colour,
+            current,
+            ..
+        } => valid_rect(dst) && valid_paint(colour, *current, false),
+        Record::ShadowRRect {
+            rect,
+            radii,
+            sigma,
+            spread,
+            ..
+        } => valid_shadow(rect, radii, *sigma, *spread),
     }
 }
 
@@ -1516,10 +2959,11 @@ fn payload_len(record: &Record<'_>) -> usize {
 ///
 /// `None` when `out` is too small or the record is one `parse` refuses (a
 /// negative extent, an unallocated format, a payload past what `len` can
-/// state); `out` then holds no record a reader may be handed.
+/// state; [`valid`]); `out` is then untouched. The checks are the parser's
+/// values, held equal to it by test, so a producer links none of `parse`.
 pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
     let len = payload_len(record);
-    if len > u16::MAX as usize {
+    if len > u16::MAX as usize || !valid(record) {
         return None;
     }
     let total = HEADER + len;
@@ -1548,8 +2992,6 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             if d.kind == RES_PIXMAP {
                 le::put_u16(p, off::RES_PIXMAP_WIDTH, d.width);
                 le::put_u16(p, off::RES_PIXMAP_HEIGHT, d.height);
-            } else if d.width != 0 || d.height != 0 {
-                return None;
             }
         }
         Record::ResData { id, offset, bytes } => {
@@ -1609,12 +3051,50 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             put_header(head, KIND_CURRENT_COLOR, len);
             p.copy_from_slice(colour);
         }
+        Record::Transform(t) => {
+            put_header(head, KIND_TRANSFORM, len);
+            put_transform(p, 0, t);
+        }
+        Record::Alpha(alpha) => {
+            put_header(head, KIND_ALPHA, len);
+            p[off::ALPHA_VALUE] = *alpha;
+        }
+        Record::Paint(paint) => {
+            put_header(head, KIND_PAINT, len);
+            put_paint(p, paint);
+        }
+        Record::Palette(index) => {
+            put_header(head, KIND_PALETTE, len);
+            le::put_u16(p, off::PALETTE_INDEX, *index);
+        }
+        Record::ClipPath {
+            path,
+            rule,
+            transform,
+        } => {
+            put_header(head, KIND_CLIP_PATH, len);
+            le::put_u16(p, off::CLIP_PATH_ID, *path);
+            p[off::CLIP_PATH_RULE] = *rule;
+            put_transform(p, off::CLIP_PATH_TRANSFORM, transform);
+        }
+        Record::LayerBegin {
+            bounds,
+            alpha,
+            kind,
+        } => {
+            put_header(head, KIND_LAYER_BEGIN, len);
+            put_rect(p, off::LAYER_BOUNDS, bounds);
+            p[off::LAYER_ALPHA] = *alpha;
+            p[off::LAYER_KIND] = *kind;
+        }
+        Record::LayerEnd => put_header(head, KIND_LAYER_END, len),
         Record::FillRect {
             rect,
             colour,
             current,
+            paint,
         } => {
-            put_flagged(head, KIND_FILL_RECT, *current, len);
+            put_flagged(head, KIND_FILL_RECT, *current, *paint, len);
             put_rect(p, off::RECT, rect);
             p[off::FILL_RECT_COLOUR..].copy_from_slice(colour);
         }
@@ -1623,8 +3103,9 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             radii,
             colour,
             current,
+            paint,
         } => {
-            put_flagged(head, KIND_FILL_RRECT, *current, len);
+            put_flagged(head, KIND_FILL_RRECT, *current, *paint, len);
             put_rect(p, off::RECT, rect);
             put_radii(p, off::RADII, radii);
             p[off::FILL_RRECT_COLOUR..].copy_from_slice(colour);
@@ -1635,8 +3116,9 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             widths,
             colours,
             current,
+            paint,
         } => {
-            put_flagged(head, KIND_BORDER, *current, len);
+            put_flagged(head, KIND_BORDER, *current, *paint, len);
             put_rect(p, off::RECT, rect);
             put_radii(p, off::RADII, radii);
             for i in 0..4 {
@@ -1658,7 +3140,7 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             put_rect(p, off::PIXMAP_DST, dst);
         }
         Record::Glyphs(g) => {
-            put_flagged(head, KIND_GLYPHS, g.current, len);
+            put_flagged(head, KIND_GLYPHS, g.current, g.paint, len);
             le::put_u16(p, off::GLYPHS_RES, g.res);
             le::put_u16(p, off::GLYPHS_COUNT, g.count() as u16);
             p[off::GLYPHS_COLOUR..off::GLYPHS_COLOUR + 4].copy_from_slice(&g.colour);
@@ -1683,9 +3165,10 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             rule,
             colour,
             current,
+            paint,
             transform,
         } => {
-            put_flagged(head, KIND_FILL_PATH, *current, len);
+            put_flagged(head, KIND_FILL_PATH, *current, *paint, len);
             le::put_u16(p, off::PATH_ID, *path);
             p[off::PATH_RULE] = *rule;
             p[off::PATH_COLOUR..off::PATH_COLOUR + 4].copy_from_slice(colour);
@@ -1697,18 +3180,36 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             cap,
             colour,
             current,
+            paint,
             transform,
             width,
             miter_limit,
         } => {
-            put_flagged(head, KIND_STROKE_PATH, *current, len);
-            le::put_u16(p, off::PATH_ID, *path);
-            p[off::PATH_JOIN] = *join;
-            p[off::PATH_CAP] = *cap;
-            p[off::PATH_COLOUR..off::PATH_COLOUR + 4].copy_from_slice(colour);
-            put_transform(p, off::PATH_TRANSFORM, transform);
-            le::put_u32(p, off::STROKE_WIDTH, *width as u32);
-            le::put_u16(p, off::STROKE_MITER, *miter_limit);
+            put_flagged(head, KIND_STROKE_PATH, *current, *paint, len);
+            put_stroke(
+                p,
+                *path,
+                *join,
+                *cap,
+                colour,
+                transform,
+                *width,
+                *miter_limit,
+            );
+        }
+        Record::StrokePathDashed(d) => {
+            put_flagged(head, KIND_STROKE_PATH_DASHED, d.current, d.paint, len);
+            put_stroke(
+                p,
+                d.path,
+                d.join,
+                d.cap,
+                &d.colour,
+                &d.transform,
+                d.width,
+                d.miter_limit,
+            );
+            put_dashes(&mut p[off::DASH_OFFSET..], d.offset, d.lengths);
         }
         Record::Picture {
             res,
@@ -1717,20 +3218,30 @@ pub fn write(out: &mut [u8], record: &Record<'_>) -> Option<usize> {
             colour,
             current,
         } => {
-            put_flagged(head, KIND_PICTURE, *current, len);
+            put_flagged(head, KIND_PICTURE, *current, false, len);
             le::put_u16(p, off::PICTURE_RES, *res);
             le::put_u32(p, off::PICTURE_ENTRY, *entry);
             put_rect(p, off::PICTURE_DST, dst);
-            p[off::PICTURE_COLOUR..off::PICTURE_COLOUR + 4].copy_from_slice(colour);
+            put_colour(p, off::PICTURE_COLOUR, colour);
+        }
+        Record::ShadowRRect {
+            rect,
+            radii,
+            sigma,
+            spread,
+            colour,
+            inset,
+        } => {
+            put_header(head, KIND_SHADOW_RRECT, len);
+            put_rect(p, off::RECT, rect);
+            put_radii(p, off::RADII, radii);
+            le::put_u32(p, off::SHADOW_SIGMA, *sigma as u32);
+            le::put_u32(p, off::SHADOW_SPREAD, *spread as u32);
+            put_colour(p, off::SHADOW_COLOUR, colour);
+            p[off::SHADOW_INSET] = u8::from(*inset);
         }
     }
-    match parse(out, total) {
-        Parse::Record { consumed, .. } if consumed == total => Some(total),
-        _ => {
-            out.fill(0);
-            None
-        }
-    }
+    Some(total)
 }
 
 /// Write just a RES_DATA record's header and fixed fields
@@ -1755,7 +3266,7 @@ pub fn write_res_data_header(out: &mut [u8], id: u16, offset: u32, len: usize) -
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// `OP_*` bits of the operations it draws.
-    pub ops: u32,
+    pub ops: u64,
     /// A bit per `PIXMAP_*` format byte it takes.
     pub pixmap_formats: u8,
     /// A bit per `GLYPH_*` format byte it takes.
@@ -1780,6 +3291,16 @@ pub struct Limits {
     /// draws; at most `PATH_COMMANDS_MAX` and `PATH_EDGES_MAX`.
     pub path_commands: u32,
     pub path_edges: u32,
+    /// Groups open at once (every LAYER_BEGIN kind together).
+    pub layer_depth: u8,
+    /// Masks live at once; at most `layer_depth`.
+    pub mask_depth: u8,
+    /// Clip paths live at once, counting a CLIP_RECT or PICTURE under a
+    /// non-translation matrix and a drawn pack's own clips.
+    pub clip_paths: u8,
+    /// The most stops of one PAINT or pack gradient; at least 16 when any
+    /// gradient op is admitted.
+    pub gradient_stops: u8,
 }
 
 /// One resource slot of a `Sequence`.
@@ -1797,6 +3318,8 @@ pub struct Resource {
     received: u32,
     selector: u32,
     glyphs: u32,
+    depth: u8,
+    clips: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1825,6 +3348,8 @@ impl Resource {
         received: 0,
         selector: 0,
         glyphs: 0,
+        depth: 0,
+        clips: 0,
     };
 
     /// `RES_*`.
@@ -1878,22 +3403,65 @@ impl Resource {
     pub const fn entries(&self) -> u32 {
         self.glyphs
     }
+
+    /// The deepest group nesting of any entry of a usable picture pack.
+    pub const fn depth(&self) -> u8 {
+        self.depth
+    }
+
+    /// The most clip layers live at once in any entry of a usable picture
+    /// pack.
+    pub const fn clips(&self) -> u8 {
+        self.clips
+    }
+}
+
+/// What a `Sequence` keeps of the state's paint: enough to compose its
+/// chain and count its stops; the consumer keeps the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaintState {
+    /// `PAINT_*`.
+    pub kind: u8,
+    pub stops: u8,
+    /// The paint's own transform.
+    pub transform: Transform,
+}
+
+/// What a stack level was pushed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Save,
+    /// A LAYER_BEGIN of kind LAYER_GROUP; `masked` when it takes the mask
+    /// of the group that ended just before it.
+    Group {
+        masked: bool,
+    },
+    /// A LAYER_BEGIN of a mask kind.
+    Mask,
 }
 
 /// One saved paint state of a `Sequence`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
-    tx: i32,
-    ty: i32,
+    matrix: Transform,
     rounded_clips: u8,
+    clip_paths: u8,
+    alpha: u8,
+    palette: u16,
+    paint: Option<PaintState>,
+    level: Level,
 }
 
 impl Saved {
     /// An empty slot, to build the stack a `Sequence` borrows.
     pub const EMPTY: Saved = Saved {
-        tx: 0,
-        ty: 0,
+        matrix: Transform::IDENTITY,
         rounded_clips: 0,
+        clip_paths: 0,
+        alpha: 255,
+        palette: 0,
+        paint: None,
+        level: Level::Save,
     };
 }
 
@@ -1916,6 +3484,11 @@ pub enum Admitted {
     /// caller reads the entry's view box and answers with
     /// `Sequence::place_picture`, which holds its transform to the bounds.
     Picture { id: u16, entry: u32 },
+    /// A STROKE_PATH_DASHED of path `id` was admitted. The caller counts
+    /// the dashes it cuts (one measurement walk over the path's full
+    /// flattening, stopping at `path_edges` + 1) and answers with
+    /// `Sequence::dashed`.
+    Dashed { id: u16 },
     /// A frame committed. Dropped resources the frame does not name are
     /// released: `Sequence::resource` answers `None` for them.
     Commit,
@@ -1953,9 +3526,19 @@ pub struct Sequence<'t> {
     band_floor: u32,
     live_bytes: u32,
     depth: usize,
-    tx: i32,
-    ty: i32,
+    matrix: Transform,
     rounded_clips: u8,
+    clip_paths: u8,
+    alpha: u8,
+    palette: u16,
+    paint: Option<PaintState>,
+    /// Groups open.
+    groups: u8,
+    /// Masks live: from a mask group's LAYER_BEGIN to the LAYER_END of the
+    /// group that takes it.
+    masks: u8,
+    /// A mask group just ended: the next record is its LAYER_BEGIN.
+    mask_pending: bool,
 }
 
 const NO_STREAM: Stream = Stream {
@@ -1975,7 +3558,7 @@ fn fx_sum(a: i64, b: i64) -> Result<i32, Fault> {
 /// The transform a PICTURE maps its entry's view box `view_box` onto `dst`
 /// by (see PICTURES): `BadGeometry` for an empty view box or a scale past
 /// `MATRIX_MAX`, `FxOverflow` for a translation past i32. The placement
-/// bound, which takes the paint state's translation in, is
+/// bound, which takes the paint state's matrix in, is
 /// `Sequence::place_picture`'s.
 pub fn picture_transform(view_box: &Rect, dst: &Rect) -> Result<Transform, Fault> {
     if view_box.w <= 0 || view_box.h <= 0 {
@@ -2030,9 +3613,15 @@ impl<'t> Sequence<'t> {
             band_floor: 0,
             live_bytes: 0,
             depth: 0,
-            tx: 0,
-            ty: 0,
+            matrix: Transform::IDENTITY,
             rounded_clips: 0,
+            clip_paths: 0,
+            alpha: 255,
+            palette: 0,
+            paint: None,
+            groups: 0,
+            masks: 0,
+            mask_pending: false,
         }
     }
 
@@ -2069,9 +3658,39 @@ impl<'t> Sequence<'t> {
         }
     }
 
-    /// The current translation, fx.
+    /// The current translation, fx: the matrix's.
     pub fn translation(&self) -> (i32, i32) {
-        (self.tx, self.ty)
+        (self.matrix.tx, self.matrix.ty)
+    }
+
+    /// The state's matrix M.
+    pub fn matrix(&self) -> &Transform {
+        &self.matrix
+    }
+
+    /// The state's alpha.
+    pub fn alpha(&self) -> u8 {
+        self.alpha
+    }
+
+    /// The state's palette index.
+    pub fn palette(&self) -> u16 {
+        self.palette
+    }
+
+    /// The state's paint, if one is set.
+    pub fn paint_state(&self) -> Option<&PaintState> {
+        self.paint.as_ref()
+    }
+
+    /// Groups open.
+    pub fn groups(&self) -> u8 {
+        self.groups
+    }
+
+    /// Clip paths live.
+    pub fn clip_paths(&self) -> u8 {
+        self.clip_paths
     }
 
     /// Live resource `id`.
@@ -2114,8 +3733,10 @@ impl<'t> Sequence<'t> {
     /// The caller's verdict on a path resource `admit` reported complete
     /// or referenced: `Some(header)` when its bytes are the ones its digest
     /// names and form a valid path (`path::Path::check`), `None` when they
-    /// do not or the reference could not be resolved. A path past the
-    /// consumer's `path_commands` or `path_edges` faults `ResourceLimit`.
+    /// do not or the reference could not be resolved (for a PATH_PACK of
+    /// format `PATH_PACK_PICTURE` or `PATH_PACK_GLYPHS`, when the bytes are
+    /// not such a pack with a `path` section). A path past the consumer's
+    /// `path_commands` or `path_edges` faults `ResourceLimit`.
     pub fn resolve_path(&mut self, id: u16, header: Option<path::Header>) -> Result<(), Fault> {
         let limits = self.limits;
         let result = match (self.resources.get_mut(id as usize), header) {
@@ -2141,9 +3762,13 @@ impl<'t> Sequence<'t> {
     /// The caller's verdict on a picture pack `admit` reported referenced:
     /// `Some(summary)` when bytes it holds hash to the reference's digest
     /// and `picture_pack::Pack::parse` passes them, `None` when not. A pack
-    /// with a path past the consumer's `path_commands` or `path_edges`
-    /// faults `ResourceLimit`; one whose flags need an operation the
-    /// consumer lacks (strokes without `stroke_path`, any other flag)
+    /// with a path past the consumer's `path_commands` or `path_edges`, or
+    /// deeper, with more live clips or with more stops of a gradient than
+    /// its `layer_depth`, `clip_paths` or `gradient_stops`, faults
+    /// `ResourceLimit`; one whose flags need an operation the consumer
+    /// lacks (strokes without `stroke_path`, gradients without the op of
+    /// each kind, groups without `layer`, clips without `clip_path`, dashes
+    /// without `dash`, palettes without `palette`, an unallocated flag)
     /// faults `NotAdmitted`. For a glyph pack of format GLYPH_PICTURE the
     /// summary is of its picture pack with `entries` its colour glyphs
     /// (`cglf`), and the caller has checked its scale against MATRIX_MAX.
@@ -2155,17 +3780,15 @@ impl<'t> Sequence<'t> {
         let limits = self.limits;
         let result = match (self.resources.get_mut(id as usize), summary) {
             (Some(r), Some(s)) if r.state == ResourceState::Unresolved && r.is_pictures() => {
-                let strokes = s.flags & picture_pack::FLAG_STROKES != 0;
-                if s.flags & !picture_pack::FLAG_STROKES != 0
-                    || strokes && limits.ops & OP_STROKE_PATH == 0
-                {
-                    Err(Fault::NotAdmitted)
-                } else if s.commands > limits.path_commands || s.edges > limits.path_edges {
-                    Err(Fault::ResourceLimit)
-                } else {
-                    r.state = ResourceState::Usable;
-                    r.glyphs = s.entries;
-                    Ok(())
+                match pack_admission(&limits, &s) {
+                    Ok(()) => {
+                        r.state = ResourceState::Usable;
+                        r.glyphs = s.entries;
+                        r.depth = s.depth;
+                        r.clips = s.clips;
+                        Ok(())
+                    }
+                    Err(f) => Err(f),
                 }
             }
             _ => Err(Fault::ResourceUnusable),
@@ -2178,18 +3801,30 @@ impl<'t> Sequence<'t> {
 
     /// The caller's answer to `Admitted::Picture`: the view box of the
     /// entry the PICTURE names, read from the pack (`None` when it could
-    /// not be). The transform it gives onto `dst` (`picture_transform`)
-    /// must be within `MATRIX_MAX`, and its translation plus the paint
-    /// state's within `PLACE_MAX`.
+    /// not be). The transform it gives onto `dst` (`picture_transform`),
+    /// composed onto the state's matrix, must be within `MATRIX_MAX` and
+    /// `PLACE_MAX`.
     pub fn place_picture(&mut self, dst: &Rect, view_box: Option<Rect>) -> Result<(), Fault> {
         let result = match view_box {
-            Some(vb) => picture_transform(&vb, dst).and_then(|t| self.placement(&t)),
+            Some(vb) => picture_transform(&vb, dst).and_then(|t| self.placement(&t).map(|_| ())),
             None => Err(Fault::ResourceUnusable),
         };
         if result.is_err() {
             self.at = Position::Closed;
         }
         result
+    }
+
+    /// The caller's answer to `Admitted::Dashed`: the dashes the record
+    /// cuts over the path's full flattening (the walk stops at
+    /// `path_edges` + 1, so a count past the limit needs no exact figure).
+    /// More than `path_edges` faults `DashLimit`.
+    pub fn dashed(&mut self, count: u32) -> Result<(), Fault> {
+        if count > self.limits.path_edges {
+            self.at = Position::Closed;
+            return Err(Fault::DashLimit);
+        }
+        Ok(())
     }
 
     /// Admit a record `parse` returned, with the bytes it occupied
@@ -2204,12 +3839,18 @@ impl<'t> Sequence<'t> {
 
     fn reset_state(&mut self) {
         self.depth = 0;
-        self.tx = 0;
-        self.ty = 0;
+        self.matrix = Transform::IDENTITY;
         self.rounded_clips = 0;
+        self.clip_paths = 0;
+        self.alpha = 255;
+        self.palette = 0;
+        self.paint = None;
+        self.groups = 0;
+        self.masks = 0;
+        self.mask_pending = false;
     }
 
-    fn op(&self, bit: u32) -> Result<(), Fault> {
+    fn op(&self, bit: u64) -> Result<(), Fault> {
         if self.limits.ops & bit == 0 {
             return Err(Fault::NotAdmitted);
         }
@@ -2239,12 +3880,45 @@ impl<'t> Sequence<'t> {
         Ok(())
     }
 
-    /// `rect`, translated, stays inside i32 at both corners.
+    /// Whether the state's matrix has a non-identity linear part.
+    fn under_matrix(&self) -> bool {
+        !self.matrix.is_translation()
+    }
+
+    /// `rect`, translated, stays inside i32 at both corners; under a
+    /// non-translation matrix its corners go through M as path points, so
+    /// they lie within `PATH_COORD_MAX`.
     fn placed(&self, r: &Rect) -> Result<(), Fault> {
-        let x = fx_sum(i64::from(r.x), i64::from(self.tx))?;
-        let y = fx_sum(i64::from(r.y), i64::from(self.ty))?;
+        if self.under_matrix() {
+            let x1 = i64::from(r.x) + i64::from(r.w);
+            let y1 = i64::from(r.y) + i64::from(r.h);
+            let within = |v: i64| v.unsigned_abs() <= PATH_COORD_MAX as u64;
+            if !within(i64::from(r.x)) || !within(i64::from(r.y)) || !within(x1) || !within(y1) {
+                return Err(Fault::FxOverflow);
+            }
+            return Ok(());
+        }
+        let x = fx_sum(i64::from(r.x), i64::from(self.matrix.tx))?;
+        let y = fx_sum(i64::from(r.y), i64::from(self.matrix.ty))?;
         fx_sum(i64::from(x), i64::from(r.w))?;
         fx_sum(i64::from(y), i64::from(r.h))?;
+        Ok(())
+    }
+
+    /// An operation that draws under a non-translation matrix needs
+    /// `transform`.
+    fn transformed(&self) -> Result<(), Fault> {
+        if self.under_matrix() {
+            self.op(OP_TRANSFORM)?;
+        }
+        Ok(())
+    }
+
+    /// An axis-aligned operation: a fault under a non-translation matrix.
+    fn axis_aligned(&self) -> Result<(), Fault> {
+        if self.under_matrix() {
+            return Err(Fault::UnderTransform);
+        }
         Ok(())
     }
 
@@ -2256,33 +3930,66 @@ impl<'t> Sequence<'t> {
         Ok(())
     }
 
-    /// The current colour, when `current` asks for it, is admitted.
-    fn paint(&self, current: bool) -> Result<(), Fault> {
+    /// The colour a record paints with is admitted: the current colour
+    /// under `current`; under `paint`, a paint in the state whose chain
+    /// `M · record · P` composes within the bounds.
+    fn source(&self, current: bool, paint: bool, record: &Transform) -> Result<(), Fault> {
         if current {
             self.op(OP_CURRENT_COLOR)?;
         }
-        Ok(())
-    }
-
-    /// A transform's `(tx, ty)` plus the translation stays inside
-    /// `PLACE_MAX`.
-    fn placement(&self, t: &Transform) -> Result<(), Fault> {
-        let within = |v: i64| v.unsigned_abs() <= PLACE_MAX as u64;
-        if !within(i64::from(t.tx) + i64::from(self.tx))
-            || !within(i64::from(t.ty) + i64::from(self.ty))
-        {
-            return Err(Fault::FxOverflow);
+        if paint {
+            let Some(p) = self.paint else {
+                return Err(Fault::NoPaint);
+            };
+            let chain = compose(&self.matrix, record)?;
+            self.placement(&compose(&chain, &p.transform)?)?;
         }
         Ok(())
     }
 
-    /// A path placed at `(tx, ty)` plus the translation stays inside
-    /// `PLACE_MAX`, and names a usable path.
+    /// `t` composed onto the state's matrix, its translation within
+    /// `PLACE_MAX`: the effective transform of a record.
+    fn placement(&self, t: &Transform) -> Result<Transform, Fault> {
+        let m = compose(&self.matrix, t)?;
+        let within = |v: i32| v.unsigned_abs() <= PLACE_MAX as u32;
+        if !within(m.tx) || !within(m.ty) {
+            return Err(Fault::FxOverflow);
+        }
+        Ok(m)
+    }
+
+    /// A path placed by `t` composed onto the state's matrix, within
+    /// `PLACE_MAX`, naming a usable path.
     fn path(&mut self, path: u16, t: &Transform) -> Result<(), Fault> {
         self.placement(t)?;
         let r = self.named(path)?;
         if r.kind != RES_PATH && r.kind != RES_PATH_PACK {
             return Err(Fault::ResourceUnusable);
+        }
+        Ok(())
+    }
+
+    /// One more clip path: a slot within `clip_paths`.
+    fn clip_path_slot(&mut self) -> Result<(), Fault> {
+        if self.clip_paths >= self.limits.clip_paths {
+            return Err(Fault::ClipPathOverflow);
+        }
+        self.clip_paths += 1;
+        Ok(())
+    }
+
+    /// A drawn pack's live state meets the facts: its groups inside the
+    /// open ones within `layer_depth`, its clips (and `extra`, the `dst`
+    /// clip of a PICTURE under a matrix) beside the live clip paths within
+    /// `clip_paths`.
+    fn pack_fits(&self, r: &Resource, extra: u8) -> Result<(), Fault> {
+        if u32::from(self.groups) + u32::from(r.depth) > u32::from(self.limits.layer_depth) {
+            return Err(Fault::LayerDepth);
+        }
+        if u32::from(self.clip_paths) + u32::from(r.clips) + u32::from(extra)
+            > u32::from(self.limits.clip_paths)
+        {
+            return Err(Fault::ClipPathOverflow);
         }
         Ok(())
     }
@@ -2307,6 +4014,36 @@ impl<'t> Sequence<'t> {
             Some(r) if r.state == ResourceState::Free => Ok(r),
             _ => Err(Fault::ResourceLimit),
         }
+    }
+
+    /// Push the whole state as `level`.
+    fn push(&mut self, level: Level) -> Result<(), Fault> {
+        if self.depth >= usize::from(self.stream.max_depth) {
+            return Err(Fault::StackOverflow);
+        }
+        self.stack[self.depth] = Saved {
+            matrix: self.matrix,
+            rounded_clips: self.rounded_clips,
+            clip_paths: self.clip_paths,
+            alpha: self.alpha,
+            palette: self.palette,
+            paint: self.paint,
+            level,
+        };
+        self.depth += 1;
+        Ok(())
+    }
+
+    /// Pop the whole state.
+    fn pop(&mut self) {
+        self.depth -= 1;
+        let s = self.stack[self.depth];
+        self.matrix = s.matrix;
+        self.rounded_clips = s.rounded_clips;
+        self.clip_paths = s.clip_paths;
+        self.alpha = s.alpha;
+        self.palette = s.palette;
+        self.paint = s.paint;
     }
 
     fn check(&mut self, record: &Record<'_>, consumed: usize) -> Result<Admitted, Fault> {
@@ -2334,6 +4071,19 @@ impl<'t> Sequence<'t> {
         }
         if self.at == Position::Closed {
             return Err(Fault::OutOfPosition);
+        }
+        // A mask group's LAYER_END is followed by the LAYER_BEGIN of the
+        // group it masks, and by nothing else.
+        if self.mask_pending
+            && !matches!(
+                record,
+                Record::LayerBegin {
+                    kind: LAYER_GROUP,
+                    ..
+                }
+            )
+        {
+            return Err(Fault::MaskUnused);
         }
         match record {
             Record::Stream(_) => {}
@@ -2461,6 +4211,9 @@ impl<'t> Sequence<'t> {
                 if self.stream.band_rows == 0 || !self.in_frame() {
                     return Err(Fault::OutOfPosition);
                 }
+                if self.groups > 0 {
+                    return Err(Fault::LayerOpen);
+                }
                 let end = u32::from(*y) + u32::from(*rows);
                 if *rows == 0
                     || *rows > self.stream.band_rows
@@ -2477,6 +4230,9 @@ impl<'t> Sequence<'t> {
             Record::Commit { revision } => {
                 if !self.in_frame() {
                     return Err(Fault::OutOfPosition);
+                }
+                if self.groups > 0 {
+                    return Err(Fault::LayerOpen);
                 }
                 if *revision != self.frame_revision {
                     return Err(Fault::Revision);
@@ -2497,35 +4253,31 @@ impl<'t> Sequence<'t> {
             }
             Record::Save => {
                 self.drawing(consumed)?;
-                if self.depth >= usize::from(self.stream.max_depth) {
-                    return Err(Fault::StackOverflow);
-                }
-                self.stack[self.depth] = Saved {
-                    tx: self.tx,
-                    ty: self.ty,
-                    rounded_clips: self.rounded_clips,
-                };
-                self.depth += 1;
+                self.push(Level::Save)?;
             }
             Record::Restore => {
                 self.drawing(consumed)?;
                 if self.depth == 0 {
                     return Err(Fault::StackUnderflow);
                 }
-                self.depth -= 1;
-                let s = self.stack[self.depth];
-                self.tx = s.tx;
-                self.ty = s.ty;
-                self.rounded_clips = s.rounded_clips;
+                if self.stack[self.depth - 1].level != Level::Save {
+                    return Err(Fault::LayerUnbalanced);
+                }
+                self.pop();
             }
             Record::ClipRect(rect) => {
                 self.drawing(consumed)?;
                 self.op(OP_CLIP_RECT)?;
                 self.placed(rect)?;
+                if self.under_matrix() {
+                    self.op(OP_CLIP_PATH)?;
+                    self.clip_path_slot()?;
+                }
             }
             Record::ClipRRect { rect, .. } => {
                 self.drawing(consumed)?;
                 self.op(OP_CLIP_RRECT)?;
+                self.axis_aligned()?;
                 self.placed(rect)?;
                 if self.rounded_clips >= self.stream.max_depth {
                     return Err(Fault::ClipOverflow);
@@ -2535,36 +4287,144 @@ impl<'t> Sequence<'t> {
             Record::Translate { dx, dy } => {
                 self.drawing(consumed)?;
                 self.op(OP_TRANSLATE)?;
-                let tx = fx_sum(i64::from(self.tx), i64::from(*dx))?;
-                let ty = fx_sum(i64::from(self.ty), i64::from(*dy))?;
-                self.tx = tx;
-                self.ty = ty;
+                self.matrix = compose(&self.matrix, &Transform::at(*dx, *dy))?;
             }
             Record::CurrentColor(_) => {
                 self.drawing(consumed)?;
                 self.op(OP_CURRENT_COLOR)?;
             }
-            Record::FillRect { rect, current, .. } => {
+            Record::Transform(t) => {
+                self.drawing(consumed)?;
+                self.op(OP_TRANSFORM)?;
+                self.matrix = compose(&self.matrix, t)?;
+            }
+            Record::Alpha(alpha) => {
+                self.drawing(consumed)?;
+                self.op(OP_ALPHA)?;
+                self.alpha = *alpha;
+            }
+            Record::Palette(index) => {
+                self.drawing(consumed)?;
+                self.op(OP_PALETTE)?;
+                self.palette = *index;
+            }
+            Record::Paint(paint) => {
+                self.drawing(consumed)?;
+                let kind = paint.kind();
+                self.op(paint_op(kind).ok_or(Fault::BadValue)?)?;
+                let stops = paint.count();
+                if stops > usize::from(self.limits.gradient_stops) {
+                    return Err(Fault::BadStops);
+                }
+                if let Geometry::Pattern { res, tile, .. } = paint.geometry {
+                    let r = self.named(res)?;
+                    if r.kind != RES_PIXMAP {
+                        return Err(Fault::ResourceUnusable);
+                    }
+                    if u32::from(tile.x) + u32::from(tile.w) > u32::from(r.width)
+                        || u32::from(tile.y) + u32::from(tile.h) > u32::from(r.height)
+                    {
+                        return Err(Fault::PixmapSource);
+                    }
+                }
+                self.paint = Some(PaintState {
+                    kind,
+                    stops: stops as u8,
+                    transform: paint.transform,
+                });
+            }
+            Record::ClipPath {
+                path, transform, ..
+            } => {
+                self.drawing(consumed)?;
+                self.op(OP_CLIP_PATH)?;
+                self.path(*path, transform)?;
+                self.clip_path_slot()?;
+            }
+            Record::LayerBegin { bounds, kind, .. } => {
+                self.drawing(consumed)?;
+                let level = if *kind == LAYER_GROUP {
+                    self.op(OP_LAYER)?;
+                    Level::Group {
+                        masked: self.mask_pending,
+                    }
+                } else {
+                    self.op(OP_MASK)?;
+                    Level::Mask
+                };
+                self.placed(bounds)?;
+                if self.groups >= self.limits.layer_depth {
+                    return Err(Fault::LayerDepth);
+                }
+                if level == Level::Mask && self.masks >= self.limits.mask_depth {
+                    return Err(Fault::MaskDepth);
+                }
+                self.push(level)?;
+                if level == Level::Mask {
+                    self.masks += 1;
+                }
+                self.mask_pending = false;
+                self.groups += 1;
+                self.alpha = 255;
+            }
+            Record::LayerEnd => {
+                self.drawing(consumed)?;
+                self.op(OP_LAYER)?;
+                if self.depth == 0 {
+                    return Err(Fault::LayerUnbalanced);
+                }
+                match self.stack[self.depth - 1].level {
+                    Level::Save => return Err(Fault::LayerUnbalanced),
+                    Level::Group { masked } => {
+                        if masked {
+                            self.masks -= 1;
+                        }
+                    }
+                    Level::Mask => self.mask_pending = true,
+                }
+                self.pop();
+                self.groups -= 1;
+            }
+            Record::FillRect {
+                rect,
+                current,
+                paint,
+                ..
+            } => {
                 self.drawing(consumed)?;
                 self.op(OP_FILL_RECT)?;
-                self.paint(*current)?;
+                self.transformed()?;
+                self.source(*current, *paint, &Transform::IDENTITY)?;
                 self.placed(rect)?;
             }
-            Record::FillRRect { rect, current, .. } => {
+            Record::FillRRect {
+                rect,
+                current,
+                paint,
+                ..
+            } => {
                 self.drawing(consumed)?;
                 self.op(OP_FILL_RRECT)?;
-                self.paint(*current)?;
+                self.axis_aligned()?;
+                self.source(*current, *paint, &Transform::IDENTITY)?;
                 self.placed(rect)?;
             }
-            Record::Border { rect, current, .. } => {
+            Record::Border {
+                rect,
+                current,
+                paint,
+                ..
+            } => {
                 self.drawing(consumed)?;
                 self.op(OP_BORDER)?;
-                self.paint(*current)?;
+                self.axis_aligned()?;
+                self.source(*current, *paint, &Transform::IDENTITY)?;
                 self.placed(rect)?;
             }
             Record::Pixmap { id, src, dst, .. } => {
                 self.drawing(consumed)?;
                 self.op(OP_PIXMAP)?;
+                self.transformed()?;
                 self.placed(dst)?;
                 let r = self.named(*id)?;
                 if r.kind != RES_PIXMAP {
@@ -2579,15 +4439,21 @@ impl<'t> Sequence<'t> {
             Record::Glyphs(g) => {
                 self.drawing(consumed)?;
                 self.op(OP_GLYPHS)?;
-                self.paint(g.current)?;
+                self.source(g.current, g.paint, &Transform::IDENTITY)?;
                 let r = self.named(g.res)?;
                 if r.kind != RES_GLYPH_STRIKE && r.kind != RES_GLYPH_PACK {
                     return Err(Fault::ResourceUnusable);
                 }
                 let pictures = r.is_pictures();
+                if pictures {
+                    self.pack_fits(&r, 0)?;
+                } else {
+                    self.axis_aligned()?;
+                }
                 let within = |v: i64| v.unsigned_abs() <= PLACE_MAX as u64;
-                let mut x = i64::from(fx_sum(i64::from(g.x), i64::from(self.tx))?);
-                let y = i64::from(fx_sum(i64::from(g.y), i64::from(self.ty))?);
+                let (tx, ty) = self.translation();
+                let mut x = i64::from(fx_sum(i64::from(g.x), i64::from(tx))?);
+                let y = i64::from(fx_sum(i64::from(g.y), i64::from(ty))?);
                 for (glyph, dx, dy) in g.iter() {
                     if u32::from(glyph) >= r.glyphs {
                         return Err(Fault::GlyphIndex);
@@ -2602,6 +4468,7 @@ impl<'t> Sequence<'t> {
             Record::Surface { input, dst, .. } => {
                 self.drawing(consumed)?;
                 self.op(OP_SURFACE)?;
+                self.transformed()?;
                 self.placed(dst)?;
                 if *input >= self.limits.surfaces {
                     return Err(Fault::SurfaceInput);
@@ -2610,24 +4477,34 @@ impl<'t> Sequence<'t> {
             Record::FillPath {
                 path,
                 current,
+                paint,
                 transform,
                 ..
             } => {
                 self.drawing(consumed)?;
                 self.op(OP_FILL_PATH)?;
-                self.paint(*current)?;
+                self.source(*current, *paint, transform)?;
                 self.path(*path, transform)?;
             }
             Record::StrokePath {
                 path,
                 current,
+                paint,
                 transform,
                 ..
             } => {
                 self.drawing(consumed)?;
                 self.op(OP_STROKE_PATH)?;
-                self.paint(*current)?;
+                self.source(*current, *paint, transform)?;
                 self.path(*path, transform)?;
+            }
+            Record::StrokePathDashed(d) => {
+                self.drawing(consumed)?;
+                self.op(OP_DASH)?;
+                self.op(OP_STROKE_PATH)?;
+                self.source(d.current, d.paint, &d.transform)?;
+                self.path(d.path, &d.transform)?;
+                return Ok(Admitted::Dashed { id: d.path });
             }
             Record::Picture {
                 res,
@@ -2638,7 +4515,7 @@ impl<'t> Sequence<'t> {
             } => {
                 self.drawing(consumed)?;
                 self.op(OP_PICTURE)?;
-                self.paint(*current)?;
+                self.source(*current, false, &Transform::IDENTITY)?;
                 self.placed(dst)?;
                 let r = self.named(*res)?;
                 if r.kind != RES_PICTURE_PACK {
@@ -2647,14 +4524,75 @@ impl<'t> Sequence<'t> {
                 if *entry >= r.glyphs {
                     return Err(Fault::PictureEntry);
                 }
+                let dst_clip = if self.under_matrix() {
+                    self.op(OP_CLIP_PATH)?;
+                    1
+                } else {
+                    0
+                };
+                self.pack_fits(&r, dst_clip)?;
                 return Ok(Admitted::Picture {
                     id: *res,
                     entry: *entry,
                 });
             }
+            Record::ShadowRRect { rect, .. } => {
+                self.drawing(consumed)?;
+                self.op(OP_SHADOW)?;
+                self.axis_aligned()?;
+                self.placed(rect)?;
+            }
         }
         Ok(Admitted::Record)
     }
+}
+
+/// Whether a consumer with `limits` draws a picture pack of `summary`:
+/// each flag's op (`NotAdmitted`) and each count's fact
+/// (`ResourceLimit`). What `Sequence::resolve_picture` judges, for a
+/// caller that wants the verdict before it references the pack.
+pub fn pack_admission(limits: &Limits, s: &picture_pack::Summary) -> Result<(), Fault> {
+    use picture_pack::{
+        FLAG_CLIPS, FLAG_DASHES, FLAG_GRADIENTS, FLAG_GROUPS, FLAG_PALETTES, FLAG_STROKES,
+        FLAG_SWEEPS,
+    };
+    const KNOWN: u8 = FLAG_STROKES
+        | FLAG_GRADIENTS
+        | FLAG_SWEEPS
+        | FLAG_GROUPS
+        | FLAG_CLIPS
+        | FLAG_DASHES
+        | FLAG_PALETTES;
+    let needs = |flag: u8, ops: u64| s.flags & flag != 0 && limits.ops & ops != ops;
+    if s.flags & !KNOWN != 0
+        || needs(FLAG_STROKES, OP_STROKE_PATH)
+        || (s.flags & FLAG_GRADIENTS != 0
+            && limits.ops & (OP_GRADIENT_LINEAR | OP_GRADIENT_RADIAL) == 0)
+        || needs(FLAG_SWEEPS, OP_GRADIENT_SWEEP)
+        || needs(FLAG_GROUPS, OP_LAYER)
+        || needs(FLAG_CLIPS, OP_CLIP_PATH)
+        || needs(FLAG_DASHES, OP_DASH | OP_STROKE_PATH)
+        || needs(FLAG_PALETTES, OP_PALETTE)
+    {
+        return Err(Fault::NotAdmitted);
+    }
+    for kind in [PAINT_LINEAR, PAINT_RADIAL, PAINT_SWEEP] {
+        if s.gradients & (1 << kind) != 0 {
+            let op = paint_op(kind).unwrap_or(0);
+            if limits.ops & op != op {
+                return Err(Fault::NotAdmitted);
+            }
+        }
+    }
+    if s.commands > limits.path_commands
+        || s.edges > limits.path_edges
+        || s.depth > limits.layer_depth
+        || s.clips > limits.clip_paths
+        || s.stops > limits.gradient_stops
+    {
+        return Err(Fault::ResourceLimit);
+    }
+    Ok(())
 }
 
 /// A path resource's data (`RES_PATH`, format `PATH_FX`) and a path pack
@@ -3211,4 +5149,46 @@ const _: () = assert!(off::PICTURE_DST + 16 == off::PICTURE_COLOUR);
 const _: () = assert!(off::PICTURE_COLOUR + 4 == PICTURE_LEN);
 const _: () = assert!(path::OFF_Y1 + 4 == path::OFF_COMMANDS);
 const _: () = assert!(path::OFF_EDGES + 4 == path::HEADER);
-const _: () = assert!((OP_COUNT as u32) <= u32::BITS);
+const _: () = assert!((OP_COUNT as u32) <= u64::BITS);
+const _: () = assert!(off::ALPHA_VALUE + 1 == off::ALPHA_RESERVED);
+const _: () = assert!(off::ALPHA_RESERVED + 3 == ALPHA_LEN);
+const _: () = assert!(off::PAINT_KIND + 1 == off::PAINT_EXTEND);
+const _: () = assert!(off::PAINT_EXTEND + 1 == off::PAINT_FLAGS);
+const _: () = assert!(off::PAINT_FLAGS + 1 == off::PAINT_STOPS);
+const _: () = assert!(off::PAINT_STOPS + 1 == off::PAINT_TRANSFORM);
+const _: () = assert!(off::PAINT_TRANSFORM + TRANSFORM_LEN == off::PAINT_GEOMETRY);
+const _: () = assert!(off::PAINT_GEOMETRY + PAINT_GEOMETRY == off::PAINT_STOP_ENTRIES);
+const _: () = assert!(off::PAINT_STOP_ENTRIES == PAINT_FIXED);
+const _: () = assert!(off::STOP_OFFSET + 4 == off::STOP_KIND);
+const _: () = assert!(off::STOP_KIND + 1 == off::STOP_RESERVED);
+const _: () = assert!(off::STOP_RESERVED + 1 == off::STOP_INDEX);
+const _: () = assert!(off::STOP_INDEX + 2 == off::STOP_COLOUR);
+const _: () = assert!(off::STOP_COLOUR + 4 == PAINT_STOP);
+const _: () = assert!(off::PATTERN_RES + 2 == off::PATTERN_FILTER);
+const _: () = assert!(off::PATTERN_FILTER + 1 == off::PATTERN_RESERVED);
+const _: () = assert!(off::PATTERN_RESERVED + 1 == off::PATTERN_TILE);
+const _: () = assert!(off::PATTERN_TILE + 8 <= PAINT_GEOMETRY);
+const _: () = assert!(off::PALETTE_INDEX + 2 == off::PALETTE_RESERVED);
+const _: () = assert!(off::PALETTE_RESERVED + 2 == PALETTE_LEN);
+const _: () = assert!(off::CLIP_PATH_ID + 2 == off::CLIP_PATH_RULE);
+const _: () = assert!(off::CLIP_PATH_RULE + 1 == off::CLIP_PATH_RESERVED);
+const _: () = assert!(off::CLIP_PATH_RESERVED + 1 == off::CLIP_PATH_TRANSFORM);
+const _: () = assert!(off::CLIP_PATH_TRANSFORM + TRANSFORM_LEN == CLIP_PATH_LEN);
+const _: () = assert!(off::LAYER_BOUNDS + 16 == off::LAYER_ALPHA);
+const _: () = assert!(off::LAYER_ALPHA + 1 == off::LAYER_BLEND);
+const _: () = assert!(off::LAYER_BLEND + 1 == off::LAYER_KIND);
+const _: () = assert!(off::LAYER_KIND + 1 == off::LAYER_RESERVED);
+const _: () = assert!(off::LAYER_RESERVED + 1 == LAYER_BEGIN_LEN);
+const _: () = assert!(off::RADII + 32 == off::SHADOW_SIGMA);
+const _: () = assert!(off::SHADOW_SIGMA + 4 == off::SHADOW_SPREAD);
+const _: () = assert!(off::SHADOW_SPREAD + 4 == off::SHADOW_COLOUR);
+const _: () = assert!(off::SHADOW_COLOUR + 4 == off::SHADOW_INSET);
+const _: () = assert!(off::SHADOW_INSET + 1 == off::SHADOW_RESERVED);
+const _: () = assert!(off::SHADOW_RESERVED + 3 == SHADOW_RRECT_LEN);
+const _: () = assert!(STROKE_PATH_LEN == off::DASH_OFFSET);
+const _: () = assert!(off::DASH_OFFSET + 4 == off::DASH_COUNT);
+const _: () = assert!(off::DASH_COUNT + 2 == off::DASH_RESERVED);
+const _: () = assert!(off::DASH_RESERVED + 2 == off::DASH_LENGTHS);
+const _: () = assert!(off::DASH_LENGTHS == STROKE_PATH_DASHED_FIXED);
+const _: () = assert!(STROKE_PATH_DASHED_FIXED + DASH_MAX * DASH_LENGTH <= u16::MAX as usize);
+const _: () = assert!(PAINT_FIXED + (u8::MAX as usize) * PAINT_STOP <= u16::MAX as usize);

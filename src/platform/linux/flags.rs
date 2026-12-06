@@ -56,7 +56,9 @@ pub struct RuntimeFlags {
     pub tree_root: Option<PathBuf>,
     /// `--volume-tool-dir`: where the volume provider runs its device
     /// tools from (`nbd-client`, `blockdev`, `blkid`, `mkfs`, `fsck`); a
-    /// directory only the host's root may change. Read by the spawner.
+    /// directory only this user namespace's root may change (in a user
+    /// namespace, the rig's own, since the host's `/usr/sbin` is owned by
+    /// an unmapped user there). Read by the spawner.
     pub volume_tool_dir: Option<PathBuf>,
     /// `--cgroup-root`: the control group whose `workloads` subtree the
     /// spawner hands the workload provider (its own leaf and its

@@ -69,18 +69,25 @@ clean:
 # where a conditional is allowed to live.
 
 # What lives on PATH is the resolving LAUNCHER: every invocation
-# resolves the CLI's `:latest` store artifact and execs its blob, so an installed copy can
-# never lag a publish. The only failure mode left is the launcher being
-# absent entirely — `make install` is the fix. CLI changes go live via
-# `fluxor publish --only runtime` (or `fluxor workspace publish`), not
-# reinstall.
+# resolves the CLI's `:latest` store artifact and execs its blob, so an
+# installed copy can never lag a publish. Inside a fluxor checkout it
+# builds the checkout's own CLI instead and execs that (`FLUXOR_TREE_CLI=0`
+# keeps the store's), so the lifecycle targets above always run the CLI of
+# the tree they build — after an ABI-surface change too, when the store's
+# CLI belongs to the previous epoch. The only failure mode left is the
+# launcher being absent entirely: `make install` is the fix.
 #
-# Bootstrap ONLY — first build on an empty-store machine:
-# build the tools CLI, the linux runtime, the wasm kernel and the
-# launcher; publish the CLI, fluxor-linux, the host providers and fluxor.wasm into the local OCI store with the freshly built
-# tools binary (publish auto-includes the CLI for fluxor); install the
-# resolving launcher as ~/.cargo/bin/fluxor. After this, every publish
-# supersedes the CLI in place — there is nothing to reinstall.
+# The sequence: `make install` once; then `make` (builds everything a
+# publish ships — the ABI-surface pin, the cargo tree, the modules, the CLI,
+# the host runtimes and providers, the wasm kernel and every board kernel),
+# `make ci`, `make publish`. A publish refuses a runtime `make` did not
+# build from the tree as it stands.
+#
+# Bootstrap: build the tools CLI and the launcher, run that CLI's
+# lifecycle build and its full publish (CLI, runtimes, modules and board
+# kernels move to the tree's epoch together), and install the resolving
+# launcher as ~/.cargo/bin/fluxor. After this, every publish supersedes the
+# CLI in place — there is nothing to reinstall.
 # The launcher builds as `fluxor-launcher` and is copied onto PATH as
 # `fluxor`, so it shares the workspace target dir with the CLI without
 # either uplifting over the other.
@@ -90,11 +97,9 @@ clean:
 # always installs them). They point at the build outputs, so a later
 # rebuild is picked up with no re-install.
 install:
-	cargo build --release -p fluxor-tools -p fluxor-launcher -p fluxor-rig-observers --target $(HOST_TRIPLE)
-	cargo build --release --bin fluxor-linux --no-default-features --features host-linux --target $(HOST_TRIPLE)
-	cargo build --release --bins -p fluxor-provider-eth -p fluxor-provider-evdev -p fluxor-provider-gpu -p fluxor-provider-hsm -p fluxor-provider-net -p fluxor-provider-playback -p fluxor-provider-terminal -p fluxor-provider-volume -p fluxor-provider-window -p fluxor-provider-workload --target $(HOST_TRIPLE)
-	tools/firmware.sh wasm
-	$(HOST_DIR)/fluxor publish --only runtime
+	cargo build --release -p fluxor-tools -p fluxor-launcher --target $(HOST_TRIPLE)
+	$(HOST_DIR)/fluxor build
+	$(HOST_DIR)/fluxor publish
 	install -D -m755 $(LAUNCHER) $(BINDIR)/fluxor
 	@mkdir -p $(RIG_BACKEND_DIR)
 	ln -snf $(CURDIR)/$(HOST_DIR)/telemetry-monitor_udp $(RIG_BACKEND_DIR)/telemetry-monitor_udp

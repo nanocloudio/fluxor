@@ -5,7 +5,8 @@ Never installed. Tails binding `feed`, emitting `{"kind":"boot"}` for a
 line `B:` and a bytes event for a line `T:<text>`, so a test drives the
 console from the other backends: the deploy double writes the previous
 image's output at stage, the power double writes a boot and the new
-image's output at cycle. Binding `boot_on_open` emits a boot event
+image's output at cycle. After each pass it writes how far it has emitted
+to `<feed>.read`. Binding `boot_on_open` emits a boot event
 on attach, before `ready` — what a backend must never do for a device that
 was already running, and what the orchestrator must ignore.
 """
@@ -54,6 +55,10 @@ def main():
                         emit({"kind": "boot"})
                     elif line.startswith("T:"):
                         emit({"kind": "bytes", "data": base64.b64encode(line[2:].encode()).decode()})
+            # Say how far the feed has been emitted, so the power double can
+            # let the previous image's output drain before it resets.
+            with open(feed + ".read", "w") as f:
+                f.write(str(pos))
         time.sleep(0.03)
     return 0
 

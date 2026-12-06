@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 
 // Fault type codes: the ABI's, which the kernel's step guard uses.
 use fluxor_abi::contracts::workload::owners::{
-    FAULT_DRAIN_TIMEOUT, FAULT_MPU, FAULT_NONE, FAULT_STEP_ERROR, FAULT_TIMEOUT,
+    FAULT_DRAIN_TIMEOUT, FAULT_MPU, FAULT_NONE, FAULT_PANIC, FAULT_STEP_ERROR, FAULT_TIMEOUT,
 };
 
 fn fault_kind_str(k: u8) -> &'static str {
@@ -26,6 +26,7 @@ fn fault_kind_str(k: u8) -> &'static str {
         FAULT_TIMEOUT => "timeout",
         FAULT_STEP_ERROR => "step_err",
         FAULT_MPU => "mpu",
+        FAULT_PANIC => "panic",
         FAULT_DRAIN_TIMEOUT => "drain",
         _ => "?",
     }

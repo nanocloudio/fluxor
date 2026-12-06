@@ -92,8 +92,8 @@ are read from `target/wasm32-unknown-unknown/release/` in the scenario's
 project, beside the kernel the bundle is made from. They are runtimes of
 the wasm triple, published with `fluxor.wasm` at its epoch together with
 `endpoint_runtime.js` and `browser_surface.css`: `fluxor sync` installs
-the pinned copies there, and `make firmware TARGET=wasm` builds them there
-in Fluxor. A page outside a scenario loads them from the same path.
+the pinned copies there, and in Fluxor `make` builds them there with the
+rest (`make firmware TARGET=wasm` builds the wasm kernel alone). A page outside a scenario loads them from the same path.
 
 A manifest key is `<path>/<relpath>` without a leading `/`: the file's URL
 relative to the page, so the kernel fetching a key, and the shell's

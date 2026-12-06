@@ -13,22 +13,48 @@ capabilities = ["video.draw", "video.raster"]
 # So every frame's damage must be the whole surface, and the consumer of
 # `pixels` holds the picture.
 #
-# `surface0` and `surface1` are raster inputs a SURFACE record places: each is
-# held whole at its own resolution, double-buffered. When one commits a
-# frame, the box around the retained frame's SURFACE records that name it is
-# drawn again and sent. A new STREAM drops the retained frame, and the
-# surface shown so far is sent black until the stream's first COMMIT.
+# `surface0` to `surface14` are raster inputs a SURFACE record places, RGB565
+# or RGBA8: each is held whole at its own resolution, double-buffered. The
+# graph states how many it uses (`surfaces`, the fact of the same name on
+# `draw`) and the largest surface each holds (`surface_bytes` for the first
+# two, `surface<N>_bytes` for the rest); an instance refuses to construct
+# with an input below `surfaces` given no bytes, or one at or above it wired.
+# When an input commits a frame, the box around the retained frame's SURFACE
+# records that name it is drawn again and sent. A new STREAM drops the
+# retained frame, and the surface shown so far is sent black until the
+# stream's first COMMIT.
 #
 # A faulted stream is logged with the fault and the byte offset, the frame
 # in progress is discarded, and records are skipped to the next STREAM.
 #
+# Two builds. The default draws every operation: TRANSFORM, ALPHA, PAINT
+# (linear, radial and sweep gradients and patterns, up to 32 stops),
+# PALETTE, dashed strokes and shadows straight into the band, and groups
+# (LAYER_BEGIN/LAYER_END), masks and clip paths through buffers of the
+# band: `layer_depth` group buffers (four bytes a pixel), `mask_depth`
+# mask buffers and `clip_paths` clip-path masks (a byte a pixel each),
+# each level 7,680 pixels — the band of the default `band_bytes` (23,040 /
+# 3, sixteen rows of 480). An instance with any of them non-zero and a
+# larger band is refused, naming the buffer. `panel` draws every operation
+# that needs no buffer (up to 16 stops) and has none of those three
+# params; a producer that may send LAYER_BEGIN, a mask or CLIP_PATH is
+# refused by its facts. In both the PAINT slots and the SAVE stack are
+# the instance state's (one slot of `gradient_stops` stops a SAVE level).
+#
+# `dither = 1` ordered-dithers RGB565 output at the conversion (4 × 4
+# Bayer); the pixels drawn, and RGBA8 output, are unchanged.
+#
 # A RES_REF record names a glyph pack, a strike, a path, a path pack or a
-# picture pack the instance holds in place: an asset the graph gives one of
-# the `pack` params (`pack0: ${asset:<name>}`), which the build makes a
-# program of the instance. The module reads it where the node image keeps
-# it and copies nothing; it hashes each one once after it starts, a slice a
-# step, and takes no stream until that is done. A `pack` param on a target
-# that does not keep the asset readable in place is refused at construction.
+# picture pack the instance holds: an asset the graph gives one of the
+# `pack` params (`pack0: ${asset:<name>}`). Where the node image keeps the
+# asset readable in place (a program of the instance on rp2, bcm and uefi)
+# the module reads it there and copies nothing. Elsewhere it reads the
+# asset once over its first steps — a program with no address through
+# `PROGRAM_READ`, a path or `asset://<name>` through `fs` — into
+# `pack_bytes` of its heap, which the graph sizes to hold every such pack
+# together, and holds it there; a pack that cannot be read, or does not
+# fit, faults the instance. Every held pack is hashed once after it is
+# held, a slice a step, and no stream is taken until that is done.
 #
 # ─── Parameters (TLV) ──────────────────────────────────────────────────
 # | Tag | Name           | Type | Default | Description |
@@ -40,9 +66,18 @@ capabilities = ["video.draw", "video.raster"]
 # | 5   | frame_bytes    | u32  | 8192    | The largest frame retained, FRAME through COMMIT. Two are held. |
 # | 6   | resource_bytes | u32  | 16384   | Bytes of defined resources live at once. |
 # | 7   | record_bytes   | u32  | 2048    | The largest record read: a producer keeps each RES_DATA and GLYPHS record within it. |
-# | 8   | surface_bytes  | u32  | 0       | The largest surface each raster input holds, in its own format; 0 for a graph with no surfaces. |
+# | 8   | surface_bytes  | u32  | 0       | The largest surface `surface0` and `surface1` each hold, in its own format. |
 # | 9-12 | pack0 … pack3 | str  | unset   | An asset RES_REF records may name: a `GPK1` glyph pack, one strike, a path, a path pack or a `PPK1` picture pack. |
 # | 13  | path_bytes     | u32  | 7680    | Cells paths are drawn through, four bytes a pixel: at least one row of the widest stream. A path is drawn as many rows at a time as fit at the columns it reaches. |
+# | 14  | surfaces       | u8   | 0       | Raster inputs in use, `surface0` to `surface<surfaces-1>`, at most 15: the `surfaces` fact. |
+# | 15  | max_resources  | u16  | 16      | Resource ids a stream may define, each a table entry in the heap: the `max_resources` fact. |
+# | 16  | pack_bytes     | u32  | 0       | Heap for the packs read from programs with no address and from files, together. |
+# | 17-20 | pack4 … pack7 | str | unset   | As `pack0` to `pack3`. |
+# | 21-33 | surface2_bytes … surface14_bytes | u32 | 0 | The largest surface `surface2` to `surface14` each hold. |
+# | 34  | layer_depth    | u8   | 4       | Default build: groups open at once, at most 8 (the `layer_depth` fact); a group buffer of the band each. |
+# | 35  | mask_depth     | u8   | 2       | Default build: masks live at once, at most `layer_depth` (the `mask_depth` fact); a mask buffer of the band each. |
+# | 36  | clip_paths     | u8   | 8       | Default build: clip paths live at once (the `clip_paths` fact); a clip-path mask of the band each. |
+# | 37  | dither         | u8   | 0       | 1: RGB565 output is ordered-dithered. |
 
 [[params]]
 name = "pack0"
@@ -60,6 +95,58 @@ asset = true
 name = "pack3"
 asset = true
 
+[[params]]
+name = "pack4"
+asset = true
+
+[[params]]
+name = "pack5"
+asset = true
+
+[[params]]
+name = "pack6"
+asset = true
+
+[[params]]
+name = "pack7"
+asset = true
+
+# Packs read from files (a path on a process host, `asset://<name>` on
+# wasm): the target's own `fs`. A graph whose packs are programs, or that
+# names none, never calls it.
+[[resources]]
+requires_contract = "fs"
+access = "read"
+optional = true
+active_when_params = ["pack0", "pack1", "pack2", "pack3", "pack4", "pack5", "pack6", "pack7"]
+
+# The default build draws every operation; `panel` draws what needs no
+# buffer of the band (its facts below). The default's three buffer params
+# are counted here: each level is 7,680 pixels of the band (sixteen rows
+# of 480, the default `band_bytes` / 3), so a group buffer is 7,680 × 4 =
+# 30,720 bytes, a mask buffer and a clip-path mask 7,680 × 1 = 7,680.
+# At the defaults 4 × 30,720 + 2 × 7,680 + 8 × 7,680 = 199,680 bytes.
+[[variant]]
+name = "full"
+features = ["buffers"]
+default = true
+[variant.capacities]
+heap_per_param = { params = [
+    { tag = 34, default = 4, bytes_each = 30720 },
+    { tag = 35, default = 2, bytes_each = 7680 },
+    { tag = 36, default = 8, bytes_each = 7680 },
+] }
+
+[[variant]]
+name = "panel"
+features = []
+[variant.ports.draw.facts]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "dash", "shadow", "palette"]
+layer_depth = 0
+mask_depth = 0
+clip_paths = 0
+gradient_stops = 16
+
 [[ports]]
 name = "draw"
 direction = "input"
@@ -69,14 +156,18 @@ required = true
 # holds them where the target has the room.
 buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
 [ports.facts]
-ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture"]
+ops = ["fill_rect", "fill_rrect", "border", "pixmap", "glyphs", "clip_rect", "clip_rrect", "translate", "surface", "res_ref", "fill_path", "stroke_path", "current_color", "picture", "transform", "layer", "alpha", "gradient_linear", "gradient_radial", "gradient_sweep", "pattern", "clip_path", "dash", "shadow", "mask", "palette"]
+layer_depth = { param = "layer_depth" }
+mask_depth = { param = "mask_depth" }
+clip_paths = { param = "clip_paths" }
+gradient_stops = 32
 pixmap_formats = ["rgba8", "rgb565"]
 glyph_formats = ["a1", "a8", "picture", "rgba8"]
 max_depth = 8
-max_resources = 16
+max_resources = { param = "max_resources" }
 damage = ["full"]
 atomic = ["yes", "no"]
-surfaces = 2
+surfaces = { param = "surfaces" }
 path_commands = 4096
 path_edges = 16384
 
@@ -107,6 +198,175 @@ formats = ["rgb565", "rgba8"]
 regions = ["damage", "bands"]
 
 [[ports]]
+name = "surface2"
+index = 3
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface3"
+index = 4
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface4"
+index = 5
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface5"
+index = 6
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface6"
+index = 7
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface7"
+index = 8
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface8"
+index = 9
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface9"
+index = 10
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface10"
+index = 11
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface11"
+index = 12
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface12"
+index = 13
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface13"
+index = 14
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
+name = "surface14"
+index = 15
+direction = "input"
+content_type = "VideoRaster"
+required = false
+# A frame's records, or a band's regions, arrive in one step: the ring
+# holds them where the target has the room.
+buffer_size = { default = 8192, aarch64 = 32768, wasm32 = 32768 }
+[ports.facts]
+formats = ["rgb565", "rgba8"]
+regions = ["damage", "bands"]
+
+[[ports]]
 name = "pixels"
 direction = "output"
 content_type = "VideoRaster"
@@ -119,9 +379,11 @@ formats = ["rgb565", "rgba8"]
 regions = ["damage"]
 
 [capacities]
-# One block from the heap: the read buffer, two retained frames, the
-# resource arena, the band, one output row (four bytes a pixel of `width`)
-# two buffers for each of the two raster inputs and the path cells.
+# One block from the heap: the raster input table (144 bytes an input), the
+# resource tables (76 bytes an id), the path cells, the read buffer, two
+# retained frames, the resource arena, the band, one output row (four bytes
+# a pixel of `width`), two buffers for each raster input in use and the
+# packs read from programs and files.
 heap_per_param = { base = 192, params = [
     { tag = 1, default = 480, bytes_each = 4 },
     { tag = 4, default = 23040, bytes_each = 1 },
@@ -130,6 +392,22 @@ heap_per_param = { base = 192, params = [
     { tag = 7, default = 2048, bytes_each = 1 },
     { tag = 8, default = 0, bytes_each = 4 },
     { tag = 13, default = 7680, bytes_each = 1 },
+    { tag = 14, default = 0, bytes_each = 144 },
+    { tag = 15, default = 16, bytes_each = 76 },
+    { tag = 16, default = 0, bytes_each = 1 },
+    { tag = 21, default = 0, bytes_each = 2 },
+    { tag = 22, default = 0, bytes_each = 2 },
+    { tag = 23, default = 0, bytes_each = 2 },
+    { tag = 24, default = 0, bytes_each = 2 },
+    { tag = 25, default = 0, bytes_each = 2 },
+    { tag = 26, default = 0, bytes_each = 2 },
+    { tag = 27, default = 0, bytes_each = 2 },
+    { tag = 28, default = 0, bytes_each = 2 },
+    { tag = 29, default = 0, bytes_each = 2 },
+    { tag = 30, default = 0, bytes_each = 2 },
+    { tag = 31, default = 0, bytes_each = 2 },
+    { tag = 32, default = 0, bytes_each = 2 },
+    { tag = 33, default = 0, bytes_each = 2 },
 ] }
 
 [observability]

@@ -732,10 +732,10 @@ pub use state::{
     domain_tick_min_us, domain_tick_us, domain_worst_step_us, edge_peer, get_module_port,
     graph_sample_rate, in_module_step, module_code_region, module_params, module_port,
     module_program, module_program_region, module_slot_generation, module_state_footprint,
-    module_type_hash, sched_mut, set_caller_module, set_current_module, set_instantiation_state,
-    set_module_arena, set_module_grants, set_module_params, set_module_type_hash,
-    set_owner_idle_safe, store_dynamic_module, syscall_flow_budget, syscall_input_flow_budget,
-    take_module_arena, tick_us, with_module_context, SchedulerState,
+    module_type_hash, module_type_name, sched_mut, set_caller_module, set_current_module,
+    set_instantiation_state, set_module_arena, set_module_grants, set_module_params,
+    set_module_type_hash, set_owner_idle_safe, store_dynamic_module, syscall_flow_budget,
+    syscall_input_flow_budget, take_module_arena, tick_us, with_module_context, SchedulerState,
 };
 use static_storage::MAX_PORTS;
 pub use static_storage::{

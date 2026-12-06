@@ -573,6 +573,14 @@ impl DomainState {
 }
 
 impl SchedulerState {
+    /// Set module `idx`'s code region: the span provider pointers are
+    /// validated against and a trap's pc is attributed to the module in
+    /// (`0, 0` when the slot holds no code).
+    pub fn set_module_code_region(&mut self, idx: usize, base: usize, size: u32) {
+        self.module_code_base[idx] = base;
+        self.module_code_size[idx] = size;
+    }
+
     /// What domain `d`'s pre-pass slot may take of one pass, µs: its share
     /// ([`PRE_PASS_BUDGET_SHARE`]) of the domain's tick (the graph's when
     /// the domain declares none), at least 1.
@@ -867,6 +875,16 @@ pub fn module_code_region(idx: usize) -> (usize, u32) {
     }
     // SAFETY: scheduler-thread-only read; idx bounded.
     unsafe { (SCHED.module_code_base[idx], SCHED.module_code_size[idx]) }
+}
+
+/// The type name of the module in slot `idx` (`"empty"` for an empty slot,
+/// `"?"` past the table).
+pub fn module_type_name(idx: usize) -> &'static str {
+    if idx >= module_slots() {
+        return "?";
+    }
+    // SAFETY: scheduler-thread-only read; idx bounded.
+    unsafe { SCHED.modules[idx].type_name() }
 }
 
 /// Set a module's grants (the platform loaders that stage modules from

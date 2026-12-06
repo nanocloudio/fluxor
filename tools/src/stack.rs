@@ -122,6 +122,7 @@ const DOC_KEYS: &[&str] = &[
     "exports",
     "modules",
     "wiring",
+    "timeout_s",
 ];
 
 /// The graph key whose entries are workloads, each a scope of its own that
@@ -178,6 +179,10 @@ pub struct Stack {
     /// endpoint fans the export out: every edge the includer draws to it
     /// becomes one edge per endpoint.
     pub exports: BTreeMap<String, Vec<String>>,
+    /// The wall-clock bound a build step of this stack runs under, seconds
+    /// (`timeout_s:`); an asset's own `timeout_s` overrides it, and without
+    /// either a step gets `graph_assets::DEFAULT_STEP_TIMEOUT_S`.
+    pub timeout_s: Option<u32>,
     /// Module entries, placeholders unrendered.
     modules: Vec<serde_yaml::Value>,
     /// Edge entries, placeholders unrendered.
@@ -326,6 +331,21 @@ impl Stack {
                 ));
             }
         }
+
+        let timeout_s = match get("timeout_s") {
+            None => None,
+            Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    errors.push(format!(
+                        "`timeout_s:` is the bound a build step of this stack runs under, a \
+                         positive integer of seconds, got {}",
+                        yaml_kind(v)
+                    ));
+                    None
+                }
+            },
+        };
 
         let params = match get("params").map_or(Ok(BTreeMap::new()), params::parse_params) {
             Ok(p) => {
@@ -517,12 +537,31 @@ impl Stack {
                 version,
                 params,
                 exports,
+                timeout_s,
                 modules,
                 wiring,
             })
         } else {
             Err(errors.join("\n"))
         }
+    }
+
+    /// Each module's identity, in declaration order: its `name`, and its
+    /// `type` and `variant` where it states them, as a graph's module entry
+    /// carries them.
+    pub fn module_identities(&self) -> Vec<Value> {
+        self.modules
+            .iter()
+            .filter_map(|m| {
+                let mut id = Map::new();
+                for key in ["name", "type", "variant"] {
+                    if let Some(v) = m.get(key).and_then(|v| v.as_str()) {
+                        id.insert(key.to_string(), Value::String(v.to_string()));
+                    }
+                }
+                id.contains_key("name").then_some(Value::Object(id))
+            })
+            .collect()
     }
 
     /// The stack's module names, in declaration order.
@@ -792,8 +831,44 @@ pub fn bound_name(reference: &str) -> Option<&str> {
     reference.strip_prefix('@')
 }
 
+thread_local! {
+    /// The directory of a package's pinned build-step stacks, inside
+    /// [`with_package_stacks`].
+    static PACKAGE_STACKS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with every bound name (`@<name>`) resolved from the build-step
+/// stacks a package pins, held in `dir` as
+/// [`crate::workload::build_stack_file`] names them, and never from a
+/// project's `[uses.stacks]`: a package launch composes its build steps
+/// from what the package carries, wherever it was installed.
+pub fn with_package_stacks<R>(dir: &Path, f: impl FnOnce() -> R) -> R {
+    let outer = PACKAGE_STACKS.with(|p| p.replace(Some(dir.to_path_buf())));
+    let r = f();
+    PACKAGE_STACKS.with(|p| p.replace(outer));
+    r
+}
+
+/// The stack a package pins for `name` and its document, inside
+/// [`with_package_stacks`]; `None` outside it.
+fn package_bound(name: &str) -> Option<std::result::Result<Stack, String>> {
+    let dir = PACKAGE_STACKS.with(|p| p.borrow().clone())?;
+    let path = dir.join(crate::workload::build_stack_file(name));
+    Some(match std::fs::read_to_string(&path) {
+        Ok(text) => Stack::parse(&text).map_err(|e| format!("{}:\n{e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "`@{name}`: the package pins no build-step stack bound to it — the package \
+             carries the stacks its graphs' build steps name when it is emitted; emit it \
+             again from a project that binds `{name}` under [uses.stacks]"
+        )),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    })
+}
+
 /// The stack `project_root` binds `name` to under `[uses.stacks]`, or the
-/// refusal naming the line that would bind it.
+/// refusal naming the line that would bind it. Inside
+/// [`with_package_stacks`], the stack the package pins for it.
 pub fn resolve_binding(name: &str, project_root: &Path) -> std::result::Result<String, String> {
     if !is_stack_name(name) {
         return Err(format!(
@@ -801,6 +876,9 @@ pub fn resolve_binding(name: &str, project_root: &Path) -> std::result::Result<S
              ([a-z][a-z0-9_-]*, at most {MAX_NAME_BYTES} bytes); a stack file whose name \
              begins with `@` is written `./@….yaml`"
         ));
+    }
+    if let Some(pinned) = package_bound(name) {
+        return pinned.map(|s| s.name);
     }
     let bound = crate::project::bound_stacks(project_root)?;
     bound
@@ -811,11 +889,38 @@ pub fn resolve_binding(name: &str, project_root: &Path) -> std::result::Result<S
 
 /// The stack `project_root` binds `name` to, read as an include of
 /// `stack: "@<name>"` would read it: the project's own stack, else the
-/// one `fluxor.lock` pins. A caller that composes a graph around a bound
-/// stack reads its declared params and exports here first.
+/// one `fluxor.lock` pins; inside [`with_package_stacks`], the one the
+/// package pins. A caller that composes a graph around a bound stack reads
+/// its declared params and exports here first.
 pub fn load_bound(name: &str, ctx: &IncludeContext<'_>) -> std::result::Result<Stack, String> {
+    load_binding(name, ctx).map(|(_, s)| s)
+}
+
+/// [`load_bound`] with the stack's document as it was read: the text a
+/// package pins for a build step that names `@<name>`. Never inside
+/// [`with_package_stacks`]: a package's stacks come from the project that
+/// emits it.
+pub fn bound_document(
+    name: &str,
+    ctx: &IncludeContext<'_>,
+) -> std::result::Result<(Stack, String), String> {
     let stack = resolve_binding(name, ctx.project_root)?;
-    load(&stack, Some(name), ctx)
+    load_document(&stack, Some(name), ctx)
+}
+
+/// The stack name `@<name>` resolves to and the stack, from the package
+/// inside [`with_package_stacks`], else from the project.
+fn load_binding(
+    name: &str,
+    ctx: &IncludeContext<'_>,
+) -> std::result::Result<(String, Stack), String> {
+    if let Some(pinned) = package_bound(name) {
+        let stack = pinned?;
+        return Ok((stack.name.clone(), stack));
+    }
+    let stack = resolve_binding(name, ctx.project_root)?;
+    let loaded = load(&stack, Some(name), ctx)?;
+    Ok((stack, loaded))
 }
 
 /// An unbound name's refusal: the line to add, and where.
@@ -1013,7 +1118,7 @@ fn expand_scope(
                 let name =
                     resolve_binding(b, ctx.project_root).map_err(|e| format!("{at}: {e}"))?;
                 let at = format!("include '{alias}' (`{reference}`, bound to stack '{name}')");
-                let stack = load(&name, Some(b), ctx).map_err(|e| format!("{at}: {e}"))?;
+                let (_, stack) = load_binding(b, ctx).map_err(|e| format!("{at}: {e}"))?;
                 (stack, at)
             }
             None => (
@@ -1268,10 +1373,20 @@ fn load(
     binding: Option<&str>,
     ctx: &IncludeContext<'_>,
 ) -> std::result::Result<Stack, String> {
+    load_document(reference, binding, ctx).map(|(s, _)| s)
+}
+
+/// [`load`], with the document's text.
+fn load_document(
+    reference: &str,
+    binding: Option<&str>,
+    ctx: &IncludeContext<'_>,
+) -> std::result::Result<(Stack, String), String> {
     let read_file = |path: &Path| {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("read stack {}: {e}", path.display()))?;
-        Stack::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))
+        let stack = Stack::parse(&text).map_err(|e| format!("{}:\n{e}", path.display()))?;
+        Ok((stack, text))
     };
     if is_path_reference(reference) {
         return read_file(&ctx.graph_dir.join(reference));
@@ -1360,7 +1475,7 @@ fn load(
             entry.digest, stack.name
         ));
     }
-    Ok(stack)
+    Ok((stack, p.text))
 }
 
 // ============================================================================

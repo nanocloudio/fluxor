@@ -46,6 +46,27 @@ gives the same pixels through either.
 | `draw` | `VideoDraw` | The draw list. The last committed frame is retained and drawn again every refresh. Every frame's damage is the whole surface. |
 | `surface0` | `VideoRaster` | A raster a `SURFACE` record places, held whole at its own resolution. With no `draw` edge the driver shows it scaled to the panel. |
 
+### What it draws
+
+The driver is built two ways (`[[variant]]`); a graph picks one with the
+module entry's `variant:` (`variant: full`), else it gets the default:
+
+| Variant | Draws | Memory beyond the plain driver |
+|---|---|---|
+| `panel` (default) | every `video_draw` operation that needs no buffer of the band: rectangles, borders, pixmaps, glyphs, paths and strokes, pictures, `TRANSFORM`, `ALPHA`, linear, radial and sweep gradients and patterns of up to 16 stops, `PALETTE`, dashed strokes and shadows | the PAINT slots, in the instance state |
+| `full` | all of that, and groups (`LAYER_BEGIN`/`LAYER_END`), masks and clip paths | `layer_depth` group buffers of 30,720 bytes, `mask_depth` mask buffers and `clip_paths` clip-path masks of 7,680 bytes each (one level is 16 rows of 480); the defaults (1, 1, 1) add 46,080 bytes of heap |
+
+Each variant's manifest states exactly what it draws, so the composer
+refuses a producer that may send a group to the `panel` build. The `full`
+build refuses to construct with a band of more than 7,680 pixels
+(`band_rows × width`) while any buffer is in use, naming the buffer.
+Deeper values than the defaults are for a board with the memory.
+
+`dither = 1` ordered-dithers each band at the RGB565 conversion (a 4 × 4
+Bayer matrix on panel pixels, so the band height changes nothing; the band
+cache keeps the dithered bytes). Gradients band less on a 565 panel with
+it; the default 0 is the plain rounding.
+
 ### Bands and the ring
 
 The driver draws a refresh a band at a time: `band_rows` rows (default 16)

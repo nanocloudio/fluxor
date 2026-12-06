@@ -275,6 +275,10 @@ struct VariantRaw {
     /// `Manifest::from_toml_for_target`; discovery only admits the key.
     #[serde(default, rename = "capacities")]
     _capacities: Option<toml::Value>,
+    /// `[variant.ports.<name>.facts]`, parsed and checked by
+    /// `Manifest::from_toml_for_target`; discovery only admits the key.
+    #[serde(default, rename = "ports")]
+    _ports: Option<toml::Value>,
 }
 
 /// Editions `rustc` accepts. Kept explicit so a manifest typo
@@ -996,6 +1000,13 @@ fn build_one_target(
             opts.verbose,
         )?)
     };
+    // The region every PIC module of this ABI links into, read once from
+    // the catalog.
+    let image_region = if spec.linker.is_some() && !pending.is_empty() {
+        module_image_region_bytes(spec.abi_id, &opts.project_root)?
+    } else {
+        0
+    };
     let total = pending.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -1010,7 +1021,7 @@ fn build_one_target(
         let r = if spec.linker.is_none() {
             compile_module_wasm(cand, spec, &out_dir, opts, sdk)
         } else {
-            compile_module_pic(cand, spec, &out_dir, opts, sdk)
+            compile_module_pic(cand, spec, &out_dir, opts, sdk, image_region)
         };
         (cand.name.clone(), out_path.clone(), r)
     });
@@ -1508,12 +1519,32 @@ const PIC_CRATE_TYPE: &str = "staticlib";
 /// module may take — are reached PC-relative too, not through a GOT.
 const PIC_RELOCATION_MODEL: &str = "pie";
 
+/// The LLVM option every PIC compile (a module and the crates it links)
+/// runs under: `-switch-to-lookup=false` keeps SimplifyCFG from lowering a
+/// dense `match` whose arms are values to a lookup table of those values.
+///
+/// For a `match` returning `&str`, `&[u8]` or `fn` pointers the table is one
+/// of absolute addresses in `.rodata`/`.data.rel.ro`, which the loader never
+/// relocates; at `opt-level=z` LLVM builds one wherever the switch is dense
+/// enough, on aarch64 as on Thumb, so a module that names `z` for the size
+/// could not build. With the conversion off the switch stays a switch: a
+/// jump table of PC-relative offsets (`tbb`, `adr` + `ldrsw`), or compares,
+/// and each arm forms its address in code. Switch-to-lookup is a transform
+/// of the middle end (`SimplifyCFGOptions::ConvertSwitchToLookupTable`),
+/// and the `cl::opt` overrides the pipeline's setting whenever it is given;
+/// `-C llvm-args` is the stable channel to it (`-Z no-jump-tables` is
+/// nightly, and would also take the harmless code tables away). What
+/// `relocation_refusals` refuses after this is a table the source spelled
+/// out (a `const`/`static` of references), named by symbol and section.
+const PIC_LLVM_ARGS: &[&str] = &["-C", "llvm-args=-switch-to-lookup=false"];
+
 fn compile_module_pic(
     cand: &Candidate,
     spec: &AbiSpec,
     out_dir: &Path,
     opts: &BuildOpts,
     sdk: &sdk_rlibs::SdkLibs,
+    image_region: u64,
 ) -> Result<BuildOutcome> {
     let obj_path = out_dir.join(format!("{}.o", cand.name));
     let asm_path = out_dir.join(format!("{}.s", cand.name));
@@ -1539,6 +1570,7 @@ fn compile_module_pic(
         ))
         .arg("-C")
         .arg(format!("relocation-model={PIC_RELOCATION_MODEL}"))
+        .args(PIC_LLVM_ARGS)
         .args(remap_args(&opts.project_root))
         .args(spec.extra_rustflags)
         .args(cfg_abi_args(spec))
@@ -1588,7 +1620,15 @@ fn compile_module_pic(
     if opts.verbose {
         eprintln!("[modules] link  {cand_name}", cand_name = cand.name);
     }
-    if let Err(e) = link_module(spec, &ld_script, &obj_path, &elf_path, sdk, &cand.name) {
+    if let Err(e) = link_module(
+        spec,
+        &ld_script,
+        image_region,
+        &obj_path,
+        &elf_path,
+        sdk,
+        &cand.name,
+    ) {
         let _ = std::fs::remove_file(&asm_path);
         return Err(e);
     }
@@ -1649,9 +1689,38 @@ fn compile_module_pic(
 /// Link module `name`'s object into its PIC ELF against the crates it
 /// links, then hold what the link kept of a crate judged as linked to the
 /// position-independence rules ([`sdk_rlibs::SdkLibs::check_as_linked`]).
+/// The symbol `module.ld` states its region's `LENGTH` as: the link defines
+/// it (`--defsym`) to the ABI's figure, [`module_image_region_bytes`].
+pub const MODULE_IMAGE_LENGTH_SYMBOL: &str = "__fluxor_module_image_length";
+
+/// The bytes a module image of `abi` may link into: the largest
+/// `MAX_MODULE_CODE_SIZE` (`TargetDescriptor::module_code_kb`, the kernel's
+/// own figure) of any target of the catalog that loads the ABI. Module
+/// images are per ABI, so the link admits what some runtime of the ABI can
+/// load; `fluxor build` then holds each image to the ceiling of the target
+/// it packs for (`check_code_ceiling`).
+pub fn module_image_region_bytes(abi: &str, project_root: &Path) -> Result<u64> {
+    let mut largest_kb: Option<u32> = None;
+    for name in crate::target::list_targets(project_root) {
+        let desc = crate::target::load_target(&name, project_root)?;
+        if desc.module_abi() != abi {
+            continue;
+        }
+        if let Some(kb) = desc.module_code_kb {
+            largest_kb = Some(largest_kb.map_or(kb, |l| l.max(kb)));
+        }
+    }
+    largest_kb.map(|kb| u64::from(kb) * 1024).ok_or_else(|| {
+        Error::Module(format!(
+            "no target of the catalog loads '{abi}' modules with a kernel ceiling              (`MAX_MODULE_CODE_SIZE`), so there is no region to link them into"
+        ))
+    })
+}
+
 fn link_module(
     spec: &AbiSpec,
     ld_script: &Path,
+    image_region: u64,
     obj_path: &Path,
     elf_path: &Path,
     sdk: &sdk_rlibs::SdkLibs,
@@ -1664,6 +1733,9 @@ fn link_module(
     }
     ld.arg("-T")
         .arg(ld_script)
+        .arg(format!(
+            "--defsym={MODULE_IMAGE_LENGTH_SYMBOL}={image_region}"
+        ))
         .arg("--gc-sections")
         .arg("--no-undefined")
         // The runtime's ABI attestation and its `module_init`: rooting them
@@ -1693,7 +1765,13 @@ fn link_module(
     );
     if !linked.status.success() {
         let script = std::fs::read_to_string(ld_script).unwrap_or_default();
-        if let Some(refusal) = image_region_refusal(name, &report, &script) {
+        // A module's own script may state a literal region of its own.
+        let region = if script.contains(MODULE_IMAGE_LENGTH_SYMBOL) {
+            Some(image_region)
+        } else {
+            image_region_bytes(&script)
+        };
+        if let Some(refusal) = image_region_refusal(name, &report, region) {
             return Err(Error::Module(refusal));
         }
         let tail: Vec<&str> = report
@@ -1716,7 +1794,8 @@ fn link_module(
 }
 
 /// The length in bytes of the one region a module image is linked into, as
-/// the link script `script` states it (`LENGTH = 512K`).
+/// a link script `script` states it literally (`LENGTH = 512K`); `None`
+/// where it states none, or names a symbol.
 fn image_region_bytes(script: &str) -> Option<u64> {
     let after = script.split("LENGTH").nth(1)?;
     let value = after.trim_start().strip_prefix('=')?.trim_start();
@@ -1729,11 +1808,12 @@ fn image_region_bytes(script: &str) -> Option<u64> {
     })
 }
 
-/// What a link that overflowed the module image region says to the module's
-/// author, or `None` when `report` is some other failure. The linker names
-/// its own region and a section; the author needs the module, its size
-/// against the limit, and where large constant data goes instead.
-fn image_region_refusal(name: &str, report: &str, script: &str) -> Option<String> {
+/// What a link that overflowed the module image region of `region` bytes
+/// says to the module's author, or `None` when `report` is some other
+/// failure. The linker names its own region and a section; the author needs
+/// the module, its size against the limit, and where large constant data
+/// goes instead.
+fn image_region_refusal(name: &str, report: &str, region: Option<u64>) -> Option<String> {
     // lld: "section '.rodata' will not fit in region 'FLASH': overflowed by
     // 5768 bytes"; GNU ld: "region `FLASH' overflowed by 5768 bytes".
     let over = report
@@ -1747,7 +1827,6 @@ fn image_region_refusal(name: &str, report: &str, script: &str) -> Option<String
     if over.is_none() && !report.contains("will not fit in region") {
         return None;
     }
-    let region = image_region_bytes(script);
     let limit = region.map_or_else(
         || "the module image region".to_string(),
         |r| format!("the {} KiB ({r} B) module image region", r / 1024),
@@ -2029,6 +2108,50 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
         let raw = String::from_utf8_lossy(text(symtab.link, st_name)?).into_owned();
         Ok(crate::stack_depth::demangle(&raw))
     };
+    // The named symbols of section `shndx` whose bytes hold one of `offsets`:
+    // the item a refused address sits in, as the source names it. A table
+    // the compiler made has no symbol of its own; its section is named for it.
+    let symbols_holding = |symtab: &Shdr, shndx: u64, offsets: &[u64]| -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        if symtab.entsize == 0 {
+            return Ok(names);
+        }
+        let count = symtab.size / symtab.entsize;
+        for sym in 0..count {
+            let s = at(symtab.off, sym.checked_mul(symtab.entsize).ok_or_else(bad)?)?;
+            let (st_name, st_info, st_shndx, value, size) = if elf64 {
+                (
+                    u32_at(s)?,
+                    u64::from(*obj.get(s + 4).ok_or_else(bad)?),
+                    u16_at(s + 6)?,
+                    u64_at(s + 8)?,
+                    u64_at(s + 16)?,
+                )
+            } else {
+                (
+                    u32_at(s)?,
+                    u64::from(*obj.get(s + 12).ok_or_else(bad)?),
+                    u16_at(s + 14)?,
+                    u32_at(s + 4)?,
+                    u32_at(s + 8)?,
+                )
+            };
+            const STT_SECTION: u64 = 3;
+            const STT_FILE: u64 = 4;
+            if st_shndx != shndx || st_name == 0 || matches!(st_info & 0xf, STT_SECTION | STT_FILE)
+            {
+                continue;
+            }
+            let holds = |o: u64| o >= value && (o < value.saturating_add(size) || o == value);
+            if offsets.iter().any(|&o| holds(o)) {
+                let n = symbol_name(symtab, sym)?;
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        Ok(names)
+    };
     // Relocation sections: SHT_RELA (4) or SHT_REL (9), with a usable entry size.
     let rel_sections = || -> Result<Vec<Shdr>> {
         let mut v = Vec::new();
@@ -2169,7 +2292,14 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
             Ok(len > 0 && inside && obj.get(from..to).is_some_and(|b| b.ends_with(b".rs")))
         };
         if executable || !(unreferenced || location()?) {
-            found.absolute.push(name(target.name)?);
+            let section = name(target.name)?;
+            let offsets: Vec<u64> = absolutes.iter().map(|&(o, _, _)| o).collect();
+            let holders = symbols_holding(&symtab, rel.info, &offsets)?;
+            found.absolute.push(if holders.is_empty() {
+                section
+            } else {
+                format!("{} in {section}", holders.join(", "))
+            });
         }
     }
     Ok(found)
@@ -2544,14 +2674,22 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/fluxor-rt/module.ld"),
         )
         .unwrap();
-        assert_eq!(image_region_bytes(&script), Some(512 * 1024));
+        // The runtime's script takes its region from the link; a module's
+        // own may state one.
+        assert!(script.contains(MODULE_IMAGE_LENGTH_SYMBOL));
+        assert_eq!(image_region_bytes(&script), None);
+        assert_eq!(
+            image_region_bytes("MEMORY { FLASH (rx) : ORIGIN = 0, LENGTH = 512K }"),
+            Some(512 * 1024)
+        );
         let lld = "rust-lld: error: section '.rodata' will not fit in region 'FLASH': \
                    overflowed by 5768 bytes\nrust-lld: error: section '.data' will not fit in \
                    region 'FLASH': overflowed by 5768 bytes\n";
         let gnu = "ld: mod.elf section `.rodata' will not fit in region `FLASH'\n\
                    ld: region `FLASH' overflowed by 5768 bytes\n";
         for report in [lld, gnu] {
-            let e = image_region_refusal("glyph_atlas", report, &script).expect("an overflow");
+            let e =
+                image_region_refusal("glyph_atlas", report, Some(512 * 1024)).expect("an overflow");
             assert!(
                 e.contains("module 'glyph_atlas'")
                     && e.contains("is 530056 B, 5768 B past")
@@ -2562,7 +2700,7 @@ mod tests {
             );
         }
         assert_eq!(
-            image_region_refusal("m", "rust-lld: error: undefined symbol: memchr\n", &script),
+            image_region_refusal("m", "rust-lld: error: undefined symbol: memchr\n", None),
             None
         );
     }
@@ -2721,8 +2859,15 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
         compiled_source(target, "lint", LINT_CASES)
     }
 
-    /// `source` compiled as `modules build` compiles a PIC module.
+    /// `source` compiled as `modules build` compiles a PIC module, at `-O`
+    /// and without `PIC_LLVM_ARGS`: what the lint sees of the raw codegen.
     fn compiled_source(target: &str, tag: &str, source: &str) -> Vec<u8> {
+        compiled_with(target, tag, source, &["-O"])
+    }
+
+    /// `source` compiled for `target` under `PIC_CRATE_TYPE` and
+    /// `PIC_RELOCATION_MODEL`, with `extra` rustc arguments.
+    fn compiled_with(target: &str, tag: &str, source: &str, extra: &[&str]) -> Vec<u8> {
         let dir =
             std::env::temp_dir().join(format!("fluxor-{tag}-{}-{target}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
@@ -2730,7 +2875,8 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
         let obj = dir.join("cases.o");
         std::fs::write(&src, source).expect("write source");
         let out = std::process::Command::new("rustc")
-            .args(["--target", target, "--crate-type", PIC_CRATE_TYPE, "-O"])
+            .args(["--target", target, "--crate-type", PIC_CRATE_TYPE])
+            .args(extra)
             .arg("-C")
             .arg(format!("relocation-model={PIC_RELOCATION_MODEL}"))
             .args(["--emit", "obj", "-o"])
@@ -2791,6 +2937,75 @@ pub static RS_NAMES: [&[u8]; 2] = [b"src/a.rs", b"src/b.rs"];
             let expected = 2 + usize::from(match_table_absolute);
             assert_eq!(found.len(), expected, "{target}: {found:?}");
         }
+    }
+
+    /// The shapes `opt-level=z` lowers to lookup tables of addresses: a dense
+    /// `match` returning `&str`, and one returning `fn` pointers, each
+    /// indexed by a value the compiler cannot see.
+    const SWITCH_CASES: &str = r#"
+#![no_std]
+#[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} }
+#[inline(never)] fn f0(x: u32) -> u32 { x.wrapping_add(1) }
+#[inline(never)] fn f1(x: u32) -> u32 { x.wrapping_mul(3) }
+#[inline(never)] fn f2(x: u32) -> u32 { x ^ 0x55 }
+#[inline(never)] fn f3(x: u32) -> u32 { x >> 1 }
+#[inline(never)] fn f4(x: u32) -> u32 { x << 2 }
+#[inline(never)] fn f5(x: u32) -> u32 { !x }
+#[inline(never)] fn f6(x: u32) -> u32 { x.rotate_left(5) }
+#[inline(never)] fn f7(x: u32) -> u32 { x.wrapping_sub(9) }
+fn name(i: u8) -> &'static str {
+    match i {
+        0 => "zero", 1 => "one", 2 => "two", 3 => "three", 4 => "four", 5 => "five",
+        6 => "six", 7 => "seven", 8 => "eight", 9 => "nine", _ => "many",
+    }
+}
+fn op(i: u8) -> fn(u32) -> u32 {
+    match i { 0 => f0, 1 => f1, 2 => f2, 3 => f3, 4 => f4, 5 => f5, 6 => f6, _ => f7 }
+}
+#[no_mangle] pub extern "C" fn name_len(i: u8) -> usize { name(i).len() }
+#[no_mangle] pub extern "C" fn name_ptr(i: u8) -> *const u8 { name(i).as_ptr() }
+#[no_mangle] pub extern "C" fn apply(i: u8, x: u32) -> u32 { op(i)(x) }
+"#;
+
+    /// At `opt-level=z`, a dense `match` returning `&str` or `fn` pointers
+    /// builds clean on every PIC ABI under `PIC_LLVM_ARGS` — and, so the
+    /// flag is known to be what makes it so, is refused without it on at
+    /// least one of them.
+    #[test]
+    fn switch_to_lookup_off_keeps_a_dense_match_free_of_address_tables_at_z() {
+        let mut refused_without = 0;
+        for target in PIC_TRIPLES {
+            let with: Vec<&str> = ["-C", "opt-level=z"]
+                .into_iter()
+                .chain(PIC_LLVM_ARGS.iter().copied())
+                .collect();
+            let found =
+                relocation_refusals(&compiled_with(target, "switch-on", SWITCH_CASES, &with))
+                    .expect("parses");
+            assert!(
+                found.is_empty(),
+                "{target}: at z under PIC_LLVM_ARGS: {found:?}"
+            );
+            let bare = relocation_refusals(&compiled_with(
+                target,
+                "switch-off",
+                SWITCH_CASES,
+                &["-C", "opt-level=z"],
+            ))
+            .expect("parses")
+            .absolute;
+            if !bare.is_empty() {
+                refused_without += 1;
+                assert!(
+                    bare.iter().any(|s| s.contains("switch.table")),
+                    "{target}: without the flag, the refusal names the table's section: {bare:?}"
+                );
+            }
+        }
+        assert!(
+            refused_without > 0,
+            "no PIC ABI builds an address table at z without the flag; the flag is inert"
+        );
     }
 
     /// Read-only data of every shape a module declares, each read at an index
@@ -3075,9 +3290,11 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
                     String::from_utf8_lossy(&out.stderr)
                 );
                 let ld = sdk_rlibs::module_ld(&repo_root()).expect("module.ld");
+                let region = module_image_region_bytes(abi, &repo_root()).expect("a region");
                 link_module(
                     spec,
                     &ld,
+                    region,
                     &obj,
                     &dir.path().join(format!("{tag}.elf")),
                     &sdk,
@@ -3124,7 +3341,7 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
             // The crates a module links, cached across runs: the stamp keeps
             // them current.
             let sdk = test_rlibs(spec);
-            let err = match compile_module_pic(&cand, spec, dir.path(), &opts, &sdk) {
+            let err = match compile_module_pic(&cand, spec, dir.path(), &opts, &sdk, 1 << 20) {
                 Ok(_) => panic!("strict={strict}: a writable static built"),
                 Err(e) => e.to_string(),
             };
@@ -3137,6 +3354,46 @@ pub extern "C" fn module_step(key: *const u8, len: usize) -> bool {
             assert!(
                 !dir.path().join("refused_probe.fmod").exists(),
                 "strict={strict}: an artefact was written"
+            );
+        }
+    }
+
+    /// The size-built fixture (`modules/fixtures/switch_probe`, `opt_level =
+    /// "z"`, a dense `match` of `&str` and of `fn` pointers) builds as an
+    /// artefact on every PIC ABI: what `fluxor modules build` does for it,
+    /// one module at a time.
+    #[test]
+    fn the_switch_probe_fixture_builds_at_z_on_every_pic_abi() {
+        let fixture = repo_root().join("modules/fixtures/switch_probe");
+        for (abi, target) in [
+            ("aarch64", "bcm2712"),
+            ("thumbv8m", "rp2350"),
+            ("thumbv6m", "rp2040"),
+        ] {
+            let spec = abi_spec(abi).expect("recipe");
+            let dir = tempfile::tempdir().unwrap();
+            let mut cand = candidate(&[target]);
+            cand.name = "switch_probe".into();
+            cand.embed_name = "switch_probe".into();
+            cand.dir = fixture.clone();
+            cand.entry = fixture.join("mod.rs");
+            cand.manifest = fixture.join("manifest.toml");
+            cand.opt_level = Some("z".into());
+            let opts = BuildOpts {
+                project_root: repo_root(),
+                selector: TargetSelector::One(target.into()),
+                out_root: dir.path().join("out"),
+                strict: true,
+                verbose: false,
+            };
+            let sdk = test_rlibs(spec);
+            let region = module_image_region_bytes(abi, &repo_root()).expect("a region");
+            if let Err(e) = compile_module_pic(&cand, spec, dir.path(), &opts, &sdk, region) {
+                panic!("{abi}: switch_probe at z: {e}");
+            }
+            assert!(
+                dir.path().join("switch_probe.fmod").exists(),
+                "{abi}: no artefact"
             );
         }
     }

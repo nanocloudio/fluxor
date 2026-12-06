@@ -1,7 +1,9 @@
 //! Reading an sfnt font: its table directory, the tables a glyph pack
 //! needs, and glyph outlines from one of two sources: `glyf` (TrueType,
 //! simple and composite glyphs, here) or `CFF ` (OpenType `OTTO`, Type 2
-//! charstrings, `cff.rs`).
+//! charstrings, `cff.rs`). A TrueType font with neither `loca` nor `glyf`
+//! (a bitmap-only colour font: `CBDT`/`CBLC` or `sbix`) parses with no
+//! outlines, and only its bitmaps bake.
 //!
 //! Every read is bounds-checked: a malformed font reads as missing data, never
 //! out of range.
@@ -51,6 +53,9 @@ pub enum FontError {
     /// Glyph `glyph`'s charstring uses an operator the interpreter does not
     /// run: `op` is its byte, or `0x0C00 | b` for the escaped `12 b`.
     Operator { glyph: u16, op: u16 },
+    /// The font has no outlines (`loca`/`glyf` or `CFF `): a bitmap-only
+    /// font, whose outlines a format needs.
+    NoOutlines,
 }
 
 /// The sfnt table directory.
@@ -79,6 +84,8 @@ impl<'a> Sfnt<'a> {
 enum Outlines<'a> {
     Glyf(Glyf<'a>),
     Cff(Cff<'a>),
+    /// A bitmap-only font: neither `loca`/`glyf` nor `CFF `.
+    None,
 }
 
 pub struct Font<'a> {
@@ -116,17 +123,22 @@ impl<'a> Font<'a> {
                 None => return Err(FontError::Missing(T_CFF)),
             }
         } else {
-            let loca = sfnt.table(b"loca").ok_or(FontError::Missing(T_LOCA))?;
-            let glyf = sfnt.table(b"glyf").ok_or(FontError::Missing(T_GLYF))?;
-            let loca_entry = if long_loca { 4 } else { 2 };
-            if loca.len() < (glyphs as usize + 1) * loca_entry {
-                return Err(FontError::Malformed(T_LOCA));
+            match (sfnt.table(b"loca"), sfnt.table(b"glyf")) {
+                (None, None) => Outlines::None,
+                (None, Some(_)) => return Err(FontError::Missing(T_LOCA)),
+                (Some(_), None) => return Err(FontError::Missing(T_GLYF)),
+                (Some(loca), Some(glyf)) => {
+                    let loca_entry = if long_loca { 4 } else { 2 };
+                    if loca.len() < (glyphs as usize + 1) * loca_entry {
+                        return Err(FontError::Malformed(T_LOCA));
+                    }
+                    Outlines::Glyf(Glyf {
+                        long_loca,
+                        loca,
+                        glyf,
+                    })
+                }
             }
-            Outlines::Glyf(Glyf {
-                long_loca,
-                loca,
-                glyf,
-            })
         };
         if units_per_em == 0 || glyphs == 0 || hmetrics == 0 {
             return Err(FontError::Malformed(T_HEAD));
@@ -149,6 +161,12 @@ impl<'a> Font<'a> {
         self.sfnt.table(tag)
     }
 
+    /// Whether the font has outlines at all (`glyf` or `CFF `); a
+    /// bitmap-only font has none, and only `rgba8` bakes it.
+    pub fn has_outlines(&self) -> bool {
+        !matches!(self.outlines, Outlines::None)
+    }
+
     pub fn advance(&self, glyph: u16) -> u16 {
         let i = (glyph.min(self.hmetrics - 1)) as usize;
         be16(self.hmtx, i * 4).unwrap_or(0)
@@ -163,6 +181,8 @@ impl<'a> Font<'a> {
     /// `CFF `: the charstring is run (`cff.rs`); one that is malformed, or
     /// uses an operator the interpreter does not run, is an error, and the
     /// sink may have seen part of the outline.
+    ///
+    /// A font with no outlines is `NoOutlines`, whatever the glyph.
     pub fn outline<S: Sink>(
         &self,
         glyph: u16,
@@ -178,6 +198,7 @@ impl<'a> Font<'a> {
                 cff::Fail::Malformed => FontError::Malformed(T_CFF),
                 cff::Fail::Operator(op) => FontError::Operator { glyph, op },
             }),
+            Outlines::None => Err(FontError::NoOutlines),
         }
     }
 }

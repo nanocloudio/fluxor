@@ -30,12 +30,19 @@ samples after it are dropped until the stream states one the sink plays.
 | `null`     | drain and discard at the stream's rate, as a device would                              |
 | `playback` | stream samples to the host's default output device (ALSA on Linux)                     |
 
-Every mode but `playback` is paced by the clock: a stream plays once 100 ms
-of it is waiting (or its first sample has waited 100 ms), as a device's
-buffer would let it, and then takes what is due since the first stream
-started; between streams a file mode writes silence for what is due, so
-`STREAM_TIME` counts frames at the format's rate in every mode and a
-stream lands in the file whole. A stopped sink writes every sample it took
+Every mode but `playback` is paced as `pace` says. Under `clock` (the
+default) a stream plays once 100 ms of it is waiting (or its first sample
+has waited 100 ms), as a device's buffer would let it, and then takes what
+is due since the first stream started; between streams a file mode writes
+silence for what is due, so `STREAM_TIME` counts frames at the format's
+rate in every mode and a stream lands in the file whole. Under `input`
+every sample record is written whole as it arrives, with no lead, no
+silence fill and no gap between streams: the file is a pure function of the
+stream (a slow producer gives the same bytes on every run), the WAV header
+is final at close, and `STREAM_TIME` counts the frames written. A producer
+that paces itself on this sink's `STREAM_TIME` waits for frames only its
+own writes advance, so under `input` it deadlocks: pace it on another clock
+or leave the sink on `clock`. A stopped sink writes every sample it took
 before it closes the file. In
 `playback` the provider holds at most ~250 ms ahead of the device and holds
 the producer back beyond that; if the device runs dry it plays silence and
@@ -56,6 +63,7 @@ Configured via `[[params]]` in [manifest.toml](manifest.toml):
 | `path`        | str  | `./target/host-audio/out.wav`    | output path (used in `wav`/`raw` modes)                           |
 | `sample_rate` | u32  | 48000 (range 8000..=192000)      | sample rate until the stream states one (WAV header / device)     |
 | `channels`    | u8   | 2 (range 1..=8)                  | channel count (WAV header / device config)                        |
+| `pace`        | enum | `clock`                          | `clock` (real time, silence fill) or `input` (the samples alone)  |
 
 ```yaml
 modules:

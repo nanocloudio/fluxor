@@ -52,6 +52,7 @@ mod tests {
             remote_ip: u32::from_be_bytes(CLIENT),
             local_port: PORT,
             remote_port: CPORT,
+            mss: 1460,
             prefix_len: 24,
             iss: una.wrapping_sub(2000),
             snd_una: una,
@@ -447,35 +448,39 @@ mod tests {
         tcp.local_ip = 0;
         tcp.remote_ip = 0;
         (tcp.v6, tcp.local_ip6, tcp.remote_ip6) = (true, vip6, cli6);
+        tcp.mss = 1440;
         let mut b = vec![0u8; FXTC_MAX + 32];
         let n = fxtc_encode(&tcp, &mut b).expect("fxtc");
         assert_eq!(b[4], 2, "the IPv6 layout");
         let mut back = tcp;
-        (back.v6, back.local_ip6, back.remote_ip6) = (false, [0; 16], [0; 16]);
+        (back.v6, back.local_ip6, back.remote_ip6, back.mss) = (false, [0; 16], [0; 16], 0);
         fxtc_decode(&b[..n], &mut back).expect("decodes");
         assert_eq!(
-            (back.v6, back.local_ip6, back.remote_ip6),
-            (true, vip6, cli6)
+            (back.v6, back.local_ip6, back.remote_ip6, back.mss),
+            (true, vip6, cli6, 1440)
         );
         // An IPv6 record that also names IPv4 addresses is refused.
         let mut bad = b[..n].to_vec();
         bad[9] = 1;
         assert!(fxtc_decode(&bad, &mut back).is_err());
-        // The record names no owner: the reserved u16 is zero.
-        assert_eq!(&b[18..20], &[0, 0]);
-        let mut owned = b[..n].to_vec();
-        owned[18] = 6;
-        assert_eq!(fxtc_decode(&owned, &mut back), Err(CkptError::Reserved));
+        // The send MSS rides at byte 18, little-endian; none is refused.
+        assert_eq!(&b[18..20], &1440u16.to_le_bytes());
+        let mut no_mss = b[..n].to_vec();
+        no_mss[18..20].copy_from_slice(&[0, 0]);
+        assert_eq!(fxtc_decode(&no_mss, &mut back), Err(CkptError::Bounds));
         let rec = ct_tls(&tls_layout());
         let th = ct_tls_decode(&rec).expect("ct_tls");
         let mut st = Box::new(TcsState::zero());
         tcs_compose(&tcp, &th, &rec, &wrapped(&th, &rec), &carried(), &mut st)
             .expect("an IPv6 connection composes");
-        assert_eq!((st.family, st.service_ip, st.client_ip), (6, vip6, cli6));
+        assert_eq!(
+            (st.family, st.service_ip, st.client_ip, st.mss),
+            (6, vip6, cli6, 1440)
+        );
         ts_validate(&st).expect("validates");
         tcs_importable(&st, &wrapped(&th, &rec)).expect("imports");
         let mut half = tcp;
-        (half.v6, half.local_ip6, half.remote_ip6) = (false, [0; 16], [0; 16]);
+        (half.v6, half.local_ip6, half.remote_ip6, half.mss) = (false, [0; 16], [0; 16], 0);
         tcs_tcp_half(&st, &mut half);
         assert_eq!(
             (
@@ -483,9 +488,10 @@ mod tests {
                 half.local_ip6,
                 half.remote_ip6,
                 half.local_ip,
-                half.remote_ip
+                half.remote_ip,
+                half.mss
             ),
-            (true, vip6, cli6, 0, 0)
+            (true, vip6, cli6, 0, 0, 1440)
         );
         // The flow identity: pinned, so `ip`'s digest is held to it.
         let f = tc_flow_id_v6(&vip6, &cli6, PORT, CPORT);

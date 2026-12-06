@@ -716,6 +716,51 @@ type PortFacts = (
     std::collections::BTreeMap<String, String>,
 );
 
+/// The rules a CONSUMER'S `video.draw` facts keep among themselves
+/// (`fluxor_contracts::vocabulary::draw_consumer_facts_admit`): an op that
+/// needs another, an op that needs a floor on a fact, `mask_depth` within
+/// `layer_depth`. Checked on an input port's facts as declared, and on the
+/// merged view a variant's restatement leaves. A producer's facts are not
+/// held to them.
+fn check_draw_consumer_facts(
+    port: &str,
+    content_type: &str,
+    facts: &std::collections::BTreeMap<String, Vec<String>>,
+    fact_params: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    use fluxor_contracts::vocabulary::{
+        draw_consumer_facts_admit, surface_capability, DeclaredNumber, DrawFactsRefusal,
+    };
+    if surface_capability(content_type) != Some("video.draw") {
+        return Ok(());
+    }
+    let ops: Vec<&str> = facts
+        .get("ops")
+        .map(|v| v.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let numeric = |fact: &str| {
+        if fact_params.contains_key(fact) {
+            return DeclaredNumber::Parameter;
+        }
+        match facts.get(fact).and_then(|v| v.first()?.parse().ok()) {
+            Some(n) => DeclaredNumber::Value(n),
+            None => DeclaredNumber::Absent,
+        }
+    };
+    match draw_consumer_facts_admit(&ops, numeric) {
+        Ok(()) => Ok(()),
+        Err(DrawFactsRefusal::Implication { op, needs }) => Err(Error::Module(format!(
+            "port `{port}`: `ops` declares `{op}` without `{needs}`, which drawing it needs."
+        ))),
+        Err(DrawFactsRefusal::Floor { op, fact, floor }) => Err(Error::Module(format!(
+            "port `{port}`: `ops` declares `{op}`, so fact `{fact}` must be at least {floor}."
+        ))),
+        Err(DrawFactsRefusal::MaskDepth) => Err(Error::Module(format!(
+            "port `{port}`: fact `mask_depth` exceeds `layer_depth`; a mask group is a layer."
+        ))),
+    }
+}
+
 /// Validate `[[requires_when]]` entries: the capability must be one a
 /// target provides (`TARGET_CAPABILITIES`), spelled canonically, and the
 /// parameter and value must be named. Whether the parameter exists is the
@@ -1283,6 +1328,17 @@ pub struct PortSpec {
     /// marked retaining, so an instance with any keeps its pool. Output
     /// ports only, beside a `send_pool_param`.
     pub send_pool_lanes_param: Option<String>,
+    /// The output this input's records leave by, as they came (`forwards =
+    /// "<output port>"`): the module passes them through and holds none of
+    /// its own, so the ring into the input is part of the one link the
+    /// output's consumer sizes by its ring. The composer refuses a ring into
+    /// a forwarding input narrower than the ring out of the output it names
+    /// (`ring_demand::check_pass_through`). A module states it only where it
+    /// forwards: two ports of one content type are no evidence of it (a NIC
+    /// takes frames to send and gives the frames it received). Input ports
+    /// only, naming an output of the same content type; tools-side only,
+    /// never serialised.
+    pub forwards: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1427,6 +1483,33 @@ pub struct VariantDecl {
     /// base for the module-scope [`HeapPerParam`] rule, the fixed heap its
     /// feature set needs (a signing workspace only it carries).
     pub heap_per_param_base: Option<u32>,
+    /// `[variant.capacities] heap_per_param = { params = [...] }`: terms for
+    /// params only this variant's feature set has (a buffer its build alone
+    /// carries, sized by a param), added to the module-scope rule, and terms
+    /// restating what an entry of a module-scope counted param costs in this
+    /// build (its entry is laid out without a part the feature set lacks),
+    /// which replace that term's `bytes_each`. The count is module scope: a
+    /// restating term with another `default` is refused.
+    pub heap_per_param_terms: Vec<HeapParamTerm>,
+    /// `[variant.ports.<name>.facts]`: the stream facts this variant's
+    /// build changes on a port, by port name — the `ops` a panel built
+    /// without a draw operation no longer takes, the `glyph_formats` it
+    /// lacks, the memory facts its smaller tables hold. Applied by
+    /// `apply_variant` over the port's `[ports.facts]`, fact by fact: a fact
+    /// the variant restates replaces the module-scope one, a fact it leaves
+    /// out keeps it. Parsed and checked against the port's schema exactly as
+    /// `[ports.facts]` is, so the composer admitting the variant's manifest
+    /// sees that variant's facts.
+    pub port_facts: std::collections::BTreeMap<String, VariantPortFacts>,
+}
+
+/// One port's facts as a `[[variant]]` restates them (`[variant.ports.<name>
+/// .facts]`): the facts stated as values, and the numeric facts bound to a
+/// param, in `PortSpec::facts` and `PortSpec::fact_params` form.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VariantPortFacts {
+    pub facts: std::collections::BTreeMap<String, Vec<String>>,
+    pub fact_params: std::collections::BTreeMap<String, String>,
 }
 
 /// `[capacities] heap_from_params`: the module's heap cap scales with the
@@ -3290,6 +3373,14 @@ impl Manifest {
         if let (Some(rule), Some(base)) = (self.heap_per_param.as_mut(), decl.heap_per_param_base) {
             rule.base = Some(base);
         }
+        if let Some(rule) = self.heap_per_param.as_mut() {
+            for term in &decl.heap_per_param_terms {
+                match rule.params.iter_mut().find(|p| p.tag == term.tag) {
+                    Some(counted) => counted.bytes_each = term.bytes_each,
+                    None => rule.params.push(term.clone()),
+                }
+            }
+        }
         if let (Some(rule), Some(over)) = (self.heap_from_params.as_mut(), &decl.heap_from_params) {
             if let Some(tags) = &over.tags {
                 rule.tags = tags.clone();
@@ -3319,6 +3410,26 @@ impl Manifest {
                 .as_deref()
                 .is_none_or(|n| !omit.iter().any(|o| o == n))
         });
+        // The facts of a port this build changes: each fact the variant
+        // restates replaces the module-scope one, whether that stated a
+        // value or bound a param.
+        for (port, over) in &decl.port_facts {
+            let Some(p) = self
+                .ports
+                .iter_mut()
+                .find(|p| p.name.as_deref() == Some(port.as_str()))
+            else {
+                continue;
+            };
+            for (fact, values) in &over.facts {
+                p.fact_params.remove(fact);
+                p.facts.insert(fact.clone(), values.clone());
+            }
+            for (fact, param) in &over.fact_params {
+                p.facts.remove(fact);
+                p.fact_params.insert(fact.clone(), param.clone());
+            }
+        }
         self.heap_when_wired.retain(|r| !omit.contains(&r.port));
         Ok(())
     }
@@ -3407,6 +3518,13 @@ impl Manifest {
                      its consumers is a property of its output"
                 )));
             }
+            if p.forwards.is_some() && direction != 0 {
+                return Err(Error::Module(format!(
+                    "port '{port_label}' declares `forwards`, but it is not a data input: \
+                     the records a module passes through arrive on an input and name the \
+                     output they leave by"
+                )));
+            }
             if p.send_pool_param.is_some() && p.send_buffer_param.is_none() {
                 return Err(Error::Module(format!(
                     "port '{port_label}' declares `send_pool_param` without `send_buffer_param`: \
@@ -3472,6 +3590,14 @@ impl Manifest {
                 CONTENT_TYPES[content_type as usize],
                 p.facts,
             )?;
+            if direction == 0 {
+                check_draw_consumer_facts(
+                    p.name.as_deref().unwrap_or("<unnamed>"),
+                    CONTENT_TYPES[content_type as usize],
+                    &facts,
+                    &fact_params,
+                )?;
+            }
             ports.push(PortSpec {
                 direction,
                 content_type,
@@ -3540,7 +3666,30 @@ impl Manifest {
                 send_buffer_param: p.send_buffer_param.clone(),
                 send_pool_param: p.send_pool_param.clone(),
                 send_pool_lanes_param: p.send_pool_lanes_param.clone(),
+                forwards: p.forwards.clone(),
             });
+        }
+        for input in &ports {
+            let Some(to) = &input.forwards else {
+                continue;
+            };
+            let from = input.name.as_deref().unwrap_or("?");
+            let Some(output) = ports
+                .iter()
+                .find(|p| p.direction == 1 && p.name.as_deref() == Some(to.as_str()))
+            else {
+                return Err(Error::Module(format!(
+                    "port '{from}' forwards to '{to}', which is not an output port of the module"
+                )));
+            };
+            if output.content_type != input.content_type {
+                return Err(Error::Module(format!(
+                    "port '{from}' forwards to '{to}', which carries {} where '{from}' carries \
+                     {}: what passes through leaves as it came",
+                    CONTENT_TYPES[output.content_type as usize],
+                    CONTENT_TYPES[input.content_type as usize]
+                )));
+            }
         }
 
         let mut resources = Vec::new();
@@ -4083,6 +4232,21 @@ impl Manifest {
                         )));
                     }
                 }
+                for port in v.ports.as_ref().into_iter().flat_map(|p| p.keys()) {
+                    if !port_names.contains(port.as_str()) {
+                        return Err(Error::Module(format!(
+                            "variant '{}' restates facts of unknown port '{port}' — declared                              ports: {}",
+                            v.name,
+                            port_names.iter().copied().collect::<Vec<_>>().join(", ")
+                        )));
+                    }
+                    if v.omit_ports.contains(port) {
+                        return Err(Error::Module(format!(
+                            "variant '{}' restates facts of port '{port}', which it omits",
+                            v.name
+                        )));
+                    }
+                }
             }
             if default_count != 1 {
                 return Err(Error::Module(format!(
@@ -4097,8 +4261,51 @@ impl Manifest {
                     capacities,
                     heap_rule: heap_from_params,
                     heap_param_base: heap_per_param_base,
+                    heap_param_terms: heap_per_param_terms,
                     ..
                 } = resolve_capacities(v.capacities.unwrap_or_default(), abi, &scope)?;
+                // A port's facts as this variant restates them, held to the
+                // port's schema exactly as its `[ports.facts]` are.
+                let mut port_facts = std::collections::BTreeMap::new();
+                for (port, decl) in v.ports.unwrap_or_default() {
+                    let spec = ports
+                        .iter()
+                        .find(|p| p.name.as_deref() == Some(port.as_str()))
+                        .expect("checked above against the declared ports");
+                    let content_type = CONTENT_TYPES[spec.content_type as usize];
+                    let variant_error = |e: Error| {
+                        Error::Module(format!(
+                            "variant '{}' [variant.ports.{port}.facts]: {e}",
+                            v.name
+                        ))
+                    };
+                    let (facts, fact_params) =
+                        normalise_port_facts(Some(&port), content_type, decl.facts)
+                            .map_err(variant_error)?;
+                    if spec.direction == 0 {
+                        // The view the variant leaves: its facts over the
+                        // port's own, fact by fact, as `apply_variant` merges.
+                        let mut merged = spec.facts.clone();
+                        let mut merged_params = spec.fact_params.clone();
+                        for (fact, values) in &facts {
+                            merged_params.remove(fact);
+                            merged.insert(fact.clone(), values.clone());
+                        }
+                        for (fact, param) in &fact_params {
+                            merged.remove(fact);
+                            merged_params.insert(fact.clone(), param.clone());
+                        }
+                        check_draw_consumer_facts(&port, content_type, &merged, &merged_params)
+                            .map_err(variant_error)?;
+                    }
+                    if facts.is_empty() && fact_params.is_empty() {
+                        return Err(Error::Module(format!(
+                            "variant '{}' [variant.ports.{port}.facts] restates no fact;                              a variant whose build leaves the port's facts as declared                              omits the table",
+                            v.name
+                        )));
+                    }
+                    port_facts.insert(port, VariantPortFacts { facts, fact_params });
+                }
                 variants.push(VariantDecl {
                     name: v.name,
                     features: v.features.unwrap_or_default(),
@@ -4108,6 +4315,8 @@ impl Manifest {
                     capacities,
                     heap_from_params,
                     heap_per_param_base,
+                    heap_per_param_terms,
+                    port_facts,
                 });
             }
         }
@@ -4122,8 +4331,9 @@ impl Manifest {
             heap_demand_rule: heap_per_demand,
             heap_param_rule: heap_per_param,
             // Module scope states the whole rule; only a variant states a
-            // base alone.
+            // base alone, or terms of its own.
             heap_param_base: _,
+            heap_param_terms: _,
             heap_wired_rules: heap_when_wired,
         } = resolve_capacities(toml_val.capacities.unwrap_or_default(), abi, "capacities")?;
         let heap_from_params = match heap_rule {
@@ -4269,6 +4479,32 @@ impl Manifest {
                      a change again. Drop `resume_after_fault`, or count the demand per \
                      instance with `demand_from_params` so an instance that subscribes to \
                      nothing may resume"
+                )));
+            }
+        }
+        for v in &variants {
+            let Some(term) = v.heap_per_param_terms.first() else {
+                continue;
+            };
+            let Some(rule) = heap_per_param.as_ref() else {
+                return Err(Error::Module(format!(
+                    "variant '{}' counts params in capacities.heap_per_param (tag {}), but \
+                     the module declares no heap_per_param rule at module scope",
+                    v.name, term.tag
+                )));
+            };
+            if let Some((t, p)) = v.heap_per_param_terms.iter().find_map(|t| {
+                rule.params
+                    .iter()
+                    .find(|p| p.tag == t.tag && p.default != t.default)
+                    .map(|p| (t, p))
+            }) {
+                return Err(Error::Module(format!(
+                    "variant '{}' restates params tag {} in capacities.heap_per_param with \
+                     `default = {}`, but the module scope counts it with `default = {}`; the \
+                     count is the param's, module scope — a variant restates only what an \
+                     entry costs in its build (`bytes_each`)",
+                    v.name, t.tag, t.default, p.default
                 )));
             }
         }
@@ -4734,6 +4970,7 @@ impl Manifest {
                 send_buffer_param: None,
                 send_pool_param: None,
                 send_pool_lanes_param: None,
+                forwards: None,
             });
             offset += 4;
         }
@@ -5038,6 +5275,17 @@ struct TomlVariant {
     /// `[variant.capacities]`: module-scope capacities this feature set
     /// changes, in the module-scope form.
     capacities: Option<std::collections::BTreeMap<String, TomlCapacity>>,
+    /// `[variant.ports.<name>]`: what this feature set changes on a port.
+    ports: Option<std::collections::BTreeMap<String, TomlVariantPort>>,
+}
+
+/// `[variant.ports.<name>]`: the one thing a variant changes on a port it
+/// keeps is its facts; a port it lacks is in `omit_ports`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TomlVariantPort {
+    /// `[variant.ports.<name>.facts]`, in `[ports.facts]` form.
+    facts: Option<std::collections::BTreeMap<String, toml::Value>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -5676,6 +5924,9 @@ struct ResolvedCapacities {
     /// `[variant.capacities] heap_per_param = { base = N }`: the variant's
     /// own base for the module-scope per-param rule.
     heap_param_base: Option<u32>,
+    /// `[variant.capacities] heap_per_param = { params = [...] }`: the
+    /// terms of params only the variant's feature set has.
+    heap_param_terms: Vec<HeapParamTerm>,
     heap_wired_rules: Vec<HeapWhenWired>,
 }
 
@@ -5722,6 +5973,44 @@ fn demand_rule(r: TomlDemandFromParams, field: &str) -> Result<DemandFromParams>
     })
 }
 
+/// The terms of a `heap_per_param` table (module scope, or a variant's own
+/// terms), checked: at least one, each a module params tag, none twice.
+fn heap_param_terms(
+    raw: Vec<TomlHeapParamTerm>,
+    abi: Option<&str>,
+    field: &str,
+) -> Result<Vec<HeapParamTerm>> {
+    if raw.is_empty() {
+        return Err(Error::Module(format!(
+            "{field}.params is empty — the rule counts at least one param"
+        )));
+    }
+    let mut params: Vec<HeapParamTerm> = Vec::with_capacity(raw.len());
+    for (i, t) in raw.into_iter().enumerate() {
+        let at = format!("{field}.params[{i}]");
+        if t.tag > PARAM_TAG_MAX {
+            return Err(Error::Module(format!(
+                "{at}.tag {:#04x} is reserved for kernel metadata ({:#04x}..=0xff); the \
+                 rule counts the module's own integer params",
+                t.tag,
+                PARAM_TAG_MAX + 1
+            )));
+        }
+        if params.iter().any(|p| p.tag == t.tag) {
+            return Err(Error::Module(format!(
+                "{at}: tag {} is counted twice — one term per param",
+                t.tag
+            )));
+        }
+        params.push(HeapParamTerm {
+            tag: t.tag,
+            default: t.default.resolve(abi, &format!("{at}.default"))?,
+            bytes_each: t.bytes_each.resolve(abi, &format!("{at}.bytes_each"))?,
+        });
+    }
+    Ok(params)
+}
+
 /// Resolve a `[capacities]` table for `abi`: the plain capacities, and the
 /// heap rule's fields when the table states it. `scope` names the table in
 /// errors (`capacities`, `variant.<name>.capacities`).
@@ -5736,22 +6025,37 @@ fn resolve_capacities(
         let field = format!("{scope}.{name}");
         if name == HEAP_PER_PARAM_KEY {
             if scope != "capacities" {
-                // A variant changes the rule's `base` alone: its feature set
-                // moves the fixed part of its heap (a workspace one build
-                // carries and another does not), never what a counted param
-                // costs.
-                let TomlCapacity::HeapRule(TomlHeapFromParams {
-                    tags: None,
-                    base: Some(base),
-                    included: None,
-                }) = value
-                else {
-                    return Err(Error::Module(format!(
-                        "{field}: a variant changes `{name}`'s `base` alone — \
-                         `{name} = {{ base = ... }}`; the counted params are module scope"
-                    )));
-                };
-                out.heap_param_base = Some(base.resolve(abi, &format!("{field}.base"))?);
+                // A variant changes the rule's `base` (its feature set moves
+                // the fixed part of its heap: a workspace one build carries
+                // and another does not), counts the params only its feature
+                // set has (buffers a param sizes in that build alone), and
+                // restates what an entry of a module-scope counted param
+                // costs where its build lays the entry out smaller. The
+                // count stays module scope: a restated `default` is refused.
+                match value {
+                    TomlCapacity::HeapRule(TomlHeapFromParams {
+                        tags: None,
+                        base: Some(base),
+                        included: None,
+                    }) => {
+                        out.heap_param_base = Some(base.resolve(abi, &format!("{field}.base"))?);
+                    }
+                    TomlCapacity::HeapParamRule(r) => {
+                        if let Some(base) = r.base {
+                            out.heap_param_base =
+                                Some(base.resolve(abi, &format!("{field}.base"))?);
+                        }
+                        out.heap_param_terms = heap_param_terms(r.params, abi, &field)?;
+                    }
+                    _ => {
+                        return Err(Error::Module(format!(
+                            "{field}: a variant states `{name} = {{ base = ... }}` and/or \
+                             `params = [{{ tag = ..., default = ..., bytes_each = ... }}, ...]` \
+                             for params only its feature set has; the module-scope terms stay \
+                             module scope"
+                        )));
+                    }
+                }
                 continue;
             }
             let TomlCapacity::HeapParamRule(r) = value else {
@@ -5760,34 +6064,7 @@ fn resolve_capacities(
                      bytes_each = ... }}, ...] }}`"
                 )));
             };
-            if r.params.is_empty() {
-                return Err(Error::Module(format!(
-                    "{field}.params is empty — the rule counts at least one param"
-                )));
-            }
-            let mut params: Vec<HeapParamTerm> = Vec::with_capacity(r.params.len());
-            for (i, t) in r.params.into_iter().enumerate() {
-                let at = format!("{field}.params[{i}]");
-                if t.tag > PARAM_TAG_MAX {
-                    return Err(Error::Module(format!(
-                        "{at}.tag {:#04x} is reserved for kernel metadata ({:#04x}..=0xff); the \
-                         rule counts the module's own integer params",
-                        t.tag,
-                        PARAM_TAG_MAX + 1
-                    )));
-                }
-                if params.iter().any(|p| p.tag == t.tag) {
-                    return Err(Error::Module(format!(
-                        "{at}: tag {} is counted twice — one term per param",
-                        t.tag
-                    )));
-                }
-                params.push(HeapParamTerm {
-                    tag: t.tag,
-                    default: t.default.resolve(abi, &format!("{at}.default"))?,
-                    bytes_each: t.bytes_each.resolve(abi, &format!("{at}.bytes_each"))?,
-                });
-            }
+            let params = heap_param_terms(r.params, abi, &field)?;
             out.heap_param_rule = Some(HeapPerParam {
                 params,
                 base: r
@@ -6034,6 +6311,8 @@ struct TomlPort {
     send_pool_param: Option<String>,
     /// See [`PortSpec::send_pool_lanes_param`]. Output ports only.
     send_pool_lanes_param: Option<String>,
+    /// See [`PortSpec::forwards`]. Input ports only.
+    forwards: Option<String>,
 }
 
 // deny_unknown_fields: a top-level key written after a `[[resources]]`
@@ -6290,6 +6569,39 @@ mod tests {
         assert!(e.contains("it is an output"), "{e}");
     }
 
+    /// `forwards` names, on a data input, the output its records leave by:
+    /// an output of the module of the same content type. It is refused on an
+    /// output, naming a port that is not an output, or one of another type.
+    #[test]
+    fn an_input_port_names_the_output_it_forwards_to() {
+        let two = |input: &str, output: &str| {
+            Manifest::from_toml_str_for_target(
+                &format!(
+                    "version = \"0.1.0\"\n\n[[ports]]\nname = \"rx\"\ndirection = \"input\"\n\
+                     content_type = \"EthernetFrame\"\n{input}\n[[ports]]\nname = \"tx\"\n\
+                     direction = \"output\"\n{output}"
+                ),
+                None,
+            )
+        };
+        let frames = "content_type = \"EthernetFrame\"\n";
+        let m = two("", frames).expect("undeclared");
+        assert!(m.ports.iter().all(|p| p.forwards.is_none()));
+        let m = two("forwards = \"tx\"\n", frames).expect("forwards");
+        assert_eq!(m.ports[0].forwards.as_deref(), Some("tx"));
+
+        let e = two("", &format!("{frames}forwards = \"rx\"\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is not a data input"), "{e}");
+        let e = two("forwards = \"rx\"\n", frames).unwrap_err().to_string();
+        assert!(e.contains("not an output port"), "{e}");
+        let e = two("forwards = \"tx\"\n", "content_type = \"OctetStream\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("leaves as it came"), "{e}");
+    }
+
     /// `active_when_params` lists the params whose value exercises a claim:
     /// absent, the claim is always exercised; present, a non-empty list of
     /// distinct names, composed with any selector.
@@ -6388,6 +6700,7 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         });
         m.ports.push(PortSpec {
             direction: 1,
@@ -6412,6 +6725,7 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         });
         let bytes = m.to_bytes();
         assert_eq!(
@@ -6455,6 +6769,7 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         });
         let pb = plain.to_bytes();
         assert_eq!(pb[14] & 0x20, 0);
@@ -6593,6 +6908,7 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         });
         m.resources.push(ResourceClaim {
             device_class: fluxor_abi::registry::pio::ID as u8,
@@ -7435,6 +7751,231 @@ when = { label = ["x"] }
         assert_eq!(full.ports.len(), 3);
     }
 
+    /// A panel whose feature set leaves an op out, in a variant.
+    const VARIANT_FACTS_MANIFEST: &str = r#"
+version = "1.0.0"
+
+[[ports]]
+name = "draw"
+direction = "input"
+content_type = "VideoDraw"
+
+[ports.facts]
+ops = ["fill_rect", "fill_path", "glyphs"]
+glyph_formats = ["a8", "rgba8"]
+max_resources = 64
+resource_bytes = 65536
+surfaces = { param = "surfaces" }
+
+[[ports]]
+name = "pixels"
+direction = "output"
+content_type = "VideoRaster"
+
+[[variant]]
+name = "full"
+features = ["paths", "colour"]
+default = true
+
+[[variant]]
+name = "flat"
+features = []
+
+[variant.ports.draw.facts]
+ops = ["fill_rect", "glyphs"]
+glyph_formats = "a8"
+resource_bytes = 16384
+surfaces = 0
+"#;
+
+    /// `[variant.ports.<name>.facts]` restates a port's facts for one
+    /// variant: each fact it names replaces the module-scope one in the
+    /// manifest `apply_variant` leaves (the one the variant's fmod embeds
+    /// and the composer admits), a fact it leaves out stays, and a value
+    /// replaces a param binding. The default variant keeps the port's own.
+    #[test]
+    fn variant_port_facts_override_the_ports_own_fact_by_fact() {
+        let mut flat = parse_toml(VARIANT_FACTS_MANIFEST).expect("parse");
+        let declared = flat.variants.iter().find(|v| v.name == "flat").unwrap();
+        assert_eq!(declared.port_facts.len(), 1);
+        flat.apply_variant("flat").expect("apply");
+        let draw = flat
+            .ports
+            .iter()
+            .find(|p| p.name.as_deref() == Some("draw"))
+            .unwrap();
+        fn strs(vs: &[String]) -> Vec<&str> {
+            vs.iter().map(String::as_str).collect()
+        }
+        assert_eq!(strs(&draw.facts["ops"]), ["fill_rect", "glyphs"]);
+        assert_eq!(strs(&draw.facts["glyph_formats"]), ["a8"]);
+        assert_eq!(strs(&draw.facts["resource_bytes"]), ["16384"]);
+        // Left alone by the variant.
+        assert_eq!(strs(&draw.facts["max_resources"]), ["64"]);
+        // A value in place of the module-scope binding.
+        assert_eq!(strs(&draw.facts["surfaces"]), ["0"]);
+        assert!(!draw.fact_params.contains_key("surfaces"));
+
+        let mut full = parse_toml(VARIANT_FACTS_MANIFEST).expect("parse");
+        full.apply_variant("full").expect("apply");
+        let draw = &full.ports[0];
+        assert_eq!(
+            strs(&draw.facts["ops"]),
+            ["fill_rect", "fill_path", "glyphs"]
+        );
+        assert_eq!(draw.fact_params["surfaces"], "surfaces");
+        assert!(!draw.facts.contains_key("surfaces"));
+    }
+
+    /// A variant's port facts are held to the port's schema as
+    /// `[ports.facts]` are, name the port, and are refused on a port the
+    /// module does not declare, one the variant omits, or an empty table.
+    #[test]
+    fn variant_port_facts_are_checked_like_the_ports_own() {
+        let err = |src: String| parse_toml(&src).expect_err("refused").to_string();
+        let bad_fact = err(VARIANT_FACTS_MANIFEST.replace("resource_bytes = 16384", "opz = 3"));
+        assert!(
+            bad_fact.contains("variant 'flat'")
+                && bad_fact.contains("[variant.ports.draw.facts]")
+                && bad_fact.contains("unknown fact `opz`")
+                && bad_fact.contains("Did you mean `ops`?"),
+            "{bad_fact}"
+        );
+        let bad_value =
+            err(VARIANT_FACTS_MANIFEST.replace("glyph_formats = \"a8\"", "glyph_formats = \"a2\""));
+        assert!(bad_value.contains("`a2` is not admitted"), "{bad_value}");
+        let unknown_port = err(VARIANT_FACTS_MANIFEST
+            .replace("[variant.ports.draw.facts]", "[variant.ports.drawn.facts]"));
+        assert!(
+            unknown_port.contains("unknown port 'drawn'") && unknown_port.contains("draw, pixels"),
+            "{unknown_port}"
+        );
+        let omitted = err(VARIANT_FACTS_MANIFEST.replace(
+            "features = []\n",
+            "features = []\nomit_ports = [\"draw\"]\n",
+        ));
+        assert!(omitted.contains("port 'draw', which it omits"), "{omitted}");
+        let empty = err(VARIANT_FACTS_MANIFEST.replace(
+            "[variant.ports.draw.facts]\nops = [\"fill_rect\", \"glyphs\"]\nglyph_formats = \"a8\"\nresource_bytes = 16384\nsurfaces = 0\n",
+            "[variant.ports.draw.facts]\n",
+        ));
+        assert!(empty.contains("restates no fact"), "{empty}");
+        // The raster port carries no `ops`.
+        let wrong_port = err(VARIANT_FACTS_MANIFEST.replace(
+            "[variant.ports.draw.facts]\nops = [\"fill_rect\", \"glyphs\"]\nglyph_formats = \"a8\"\nresource_bytes = 16384\nsurfaces = 0\n",
+            "[variant.ports.pixels.facts]\nops = [\"fill_rect\"]\n",
+        ));
+        assert!(
+            wrong_port.contains("unknown fact `ops` on `video.raster`"),
+            "{wrong_port}"
+        );
+    }
+
+    /// A consumer's `video.draw` facts are held to the rules among
+    /// themselves at parse: an op that needs another op; a gradient op
+    /// with fewer than 16 stops, or none declared; `layer` or `clip_path`
+    /// with no room; a mask deeper than the layers. A producer declares
+    /// what it may send and is held to none of it; a fact bound to a param
+    /// passes.
+    #[test]
+    fn a_consumers_draw_facts_keep_the_op_implications_and_floors() {
+        let consumer = |facts: &str| {
+            parse_toml(&format!(
+                "version = \"1.0.0\"\n[[ports]]\nname = \"draw\"\ndirection = \"input\"\n\
+                 content_type = \"VideoDraw\"\n[ports.facts]\n{facts}\n"
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        let producer = |facts: &str| {
+            parse_toml(&format!(
+                "version = \"1.0.0\"\n[[ports]]\nname = \"draw\"\ndirection = \"output\"\n\
+                 content_type = \"VideoDraw\"\n[ports.facts]\n{facts}\n"
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        let e = consumer("ops = [\"fill_path\", \"gradient_linear\"]\ngradient_stops = 15")
+            .unwrap_err();
+        assert!(
+            e.contains("port `draw`")
+                && e.contains("`gradient_linear`")
+                && e.contains("`gradient_stops` must be at least 16"),
+            "{e}"
+        );
+        let e = consumer("ops = [\"fill_path\", \"gradient_sweep\"]").unwrap_err();
+        assert!(e.contains("`gradient_stops` must be at least 16"), "{e}");
+        consumer("ops = [\"fill_path\", \"gradient_radial\"]\ngradient_stops = 16").unwrap();
+        consumer(
+            "ops = [\"fill_path\", \"gradient_radial\"]\ngradient_stops = { param = \"stops\" }",
+        )
+        .unwrap();
+        for (op, needs) in [
+            ("transform", "fill_path"),
+            ("clip_path", "fill_path"),
+            ("pattern", "pixmap"),
+            ("dash", "stroke_path"),
+            ("mask", "layer"),
+            ("picture", "fill_path"),
+        ] {
+            let e = consumer(&format!(
+                "ops = [\"{op}\"]\nlayer_depth = 2\nmask_depth = 1\nclip_paths = 1"
+            ))
+            .unwrap_err();
+            assert!(
+                e.contains(&format!("`{op}` without `{needs}`")),
+                "{op}: {e}"
+            );
+        }
+        consumer(
+            "ops = [\"fill_path\", \"transform\", \"clip_path\", \"picture\"]\nclip_paths = 1",
+        )
+        .unwrap();
+        let e = consumer("ops = [\"fill_path\", \"clip_path\"]").unwrap_err();
+        assert!(e.contains("`clip_paths` must be at least 1"), "{e}");
+        let e = consumer("ops = [\"layer\"]").unwrap_err();
+        assert!(e.contains("`layer_depth` must be at least 1"), "{e}");
+        let e = consumer("ops = [\"layer\", \"mask\"]\nlayer_depth = 1").unwrap_err();
+        assert!(e.contains("`mask_depth` must be at least 1"), "{e}");
+        let e =
+            consumer("ops = [\"layer\", \"mask\"]\nlayer_depth = 1\nmask_depth = 2").unwrap_err();
+        assert!(e.contains("`mask_depth` exceeds `layer_depth`"), "{e}");
+        consumer("ops = [\"layer\", \"mask\"]\nlayer_depth = 2\nmask_depth = 2").unwrap();
+        // A producer may declare any of it.
+        producer("ops = [\"transform\", \"gradient_linear\", \"mask\"]\ngradient_stops = 2")
+            .unwrap();
+        // A variant's restatement is judged on the merged view: the port's
+        // own stops stay when the variant restates only the ops, and an op
+        // the variant adds needs what the port lacks.
+        let variant = |port_facts: &str, variant_facts: &str| {
+            parse_toml(&format!(
+                "version = \"1.0.0\"\n[[ports]]\nname = \"draw\"\ndirection = \"input\"\n\
+                 content_type = \"VideoDraw\"\n[ports.facts]\n{port_facts}\n\
+                 [[variant]]\nname = \"full\"\nfeatures = []\ndefault = true\n\
+                 [[variant]]\nname = \"rich\"\nfeatures = []\n\
+                 [variant.ports.draw.facts]\n{variant_facts}\n"
+            ))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        };
+        variant(
+            "ops = [\"fill_path\"]\ngradient_stops = 16",
+            "ops = [\"fill_path\", \"gradient_linear\"]",
+        )
+        .unwrap();
+        let e = variant(
+            "ops = [\"fill_path\"]\ngradient_stops = 8",
+            "ops = [\"fill_path\", \"gradient_linear\"]",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("variant 'rich'") && e.contains("`gradient_stops` must be at least 16"),
+            "{e}"
+        );
+        let e = variant("ops = [\"fill_path\"]", "ops = [\"transform\"]").unwrap_err();
+        assert!(e.contains("`transform` without `fill_path`"), "{e}");
+    }
+
     /// Index stability across a hole: omitting an EARLIER output port
     /// must not renumber a later one.
     #[test]
@@ -7872,12 +8413,101 @@ heap_per_param = { base = 512, params = [{ tag = 1, default = 8, bytes_each = 10
         small.apply_variant("small").expect("small");
         assert_eq!(small.heap_per_param, m.heap_per_param);
 
+        // A variant whose build lays an entry out smaller restates what the
+        // entry costs; the count stays the module scope's.
         let restated = TOML.replace(
             "heap_per_param = { base = { default = 70000, aarch64 = 80000 } }",
-            "heap_per_param = { base = 1, params = [{ tag = 1, default = 8, bytes_each = 1 }] }",
+            "heap_per_param = { base = 1, params = [{ tag = 1, default = 8, bytes_each = 60 }] }",
         );
-        let e = Manifest::from_toml_str_for_target(&restated, Some("aarch64")).unwrap_err();
-        assert!(e.to_string().contains("`base` alone"), "{e}");
+        let m = Manifest::from_toml_str_for_target(&restated, Some("aarch64")).expect("parses");
+        let mut big = m.clone();
+        big.apply_variant("big").expect("big");
+        let rule = big.heap_per_param.as_ref().expect("rule");
+        assert_eq!(
+            rule.params,
+            vec![HeapParamTerm {
+                tag: 1,
+                default: 8,
+                bytes_each: 60
+            }],
+            "the restated cost replaces the module scope's, never adds a term"
+        );
+        let mut small = m.clone();
+        small.apply_variant("small").expect("small");
+        assert_eq!(
+            small.heap_per_param.as_ref().unwrap().params[0].bytes_each,
+            100
+        );
+        let recounted = restated.replace(
+            "default = 8, bytes_each = 60",
+            "default = 9, bytes_each = 60",
+        );
+        let e = Manifest::from_toml_str_for_target(&recounted, Some("aarch64")).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("a variant restates only what an entry costs"),
+            "{e}"
+        );
+        let e = Manifest::from_toml_str_for_target(
+            &TOML.replace("{ default = 70000, aarch64 = 80000 }", "1, tags = [1]"),
+            Some("aarch64"),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("module-scope terms stay"), "{e}");
+        let no_rule = TOML.replace(
+            "heap_per_param = { base = 512, params = [{ tag = 1, default = 8, bytes_each = 100 }] }",
+            "",
+        );
+        let e = Manifest::from_toml_str_for_target(&no_rule, Some("aarch64")).unwrap_err();
+        assert!(e.to_string().contains("no heap_per_param rule"), "{e}");
+    }
+
+    /// A variant counts the params only its feature set has: its terms are
+    /// added to the module-scope rule in that variant's manifest alone, and
+    /// a term needs a module-scope rule to join.
+    #[test]
+    fn a_variant_adds_terms_for_params_only_its_build_has() {
+        const TOML: &str = r#"
+version = "1.0.0"
+hardware_targets = ["bcm2712"]
+
+[[variant]]
+name = "plain"
+features = []
+default = true
+
+[[variant]]
+name = "buffers"
+features = ["buffers"]
+[variant.capacities]
+heap_per_param = { params = [{ tag = 2, default = 1, bytes_each = { default = 30720, aarch64 = 61440 } }] }
+
+[capacities]
+heap_per_param = { base = 512, params = [{ tag = 1, default = 8, bytes_each = 100 }] }
+"#;
+        let m = Manifest::from_toml_str_for_target(TOML, Some("aarch64")).expect("parses");
+        let mut plain = m.clone();
+        plain.apply_variant("plain").expect("plain");
+        assert_eq!(plain.heap_per_param, m.heap_per_param);
+        let mut buffers = m.clone();
+        buffers.apply_variant("buffers").expect("buffers");
+        let rule = buffers.heap_per_param.as_ref().expect("rule");
+        assert_eq!(rule.base, Some(512));
+        assert_eq!(
+            rule.params,
+            vec![
+                HeapParamTerm {
+                    tag: 1,
+                    default: 8,
+                    bytes_each: 100
+                },
+                HeapParamTerm {
+                    tag: 2,
+                    default: 1,
+                    bytes_each: 61440
+                },
+            ]
+        );
         let no_rule = TOML.replace(
             "heap_per_param = { base = 512, params = [{ tag = 1, default = 8, bytes_each = 100 }] }",
             "",

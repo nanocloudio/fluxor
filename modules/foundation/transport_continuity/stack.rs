@@ -380,8 +380,6 @@ pub const TCS_VAULT_BACKEND: u8 = 1;
 /// The frame header both surfaces share.
 pub const TCS_HDR: usize = 3;
 
-/// `ip`'s MSS (`tcp::MSS`); it negotiates no options.
-const TCS_IP_MSS: u16 = 1460;
 /// The record's number for the first application-traffic epoch (TLS 1.3's
 /// epoch 3; `tls` counts key updates from 0).
 const TCS_EPOCH_BASE: u32 = 3;
@@ -439,6 +437,9 @@ pub struct TcpHalf {
     pub remote_ip: u32,
     pub local_port: u16,
     pub remote_port: u16,
+    /// The connection's send MSS: the least of `ip`'s own for the family
+    /// and the peer's (never 0).
+    pub mss: u16,
     pub prefix_len: u8,
     pub iss: u32,
     pub snd_una: u32,
@@ -516,8 +517,9 @@ pub fn fxtc_decode(b: &[u8], h: &mut TcpHalf) -> Result<(), CkptError> {
     h.remote_ip = be32(b, 10);
     h.local_port = le::read_u16(b, 14);
     h.remote_port = le::read_u16(b, 16);
-    if le::read_u16(b, 18) != 0 {
-        return Err(CkptError::Reserved);
+    h.mss = le::read_u16(b, 18);
+    if h.mss == 0 {
+        return Err(CkptError::Bounds);
     }
     h.prefix_len = b[20];
     h.iss = le::read_u32(b, 22);
@@ -599,7 +601,7 @@ pub fn fxtc_encode(h: &TcpHalf, out: &mut [u8]) -> Option<usize> {
     w.bytes(&r4.to_be_bytes())?;
     w.u16(h.local_port)?;
     w.u16(h.remote_port)?;
-    w.u16(0)?;
+    w.u16(h.mss)?;
     w.u8(h.prefix_len)?;
     w.u8(0)?;
     w.u32(h.iss)?;
@@ -1208,7 +1210,7 @@ pub fn tcs_compose(
     st.service_port = sv_port;
     st.local_addr_gen = carried.local_addr_gen;
     st.iface = carried.iface;
-    st.mss = TCS_IP_MSS;
+    st.mss = tcp.mss;
     st.wscale_snd = 0;
     st.wscale_rcv = 0;
     st.sack_ok = false;
@@ -1407,6 +1409,7 @@ pub fn tcs_compose(
         && back.remote_ip == tcp.remote_ip
         && back.local_port == tcp.local_port
         && back.remote_port == tcp.remote_port
+        && back.mss == tcp.mss
         && back.iss == tcp.iss
         && back.snd_una == tcp.snd_una
         && back.snd_nxt == tcp.snd_nxt
@@ -1477,6 +1480,7 @@ pub fn tcs_tcp_half(st: &TcsState, h: &mut TcpHalf) {
     // owner of the address it lands on owns it, its own address table
     // routes it.
     h.prefix_len = 0;
+    h.mss = st.mss;
     h.iss = st.iss;
     h.snd_una = st.snd_una;
     // Everything the send buffer holds may already be on the wire (a
@@ -2296,6 +2300,7 @@ impl TcStack {
                 remote_ip: 0,
                 local_port: 0,
                 remote_port: 0,
+                mss: 0,
                 prefix_len: 0,
                 iss: 0,
                 snd_una: 0,

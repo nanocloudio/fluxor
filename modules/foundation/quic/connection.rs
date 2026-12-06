@@ -1477,8 +1477,12 @@ pub struct QuicConnection {
     /// acknowledged a packet of its current phase. True until a rotation
     /// arrives, true again once an ACK of this phase goes out.
     pub peer_phase_acked: bool,
-    /// The first number received in the current read phase: a packet of
-    /// the previous phase numbered above it is a KEY_UPDATE_ERROR (§6.4).
+    /// The lowest number received in the current read phase, `u64::MAX`
+    /// until a packet of it arrives: a packet of the previous phase
+    /// numbered above it is a KEY_UPDATE_ERROR (§6.4). Reset at every
+    /// local phase flip, whichever side began the update — after this
+    /// endpoint initiates one, the peer's packets still in flight under
+    /// the old keys are legitimate until it has sent under the new ones.
     pub phase_first_recv_pn: u64,
     /// Packets that failed authentication, against the AEAD integrity
     /// limit (§6.6).
@@ -2419,7 +2423,7 @@ impl QuicConnection {
             dgram_rx_len: 0,
             send_dgram_max: SEND_DATAGRAM_MAX as u16,
             peer_phase_acked: true,
-            phase_first_recv_pn: 0,
+            phase_first_recv_pn: u64::MAX,
             aead_failures: 0,
             recv_high_total: 0,
             peer_reset_token: [0; 16],

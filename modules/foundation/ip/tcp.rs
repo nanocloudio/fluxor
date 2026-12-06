@@ -175,6 +175,11 @@ pub struct TcpConn {
     /// epoch it was looked up under; looked up again when the epoch moves.
     pub nh_ip: u32,
     pub nh_epoch: u32,
+    /// The MSS option the peer's SYN or SYN-ACK carried (raised to
+    /// `PEER_MSS_FLOOR`), or a restored connection's send MSS; 0 while the
+    /// peer has advertised none, when the RFC 9293 default for the family
+    /// applies (`send_mss`).
+    pub peer_mss: u16,
 
     // Send sequence variables
     pub snd_una: u32, // oldest unacknowledged
@@ -341,6 +346,7 @@ impl TcpConn {
             egress_port: 0,
             nh_ip: 0,
             nh_epoch: 0,
+            peer_mss: 0,
             snd_una: 0,
             snd_nxt: 0,
             snd_wnd: 0,
@@ -599,8 +605,10 @@ pub unsafe fn parse_tcp(data: *const u8, len: usize) -> Option<TcpHeader> {
 /// Receive half of the cookie precondition: a segment may take part in a
 /// cookie exchange only when it carries no option area, because everything a
 /// cookie must reconstruct has to be either a compile-time constant or a
-/// field of the segment itself. A parser that learns to read options must
-/// make this predicate account for them or cookie mode stops engaging.
+/// field of the segment itself. The one option read from a SYN, the peer's
+/// MSS (`peer_mss`), is then absent by construction, so a connection a
+/// cookie installs holds `peer_mss` 0 — the RFC 9293 default — exactly as
+/// one a slot answered would for the same SYN.
 #[inline]
 pub fn cookie_mode_admissible(hdr: &TcpHeader) -> bool {
     hdr.data_offset == TCP_HEADER_LEN
@@ -665,6 +673,95 @@ pub unsafe fn add_mss_option(dst: *mut u8, mss: u16) -> usize {
     wv(dst.add(TCP_HEADER_LEN + 2), (mss >> 8) as u8);
     wv(dst.add(TCP_HEADER_LEN + 3), (mss & 0xFF) as u8);
     TCP_SYN_HEADER_LEN
+}
+
+/// The MSS a peer receives when its SYN carries no MSS option (RFC 9293
+/// §3.7.1): 536 over IPv4 and 1220 over IPv6 — the minimum reassembly size
+/// of each (576, 1280) less the network and TCP headers.
+pub const DEFAULT_MSS_V4: u16 = 536;
+pub const DEFAULT_MSS_V6: u16 = 1220;
+
+/// The least MSS option honoured: a smaller advertisement is raised to it.
+/// A peer that names a few bytes would otherwise make every byte it is sent
+/// cost a whole segment's headers and a frame of this stack's.
+pub const PEER_MSS_FLOOR: u16 = 64;
+
+/// Offset, from `l4`, of the two value bytes of the MSS option in the TCP
+/// header at `l4` whose data offset is `doff` (bytes); `None` when the
+/// option area holds none or is malformed before one is reached. Options
+/// are walked as RFC 9293 §3.1 lays them out: kind 0 ends the list, kind 1
+/// is one byte, every other kind carries its own length of at least two.
+///
+/// # Safety
+/// `l4` must point to at least `doff` readable bytes.
+pub unsafe fn mss_option_at(l4: *const u8, doff: usize) -> Option<usize> {
+    let mut off = TCP_HEADER_LEN;
+    while off < doff {
+        let kind = *l4.add(off);
+        if kind == 0 {
+            return None;
+        }
+        if kind == 1 {
+            off += 1;
+            continue;
+        }
+        if off + 1 >= doff {
+            return None;
+        }
+        let len = *l4.add(off + 1) as usize;
+        if len < 2 || off + len > doff {
+            return None;
+        }
+        if kind == OPT_MSS && len == OPT_MSS_LEN as usize {
+            return Some(off + 2);
+        }
+        off += len;
+    }
+    None
+}
+
+/// The MSS option of the SYN or SYN-ACK `hdr` parsed from `l4`, raised to
+/// `PEER_MSS_FLOOR`; 0 when it carries none (the field `TcpConn::peer_mss`
+/// keeps).
+///
+/// # Safety
+/// `l4` must be the segment `hdr` was parsed from.
+pub unsafe fn peer_mss(l4: *const u8, hdr: &TcpHeader) -> u16 {
+    match mss_option_at(l4, hdr.data_offset) {
+        Some(at) => u16::from_be_bytes([*l4.add(at), *l4.add(at + 1)]).max(PEER_MSS_FLOOR),
+        None => 0,
+    }
+}
+
+/// The largest segment sent to a peer: this stack's own MSS for the family
+/// (`own`), and no more than the peer advertised (`peer_mss`, 0 for none:
+/// the family's RFC 9293 default, `v6` choosing it).
+#[inline]
+pub fn send_mss(own: u16, peer_mss: u16, v6: bool) -> u16 {
+    let peer = if peer_mss != 0 {
+        peer_mss
+    } else if v6 {
+        DEFAULT_MSS_V6
+    } else {
+        DEFAULT_MSS_V4
+    };
+    own.min(peer)
+}
+
+/// The MSS a SYN-ACK advertises: this stack's own for the family, and no
+/// more than the SYN it answers carried (`peer_mss`; 0 for none, which
+/// leaves `own`). Whatever lowered the SYN's option on its way here sits
+/// on the path the peer's segments take to this stack; reflecting the
+/// lowered value bounds them on that path even when the SYN-ACK and every
+/// later segment of ours leave by another. An active open's SYN, before the
+/// peer has said anything, advertises `own`.
+#[inline]
+pub fn syn_ack_mss(own: u16, peer_mss: u16) -> u16 {
+    if peer_mss != 0 {
+        own.min(peer_mss)
+    } else {
+        own
+    }
 }
 
 /// Compute the TCP checksum over a complete segment (header + payload) that

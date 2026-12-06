@@ -2,6 +2,14 @@
 //! and exec its blob. Deliberately tiny — this binary must never need
 //! to change (it too can be republished through the store, but its
 //! whole job is one index read + one exec).
+//!
+//! Inside a fluxor checkout (the tree that builds the CLI) the store's CLI
+//! is the wrong one: it carries the ABI-surface pin of the epoch it was
+//! published at, and the tree may have moved on. There the launcher builds
+//! the tree's own CLI (`cargo build --release -p fluxor-tools`, incremental)
+//! and execs that instead; a failed build exits with cargo's status rather
+//! than falling back to the store. `FLUXOR_TREE_CLI=0` runs the store's CLI
+//! inside the tree.
 
 #![allow(
     unsafe_code,
@@ -14,9 +22,14 @@
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use fluxor_launcher::{digest_hex, executable_file, store_root_from};
+use fluxor_launcher::{
+    cli_tree_root, digest_hex, executable_file, host_triple_from, store_root_from, tree_cli_path,
+    ENV_TREE_CLI, ENV_TREE_CLI_HANDOFF,
+};
 
 const TRIPLE: &str = env!("FLUXOR_HOST_TRIPLE");
 
@@ -37,7 +50,109 @@ fn die(msg: &str) -> ! {
     std::process::exit(127);
 }
 
+/// Hand off to the CLI of the fluxor checkout the working directory is in,
+/// building it first. Returns only when there is no checkout to hand off
+/// to, or the hand-off is switched off; never once a build has been tried.
+///
+/// An applet link (argv[0] not `fluxor`) is not handed off: it names a
+/// workload, not the CLI, and the CLI's own check sits after the applet
+/// dispatch for the same reason.
+fn tree_handoff() {
+    let is_cli = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .and_then(|p| p.file_stem().map(|s| s == "fluxor"))
+        .unwrap_or(true);
+    if !is_cli || std::env::var_os(ENV_TREE_CLI).is_some_and(|v| v == "0") {
+        return;
+    }
+    let Some(root) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| cli_tree_root(&cwd))
+    else {
+        return;
+    };
+    let root = root.canonicalize().unwrap_or(root);
+    let host = host_triple(&root);
+    let bin = tree_cli_path(&root, &host);
+    // A process this hand-off started already built the tree's CLI; one it
+    // runs `fluxor` from again execs it as built.
+    let built = std::env::var_os(ENV_TREE_CLI_HANDOFF).is_some_and(|v| Path::new(&v) == root)
+        && bin.is_file();
+    if !built {
+        let status = Command::new("cargo")
+            .current_dir(&root)
+            .args([
+                "build",
+                "--release",
+                "-p",
+                "fluxor-tools",
+                "--target",
+                &host,
+            ])
+            .stdout(Stdio::from(std::io::stderr()))
+            .status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                eprintln!(
+                    "fluxor: building the CLI of the fluxor tree at {} failed \
+                     (FLUXOR_TREE_CLI=0 runs the store's CLI instead)",
+                    root.display()
+                );
+                std::process::exit(s.code().unwrap_or(1));
+            }
+            Err(e) => {
+                eprintln!(
+                    "fluxor: cannot run cargo to build the CLI of the fluxor tree at {} ({e}; \
+                     FLUXOR_TREE_CLI=0 runs the store's CLI instead)",
+                    root.display()
+                );
+                std::process::exit(127);
+            }
+        }
+    }
+    let mut cmd = Command::new(&bin);
+    cmd.arg0("fluxor")
+        .args(std::env::args_os().skip(1))
+        .env(ENV_TREE_CLI_HANDOFF, &root);
+    if let Ok(me) = std::env::current_exe() {
+        cmd.env("FLUXOR_LAUNCHER", me);
+    }
+    let err = cmd.exec();
+    eprintln!("fluxor: exec of {} failed ({err})", bin.display());
+    std::process::exit(127);
+}
+
+/// The host triple, asked of `rustc` in the tree so its toolchain file
+/// applies. The tree's CLI cannot be built without it, so a failure ends
+/// the launch.
+fn host_triple(root: &Path) -> String {
+    let out = Command::new("rustc")
+        .current_dir(root)
+        .arg("-vV")
+        .stderr(Stdio::inherit())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            if let Some(h) = host_triple_from(&String::from_utf8_lossy(&o.stdout)) {
+                return h;
+            }
+            eprintln!("fluxor: `rustc -vV` printed no host triple");
+        }
+        Ok(o) => eprintln!("fluxor: `rustc -vV` exited {}", o.status),
+        Err(e) => eprintln!("fluxor: cannot run rustc ({e})"),
+    }
+    eprintln!(
+        "        the CLI of the fluxor tree at {} cannot be built \
+         (FLUXOR_TREE_CLI=0 runs the store's CLI instead)",
+        root.display()
+    );
+    std::process::exit(127);
+}
+
 fn main() {
+    tree_handoff();
     let root = store_root();
     let index_path = root.join("index.json");
     let index: serde_json::Value = match std::fs::read(&index_path) {

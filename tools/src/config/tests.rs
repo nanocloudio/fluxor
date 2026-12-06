@@ -5074,6 +5074,7 @@ access = "read"
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 
@@ -5767,6 +5768,7 @@ mod rate_class_resolution_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 
@@ -6946,6 +6948,7 @@ mod port_capability_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 
@@ -7489,6 +7492,10 @@ mod port_fact_tests {
             ("VideoDraw", "surfaces"),
             ("VideoDraw", "path_commands"),
             ("VideoDraw", "path_edges"),
+            ("VideoDraw", "layer_depth"),
+            ("VideoDraw", "mask_depth"),
+            ("VideoDraw", "clip_paths"),
+            ("VideoDraw", "gradient_stops"),
             ("AudioEncoded", "max_payload"),
         ] {
             let e = edge_of(ct, &format!("{fact} = 2048"), &format!("{fact} = 1024"))
@@ -7523,6 +7530,10 @@ mod port_fact_tests {
             "surfaces",
             "path_commands",
             "path_edges",
+            "layer_depth",
+            "mask_depth",
+            "clip_paths",
+            "gradient_stops",
             "max_payload",
             // Judged by the banding rule on an edge.
             "band_rows",
@@ -7847,6 +7858,311 @@ mod port_fact_tests {
             json!([{"from": "enc.media_out", "to": "tx.media_in"}]),
         );
         validate_port_facts(&cfg, &m, &no_bound_params).unwrap();
+    }
+
+    /// A panel declaring every op, built as a variant without one
+    /// (`[variant.ports.<name>.facts]`).
+    const PANEL_VARIANTS: &str = r#"version = "0.1.0"
+
+[[ports]]
+name = "p"
+direction = "input"
+content_type = "VideoDraw"
+
+[ports.facts]
+ops = ["fill_rect", "fill_path", "glyphs"]
+glyph_formats = ["a8", "rgba8"]
+resource_bytes = 65536
+
+[[variant]]
+name = "full"
+features = ["paths"]
+default = true
+
+[[variant]]
+name = "flat"
+features = []
+
+[variant.ports.p.facts]
+ops = ["fill_rect", "glyphs"]
+glyph_formats = "a8"
+resource_bytes = 16384
+"#;
+
+    /// The panel's manifest as the composer admits `variant`'s artefact.
+    fn panel(variant: &str) -> Manifest {
+        let mut m = Manifest::from_toml_str_for_target(PANEL_VARIANTS, None).expect("parses");
+        m.apply_variant(variant).expect("a declared variant");
+        m
+    }
+
+    /// A producer that may send `fill_path` is refused by the variant built
+    /// without it: what the variant's manifest declares is what its build
+    /// draws, so the stream never reaches a record the panel faults on.
+    #[test]
+    fn a_variant_without_an_op_refuses_a_producer_declaring_it() {
+        let (cfg, m) = graph(
+            &[
+                (
+                    "doc",
+                    port(
+                        "output",
+                        "VideoDraw",
+                        "ops = [\"fill_rect\", \"fill_path\"]",
+                    ),
+                ),
+                ("panel", panel("flat")),
+            ],
+            json!([{"from": "doc.p", "to": "panel.p"}]),
+        );
+        let e = validate_port_facts(&cfg, &m, &no_bound_params)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("fill_path") && e.contains("doc.p") && e.contains("panel.p"),
+            "{e}"
+        );
+    }
+
+    /// The same producer is admitted by the default variant, which keeps
+    /// the port's own facts.
+    #[test]
+    fn the_default_variant_still_admits_the_producer() {
+        let (cfg, m) = graph(
+            &[
+                (
+                    "doc",
+                    port(
+                        "output",
+                        "VideoDraw",
+                        "ops = [\"fill_rect\", \"fill_path\"]",
+                    ),
+                ),
+                ("panel", panel("full")),
+            ],
+            json!([{"from": "doc.p", "to": "panel.p"}]),
+        );
+        validate_port_facts(&cfg, &m, &no_bound_params).unwrap();
+    }
+
+    /// Every fact a variant restates is judged: a glyph format the variant
+    /// lacks and a memory ceiling it lowers refuse a producer past them,
+    /// while one within them is admitted.
+    #[test]
+    fn a_variants_glyph_formats_and_memory_facts_are_judged() {
+        let refused = |sent: &str| {
+            let (cfg, m) = graph(
+                &[
+                    ("doc", port("output", "VideoDraw", sent)),
+                    ("panel", panel("flat")),
+                ],
+                json!([{"from": "doc.p", "to": "panel.p"}]),
+            );
+            validate_port_facts(&cfg, &m, &no_bound_params).map_err(|e| e.to_string())
+        };
+        let e = refused("glyph_formats = \"rgba8\"").unwrap_err();
+        assert!(e.contains("rgba8"), "{e}");
+        let e = refused("resource_bytes = 65536").unwrap_err();
+        assert!(e.contains("65536") && e.contains("16384"), "{e}");
+        refused("glyph_formats = \"a8\"\nresource_bytes = 16384").unwrap();
+    }
+
+    /// A draw consumer's shipped manifest (`modules/…/manifest.toml`), as
+    /// the composer admits `variant`'s artefact.
+    fn shipped(path: &str, variant: &str) -> Manifest {
+        let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join(path);
+        let mut m = Manifest::from_toml_for_target(&at, Some("thumbv8m")).expect("parses");
+        m.apply_variant(variant).expect("a declared variant");
+        m
+    }
+
+    const DRAW_RASTER: &str = "modules/foundation/draw_raster/manifest.toml";
+    const ST7701S: &str = "modules/drivers/st7701s/manifest.toml";
+
+    /// The params the consumers' param-bound facts take at their defaults:
+    /// `draw_raster`'s buffers 4/2/8, `st7701s full`'s 1/1/1, and the rest.
+    fn defaults_of(st7701s: bool) -> impl Fn(&Value, &str) -> Result<BoundParam> {
+        let (layers, masks, clips) = if st7701s { (1, 1, 1) } else { (4, 2, 8) };
+        move |_, name| {
+            Ok(BoundParam::Value(match name {
+                "layer_depth" => layers,
+                "mask_depth" => masks,
+                "clip_paths" => clips,
+                "surfaces" => 0,
+                "max_resources" => 16,
+                "resource_bytes" => 16384,
+                "frame_bytes" => 8192,
+                "refresh_mhz" => 60000,
+                _ => return Ok(BoundParam::NoSchema),
+            }))
+        }
+    }
+
+    /// `doc`, declaring `sent`, wired to `consumer`'s `draw` port.
+    fn into_consumer(sent: &str, consumer: Manifest, st7701s: bool) -> Result<()> {
+        let (cfg, m) = graph(
+            &[
+                ("doc", port("output", "VideoDraw", sent)),
+                ("panel", consumer),
+            ],
+            json!([{"from": "doc.p", "to": "panel.draw"}]),
+        );
+        validate_port_facts(&cfg, &m, &defaults_of(st7701s))
+    }
+
+    /// Stage 5c: a producer that may open a group (`layer`) is refused by
+    /// `st7701s`'s default `panel` build, which has no group buffer, and
+    /// admitted by its `full` build; `draw_raster`'s default `full` build
+    /// admits it and its `panel` build refuses it. Each refusal names the
+    /// op and the edge.
+    #[test]
+    fn a_producer_declaring_layer_needs_a_consumer_variant_with_group_buffers() {
+        const SENT: &str = "ops = [\"fill_rect\", \"fill_path\", \"layer\"]\nlayer_depth = 1";
+        for (path, st, refusing, admitting) in [
+            (ST7701S, true, "panel", "full"),
+            (DRAW_RASTER, false, "panel", "full"),
+        ] {
+            let e = into_consumer(SENT, shipped(path, refusing), st)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("layer") && e.contains("doc.p") && e.contains("panel.draw"),
+                "{path} {refusing}: {e}"
+            );
+            into_consumer(SENT, shipped(path, admitting), st)
+                .unwrap_or_else(|e| panic!("{path} {admitting}: {e}"));
+        }
+        // The default variant of each is the one the ruling names.
+        let default_of = |path: &str| {
+            let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(path);
+            let m = Manifest::from_toml_for_target(&at, Some("thumbv8m")).expect("parses");
+            m.variants
+                .iter()
+                .find(|v| v.default)
+                .map(|v| v.name.clone())
+                .expect("a default variant")
+        };
+        assert_eq!(default_of(ST7701S), "panel");
+        assert_eq!(default_of(DRAW_RASTER), "full");
+    }
+
+    /// What each variant admits is exactly its build's: every buffer-free
+    /// op is admitted by all four, a mask or clip path only by the `full`
+    /// builds within their depths, and stops past each build's
+    /// `gradient_stops` are refused.
+    #[test]
+    fn each_consumer_variant_admits_exactly_what_it_draws() {
+        let buffer_free = "ops = [\"fill_rect\", \"fill_path\", \"stroke_path\", \"pixmap\", \
+                           \"transform\", \"alpha\", \"gradient_linear\", \"gradient_radial\", \
+                           \"gradient_sweep\", \"pattern\", \"dash\", \"shadow\", \"palette\"]\n\
+                           gradient_stops = 16";
+        let masked = "ops = [\"fill_rect\", \"fill_path\", \"layer\", \"mask\", \"clip_path\"]\n\
+                      layer_depth = 1\nmask_depth = 1\nclip_paths = 1";
+        for (path, st) in [(ST7701S, true), (DRAW_RASTER, false)] {
+            for variant in ["panel", "full"] {
+                into_consumer(buffer_free, shipped(path, variant), st)
+                    .unwrap_or_else(|e| panic!("{path} {variant}: {e}"));
+            }
+            into_consumer(masked, shipped(path, "full"), st)
+                .unwrap_or_else(|e| panic!("{path} full: {e}"));
+            assert!(into_consumer(masked, shipped(path, "panel"), st).is_err());
+        }
+        // Depths past the defaults' facts are refused by the full builds.
+        let deep =
+            |d: u32| format!("ops = [\"fill_rect\", \"fill_path\", \"layer\"]\nlayer_depth = {d}");
+        into_consumer(&deep(4), shipped(DRAW_RASTER, "full"), false).unwrap();
+        assert!(into_consumer(&deep(5), shipped(DRAW_RASTER, "full"), false).is_err());
+        assert!(into_consumer(&deep(2), shipped(ST7701S, "full"), true).is_err());
+        // Stops: draw_raster's full build takes 32, its panel and both
+        // st7701s builds 16.
+        let stops =
+            |n: u32| format!("ops = [\"fill_rect\", \"gradient_linear\"]\ngradient_stops = {n}");
+        into_consumer(&stops(32), shipped(DRAW_RASTER, "full"), false).unwrap();
+        for (path, variant, st) in [
+            (DRAW_RASTER, "panel", false),
+            (ST7701S, "panel", true),
+            (ST7701S, "full", true),
+        ] {
+            into_consumer(&stops(16), shipped(path, variant), st).unwrap();
+            assert!(
+                into_consumer(&stops(17), shipped(path, variant), st).is_err(),
+                "{path} {variant}"
+            );
+        }
+    }
+
+    /// The `full` builds' buffers are heap terms of their own: the
+    /// arithmetic the manifests state, present in `full` and absent from
+    /// `panel`.
+    #[test]
+    fn the_buffer_terms_are_the_full_builds_alone() {
+        let terms = |path: &str, variant: &str| -> Vec<(u8, u32, u32)> {
+            shipped(path, variant)
+                .heap_per_param
+                .expect("a heap rule")
+                .params
+                .iter()
+                .map(|t| (t.tag, t.default, t.bytes_each))
+                .collect()
+        };
+        for (path, tags) in [
+            (DRAW_RASTER, [(34, 4), (35, 2), (36, 8)]),
+            (ST7701S, [(32, 1), (33, 1), (34, 1)]),
+        ] {
+            let full = terms(path, "full");
+            let panel = terms(path, "panel");
+            for ((tag, default), each) in tags.iter().zip([30720, 7680, 7680]) {
+                assert!(full.contains(&(*tag, *default, each)), "{path} {tag}");
+                assert!(panel.iter().all(|t| t.0 != *tag), "{path} panel {tag}");
+            }
+            assert_eq!(full.len(), panel.len() + 3, "{path}");
+        }
+    }
+
+    /// The paint-state ops (RFC §19) are ordinary set facts across an
+    /// edge: a producer that may send TRANSFORM is refused by a consumer
+    /// whose `ops` lack `transform`, and admitted by one that draws it;
+    /// the layer, clip-path and stop counts are ceilings.
+    #[test]
+    fn a_producer_declaring_transform_needs_a_consumer_that_draws_it() {
+        let edge = |sent: &str, taken: &str| {
+            let (cfg, m) = graph(
+                &[
+                    ("doc", port("output", "VideoDraw", sent)),
+                    ("panel", port("input", "VideoDraw", taken)),
+                ],
+                json!([{"from": "doc.p", "to": "panel.p"}]),
+            );
+            validate_port_facts(&cfg, &m, &no_bound_params).map_err(|e| e.to_string())
+        };
+        let sent = "ops = [\"fill_path\", \"transform\"]";
+        let e = edge(sent, "ops = [\"fill_path\"]").unwrap_err();
+        assert!(
+            e.contains("transform") && e.contains("doc.p") && e.contains("panel.p"),
+            "{e}"
+        );
+        edge(sent, "ops = [\"fill_path\", \"transform\"]").unwrap();
+        let e = edge(
+            "ops = [\"fill_path\", \"gradient_linear\"]\ngradient_stops = 20",
+            "ops = [\"fill_path\", \"gradient_linear\"]\ngradient_stops = 16",
+        )
+        .unwrap_err();
+        assert!(e.contains("gradient_stops"), "{e}");
+        let e = edge(
+            "ops = [\"layer\"]\nlayer_depth = 3",
+            "ops = [\"fill_path\", \"layer\"]\nlayer_depth = 2",
+        )
+        .unwrap_err();
+        assert!(e.contains("layer_depth"), "{e}");
+        edge(
+            "ops = [\"layer\", \"clip_path\"]\nlayer_depth = 2\nclip_paths = 1",
+            "ops = [\"fill_path\", \"layer\", \"clip_path\"]\nlayer_depth = 2\nclip_paths = 4",
+        )
+        .unwrap();
     }
 
     /// Subset, not intersection: a demuxer that MAY emit MP3 must not bind an
@@ -8296,6 +8612,7 @@ mod framed_edge_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 
@@ -9387,6 +9704,7 @@ mod record_limit_tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 

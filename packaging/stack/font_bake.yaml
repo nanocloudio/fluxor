@@ -1,19 +1,31 @@
 # Fluxor's font baker as a build-time stack: a font in (TrueType, OpenType
-# with CFF outlines, or either wrapped in WOFF 1.0 or WOFF 2.0), a glyph
-# pack out (`abi::contracts::glyph_pack`, docs/architecture/stacks.md,
-# Build-time assets).
+# with CFF outlines, a bitmap-only colour font, or any wrapped in WOFF 1.0
+# or WOFF 2.0), a glyph pack out (`abi::contracts::glyph_pack`,
+# docs/architecture/stacks.md, Build-time assets).
 #
 # Fits the `font_baker` name a graph's asset builds through
 # (`build: "@font_baker"`), which follows the build-step interface: `input`
 # is the absolute path of the asset's `from`, the font file the project
 # supplies (Fluxor ships none); `output` carries the pack, `diagnostics` one
-# line per error, and `exit` the exit code, 0 for a pack.
+# line per error, and `exit` the exit code, 0 for a pack. The params are
+# the module's (modules/foundation/font_bake/manifest.toml): `chars_from`
+# names a text file, usually an earlier asset (`${asset:<name>}`), whose
+# every character is kept with `chars`; `format: picture` bakes any outline
+# font's glyphs as paths held to the consumer's `path_commands` and
+# `path_edges` (and `gradient_stops`, `layer_depth`, `clip_paths`);
+# `raster: core` bakes a8 through the core's coverage. A `COLR` font bakes
+# `rgba8` through the core too, its text-colour layers in `current_color`
+# and in palette `palette`; `palettes` appends palettes derived from the
+# font's (`light; 3:0=#ff0000`).
 #
 #   assets:
+#     - name: page.txt
+#       from: ../documents/page.txt
 #     - name: sans.gpk
 #       build: "@font_baker"
 #       from: ../fonts/DejaVuSans.ttf
-#       params: { sizes: "13,16,24", scales: "1,2", chars: "U+0020-00FF" }
+#       params: { sizes: "13,16,24", scales: "1,2", chars: "U+0020-00FF",
+#                 chars_from: "${asset:page.txt}" }
 stack: font_bake
 version: 0.1.0
 
@@ -34,6 +46,48 @@ params:
   chars:
     type: string
     default: ""
+  chars_from:
+    type: string
+    default: ""
+  raster:
+    type: string
+    default: area
+  path_commands:
+    type: integer
+    default: 65535
+    min: 1
+    max: 65535
+  path_edges:
+    type: integer
+    default: 65536
+    min: 1
+    max: 65536
+  current_color:
+    type: string
+    default: ""
+  palettes:
+    type: string
+    default: ""
+  palette:
+    type: integer
+    default: 0
+    min: 0
+    max: 65535
+  gradient_stops:
+    type: integer
+    default: 255
+    min: 1
+    max: 255
+  layer_depth:
+    type: integer
+    default: 255
+    min: 0
+    max: 255
+  clip_paths:
+    type: integer
+    default: 255
+    min: 0
+    max: 255
 
 exports:
   output: font_bake.output
@@ -47,3 +101,13 @@ modules:
     scales: ${param:scales}
     format: ${param:format}
     chars: ${param:chars}
+    chars_from: ${param:chars_from}
+    raster: ${param:raster}
+    path_commands: ${param:path_commands}
+    path_edges: ${param:path_edges}
+    current_color: ${param:current_color}
+    palettes: ${param:palettes}
+    palette: ${param:palette}
+    gradient_stops: ${param:gradient_stops}
+    layer_depth: ${param:layer_depth}
+    clip_paths: ${param:clip_paths}

@@ -741,8 +741,40 @@ pub fn publish_project_into(
 
     // Runtimes ([`runtimes_to_publish`]): `[project].runtimes` binaries,
     // and for fluxor the CLI and every board's kernel image.
+    //
+    // In the tree that builds the CLI, `fluxor build` builds every one of
+    // them and records the sources it built them from
+    // ([`RUNTIMES_STAMP`]); a runtime that is missing, or was built from
+    // other sources than the tree's, is refused rather than published at
+    // this tree's epoch. Each carries that inputs digest.
     if want("runtime") {
-        for (target, name, placement) in runtimes_to_publish(&pr, &identity)? {
+        let expected = runtimes_to_publish(&pr, &identity)?;
+        let runtime_inputs = if crate::tree_cli::is_cli_tree(&pr) {
+            let inputs = runtime_inputs_digest(&pr)?;
+            let refusals = runtime_refusals(
+                &expected,
+                |(target, name, placement)| placement.path(&pr, target, name).is_file(),
+                read_runtimes_stamp(&pr).as_ref(),
+                &inputs,
+            );
+            if !refusals.is_empty() {
+                let refusal = format!(
+                    "{}'s runtimes are not all built from this tree, and a publish ships \
+                     every one:\n  {}\nrun `make` (`fluxor build`), which builds them all and \
+                     records the sources it built them from, then publish",
+                    identity.name,
+                    refusals.join("\n  ")
+                );
+                if !mode.dry_run {
+                    return Err(Error::Config(refusal));
+                }
+                println!("\nthe publish would refuse: {refusal}");
+            }
+            Some(inputs)
+        } else {
+            None
+        };
+        for (target, name, placement) in expected {
             let bin = placement.path(&pr, &target, &name);
             if WASM_HOST_FILES.contains(&name.as_str()) {
                 if !placement.path(&pr, &target, WASM_KERNEL).is_file() {
@@ -770,9 +802,7 @@ pub fn publish_project_into(
                 provenance: "local-build",
                 source_rev: rev.as_deref(),
                 abi_surface_hex: &epoch_hex,
-                // The binary layer digest is the input digest for a
-                // runtime — a separate tree hash would say less.
-                input_digest_hex: None,
+                input_digest_hex: runtime_inputs.as_deref(),
                 ci_digest_hex: None,
             };
             prepared.push(store.prepare_runtime(
@@ -974,6 +1004,10 @@ pub const WASM_HOST_FILES: [&str; 6] = [
     "browser_surface.css",
 ];
 
+/// One runtime a project publishes: `(target, name, placement)`, the target
+/// a host or foreign triple or, for a board kernel image, the board id.
+pub type Runtime = (String, String, crate::oci_store::RuntimePlacement);
+
 /// Every runtime a project publishes, as `(target, name, placement)`:
 /// its `[project].runtimes` binaries ([`runtime_entry`]); for fluxor, the
 /// CLI, the browser host files ([`WASM_HOST_FILES`]) beside each wasm
@@ -982,10 +1016,13 @@ pub const WASM_HOST_FILES: [&str; 6] = [
 /// target registry, so a consumer builds a firmware image, runs a board's
 /// rig scenario and serves a browser page from what `fluxor sync`
 /// materialises, with no Fluxor checkout.
-fn runtimes_to_publish(
+///
+/// The one enumeration: `fluxor publish` ships exactly these, and the
+/// lifecycle `fluxor build` of the CLI's tree builds exactly these.
+pub fn runtimes_to_publish(
     pr: &Path,
     identity: &crate::project::ProjectIdentity,
-) -> Result<Vec<(String, String, crate::oci_store::RuntimePlacement)>> {
+) -> Result<Vec<Runtime>> {
     use crate::oci_store::RuntimePlacement;
     let mut names = identity.runtimes.clone();
     if identity.name == "fluxor" && !names.iter().any(|n| n == "fluxor") {
@@ -1030,13 +1067,13 @@ fn require_host_file_current(pr: &Path, built: &Path, name: &str) -> Result<()> 
     match std::fs::read(built) {
         Ok(bytes) if bytes == tree => Ok(()),
         Ok(_) => Err(Error::Config(format!(
-            "{} is not the tree's {WASM_HOST_SOURCE}/{name} — run `make firmware TARGET=wasm` \
+            "{} is not the tree's {WASM_HOST_SOURCE}/{name} — run `make` (`fluxor build`) \
              before publishing",
             built.display()
         ))),
         Err(_) => Err(Error::Config(format!(
-            "the wasm kernel is built but {} is not beside it — run \
-             `make firmware TARGET=wasm` before publishing",
+            "the wasm kernel is built but {} is not beside it — run `make` \
+             (`fluxor build`) before publishing",
             built.display()
         ))),
     }
@@ -1310,13 +1347,16 @@ fn tags_left_behind(
         }
         let reference = &d.annotations[ANN_REF_NAME];
         let short = &epoch[..epoch.len().min(12)];
-        let remedy = match body.strip_prefix("fluxor/run/").and_then(|rest| {
+        let remedy = if body.strip_prefix("fluxor/run/").is_some_and(|rest| {
             BOARD_KERNEL_FILES
                 .iter()
-                .find_map(|f| rest.strip_prefix(f).and_then(|r| r.strip_prefix('-')))
+                .any(|f| rest.strip_prefix(f).is_some_and(|r| r.starts_with('-')))
         }) {
-            Some(board) => format!("build it: `make firmware TARGET={board}`"),
-            None => "not built, or a kind this publish leaves out".to_string(),
+            "a board kernel: `make` (`fluxor build`) builds it".to_string()
+        } else {
+            "not built, or a kind this publish leaves out: `make` (`fluxor build`) builds \
+             everything a publish ships"
+                .to_string()
         };
         out.push(format!("{reference} (at {short}): {remedy}"));
     }
@@ -1340,6 +1380,187 @@ pub fn write_ci_green_stamp(project_root: &Path) -> Result<PathBuf> {
     }
     std::fs::write(&path, text).map_err(Error::Io)?;
     Ok(path)
+}
+
+/// Where the lifecycle `fluxor build` of the CLI's tree records the runtimes
+/// it built and the sources it built them from, relative to the root.
+/// `fluxor publish` reads it to refuse a runtime the build did not make from
+/// the tree as it stands.
+pub const RUNTIMES_STAMP: &str = "target/fluxor/.runtimes.toml";
+
+/// Directories the runtimes of the CLI's tree are built from, each hashed
+/// under its own path:
+///
+/// - `src/` — the kernel crate every board kernel, the wasm kernel and
+///   each process host's runtime binary compile, the browser host files
+///   among it;
+/// - `crates/` — the ABI, SDK, runtime, contracts, launcher and UEFI loader
+///   crates the kernels and the CLI link;
+/// - `hosts/` — each process host's lane and provider binaries;
+/// - `targets/` — the board, silicon and host descriptors the kernel's
+///   build script and `tools/firmware.sh` read (features, link origins,
+///   board facts);
+/// - `linker/` and `firmware/` — the link scripts and the boot blobs the
+///   kernel's build script takes in;
+/// - `tools/src/`, `tools/rig-observers/` — the CLI and the rig observers;
+/// - `tools/img/` — the image checks `tools/firmware.sh` holds every RP
+///   kernel to.
+///
+/// `tools/tests/`, `tools/ci/` and the bench trees are not inputs of any
+/// binary, and are left out so editing a test does not stale a build.
+const RUNTIME_INPUT_TREES: [&str; 9] = [
+    "src",
+    "crates",
+    "hosts",
+    "targets",
+    "linker",
+    "firmware",
+    "tools/src",
+    "tools/rig-observers",
+    "tools/img",
+];
+
+/// Single files the runtimes are built from: the root package's manifest,
+/// lockfile and build script, the cargo configuration (host RUSTFLAGS, the
+/// default target), the toolchain file, the CLI's manifest and build script,
+/// and the script that builds every kernel.
+const RUNTIME_INPUT_FILES: [&str; 8] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    ".cargo/config.toml",
+    "rust-toolchain.toml",
+    "tools/Cargo.toml",
+    "tools/build.rs",
+    "tools/firmware.sh",
+];
+
+/// The parts [`runtime_inputs_digest`] hashes, those present in the tree.
+fn runtime_input_parts(pr: &Path) -> SourceParts {
+    let mut parts: SourceParts = Vec::new();
+    for rel in RUNTIME_INPUT_TREES {
+        let dir = pr.join(rel);
+        if dir.is_dir() {
+            parts.push((dir, Some(rel)));
+        }
+    }
+    for rel in RUNTIME_INPUT_FILES {
+        let file = pr.join(rel);
+        if file.is_file() {
+            parts.push((file, Some(rel)));
+        }
+    }
+    parts
+}
+
+/// One token-canonical digest over everything the runtime set is built
+/// from ([`RUNTIME_INPUT_TREES`], [`RUNTIME_INPUT_FILES`]).
+///
+/// One digest for the whole set, not one per runtime: the kernels, the
+/// hosted runtime and the CLI share most of these sources (`src/`, the
+/// crates, the target registry), `fluxor build` builds the set as a whole,
+/// and a publish ships it as a whole, so a per-runtime digest would name no
+/// remedy the single one does not.
+///
+/// Python's bytecode caches are left out: running the image checks writes
+/// them beside the scripts mid-build, and they are no source.
+pub fn runtime_inputs_digest(pr: &Path) -> Result<String> {
+    let files: Vec<(String, Vec<u8>)> = collect_source(&runtime_input_parts(pr))?
+        .into_iter()
+        .filter(|(path, _)| !path.split('/').any(|part| part == "__pycache__"))
+        .collect();
+    Ok(input_digest_hex(&files))
+}
+
+/// What [`RUNTIMES_STAMP`] records: the inputs digest the runtimes were
+/// built at and each runtime built, as `<target>/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimesStamp {
+    pub inputs: String,
+    pub runtimes: std::collections::BTreeSet<String>,
+}
+
+/// A runtime's key in [`RuntimesStamp::runtimes`].
+pub fn runtime_key(target: &str, name: &str) -> String {
+    format!("{target}/{name}")
+}
+
+/// Record a runtime build: `runtimes`, built from sources at `inputs`.
+pub fn write_runtimes_stamp(pr: &Path, inputs: &str, runtimes: &[Runtime]) -> Result<PathBuf> {
+    let path = pr.join(RUNTIMES_STAMP);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(Error::Io)?;
+    }
+    let mut text = String::from(
+        "# Written by `fluxor build` once it built every runtime `fluxor publish` ships:\n\
+         # the digest of the sources they were built from, and each runtime built.\n\
+         # `fluxor publish` refuses a runtime missing here or built at another digest.\n",
+    );
+    text.push_str(&format!("inputs = \"{inputs}\"\n"));
+    text.push_str("runtimes = [\n");
+    let keys: std::collections::BTreeSet<String> = runtimes
+        .iter()
+        .map(|(target, name, _)| runtime_key(target, name))
+        .collect();
+    for key in keys {
+        text.push_str(&format!("    \"{key}\",\n"));
+    }
+    text.push_str("]\n");
+    std::fs::write(&path, text).map_err(Error::Io)?;
+    Ok(path)
+}
+
+/// The recorded runtime build, or `None` when there is none or it does not
+/// read as one: either way nothing vouches for the runtimes on disk.
+pub fn read_runtimes_stamp(pr: &Path) -> Option<RuntimesStamp> {
+    #[derive(serde::Deserialize)]
+    struct Raw {
+        inputs: String,
+        runtimes: Vec<String>,
+    }
+    let text = std::fs::read_to_string(pr.join(RUNTIMES_STAMP)).ok()?;
+    let raw: Raw = toml::from_str(&text).ok()?;
+    Some(RuntimesStamp {
+        inputs: raw.inputs,
+        runtimes: raw.runtimes.into_iter().collect(),
+    })
+}
+
+/// Why the `expected` runtimes cannot publish, one line each: a runtime
+/// not on disk (`built` says which are), no recorded build, a build from
+/// other sources than the tree's `inputs`, or a runtime the recorded build
+/// did not make. Empty when every runtime is the tree's.
+fn runtime_refusals(
+    expected: &[Runtime],
+    built: impl Fn(&Runtime) -> bool,
+    stamp: Option<&RuntimesStamp>,
+    inputs: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = expected
+        .iter()
+        .filter(|r| !built(r))
+        .map(|(target, name, _)| format!("{}: not built", runtime_key(target, name)))
+        .collect();
+    let short = |d: &str| d.chars().take(12).collect::<String>();
+    match stamp {
+        None => out.push(format!(
+            "no runtime build is recorded ({RUNTIMES_STAMP} is absent or unreadable)"
+        )),
+        Some(stamp) if stamp.inputs != inputs => out.push(format!(
+            "the runtimes were built from other sources than the tree's (built at {}, \
+             the tree is at {})",
+            short(&stamp.inputs),
+            short(inputs)
+        )),
+        Some(stamp) => out.extend(
+            expected
+                .iter()
+                .map(|(target, name, _)| runtime_key(target, name))
+                .filter(|key| !stamp.runtimes.contains(key))
+                .map(|key| format!("{key}: not made by the recorded runtime build")),
+        ),
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2008,12 +2229,11 @@ mod tests {
         assert!(before == after, "a refused publish writes nothing");
     }
 
-    /// A board kernel left behind names the build that brings it current;
-    /// another project's tags, moving tags and tags at the publish's
-    /// epoch are not left behind; an artefact's `:latest` and `:<version>`
-    /// make one line.
+    /// A tag left behind names `make` as what brings it current; another
+    /// project's tags, moving tags and tags at the publish's epoch are not
+    /// left behind; an artefact's `:latest` and `:<version>` make one line.
     #[test]
-    fn a_board_kernel_left_behind_names_its_firmware_build() {
+    fn a_tag_left_behind_names_the_lifecycle_build() {
         use super::tags_left_behind;
         use crate::oci_store::{Descriptor, ANN_PROJECT, ANN_REF_NAME};
         let tag = |project: &str, r: &str| {
@@ -2061,10 +2281,11 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                "aarch64/dns:0.0.1 (at aaaaaaaaaaaa): not built, or a kind this publish leaves out"
+                "aarch64/dns:0.0.1 (at aaaaaaaaaaaa): not built, or a kind this publish leaves \
+                 out: `make` (`fluxor build`) builds everything a publish ships"
                     .to_string(),
-                "fluxor/run/firmware.bin-pi5:0.0.1 (at aaaaaaaaaaaa): build it: `make firmware \
-                 TARGET=pi5`"
+                "fluxor/run/firmware.bin-pi5:0.0.1 (at aaaaaaaaaaaa): a board kernel: `make` \
+                 (`fluxor build`) builds it"
                     .to_string(),
             ]
         );
@@ -2304,5 +2525,132 @@ mod tests {
         ] {
             assert!(super::runtime_entry(bad, host).is_err(), "{bad:?}");
         }
+    }
+
+    /// The runtime stamp reads back what it recorded, and a publish of the
+    /// CLI's tree refuses a runtime that is missing, a tree with no recorded
+    /// build, a build from other sources and a runtime the build did not
+    /// make, each naming it.
+    #[test]
+    fn a_missing_or_stale_runtime_is_refused() {
+        use super::{
+            read_runtimes_stamp, runtime_refusals, write_runtimes_stamp, Runtime, RUNTIMES_STAMP,
+        };
+        use crate::oci_store::RuntimePlacement;
+        let scratch = tempfile::tempdir().unwrap();
+        let pr = scratch.path();
+        let expected: Vec<Runtime> = vec![
+            (
+                "x86_64-unknown-hostos".into(),
+                "fluxor".into(),
+                RuntimePlacement::Release,
+            ),
+            ("pi5".into(), "firmware.bin".into(), RuntimePlacement::Board),
+        ];
+        let inputs = "ab".repeat(32);
+        assert_eq!(read_runtimes_stamp(pr), None);
+        write_runtimes_stamp(pr, &inputs, &expected).unwrap();
+        let stamp = read_runtimes_stamp(pr).unwrap();
+        assert_eq!(stamp.inputs, inputs);
+        assert!(stamp.runtimes.contains("pi5/firmware.bin"), "{stamp:?}");
+
+        let all = |_: &Runtime| true;
+        assert!(runtime_refusals(&expected, all, Some(&stamp), &inputs).is_empty());
+
+        let no_pi5 = |r: &Runtime| r.0 != "pi5";
+        assert_eq!(
+            runtime_refusals(&expected, no_pi5, Some(&stamp), &inputs),
+            vec!["pi5/firmware.bin: not built".to_string()]
+        );
+
+        let got = runtime_refusals(&expected, all, None, &inputs);
+        assert!(got[0].contains(RUNTIMES_STAMP), "{got:?}");
+
+        let got = runtime_refusals(&expected, all, Some(&stamp), &"cd".repeat(32));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(
+            got[0].contains("abababababab") && got[0].contains("cdcdcdcdcdcd"),
+            "{got:?}"
+        );
+
+        let mut more = expected.clone();
+        more.push((
+            "pico2w".into(),
+            "firmware.bin".into(),
+            RuntimePlacement::Board,
+        ));
+        assert_eq!(
+            runtime_refusals(&more, all, Some(&stamp), &inputs),
+            vec!["pico2w/firmware.bin: not made by the recorded runtime build".to_string()]
+        );
+    }
+
+    /// The inputs digest moves with a kernel source and the board registry,
+    /// and not with a test of the tools or a Python bytecode cache.
+    #[test]
+    fn the_runtime_inputs_digest_covers_what_the_runtimes_are_built_from() {
+        use super::runtime_inputs_digest;
+        let scratch = tempfile::tempdir().unwrap();
+        let pr = scratch.path();
+        for (rel, body) in [
+            ("src/lib.rs", "pub fn k() {}\n"),
+            ("targets/boards/pi5.toml", "[board]\n"),
+            ("tools/firmware.sh", "#!/bin/bash\n"),
+            ("tools/tests/t.rs", "#[test]\nfn t() {}\n"),
+            ("tools/img/__pycache__/c.pyc", "bytecode"),
+        ] {
+            std::fs::create_dir_all(pr.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(pr.join(rel), body).unwrap();
+        }
+        let base = runtime_inputs_digest(pr).unwrap();
+        std::fs::write(pr.join("tools/tests/t.rs"), "#[test]\nfn u() {}\n").unwrap();
+        std::fs::write(pr.join("tools/img/__pycache__/c.pyc"), "other").unwrap();
+        assert_eq!(runtime_inputs_digest(pr).unwrap(), base);
+        std::fs::write(pr.join("src/lib.rs"), "pub fn k2() {}\n").unwrap();
+        let moved = runtime_inputs_digest(pr).unwrap();
+        assert_ne!(moved, base);
+        std::fs::write(
+            pr.join("targets/boards/pi5.toml"),
+            "[board]\nsilicon = \"x\"\n",
+        )
+        .unwrap();
+        assert_ne!(runtime_inputs_digest(pr).unwrap(), moved);
+    }
+
+    /// In the CLI's tree a publish with an unbuilt runtime is refused,
+    /// naming `make`, and writes nothing.
+    #[test]
+    fn the_cli_tree_refuses_to_publish_an_unbuilt_runtime() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pr = scratch.path().join("fluxor");
+        std::fs::create_dir_all(pr.join("tools")).unwrap();
+        std::fs::write(
+            pr.join("fluxor.toml"),
+            "[project]\nname = \"fluxor\"\nversion = \"0.0.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pr.join("tools/Cargo.toml"),
+            "[package]\nname = \"fluxor-tools\"\n",
+        )
+        .unwrap();
+        let store_dir = scratch.path().join("store");
+        let _env = crate::oci_store::test_env_lock();
+        std::env::set_var("FLUXOR_STORE", &store_dir);
+        std::env::set_var("FLUXOR_WORKSPACE", scratch.path().join("no-workspace.toml"));
+        let got = publish_project_to_store(&pr, &["runtime"], false);
+        std::env::remove_var("FLUXOR_STORE");
+        std::env::remove_var("FLUXOR_WORKSPACE");
+        let err = got.unwrap_err().to_string();
+        assert!(
+            err.contains("/fluxor: not built") && err.contains("`make`"),
+            "{err}"
+        );
+        assert!(
+            !store_dir.join("index.json").exists() || {
+                let store = crate::oci_store::OciStore::open(&store_dir).unwrap();
+                store.resolve("fluxor/meta:latest").is_err()
+            }
+        );
     }
 }

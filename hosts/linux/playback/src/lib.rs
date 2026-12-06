@@ -18,14 +18,25 @@
 //! - `raw`: the samples alone;
 //! - `null`: nowhere, at the stream's rate.
 //!
-//! Every mode but `playback` is paced by the clock: a stream plays once it
-//! has gathered its lead (`sink::LEAD_US`), as a device's buffer lets it,
-//! and from the first stream's start the sink takes what is due; between
-//! streams a file mode writes silence for what is due. So a file is real
-//! time long from its first sample, a stream lands in it whole, and the
-//! stream clock means the same in every mode: frames consumed at the
-//! format's rate. A sink stopped while it holds samples writes them all
-//! before it closes its file.
+//! Every mode but `playback` is paced as `pace` says (`sink::Pace`):
+//!
+//! - `clock` (the default): a stream plays once it has gathered its lead
+//!   (`sink::LEAD_US`), as a device's buffer lets it, and from the first
+//!   stream's start the sink takes what is due; between streams a file
+//!   mode writes silence for what is due. So a file is real time long from
+//!   its first sample, a stream lands in it whole, and the stream clock
+//!   means the same as in `playback`: frames consumed at the format's rate.
+//! - `input`: every sample record is written whole as it arrives, with no
+//!   lead, no silence fill and no gap between streams, so a file is a pure
+//!   function of the stream (two runs of one stream give one file, byte for
+//!   byte) and a WAV header is final at close. The stream clock counts the
+//!   frames written. A producer that paces itself on this sink's
+//!   `STREAM_TIME` waits for frames only its own writes advance, so under
+//!   `input` it **deadlocks**: pace such a producer on another clock, or
+//!   leave the sink on `clock`.
+//!
+//! A sink stopped while it holds samples writes them all before it closes
+//! its file.
 //!
 //! It serves `stream_clock` for the graph: the frames consumed, at the
 //! configured rate, from when the stream started in the runtime's time (0

@@ -1,0 +1,24 @@
+version = "1.0.0"
+hardware_targets = ["rp2350", "rp2040", "bcm2712", "process"]
+
+# Holds the claim that a module built for size (`opt_level = "z"`) may hold
+# a dense `match` whose arms are literals -- `&'static str` and function
+# pointers -- on every PIC ABI. At `z` LLVM would lower each such `match`
+# to a lookup table of absolute addresses, which the loader never
+# relocates; the build turns that conversion off, and `fluxor modules
+# build` refuses what it does not catch. On its first step the probe takes
+# every arm of each `match` through an index the compiler cannot see,
+# checks the answers against the same arms taken at compile time, and says
+# which held.
+#
+#   [switch_probe] ok names <sum>       every `&str` arm read its own bytes
+#   [switch_probe] BAD names <sum>      one did not
+#   [switch_probe] ok ops <sum>         every `fn` arm ran as itself
+#   [switch_probe] BAD ops <sum>        one did not
+#   [switch_probe] done                 both held
+
+[build]
+opt_level = "z"
+
+[observability]
+exempt = "size-build fixture; its '[switch_probe]' lines are the observable, read by the modules-build gate and the rig"

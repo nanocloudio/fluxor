@@ -12,7 +12,7 @@
 //! | `volume_root` (one per root) | spawner, `--volume-root` (default: the mount root) | the trees `fs` serves; nothing outside them is reached |
 //! | `mount_ns` | spawner | `<device>:<inode>` of the spawner's mount namespace, which the provider must share |
 //! | `tree_root` | spawner, `--tree-root` (default `/var/lib/fluxor/trees`) | where every `host_tree` tree lies; neither beneath nor above the mount root or a volume root, so no other contract reaches a tree; none told, `host_tree` is not served |
-//! | `tool_dir` | spawner, `--volume-tool-dir` (default `/usr/sbin`) | where the device ops' host tools are run from; a directory only the host's root may change |
+//! | `tool_dir` | spawner, `--volume-tool-dir` (default `/usr/sbin`) | where the device ops' host tools are run from: a directory only this user namespace's root may change — owned by uid 0 as the provider sees it, writable by neither its group nor others, every directory above it the same or (in a user namespace) owned by a user the namespace does not map — and each tool a regular file held the same way; checked at start (`mount::check_tool_dir`) and before each run, never waived. In a user namespace (an unprivileged rig, `unshare -U`) the host's `/usr/sbin` is owned by an unmapped user and refused: the rig names a directory of its own, holding the tools its device ops run (`nbd-client`, `blockdev`, `blkid`, `mkfs`, `fsck` and their `mkfs.<type>`/`fsck.<type>` helpers), empty when it runs none |
 //! | `node_volumes` | the image's record (`linux_volume`'s param) | devices this node serves itself that may be mounted all the same |
 
 use std::path::{Component, Path, PathBuf};

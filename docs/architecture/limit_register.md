@@ -1050,6 +1050,10 @@ SESSION_HEAP_BYTES | modules/foundation/tls/mod.rs | derived: the heap one `sess
 ANCHOR_HEAP_BYTES | modules/foundation/tls/mod.rs | derived: the heap one `anchors` slot takes (a MAX_CERT_LEN slot, its length, its staging slot where credentials rotate), asserted to the types and copied into the manifest's `[capacities]`
 CONT_WIRED_HEAP_BYTES | modules/foundation/tls/mod.rs | derived: the heap the wired continuity surface takes (scratch, inbox, record, redeliveries, MAX_TLS_SHADOWS shadows), asserted to the types and copied into the manifest's `heap_when_wired`
 TX_HOLD_HEAP_BYTES | modules/foundation/tls/mod.rs | mirror: TX_HOLD_SIZE as a per-target figure, asserted equal, copied into the manifest's `heap_when_wired`
+ID_INBOX_BYTES | modules/foundation/tls/mod.rs | derived: one `identity_cert` frame, its net_proto header and MAX_CERT_CHAIN_BYTES
+ID_INBOX_HEAP_BYTES | modules/foundation/tls/mod.rs | mirror: ID_INBOX_BYTES as a figure, asserted equal, copied into the manifest's `heap_when_wired`
+RSA_JOBS | modules/foundation/tls/mod.rs | build switch: one RSA verify job where the build links RSA chain verification (`X509_RSA`), none in `stream_client`; not a capacity
+DGRAM_PARTS | modules/foundation/tls/mod.rs | build switch: a session's datagram state is present (1) or compiled out of `stream_client` (0); not a capacity
 MAX_BLOCK_BYTES | modules/foundation/link/mod.rs | derived: MAX_BLOCK_SAMPLES in bytes (16-bit samples)
 MAX_WIRE_BUF | modules/foundation/link/mod.rs | derived: the wire frame of a MAX_BLOCK_SAMPLES block — header, payload, CRC, COBS overhead and two delimiters
 RX_ACCUM_SIZE | modules/foundation/link/mod.rs | derived: the receive accumulator, one MAX_WIRE_BUF frame

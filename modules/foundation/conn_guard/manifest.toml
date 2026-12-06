@@ -21,6 +21,9 @@ name = "frames_rx"
 direction = "input"
 content_type = "EthernetFrame"
 required = true
+# Every frame it admits leaves on frames_tx as it came: the build holds
+# this ring to at least the one it feeds.
+forwards = "frames_tx"
 buffer_size = { default = 4096, aarch64 = 262144 }
 
 [[ports]]

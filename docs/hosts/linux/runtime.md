@@ -24,11 +24,45 @@ It runs a node image with `--image`, and takes:
 | `--proc-allow` | the commands a node may run itself (`HOST_PROCESS`), none unless given |
 | `--mount-root` | the directory every `HOST_MOUNT` mount point lies under |
 | `--tree-root` | the directory every `host_tree` workload root is built under (default `/var/lib/fluxor/trees`), apart from the mount and volume roots |
+| `--volume-tool-dir` | where the volume provider's device tools are (default `/usr/sbin`); see [Without root](#without-root-a-user-namespace) |
 | `--drain-ms` | the drain deadline at a stop, default 10 s |
 
 `fluxor run --ca <pem>` and `fluxor exec --ca <pem>` add the PEM's
 certificates to the anchors of every client-mode `tls` and `quic` instance
 for that run. The node seals with `FLUXOR_SEAL_KEY`.
+
+## Without root: a user namespace
+
+A node a rig or an end-to-end run starts without root — under `unshare -Ur`
+or `unshare -Urn` — runs its volume provider in that user namespace, where
+the host's `/usr/sbin` is owned by a user the namespace does not map. The
+provider refuses it as its tool directory and the node does not start; no
+flag waives the check. Such a rig names a tool directory of its own with
+`fluxor-linux --volume-tool-dir <dir>`:
+
+- `<dir>` is owned by the rig's user (the namespace's root) and writable by
+  neither its group nor others (`0755` or tighter);
+- every directory above it is writable by neither its group nor others,
+  and owned by the rig's user or by a user the namespace does not map (`/`,
+  `/home`): not beneath `/tmp`, nor beneath a group-writable directory;
+- it holds the tools the rig's device ops run, by these names:
+  `nbd-client`, `blockdev`, `blkid`, `mkfs`, `fsck`, with the
+  `mkfs.<type>` and `fsck.<type>` helpers of the filesystems it makes and
+  checks (a tool's only search path is this directory). Each is a regular
+  file — a copy, not a link out of the directory — owned by the rig's user
+  and writable by neither group nor others. A rig that runs no device op
+  names an empty directory.
+
+```sh
+tools="$HOME/.local/share/fluxor-rig/tools"
+(umask 022 && mkdir -p "$tools")
+unshare -Urn fluxor-linux --image node.img --mount-root "$PWD/mnt" \
+  --volume-tool-dir "$tools"
+```
+
+The device ops themselves still need the host's privilege (attaching a
+network block device, mounting a block device's filesystem), which a user
+namespace does not give: an unprivileged rig exercises everything but them.
 
 ## Modules by role
 

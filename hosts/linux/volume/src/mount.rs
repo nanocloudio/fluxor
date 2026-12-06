@@ -45,8 +45,9 @@
 //! export, `blockdev --flushbufs`, `mkfs -t <ext*|xfs>` without discard and
 //! only on a device holding no signature, `fsck -p`, `blkid -p`), runs it
 //! by its path in the policy's tool directory (`tool_dir`, a directory only
-//! the host's root may change, checked at start; the binary checked so
-//! before each run, never a search-path lookup), with no environment but
+//! this user namespace's root may change, checked at start
+//! ([`check_tool_dir`]); the binary checked so before each run, never a
+//! search-path lookup), with no environment but
 //! that directory as its search path, no standard streams and no other
 //! descriptor, under the same device policy as `MOUNT` (the NBD ops on
 //! declared node volumes alone), off the lane's thread as a job. The
@@ -652,17 +653,82 @@ fn policy_device(nodes: &NodeVolumes, dev: &[u8], declared: bool) -> Result<Path
 /// policy's tool directory.
 pub const TOOLS: &[&str] = &["nbd-client", "blockdev", "blkid", "mkfs", "fsck"];
 
-/// Whether `st` is a file or directory no one but the host's root may
-/// change: owned by uid 0, writable by neither its group nor others.
+/// Whether `st` is a file or directory only this user namespace's root may
+/// change: owned by uid 0 as this process sees it, writable by neither its
+/// group nor others.
 fn root_held(st: &libc::stat) -> bool {
     st.st_uid == 0 && st.st_mode & 0o022 == 0
 }
 
-/// Check the policy's tool directory `dir`: an absolute directory that the
-/// host's root alone may change, as is every directory above it, so
-/// nothing but root can put another binary under a tool's name. `Err`
-/// says why not.
+/// This process's user namespace, as far as ownership is read through it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserNs {
+    /// The uid ranges it maps, `(inside, outside, count)`; `None` in the
+    /// initial user namespace, which maps every uid.
+    pub map: Option<Vec<(u32, u32, u32)>>,
+    /// The uid a file of an unmapped owner is shown as.
+    pub overflow_uid: u32,
+}
+
+impl UserNs {
+    /// The user namespace this process runs in.
+    pub fn own() -> UserNs {
+        let map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+        let overflow_uid = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(65534);
+        UserNs::parse(&map, overflow_uid)
+    }
+
+    /// The namespace `uid_map` (the text of `/proc/self/uid_map`) states.
+    pub fn parse(uid_map: &str, overflow_uid: u32) -> UserNs {
+        let ranges: Vec<(u32, u32, u32)> = uid_map
+            .lines()
+            .filter_map(|l| {
+                let mut w = l.split_whitespace().map(|v| v.parse::<u32>().ok());
+                Some((w.next()??, w.next()??, w.next()??))
+            })
+            .collect();
+        let initial = ranges == [(0, 0, u32::MAX)];
+        UserNs {
+            map: (!initial).then_some(ranges),
+            overflow_uid,
+        }
+    }
+
+    /// Whether a file shown as owned by `uid` is owned by a user this
+    /// namespace does not map: shown as the overflow uid, which the
+    /// namespace does not itself map.
+    pub fn unmapped(&self, uid: u32) -> bool {
+        let Some(map) = &self.map else {
+            return false;
+        };
+        uid == self.overflow_uid
+            && !map
+                .iter()
+                .any(|&(inside, _, n)| uid >= inside && uid - inside < n)
+    }
+}
+
+/// Check the policy's tool directory `dir`: an absolute directory only this
+/// user namespace's root may change — owned by uid 0 as this process sees
+/// it, writable by neither its group nor others — so nothing but that root
+/// can put another binary under a tool's name. Every directory above it is
+/// the same, or, in a user namespace other than the host's, owned by a user
+/// the namespace does not map and writable by neither its group nor others
+/// (nothing in the namespace may change it). The directory itself owned by
+/// an unmapped user (the host's `/usr/sbin` seen from `unshare -U`) is
+/// refused: the namespace's root does not hold it. `Err` says why not.
 pub fn check_tool_dir(dir: &Path) -> Result<(), String> {
+    check_tool_dir_in(dir, &UserNs::own())
+}
+
+/// [`check_tool_dir`] read through the user namespace `ns`.
+pub fn check_tool_dir_in(dir: &Path, ns: &UserNs) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err(format!("{} is not an absolute path", dir.display()));
+    }
     let mut at = Some(dir);
     while let Some(d) = at {
         let c = cstr(d).map_err(|_| format!("{} is not a path", d.display()))?;
@@ -676,11 +742,37 @@ pub fn check_tool_dir(dir: &Path) -> Result<(), String> {
                 std::io::Error::last_os_error()
             ));
         }
-        if st.st_mode & libc::S_IFMT != libc::S_IFDIR || !root_held(&st) {
+        let above = d != dir;
+        let what = if above {
+            "above the tool directory, "
+        } else {
+            ""
+        };
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(format!("{what}{} is not a directory", d.display()));
+        }
+        if st.st_mode & 0o022 != 0 {
             return Err(format!(
-                "{} is not a directory only the host's root may change",
+                "{what}{} is writable by its group or others",
                 d.display()
             ));
+        }
+        if st.st_uid != 0 {
+            if !ns.unmapped(st.st_uid) {
+                return Err(format!(
+                    "{what}{} is owned by uid {}, not this user namespace's root",
+                    d.display(),
+                    st.st_uid
+                ));
+            }
+            if !above {
+                return Err(format!(
+                    "{} is owned by an unmapped user: this provider runs in a user namespace \
+                     whose root does not own it; name a directory the namespace's root owns \
+                     with --volume-tool-dir",
+                    d.display()
+                ));
+            }
         }
         at = d.parent();
     }
@@ -689,7 +781,7 @@ pub fn check_tool_dir(dir: &Path) -> Result<(), String> {
 
 /// The tool `name` in `dir`, resolved beneath it (an alias inside the
 /// directory is followed, nothing that leaves it), which must be a regular
-/// file only the host's root may change; its path, or `DENIED`.
+/// file only this user namespace's root may change; its path, or `DENIED`.
 fn tool_path(dir: &Path, name: &str) -> Result<PathBuf, i32> {
     let d = std::fs::File::open(dir).map_err(|e| os_errno(&e))?;
     let n = CString::new(name).map_err(|_| answer::INVALID)?;

@@ -112,6 +112,28 @@ pub struct ModuleRef {
     pub digest: String,
 }
 
+/// A build-step stack an implementation pins (`buildStacks`): the stack a
+/// build step of its graph (`assets:` `build: "@<binding>"`) composes
+/// around, carried as the document [`build_stack_file`] names beside the
+/// graph, its digest the document's bytes. Its modules are among the
+/// implementation's `modules`. A launch composes the step from this
+/// document, never from the installing project's `[uses.stacks]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildStackRef {
+    /// The bound name the graph's build steps name (`@<binding>`).
+    pub binding: String,
+    /// The stack's own name (`stack:`).
+    pub stack: String,
+    pub digest: String,
+}
+
+/// The document a package carries the build-step stack bound to `binding`
+/// as, in its target directory and as the layer of the stored package.
+pub fn build_stack_file(binding: &str) -> String {
+    format!("stack.{binding}.yaml")
+}
+
 /// One bridge between an OCI-backed node's proxy port and a container endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -171,6 +193,9 @@ pub struct Implementation {
     /// declared in the manifest's `params`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<String>,
+    /// The build-step stacks its graph's `assets:` name, one per binding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_stacks: Vec<BuildStackRef>,
 }
 
 /// A parsed workload package manifest.
@@ -553,6 +578,25 @@ fn validate_implementation(
                 "{p}.modules[{j}] ({}): digest not sha256:",
                 md.name
             ));
+        }
+    }
+
+    for (j, bs) in imp.build_stacks.iter().enumerate() {
+        let at = format!("{p}.buildStacks[{j}] (@{})", bs.binding);
+        if !crate::stack::is_stack_name(&bs.binding) {
+            r.push(format!("{at}: binding is not a stack name"));
+        }
+        if !crate::stack::is_stack_name(&bs.stack) {
+            r.push(format!("{at}: stack {:?} is not a stack name", bs.stack));
+        }
+        if !is_sha256(&bs.digest) {
+            r.push(format!("{at}: digest not sha256:"));
+        }
+        if imp.build_stacks[..j]
+            .iter()
+            .any(|o| o.binding == bs.binding)
+        {
+            r.push(format!("{at}: the binding is pinned twice"));
         }
     }
 

@@ -17,6 +17,10 @@
 use super::seal_provenance::SealProvenance;
 use crate::arch::atomic::AtomicU32;
 
+/// A hosted runtime's step seam ([`HalOps::step_seam`]): runs a module
+/// entry and answers `false` when the module trapped inside it.
+pub type StepSeam = fn(&mut dyn FnMut()) -> bool;
+
 /// One platform's hardware.
 #[derive(Clone, Copy)]
 pub struct HalOps {
@@ -44,6 +48,12 @@ pub struct HalOps {
     /// `host_provider::STATE_BYTES`. `None` where the host runs no provider
     /// processes, and a host-provider module is refused there.
     pub host_provider: Option<&'static crate::kernel::exec::scheduler::NativeVtable>,
+    /// Where a module's trap returns to the step boundary on a hosted
+    /// runtime: runs the entry and answers `false` when the module trapped
+    /// inside it (the platform recorded the panic). `None` where a trap
+    /// returns through the protection backend's exception return or the
+    /// host's catch, and the entry is called directly.
+    pub step_seam: Option<StepSeam>,
 }
 
 /// The interrupt controller and the scheduler's wake.
@@ -527,6 +537,12 @@ pub fn step_guard_post_check() {
     if let Some(g) = ops().guard {
         (g.step_post_check)()
     }
+}
+
+/// See [`HalOps::step_seam`].
+#[inline(always)]
+pub fn step_seam() -> Option<StepSeam> {
+    ops().step_seam
 }
 
 /// See [`Guard::step_pause`].

@@ -15,8 +15,8 @@ Follow the toolchain setup in the repository [README](../../../README.md),
 then build and install:
 
 ```sh
-make build      # the cargo workspace and the PIC modules
-make install    # the release CLI and fluxor-linux runtime; the `fluxor` launcher on PATH
+make install    # once per machine: builds and publishes everything; the `fluxor` launcher on PATH
+make            # the cargo workspace, the PIC modules, the release CLI, fluxor-linux and the kernels
 ```
 
 ## Run

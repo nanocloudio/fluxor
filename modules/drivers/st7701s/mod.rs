@@ -49,6 +49,13 @@
 //! catches it, it does not chase: it resumes at the first band it can
 //! still finish, and the bands between show as fill.
 //!
+//! # Builds
+//!
+//! Two (`[[variant]]`): the default draws every operation that needs no
+//! buffer of the band; `full`, with feature `buffers`, also draws groups,
+//! masks and clip paths, through band-sized buffers its `layer_depth`,
+//! `mask_depth` and `clip_paths` params take from the heap.
+//!
 //! The kernel answers from where the scan is, not from where the driver
 //! last read it: an arm it refuses as busy is a band the scan took while
 //! its slot was being filled, and goes out as fill. Around a flash write
@@ -73,9 +80,11 @@ mod pio_programs;
 
 use fluxor_rt::asset::{self, Asset};
 use fluxor_rt::*;
+#[cfg(feature = "buffers")]
+use fluxor_sdk::video::raster::GROUP_BPP;
 use fluxor_sdk::video::raster::{
-    self, Band, BandCache, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Slot, Store,
-    Surfaces, Texels, BAND_BPP,
+    self, Band, BandCache, Entry, Event, Held, Index, Ingest, Input, Painter, Shape, Short, Slot,
+    Store, Surfaces, Texels, BAND_BPP,
 };
 
 // ============================================================================
@@ -150,6 +159,76 @@ const PATH_BYTES_DEFAULT: u32 = 7680;
 /// The most commands, and flattened segments, of a path drawn
 /// (`path_commands` and `path_edges` on the `draw` port).
 const PATH_COMMANDS: u32 = 1024;
+/// The operations this consumer draws: every one the `ops` fact of the
+/// build's manifest lists (`[ports.facts]` for the default build, the
+/// `full` variant's `[variant.ports.draw.facts]`). A record of any other
+/// kind is refused at `ops` by the sequence.
+const OPS: u64 = OPS_PLAIN | OPS_PAINT | OPS_BUFFERS;
+/// The operations of the first contract.
+const OPS_PLAIN: u64 = vd::OP_FILL_RECT
+    | vd::OP_FILL_RRECT
+    | vd::OP_BORDER
+    | vd::OP_PIXMAP
+    | vd::OP_GLYPHS
+    | vd::OP_CLIP_RECT
+    | vd::OP_CLIP_RRECT
+    | vd::OP_TRANSLATE
+    | vd::OP_SURFACE
+    | vd::OP_RES_REF
+    | vd::OP_FILL_PATH
+    | vd::OP_STROKE_PATH
+    | vd::OP_CURRENT_COLOR
+    | vd::OP_PICTURE;
+/// The Amendment C operations that need no buffer of the band: the paint
+/// state (its PAINT slots are the instance state's) and what draws
+/// straight into the band.
+const OPS_PAINT: u64 = vd::OP_TRANSFORM
+    | vd::OP_ALPHA
+    | vd::OP_GRADIENT_LINEAR
+    | vd::OP_GRADIENT_RADIAL
+    | vd::OP_GRADIENT_SWEEP
+    | vd::OP_PATTERN
+    | vd::OP_DASH
+    | vd::OP_SHADOW
+    | vd::OP_PALETTE;
+/// The operations that draw through a buffer of the band: groups, masks,
+/// clip paths. The `full` build's alone.
+#[cfg(feature = "buffers")]
+const OPS_BUFFERS: u64 = vd::OP_LAYER | vd::OP_MASK | vd::OP_CLIP_PATH;
+#[cfg(not(feature = "buffers"))]
+const OPS_BUFFERS: u64 = 0;
+
+/// The most stops of one gradient (`gradient_stops` on the `draw` port):
+/// each PAINT slot holds that many.
+const GRADIENT_STOPS: u8 = 16;
+/// The most groups open at once a `layer_depth` param may ask for: the
+/// SAVE stack and the PAINT slots hold that many levels beyond
+/// `MAX_DEPTH`. Deeper than the default 1 is for a board with the memory.
+#[cfg(feature = "buffers")]
+const LAYER_DEPTH_MAX: usize = 4;
+#[cfg(not(feature = "buffers"))]
+const LAYER_DEPTH_MAX: usize = 0;
+/// SAVE levels the painter keeps: `Painter::stack_levels` at the most
+/// groups.
+const STACK_LEVELS: usize = MAX_DEPTH + LAYER_DEPTH_MAX;
+/// PAINT slots: the live paint and one a level, `Painter::paint_bytes`
+/// at the most groups.
+const PAINT_BYTES: usize = (1 + STACK_LEVELS) * Painter::paint_slot(GRADIENT_STOPS);
+/// Pixels of a band one level of the group, mask and clip-path buffers
+/// holds: the default band, 16 rows of 480. Each `layer_depth`,
+/// `mask_depth` and `clip_paths` term of the `full` variant's
+/// `heap_per_param` pays one level of this (the `ring_rows × 960` shape);
+/// an instance whose `band_rows × width` is larger with any of them
+/// non-zero is refused.
+#[cfg(feature = "buffers")]
+const BUFFER_PIXELS: usize = BAND_ROWS_DEFAULT as usize * MAX_WIDTH as usize;
+#[cfg(feature = "buffers")]
+const LAYER_DEPTH_DEFAULT: u8 = 1;
+#[cfg(feature = "buffers")]
+const MASK_DEPTH_DEFAULT: u8 = 1;
+#[cfg(feature = "buffers")]
+const CLIP_PATHS_DEFAULT: u8 = 1;
+
 const PATH_EDGES: u32 = 8192;
 
 // PIO state machine register indices (`rp_raw::PIO_SM_WRITE_REG`).
@@ -274,6 +353,15 @@ pub struct State {
     surface_bytes: u32,
     cache_bytes: u32,
     path_bytes: u32,
+    /// Groups open at once, masks live at once and clip paths live at
+    /// once: the `full` build's `layer_depth`, `mask_depth` and
+    /// `clip_paths` facts; zero in the default build, which has no such
+    /// params.
+    layer_depth: u8,
+    mask_depth: u8,
+    clip_paths: u8,
+    /// 1: bands are ordered-dithered at the RGB565 conversion.
+    dither: u8,
     pack_params: [[u8; PACK_PARAM]; PACKS],
     pack_lens: [u8; PACKS],
 
@@ -299,8 +387,9 @@ pub struct State {
     store_slots: [Slot; MAX_RESOURCES],
     held: [Held<'static>; PACKS],
     index: [Entry; INDEX_RECORDS],
-    stack: [raster::Saved; MAX_DEPTH],
+    stack: [raster::Saved; STACK_LEVELS],
     clips: [Shape; MAX_DEPTH],
+    paints: [u8; PAINT_BYTES],
     ingest: Option<Ingest<'static>>,
     painter: Option<Painter<'static>>,
     surface: Option<Input>,
@@ -362,8 +451,10 @@ pub struct State {
     status_sent: u32,
 }
 
-mod params_def {
-    use super::*;
+/// The params schema: every build's params, then `$extra`, the params of
+/// the `full` build's buffers.
+macro_rules! params_with {
+    ($($extra:tt)*) => {
     fluxor_rt::define_params! {
         State;
         1, cs_pin, u8, 18 => |s, d, len| { s.cs_pin = p_u8(d, len, 0, 18); };
@@ -407,7 +498,25 @@ mod params_def {
         30, cache_bytes, u32, 0 => |s, d, len| { s.cache_bytes = p_u32(d, len, 0, 0); };
         31, path_bytes, u32, PATH_BYTES_DEFAULT
             => |s, d, len| { s.path_bytes = p_u32(d, len, 0, PATH_BYTES_DEFAULT); };
+        35, dither, u8, 0, max 1 => |s, d, len| { s.dither = p_u8(d, len, 0, 0); };
+        $($extra)*
     }
+    };
+}
+
+mod params_def {
+    use super::*;
+    #[cfg(feature = "buffers")]
+    params_with! {
+        32, layer_depth, u8, LAYER_DEPTH_DEFAULT, max LAYER_DEPTH_MAX
+            => |s, d, len| { s.layer_depth = p_u8(d, len, 0, LAYER_DEPTH_DEFAULT); };
+        33, mask_depth, u8, MASK_DEPTH_DEFAULT
+            => |s, d, len| { s.mask_depth = p_u8(d, len, 0, MASK_DEPTH_DEFAULT); };
+        34, clip_paths, u8, CLIP_PATHS_DEFAULT
+            => |s, d, len| { s.clip_paths = p_u8(d, len, 0, CLIP_PATHS_DEFAULT); };
+    }
+    #[cfg(not(feature = "buffers"))]
+    params_with! {}
 }
 
 fluxor_rt::module_facts! { state: State, arena: ARENA_BASE }
@@ -478,6 +587,73 @@ impl Line {
     unsafe fn send(&self, sys: &SyscallTable, level: u8) {
         dev_log(sys, level, self.bytes.as_ptr(), self.len);
     }
+}
+
+/// What a painter lacks for the operations its limits admit, as a
+/// refusal names it: the memory and the params that size it.
+fn short_text(short: Short) -> &'static [u8] {
+    // A chain of comparisons, not a `match`: a table of slices would be
+    // addresses in `.rodata`, which no PIC image may hold.
+    if short == Short::Layers {
+        b"the group buffers: layer_depth levels of band_rows x width (at most 7680 pixels)"
+    } else if short == Short::Masks {
+        b"the mask buffers: mask_depth levels of band_rows x width (at most 7680 pixels)"
+    } else if short == Short::ClipPaths {
+        b"the clip-path masks: clip_paths levels of band_rows x width (at most 7680 pixels)"
+    } else if short == Short::Paints {
+        b"the paint slots: one of gradient_stops stops a SAVE level"
+    } else if short == Short::Stack {
+        b"the SAVE stack: max_depth levels and layer_depth more"
+    } else {
+        b"the rounded-clip list: max_depth"
+    }
+}
+
+/// The band buffers lent to the painter: `BUFFER_PIXELS` a level each of
+/// the group buffers, the mask buffers and the clip-path masks.
+#[cfg(feature = "buffers")]
+unsafe fn lend_buffers(
+    s: &State,
+    painter: Painter<'static>,
+    buffers: [*mut u8; 3],
+) -> Painter<'static> {
+    let part = |p: *mut u8, levels: u8, each: usize| -> &'static mut [u8] {
+        if levels == 0 {
+            &mut []
+        } else {
+            core::slice::from_raw_parts_mut(p, usize::from(levels) * each)
+        }
+    };
+    painter
+        .with_layers(part(buffers[0], s.layer_depth, BUFFER_PIXELS * GROUP_BPP))
+        .with_masks(part(buffers[1], s.mask_depth, BUFFER_PIXELS))
+        .with_clip_paths(part(buffers[2], s.clip_paths, BUFFER_PIXELS))
+}
+
+/// The default build lends the painter no buffer.
+#[cfg(not(feature = "buffers"))]
+unsafe fn lend_buffers(
+    _s: &State,
+    painter: Painter<'static>,
+    _buffers: [*mut u8; 3],
+) -> Painter<'static> {
+    painter
+}
+
+/// Heap bytes of the band buffers: `BUFFER_PIXELS` a level, what each
+/// term of the `full` variant's `heap_per_param` pays.
+#[cfg(feature = "buffers")]
+fn buffer_bytes(s: &State) -> [usize; 3] {
+    [
+        usize::from(s.layer_depth) * BUFFER_PIXELS * GROUP_BPP,
+        usize::from(s.mask_depth) * BUFFER_PIXELS,
+        usize::from(s.clip_paths) * BUFFER_PIXELS,
+    ]
+}
+
+#[cfg(not(feature = "buffers"))]
+fn buffer_bytes(_s: &State) -> [usize; 3] {
+    [0; 3]
 }
 
 unsafe fn refuse(sys: &SyscallTable, why: &[u8]) -> i32 {
@@ -971,6 +1147,15 @@ pub unsafe extern "C" fn module_new(
     if s.path_bytes < 4 * u32::from(s.width) {
         return refuse(sys, b"path_bytes must hold a row, four bytes a pixel");
     }
+    if usize::from(s.layer_depth) > LAYER_DEPTH_MAX || s.mask_depth > s.layer_depth {
+        return refuse(
+            sys,
+            b"layer_depth is at most 4 and mask_depth at most layer_depth",
+        );
+    }
+    if s.dither > 1 {
+        return refuse(sys, b"dither is 0 or 1");
+    }
     s.bands = bands as u16;
     s.slots = slots as u16;
     s.slot_bytes = u32::from(s.band_rows) * u32::from(s.width) * 2;
@@ -1052,9 +1237,10 @@ pub unsafe extern "C" fn module_new(
 
     // One block from the heap: the read buffer, two retained frames, the
     // resource arena, the scratch band, the ring, two buffers for
-    // `surface0`, the band cache and the path cells.
+    // `surface0`, the band cache, the path cells and the band buffers.
     let scratch_bytes = usize::from(s.band_rows) * usize::from(s.width) * BAND_BPP;
     let ring_bytes = s.slot_bytes as usize * slots as usize;
+    let [layer_bytes, mask_bytes, clip_bytes] = buffer_bytes(s);
     let parts = [
         s.record_bytes as usize,
         s.frame_bytes as usize,
@@ -1066,6 +1252,9 @@ pub unsafe extern "C" fn module_new(
         s.surface_bytes as usize,
         s.cache_bytes as usize,
         s.path_bytes as usize,
+        layer_bytes,
+        mask_bytes,
+        clip_bytes,
     ];
     let mut total = 0usize;
     for part in parts {
@@ -1116,9 +1305,10 @@ pub unsafe extern "C" fn module_new(
     core::ptr::write(&raw mut s.cache, cache);
     // Carved at an eight-byte boundary: a slice of `i32`.
     let cells = carve(parts[9]).cast::<i32>();
+    let buffers = [carve(parts[10]), carve(parts[11]), carve(parts[12])];
 
     let limits = vd::Limits {
-        ops: vd::OPS_ALL,
+        ops: OPS,
         pixmap_formats: (1 << vd::PIXMAP_RGBA8) | (1 << vd::PIXMAP_RGB565),
         glyph_formats: (1 << vd::GLYPH_A1)
             | (1 << vd::GLYPH_A8)
@@ -1135,6 +1325,25 @@ pub unsafe extern "C" fn module_new(
         surfaces: 1,
         path_commands: PATH_COMMANDS,
         path_edges: PATH_EDGES,
+        layer_depth: s.layer_depth,
+        mask_depth: s.mask_depth,
+        clip_paths: s.clip_paths,
+        gradient_stops: GRADIENT_STOPS,
+    };
+    // The painter, held to every operation the build admits at the
+    // instance's facts and band: a buffer the params leave short is
+    // refused here, never met by a record.
+    let painter = Painter::new(&mut (*me).stack, &mut (*me).clips)
+        .with_paths(core::slice::from_raw_parts_mut(cells, parts[9] / 4))
+        .with_paints(&mut (*me).paints);
+    let painter = match lend_buffers(s, painter, buffers).admit(&limits, s.width, s.band_rows) {
+        Ok(p) => p,
+        Err(short) => {
+            Line::new(b"[st7701s] refusing to construct: short of ")
+                .text(short_text(short))
+                .send(sys, 1);
+            return abi::answer::INVALID;
+        }
     };
     // SAFETY: each slice is a distinct part of this instance's state or
     // heap block, both of which live, unmoved, as long as the instance; the
@@ -1158,13 +1367,7 @@ pub unsafe extern "C" fn module_new(
             Index::new(&mut (*me).index),
         )),
     );
-    core::ptr::write(
-        &raw mut s.painter,
-        Some(
-            Painter::new(&mut (*me).stack, &mut (*me).clips)
-                .with_paths(core::slice::from_raw_parts_mut(cells, parts[9] / 4)),
-        ),
-    );
+    core::ptr::write(&raw mut s.painter, Some(painter));
     if s.draw < 0 {
         write_own_frame(s);
     }
@@ -1696,10 +1899,11 @@ unsafe fn fill_slot(s: &mut State, slot: usize) {
         h: s.band_rows,
     };
     let pixels = core::slice::from_raw_parts_mut(s.scratch, s.scratch_bytes);
-    let Some(band) = Band::new(pixels, region) else {
+    let Some(mut band) = Band::new(pixels, region) else {
         out.fill(0);
         return;
     };
+    band.set_dither(s.dither == 1);
     let row_bytes = usize::from(s.width) * 2;
     for i in 0..usize::from(s.band_rows) {
         if let Some(row) = out.get_mut(i * row_bytes..(i + 1) * row_bytes) {

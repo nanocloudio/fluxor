@@ -112,8 +112,11 @@ struct LabelIdentity {
     csr_len: u16,
     /// The vault refused to sign the request; said once.
     csr_refused: u8,
-    /// One `identity_cert` frame: its net_proto header, then the chain.
-    inbox: [u8; NET_FRAME_HDR + MAX_CERT_CHAIN_BYTES],
+    /// One `identity_cert` frame: its net_proto header, then the chain
+    /// (`ID_INBOX_BYTES`). Taken from the heap only where a graph wires
+    /// `identity_cert` (`carve_tables`); empty otherwise, so a frame cannot
+    /// arrive into it.
+    inbox: HeapTable<u8>,
 }
 
 impl LabelIdentity {

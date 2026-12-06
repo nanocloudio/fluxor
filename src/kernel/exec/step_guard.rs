@@ -18,9 +18,21 @@
 //! The `platform_init/arm/disarm` entry points are called by the HAL
 //! implementations and by the ISR vectors in the platform files.
 //!
-//! On a process host and on wasm the guard hooks are inert, so an overrun is
-//! not observed at all. The forced-return trampoline that rewrites a stacked
-//! PC belongs to the memory-protection fault path, not to this timer.
+//! On a process host and on wasm the guard's timer hooks are inert, so an
+//! overrun is not observed at all. The forced-return trampoline that rewrites
+//! a stacked PC belongs to the memory-protection fault path, not to this
+//! timer.
+//!
+//! ## A module's own trap
+//!
+//! A module that panics ends its step in a trap carrying the panic's
+//! location (`kernel_abi::trap::PANIC`). Every target takes it as a fault of
+//! that module under its own policy: the platform's trap path records the
+//! location ([`record_panic`]) and returns the kernel to the step boundary
+//! (an exception return on a gated RP module, the step seam [`enter`] on a
+//! hosted runtime, the host's catch on wasm), the scheduler takes the recorded
+//! panic as the step's fault ([`take_panic`]) and pushes a
+//! [`fault_type::PANIC`] record with the location into the fault ring.
 
 use crate::arch::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, Ordering};
 use crate::kernel::exec::scheduler::{ModuleId, NO_MODULE};
@@ -103,6 +115,8 @@ pub mod fault_type {
     pub const STEP_ERROR: u8 = owners::FAULT_STEP_ERROR;
     /// Module caused an MPU/MMU memory protection fault.
     pub const MPU_FAULT: u8 = owners::FAULT_MPU;
+    /// Module panicked: its own trap, with the location in the record.
+    pub const PANIC: u8 = owners::FAULT_PANIC;
 }
 
 /// A module's own trap, read from the trap instruction's immediate
@@ -159,6 +173,73 @@ pub unsafe fn panic_location(
     let bytes = core::slice::from_raw_parts(addr as *const u8, len);
     let file = core::str::from_utf8(bytes).ok()?;
     Some((file, regs[2] as u32, regs[3] as u32))
+}
+
+/// The bytes of a panic's path a fault record keeps: the path's tail when
+/// it is longer, so the file is always named.
+pub const PANIC_PATH_BYTES: usize = 64;
+
+/// Where a module panicked, as the fault ring carries it: the line, the
+/// column, the path's whole length and its last [`PANIC_PATH_BYTES`] bytes.
+/// A site with `path_len == 0` is a panic whose location the trap did not
+/// carry (`kernel_abi::trap::ABORT`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanicSite {
+    pub line: u32,
+    pub column: u32,
+    /// The path's length as the module named it, which may exceed the
+    /// bytes kept.
+    pub path_len: u16,
+    pub path: [u8; PANIC_PATH_BYTES],
+}
+
+impl PanicSite {
+    /// A panic that carried no location.
+    pub const NONE: PanicSite = PanicSite {
+        line: 0,
+        column: 0,
+        path_len: 0,
+        path: [0; PANIC_PATH_BYTES],
+    };
+
+    /// The site of a panic at `file:line:column`.
+    pub fn new(file: &str, line: u32, column: u32) -> PanicSite {
+        let mut site = PanicSite {
+            line,
+            column,
+            path_len: file.len().min(usize::from(u16::MAX)) as u16,
+            path: [0; PANIC_PATH_BYTES],
+        };
+        let b = file.as_bytes();
+        let tail = &b[b.len().saturating_sub(PANIC_PATH_BYTES)..];
+        site.path[..tail.len()].copy_from_slice(tail);
+        site
+    }
+
+    /// The site a [`panic_location`] answer names, or [`PanicSite::NONE`].
+    pub fn from_location(loc: Option<(&str, u32, u32)>) -> PanicSite {
+        match loc {
+            Some((file, line, column)) => PanicSite::new(file, line, column),
+            None => PanicSite::NONE,
+        }
+    }
+
+    /// The bytes of the path kept.
+    pub fn kept(&self) -> usize {
+        usize::from(self.path_len).min(PANIC_PATH_BYTES)
+    }
+
+    /// The path as kept: the whole path, or its tail when it was longer
+    /// than [`PANIC_PATH_BYTES`]. Empty when the panic carried no location.
+    pub fn path(&self) -> &str {
+        core::str::from_utf8(&self.path[..self.kept()]).unwrap_or("")
+    }
+
+    /// Whether the trap carried a location.
+    pub fn is_located(&self) -> bool {
+        self.path_len != 0
+    }
 }
 
 /// Per-module fault statistics (queryable via `provider_query`).
@@ -227,6 +308,9 @@ pub enum PostedFault {
     /// The step was forced out at its deadline (a gated entry stopped
     /// mid-run).
     ForcedOut = 10,
+    /// The module panicked; its site is in the posting core's slot
+    /// ([`take_posted_panic`]).
+    Panic = 11,
 }
 
 /// Per-module fault bookkeeping (stored in SchedulerState).
@@ -458,6 +542,32 @@ static MPU_FAULT_PENDING: [AtomicBool; MAX_STEP_GUARD_CORES] = [
     AtomicBool::new(false),
 ];
 
+/// Per-core panic flag, set by the platform's trap path on the core the
+/// module panicked on, with the site in [`PANIC_SITE`].
+static PANIC_PENDING: [AtomicBool; MAX_STEP_GUARD_CORES] =
+    [const { AtomicBool::new(false) }; MAX_STEP_GUARD_CORES];
+
+/// One site per core.
+struct PanicSlots(UnsafeCell<[PanicSite; MAX_STEP_GUARD_CORES]>);
+
+// SAFETY: each core writes its own slot from its trap path and reads it from
+// its own pass (`take_panic`); the posted slot is written by its core before
+// the post is visible and read by the primary with that core parked.
+unsafe impl Sync for PanicSlots {}
+
+/// The site of the panic each core's flag describes.
+static PANIC_SITE: PanicSlots =
+    PanicSlots(UnsafeCell::new([PanicSite::NONE; MAX_STEP_GUARD_CORES]));
+
+/// The site a core posted for the primary, with the module it belongs to
+/// (`NO_MODULE`: none). A core steps other modules between the post and the
+/// primary's take, so a second panic on the same core replaces the site and
+/// the first is recorded without its location, never lost as a fault.
+static POSTED_PANIC: PanicSlots =
+    PanicSlots(UnsafeCell::new([PanicSite::NONE; MAX_STEP_GUARD_CORES]));
+static POSTED_PANIC_MODULE: [AtomicU16; MAX_STEP_GUARD_CORES] =
+    [const { AtomicU16::new(NO_MODULE) }; MAX_STEP_GUARD_CORES];
+
 /// Per-core time, in microseconds, the kernel held the core for inside the
 /// step it is running: time that is not the module's (a masked flash
 /// operation, a park for another core's). Cleared when a step starts; the
@@ -574,6 +684,132 @@ pub fn record_mpu_fault(module_idx: usize) {
     let c = cur_core();
     MPU_FAULT_PENDING[c].store(true, Ordering::Release);
     GUARDED_MODULE[c].store(module_idx as ModuleId, Ordering::Release);
+}
+
+/// Record that module `module_idx` panicked at `site`, on the current core.
+/// Called from the platform's trap path (the RP exception, a hosted
+/// runtime's step seam, the wasm host's catch) before the kernel is back at the step
+/// boundary; the scheduler takes it with [`take_panic`].
+pub fn record_panic(module_idx: usize, site: PanicSite) {
+    let c = cur_core();
+    // SAFETY: this core's own slot, written before the flag is released.
+    unsafe {
+        (*PANIC_SITE.0.get())[c] = site;
+    }
+    PANIC_PENDING[c].store(true, Ordering::Release);
+    GUARDED_MODULE[c].store(module_idx as ModuleId, Ordering::Release);
+}
+
+/// Whether a panic was recorded on the current core since the step began,
+/// cleared. The site stays in the core's slot for [`panic_site`]: the step
+/// path carries one flag, and the fault path, which runs before this core
+/// steps again, reads the site.
+#[inline]
+pub fn take_panic() -> bool {
+    PANIC_PENDING[cur_core()].swap(false, Ordering::AcqRel)
+}
+
+/// The site of the current core's last panic ([`record_panic`] or
+/// [`stage_panic_site`]).
+#[inline(never)]
+pub fn panic_site() -> PanicSite {
+    // SAFETY: this core's own slot, written by this core before the fault
+    // that reads it is taken.
+    unsafe { (*PANIC_SITE.0.get())[cur_core()] }
+}
+
+/// Put `site` in the current core's slot: the primary taking a fault another
+/// core posted records it from here, as it does its own.
+#[inline(never)]
+pub fn stage_panic_site(site: PanicSite) {
+    // SAFETY: this core's own slot; the primary is between steps.
+    unsafe {
+        (*PANIC_SITE.0.get())[cur_core()] = site;
+    }
+}
+
+/// Leave `module_idx`'s panic site, from the current core's slot, for the
+/// primary.
+pub fn post_panic(module_idx: usize) {
+    let c = cur_core();
+    let site = panic_site();
+    // SAFETY: this core's own posted slot, written before the module index
+    // is released; the primary reads it with this core parked.
+    unsafe {
+        (*POSTED_PANIC.0.get())[c] = site;
+    }
+    POSTED_PANIC_MODULE[c].store(module_idx as ModuleId, Ordering::Release);
+}
+
+/// The site `core` posted for `module_idx`, taken; [`PanicSite::NONE`] when
+/// the slot now describes another module's panic. Called on the primary with
+/// `core` parked.
+pub fn take_posted_panic(core: usize, module_idx: usize) -> PanicSite {
+    let Some(slot) = POSTED_PANIC_MODULE.get(core) else {
+        return PanicSite::NONE;
+    };
+    if slot
+        .compare_exchange(
+            module_idx as ModuleId,
+            NO_MODULE,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return PanicSite::NONE;
+    }
+    // SAFETY: `core` is parked; the slot was written before the index.
+    unsafe { (*POSTED_PANIC.0.get())[core] }
+}
+
+/// Run a module's entry `f` at the step boundary. Where the platform has a
+/// step seam ([`hal::step_seam`], a hosted runtime) a trap the module takes
+/// inside it (its panic, `kernel_abi::trap`) returns here with `None` after
+/// the platform recorded it ([`record_panic`]). Elsewhere the entry returns
+/// as it does, a gated module's trap returning through the protection
+/// backend's exception return.
+#[inline]
+pub(crate) fn enter<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let Some(seam) = crate::kernel::sys::hal::step_seam() else {
+        return Some(f());
+    };
+    let mut out: Option<R> = None;
+    let mut f = Some(f);
+    let mut run = || {
+        if let Some(f) = f.take() {
+            out = Some(f());
+        }
+    };
+    if seam(&mut run) {
+        out
+    } else {
+        None
+    }
+}
+
+/// The first module the fault machine terminated since the last take
+/// (`NO_MODULE`: none): a plain run on a process host ends with it.
+static TERMINATED: AtomicU16 = AtomicU16::new(NO_MODULE);
+
+/// The fault policy terminated `module_idx`: a `Skip`, an exhausted
+/// `Restart`, a quarantine.
+pub fn note_terminated(module_idx: usize) {
+    let _ = TERMINATED.compare_exchange(
+        NO_MODULE,
+        module_idx as ModuleId,
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+}
+
+/// The first module terminated by its fault policy since the last call,
+/// cleared.
+pub fn take_terminated() -> Option<usize> {
+    match TERMINATED.swap(NO_MODULE, Ordering::AcqRel) {
+        NO_MODULE => None,
+        idx => Some(usize::from(idx)),
+    }
 }
 
 /// Record that a gated module was forced out of an entry for running past
@@ -698,7 +934,7 @@ pub fn post_step_check() {
 
 /// Externally-visible fault record. Kept compact; serialised LE for monitors.
 ///
-/// Wire layout (16 bytes):
+/// Wire layout ([`FaultRecord::SIZE`] bytes), offsets in [`fault_record`]:
 ///   bytes 0-1:   module_idx (u16 LE)
 ///   bytes 2-3:   caused_by (u16 LE) — module index of the upstream that
 ///                faulted within the cascade window, or `NO_MODULE` (0xFFFF)
@@ -709,8 +945,14 @@ pub fn post_step_check() {
 ///   bytes 8-11:  tick (u32 LE)
 ///   bytes 12-13: restart_count (u16 LE)
 ///   bytes 14-15: 0
+///   bytes 16-19: line (u32 LE) — a `PANIC`'s source line, else 0
+///   bytes 20-23: column (u32 LE) — its column, else 0
+///   bytes 24-25: path_len (u16 LE) — the length of the path the panic
+///                named, 0 when the fault carried no location
+///   bytes 26-31: 0
+///   bytes 32-95: path — its last `min(path_len, 64)` bytes, zero-padded
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct FaultRecord {
     /// Module index (0..MAX_MODULES).
     pub module_idx: ModuleId,
@@ -725,20 +967,80 @@ pub struct FaultRecord {
     pub tick: u32,
     /// Cumulative restart count for this module after this event.
     pub restart_count: u16,
+    /// Where a `PANIC` was taken; [`PanicSite::NONE`] for every other kind.
+    pub site: PanicSite,
+}
+
+impl Default for FaultRecord {
+    fn default() -> Self {
+        FaultRecord {
+            module_idx: 0,
+            caused_by: NO_MODULE,
+            fault_kind: 0,
+            fault_count: 0,
+            tick: 0,
+            restart_count: 0,
+            site: PanicSite::NONE,
+        }
+    }
+}
+
+/// The byte offsets of a [`FaultRecord`] on the wire.
+pub mod fault_record {
+    pub const MODULE_IDX: usize = 0;
+    pub const CAUSED_BY: usize = 2;
+    pub const FAULT_KIND: usize = 4;
+    pub const FAULT_COUNT: usize = 6;
+    pub const TICK: usize = 8;
+    pub const RESTART_COUNT: usize = 12;
+    pub const LINE: usize = 16;
+    pub const COLUMN: usize = 20;
+    pub const PATH_LEN: usize = 24;
+    pub const PATH: usize = 32;
 }
 
 impl FaultRecord {
-    pub const SIZE: usize = 16;
+    pub const SIZE: usize = fault_record::PATH + PANIC_PATH_BYTES;
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        use fault_record as o;
         let mut b = [0u8; Self::SIZE];
-        b[0..2].copy_from_slice(&self.module_idx.to_le_bytes());
-        b[2..4].copy_from_slice(&self.caused_by.to_le_bytes());
-        b[4] = self.fault_kind;
-        b[6..8].copy_from_slice(&self.fault_count.to_le_bytes());
-        b[8..12].copy_from_slice(&self.tick.to_le_bytes());
-        b[12..14].copy_from_slice(&self.restart_count.to_le_bytes());
+        b[o::MODULE_IDX..o::MODULE_IDX + 2].copy_from_slice(&self.module_idx.to_le_bytes());
+        b[o::CAUSED_BY..o::CAUSED_BY + 2].copy_from_slice(&self.caused_by.to_le_bytes());
+        b[o::FAULT_KIND] = self.fault_kind;
+        b[o::FAULT_COUNT..o::FAULT_COUNT + 2].copy_from_slice(&self.fault_count.to_le_bytes());
+        b[o::TICK..o::TICK + 4].copy_from_slice(&self.tick.to_le_bytes());
+        b[o::RESTART_COUNT..o::RESTART_COUNT + 2]
+            .copy_from_slice(&self.restart_count.to_le_bytes());
+        b[o::LINE..o::LINE + 4].copy_from_slice(&self.site.line.to_le_bytes());
+        b[o::COLUMN..o::COLUMN + 4].copy_from_slice(&self.site.column.to_le_bytes());
+        b[o::PATH_LEN..o::PATH_LEN + 2].copy_from_slice(&self.site.path_len.to_le_bytes());
+        b[o::PATH..o::PATH + PANIC_PATH_BYTES].copy_from_slice(&self.site.path);
         b
+    }
+
+    /// A record read back from its wire bytes; `None` when `b` is short.
+    pub fn from_bytes(b: &[u8]) -> Option<FaultRecord> {
+        use fault_record as o;
+        let b = b.get(..Self::SIZE)?;
+        let u16_at = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let mut path = [0u8; PANIC_PATH_BYTES];
+        path.copy_from_slice(&b[o::PATH..o::PATH + PANIC_PATH_BYTES]);
+        Some(FaultRecord {
+            module_idx: u16_at(o::MODULE_IDX),
+            caused_by: u16_at(o::CAUSED_BY),
+            fault_kind: b[o::FAULT_KIND],
+            fault_count: u16_at(o::FAULT_COUNT),
+            tick: u32_at(o::TICK),
+            restart_count: u16_at(o::RESTART_COUNT),
+            site: PanicSite {
+                line: u32_at(o::LINE),
+                column: u32_at(o::COLUMN),
+                path_len: u16_at(o::PATH_LEN),
+                path,
+            },
+        })
     }
 }
 
@@ -767,6 +1069,7 @@ static FAULT_RING: FaultRing = FaultRing {
             fault_count: 0,
             tick: 0,
             restart_count: 0,
+            site: PanicSite::NONE,
         }; FAULT_RING_CAP],
     ),
     head: AtomicU16::new(0),
@@ -791,15 +1094,30 @@ pub fn push_fault(rec: FaultRecord) {
     // parse faults without a second channel — operators see the cascade
     // origin alongside the regular counters without decoding the binary
     // FaultRecord stream separately.
-    crate::info!(
-        "MON_FAULT mod={} kind={} fault_count={} restart_count={} caused_by={} tick={}",
-        rec.module_idx,
-        rec.fault_kind,
-        rec.fault_count,
-        rec.restart_count,
-        rec.caused_by,
-        rec.tick,
-    );
+    if rec.site.is_located() {
+        crate::info!(
+            "MON_FAULT mod={} kind={} fault_count={} restart_count={} caused_by={} tick={} at={}:{}:{}",
+            rec.module_idx,
+            rec.fault_kind,
+            rec.fault_count,
+            rec.restart_count,
+            rec.caused_by,
+            rec.tick,
+            rec.site.path(),
+            rec.site.line,
+            rec.site.column,
+        );
+    } else {
+        crate::info!(
+            "MON_FAULT mod={} kind={} fault_count={} restart_count={} caused_by={} tick={}",
+            rec.module_idx,
+            rec.fault_kind,
+            rec.fault_count,
+            rec.restart_count,
+            rec.caused_by,
+            rec.tick,
+        );
+    }
     let head = FAULT_RING.head.load(Ordering::Relaxed);
     let tail = FAULT_RING.tail.load(Ordering::Acquire);
     let next = head.wrapping_add(1);

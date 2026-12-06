@@ -193,6 +193,52 @@ fn package_modules(
     })
 }
 
+/// The build-step stacks a package graph's `assets:` name (`build:
+/// "@<binding>"`), each resolved as `project_root` binds it and pinned by
+/// the digest of its document, with the document; and the modules those
+/// stacks compose, resolved by `r` as the graph's own are.
+fn build_step_stacks(
+    template: &str,
+    graph_path: &Path,
+    project_root: &Path,
+    r: &crate::module_resolver::ModuleResolver,
+) -> Result<(
+    Vec<(fluxor_tools::workload::BuildStackRef, String)>,
+    PackageModules,
+)> {
+    let at = |e: String| Error::Config(format!("{}: {e}", graph_path.display()));
+    let doc = serde_json::to_value(params::parse_graph(template).map_err(Error::Config)?.doc)
+        .map_err(|e| at(e.to_string()))?;
+    let ctx = fluxor_tools::stack::IncludeContext {
+        graph_dir: fluxor_tools::stack::graph_dir(graph_path),
+        project_root,
+        store_root: None,
+        params: &BTreeMap::new(),
+    };
+    let mut pins = Vec::new();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for binding in crate::graph_assets::build_bindings(&doc) {
+        let (stack, text) = fluxor_tools::stack::bound_document(&binding, &ctx)
+            .map_err(|e| at(format!("build step `@{binding}`: {e}")))?;
+        entries.extend(stack.module_identities());
+        pins.push((
+            fluxor_tools::workload::BuildStackRef {
+                binding,
+                stack: stack.name,
+                digest: sha256_ref(text.as_bytes()),
+            },
+            text,
+        ));
+    }
+    let facts = GraphFacts {
+        modules: entries.len() as u16,
+        first_module: None,
+        entries,
+        edges: 0,
+    };
+    Ok((pins, package_modules(&facts, r)?))
+}
+
 /// The modules one target directory carries: each artefact's bytes, and
 /// the manifest text it resolved with.
 type CarriedModules = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
@@ -265,7 +311,8 @@ fn remove_documents(dir: &Path) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let document = (name.starts_with("graph.") && name.ends_with(".yaml"))
+        let document = ((name.starts_with("graph.") || name.starts_with("stack."))
+            && name.ends_with(".yaml"))
             || (name.starts_with("resources.") && name.ends_with(".json"));
         if document {
             let _ = std::fs::remove_file(e.path());
@@ -487,6 +534,27 @@ pub fn emit_package(
         } = package_modules(&facts, &r)?;
         check_host_process(&src.workload.name, &src.host_process.allow, &exec_grant)
             .map_err(|e| Error::Config(format!("{}: {e}", manifest_path.display())))?;
+        // The build-step stacks its graph's assets name, pinned with their
+        // modules, so a launch composes its steps from the package alone.
+        let (build_stacks, step) = build_step_stacks(&template, &graph_path, &project_root, &r)?;
+        let (mut modules, mut manifests, mut own) = (modules, manifests, own);
+        for ((name, bytes), text) in step.artefacts.into_iter().zip(step.manifests) {
+            if !modules.iter().any(|(n, _)| *n == name) {
+                modules.push((name, bytes));
+                manifests.push(text);
+            }
+        }
+        for name in step.own {
+            if !own.contains(&name) {
+                own.push(name);
+            }
+        }
+        for (pin, text) in &build_stacks {
+            std::fs::write(
+                target_dir.join(fluxor_tools::workload::build_stack_file(&pin.binding)),
+                text,
+            )?;
+        }
         let carried = target_modules.entry(target_dir.clone()).or_default();
         for (m, text) in modules.iter().zip(&manifests) {
             if !carried.0.iter().any(|(n, _)| *n == m.0) {
@@ -648,6 +716,7 @@ pub fn emit_package(
             } else {
                 graph_params.keys().cloned().collect()
             },
+            build_stacks: build_stacks.into_iter().map(|(pin, _)| pin).collect(),
         });
         abi.get_or_insert_with(|| host.module_abi().to_string());
         emitted_targets.push((imp.target.clone(), target_dir));
@@ -1478,6 +1547,30 @@ fn launch_package(
             .into());
         }
     }
+    // The build-step stacks the implementation pins, each held to its pin
+    // and given to the composition as the only stacks its build steps
+    // resolve: never the installing project's `[uses.stacks]`.
+    let stacks_dir = scratch.dir.join("stacks");
+    std::fs::create_dir_all(&stacks_dir)?;
+    for pin in &imp.build_stacks {
+        let file = fluxor_tools::workload::build_stack_file(&pin.binding);
+        let bytes = std::fs::read(target_dir.join(&file)).map_err(|e| {
+            Error::Config(format!(
+                "package build-step stack `@{}`: {} ({e}) — re-emit the package or re-sync it",
+                pin.binding,
+                target_dir.join(&file).display()
+            ))
+        })?;
+        let actual = sha256_ref(&bytes);
+        if actual != pin.digest {
+            return Err(Error::Config(format!(
+                "package {file}: digest mismatch (manifest pins {}, artifact is {actual})",
+                pin.digest
+            ))
+            .into());
+        }
+        std::fs::write(stacks_dir.join(&file), &bytes)?;
+    }
     let template = std::fs::read_to_string(target_dir.join(&graph_file))?;
     let rendered = params::render_graph_text(&template, &values).map_err(Error::Config)?;
     // Only the pinned modules are verified above, so the rendered graph may
@@ -1522,6 +1615,7 @@ fn launch_package(
             graph: &graph,
             output: &image,
             package_modules: &module_root,
+            package_stacks: &stacks_dir,
             runtime: &runtime_bin,
             applet: is_applet.then_some(manifest.name.as_str()),
             project_root: &project_root,
@@ -1674,6 +1768,9 @@ struct LaunchComposition<'a> {
     graph: &'a Path,
     output: &'a Path,
     package_modules: &'a Path,
+    /// The build-step stacks the package pins, verified
+    /// ([`fluxor_tools::stack::with_package_stacks`]).
+    package_stacks: &'a Path,
     runtime: &'a Path,
     applet: Option<&'a str>,
     project_root: &'a Path,
@@ -1712,6 +1809,8 @@ fn compose_for_launch(
         .arg(c.output)
         .arg("--package-modules")
         .arg(c.package_modules)
+        .arg("--package-stacks")
+        .arg(c.package_stacks)
         .arg("--runtime")
         .arg(c.runtime)
         .arg("--assets-dir")
@@ -1753,13 +1852,19 @@ fn compose_for_launch(
 /// `fluxor compose-launch`: compose the image a launch runs
 /// ([`compose_for_launch`]) from the package modules in `package_modules`
 /// alone, pinning the providers beside `runtime`, as an applet's graph when
-/// `applet` names one. Its build steps write under `assets`, the launch's
-/// own directory, so concurrent launches never share an output and the
-/// installing project's tree is never written.
+/// `applet` names one. Its build steps compose around the stacks in
+/// `package_stacks` alone, the ones the package pins, and write under
+/// `assets`, the launch's own directory, so concurrent launches never share
+/// an output and the installing project's tree is never written.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per `compose-launch` flag"
+)]
 pub fn compose_launch_image(
     graph: &Path,
     output: &Path,
     package_modules: &Path,
+    package_stacks: &Path,
     runtime: &Path,
     applet: Option<&str>,
     assets: Option<&Path>,
@@ -1769,10 +1874,12 @@ pub fn compose_launch_image(
         crate::graph_assets::set_assets_root(dir);
     }
     let compose = || {
-        crate::module_resolver::with_package_modules(package_modules, || {
-            crate::config::compose_on_runtime(runtime, || {
-                crate::build_one_from(graph, Some(output), Some(package_modules), verbose)
-                    .map(|_| ())
+        fluxor_tools::stack::with_package_stacks(package_stacks, || {
+            crate::module_resolver::with_package_modules(package_modules, || {
+                crate::config::compose_on_runtime(runtime, || {
+                    crate::build_one_from(graph, Some(output), Some(package_modules), verbose)
+                        .map(|_| ())
+                })
             })
         })
     };

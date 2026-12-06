@@ -39,15 +39,32 @@ pub enum Mode {
     Playback,
 }
 
+/// What paces a file mode (and `null`): the `pace` param.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    /// The clock: a stream gathers its lead, then what is due at the rate
+    /// is written, and silence fills what is due between streams. A file
+    /// is real time long.
+    Clock,
+    /// The input: every sample record is written whole as it arrives, with
+    /// no lead, no fill and no gap between streams. A file is a pure
+    /// function of the stream, and the stream clock counts the frames
+    /// written. A producer that paces itself on this sink's `STREAM_TIME`
+    /// waits for frames only its own writes advance: it deadlocks.
+    Input,
+}
+
 /// The provider's argument, as the composer writes it from the instance's
-/// params (`mode`, `path`, `sample_rate`, `channels`), the contracts it
-/// serves (`serves`) and the ports the graph wired (`wired`).
+/// params (`mode`, `path`, `sample_rate`, `channels`, `pace`), the
+/// contracts it serves (`serves`) and the ports the graph wired (`wired`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Args {
     pub mode: Mode,
     pub path: String,
     pub sample_rate: u32,
     pub channels: u16,
+    /// What paces the modes the device does not; `playback` ignores it.
+    pub pace: Pace,
     /// Whether it serves `stream_clock`: not when another module of the
     /// graph does.
     pub serves_clock: bool,
@@ -62,6 +79,7 @@ impl Args {
             path: String::new(),
             sample_rate: 48_000,
             channels: 2,
+            pace: Pace::Clock,
             serves_clock: true,
             traits: false,
         };
@@ -83,6 +101,13 @@ impl Args {
                     }
                 }
                 "path" => a.path = v,
+                "pace" => {
+                    a.pace = match v.as_str() {
+                        "clock" => Pace::Clock,
+                        "input" => Pace::Input,
+                        other => return Err(format!("`pace` is {other:?}: clock or input")),
+                    }
+                }
                 "sample_rate" => a.sample_rate = num(&v)?,
                 "channels" => a.channels = num(&v)?.min(u32::from(u16::MAX)) as u16,
                 "serves" => {
@@ -196,10 +221,12 @@ impl Piece {
 
 /// The clock of the paced modes (file and null): what is due since the
 /// first stream started, the samples taken and not yet due, and whether a
-/// stream plays. A stream plays from when it has gathered its lead
-/// ([`LEAD_US`]) until it runs dry; silence fills what is due between
-/// streams, so a file is real time long from its first sample and a stream
-/// lands in it whole.
+/// stream plays. Under [`Pace::Clock`] a stream plays from when it has
+/// gathered its lead ([`LEAD_US`]) until it runs dry; silence fills what is
+/// due between streams, so a file is real time long from its first sample
+/// and a stream lands in it whole. Under [`Pace::Input`] every sample taken
+/// is due at once: nothing gathers, nothing fills, and `written` counts the
+/// samples alone.
 #[derive(Debug, Default)]
 pub struct Pacer {
     /// When the first stream started playing, on the shared monotonic
@@ -245,9 +272,20 @@ impl Pacer {
         self.pending.extend(samples);
     }
 
-    /// What is due at `now_us`, at most [`AUDIO_PIECE`]: the playing
-    /// stream's next samples, or silence; `None` when nothing is due.
+    /// What is due at `now_us`: under [`Pace::Clock`], at most
+    /// [`AUDIO_PIECE`] of the playing stream's next samples, or silence;
+    /// under [`Pace::Input`], every sample taken. `None` when nothing is
+    /// due.
     pub fn next(&mut self, args: &Args, now_us: u64) -> Option<Piece> {
+        if args.pace == Pace::Input {
+            if self.pending.is_empty() {
+                return None;
+            }
+            self.start_us.get_or_insert(now_us);
+            let samples: Vec<u8> = self.pending.drain(..).collect();
+            self.written += samples.len() as u64;
+            return Some(Piece::Samples(samples));
+        }
         if !self.playing && !self.pending.is_empty() {
             let since = *self.gathering_since.get_or_insert(now_us);
             if self.pending.len() >= lead_bytes(args) || now_us.saturating_sub(since) >= LEAD_US {

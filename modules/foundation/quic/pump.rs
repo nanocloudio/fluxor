@@ -1819,7 +1819,13 @@ unsafe fn pump_rsa_verify(s: &mut QuicState, idx: usize) -> bool {
     let anchor = core::slice::from_raw_parts(selected.as_ptr(), selected.len());
     let job: *mut RsaVerifyJob = &mut s.rsa_verify;
     let ec_bits = ladder_bits_per_step(s);
-    let outcome = rsa_verify_pump_core(&mut s.conns[idx].driver, &mut *job, anchor, rows, ec_bits);
+    let outcome = rsa_verify_pump_core(
+        &mut s.conns[idx].driver,
+        core::slice::from_mut(&mut *job),
+        anchor,
+        rows,
+        ec_bits,
+    );
     match outcome {
         RsaPump::Progress => true,
         RsaPump::Done => {
@@ -2316,14 +2322,17 @@ unsafe fn drain_inbound_one(s: &mut QuicState, idx: usize) -> bool {
             mark_inbound_consumed(conn);
             return false;
         }
-        // RFC 9001 §6.4: a packet of the retired phase numbered above the
-        // first of the current one was sealed under keys its sender had
-        // already left. §6.1: a further update before we have acknowledged
+        // RFC 9001 §6.4: a packet of the retired phase numbered above one
+        // already received in the current phase was sealed under keys its
+        // sender had already left. §6.1: a further update before we have acknowledged
         // a packet of the current phase is one the peer may not make.
         if (from_prev && pn > conn.phase_first_recv_pn) || (rotated && !conn.peer_phase_acked) {
             conn.fail(ERR_KEY_UPDATE);
             mark_inbound_consumed(conn);
             return false;
+        }
+        if !from_prev && pn < conn.phase_first_recv_pn {
+            conn.phase_first_recv_pn = pn;
         }
         learn_peer_address(conn);
         if rotated {
@@ -4532,6 +4541,10 @@ unsafe fn maybe_initiate_key_update(conn: &mut QuicConnection, now_ms: u64, thre
     conn.one_rtt.prev_read_keys = conn.one_rtt.read_keys;
     conn.one_rtt.prev_read_valid = true;
     conn.one_rtt.prev_read_since_ms = now_ms;
+    // No packet of the new read phase has arrived yet: until one does, the
+    // peer's packets under the old keys are ones it sent before it saw the
+    // update (RFC 9001 §6.2), not a violation of §6.4.
+    conn.phase_first_recv_pn = u64::MAX;
     // Promote the pre-derived next phase to current, both directions.
     conn.one_rtt.read_keys = conn.one_rtt.next_read_keys;
     let nr = conn.one_rtt.next_read_secret;

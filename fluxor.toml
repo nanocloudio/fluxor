@@ -129,8 +129,10 @@ limit_register_coverage = "fail"
 # host shims: a region raster crossing a kernel channel to the canvas and
 # the accessibility mirror; and drawn controls with their accessibility tree
 # and their input. `tests/host/wasm_draw_vectors_e2e.sh` runs every
-# draw-list conformance vector through the wasm rasteriser module under
-# `node`, in both pixel formats, against the digests the vectors state.
+# draw-list conformance vector (both sets, Amendment C's included) through
+# the rasteriser core built for wasm32 under `node` in bands of 1, 3, 16
+# and 60 rows, and the base set through the wasm rasteriser module in both
+# pixel formats, against the digests the vectors state.
 # `tests/host/wasm_input_e2e.sh` runs each browser input surface module
 # under the wasm kernel: what the page queues reaches a `record_tap`.
 # `tests/host/wasm_provider_e2e.sh` runs a consumer against hosted
@@ -140,8 +142,8 @@ limit_register_coverage = "fail"
 # browser host files to an isolated store and syncs a scratch consumer: each
 # lands beside `fluxor.wasm`, byte-identical to the tree's.
 # `tests/host/raster_vectors_cortex_m.sh` builds the reference rasteriser as
-# Cortex-M object code for each RP target and runs every vector under
-# `qemu-system-arm`. Each of these fails, not skips, without its engine
+# Cortex-M object code for each RP target and runs every vector of both
+# sets under `qemu-system-arm` in bands of 1, 3, 16 and 60 rows. Each of these fails, not skips, without its engine
 # (`node`, QEMU): a script that exits 0 without running reads as a pass.
 scripts = ["tools/ci/deps_budget.sh", "tests/host/workload_package_e2e.sh", "tests/host/program_section.sh", "tests/host/state_budget_paths.sh", "tests/host/large_params.sh", "tests/host/large_params_override.sh", "tools/ci/premmu_atomics.sh", "tests/host/transport_continuity_move.sh", "tests/host/transport_continuity_crash.sh", "tests/host/transport_continuity_horizon.sh", "tests/host/transport_continuity_halfclose.sh", "tests/host/transport_continuity_crash_halfclose.sh", "tests/host/packet_seam_v6.sh", "tests/host/packet_seam_sharded.sh", "tests/host/quic_v6.sh", "tests/host/dtls_loopback.sh", "tests/host/transport_continuity_own_close.sh", "tests/host/transport_continuity_v6.sh", "tests/host/transport_continuity_unconsumed.sh", "tests/host/transport_continuity_resumed.sh", "tests/host/transport_continuity_pipelined.sh", "tests/host/transport_continuity_capsfull.sh", "tests/host/transport_continuity_smallrecords.sh", "tests/host/transport_continuity_owed_key_update.sh", "tests/host/transport_continuity_client.sh", "tests/host/transport_continuity_rst_in.sh", "tests/host/transport_continuity_rst_out.sh", "tests/host/transport_continuity_timewait.sh", "tests/host/transport_continuity_timers.sh", "tests/host/quic_continuity_move.sh", "tests/host/rescue_tunnel.sh", "tests/host/remote_channel_mux.sh", "tests/host/cli_out_drain.sh", "tests/host/agent_remote.sh", "examples/dns_server/linux_e2e.sh", "tests/host/linux_drawn_ui_e2e.sh", "tests/host/linux_audio_wav_e2e.sh", "tests/host/wasm_raster_mirror_e2e.sh", "tests/host/wasm_a11y_fixture_e2e.sh", "tests/host/wasm_draw_vectors_e2e.sh", "tests/host/wasm_input_e2e.sh", "tests/host/wasm_audio_format_e2e.sh", "tests/host/wasm_provider_e2e.sh", "tests/host/wasm_host_files_e2e.sh", "tests/host/raster_vectors_cortex_m.sh"]
 
@@ -321,9 +323,9 @@ reason = """Integration tests that surface a subprocess's output to the test run
 for diagnosis on failure."""
 
 [[ci.hygiene.allow_crate_root]]
-files = ["tools/tests/applet_verbs.rs"]
+files = ["tools/tests/applet_build_steps.rs", "tools/tests/applet_verbs.rs"]
 lints = ["clippy::print_stderr"]
-reason = """An end-to-end suite that says on the test runner's stderr why it skipped \
+reason = """End-to-end applet suites that say on the test runner's stderr why they skip \
 where the host runtime is not built."""
 
 [[ci.hygiene.allow_crate_root]]
@@ -331,6 +333,7 @@ files = [
     "tools/tests/continuity_placement.rs",
     "tools/tests/exec_composes_per_launch.rs",
     "tools/tests/identity_key_admission.rs",
+    "tools/tests/run_ends_on_module_termination.rs",
     "tools/tests/run_isolation.rs",
 ]
 lints = ["clippy::print_stderr"]
@@ -371,7 +374,9 @@ files = [
     "tests/harness/tests/common/graph.rs",
     "tests/harness/tests/common/object_exchange_rig.rs",
     "tests/harness/tests/font_bake.rs",
+    "tests/harness/tests/font_bake_chars.rs",
     "tests/harness/tests/font_bake_colour.rs",
+    "tests/harness/tests/font_bake_outlines.rs",
     "tests/harness/tests/rescue_tunnel_core.rs",
     "tests/harness/tests/tls_label_identity.rs",
 ]

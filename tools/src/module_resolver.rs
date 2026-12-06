@@ -1161,15 +1161,18 @@ fn default_variant(m: &Manifest) -> Option<&str> {
         .map(|v| v.name.as_str())
 }
 
-/// A manifest's text parsed for `abi` with `variant` applied.
+/// A manifest's text parsed for `abi` with `variant` applied: with none
+/// named, the default variant's, which is the build the plain `<type>.fmod`
+/// carries (its facts and heap terms are that artefact's).
 fn accept(
     text: &str,
     abi: Option<&str>,
     variant: Option<&str>,
 ) -> std::result::Result<Manifest, String> {
     let mut m = Manifest::from_toml_str_for_target(text, abi).map_err(message)?;
-    if let Some(v) = variant {
-        m.apply_variant(v).map_err(message)?;
+    let chosen = variant.or_else(|| default_variant(&m)).map(str::to_string);
+    if let Some(v) = chosen {
+        m.apply_variant(&v).map_err(message)?;
     }
     Ok(m)
 }
@@ -1179,5 +1182,35 @@ fn message(e: Error) -> String {
     match e {
         Error::Config(m) | Error::Module(m) => m,
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept;
+
+    /// A graph naming no variant gets the plain `<type>.fmod`, which is the
+    /// default variant's build: its heap terms count, as the named
+    /// variant's would.
+    #[test]
+    fn no_variant_named_is_the_default_variant_s_build() {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../modules/foundation/draw_raster/manifest.toml"),
+        )
+        .expect("draw_raster's manifest");
+        let tags = |variant| {
+            let m = accept(&text, Some("wasm32"), variant).expect("accepted");
+            m.heap_per_param
+                .expect("a heap rule")
+                .params
+                .iter()
+                .map(|t| t.tag)
+                .filter(|t| (34..=36).contains(t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tags(None), [34, 35, 36]);
+        assert_eq!(tags(Some("full")), [34, 35, 36]);
+        assert!(tags(Some("panel")).is_empty());
     }
 }

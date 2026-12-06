@@ -296,6 +296,21 @@ rules: its cap is `base` plus what each adds (a `store` holds counted tables
 and the graph's `store_subs` demand), and `base` is then stated once, on
 `heap_per_param`.
 
+**Per variant.** A `[[variant]]` may state its own `base` (`[variant.
+capacities] heap_per_param = { base = N }`: a workspace only its feature
+set carries) and terms of its own (`params = [...]`, same fields) for
+params only its build has: a buffer its feature set alone carries, sized
+by a param. The variant's terms are added to the module-scope rule in that
+variant's manifest only. A variant whose build lays an entry of a
+module-scope counted param out smaller (a part its feature set lacks)
+restates that term with its own `bytes_each`, which replaces the module
+scope's in its manifest; the count is the param's, so the restated term
+keeps the module scope's `default`, and another is refused. `draw_raster`
+and `st7701s` count their `full` build's band buffers (`layer_depth`,
+`mask_depth`, `clip_paths`) this way; their `panel` builds have neither
+the params nor the terms. `tls`'s `stream_client` restates a session's
+cost: its sessions carry no DTLS datagram state.
+
 ### Wired-port cap: `[capacities] heap_when_wired`
 
 A module whose surface is a pair of ports — a continuity surface, a
@@ -328,7 +343,11 @@ counts. The module learns the same fact at instantiation — the port's
 channel is bound or it is not — and takes the surface's block from its heap
 only then; a wired instance that cannot take it refuses to construct,
 saying which. A variant that omits the port (`omit_ports`) drops the rule
-with it, so the variant's manifest states only what it can allocate. The
+with it, so the variant's manifest states only what it can allocate; a
+variant that keeps the port but builds it smaller restates the port's
+stream facts under `[variant.ports.<name>.facts]` (the memory facts of
+`video.draw` among them, see
+[av_capability_surface.md](av_capability_surface.md)). The
 bytes are added to the type's heap figure, which a `heap_per_param` (or
 `heap_from_params`) rule states; a manifest with the wired rule and no such
 figure is refused, as is one naming a port the module does not declare. A

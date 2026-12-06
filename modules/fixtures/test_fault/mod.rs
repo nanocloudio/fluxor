@@ -13,6 +13,9 @@
 //!         the domain loop; the boot watchdog must end it in BOOTSEL)
 //!     5 = refuse in `module_new` (a construction that fails after the
 //!         kernel allocated for it)
+//!     6 = panic after N steps (an index out of bounds: the runtime's panic
+//!         handler traps with the location, a `PANIC` fault under the
+//!         module's policy)
 //!   delay_steps (u16, tag 2): steps before triggering fault (default 10)
 //!   busy_us (u16, tag 3): microseconds to busy-wait in mode 2 (default 5000)
 //!
@@ -35,7 +38,7 @@ use fluxor_rt::*;
 struct TestFaultState {
     syscalls: *const SyscallTable,
     /// Fault mode (0=infinite_loop, 1=error, 2=busy_wait, 3=normal,
-    /// 4=hang_in_new, 5=refuse_in_new)
+    /// 4=hang_in_new, 5=refuse_in_new, 6=panic)
     mode: u8,
     /// Steps remaining before triggering fault
     delay_steps: u16,
@@ -59,7 +62,7 @@ mod params_def {
     fluxor_rt::define_params! {
         TestFaultState;
 
-        1, mode, u8, 0, enum { infinite_loop=0, error=1, busy_wait=2, normal=3, hang_in_new=4, refuse_in_new=5 }
+        1, mode, u8, 0, enum { infinite_loop=0, error=1, busy_wait=2, normal=3, hang_in_new=4, refuse_in_new=5, panic=6 }
             => |s, d, len| { s.mode = p_u8(d, len, 0, 0); };
 
         2, delay_steps, u16, 10
@@ -173,6 +176,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     i += 1;
                 }
                 StepReturn::Continue // but may have exceeded deadline)
+            }
+            6 => {
+                // Mode 6: a panic at this line, once (a module its policy
+                // restarts panics again when the count comes round).
+                // The index is past the table whatever the count, and is
+                // read at run time, so the bounds check is the one that runs.
+                let table = [0u8; 4];
+                let past = table.len() + s.step_count as usize;
+                s.step_count = 0;
+                s.faulted = 1;
+                StepReturn::error(i32::from(table[past]))
             }
             _ => {
                 // Mode 3+: Normal operation

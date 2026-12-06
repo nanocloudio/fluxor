@@ -169,8 +169,9 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 /// On wasm the module logs its own location (its pointers are linear-memory
-/// offsets, valid as they are) and then traps; the kernel sees the trap as
-/// `kernel_step` failing.
+/// offsets, valid as they are), tells the kernel the site through the host
+/// bridge (`module_panic`) and then traps; the host catches the trap and the
+/// kernel takes it as the module's `PANIC` fault at that site.
 #[cfg(target_arch = "wasm32")]
 #[panic_handler]
 pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
@@ -185,6 +186,7 @@ pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
         // SAFETY: the wasm syscall table is static; the message is a stack
         // buffer of the length given.
         unsafe { dev_log(&WASM_SYSCALLS, 1, line.as_ptr(), n) };
+        crate::wasm::module_panic(loc.file(), loc.line(), loc.column());
     }
     trap()
 }

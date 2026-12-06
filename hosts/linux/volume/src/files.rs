@@ -8,14 +8,18 @@
 //! platform's own file system. The path must lie beneath one of the volume
 //! roots (the longest that holds it), with no `..` component; anything else
 //! is `DENIED`. What lies below the root is resolved from a descriptor of
-//! the root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
-//! RESOLVE_NO_MAGICLINKS)`: a symbolic link anywhere on the way, the last
-//! component included, is `DENIED`, and nothing resolves outside the root
-//! however the tree beneath it is changed meanwhile. A name operation
-//! (`UNLINK`, `MKDIR`, `RMDIR`, `LINK`, `RENAME`, `READLINK`) resolves the
-//! parent that way and acts on the last name through the parent's
-//! descriptor, never following it. Mounts beneath a root are crossed: the
-//! volumes are mounted there.
+//! the root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`: a
+//! symbolic link that stays beneath the root is followed, the last
+//! component's included, and one that leaves it — a relative link that
+//! climbs out, an absolute link, a magic link (`/proc/<pid>/fd/<n>` and its
+//! kin) — is `DENIED`; nothing resolves outside the root however the tree
+//! beneath it is changed meanwhile. A projection's layout (each name a link
+//! through `..data` to a `..<timestamp>` directory, swapped by one rename)
+//! is read through its links: one open is one projection's file, whole.
+//! A name operation (`UNLINK`, `MKDIR`, `RMDIR`, `LINK`, `RENAME`,
+//! `READLINK`) resolves the parent that way and acts on the last name
+//! through the parent's descriptor, never following it. Mounts beneath a
+//! root are crossed: the volumes are mounted there.
 //!
 //! # Confinement
 //!
@@ -103,8 +107,13 @@ fn ok_or_errno(rc: libc::c_int) -> i32 {
     }
 }
 
-/// `openat2` beneath `dir`: no symbolic link, no magic link, nothing
-/// outside.
+/// How often a resolution the kernel could not hold beneath the root
+/// against a concurrent rename (`EAGAIN`) is tried again before it is
+/// answered.
+const RESOLVE_TRIES: usize = 8;
+
+/// `openat2` beneath `dir`: links that stay beneath it followed, no magic
+/// link, nothing outside.
 fn openat2(dir: &OwnedFd, rel: &CString, flags: i32, mode: u32) -> Result<OwnedFd, i32> {
     // SAFETY: open_how is plain integers; all-zero is its empty value.
     let mut how: libc::open_how = unsafe { core::mem::zeroed() };
@@ -114,26 +123,33 @@ fn openat2(dir: &OwnedFd, rel: &CString, flags: i32, mode: u32) -> Result<OwnedF
     } else {
         0
     };
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
-    // SAFETY: `how` is live for its size; `rel` NUL-terminated; `dir` open.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir.as_raw_fd(),
-            rel.as_ptr(),
-            &how as *const libc::open_how,
-            core::mem::size_of::<libc::open_how>(),
-        )
-    };
-    if fd < 0 {
-        // A link on the way is refused, as a path outside the roots is.
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+    let mut tries = 0;
+    loop {
+        // SAFETY: `how` is live for its size; `rel` NUL-terminated; `dir`
+        // open.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir.as_raw_fd(),
+                rel.as_ptr(),
+                &how as *const libc::open_how,
+                core::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: a descriptor just returned, owned by nobody else.
+            return Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) });
+        }
+        tries += 1;
         return Err(match fluxor_host_lane::answer::last_host_errno() {
-            libc::ELOOP => answer::DENIED,
+            libc::EAGAIN if tries < RESOLVE_TRIES => continue,
+            // A link that leaves the root (`EXDEV`) or is a magic link
+            // (`ELOOP`) is refused, as a path outside the roots is.
+            libc::EXDEV | libc::ELOOP => answer::DENIED,
             e => fluxor_host_lane::answer::answer_of(e),
         });
     }
-    // SAFETY: a descriptor just returned, owned by nobody else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
 /// A path's components below its root, `/`-joined (`.` for the root).

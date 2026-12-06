@@ -53,7 +53,13 @@ the target so the same graph runs on hardware DACs and the host:
   the host audio device, where the sink can also act as the presentation
   clock. Every mode is the host provider `fluxor-provider-playback`,
   published beside the host's runtime binary; a playback mode with no output device
-  refuses the instance.
+  refuses the instance. The file modes and `null` are paced as `pace`
+  says: `clock` (the default) writes what is due at the rate and fills
+  silence between streams, so a file is real time long; `input` writes
+  every sample record whole as it arrives, so a file is a pure function of
+  the stream (a bounce or a conformance capture) and `STREAM_TIME` counts
+  the frames written. A producer that paces itself on that sink's
+  `STREAM_TIME` deadlocks under `input`.
 - `wasm_browser_audio` plays through the browser's audio output
 
 ## Timing and backpressure

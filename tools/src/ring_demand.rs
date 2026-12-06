@@ -34,7 +34,7 @@ use fluxor_contracts::ring_size;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::manifest::{Manifest, PortSpec};
+use crate::manifest::Manifest;
 use crate::target::TargetDescriptor;
 
 /// How many of the largest rings the table lists.
@@ -295,35 +295,34 @@ fn decode(
     })
 }
 
-/// A module that passes one content type straight through — a single input
-/// and a single output port of that type — holds no more than the rings on
+/// A module that passes records straight through — an input that declares
+/// the output they leave by (`forwards`) — holds no more than the rings on
 /// either side of it. Its consumer sizes what the link may carry by the ring
 /// it reads (`ip` takes its receive windows from `frames_rx`), so a smaller
 /// ring ahead of the pass-through overruns first, dropping what the wider
 /// one promised, and nothing upstream learns. The build refuses the
-/// narrowing and names the port to widen.
+/// narrowing and names the port to widen. Only the declaration counts: an
+/// input and an output of one content type are no evidence of forwarding (a
+/// NIC takes the frames to send and gives the frames it received).
 fn check_pass_through(graph: &Graph, plan: &rings::RingPlan, namer: &Namer<'_>) -> Result<()> {
     for (m, name) in graph.names.iter().enumerate() {
         let Some(manifest) = namer.manifests.get(name) else {
             continue;
         };
         let node = RingNode::Module(m as u16);
-        let of = |direction: u8, ty: u8| {
-            manifest
-                .ports
-                .iter()
-                .filter(move |p: &&PortSpec| p.direction == direction && p.content_type == ty)
-        };
         for input in manifest
             .ports
             .iter()
             .filter(|p| p.direction == rings::DIR_IN)
         {
-            if input.content_type == 0 || of(rings::DIR_IN, input.content_type).count() != 1 {
+            let Some(to) = input.forwards.as_deref() else {
                 continue;
-            }
-            let mut outputs = of(rings::DIR_OUT, input.content_type);
-            let (Some(output), None) = (outputs.next(), outputs.next()) else {
+            };
+            let Some(output) = manifest
+                .ports
+                .iter()
+                .find(|p| p.direction == rings::DIR_OUT && p.name.as_deref() == Some(to))
+            else {
                 continue;
             };
             let into = plan
@@ -663,6 +662,7 @@ mod tests {
             send_buffer_param: None,
             send_pool_param: None,
             send_pool_lanes_param: None,
+            forwards: None,
         }
     }
 
@@ -763,8 +763,18 @@ mod tests {
 
     /// `nic -> pass -> sink`, one content type end to end: the NIC's output
     /// and the pass-through's input ask `narrow`, the pass-through's output
-    /// and the sink's input `wide`.
+    /// and the sink's input `wide`. `pass` declares that its input forwards
+    /// to its output.
     fn chain(narrow: u32, wide: u32) -> (Value, Vec<u8>, HashMap<String, Manifest>) {
+        chain_of(narrow, wide, true)
+    }
+
+    /// [`chain`], with `pass` declaring `forwards` or not.
+    fn chain_of(
+        narrow: u32,
+        wide: u32,
+        forwards: bool,
+    ) -> (Value, Vec<u8>, HashMap<String, Manifest>) {
         const FRAMES: u8 = 7;
         let typed = |direction: u8, index: u8, size: u32| PortSpec {
             content_type: FRAMES,
@@ -776,8 +786,14 @@ mod tests {
         };
         let pass = Manifest {
             ports: vec![
-                typed(rings::DIR_IN, 0, narrow),
-                typed(rings::DIR_OUT, 0, wide),
+                PortSpec {
+                    forwards: forwards.then(|| "out".to_string()),
+                    ..typed(rings::DIR_IN, 0, narrow)
+                },
+                PortSpec {
+                    name: Some("out".to_string()),
+                    ..typed(rings::DIR_OUT, 0, wide)
+                },
             ],
             ..Default::default()
         };
@@ -785,9 +801,23 @@ mod tests {
             ports: vec![typed(rings::DIR_IN, 0, wide)],
             ..Default::default()
         };
-        let records: Vec<ModuleRecord<'_>> = ["nic", "pass", "sink"]
+        three(
+            [("nic", nic, 0), ("pass", pass, 0), ("sink", sink, 0)],
+            [0, 0],
+        )
+    }
+
+    /// `a -> b -> c`, each `(name, manifest, port)`: `a`'s output `port`
+    /// into `b`'s input of the first edge's index, `b`'s output of the
+    /// second's into `c`'s input `port`. `ports` are `b`'s input and output
+    /// indices.
+    fn three(
+        modules: [(&str, Manifest, u8); 3],
+        ports: [u8; 2],
+    ) -> (Value, Vec<u8>, HashMap<String, Manifest>) {
+        let records: Vec<ModuleRecord<'_>> = modules
             .iter()
-            .map(|ty| ModuleRecord {
+            .map(|(ty, _, _)| ModuleRecord {
                 name_hash: fnv1a_hash(ty.as_bytes()),
                 ..ModuleRecord::default()
             })
@@ -795,12 +825,16 @@ mod tests {
         let edges = [
             EdgeRecord {
                 from: Endpoint::New(0),
+                from_port: modules[0].2,
                 to: Endpoint::New(1),
+                to_port: ports[0],
                 ..EdgeRecord::default()
             },
             EdgeRecord {
                 from: Endpoint::New(1),
+                from_port: ports[1],
                 to: Endpoint::New(2),
+                to_port: modules[2].2,
                 ..EdgeRecord::default()
             },
         ];
@@ -811,16 +845,14 @@ mod tests {
             ..GraphSpec::default()
         })
         .unwrap();
-        let config = serde_json::json!({ "modules": [
-            {"name": "nic", "type": "nic"},
-            {"name": "pass", "type": "pass"},
-            {"name": "sink", "type": "sink"},
-        ]});
-        let manifests = HashMap::from([
-            ("nic".to_string(), nic),
-            ("pass".to_string(), pass),
-            ("sink".to_string(), sink),
-        ]);
+        let config = serde_json::json!({ "modules": modules
+            .iter()
+            .map(|(ty, _, _)| serde_json::json!({"name": ty, "type": ty}))
+            .collect::<Vec<_>>() });
+        let manifests = modules
+            .into_iter()
+            .map(|(ty, m, _)| (ty.to_string(), m))
+            .collect();
         (config, blob, manifests)
     }
 
@@ -850,11 +882,126 @@ mod tests {
         assert!(
             e.contains(
                 "nic.p1_0 -> pass.p0_0 passes its records through pass from a 8192 B ring into \
-                 the 262144 B ring of pass.p1_0 -> sink.p0_0"
+                 the 262144 B ring of pass.out -> sink.p0_0"
             ),
             "{e}"
         );
         assert!(e.contains("Size pass.p0_0 to at least 262144 B"), "{e}");
+    }
+
+    /// A module that does not declare `forwards` is not a pass-through,
+    /// whatever its port types: the same narrowing composes.
+    #[test]
+    fn ports_of_one_content_type_without_forwards_are_not_a_pass_through() {
+        let (config, blob, manifests) = chain_of(8192, 262144, false);
+        run(&config, &blob, &chain_facts(&manifests), &manifests).unwrap();
+    }
+
+    /// cyw43 takes LED commands on `led` and reports link state on
+    /// `netif_state`, both `FmpMessage`, and takes frames to send on
+    /// `frames_tx` and gives received ones on `frames_rx`, both
+    /// `EthernetFrame`: none of its inputs forwards, and the shipped
+    /// conn_guard's `frames_rx` forwards to `frames_tx`.
+    #[test]
+    fn the_shipped_manifests_declare_forwarding_only_where_records_pass_through() {
+        let load = |path: &str| {
+            Manifest::from_toml_for_target(
+                &root().join(path).join("manifest.toml"),
+                Some("thumbv8m"),
+            )
+            .unwrap()
+        };
+        let cyw43 = load("modules/drivers/cyw43");
+        let named = |m: &Manifest, n: &str| {
+            m.ports
+                .iter()
+                .find(|p| p.name.as_deref() == Some(n))
+                .cloned()
+                .unwrap()
+        };
+        for input in ["led", "frames_tx"] {
+            assert_eq!(named(&cyw43, input).forwards, None, "cyw43.{input}");
+        }
+        assert!(cyw43.ports.iter().all(|p| p.forwards.is_none()));
+        let guard = load("modules/foundation/conn_guard");
+        assert_eq!(
+            named(&guard, "frames_rx").forwards.as_deref(),
+            Some("frames_tx")
+        );
+    }
+
+    /// cyw43 as shipped, its `led` input fed by a 512 B ring and its
+    /// `netif_state` output feeding a 256 KiB one — the shape of a device
+    /// graph whose LED commands come in beside the link state going out —
+    /// composes: an LED command does not leave as link state. The same
+    /// rings around an input declared to forward to `netif_state` are
+    /// refused, so the graph does narrow toward the output.
+    #[test]
+    fn cyw43_s_led_and_netif_state_are_not_a_pass_through() {
+        let cyw43 = Manifest::from_toml_for_target(
+            &root().join("modules/drivers/cyw43/manifest.toml"),
+            Some("thumbv8m"),
+        )
+        .unwrap();
+        let index = |direction: u8, n: &str| {
+            cyw43
+                .ports
+                .iter()
+                .find(|p| p.direction == direction && p.name.as_deref() == Some(n))
+                .map(|p| p.index)
+                .unwrap()
+        };
+        let ports = [
+            index(rings::DIR_IN, "led"),
+            index(rings::DIR_OUT, "netif_state"),
+        ];
+        let fmp = |direction: u8, size: u32| PortSpec {
+            content_type: cyw43
+                .ports
+                .iter()
+                .find(|p| p.name.as_deref() == Some("led"))
+                .unwrap()
+                .content_type,
+            ..port(direction, 0, size)
+        };
+        let graph = |cyw43: Manifest| {
+            three(
+                [
+                    (
+                        "led",
+                        Manifest {
+                            ports: vec![fmp(rings::DIR_OUT, 512)],
+                            ..Default::default()
+                        },
+                        0,
+                    ),
+                    ("cyw43", cyw43, 0),
+                    (
+                        "enroll",
+                        Manifest {
+                            ports: vec![fmp(rings::DIR_IN, 262144)],
+                            ..Default::default()
+                        },
+                        0,
+                    ),
+                ],
+                ports,
+            )
+        };
+        let (config, blob, manifests) = graph(cyw43.clone());
+        run(&config, &blob, &chain_facts(&manifests), &manifests).unwrap();
+
+        let mut forwarding = cyw43.clone();
+        for p in &mut forwarding.ports {
+            if p.name.as_deref() == Some("led") {
+                p.forwards = Some("netif_state".to_string());
+            }
+        }
+        let (config, blob, manifests) = graph(forwarding);
+        let e = run(&config, &blob, &chain_facts(&manifests), &manifests)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("passes its records through cyw43"), "{e}");
     }
 
     #[test]

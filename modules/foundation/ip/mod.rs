@@ -8031,6 +8031,9 @@ unsafe fn process_tcp_segment(
                     conn.snd_una = iss;
                     conn.rcv_nxt = tcp_hdr.seq_num.wrapping_add(1);
                     conn.snd_wnd = tcp_hdr.window;
+                    // The SYN's MSS bounds what is sent, and the SYN-ACK
+                    // advertises no more (`tcp::syn_ack_mss`).
+                    conn.peer_mss = tcp::peer_mss(data, &tcp_hdr);
                     conn.rcv_wnd = tcp::INITIAL_RCV_WND;
                     conn.cwnd = tcp::INITIAL_CWND;
                     conn.ssthresh = 0xFFFF;
@@ -8185,6 +8188,7 @@ unsafe fn process_tcp_segment(
                 {
                     conn.rcv_nxt = tcp_hdr.seq_num.wrapping_add(1);
                     conn.snd_una = tcp_hdr.ack_num;
+                    conn.peer_mss = tcp::peer_mss(data, &tcp_hdr);
                     tcp::apply_window_update(
                         conn,
                         tcp_hdr.seq_num,
@@ -9029,6 +9033,9 @@ unsafe fn try_cookie_accept(
     conn.snd_nxt = cookie.wrapping_add(1);
     conn.rcv_nxt = tcp_hdr.seq_num;
     conn.snd_wnd = tcp_hdr.window;
+    // The SYN carried no option (`tcp::cookie_mode_admissible`): the
+    // family's RFC 9293 default MSS applies.
+    conn.peer_mss = 0;
     conn.rcv_wnd = tcp::INITIAL_RCV_WND;
     conn.cwnd = tcp::INITIAL_CWND;
     conn.ssthresh = 0xFFFF;
@@ -9068,11 +9075,9 @@ unsafe fn send_syn_ack_cookie(
         .tx_frame
         .as_mut_ptr()
         .add(eth::ETH_HEADER_LEN + ipv4::IPV4_HEADER_LEN);
-    let mss = if v6t::is_peer(remote_ip) {
-        v6t::V6T_MSS
-    } else {
-        tcp::MSS
-    };
+    // The SYN carried no option, so there is no MSS of its to reflect
+    // (`tcp::syn_ack_mss`): the family's own is advertised.
+    let mss = v6t::own_mss(remote_ip);
     tcp::build_tcp_header(
         tcp_start,
         local_port,
@@ -9177,9 +9182,11 @@ unsafe fn send_tcp_control(s: &mut IpState, conn_idx: usize, flags: u8, retransm
         flags,
         rcv_wnd,
     );
-    // A SYN tells the peer the segment size this stack receives.
+    // A SYN tells the peer the segment size this stack receives; a SYN-ACK
+    // no more than the SYN it answers carried (`tcp::syn_ack_mss`).
     let hdr_len = if (flags & tcp::SYN) != 0 {
-        tcp::add_mss_option(tcp_start, v6t::conn_mss(s, conn_idx) as u16)
+        let mss = v6t::syn_mss(s, conn_idx, (flags & tcp::ACK) != 0);
+        tcp::add_mss_option(tcp_start, mss)
     } else {
         tcp::TCP_HEADER_LEN
     };

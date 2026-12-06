@@ -29,9 +29,15 @@
 //! The sealed datagram is the IP packet plus `RT_OVERHEAD` bytes, inside
 //! UDP and IP on the fabric, and `ip` sends no datagram larger than one
 //! frame and fragments none: a packet too large to fit is refused by `ip`
-//! (`MSG_DG_ERROR`), which this end counts (`send_refused`). The fabric's
-//! frame must exceed the service's by the tunnel's overhead, or the
-//! service's segments be kept small enough (its MSS) to fit.
+//! (`MSG_DG_ERROR`), which this end counts (`send_refused`). So the ingress
+//! clamps the TCP connections it carries: a SYN it seals has its MSS
+//! option lowered to what fits (`tunnel_mss`: the largest datagram `ip`
+//! sends to the anchor's host, less the overhead and the inner IP and TCP
+//! headers), its TCP checksum adjusted (RFC 1624), counted `mss_clamped`.
+//! The anchor's `ip` answers the SYN with no larger an MSS than it carried,
+//! so both ends' segments fit, though the anchor's replies leave by its own
+//! path and never pass back through the tunnel. A SYN with no MSS option
+//! leaves the peers their defaults (536 IPv4, 1220 IPv6), which fit.
 //!
 //! **Anchor end.** A datagram on `RT_PORT` is opened only when its tag
 //! verifies under the cell's key and its sequence passes the ingress host's
@@ -67,6 +73,7 @@ use abi::SyscallTable;
 use fluxor_abi as abi;
 
 use fluxor_rt::*;
+use fluxor_sdk::cores::nat::nat_csum_adjust;
 pub use fluxor_sdk::crypto::sha256::*;
 include!("tunnel.rs");
 
@@ -106,6 +113,8 @@ pub struct RtStats {
     /// Sealed datagrams `ip` refused to send (`MSG_DG_ERROR`): too large
     /// for one frame, or no route to the anchor's host.
     pub send_refused: u32,
+    /// SYNs whose MSS option was lowered to fit the tunnel (`tunnel_mss`).
+    pub mss_clamped: u32,
 }
 
 #[repr(C)]
@@ -151,7 +160,7 @@ pub struct RtState {
     seq: u64,
     windows: RtWindows,
     step_count: u32,
-    logged: [u32; 5],
+    logged: [u32; 6],
     pub stats: RtStats,
     rx: [u8; DG_RECORD],
     tx: [u8; DG_RECORD],
@@ -413,6 +422,127 @@ fn ip_packet(b: &[u8]) -> Option<&[u8]> {
     Some(&b[..len])
 }
 
+/// IPv4's and IPv6's fixed headers, and TCP's, with no options.
+const IPV4_HDR: usize = 20;
+const IPV6_HDR: usize = 40;
+const TCP_HDR: usize = 20;
+const PROTO_TCP: u8 = 6;
+const TCP_SYN: u8 = 0x02;
+/// The MSS option: kind 2, length 4 (RFC 9293 §3.1).
+const OPT_MSS: u8 = 2;
+const OPT_MSS_LEN: usize = 4;
+
+/// The largest datagram `ip` sends to an anchor's host over an IPv4
+/// fabric and over an IPv6 one: one 1500-byte link MTU less the network
+/// and UDP headers, since `ip` fragments nothing. They must agree with
+/// `ip`'s own ceilings (`MAX_UDP_TX_PAYLOAD`, `V6T_UDP_MAX`); the IPv4 one
+/// is the datagram contract's `PAYLOAD_MAX`, and IPv6's header is twenty
+/// bytes longer.
+const FABRIC_DG_MAX_V4: usize = dg::PAYLOAD_MAX;
+const FABRIC_DG_MAX_V6: usize = dg::PAYLOAD_MAX - (IPV6_HDR - IPV4_HDR);
+
+/// The largest MSS a TCP connection carried to an anchor may use: a full
+/// segment, its inner IP and TCP headers and `RT_OVERHEAD` fill the largest
+/// datagram `ip` sends to the anchor's host. `fabric_v6`: the anchor is
+/// reached over IPv6; `inner_v6`: the carried packet is IPv6.
+const fn tunnel_mss(fabric_v6: bool, inner_v6: bool) -> u16 {
+    let datagram = if fabric_v6 {
+        FABRIC_DG_MAX_V6
+    } else {
+        FABRIC_DG_MAX_V4
+    };
+    let ip = if inner_v6 { IPV6_HDR } else { IPV4_HDR };
+    (datagram - RT_OVERHEAD - ip - TCP_HDR) as u16
+}
+
+// IPv4 over IPv4 1362, IPv6 over IPv4 and IPv4 over IPv6 1342, IPv6 over
+// IPv6 1322: each above IPv6's 1220-byte default, so a SYN that carries no
+// option needs none added.
+const _: () = assert!(tunnel_mss(true, true) >= 1220);
+
+/// Lower the MSS option of a TCP SYN in IP packet `p` to what the tunnel
+/// carries to an anchor reached over IPv6 (`fabric_v6`) or IPv4, adjusting
+/// the TCP checksum; `true` when it was lowered. Anything else — not TCP,
+/// not a SYN, a later fragment, an IPv6 packet with an extension header,
+/// no MSS option, or one already small enough — is left as it is.
+fn clamp_syn_mss(p: &mut [u8], fabric_v6: bool) -> bool {
+    let inner_v6 = p[0] >> 4 == 6;
+    let tcp_at = if inner_v6 {
+        if p[6] != PROTO_TCP {
+            return false;
+        }
+        IPV6_HDR
+    } else {
+        // A fragment past the first carries no TCP header.
+        if p[9] != PROTO_TCP || u16::from_be_bytes([p[6], p[7]]) & 0x1FFF != 0 {
+            return false;
+        }
+        usize::from(p[0] & 0x0F) * 4
+    };
+    if p.len() < tcp_at + TCP_HDR {
+        return false;
+    }
+    let seg = &mut p[tcp_at..];
+    let doff = usize::from(seg[12] >> 4) * 4;
+    if seg[13] & TCP_SYN == 0 || doff <= TCP_HDR || doff > seg.len() {
+        return false;
+    }
+    let Some(at) = mss_option_at(seg, doff) else {
+        return false;
+    };
+    let max = tunnel_mss(fabric_v6, inner_v6);
+    if u16::from_be_bytes([seg[at], seg[at + 1]]) <= max {
+        return false;
+    }
+    // The 16-bit checksum words the value bytes lie in: one when it starts
+    // on a word, two when it straddles them (a byte past the segment is
+    // the checksum's zero pad).
+    let w0 = at & !1;
+    let words = if at & 1 == 0 { 1 } else { 2 };
+    let word = |seg: &[u8], i: usize| -> u16 {
+        let o = w0 + 2 * i;
+        let byte = |j: usize| if j < seg.len() { seg[j] } else { 0 };
+        u16::from_be_bytes([byte(o), byte(o + 1)])
+    };
+    let old = [word(seg, 0), word(seg, 1)];
+    seg[at..at + 2].copy_from_slice(&max.to_be_bytes());
+    let new = [word(seg, 0), word(seg, 1)];
+    let csum = u16::from_be_bytes([seg[16], seg[17]]);
+    let csum = nat_csum_adjust(csum, &old[..words], &new[..words]);
+    seg[16..18].copy_from_slice(&csum.to_be_bytes());
+    true
+}
+
+/// Offset in TCP header `seg` (data offset `doff`) of the MSS option's
+/// value; `None` when its option area holds none or is malformed before
+/// one is reached. Kind 0 ends the list, kind 1 is one byte, every other
+/// kind carries its own length of at least two.
+fn mss_option_at(seg: &[u8], doff: usize) -> Option<usize> {
+    let mut off = TCP_HDR;
+    while off < doff {
+        match seg[off] {
+            0 => return None,
+            1 => {
+                off += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if off + 1 >= doff {
+            return None;
+        }
+        let len = usize::from(seg[off + 1]);
+        if len < 2 || off + len > doff {
+            return None;
+        }
+        if seg[off] == OPT_MSS && len == OPT_MSS_LEN {
+            return Some(off + 2);
+        }
+        off += len;
+    }
+    None
+}
+
 /// Note the first param that did not parse.
 fn bad(s: &mut RtState, id: u8) {
     if s.bad_param == 0 {
@@ -557,12 +687,19 @@ unsafe fn ingress(s: &mut RtState) {
             if (et == 0x0800) != (inner[0] >> 4 == 4) || !matches!(et, 0x0800 | 0x86DD) {
                 return Err(&mut s.stats.malformed as *mut u32);
             }
+            let inner_at = HDR + 11 + ETH_HDR;
+            let inner_len = inner.len();
             let Some(k) = s.anchor_ids[..s.anchors as usize]
                 .iter()
                 .position(|&a| a == anchor)
             else {
                 return Err(&mut s.stats.no_anchor as *mut u32);
             };
+            let packet = &mut s.rx[inner_at..inner_at + inner_len];
+            if clamp_syn_mss(packet, s.anchor_v6[k]) {
+                s.stats.mss_clamped = s.stats.mss_clamped.wrapping_add(1);
+            }
+            let inner = &s.rx[inner_at..inner_at + inner_len];
             let ctx = RtContext {
                 service_id: s.service_id,
                 route_generation: u64::from(s.route_gen),
@@ -752,12 +889,13 @@ unsafe fn heartbeat(s: &mut RtState) {
         st.tag.wrapping_add(st.replay),
         st.malformed,
         st.send_refused,
+        st.mss_clamped,
     ];
     if now == s.logged {
         return;
     }
     s.logged = now;
-    let mut line = [0u8; 160];
+    let mut line = [0u8; 192];
     let mut at = 0;
     let mut num = [0u8; 10];
     for (label, v) in [
@@ -768,6 +906,7 @@ unsafe fn heartbeat(s: &mut RtState) {
         (&b" not_served="[..], st.not_served),
         (&b" malformed="[..], st.malformed),
         (&b" send_refused="[..], st.send_refused),
+        (&b" mss_clamped="[..], st.mss_clamped),
     ] {
         line[at..at + label.len()].copy_from_slice(label);
         at += label.len();

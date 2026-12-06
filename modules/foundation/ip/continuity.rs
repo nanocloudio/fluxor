@@ -38,7 +38,7 @@
 //! [magic "FXTC"][layout u8: 1 IPv4, 2 IPv6][state u8: 1 ESTABLISHED, 2 CLOSE-WAIT,
 //!   3 FIN-WAIT-1, 4 FIN-WAIT-2, 5 CLOSING, 6 LAST-ACK, 7 TIME-WAIT]
 //! [local_ip u32 BE][remote_ip u32 BE][local_port u16][remote_port u16]
-//! [reserved u16 = 0][prefix_len u8][pad u8]
+//! [mss u16][prefix_len u8][pad u8]
 //! [iss u32][snd_una u32][snd_nxt u32][snd_wnd u16][snd_wl1 u32][snd_wl2 u32]
 //! [rcv_nxt u32][rcv_wnd u16]
 //! [cwnd u16][ssthresh u16][dup_ack_count u8][in_recovery u8][recover_seq u32]
@@ -50,6 +50,11 @@
 //! [reorder_count u8] then per slot: [seq u32][len u16][bytes]
 //! [send_len u32][send bytes: SND.UNA onwards]
 //! ```
+//!
+//! `mss` is the connection's send MSS: the least of this module's own MSS
+//! for the family and the one the peer advertised (its RFC 9293 default
+//! when it advertised none). A restore refuses 0 or one above its own MSS
+//! for the family, and sends no larger segment than it.
 //!
 //! The send bytes are what this module keeps of a connection whose
 //! consumer keeps no copy (one not granted `RETX`): every byte from
@@ -1071,7 +1076,7 @@ pub(super) unsafe fn encode_record(
     put(out, &mut p, &r4.to_be_bytes());
     put(out, &mut p, &c.local_port.to_le_bytes());
     put(out, &mut p, &c.remote_port.to_le_bytes());
-    put(out, &mut p, &[0, 0]);
+    put(out, &mut p, &(v6t::conn_mss(s, idx) as u16).to_le_bytes());
     put(out, &mut p, &[prefix_len, 0]);
     put(out, &mut p, &c.iss.to_le_bytes());
     put(out, &mut p, &c.snd_una.to_le_bytes());
@@ -1179,9 +1184,7 @@ unsafe fn decode_record(
     p += 2;
     let rport = le::read_u16(rec, p);
     p += 2;
-    if le::read_u16(rec, p) != 0 {
-        return Err(sc::STATUS_CORRUPT);
-    }
+    let mss = le::read_u16(rec, p);
     p += 2;
     p += 2; // prefix_len, pad
     if lport == 0 || rport == 0 {
@@ -1209,6 +1212,12 @@ unsafe fn decode_record(
             )
         }
     };
+    // The send MSS is the least of the peer's MSS and the exporter's own;
+    // one above this module's own for the family, or none, is no record
+    // this module wrote.
+    if mss == 0 || mss > v6t::own_mss(remote) {
+        return Err(sc::STATUS_CORRUPT);
+    }
     // Session control is the node graph's: a connection lands only on an
     // address the node holds for itself. A workload's address is not
     // migratable (the record names no owner, and the node graph's
@@ -1225,6 +1234,9 @@ unsafe fn decode_record(
     conn.remote_ip = remote;
     conn.local_slot = slot;
     conn.lane = lane;
+    // The peer advertised at least the record's send MSS, so it bounds what
+    // is sent here as it did there.
+    conn.peer_mss = mss;
     conn.iss = le::read_u32(rec, p);
     p += 4;
     conn.snd_una = le::read_u32(rec, p);

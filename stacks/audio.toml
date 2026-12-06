@@ -39,6 +39,7 @@ modules = [
       channels    = "user:channels|2",
       mode        = "user:mode|playback",
       path        = "user:path|",
+      pace        = "user:pace|clock",
     },
   },
 ]

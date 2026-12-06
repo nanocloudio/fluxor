@@ -40,7 +40,17 @@ mod wasm_syscalls {
         ) -> i32;
         pub fn provider_query(handle: i32, key: u32, out: *mut u8, out_len: usize) -> i32;
         pub fn provider_close(handle: i32) -> i32;
+        /// The module's own panic at `file[..len]:line:col`, told to the
+        /// kernel before the trap that ends the step (`format::panic`).
+        pub fn module_panic(file: *const u8, len: usize, line: u32, col: u32);
     }
+}
+
+/// Tell the kernel where this module panicked, before trapping.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn module_panic(file: &str, line: u32, col: u32) {
+    // SAFETY: a host import; the path is this module's own static string.
+    unsafe { wasm_syscalls::module_panic(file.as_ptr(), file.len(), line, col) }
 }
 
 // ── Per-module heap (wasm32) ────────────────────────────────────────

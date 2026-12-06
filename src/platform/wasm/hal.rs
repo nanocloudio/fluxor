@@ -192,4 +192,5 @@ pub static WASM_HAL_OPS: HalOps = HalOps {
     protection: None,
     metal_device: None,
     host_provider: None,
+    step_seam: None,
 };

@@ -282,11 +282,21 @@ as `graph.<i>.yaml` and `resources.<i>.json`, `<i>` its index in
 the package is published, materialised and launched; a target with one
 implementation keeps `graph.yaml` and `resources.json`, byte for byte.
 
-A graph's build steps (`assets:` `build:`) run in the launch's composition,
-with the stack the installing project binds to their name, and write the
-assets they build under the launch's private directory, never the
-installing project's `target/assets/`: concurrent runs with different
-inputs each get their own.
+A graph's build steps (`assets:` `build:`) run in the launch's composition
+and write the assets they build under the launch's private directory, never
+the installing project's `target/assets/`: concurrent runs with different
+inputs each get their own. The stacks they build through are pinned in the
+package: emitting it resolves each `@<name>` a graph's build steps name as
+the emitting project binds it, and the package carries the stack's document
+as `stack.<name>.yaml` beside the graph, pinned under the implementation's
+`buildStacks` (`binding`, `stack`, `digest`), with the stack's modules among
+the implementation's `modules`. In the store the document is a layer of
+media type `application/vnd.nanocloud.fluxor.stack.v1+yaml` titled with its
+file. A launch holds each document to its pin and composes its steps from
+those documents and the package's modules alone, so an installed applet
+builds its assets wherever it is launched, whatever the launching project
+binds. A step whose output the asset cache holds for the same inputs is not
+run (`docs/architecture/stacks.md`, Build-time assets).
 
 ## Publish, reference, run
 

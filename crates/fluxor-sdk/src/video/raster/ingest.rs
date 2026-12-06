@@ -2,11 +2,16 @@
 //! committed frame's records and its resources out.
 
 use super::paint::Painter;
+use super::path::dash::{count, Pattern};
+use super::path::Place;
 use super::replay::Index;
 use super::resources::Store;
 use super::source::Resources;
+use fluxor_abi::contracts::picture_pack::{self as pp, MODE_STROKE};
+use fluxor_abi::contracts::video_draw::path::Path;
 use fluxor_abi::contracts::video_draw::{
-    parse, resync, Admitted, Fault, Parse, Record, Sequence, HEADER, RES_PATH, RES_PATH_PACK,
+    compose, parse, picture_transform, resync, Admitted, Fault, Glyphs, Parse, Record, Sequence,
+    Transform, HEADER, RES_PATH, RES_PATH_PACK,
 };
 
 /// Whether live resource `id` of `sequence` is a path or a path pack.
@@ -20,6 +25,78 @@ fn is_path(sequence: &Sequence<'_>, id: u16) -> bool {
 /// pack: a picture pack, or a glyph pack of format `picture`.
 fn is_picture(sequence: &Sequence<'_>, id: u16) -> bool {
     sequence.resource(id).is_some_and(|r| r.is_pictures())
+}
+
+/// The "on" runs a dashed stroke of `path` cuts, by `pattern`, through
+/// `transform` composed onto the sequence's matrix: `path::dash::count`,
+/// stopping past the consumer's `path_edges`.
+fn dashes(
+    sequence: &Sequence<'_>,
+    path: &Path<'_>,
+    transform: &Transform,
+    pattern: Pattern<'_>,
+) -> u32 {
+    let limit = sequence.limits().path_edges;
+    match compose(sequence.matrix(), transform) {
+        Ok(m) => count(path, &Place::of(&m), pattern, limit),
+        // Past the bounds: the sequence faulted the record already.
+        Err(_) => limit.saturating_add(1),
+    }
+}
+
+/// Answer `Sequence::dashed` for every dashed stroke layer of `picture`
+/// drawn through `transform`: each is a STROKE_PATH_DASHED of its own,
+/// held to `path_edges`.
+fn picture_dashes(
+    sequence: &mut Sequence<'_>,
+    pack: &pp::Pack<'_>,
+    picture: &pp::Entry<'_>,
+    transform: &Transform,
+) -> Result<(), Fault> {
+    for layer in picture.iter() {
+        if layer.mode != MODE_STROKE || layer.dash == 0 {
+            continue;
+        }
+        let (Some(path), Some((offset, lengths))) = (pack.path(layer.path), pack.dash(layer.dash))
+        else {
+            return Err(Fault::ResourceUnusable);
+        };
+        let runs = dashes(sequence, &path, transform, Pattern::new(offset, lengths));
+        sequence.dashed(runs)?;
+    }
+    Ok(())
+}
+
+/// The dashed layers of a run of picture glyphs, each glyph's at its
+/// origin as the painter draws it.
+fn glyph_dashes(
+    sequence: &mut Sequence<'_>,
+    store: &Store<'_>,
+    run: &Glyphs<'_>,
+) -> Result<(), Fault> {
+    let Some(pictures) = store.glyph_pictures(run.res) else {
+        return Ok(());
+    };
+    if pictures.pack.summary().flags & pp::FLAG_DASHES == 0 {
+        return Ok(());
+    }
+    let (mut x, y) = (i64::from(run.x), i64::from(run.y));
+    for (glyph, dx, dy) in run.iter() {
+        x += i64::from(dx);
+        let Some(picture) = pictures.entry(glyph) else {
+            continue;
+        };
+        let transform = Transform {
+            a: pictures.scale,
+            b: 0,
+            c: 0,
+            d: pictures.scale,
+            tx: i32::try_from(x).map_err(|_| Fault::FxOverflow)?,
+            ty: i32::try_from(y + i64::from(dy)).map_err(|_| Fault::FxOverflow)?,
+        };
+        picture_dashes(sequence, &pictures.pack, &picture, &transform)?;
+    }
+    Ok(())
 }
 
 /// What `Ingest::advance` reached.
@@ -120,14 +197,36 @@ fn file(
             sequence.resolve(id, None)?;
         }
         (Admitted::Picture { id, entry }, Record::Picture { dst, .. }) => {
-            let view_box = store
-                .picture(id)
-                .and_then(|p| p.entry(entry))
-                .map(|e| e.view_box);
-            sequence.place_picture(dst, view_box)?;
+            let pack = store.picture(id);
+            let picture = pack.as_ref().and_then(|p| p.entry(entry));
+            sequence.place_picture(dst, picture.as_ref().map(|e| e.view_box))?;
+            if let (Some(pack), Some(picture)) = (pack, picture) {
+                if pack.summary().flags & pp::FLAG_DASHES != 0 {
+                    let transform = picture_transform(&picture.view_box, dst)?;
+                    picture_dashes(sequence, &pack, &picture, &transform)?;
+                }
+            }
             retain(false)?;
         }
         (Admitted::Picture { .. }, _) => return Err(Fault::ResourceUnusable),
+        (Admitted::Dashed { id }, Record::StrokePathDashed(d)) => {
+            let Some(path) = store.path(id) else {
+                return Err(Fault::ResourceUnusable);
+            };
+            let runs = dashes(
+                sequence,
+                &path,
+                &d.transform,
+                Pattern::new(d.offset, d.lengths()),
+            );
+            sequence.dashed(runs)?;
+            retain(false)?;
+        }
+        (Admitted::Dashed { .. }, _) => return Err(Fault::ResourceUnusable),
+        (Admitted::Record, Record::Glyphs(run)) => {
+            glyph_dashes(sequence, store, run)?;
+            retain(false)?;
+        }
         (Admitted::Commit, _) => retain(false)?,
         (Admitted::Record, Record::ResDef(def)) => {
             if !store.define(def) {
@@ -364,14 +463,16 @@ impl<'m> Ingest<'m> {
 
 /// What each fault is called in a diagnostic, in the order `fault_text`
 /// numbers them, each ended by a NUL.
-static FAULT_TEXT: [u8; 485] = *b"unknown kind\0flags\0length\0reserved byte\0\
+static FAULT_TEXT: [u8; 703] = *b"unknown kind\0flags\0length\0reserved byte\0\
 record larger than the read buffer\0value\0geometry\0resource definition\0\
 record out of position\0stream past this instance's limits\0generation\0revision\0\
 damage\0damage is not the whole surface\0band\0RESTORE on an empty stack\0\
 SAVE past max_depth\0rounded clips past max_depth\0fx overflow\0\
 operation or format not admitted\0resource limit\0resource data\0resource not usable\0\
 glyph index\0pixmap source\0surface input\0frame larger than frame_bytes\0\
-picture entry\0";
+picture entry\0gradient stops\0no paint set\0record under a transform\0\
+layer past layer_depth\0layer end without begin\0layer open at band or commit\0\
+mask group unused\0mask past mask_depth\0clip paths past clip_paths\0dashes past path_edges\0";
 
 /// A fault's name for the one diagnostic a consumer emits when it refuses
 /// a stream.
@@ -406,6 +507,16 @@ pub fn fault_text(fault: Fault) -> &'static [u8] {
         F::SurfaceInput => 25,
         F::FrameTooLarge => 26,
         F::PictureEntry => 27,
+        F::BadStops => 28,
+        F::NoPaint => 29,
+        F::UnderTransform => 30,
+        F::LayerDepth => 31,
+        F::LayerUnbalanced => 32,
+        F::LayerOpen => 33,
+        F::MaskUnused => 34,
+        F::MaskDepth => 35,
+        F::ClipPathOverflow => 36,
+        F::DashLimit => 37,
     };
     let mut start = 0usize;
     let mut seen = 0usize;

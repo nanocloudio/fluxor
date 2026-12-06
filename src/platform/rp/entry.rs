@@ -861,8 +861,19 @@ fn park_reporting(reason: &str) -> ! {
 /// the one message that must reach whichever console exists. The pump is
 /// polled, so it runs from a fault handler as well as from anywhere else:
 /// it needs no interrupt and never waits.
+///
+/// `panic` names the stepping module whose own trap the fault was, with the
+/// panic's location when the trap carried one: a privileged module's panic
+/// parks the node with its report, as its memory is the kernel's.
 #[unsafe(no_mangle)]
-pub extern "C" fn fluxor_fault_park(pc: u32, lr: u32, cfsr: u32, hfsr: u32, bfar: u32) -> ! {
+pub extern "C" fn fluxor_fault_park(
+    pc: u32,
+    lr: u32,
+    cfsr: u32,
+    hfsr: u32,
+    bfar: u32,
+    panic: *const crate::platform::rp::boot::ModulePanic,
+) -> ! {
     // Core 0's own fault (core 1's goes to `rp_core1::fluxor_rp_core1_fault`
     // from the fault entry). Core 1 goes back to the bootrom first: nothing
     // runs beside the report, and with the watchdog off below, a core 1
@@ -888,6 +899,29 @@ pub extern "C" fn fluxor_fault_park(pc: u32, lr: u32, cfsr: u32, hfsr: u32, bfar
         crate::error!("{}", text.trim_end());
     }
     crate::platform::rp::usb::console::write(&buf[..len]);
+    // SAFETY: null, or the caller's decoded trap, live for this call.
+    if let Some(p) = unsafe { panic.as_ref() } {
+        let mut w = crate::platform::rp::usb::console::FixedWriter {
+            buf: [0; 192],
+            len: 0,
+        };
+        let _ = match p.location() {
+            Some((file, line, col)) => write!(
+                &mut w,
+                "[fault] module {} panic at {file}:{line}:{col}\r\n",
+                p.module
+            ),
+            None => write!(&mut w, "[fault] module {} panic\r\n", p.module),
+        };
+        let (buf, len) = (w.buf, w.len);
+        for b in &buf[..len] {
+            crate::platform::rp::uart::write_byte(*b);
+        }
+        if let Ok(text) = core::str::from_utf8(&buf[..len]) {
+            crate::error!("{}", text.trim_end());
+        }
+        crate::platform::rp::usb::console::write(&buf[..len]);
+    }
     // As `park_reporting`: poll, never `wfe` with nothing armed.
     loop {
         crate::platform::rp::usb::console::step();

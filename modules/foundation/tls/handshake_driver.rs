@@ -140,14 +140,10 @@ pub struct HandshakeDriver {
     /// because the verification reads the signature and the signed bytes
     /// from there across ticks.
     pub deferred_links: DeferredLinks,
-    /// A P-256 ECDSA signature in verification: per driver, since it is
-    /// two ladder states rather than the kilobytes of the instance's RSA
-    /// job.
-    pub ecdsa_verify: EcdsaVerifyJob,
-    /// The same for a P-384 signature.
-    pub ecdsa_verify384: Ecdsa384VerifyJob,
-    /// The same for an Ed25519 signature.
-    pub ed25519_verify: Ed25519VerifyJob,
+    /// The ECDSA or Ed25519 signature in verification: per driver, since
+    /// it is ladder states rather than the kilobytes of the instance's RSA
+    /// job. One at a time, so the curves share the slot.
+    pub verify: VerifyJob,
     pub held_len: u16,
     /// Whether the signature in hand has its verification begun: on the
     /// instance's RSA job, or on one of the driver's own jobs above.
@@ -207,9 +203,38 @@ pub struct HandshakeDriver {
     pub out_len: usize,
 }
 
+/// Write every field of `*$p` where it lies: one store, or one memset for an
+/// array, per field, so a value tens of kilobytes long is never assembled on
+/// the stack and moved into place. Fields under `nested` are written in place
+/// by the function named. The pattern after the writes names the same fields
+/// without `..`, so a field the list leaves out does not compile.
+macro_rules! write_fields_in_place {
+    ($p:ident: $ty:ident { $($f:ident: $v:expr),* $(,)? } $(nested { $($nf:ident: $init:path),* $(,)? })?) => {{
+        $( core::ptr::addr_of_mut!((*$p).$f).write($v); )*
+        $($( $init(core::ptr::addr_of_mut!((*$p).$nf)); )*)?
+        if false {
+            let $ty { $($f: _,)* $($($nf: _,)*)? } = &*$p;
+        }
+    }};
+}
+
 impl HandshakeDriver {
     pub const fn empty() -> Self {
-        Self {
+        let mut d = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `init_in_place` writes every field of the driver.
+        unsafe {
+            Self::init_in_place(d.as_mut_ptr());
+            d.assume_init()
+        }
+    }
+
+    /// Write the empty driver into `p` field by field (`write_fields_in_place`).
+    ///
+    /// # Safety
+    /// `p` is valid for writes of a `HandshakeDriver` and holds no value
+    /// that needs dropping.
+    pub const unsafe fn init_in_place(p: *mut Self) {
+        write_fields_in_place!(p: HandshakeDriver {
             hs_state: HandshakeState::RecvClientHello,
             suite: CipherSuite::ChaCha20Poly1305,
             is_server: false,
@@ -241,9 +266,7 @@ impl HandshakeDriver {
             peer_principal_len: 0,
             peer_cert_key_suite: suite::UNKNOWN,
             deferred_links: DeferredLinks::empty(),
-            ecdsa_verify: EcdsaVerifyJob::empty(),
-            ecdsa_verify384: Ecdsa384VerifyJob::empty(),
-            ed25519_verify: Ed25519VerifyJob::empty(),
+            verify: VerifyJob::Idle,
             held_len: 0,
             rsa_job_active: 0,
             verify_steps: 0,
@@ -267,7 +290,7 @@ impl HandshakeDriver {
             in_len: 0,
             out_buf: [0; HS_OUT_BUF_SIZE],
             out_len: 0,
-        }
+        });
     }
 
     pub fn reset(&mut self) {
@@ -297,9 +320,7 @@ impl HandshakeDriver {
         self.peer_principal_len = 0;
         self.peer_cert_key_suite = suite::UNKNOWN;
         self.deferred_links.clear();
-        self.ecdsa_verify = EcdsaVerifyJob::empty();
-        self.ecdsa_verify384 = Ecdsa384VerifyJob::empty();
-        self.ed25519_verify = Ed25519VerifyJob::empty();
+        self.verify = VerifyJob::Idle;
         self.ecdsa_sign_state384.zeroise_secrets();
         self.ecdsa_sign_state384 = Ecdsa384SignState::empty();
         self.held_len = 0;
@@ -612,16 +633,10 @@ pub unsafe fn pump_recv_certificate_verify_core(driver: &mut HandshakeDriver) ->
     let ed25519 = scheme == SIG_ED25519;
     if ed25519 {
         let pk = &driver.peer_cert_pubkey[..driver.peer_cert_pubkey_len as usize];
-        let (Ok(key), Ok(signature)) = (<&[u8; 32]>::try_from(pk), <&[u8; 64]>::try_from(sig))
-        else {
+        if !start_ed25519_verify(&mut driver.verify, pk, &vc[..vc_len], sig, 0) {
             driver.hs_state = HandshakeState::Error;
             return true;
-        };
-        let Some(started) = ed25519_verify_init(key, &vc[..vc_len], signature, 0) else {
-            driver.hs_state = HandshakeState::Error;
-            return true;
-        };
-        driver.ed25519_verify = started;
+        }
     } else if scheme_hash_len(scheme) == 48 {
         driver.cv_hash[..48].copy_from_slice(&sha384(&vc[..vc_len]));
     } else {
@@ -672,17 +687,119 @@ pub enum RsaPump {
     Failed,
 }
 
+/// A signature in verification on one driver: a chain link's or the peer's
+/// CertificateVerify, one at a time, so the curves' jobs share one slot.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one slot sized for the largest job is the design; module code cannot box"
+)]
+pub enum VerifyJob {
+    Idle,
+    P256(EcdsaVerifyJob),
+    P384(Ecdsa384VerifyJob),
+    Ed25519(Ed25519VerifyJob),
+}
+
+impl VerifyJob {
+    /// One step of the job; `true` once it has finished (an idle slot has
+    /// nothing to do).
+    fn step(&mut self) -> bool {
+        match self {
+            VerifyJob::Idle => true,
+            VerifyJob::P256(job) => job.step(),
+            VerifyJob::P384(job) => job.step(),
+            VerifyJob::Ed25519(job) => job.step(),
+        }
+    }
+
+    /// Whether the finished job's signature verified; an idle slot verified
+    /// nothing.
+    fn finalise(&self) -> bool {
+        match self {
+            VerifyJob::Idle => false,
+            VerifyJob::P256(job) => ecdsa_verify_finalise(job),
+            VerifyJob::P384(job) => ecdsa384_verify_finalise(job),
+            VerifyJob::Ed25519(job) => ed25519_verify_finalise(job),
+        }
+    }
+}
+
+// The jobs' starts, each out of line and writing its job into the driver's
+// slot: the SDK returns a job by value, kilobytes each, and inlined into the
+// pump the three arms' temporaries and the RSA arm sat in one frame on the
+// deepest path every client handshake walks.
+
+/// Start the Ed25519 verification of `sig` over `message` into `job`.
+#[inline(never)]
+fn start_ed25519_verify(
+    job: &mut VerifyJob,
+    key: &[u8],
+    message: &[u8],
+    sig: &[u8],
+    ec_bits: u8,
+) -> bool {
+    let (Ok(key), Ok(signature)) = (<&[u8; 32]>::try_from(key), <&[u8; 64]>::try_from(sig)) else {
+        return false;
+    };
+    let Some(started) = ed25519_verify_init(key, message, signature, ec_bits) else {
+        return false;
+    };
+    *job = VerifyJob::Ed25519(started);
+    true
+}
+
+/// Start the ECDSA P-256 verification of the DER signature `sig` over
+/// `hash` into `job`.
+#[inline(never)]
+fn start_ecdsa_verify(
+    job: &mut VerifyJob,
+    key: &[u8],
+    hash: &[u8],
+    sig: &[u8],
+    ec_bits: u8,
+) -> bool {
+    let Some(raw) = parse_der_signature(sig) else {
+        return false;
+    };
+    let Some(started) = ecdsa_verify_init(key, hash, &raw, ec_bits) else {
+        return false;
+    };
+    *job = VerifyJob::P256(started);
+    true
+}
+
+/// Start the ECDSA P-384 verification of the DER signature `sig` over
+/// `hash` into `job`.
+#[inline(never)]
+fn start_ecdsa384_verify(
+    job: &mut VerifyJob,
+    key: &[u8],
+    hash: &[u8],
+    sig: &[u8],
+    ec_bits: u8,
+) -> bool {
+    let Some(raw) = parse_der_signature384(sig) else {
+        return false;
+    };
+    let Some(started) = ecdsa384_verify_init(key, hash, &raw, ec_bits) else {
+        return false;
+    };
+    *job = VerifyJob::P384(started);
+    true
+}
+
 /// Drive the verify jobs for `driver`, which is in `VerifyChain`
 /// (deferred chain links, read from the held message and `anchor`) or
 /// `VerifyPeerSignature` (the held CertificateVerify). An RSA signature
-/// spends up to `rows` units of the instance job `job`; an ECDSA or
-/// Ed25519 one spends one step of the driver's own job, walking `ec_bits`
-/// scalar bits (0: the whole walk). The caller has already decided this
-/// driver may use the instance job.
+/// spends up to `rows` units of the instance job `job` (the one entry; a
+/// build without RSA chain verification passes none, and the signature
+/// fails); an ECDSA or Ed25519 one spends one step of the driver's own job,
+/// walking `ec_bits` scalar bits (0: the whole walk). The caller has already
+/// decided this driver may use the instance job.
 #[inline(never)]
 pub fn rsa_verify_pump_core(
     driver: &mut HandshakeDriver,
-    job: &mut RsaVerifyJob,
+    job: &mut [RsaVerifyJob],
     anchor: &[u8],
     rows: usize,
     ec_bits: u8,
@@ -710,37 +827,35 @@ pub fn rsa_verify_pump_core(
                     return RsaPump::Failed;
                 };
                 if ed25519 {
-                    let (Ok(key), Ok(signature)) =
-                        (<&[u8; 32]>::try_from(key_bytes), <&[u8; 64]>::try_from(sig))
-                    else {
+                    if !start_ed25519_verify(&mut driver.verify, key_bytes, tbs, sig, ec_bits) {
                         return RsaPump::Failed;
-                    };
-                    let Some(started) = ed25519_verify_init(key, tbs, signature, ec_bits) else {
-                        return RsaPump::Failed;
-                    };
-                    driver.ed25519_verify = started;
+                    }
                 } else if ecdsa {
-                    let Some(raw) = parse_der_signature(sig) else {
+                    if !start_ecdsa_verify(
+                        &mut driver.verify,
+                        key_bytes,
+                        &sha256(tbs),
+                        sig,
+                        ec_bits,
+                    ) {
                         return RsaPump::Failed;
-                    };
-                    let Some(started) = ecdsa_verify_init(key_bytes, &sha256(tbs), &raw, ec_bits)
-                    else {
-                        return RsaPump::Failed;
-                    };
-                    driver.ecdsa_verify = started;
+                    }
                 } else if ecdsa384 {
-                    let Some(raw) = parse_der_signature384(sig) else {
+                    if !start_ecdsa384_verify(
+                        &mut driver.verify,
+                        key_bytes,
+                        &sha384(tbs),
+                        sig,
+                        ec_bits,
+                    ) {
                         return RsaPump::Failed;
-                    };
-                    let Some(started) =
-                        ecdsa384_verify_init(key_bytes, &sha384(tbs), &raw, ec_bits)
-                    else {
-                        return RsaPump::Failed;
-                    };
-                    driver.ecdsa_verify384 = started;
+                    }
                 } else if !X509_RSA {
                     return RsaPump::Failed;
                 } else {
+                    let Some(job) = job.first_mut() else {
+                        return RsaPump::Failed;
+                    };
                     let Some(key) = rsa_public_key_parse(key_bytes) else {
                         return RsaPump::Failed;
                     };
@@ -750,24 +865,17 @@ pub fn rsa_verify_pump_core(
                 }
                 driver.rsa_job_active = 1;
             }
-            let ok = if ed25519 {
-                if !driver.ed25519_verify.step() {
+            let ok = if ed25519 || ecdsa || ecdsa384 {
+                if !driver.verify.step() {
                     return RsaPump::Progress;
                 }
-                ed25519_verify_finalise(&driver.ed25519_verify)
-            } else if ecdsa {
-                if !driver.ecdsa_verify.step() {
-                    return RsaPump::Progress;
-                }
-                ecdsa_verify_finalise(&driver.ecdsa_verify)
-            } else if ecdsa384 {
-                if !driver.ecdsa_verify384.step() {
-                    return RsaPump::Progress;
-                }
-                ecdsa384_verify_finalise(&driver.ecdsa_verify384)
+                driver.verify.finalise()
             } else if !X509_RSA {
                 return RsaPump::Failed;
             } else {
+                let Some(job) = job.first_mut() else {
+                    return RsaPump::Failed;
+                };
                 if job.step(rows) == RsaStep::Pending {
                     return RsaPump::Progress;
                 }
@@ -796,7 +904,9 @@ pub fn rsa_verify_pump_core(
             if ed25519 {
                 // Begun when the message arrived; paced here, where the
                 // budget is known, before every step.
-                driver.ed25519_verify.pace(ec_bits);
+                if let VerifyJob::Ed25519(job) = &mut driver.verify {
+                    job.pace(ec_bits);
+                }
             }
             if driver.rsa_job_active == 0 {
                 let Some(sig) = driver.scratch.get(
@@ -806,27 +916,31 @@ pub fn rsa_verify_pump_core(
                 };
                 let pk = &driver.peer_cert_pubkey[..driver.peer_cert_pubkey_len as usize];
                 if ecdsa {
-                    let Some(raw) = parse_der_signature(sig) else {
+                    if !start_ecdsa_verify(
+                        &mut driver.verify,
+                        pk,
+                        &driver.cv_hash[..32],
+                        sig,
+                        ec_bits,
+                    ) {
                         return RsaPump::Failed;
-                    };
-                    let Some(started) = ecdsa_verify_init(pk, &driver.cv_hash[..32], &raw, ec_bits)
-                    else {
-                        return RsaPump::Failed;
-                    };
-                    driver.ecdsa_verify = started;
+                    }
                 } else if ecdsa384 {
-                    let Some(raw) = parse_der_signature384(sig) else {
+                    if !start_ecdsa384_verify(
+                        &mut driver.verify,
+                        pk,
+                        &driver.cv_hash[..48],
+                        sig,
+                        ec_bits,
+                    ) {
                         return RsaPump::Failed;
-                    };
-                    let Some(started) =
-                        ecdsa384_verify_init(pk, &driver.cv_hash[..48], &raw, ec_bits)
-                    else {
-                        return RsaPump::Failed;
-                    };
-                    driver.ecdsa_verify384 = started;
+                    }
                 } else if !X509_RSA {
                     return RsaPump::Failed;
                 } else {
+                    let Some(job) = job.first_mut() else {
+                        return RsaPump::Failed;
+                    };
                     let Some(key) = rsa_public_key_parse(pk) else {
                         return RsaPump::Failed;
                     };
@@ -836,24 +950,17 @@ pub fn rsa_verify_pump_core(
                 }
                 driver.rsa_job_active = 1;
             }
-            let ok = if ed25519 {
-                if !driver.ed25519_verify.step() {
+            let ok = if ed25519 || ecdsa || ecdsa384 {
+                if !driver.verify.step() {
                     return RsaPump::Progress;
                 }
-                ed25519_verify_finalise(&driver.ed25519_verify)
-            } else if ecdsa {
-                if !driver.ecdsa_verify.step() {
-                    return RsaPump::Progress;
-                }
-                ecdsa_verify_finalise(&driver.ecdsa_verify)
-            } else if ecdsa384 {
-                if !driver.ecdsa_verify384.step() {
-                    return RsaPump::Progress;
-                }
-                ecdsa384_verify_finalise(&driver.ecdsa_verify384)
+                driver.verify.finalise()
             } else if !X509_RSA {
                 return RsaPump::Failed;
             } else {
+                let Some(job) = job.first_mut() else {
+                    return RsaPump::Failed;
+                };
                 if job.step(rows) == RsaStep::Pending {
                     return RsaPump::Progress;
                 }

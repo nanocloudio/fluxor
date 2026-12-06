@@ -908,16 +908,22 @@ unsafe extern "C" fn fluxor_rp_serve(cb: *mut Cb) -> u32 {
                 // SAFETY: the frame lies in the module's stack (checked).
                 let f = |i: u32| unsafe { core::ptr::read_volatile((frame + 4 * i) as *const u32) };
                 let regs = [f(0) as u64, f(1) as u64, f(2) as u64, f(3) as u64];
-                // SAFETY: the module's code region is mapped and readable.
-                match (t, unsafe {
-                    step_guard::panic_location(regs, c.base, c.len)
-                }) {
-                    (step_guard::ModuleTrap::Panic, Some((file, line, col))) => {
+                let located = match t {
+                    // SAFETY: the module's code region is mapped and readable.
+                    step_guard::ModuleTrap::Panic => unsafe {
+                        step_guard::panic_location(regs, c.base, c.len)
+                    },
+                    step_guard::ModuleTrap::Abort => None,
+                };
+                match located {
+                    Some((file, line, col)) => {
                         crate::error!("[mpu] module {module} panic at {file}:{line}:{col}")
                     }
-                    _ => crate::error!("[mpu] module {module} panic at pc=0x{pc:08x}"),
+                    None => crate::error!("[mpu] module {module} panic at pc=0x{pc:08x}"),
                 }
-                step_guard::record_mpu_fault(module);
+                // The module's own fault, with its location: the scheduler
+                // takes it at the step boundary this return reaches.
+                step_guard::record_panic(module, step_guard::PanicSite::from_location(located));
                 return finish(0);
             }
             let what = if cfsr & CFSR_STKOF != 0 {

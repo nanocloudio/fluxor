@@ -5249,12 +5249,12 @@ pub mod test_helpers {
 
     /// Send a PATH_CHALLENGE probe from connection `idx` to its peer, as
     /// path validation does. Answers the packet number it went out with,
-    /// or -1 when none could be drawn or the channel refused it.
+    /// or `None` when none could be drawn or the channel refused it.
     ///
     /// # Safety
     /// `state` points to an initialised `QuicState`, inside the module's
     /// syscall scope; `idx < MAX_CONNS`.
-    pub unsafe fn send_probe(state: *mut u8, idx: usize) -> i64 {
+    pub unsafe fn send_probe(state: *mut u8, idx: usize) -> Option<u64> {
         let s = &mut *(state as *mut QuicState);
         let (dest, dcid, dcid_len, pn) = {
             let c = &s.conns[idx];
@@ -5267,10 +5267,7 @@ pub mod test_helpers {
         };
         let mut frame = [0u8; 9];
         let n = super::build_path_challenge(&[0x5A; 8], &mut frame);
-        match super::send_path_probe(s, idx, &frame[..n], dest, &dcid[..dcid_len], false) {
-            Some(_) => pn as i64,
-            None => -1,
-        }
+        super::send_path_probe(s, idx, &frame[..n], dest, &dcid[..dcid_len], false).map(|_| pn)
     }
 
     /// Whether connection `idx` owes the peer a 1-RTT acknowledgement now.

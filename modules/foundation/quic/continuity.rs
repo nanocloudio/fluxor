@@ -2299,6 +2299,7 @@ pub fn promote_key_phase(c: &mut QuicConnection) {
     // reordering the primary would have tolerated.
     c.one_rtt.prev_read_keys = c.one_rtt.read_keys;
     c.one_rtt.prev_read_valid = true;
+    c.phase_first_recv_pn = u64::MAX;
     c.one_rtt.read_keys = c.one_rtt.next_read_keys;
     let nr = c.one_rtt.next_read_secret;
     c.one_rtt.read_secret[..hl].copy_from_slice(&nr[..hl]);

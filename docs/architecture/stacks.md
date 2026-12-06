@@ -481,6 +481,16 @@ bytes for the same inputs. `FLUXOR_ASSET_CACHE` chooses the cache's use:
 entry). `fluxor ci` runs with `verify`, so a step that is not
 deterministic fails there rather than as a stale asset later.
 
+**In a package.** A workload package pins the stacks its graphs' build
+steps name: emitting it resolves each `@<name>` as the emitting project
+binds it and carries the stack's document (`stack.<name>.yaml`, pinned
+under the implementation's `buildStacks`) and the stack's modules. A launch
+of the package composes its steps from those alone, never from the
+launching project's `[uses.stacks]`, and writes the assets under the
+launch's own directory; the per-user cache serves it as it serves a project
+build ([workload-packages.md](../guides/workload-packages.md), "Verbs and
+options").
+
 **The build-step interface.** A stack fits a `build:` name when it meets
 this interface:
 
@@ -494,8 +504,21 @@ this interface:
 
 As for any bound name, a provider may declare more params, each with a
 default, and more exports. Fluxor provides `font_bake`, the usual provider of
-`@font_baker` (a TrueType or OpenType CFF font, bare or in WOFF 1.0 or
-WOFF 2.0, in; a glyph pack out, `abi::contracts::glyph_pack`). A provider
+`@font_baker` (a TrueType, OpenType CFF or bitmap-only colour font, bare or
+in WOFF 1.0 or WOFF 2.0, in; a glyph pack out, `abi::contracts::glyph_pack`).
+Its params (`modules/foundation/font_bake/manifest.toml`): `sizes` and
+`scales` name the strikes; `format` the pack's variant (`a8`, `a1`,
+`rgba8`, or `picture`, a font's `COLR` drawing or else every glyph's
+outline, as paths drawn at any size);
+`chars` a unicode-range list and `chars_from` a UTF-8 text file whose every
+character is kept, usually an earlier asset (`"${asset:page.txt}"`), so a
+page's own text selects its glyphs; `raster: core` bakes `a8` through the
+core rasteriser's coverage; `path_commands`, `path_edges`,
+`gradient_stops`, `layer_depth` and `clip_paths` are the consumer's limits
+a `picture` glyph is held to; `palettes` appends palettes derived from the
+font's (`"light; 3:0=#ff0000"`, as CSS `@font-palette-values`), and an
+`rgba8` bake of a `COLR` font draws in palette `palette`, its text-colour
+layers in `current_color`. A provider
 is usually the project's own stack
 (`packaging/stack/<name>.yaml`, resolved unpinned), or one it pins from
 another project. Typical providers: a document compiler that turns an

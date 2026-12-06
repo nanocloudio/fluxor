@@ -4,6 +4,8 @@ hardware_targets = ["linux"]
 # One host file as a byte stream on `stream`, read through the node's `fs`
 # provider (on a Linux node, the host's own filesystem). Done at end of
 # file, on a read error, and when the file cannot be opened (reported).
+# `path` may name a graph asset (`${asset:<name>}`), which a process host
+# gives as the asset file's path.
 
 [[ports]]
 name = "stream"
@@ -14,6 +16,7 @@ required = true
 [[params]]
 name = "path"
 required = true
+asset = true
 
 [[resources]]
 requires_contract = "fs"

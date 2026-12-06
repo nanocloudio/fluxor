@@ -787,6 +787,7 @@ pub(super) static BCM2712_HAL_OPS: HalOps = HalOps {
     protection: Some(&PROTECTION),
     metal_device: Some(&METAL_DEVICE),
     host_provider: None,
+    step_seam: None,
 };
 
 /// The step guard (advisory, on the generic timer) and the module timer,

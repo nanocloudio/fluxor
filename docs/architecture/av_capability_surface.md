@@ -92,8 +92,8 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
 | Stream control | `STREAM` (surface extent, band height, nesting depth, resource limits, the producer's generation), `END` |
 | Resources | `RES_DEF` and `RES_DATA` (a glyph strike, a pixmap or a path, usable once whole and its SHA-256 matches), `RES_DROP`, `RES_REF` (bytes the consumer already holds, found by digest: a glyph pack or strike, a path, a path pack or a picture pack) |
 | Frames and bands | `FRAME` (generation, revision, damage), `BAND`, `COMMIT` |
-| Paint state | `SAVE`, `RESTORE`, `CLIP_RECT`, `CLIP_RRECT`, `TRANSLATE`, `CURRENT_COLOR` |
-| Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `FILL_PATH`, `STROKE_PATH`, `PICTURE` |
+| Paint state | `SAVE`, `RESTORE`, `CLIP_RECT`, `CLIP_RRECT`, `TRANSLATE`, `CURRENT_COLOR`, `TRANSFORM` (a 2×3 matrix composed onto the state's), `ALPHA`, `PAINT` (a linear, radial or sweep gradient or a pixmap pattern the colour-carrying records draw with under their `FLAG_PAINT`), `PALETTE`, `CLIP_PATH`, `LAYER_BEGIN` and `LAYER_END` (a group composited at an alpha, or a mask the next group is drawn through) |
+| Drawing | `FILL_RECT`, `FILL_RRECT`, `BORDER`, `PIXMAP`, `GLYPHS`, `SURFACE`, `SHADOW_RRECT`, `FILL_PATH`, `STROKE_PATH`, `STROKE_PATH_DASHED`, `PICTURE` |
 
 - **Frames.** Records from `FRAME` to `COMMIT` are one frame, composited
   in stream order. `damage` is the region the frame repaints.
@@ -126,11 +126,15 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
 - **Pictures.** A picture pack (`abi::contracts::picture_pack`, `PPK1`)
   is a build asset the consumer holds in place: one table of shared
   paths and, for each picture, a view box and an ordered list of layers,
-  each a path and its paint (a colour, or the colour the drawing record
-  names), filled by a rule or stroked. `RES_REF` names the whole pack
-  (kind `PICTURE_PACK`); it is usable only when every path and layer in
-  it is valid within the consumer's path limits, and a consumer without
-  `stroke_path` refuses a pack whose flags say a layer strokes.
+  each a path and its paint (a colour, the colour the drawing record
+  names, a gradient of the pack's `grad` section, or a palette entry),
+  filled by a rule, stroked, plain or dashed; a layer may also open or
+  close a group, or clip the layers after it. `RES_REF` names the whole
+  pack (kind `PICTURE_PACK`); it is usable only when every path and
+  layer in it is valid within the consumer's path limits, nesting, clip
+  and stop counts, and the pack's flags say which operations it needs
+  (`stroke_path`, a gradient's kind, `layer`, `clip_path`, `dash`,
+  `palette`): a consumer without one refuses the pack.
   `PICTURE` (`[res][entry][dst rect][colour]`) maps entry `entry`'s view
   box onto `dst` by an integer scale and translation and draws each
   layer exactly as the `FILL_PATH` or `STROKE_PATH` of its path would,
@@ -151,10 +155,24 @@ colours are sRGB `[r][g][b][a]`, not premultiplied.
   foreground keeps the text's colour. A consumer takes `picture` with
   `picture` and `fill_path` among its operations. `font_bake` makes
   `picture` packs from a font's `COLR` (version 0, and version 1's solid
-  layers and transforms) with `CPAL` palette 0, and `rgba8` packs from its
-  `CBDT` or `sbix` PNG strikes, resampled to each strike in linear light;
-  a colour glyph it cannot draw exactly (a gradient) is left out and
-  named on its `diagnostics`, never approximated.
+  layers, transforms, linear, radial and sweep gradients, source-over
+  composites as groups and glyph clips) with every `CPAL` palette and its
+  light/dark flags (a `PALETTE` record picks one; palettes derived at bake
+  time follow the font's), or, for a font without `COLR`, from every
+  glyph's own outline as one layer in the run's colour (text under
+  transforms, scalable text), each glyph held to the consumer's path,
+  gradient, group and clip limits; and `rgba8` packs from a `COLR` font by
+  drawing each glyph through the core exactly as its `picture` glyph draws
+  at that ppem and an integer origin (in one palette, its text-colour
+  layers in a colour given at bake), else from its `CBDT` or `sbix` PNG
+  strikes, resampled to each strike in linear light, the one format a
+  bitmap-only font bakes. A glyph it cannot draw exactly (a composite mode
+  other than source-over, the text colour with none given for `rgba8`, a
+  path past the limits) is left out and named on its `diagnostics`, never
+  approximated. Its `a8` strikes come from its own
+  exact-area rasteriser, or under `raster: core` from the core's integer
+  `FILL_PATH` coverage at an integer origin, so a run that switches
+  between a strike and `picture` glyphs does not shift.
 - **The current colour.** `CURRENT_COLOR` sets a colour in the paint
   state (opaque black at `FRAME` and every `BAND`, saved and restored
   with the rest). Flag `0x01` on `FILL_RECT`, `FILL_RRECT`, `BORDER`
@@ -175,8 +193,20 @@ gives the same bytes on every target. Its consumers:
 
 | Module | Draws into | Retains | Takes |
 |---|---|---|---|
-| `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | every operation; damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` is its param ([displays.md](../guides/displays.md)) |
-| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | every operation; damage `full`; two surfaces; paths of up to 4,096 commands and 16,384 segments |
+| `st7701s` (`draw`) | the panel, a band of `band_rows` rows at a time, again every refresh | two frames of `frame_bytes`; the frame shown changes whole at a refresh | default variant `panel`: every operation but `layer`, `mask` and `clip_path` (gradients of up to 16 stops); variant `full`: every operation, `layer_depth`, `mask_depth` and `clip_paths` its params (default 1 each); damage `full`; one surface (`surface0`); paths of up to 1,024 commands and 8,192 segments; `refresh_mhz` and `dither` are its params ([displays.md](../guides/displays.md)) |
+| `draw_raster` (`draw`) | region rasters on `pixels`, a band at a time, when a frame commits or a surface changes | two frames of `frame_bytes`; its consumer holds the pixels | default variant `full`: every operation, gradients of up to 32 stops, `layer_depth`, `mask_depth` and `clip_paths` its params (default 4, 2, 8); variant `panel`: every operation but `layer`, `mask` and `clip_path` (16 stops); damage `full`; up to 15 surfaces (`surfaces`, its param) and resource ids as its `max_resources` param states; paths of up to 4,096 commands and 16,384 segments; `dither` its param for RGB565 output |
+
+A consumer's groups, masks and clip paths draw through buffers of the
+band (a group buffer is four bytes a pixel, a mask or clip-path mask one),
+which only the `full` variant of each carries: each of its `layer_depth`,
+`mask_depth` and `clip_paths` params costs one buffer of 7,680 pixels (16
+rows of 480; for `draw_raster`, the band of its default `band_bytes`),
+stated as that variant's own `heap_per_param` terms, and an instance whose
+band is larger with any of them in use is refused at construction, naming
+the buffer. Every other Amendment C operation draws straight into the band;
+its PAINT slots (one of `gradient_stops` stops a `SAVE` level) are the
+instance's state. `dither = 1` ordered-dithers RGB565 output at the
+conversion (`Band::set_dither`).
 
 Paths are drawn through a strip of cells, four bytes a pixel, that each
 consumer sizes with its `path_bytes` param: as many rows of a path at a
@@ -188,7 +218,7 @@ the time one costs.
 
 | Fact | Values | Edge rule |
 |---|---|---|
-| `ops` | `fill_rect fill_rrect border pixmap glyphs clip_rect clip_rrect translate surface res_ref fill_path stroke_path current_color picture` | producer ⊆ consumer |
+| `ops` | `fill_rect fill_rrect border pixmap glyphs clip_rect clip_rrect translate surface res_ref fill_path stroke_path current_color picture transform layer alpha gradient_linear gradient_radial gradient_sweep pattern clip_path dash shadow mask palette` | producer ⊆ consumer; a consumer's `transform`, `clip_path` and `picture` need its `fill_path`, `pattern` its `pixmap`, `dash` its `stroke_path`, `mask` its `layer` |
 | `pixmap_formats` | `rgba8 rgb565` | producer ⊆ consumer |
 | `glyph_formats` | `a1 a8 picture rgba8` | producer ⊆ consumer |
 | `max_depth`, `max_resources`, `resource_bytes` | u32 | producer ≤ consumer |
@@ -199,6 +229,10 @@ the time one costs.
 | `refresh_mhz` | u32 | consumer ≤ producer: the refresh a consumer scans at against the band rate the producer sustains |
 | `surfaces` | u32 | raster inputs the producer's `SURFACE` records name ≤ the consumer's |
 | `path_commands`, `path_edges` | u32 | the most commands, and flattened segments (`edges`), of a producer's paths ≤ the consumer's; a path past the consumer's is a fault when it would become usable |
+| `layer_depth` | u32 | groups open at once (`LAYER_BEGIN` of every kind, each also a `max_depth` level) ≤ the consumer's; a consumer declaring `layer` or `mask` declares at least 1 |
+| `mask_depth` | u32 | masks live at once ≤ the consumer's, itself ≤ its `layer_depth`; at least 1 with `mask` |
+| `clip_paths` | u32 | clip paths live at once (`CLIP_PATH`, and a `CLIP_RECT` or `PICTURE` under a non-translation matrix) ≤ the consumer's; at least 1 with `clip_path` |
+| `gradient_stops` | u32 | the most stops of one `PAINT` or pack gradient ≤ the consumer's; a consumer declaring a gradient operation declares at least 16 |
 
 ### 1.3 Region rasters
 
@@ -270,7 +304,7 @@ build-time check on top of it.
 | `wasm_browser_display_capture` | producer | one whole-surface region a captured frame |
 | `wasm_browser_canvas` | consumer | both kinds, RGB565 and RGBA8, up to its `width` x `height` |
 | the host's display window | consumer | both kinds, RGB565 and RGBA8, up to 4096 x 4096; file mode writes one PPM a presented frame |
-| `draw_raster` (`surface0`, `surface1`) | consumer | both kinds, held whole for `SURFACE` records |
+| `draw_raster` (`surface0` to `surface14`) | consumer | both kinds, held whole for `SURFACE` records; the graph states how many inputs it uses (`surfaces`) and the bytes each holds |
 | `st7701s` (`surface0`) | consumer | both kinds, RGB565 and RGBA8, held whole up to `surface_bytes` for `SURFACE` records; shown scaled to the panel when `draw` is not wired. On an RP target the edge states its rate class (`rate: transaction`) |
 
 ### Where this is enforced
@@ -376,7 +410,33 @@ refresh_mhz = { param = "refresh_mhz" }
 
 The composer reads it per instance: what the graph sets for that param,
 or the param's default. Subset rather than intersection: a demuxer that may
-emit MP3 must not bind an AAC-only decoder. The runtime truth is still
+emit MP3 must not bind an AAC-only decoder.
+
+A module whose `[[variant]]`s build different surfaces restates, per
+variant, the facts of a port that build changes — the `ops` a panel
+without paths no longer draws, the `glyph_formats` it lacks, the memory
+facts (`max_depth`, `max_resources`, `resource_bytes`, `frame_bytes`,
+`surfaces`, `path_commands`, `path_edges`) its smaller tables hold:
+
+```toml
+[[variant]]
+name = "flat"
+features = []
+
+[variant.ports.draw.facts]
+ops = ["fill_rect", "glyphs"]
+glyph_formats = "a8"
+resource_bytes = 16384
+```
+
+The table takes the `[ports.facts]` form and is held to the port's schema
+the same way. Each fact it names replaces the port's own in the manifest
+that variant's artefact embeds — a value in place of a `{ param = … }`
+binding too — and a fact it leaves out keeps the port's. The composer
+admitting the variant judges that variant's facts, so a producer that may
+send `fill_path` is refused by the `flat` build and admitted by the default
+one; the stream never reaches a record the panel faults on. A port the
+variant omits (`omit_ports`) cannot restate facts. The runtime truth is still
 the `STREAM` record — a port that carries whatever a file holds declares
 no `codec` fact and validates in-band.
 

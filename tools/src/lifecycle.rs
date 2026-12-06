@@ -170,7 +170,7 @@ impl Shape {
 fn declares_own_workspace(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("Cargo.toml"))
         .ok()
-        .and_then(|raw| raw.parse::<toml::Value>().ok())
+        .and_then(|raw| raw.parse::<toml::Table>().ok())
         .is_some_and(|v| v.get("workspace").is_some())
 }
 
@@ -370,7 +370,26 @@ fn step(cmd: &str) {
 /// Stage (only when the cargo tree mounts `target/fluxor`), build the
 /// cargo tree, build the modules. A crate-less project builds modules
 /// alone; a module-less project builds cargo alone.
+///
+/// The tree that builds the CLI ([`crate::tree_cli::is_cli_tree`]) builds
+/// everything its publish ships, so `make && make publish` works from any
+/// state: first the ABI-surface pin ([`ensure_abi_pin`]), re-running the
+/// build under a CLI carrying it when it moved; then the cargo tree and the
+/// modules; then every runtime ([`build_runtimes`]), and a record of the
+/// sources they were built from, which the publish holds them to.
 pub fn build(project_root: &Path, verbose: bool) -> Result<()> {
+    let cli_tree = crate::tree_cli::is_cli_tree(project_root);
+    if cli_tree {
+        ensure_abi_pin(project_root)?;
+    }
+    // Hashed before anything builds: an edit made while the build runs
+    // leaves the record behind the tree, which the publish then refuses.
+    let runtime_inputs = if cli_tree {
+        Some(crate::store_publish::runtime_inputs_digest(project_root)?)
+    } else {
+        None
+    };
+
     let _cli = ci::RunningCli::hold();
     let s = shape(project_root);
     let mut did_something = false;
@@ -411,9 +430,262 @@ pub fn build(project_root: &Path, verbose: bool) -> Result<()> {
         did_something = true;
     }
 
+    if let Some(inputs) = runtime_inputs {
+        build_runtimes(project_root, &inputs)?;
+        did_something = true;
+    }
+
     if !did_something {
         println!("nothing to build: no cargo tree and no modules with `[ci].targets`");
     }
+    Ok(())
+}
+
+/// Set by the build that rebuilt the CLI for a moved ABI-surface pin, to
+/// the pin, on the CLI it re-runs under; that CLI must carry it.
+const ENV_ABI_PIN_REEXEC: &str = "FLUXOR_ABI_PIN_REEXEC";
+
+/// Bring the ABI-surface pin current before anything builds against it.
+///
+/// The pin sites are regenerated when stale (`fluxor abi-regen`'s writer).
+/// When the tree's pin is not the one compiled into this CLI, the CLI is
+/// rebuilt from the tree and the build re-runs under it, once: modules,
+/// kernels and the published set all carry the CLI's pin, and a CLI of
+/// another epoch would stamp them wrong. Returns when this CLI carries the
+/// tree's pin.
+fn ensure_abi_pin(root: &Path) -> Result<()> {
+    if !crate::abi_pin::has_abi_surface(root) {
+        return Ok(());
+    }
+    let plan = crate::abi_pin::compute(root)?;
+    if !plan.stale_sites()?.is_empty() {
+        step("fluxor abi-regen");
+        plan.write()?;
+    }
+    let compiled: String = crate::hash::abi_surface_digest()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if plan.digest_hex == compiled {
+        return Ok(());
+    }
+    if std::env::var_os(ENV_ABI_PIN_REEXEC).is_some_and(|v| v == plan.digest_hex.as_str()) {
+        return Err(Error::Config(format!(
+            "the CLI rebuilt for ABI-surface pin {} carries {}: the tree's pin and the \
+             CLI built from it disagree — run `fluxor abi-regen --check`",
+            &plan.digest_hex[..12],
+            &compiled[..12]
+        )));
+    }
+    println!(
+        "ABI-surface pin moved from {} to {}: rebuilding the CLI and building under it",
+        &compiled[..12],
+        &plan.digest_hex[..12]
+    );
+    let host = crate::publish::detect_host_target()?;
+    step(&format!(
+        "cargo build --release -p fluxor-tools --target {host}"
+    ));
+    crate::tree_cli::build_cli(root, &host)?;
+    Err(crate::tree_cli::exec_cli(
+        root,
+        &host,
+        &[(ENV_ABI_PIN_REEXEC, std::ffi::OsStr::new(&plan.digest_hex))],
+    ))
+}
+
+/// One build `fluxor build` runs to make the runtimes a publish ships.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RuntimeBuild {
+    /// `cargo <args>` at the root.
+    Cargo(Vec<String>),
+    /// `tools/firmware.sh <target>`: a board's kernel image, or a host
+    /// token's kernel (the wasm kernel with its browser host files).
+    Firmware(String),
+}
+
+impl RuntimeBuild {
+    fn label(&self) -> String {
+        match self {
+            RuntimeBuild::Cargo(args) => format!("cargo {}", args.join(" ")),
+            RuntimeBuild::Firmware(target) => format!("tools/firmware.sh {target}"),
+        }
+    }
+}
+
+/// What the target catalog says builds the host runtimes: each process
+/// host's runtime binary with its cargo features (`[build] runtime_bin`,
+/// `[build] cargo_features`), the packages of the host crates beside it
+/// (the providers), and, per foreign triple, the host token whose kernel
+/// builds for it (`[build] rust_target`).
+struct RuntimeRecipes {
+    process_bins: Vec<(String, Vec<String>)>,
+    host_packages: Vec<String>,
+    tokens: Vec<(String, String)>,
+}
+
+impl RuntimeRecipes {
+    /// The recipes of the CLI this is, over the checkout at `root`.
+    fn of_catalog(root: &Path) -> RuntimeRecipes {
+        RuntimeRecipes {
+            process_bins: ci::process_runtime_builds()
+                .into_iter()
+                .map(|(_, bin, features)| (bin, features))
+                .collect(),
+            host_packages: ci::host_crate_packages(root),
+            tokens: crate::target::hosts()
+                .filter_map(|h| {
+                    Some((
+                        h.str("build", "rust_target")?.to_string(),
+                        h.name.to_string(),
+                    ))
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The builds that make `runtimes` (the publish's enumeration,
+/// [`crate::store_publish::runtimes_to_publish`]) on `host`, in order: the
+/// release host binaries first, then each kernel, one firmware build per
+/// board or host token, one after another (they share cargo's target dirs).
+///
+/// - the CLI (`fluxor`) builds with the launcher and the rig observers,
+///   the binaries `make install` puts on PATH and the rig's search path;
+/// - a process host's runtime binary builds with its host's cargo features;
+/// - the host crates' binaries (the providers) build in one cargo run;
+/// - a runtime of another triple (the wasm kernel and the browser host
+///   files beside it) builds through the host token for that triple;
+/// - a board kernel image builds through its board id.
+///
+/// A runtime none of these makes is refused: publish would ship it, and
+/// nothing would build it.
+fn runtime_builds(
+    runtimes: &[crate::store_publish::Runtime],
+    host: &str,
+    recipes: &RuntimeRecipes,
+) -> Result<Vec<RuntimeBuild>> {
+    use crate::oci_store::RuntimePlacement;
+    let cargo = |args: &[&str]| {
+        let mut v: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        v.extend(["--target".to_string(), host.to_string()]);
+        RuntimeBuild::Cargo(v)
+    };
+    let mut cli = false;
+    let mut process_bins: Vec<&(String, Vec<String>)> = Vec::new();
+    let mut packages: Vec<&str> = Vec::new();
+    let mut firmware: Vec<String> = Vec::new();
+    for (target, name, placement) in runtimes {
+        let kernel = match placement {
+            RuntimePlacement::Board => Some(target.clone()),
+            RuntimePlacement::Release if target != host => Some(
+                recipes
+                    .tokens
+                    .iter()
+                    .find(|(triple, _)| triple == target)
+                    .map(|(_, token)| token.clone())
+                    .ok_or_else(|| {
+                        Error::Config(format!(
+                            "runtime {target}/{name}: no host target builds for {target}, so \
+                             `fluxor build` cannot make it"
+                        ))
+                    })?,
+            ),
+            RuntimePlacement::Release => None,
+        };
+        if let Some(k) = kernel {
+            if !firmware.contains(&k) {
+                firmware.push(k);
+            }
+        } else if name == "fluxor" {
+            cli = true;
+        } else if let Some(bin) = recipes.process_bins.iter().find(|(bin, _)| bin == name) {
+            if !process_bins.contains(&bin) {
+                process_bins.push(bin);
+            }
+        } else if recipes.host_packages.iter().any(|p| p == name) {
+            packages.push(name);
+        } else {
+            return Err(Error::Config(format!(
+                "runtime {target}/{name}: `fluxor build` has no build for it (it builds the \
+                 CLI, each process host's runtime binary and host crates, and the kernels \
+                 of the target registry)"
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    if cli {
+        out.push(cargo(&[
+            "build",
+            "--release",
+            "-p",
+            "fluxor-tools",
+            "-p",
+            "fluxor-launcher",
+            "-p",
+            "fluxor-rig-observers",
+        ]));
+    }
+    for (bin, features) in process_bins {
+        let features = features.join(",");
+        out.push(cargo(&[
+            "build",
+            "--release",
+            "--bin",
+            bin,
+            "--no-default-features",
+            "--features",
+            &features,
+        ]));
+    }
+    packages.dedup();
+    if !packages.is_empty() {
+        let mut args = vec!["build", "--release", "--bins"];
+        for p in &packages {
+            args.extend(["-p", *p]);
+        }
+        out.push(cargo(&args));
+    }
+    out.extend(firmware.into_iter().map(RuntimeBuild::Firmware));
+    Ok(out)
+}
+
+/// Build every runtime `fluxor publish` ships for the CLI's tree, then
+/// record them with `inputs`, the digest of the sources they were built
+/// from ([`crate::store_publish::RUNTIMES_STAMP`]).
+fn build_runtimes(root: &Path, inputs: &str) -> Result<()> {
+    let identity = crate::publish::require_project_identity(root)?;
+    let runtimes = crate::store_publish::runtimes_to_publish(root, &identity)?;
+    let host = crate::publish::detect_host_target()?;
+    let builds = runtime_builds(&runtimes, &host, &RuntimeRecipes::of_catalog(root))?;
+    for b in &builds {
+        step(&b.label());
+        match b {
+            RuntimeBuild::Cargo(args) => {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                ci::cargo_in(root, &args).map_err(Error::Config)?;
+            }
+            RuntimeBuild::Firmware(target) => {
+                let status = std::process::Command::new(root.join("tools/firmware.sh"))
+                    .arg(target)
+                    .current_dir(root)
+                    .status()
+                    .map_err(|e| Error::Config(format!("tools/firmware.sh: spawn failed: {e}")))?;
+                if !status.success() {
+                    return Err(Error::Config(format!(
+                        "tools/firmware.sh {target} exited {}",
+                        status.code().unwrap_or(-1)
+                    )));
+                }
+            }
+        }
+    }
+    let stamp = crate::store_publish::write_runtimes_stamp(root, inputs, &runtimes)?;
+    println!(
+        "  Runtimes: built {} for publish, recorded in {}",
+        runtimes.len(),
+        stamp.strip_prefix(root).unwrap_or(&stamp).display()
+    );
     Ok(())
 }
 
@@ -674,8 +946,8 @@ pub fn make_help(project_root: &Path) -> String {
     line("                 into the local OCI store");
     line(&format!("  make clean     {}", describe_clean(&s)));
     if is_fluxor_itself(&s) {
-        line("  make install   one-time bootstrap: build the CLI + runtime, publish");
-        line("                 them into the store, install the resolving launcher");
+        line("  make install   one-time bootstrap: build everything, publish it into");
+        line("                 the store, install the resolving launcher");
     }
 
     // Targets beyond the lifecycle set. Read from the Makefile rather
@@ -765,6 +1037,9 @@ fn describe_build(s: &Shape) -> String {
     if s.has_modules {
         parts.push("PIC modules".to_string());
     }
+    if crate::tree_cli::is_cli_tree(&s.project_root) {
+        parts.push("every runtime publish ships (CLI, host runtimes, kernels)".to_string());
+    }
     if parts.is_empty() {
         parts.push("nothing to build".to_string());
     }
@@ -821,7 +1096,8 @@ fn describe_clean(s: &Shape) -> String {
 /// PATH. Never `cargo install` — that shadows the launcher.
 fn setup_line(s: &Shape) -> String {
     if is_fluxor_itself(s) {
-        return "make install   (builds the CLI, publishes it, installs the launcher)".to_string();
+        return "make install   (builds and publishes everything, installs the launcher)"
+            .to_string();
     }
     for candidate in ["deps/fluxor", "../fluxor"] {
         if s.project_root.join(candidate).join("Makefile").is_file() {
@@ -1330,6 +1606,103 @@ mod tests {
                 "stage the shadow files".to_string()
             )],
             "lifecycle and install are omitted; the extra keeps its first comment line"
+        );
+    }
+
+    /// Every runtime the publish enumerates has its build, host binaries
+    /// first, then one firmware build per board or host token; a runtime of
+    /// another triple builds through the host token for that triple, and a
+    /// runtime nothing builds is refused.
+    #[test]
+    fn every_published_runtime_has_its_build() {
+        use super::{runtime_builds, RuntimeBuild, RuntimeRecipes};
+        use crate::oci_store::RuntimePlacement::{Board, Release};
+        let host = "x86_64-unknown-hostos";
+        let browser = "wasm32-unknown-unknown";
+        let recipes = RuntimeRecipes {
+            process_bins: vec![("fluxor-node".into(), vec!["host-node".into()])],
+            host_packages: vec![
+                "fluxor-provider-eth".into(),
+                "fluxor-provider-net".into(),
+                "fluxor-host-lane".into(),
+            ],
+            tokens: vec![(browser.into(), "wasm".into())],
+        };
+        let r = |t: &str, n: &str, p| (t.to_string(), n.to_string(), p);
+        let runtimes = vec![
+            r(host, "fluxor-node", Release),
+            r(host, "fluxor-provider-eth", Release),
+            r(host, "fluxor-provider-net", Release),
+            r(browser, "runtime.html", Release),
+            r(browser, "fluxor.wasm", Release),
+            r(host, "fluxor", Release),
+            r("pi5", "firmware.elf", Board),
+            r("pi5", "firmware.bin", Board),
+            r("pico2w", "firmware.elf", Board),
+        ];
+        let got = runtime_builds(&runtimes, host, &recipes).unwrap();
+        let labels: Vec<String> = got.iter().map(RuntimeBuild::label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                format!(
+                    "cargo build --release -p fluxor-tools -p fluxor-launcher -p \
+                     fluxor-rig-observers --target {host}"
+                ),
+                format!(
+                    "cargo build --release --bin fluxor-node --no-default-features --features \
+                     host-node --target {host}"
+                ),
+                format!(
+                    "cargo build --release --bins -p fluxor-provider-eth -p fluxor-provider-net \
+                     --target {host}"
+                ),
+                "tools/firmware.sh wasm".to_string(),
+                "tools/firmware.sh pi5".to_string(),
+                "tools/firmware.sh pico2w".to_string(),
+            ]
+        );
+
+        let err = runtime_builds(&[r(host, "mystery", Release)], host, &recipes)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mystery"), "{err}");
+        let err = runtime_builds(
+            &[r("riscv64gc-unknown-none-elf", "k", Release)],
+            host,
+            &recipes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("riscv64gc-unknown-none-elf"), "{err}");
+    }
+
+    /// The build plan is drawn from the publish's own enumeration: for this
+    /// checkout, every board kernel and the wasm kernel publish ships has a
+    /// firmware build, and the CLI a cargo one.
+    #[test]
+    fn the_checkouts_publish_set_is_what_the_build_makes() {
+        use super::{runtime_builds, RuntimeBuild, RuntimeRecipes};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let identity = crate::publish::require_project_identity(&root).unwrap();
+        let runtimes = crate::store_publish::runtimes_to_publish(&root, &identity).unwrap();
+        let host = crate::publish::detect_host_target().unwrap();
+        let builds = runtime_builds(&runtimes, &host, &RuntimeRecipes::of_catalog(&root)).unwrap();
+        for (target, name, placement) in &runtimes {
+            if *placement == crate::oci_store::RuntimePlacement::Board {
+                assert!(
+                    builds.contains(&RuntimeBuild::Firmware(target.clone())),
+                    "{target}/{name}: {builds:?}"
+                );
+            }
+        }
+        assert!(
+            builds.contains(&RuntimeBuild::Firmware("wasm".to_string())),
+            "{builds:?}"
+        );
+        assert!(
+            builds.iter().any(|b| b.label().contains("-p fluxor-tools")),
+            "{builds:?}"
         );
     }
 }

@@ -20,8 +20,11 @@
 //!   refreshes, encoded as runs and literals, and writes them back byte for
 //!   byte.
 //! - `coverage::corner` and `coverage::join` are the contract's reference
-//!   functions for rounded corners and border joins; `path` is its
-//!   reference code for flattening, stroking and a path's coverage.
+//!   functions for rounded corners and border joins, `coverage::atan2` and
+//!   `isqrt` the ones gradients measure with; `path` is its reference code
+//!   for flattening, stroking and a path's coverage; `shade` for the
+//!   paints: the chain inverse, each gradient's `t`, the stops and
+//!   patterns.
 //!
 //! Compositing is source-over onto an opaque destination in 8-bit
 //! sRGB-encoded colour with exact integer rounding (`round`). The same
@@ -41,6 +44,7 @@ pub mod path;
 pub mod replay;
 pub mod resources;
 pub mod round;
+pub mod shade;
 pub mod source;
 
 /// Move `len` bytes of `buf` from `from` down to `to` (`to <= from`).
@@ -58,12 +62,13 @@ fn shift_down(buf: &mut [u8], from: usize, len: usize, to: usize) {
     }
 }
 
-pub use band::{Band, BAND_BPP};
+pub use band::{Band, BAND_BPP, GROUP_BPP};
 pub use band_cache::BandCache;
 pub use coverage::Shape;
 pub use ingest::{fault_text, Event, Ingest};
 pub use input::Input;
-pub use paint::{Painter, Saved};
+pub use paint::{Painter, Saved, Short};
 pub use replay::{intersect, replay, surface_reach, Entry, Index};
 pub use resources::{Held, Slot, Store};
+pub use shade::{Inverse, Param, Sample, Shader};
 pub use source::{GlyphPictures, NoSurfaces, Resources, Strike, Surfaces, TexelFormat, Texels};

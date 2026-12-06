@@ -469,7 +469,7 @@ pub fn package_dir(project_root: &Path, name: &str) -> PathBuf {
 pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Result<String> {
     use crate::oci_store::{
         sha256_hex_prefixed, MT_FLUXOR_GRAPH, MT_FLUXOR_MODULE, MT_FLUXOR_RESOURCES,
-        MT_FLUXOR_WORKLOAD,
+        MT_FLUXOR_STACK, MT_FLUXOR_WORKLOAD,
     };
     if let Some(stamp) = read_sync_stamp(dest) {
         if stamp.digest == e.digest
@@ -543,6 +543,23 @@ pub fn materialize_package(store: &OciStore, e: &Artifact, dest: &Path) -> Resul
                     "workload package '{}': the {file} layer is {actual} but workload.json pins \
                      {pinned}",
                     e.name
+                )));
+            }
+            documents.push((file, bytes));
+        }
+        // Each build-step stack it pins, by its file's title.
+        for bs in &imp.build_stacks {
+            let file = crate::workload::build_stack_file(&bs.binding);
+            if documents.iter().any(|(n, _)| *n == file) {
+                continue;
+            }
+            let bytes = layer(MT_FLUXOR_STACK, &file)?;
+            let actual = sha256_hex_prefixed(&bytes);
+            if actual != bs.digest {
+                return Err(Error::Config(format!(
+                    "workload package '{}': the {file} layer is {actual} but workload.json pins \
+                     {}",
+                    e.name, bs.digest
                 )));
             }
             documents.push((file, bytes));
@@ -685,9 +702,13 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], executable: bool) -> Result<
         .parent()
         .ok_or_else(|| Error::Config(format!("no parent dir for {}", path.display())))?;
     fs::create_dir_all(dir)?;
+    // One temporary name per write, so two writers of one path in a process
+    // (concurrent builds of one asset key) never share it.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".tmp.{}.{}",
+        ".tmp.{}.{}.{}",
         std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
     fs::write(&tmp, bytes)?;
@@ -1779,6 +1800,123 @@ mod tests {
             std::fs::read(dest.join("modules/router.fmod")).unwrap(),
             fmod
         );
+    }
+
+    /// A package's build-step stacks are layers of their own, of the stack
+    /// media type and titled with their file: staged only when pinned,
+    /// materialised beside the graph, and each held to its pin.
+    #[test]
+    fn a_package_round_trips_its_build_step_stacks() {
+        use crate::oci_store::{
+            publish_module, sha256_hex_prefixed, ModulePublish, PackageArtifact, ANN_TITLE,
+            MT_FLUXOR_STACK, PROVENANCE_PUBLISHED,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = OciStore::open(dir.path().join("store")).unwrap();
+        let fmod = b"baker-fmod".to_vec();
+        let resources = br#"{"modules":0,"edges":0,"stateBytes":0,"bufferBytes":0}"#.to_vec();
+        let graph = b"modules: []\nassets:\n  - { name: a, build: \"@baker\", from: x }\n".to_vec();
+        let stack = b"stack: font_bake\nmodules:\n  - name: font_bake\nwiring: []\n".to_vec();
+        let workload = format!(
+            r#"{{ "schemaVersion": 1, "name": "tool", "version": "1.0.0", "role": "cli",
+  "contract": {{
+    "configSchema": {{ "digest": "sha256:{cfg}" }},
+    "health": {{ "readiness": "r", "liveness": "l" }},
+    "update": {{ "drainTimeoutMs": 1000, "statePolicy": "discard" }}
+  }},
+  "implementations": [ {{
+    "target": {{ "family": "{family}", "architecture": "aarch64", "fluxorAbi": 1 }},
+    "graph": {{ "digest": "{g}" }},
+    "modules": [ {{ "name": "font_bake", "digest": "{m}" }} ],
+    "resources": {{ "digest": "{r}" }},
+    "bindings": {{ "health": {{ "r": "m.r", "l": "m.l" }} }},
+    "buildStacks": [ {{ "binding": "baker", "stack": "font_bake", "digest": "{st}" }} ]
+  }} ]
+}}"#,
+            cfg = "ab".repeat(32),
+            family = crate::test_host::family(),
+            g = sha256_hex_prefixed(&graph),
+            m = sha256_hex_prefixed(&fmod),
+            r = sha256_hex_prefixed(&resources),
+            st = sha256_hex_prefixed(&stack),
+        );
+        let parsed = crate::workload::parse_manifest(&workload).unwrap();
+        let report = crate::workload::validate(&parsed);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(parsed.implementations[0].build_stacks[0].stack, "font_bake");
+        let meta = ArtifactMeta {
+            project: "proj",
+            provenance: PROVENANCE_PUBLISHED,
+            source_rev: None,
+            abi_surface_hex: "ee",
+            input_digest_hex: None,
+            ci_digest_hex: None,
+        };
+        let modules = vec![("font_bake".to_string(), fmod.clone())];
+        let file = crate::workload::build_stack_file("baker");
+        assert_eq!(file, "stack.baker.yaml");
+        let documents: Vec<(String, Vec<u8>)> = vec![
+            ("resources.json".into(), resources.clone()),
+            ("graph.yaml".into(), graph.clone()),
+            (file.clone(), stack.clone()),
+        ];
+        let prepare = |documents: &[(String, Vec<u8>)]| {
+            store.prepare_package(
+                &PackageArtifact {
+                    workload_json: &workload,
+                    documents,
+                    modules: &modules,
+                    ref_name: "tool:1.0.0",
+                },
+                &meta,
+            )
+        };
+        // A stack document with other bytes than its pin is refused.
+        let mut other = documents.clone();
+        other[2].1 = b"stack: font_bake\n".to_vec();
+        let e = prepare(&other).err().unwrap().to_string();
+        assert!(e.contains(&file) && e.contains("not pinned"), "{e}");
+
+        let txn = store.begin_publish().unwrap();
+        let prepared = prepare(&documents).unwrap();
+        store
+            .commit_publish(&txn, "proj", "0.1.0", vec![prepared], None)
+            .unwrap();
+        drop(txn);
+        let desc = store.resolve("tool:1.0.0").unwrap();
+        let layers = store.read_manifest(&desc).unwrap().layers;
+        let stack_layer = layers
+            .iter()
+            .find(|l| l.annotations.get(ANN_TITLE) == Some(&file))
+            .expect("the stack is a layer titled with its file");
+        assert_eq!(stack_layer.media_type, MT_FLUXOR_STACK);
+        publish_module(
+            &store,
+            &ModulePublish {
+                name: "font_bake",
+                target: "aarch64",
+                fmod_bytes: &fmod,
+                manifest_toml: Some("[module]\nname = \"font_bake\"\n"),
+                provenance: PROVENANCE_PUBLISHED,
+                source_rev: None,
+                ref_name: "aarch64/font_bake:0.1.0",
+            },
+        )
+        .unwrap();
+        let pin = Artifact {
+            kind: "package".into(),
+            name: "tool".into(),
+            project: "proj".into(),
+            target: None,
+            digest: desc.digest.clone(),
+            reference: "tool:1.0.0".into(),
+            content: None,
+        };
+        let dest = dir.path().join("tool");
+        materialize_package(&store, &pin, &dest).unwrap();
+        for (name, bytes) in &documents {
+            assert_eq!(&std::fs::read(dest.join(name)).unwrap(), bytes, "{name}");
+        }
     }
 
     /// A name or target that is not one path component never reaches a

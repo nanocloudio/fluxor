@@ -20,7 +20,7 @@
 
 use fluxor_sdk::archive::brotli::{self, Brotli};
 
-use crate::ttf::{be16, be32};
+use super::ttf::{be16, be32};
 
 pub const SIGNATURE: u32 = 0x774F_4632; // "wOF2"
 const TTCF: u32 = 0x7474_6366;

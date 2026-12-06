@@ -246,8 +246,11 @@ pub fn instantiate_one_module(
             grants[1],
         );
         // The code region provider pointers are validated against.
-        sched.module_code_base[instantiated] = found_module.code_base() as usize;
-        sched.module_code_size[instantiated] = found_module.header.code_size;
+        sched.set_module_code_region(
+            instantiated,
+            found_module.code_base() as usize,
+            found_module.header.code_size,
+        );
         let flags_byte = found_module.header.flags;
         sched.mailbox_safe[instantiated] =
             (flags_byte & crate::abi::wire::fmod::header::flag::MAILBOX_SAFE) != 0;

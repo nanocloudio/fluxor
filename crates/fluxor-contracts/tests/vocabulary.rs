@@ -74,7 +74,19 @@ fn positional_tables_hold_their_order() {
             "fill_path",
             "stroke_path",
             "current_color",
-            "picture"
+            "picture",
+            "transform",
+            "layer",
+            "alpha",
+            "gradient_linear",
+            "gradient_radial",
+            "gradient_sweep",
+            "pattern",
+            "clip_path",
+            "dash",
+            "shadow",
+            "mask",
+            "palette"
         ]
     );
     assert_eq!(raster_format_byte("rgba8"), Some(1));
@@ -169,7 +181,11 @@ fn the_draw_and_raster_facts_are_declared() {
             "refresh_mhz",
             "surfaces",
             "path_commands",
-            "path_edges"
+            "path_edges",
+            "layer_depth",
+            "mask_depth",
+            "clip_paths",
+            "gradient_stops"
         ]
     );
     assert_eq!(
@@ -246,10 +262,14 @@ fn each_numeric_fact_compares_by_its_rule() {
         ("max_nodes", Ceiling),
         ("path_commands", Ceiling),
         ("path_edges", Ceiling),
+        ("layer_depth", Ceiling),
+        ("mask_depth", Ceiling),
+        ("clip_paths", Ceiling),
+        ("gradient_stops", Ceiling),
     ] {
         assert_eq!(fact_rule(fact, FACT_NUMERIC), rule, "{fact}");
     }
-    assert_eq!(NUMERIC_FACT_RULES.len(), 17);
+    assert_eq!(NUMERIC_FACT_RULES.len(), 21);
     // An enumerated fact is a subset whatever its name.
     assert_eq!(fact_rule("max_payload", &["a", "b"]), FactRule::Subset);
 }
@@ -293,4 +313,92 @@ fn counter_capabilities_are_target_provided() {
         assert!(!PORT_SCOPED_CAPABILITIES.contains(&cap));
     }
     assert!(!fact_is_numeric("counter.cycles", "clock"));
+}
+
+#[test]
+fn a_consumers_draw_ops_imply_ops_and_floors() {
+    use DeclaredNumber as N;
+    use DrawFactsRefusal as R;
+    // Every name in the rule tables is an op or a numeric fact of
+    // `video.draw`.
+    let facts = facts_for("video.draw").unwrap();
+    for (op, needs) in DRAW_OP_IMPLICATIONS {
+        assert!(DRAW_OPS.contains(op) && DRAW_OPS.contains(needs), "{op}");
+    }
+    for (op, fact, floor) in DRAW_OP_FLOORS {
+        assert!(DRAW_OPS.contains(op), "{op}");
+        assert!(
+            facts.iter().any(|(n, v)| n == fact && *v == FACT_NUMERIC),
+            "{fact}"
+        );
+        assert!(*floor >= 1);
+    }
+    assert_eq!(GRADIENT_STOPS_MIN, 16);
+    let absent = |_: &str| N::Absent;
+    assert_eq!(draw_consumer_facts_admit(&["fill_rect"], absent), Ok(()));
+    assert_eq!(
+        draw_consumer_facts_admit(&["transform"], absent),
+        Err(R::Implication {
+            op: "transform",
+            needs: "fill_path"
+        })
+    );
+    let floor = R::Floor {
+        op: "gradient_linear",
+        fact: "gradient_stops",
+        floor: 16,
+    };
+    assert_eq!(
+        draw_consumer_facts_admit(&["fill_path", "gradient_linear"], absent),
+        Err(floor)
+    );
+    let stops = |n: u32| {
+        move |fact: &str| {
+            if fact == "gradient_stops" {
+                N::Value(n)
+            } else {
+                N::Absent
+            }
+        }
+    };
+    assert_eq!(
+        draw_consumer_facts_admit(&["fill_path", "gradient_linear"], stops(15)),
+        Err(floor)
+    );
+    assert_eq!(
+        draw_consumer_facts_admit(&["fill_path", "gradient_linear"], stops(16)),
+        Ok(())
+    );
+    assert_eq!(
+        draw_consumer_facts_admit(&["fill_path", "gradient_linear"], |_| N::Parameter),
+        Ok(())
+    );
+    let depths = |layer: u32, mask: u32| {
+        move |fact: &str| match fact {
+            "layer_depth" => N::Value(layer),
+            "mask_depth" => N::Value(mask),
+            _ => N::Absent,
+        }
+    };
+    assert_eq!(
+        draw_consumer_facts_admit(&["layer", "mask"], depths(2, 2)),
+        Ok(())
+    );
+    assert_eq!(
+        draw_consumer_facts_admit(&["layer", "mask"], depths(1, 2)),
+        Err(R::MaskDepth)
+    );
+    assert_eq!(
+        draw_consumer_facts_admit(&["layer"], depths(0, 0)),
+        Err(R::Floor {
+            op: "layer",
+            fact: "layer_depth",
+            floor: 1
+        })
+    );
+    // The mask bound holds without the op: the facts describe one state.
+    assert_eq!(
+        draw_consumer_facts_admit(&[], depths(1, 2)),
+        Err(R::MaskDepth)
+    );
 }

@@ -189,6 +189,7 @@ pub static HAL_OPS: HalOps = HalOps {
     protection: None,
     metal_device: Some(&super::metal_device::METAL_DEVICE),
     host_provider: None,
+    step_seam: None,
 };
 
 /// The step guard, advisory on the generic timer. This runtime runs no

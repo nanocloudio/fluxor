@@ -14,9 +14,11 @@ timer_class = "agnostic"
 # this host serves, and its packet is handed to this host's `ip` as a
 # frame, as if it had arrived here; everything else is refused, counted.
 # The sealed datagram is the packet plus 70 bytes, and `ip` sends nothing
-# larger than one frame: the fabric's frame must exceed the service's by
-# that much, or the service's segments be kept small enough to fit (a
-# datagram `ip` refuses is counted, `send_refused`).
+# larger than one frame (a datagram it refuses is counted, `send_refused`):
+# so the ingress lowers the MSS option of every TCP SYN it seals to what
+# fits — 1362 for IPv4 inside an IPv4 fabric, 1342 for IPv6 inside IPv4 or
+# IPv4 inside IPv6, 1322 for IPv6 inside IPv6 — counted `mss_clamped`, and
+# the anchor's `ip` answers with no larger an MSS than the SYN carried.
 #
 # Wiring: `ip.packet_fwd -> fwd_in` (or a `fwd_split` output), `dg_out ->
 # ip.net_in`, `ip.net_out -> dg_in`, `frames_out` to where the NIC's frames

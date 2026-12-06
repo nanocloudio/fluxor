@@ -428,6 +428,10 @@ pub mod owners {
     pub const FAULT_TIMEOUT: u8 = 1;
     /// `FAULT_KIND`: a step returned an error.
     pub const FAULT_STEP_ERROR: u8 = 2;
+    /// `FAULT_KIND`: a module panicked: its own trap, carrying the panic's
+    /// source location (the fault ring record names the file, line and
+    /// column; this record names the kind alone).
+    pub const FAULT_PANIC: u8 = 3;
     /// `FAULT_KIND`: a module faulted on memory protection.
     pub const FAULT_MPU: u8 = 4;
     /// `FAULT_KIND`: a module did not drain within its deadline.

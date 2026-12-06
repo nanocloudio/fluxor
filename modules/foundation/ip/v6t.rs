@@ -25,8 +25,9 @@
 //!   judges packets, a flow they would judge whose address is a stand-in
 //!   is dropped (`policy.rs`), never judged as the stand-in.
 //! - **Segment size.** The IPv6 header is twenty bytes longer, so a
-//!   connection to a stand-in segments at `V6T_MSS`, a SYN's MSS option is
-//!   clamped to it on the way out, and a datagram whose IPv6 packet would
+//!   connection to a stand-in segments at no more than `V6T_MSS` (and the
+//!   peer's own MSS, `conn_mss`), a SYN's MSS option is clamped to it on
+//!   the way out, and a datagram whose IPv6 packet would
 //!   pass the link MTU is refused (`MESSAGE_TOO_LONG`).
 //! - **Neighbours.** A peer's link-layer address is learnt only from a
 //!   neighbour advertisement answering this node's own solicitation — never
@@ -739,36 +740,17 @@ unsafe fn clamp_mss(l4: *mut u8, l4_len: usize) -> bool {
     if *l4.add(13) & tcp::SYN == 0 || doff <= tcp::TCP_HEADER_LEN || doff > l4_len {
         return false;
     }
-    let mut off = tcp::TCP_HEADER_LEN;
-    while off < doff {
-        let kind = *l4.add(off);
-        if kind == 0 {
-            break;
-        }
-        if kind == 1 {
-            off += 1;
-            continue;
-        }
-        if off + 1 >= doff {
-            break;
-        }
-        let len = *l4.add(off + 1) as usize;
-        if len < 2 || off + len > doff {
-            break;
-        }
-        if kind == 2 && len == 4 {
-            let v = u16::from_be_bytes([*l4.add(off + 2), *l4.add(off + 3)]);
-            if v > V6T_MSS {
-                let b = V6T_MSS.to_be_bytes();
-                *l4.add(off + 2) = b[0];
-                *l4.add(off + 3) = b[1];
-                return true;
-            }
-            return false;
-        }
-        off += len;
+    let Some(at) = tcp::mss_option_at(l4, doff) else {
+        return false;
+    };
+    let v = u16::from_be_bytes([*l4.add(at), *l4.add(at + 1)]);
+    if v <= V6T_MSS {
+        return false;
     }
-    false
+    let b = V6T_MSS.to_be_bytes();
+    *l4.add(at) = b[0];
+    *l4.add(at + 1) = b[1];
+    true
 }
 
 /// What `send_frame` does with an IPv4 frame: `None` to send it as it is,
@@ -802,7 +784,8 @@ pub unsafe fn tx_translate(s: &mut IpState, frame: *const u8, len: usize) -> Opt
     }
     let l4_len = total - ihl;
     // The datagram path refuses what would not fit (`V6T_UDP_MAX`) and TCP
-    // segments at `V6T_MSS`, so this holds for every frame the stack builds.
+    // segments at no more than `V6T_MSS`, so this holds for every frame the
+    // stack builds.
     if ipv6::IPV6_HEADER_LEN + l4_len > LINK_MTU {
         s.v6t_stats.oversize = s.v6t_stats.oversize.wrapping_add(1);
         return Some(0);
@@ -888,12 +871,33 @@ pub fn flow_id_v6(local: &[u8; 16], remote: &[u8; 16], lport: u16, rport: u16) -
     f
 }
 
-/// Segment size for connection `idx`.
-pub unsafe fn conn_mss(s: &IpState, idx: usize) -> usize {
-    if is_peer((*s.tcp_conns.ptr(idx)).remote_ip) {
-        V6T_MSS as usize
+/// This stack's own MSS toward `remote_ip`: `V6T_MSS` to an IPv6 peer's
+/// stand-in, `tcp::MSS` otherwise.
+#[inline]
+pub fn own_mss(remote_ip: u32) -> u16 {
+    if is_peer(remote_ip) {
+        V6T_MSS
     } else {
-        tcp::MSS as usize
+        tcp::MSS
+    }
+}
+
+/// Segment size for connection `idx`: the least of this stack's own MSS
+/// for the family and the peer's (`tcp::send_mss`).
+pub unsafe fn conn_mss(s: &IpState, idx: usize) -> usize {
+    let c = &*s.tcp_conns.ptr(idx);
+    tcp::send_mss(own_mss(c.remote_ip), c.peer_mss, is_peer(c.remote_ip)) as usize
+}
+
+/// The MSS option a SYN (`ack` clear: an active open, `own_mss`) or a
+/// SYN-ACK (`ack` set: `tcp::syn_ack_mss`) of connection `idx` carries.
+pub unsafe fn syn_mss(s: &IpState, idx: usize, ack: bool) -> u16 {
+    let c = &*s.tcp_conns.ptr(idx);
+    let own = own_mss(c.remote_ip);
+    if ack {
+        tcp::syn_ack_mss(own, c.peer_mss)
+    } else {
+        own
     }
 }
 

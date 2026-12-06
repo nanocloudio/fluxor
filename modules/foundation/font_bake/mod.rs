@@ -7,17 +7,30 @@
 //! wrapped in WOFF 1.0 or WOFF 2.0, which it unwraps (`woff.rs`, `woff2.rs`,
 //! through the SDK's DEFLATE and Brotli decoders). It bakes the font
 //! (`bake.rs`) into a pack with one strike per `size × scale`, in the
-//! `format` variant, keeping the code points `chars` names; writes the pack
+//! `format` variant, keeping the code points `chars` names and every
+//! character of the `chars_from` text file (`options.rs`); writes the pack
 //! to `output`, or its errors to `diagnostics`; then the exit code to
-//! `exit`, and finishes. The pack's source digest is the file's, wrapped or
-//! not.
+//! `exit`, and finishes. The pack's source digest is the font file's,
+//! wrapped or not.
 //!
-//! The colour formats take the font's own colour drawings: `picture` its
-//! `COLR` outlines with `CPAL` palette 0 (`colr.rs`, `picture.rs`), and
-//! `rgba8` its `CBDT` or `sbix` PNG bitmaps (`bitmaps.rs`, `png.rs`). A
-//! colour glyph the baker does not draw exactly (a gradient, say) is left
-//! out of the pack and named on `diagnostics` as a warning; the pack is
-//! still made.
+//! `a1` and `a8` strikes are rasterised by the baker's own exact-area
+//! rasteriser (`raster.rs`), or under `raster = core` by the core's
+//! integer coverage (`fluxor_sdk::video::raster`), which a `FILL_PATH` of
+//! the outline gives. `picture` holds outlines drawn at any size: the
+//! font's `COLR` layers — solid, gradient and palette paints, source-over
+//! composites as groups, glyph clips — with every `CPAL` palette and those
+//! `palettes` derives (`colr.rs`, `picture.rs`), or, for a font without
+//! `COLR`, each glyph's own outline in the current colour; a glyph past the
+//! consumer's `path_commands`, `path_edges`, `gradient_stops`,
+//! `layer_depth` or `clip_paths` is left out. `rgba8` holds a `COLR`
+//! font's picture glyphs drawn by the core at each strike (in
+//! `current_color`, palette `palette`), else the font's `CBDT` or `sbix`
+//! PNG bitmaps (`bitmaps.rs`, `png.rs`), the one format a bitmap-only font
+//! bakes. A glyph the baker does not draw exactly (a composite mode other
+//! than source-over, say) is left out of the pack and named on
+//! `diagnostics` as a warning; the pack is still made.
+//!
+//! A string param longer than the baker holds is refused, naming it.
 //!
 //! Fluxor ships no fonts: the project that builds the asset supplies the
 //! file.
@@ -37,6 +50,7 @@ pub use fluxor_sdk::crypto::sha256::*;
 
 use abi::contracts::glyph_pack as gp;
 use abi::contracts::storage::fs;
+use abi::contracts::video_draw::{PATH_COMMANDS_MAX, PATH_EDGES_MAX};
 
 #[path = "bake.rs"]
 mod bake;
@@ -66,7 +80,11 @@ mod woff2;
 /// The heap's cap: the font, the working buffers and the pack.
 const ARENA_BYTES: u32 = 512 * 1024 * 1024;
 const MAX_PATH: usize = 240;
-const MAX_TEXT: usize = 256;
+/// A `str` param is one TLV entry: at most 255 bytes.
+const MAX_TEXT: usize = 255;
+/// `chars` is chunked across entries: a unicode-range list of some
+/// hundred ranges.
+const CHARS_MAX: usize = 4096;
 const READ_CHUNK: usize = 64 * 1024;
 /// A channel write is whole or nothing, so it must fit the channel.
 const WRITE_CHUNK: usize = 4096;
@@ -78,15 +96,33 @@ const ACC: usize = 4 * 1024 * 1024;
 const OUT_FIRST: usize = 4 * 1024 * 1024;
 /// A colour bitmap's PNG data, rows and pixels.
 const IMAGE: usize = 8 * 1024 * 1024;
+/// One glyph's outline as a `video_draw` path, for `raster = core`: the
+/// most commands a path takes, each with three points.
+const PATH_BYTES: usize = 2 * 1024 * 1024;
+/// The core's memory for one glyph of an `rgba8` bake of a `COLR` font:
+/// its band, group buffers and clip masks, as many rows as fit.
+const CANVAS: usize = 32 * 1024 * 1024;
+/// `palettes` is chunked across entries.
+const PALETTES_MAX: usize = 4096;
 /// Colour glyphs left out that are named one by one; the rest are counted.
 const REFUSED: usize = 64;
 
 const PH_READ: u8 = 0;
-const PH_BAKE: u8 = 1;
-const PH_WRITE: u8 = 2;
-const PH_WARN: u8 = 3;
-const PH_EXIT: u8 = 4;
-const PH_DONE: u8 = 5;
+const PH_READ_TEXT: u8 = 1;
+const PH_BAKE: u8 = 2;
+const PH_WRITE: u8 = 3;
+const PH_WARN: u8 = 4;
+const PH_EXIT: u8 = 5;
+const PH_DONE: u8 = 6;
+
+/// A file read into the heap, growing as it comes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FileRead {
+    buf: *mut u8,
+    cap: usize,
+    len: usize,
+}
 
 #[repr(C)]
 pub struct State {
@@ -102,14 +138,29 @@ pub struct State {
     scales_len: usize,
     format: [u8; 16],
     format_len: usize,
-    chars: [u8; MAX_TEXT],
+    chars: [u8; CHARS_MAX],
     chars_len: usize,
+    chars_from: [u8; MAX_PATH],
+    chars_from_len: usize,
+    raster: u8,
+    path_commands: u32,
+    path_edges: u32,
+    current_color: [u8; 16],
+    current_color_len: usize,
+    palettes: [u8; PALETTES_MAX],
+    palettes_len: usize,
+    palette: u16,
+    gradient_stops: u8,
+    layer_depth: u8,
+    clip_paths: u8,
+    /// The tag of the first string param whose value was longer than its
+    /// buffer; 0 for none.
+    overlong: u8,
     phase: u8,
     code: i32,
     file: i32,
-    font: *mut u8,
-    font_cap: usize,
-    font_len: usize,
+    font: FileRead,
+    text: FileRead,
     out: *mut u8,
     out_len: usize,
     sent: usize,
@@ -120,14 +171,32 @@ pub struct State {
 
 fluxor_rt::module_facts! { state: State, arena: ARENA_BYTES }
 
-fn copy_param(dst: &mut [u8], len: &mut usize, d: *const u8, n: usize) {
-    if n == 0 || n > dst.len() {
+/// Copy a string param into its buffer (`chars`, chunked, appends each
+/// entry); one longer than the buffer is refused, recorded in `overlong`
+/// by `tag` (the first such wins).
+fn copy_param(s: &mut State, tag: u8, d: *const u8, n: usize) {
+    let (dst, len): (&mut [u8], &mut usize) = match tag {
+        1 => (&mut s.input, &mut s.input_len),
+        2 => (&mut s.sizes, &mut s.sizes_len),
+        3 => (&mut s.scales, &mut s.scales_len),
+        4 => (&mut s.format, &mut s.format_len),
+        5 => (&mut s.chars, &mut s.chars_len),
+        6 => (&mut s.chars_from, &mut s.chars_from_len),
+        10 => (&mut s.current_color, &mut s.current_color_len),
+        11 => (&mut s.palettes, &mut s.palettes_len),
+        _ => return,
+    };
+    let at = if tag == 5 || tag == 11 { *len } else { 0 };
+    if at + n > dst.len() {
+        if s.overlong == 0 {
+            s.overlong = tag;
+        }
         return;
     }
-    for (i, b) in dst.iter_mut().enumerate().take(n) {
-        *b = unsafe { *d.add(i) };
+    for (i, b) in dst.iter_mut().enumerate().skip(at).take(n) {
+        *b = unsafe { *d.add(i - at) };
     }
-    *len = n;
+    *len = at + n;
 }
 
 mod params_def {
@@ -136,16 +205,63 @@ mod params_def {
     fluxor_rt::define_params! {
         State;
 
-        1, input, str, 0
-            => |s, d, len| { copy_param(&mut s.input, &mut s.input_len, d, len); };
-        2, sizes, str, 0
-            => |s, d, len| { copy_param(&mut s.sizes, &mut s.sizes_len, d, len); };
-        3, scales, str, 0
-            => |s, d, len| { copy_param(&mut s.scales, &mut s.scales_len, d, len); };
-        4, format, str, 0
-            => |s, d, len| { copy_param(&mut s.format, &mut s.format_len, d, len); };
-        5, chars, str, 0
-            => |s, d, len| { copy_param(&mut s.chars, &mut s.chars_len, d, len); };
+        1, input, str, 0, max MAX_PATH
+            => |s, d, len| { copy_param(s, 1, d, len); };
+        2, sizes, str, 0, max MAX_TEXT
+            => |s, d, len| { copy_param(s, 2, d, len); };
+        3, scales, str, 0, max MAX_TEXT
+            => |s, d, len| { copy_param(s, 3, d, len); };
+        4, format, str, 0, max 16
+            => |s, d, len| { copy_param(s, 4, d, len); };
+        5, chars, str_chunked, 0, max CHARS_MAX
+            => |s, d, len| { copy_param(s, 5, d, len); };
+        6, chars_from, str, 0, max MAX_PATH
+            => |s, d, len| { copy_param(s, 6, d, len); };
+        7, raster, u8, bake::RASTER_AREA, enum { area = 0, core = 1 }
+            => |s, d, len| { s.raster = p_u8(d, len, 0, bake::RASTER_AREA); };
+        8, path_commands, u32, PATH_COMMANDS_MAX, range 1..=PATH_COMMANDS_MAX
+            => |s, d, len| { s.path_commands = p_u32(d, len, 0, PATH_COMMANDS_MAX); };
+        9, path_edges, u32, PATH_EDGES_MAX, range 1..=PATH_EDGES_MAX
+            => |s, d, len| { s.path_edges = p_u32(d, len, 0, PATH_EDGES_MAX); };
+        10, current_color, str, 0, max 16
+            => |s, d, len| { copy_param(s, 10, d, len); };
+        11, palettes, str_chunked, 0, max PALETTES_MAX
+            => |s, d, len| { copy_param(s, 11, d, len); };
+        12, palette, u16, 0
+            => |s, d, len| { s.palette = p_u16(d, len, 0, 0); };
+        13, gradient_stops, u8, 255, range 1..=255
+            => |s, d, len| { s.gradient_stops = p_u8(d, len, 0, 255); };
+        14, layer_depth, u8, 255
+            => |s, d, len| { s.layer_depth = p_u8(d, len, 0, 255); };
+        15, clip_paths, u8, 255
+            => |s, d, len| { s.clip_paths = p_u8(d, len, 0, 255); };
+    }
+}
+
+// The string params by tag; `param_max` is the most bytes each takes.
+fluxor_rt::name_table!(
+    PARAM_NAMES = [
+        b"input",
+        b"sizes",
+        b"scales",
+        b"format",
+        b"chars",
+        b"chars_from",
+        b"raster",
+        b"path_commands",
+        b"path_edges",
+        b"current_color",
+        b"palettes",
+    ]
+);
+
+fn param_max(tag: u8) -> usize {
+    match tag {
+        1 | 6 => MAX_PATH,
+        4 | 10 => 16,
+        5 => CHARS_MAX,
+        11 => PALETTES_MAX,
+        _ => MAX_TEXT,
     }
 }
 
@@ -156,7 +272,8 @@ fluxor_rt::name_table!(
         b"`scales` lists device pixel ratios in eighths, 0.125 to 8 (1, 1.25, 1.5, 2), separated by commas",
         b"more than 64 strikes",
         b"`chars` is a unicode-range list: `U+0020-007E, U+2026`",
-        b"more than 64 `chars` ranges",
+        b"`current_color` is an RGBA colour in hex: `rrggbbaa` or `rrggbb`",
+        b"`palettes` is a `;`-separated list of derived palettes, each `<base>` or `<base>:<entry>=<rrggbb[aa]>,...`, `<base>` a palette index, `light` or `dark`",
     ]
 );
 
@@ -186,14 +303,15 @@ fluxor_rt::name_table!(
 // Why a colour glyph is left out, by `picture::R_*` and `bake::R_*`.
 fluxor_rt::name_table!(
     REFUSALS = [
-        b"uses a COLR gradient, which `picture` does not draw",
+        b"has a COLR gradient the contract cannot state (degenerate, out of range, or no stops)",
         b"uses a COLR composite mode other than source-over",
-        b"paints the text colour with an alpha of its own",
+        b"paints the text colour, which an `rgba8` bake takes from `current_color`, and none is given",
         b"has a COLR paint the baker does not read",
-        b"has an outline past a picture path's limits",
+        b"has an outline past the consumer's path limits (`path_commands`, `path_edges`)",
         b"has a bitmap that is not PNG",
         b"has a PNG the baker does not decode (interlaced, 16-bit or malformed)",
         b"has a bitmap larger than the baker takes",
+        b"needs more than the consumer's `gradient_stops`, `layer_depth` or `clip_paths`",
     ]
 );
 
@@ -323,35 +441,58 @@ fn decimal(mut v: u32, buf: &mut [u8; 10]) -> &[u8] {
     &buf[i..]
 }
 
-/// Read the font, growing its buffer as it comes.
-fn step_read(s: &mut State) {
+/// Refuse a string param longer than its buffer, naming it.
+fn refuse_overlong(s: &mut State) -> bool {
+    let tag = s.overlong;
+    if tag == 0 {
+        return false;
+    }
+    let mut d = [0u8; 10];
+    begin(s);
+    put(s, b"`");
+    put(s, PARAM_NAMES.get(usize::from(tag) - 1));
+    put(s, b"` is longer than the baker takes: at most ");
+    put(s, decimal(param_max(tag) as u32, &mut d));
+    put(s, b" bytes");
+    end(s);
+    true
+}
+
+/// One step of reading the file at `path` into `r`'s heap buffer, which
+/// grows as the file comes; `Ok(true)` once it is all read, `Err(())`
+/// after reporting a failure, `what` naming the file.
+fn step_read(s: &mut State, path: &[u8], r: &mut FileRead, what: &[u8]) -> Result<bool, ()> {
     let sys = unsafe { &*s.syscalls };
+    let room = |s: &mut State| {
+        begin(s);
+        put(s, b"the ");
+        put(s, what);
+        put(s, b" does not fit the baker's heap");
+        end(s);
+    };
     if s.file < 0 {
-        if s.input_len == 0 {
-            error(s, b"no input font");
-            s.phase = PH_WRITE;
-            return;
-        }
         let mut p = [0u8; MAX_PATH + 1];
-        p[..s.input_len].copy_from_slice(&s.input[..s.input_len]);
+        p[..path.len()].copy_from_slice(path);
         let file = unsafe {
             (sys.provider_call)(
                 -1,
                 fs::OPEN,
                 p.as_mut_ptr(),
-                s.input_len,
+                path.len(),
                 core::ptr::null_mut(),
                 0,
             )
         };
         if file < 0 {
-            error(s, b"cannot open the font");
-            s.phase = PH_WRITE;
-            return;
+            begin(s);
+            put(s, b"cannot open the ");
+            put(s, what);
+            end(s);
+            return Err(());
         }
         s.file = file;
         let mut st = [0u8; fs::stat::LEN];
-        let r = unsafe {
+        let rc = unsafe {
             (sys.provider_call)(
                 file,
                 fs::STAT,
@@ -362,47 +503,49 @@ fn step_read(s: &mut State) {
             )
         };
         let size = match fs::Stat::decode(&st) {
-            Some(st) if r == 0 => st.size as usize,
+            Some(st) if rc == 0 => st.size as usize,
             _ => 0,
         };
-        s.font_cap = size.max(READ_CHUNK) + READ_CHUNK;
-        s.font = unsafe { (sys.heap_alloc)(s.font_cap as u32) };
-        if s.font.is_null() {
-            error(s, b"the font does not fit the baker's heap");
-            s.phase = PH_WRITE;
+        r.cap = size.max(READ_CHUNK) + READ_CHUNK;
+        r.buf = unsafe { (sys.heap_alloc)(r.cap as u32) };
+        if r.buf.is_null() {
+            room(s);
+            return Err(());
         }
-        return;
+        return Ok(false);
     }
-    if s.font_len + READ_CHUNK > s.font_cap {
-        let cap = s.font_cap * 2;
-        let p = unsafe { (sys.heap_realloc)(s.font, cap as u32) };
+    if r.len + READ_CHUNK > r.cap {
+        let cap = r.cap * 2;
+        let p = unsafe { (sys.heap_realloc)(r.buf, cap as u32) };
         if p.is_null() {
-            error(s, b"the font does not fit the baker's heap");
-            s.phase = PH_WRITE;
-            return;
+            room(s);
+            return Err(());
         }
-        s.font = p;
-        s.font_cap = cap;
+        r.buf = p;
+        r.cap = cap;
     }
-    let r = unsafe {
+    let n = unsafe {
         (sys.provider_call)(
             s.file,
             fs::READ,
             core::ptr::null_mut(),
             0,
-            s.font.add(s.font_len),
+            r.buf.add(r.len),
             READ_CHUNK,
         )
     };
-    if r > 0 {
-        s.font_len += r as usize;
-        return;
+    if n > 0 {
+        r.len += n as usize;
+        return Ok(false);
     }
-    if r < 0 && r != abi::answer::RETRY {
-        error(s, b"cannot read the font");
-        s.phase = PH_WRITE;
+    if n < 0 && n != abi::answer::RETRY {
+        begin(s);
+        put(s, b"cannot read the ");
+        put(s, what);
+        end(s);
+        return Err(());
     }
-    if r == 0 {
+    if n == 0 {
         unsafe {
             (sys.provider_call)(
                 s.file,
@@ -414,43 +557,182 @@ fn step_read(s: &mut State) {
             )
         };
         s.file = -1;
-        s.phase = PH_BAKE;
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Read the font; then the `chars_from` text, when one is named.
+fn step_read_font(s: &mut State) {
+    if s.file < 0 && s.font.len == 0 {
+        if refuse_overlong(s) {
+            s.phase = PH_WRITE;
+            return;
+        }
+        if s.input_len == 0 {
+            error(s, b"no input font");
+            s.phase = PH_WRITE;
+            return;
+        }
+    }
+    let path = s.input;
+    let mut r = s.font;
+    let done = step_read(s, &path[..s.input_len], &mut r, b"font");
+    s.font = r;
+    match done {
+        Ok(true) => {
+            s.phase = if s.chars_from_len > 0 {
+                PH_READ_TEXT
+            } else {
+                PH_BAKE
+            }
+        }
+        Ok(false) => {}
+        Err(()) => s.phase = PH_WRITE,
+    }
+}
+
+fn step_read_text(s: &mut State) {
+    let path = s.chars_from;
+    let mut r = s.text;
+    let done = step_read(s, &path[..s.chars_from_len], &mut r, b"`chars_from` file");
+    s.text = r;
+    match done {
+        Ok(true) => s.phase = PH_BAKE,
+        Ok(false) => {}
+        Err(()) => s.phase = PH_WRITE,
+    }
+}
+
+/// Report a refused option: its message, and the item refused, which is
+/// copied out of the param it borrows from first.
+fn refuse_option(s: &mut State, why: options::Refusal) {
+    let mut item = [0u8; 32];
+    let n = why.item.len().min(item.len());
+    item[..n].copy_from_slice(&why.item[..n]);
+    let code = why.code;
+    begin(s);
+    put(s, OPTION_ERRORS.get(code as usize));
+    if n > 0 {
+        put(s, b": `");
+        put(s, &item[..n]);
+        put(s, b"`");
+    }
+    end(s);
+}
+
+/// The code points to keep, from `chars` and the `chars_from` text, as
+/// sorted ranges on the heap: the slice, empty for every code point the
+/// font maps; or `None` after reporting why they are refused.
+fn char_ranges(s: &mut State, sys: &SyscallTable) -> Option<&'static [(u32, u32)]> {
+    let block = unsafe { (sys.heap_alloc)(options::CHAR_SET_BYTES as u32) };
+    if block.is_null() {
+        error(s, b"the baker's working buffers do not fit its heap");
+        return None;
+    }
+    // SAFETY: a fresh heap block of `CHAR_SET_BYTES`, freed below.
+    let bits = unsafe { core::slice::from_raw_parts_mut(block, options::CHAR_SET_BYTES) };
+    let Some(mut set) = options::CharSet::new(bits) else {
+        error(s, b"the baker's working buffers do not fit its heap");
+        return None;
+    };
+    let chars = s.chars;
+    if let Err(why) = options::chars(&chars[..s.chars_len], &mut set) {
+        refuse_option(s, why);
+        return None;
+    }
+    if s.chars_from_len > 0 {
+        // SAFETY: the text read into the heap by `step_read_text`.
+        let text = unsafe { core::slice::from_raw_parts(s.text.buf, s.text.len) };
+        if let Err(offset) = options::chars_from(text, &mut set) {
+            let mut d = [0u8; 10];
+            begin(s);
+            put(s, b"`chars_from` is not UTF-8 at byte ");
+            put(s, decimal(offset as u32, &mut d));
+            end(s);
+            return None;
+        }
+    }
+    let n = set.write_ranges(&mut []);
+    if n == 0 {
+        return Some(&[]);
+    }
+    let ranges = unsafe { (sys.heap_alloc)((n * core::mem::size_of::<(u32, u32)>()) as u32) }
+        as *mut (u32, u32);
+    if ranges.is_null() {
+        error(s, b"the baker's working buffers do not fit its heap");
+        return None;
+    }
+    // SAFETY: a fresh 16-byte-aligned heap block of `n` pairs, held for
+    // the bake.
+    let ranges = unsafe { core::slice::from_raw_parts_mut(ranges, n) };
+    set.write_ranges(ranges);
+    unsafe { (sys.heap_free)(block) };
+    Some(ranges)
 }
 
 fn step_bake(s: &mut State) {
     let sys = unsafe { &*s.syscalls };
     let mut ppems = [0u16; options::MAX_PPEMS];
-    let mut chars = [(0u32, 0u32); options::MAX_RANGES];
+    let (sizes, scales, format) = (s.sizes, s.scales, s.format);
     let parsed = options::parse(
-        &s.sizes[..s.sizes_len],
-        &s.scales[..s.scales_len],
-        &s.format[..s.format_len],
-        &s.chars[..s.chars_len],
+        &sizes[..s.sizes_len],
+        &scales[..s.scales_len],
+        &format[..s.format_len],
         &mut ppems,
-        &mut chars,
     );
-    let (format, np, nc) = match parsed {
+    let (format, np) = match parsed {
         Ok(v) => v,
         Err(why) => {
-            // The refused item, copied out of the params it borrows from.
-            let mut item = [0u8; 32];
-            let n = why.item.len().min(item.len());
-            item[..n].copy_from_slice(&why.item[..n]);
-            let code = why.code;
-            begin(s);
-            put(s, OPTION_ERRORS.get(code as usize));
-            if n > 0 {
-                put(s, b": `");
-                put(s, &item[..n]);
-                put(s, b"`");
-            }
-            end(s);
+            refuse_option(s, why);
             s.phase = PH_WRITE;
             return;
         }
     };
-    let file = unsafe { core::slice::from_raw_parts(s.font, s.font_len) };
+    let current = if s.current_color_len > 0 {
+        let text = s.current_color;
+        match options::colour(&text[..s.current_color_len]) {
+            Some(c) => Some(c),
+            None => {
+                refuse_option(
+                    s,
+                    options::Refusal {
+                        code: options::E_CURRENT_COLOR,
+                        item: &text[..s.current_color_len],
+                    },
+                );
+                s.phase = PH_WRITE;
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    // The `palettes` text, copied to the heap for the bake (the state is
+    // borrowed for its reports meanwhile).
+    let palettes_len = s.palettes_len;
+    let palettes_copy = unsafe { (sys.heap_alloc)(palettes_len.max(1) as u32) };
+    if palettes_copy.is_null() {
+        error(s, b"the baker's working buffers do not fit its heap");
+        s.phase = PH_WRITE;
+        return;
+    }
+    // SAFETY: a fresh heap block of at least `palettes_len` bytes, freed
+    // after the bake.
+    let palettes = unsafe {
+        ptr::copy_nonoverlapping(s.palettes.as_ptr(), palettes_copy, palettes_len);
+        core::slice::from_raw_parts(palettes_copy as *const u8, palettes_len)
+    };
+    if let Err(why) = options::derived(palettes, |_| {}) {
+        refuse_option(s, why);
+        s.phase = PH_WRITE;
+        return;
+    }
+    let Some(chars) = char_ranges(s, sys) else {
+        s.phase = PH_WRITE;
+        return;
+    };
+    let file = unsafe { core::slice::from_raw_parts(s.font.buf, s.font.len) };
     // The pack records the digest of the file the asset named, wrapped or not.
     let digest = sha256(file);
     let unwrapped = if woff2::is_woff2(file) {
@@ -466,6 +748,33 @@ fn step_bake(s: &mut State) {
     let set = unsafe { (sys.heap_alloc)(set_len as u32) };
     let points = unsafe { (sys.heap_alloc)((POINTS * core::mem::size_of::<ttf::Point>()) as u32) };
     let acc = unsafe { (sys.heap_alloc)((ACC * 4) as u32) };
+    // The core's cells, only under `raster = core` (with a path buffer)
+    // and for `rgba8` (with the core's canvas, stack and clip, which a
+    // `COLR` font draws its strikes with).
+    let core = s.raster == bake::RASTER_CORE;
+    let colour = format == gp::FORMAT_RGBA8;
+    let cells = if core || colour {
+        unsafe { (sys.heap_alloc)((ACC * 4) as u32) }
+    } else {
+        acc
+    };
+    let saved = core::mem::size_of::<fluxor_sdk::video::raster::Saved>();
+    let (canvas, stack, shapes) = if colour {
+        unsafe {
+            (
+                (sys.heap_alloc)(CANVAS as u32),
+                (sys.heap_alloc)((bake::STACK_LEVELS * saved) as u32),
+                (sys.heap_alloc)(core::mem::size_of::<fluxor_sdk::video::raster::Shape>() as u32),
+            )
+        }
+    } else {
+        (acc, acc, acc)
+    };
+    let path = if core {
+        unsafe { (sys.heap_alloc)(PATH_BYTES as u32) }
+    } else {
+        acc
+    };
     let map = unsafe { (sys.heap_alloc)(0x1_0000 * 4) };
     let image = unsafe { (sys.heap_alloc)(IMAGE as u32) };
     let inflate =
@@ -474,6 +783,11 @@ fn step_bake(s: &mut State) {
     if set.is_null()
         || points.is_null()
         || acc.is_null()
+        || cells.is_null()
+        || canvas.is_null()
+        || stack.is_null()
+        || shapes.is_null()
+        || path.is_null()
         || map.is_null()
         || image.is_null()
         || inflate.is_null()
@@ -483,13 +797,31 @@ fn step_bake(s: &mut State) {
         return;
     }
     // SAFETY: each is a fresh heap block of the size given, 16-byte
-    // aligned; `inflate` is the size of an `Inflate`, made in place.
+    // aligned; `inflate` is the size of an `Inflate`, made in place, and
+    // every SAVE level of `stack` and the one clip of `shapes` are written
+    // before the slices are made. Without `raster = core` or `rgba8` the
+    // cells are an empty slice, without `raster = core` the path, without
+    // `rgba8` the canvas, stack and clip (never read).
     let mut scratch = unsafe {
         Inflate::init(inflate);
+        let stack = stack as *mut fluxor_sdk::video::raster::Saved;
+        let shapes = shapes as *mut fluxor_sdk::video::raster::Shape;
+        let levels = if colour { bake::STACK_LEVELS } else { 0 };
+        for i in 0..levels {
+            ptr::write(stack.add(i), fluxor_sdk::video::raster::Saved::EMPTY);
+        }
+        if colour {
+            ptr::write(shapes, fluxor_sdk::video::raster::Shape::EMPTY);
+        }
         bake::Scratch {
             set: core::slice::from_raw_parts_mut(set, set_len),
             points: core::slice::from_raw_parts_mut(points as *mut ttf::Point, POINTS),
             acc: core::slice::from_raw_parts_mut(acc as *mut f32, ACC),
+            cells: core::slice::from_raw_parts_mut(
+                cells as *mut i32,
+                if core || colour { ACC } else { 0 },
+            ),
+            path: core::slice::from_raw_parts_mut(path, if core { PATH_BYTES } else { 0 }),
             map: core::slice::from_raw_parts_mut(map as *mut u32, 0x1_0000),
             image: core::slice::from_raw_parts_mut(image, IMAGE),
             inflate: &mut *inflate,
@@ -497,22 +829,55 @@ fn step_bake(s: &mut State) {
                 list: &mut refused_list,
                 len: 0,
             },
+            pictures: &mut [],
+            canvas: core::slice::from_raw_parts_mut(canvas, if colour { CANVAS } else { 0 }),
+            stack: core::slice::from_raw_parts_mut(stack, levels),
+            shapes: core::slice::from_raw_parts_mut(shapes, usize::from(colour)),
         }
     };
     let o = bake::Options {
         format,
         ppems: &ppems[..np],
-        chars: &chars[..nc],
+        chars,
+        raster: s.raster,
+        limits: picture::Limits {
+            commands: s.path_commands,
+            edges: s.path_edges,
+            stops: s.gradient_stops,
+            depth: s.layer_depth,
+            clips: s.clip_paths,
+        },
+        current,
+        palettes,
+        palette: s.palette,
     };
     let mut cap = OUT_FIRST;
     loop {
         let out = unsafe { (sys.heap_alloc)(cap as u32) };
-        if out.is_null() {
+        // An `rgba8` bake of a `COLR` font draws from a picture pack of
+        // its own, given room as the pack is.
+        let pictures = if colour {
+            unsafe { (sys.heap_alloc)(cap as u32) }
+        } else {
+            out
+        };
+        if out.is_null() || pictures.is_null() {
+            if !out.is_null() {
+                unsafe { (sys.heap_free)(out) };
+            }
             error(s, b"the pack does not fit the baker's heap");
             break;
         }
         let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
-        match bake::bake(font, &o, &digest, &mut scratch, buf) {
+        // SAFETY: a fresh heap block of `cap` bytes, freed below.
+        scratch.pictures =
+            unsafe { core::slice::from_raw_parts_mut(pictures, if colour { cap } else { 0 }) };
+        let baked = bake::bake(font, &o, &digest, &mut scratch, buf);
+        scratch.pictures = &mut [];
+        if colour {
+            unsafe { (sys.heap_free)(pictures) };
+        }
+        match baked {
             Ok(n) => {
                 s.out = out;
                 s.out_len = n;
@@ -569,6 +934,10 @@ fn step_bake(s: &mut State) {
                         put(s, TABLES.get(t as usize));
                         put(s, b"` table");
                     }
+                    bake::BakeError::Font(ttf::FontError::NoOutlines) => put(
+                        s,
+                        b"font has no outlines (no `glyf` or `CFF ` table): a bitmap-only font bakes as `rgba8`",
+                    ),
                     bake::BakeError::GlyphTooLarge { glyph, ppem } => {
                         put(s, b"glyph ");
                         put(s, decimal(glyph as u32, &mut d));
@@ -579,13 +948,9 @@ fn step_bake(s: &mut State) {
                     bake::BakeError::Scratch | bake::BakeError::Room => {
                         put(s, b"the font has more glyphs than the baker holds")
                     }
-                    bake::BakeError::NoColour(gp::FORMAT_PICTURE) => put(
-                        s,
-                        b"the font has no `COLR` table: it has no colour outlines to bake as `picture`",
-                    ),
                     bake::BakeError::NoColour(_) => put(
                         s,
-                        b"the font has no `CBDT` or `sbix` table: it has no colour bitmaps to bake as `rgba8`",
+                        b"the font has no `COLR`, `CBDT` or `sbix` table: it has no colour glyphs to bake as `rgba8`",
                     ),
                     bake::BakeError::Picture => {
                         put(s, b"the picture pack baked fails its own contract")
@@ -604,6 +969,18 @@ fn step_bake(s: &mut State) {
         (sys.heap_free)(inflate as *mut u8);
         (sys.heap_free)(image);
         (sys.heap_free)(map);
+        if core {
+            (sys.heap_free)(path);
+        }
+        if core || colour {
+            (sys.heap_free)(cells);
+        }
+        if colour {
+            (sys.heap_free)(shapes);
+            (sys.heap_free)(stack);
+            (sys.heap_free)(canvas);
+        }
+        (sys.heap_free)(palettes_copy);
         (sys.heap_free)(acc);
         (sys.heap_free)(points);
         (sys.heap_free)(set);
@@ -815,7 +1192,11 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     let sys = &*s.syscalls;
     match s.phase {
         PH_READ => {
-            step_read(s);
+            step_read_font(s);
+            StepReturn::Continue
+        }
+        PH_READ_TEXT => {
+            step_read_text(s);
             StepReturn::Continue
         }
         PH_BAKE => {

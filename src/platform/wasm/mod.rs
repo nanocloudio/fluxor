@@ -551,6 +551,33 @@ pub unsafe extern "C" fn channel_write(handle: i32, data: *const u8, len: usize)
     (table.channel_write)(handle, data, len)
 }
 
+/// The stepping module panicked at `file[..len]:line:col` (its own panic
+/// handler, through the host bridge's `module_panic`, before it traps): the
+/// site is recorded for the scheduler, which takes the trap the host
+/// catches next as the module's `PANIC` fault under its policy. `file` is
+/// kernel memory the bridge staged the module's path into; null or empty
+/// for a panic without a location.
+///
+/// # Safety
+/// Called by the host bridge only, with the calling module set current by
+/// `set_current_module`; `file` is valid for reads of `len` bytes, or null.
+#[no_mangle]
+pub unsafe extern "C" fn kernel_module_panic(file: *const u8, len: usize, line: u32, col: u32) {
+    use crate::kernel::exec::step_guard::{self, PanicSite};
+    let path = if file.is_null() || len == 0 {
+        ""
+    } else {
+        // SAFETY: the bridge staged `len` bytes at `file`.
+        core::str::from_utf8(unsafe { core::slice::from_raw_parts(file, len) }).unwrap_or("")
+    };
+    let site = if path.is_empty() {
+        PanicSite::NONE
+    } else {
+        PanicSite::new(path, line, col)
+    };
+    step_guard::record_panic(scheduler::current_module_index(), site);
+}
+
 /// Channel poll: the `events` of `handle` that are ready.
 ///
 /// # Safety

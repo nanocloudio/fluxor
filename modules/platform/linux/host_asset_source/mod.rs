@@ -1,5 +1,8 @@
 //! host_asset_source: one host file as a byte stream on `stream`.
 //!
+//! `path` is a host path, or a graph asset (`asset = true`), which a process
+//! host gives as the asset file's path ([`fluxor_rt::asset::open`]).
+//!
 //! The file is the node's `fs` provider's to open (`fs::OPEN` on `path`)
 //! and read (`fs::READ`); on a Linux node that is the host's own
 //! filesystem. Bytes the channel cannot take are kept and written first on
@@ -119,7 +122,25 @@ pub unsafe extern "C" fn module_new(
         log(s.sys(), 1, b"[host_asset] no path", b"", b"");
         return abi::answer::INVALID;
     }
-    0
+    // `path` is a host path or an asset; a process host gives an asset as
+    // its file's path, read through `fs` like any other. A program is
+    // refused: this source streams host files only.
+    let len = usize::from(s.path_len);
+    // SAFETY: the kernel's table, as this module was given it.
+    match unsafe { fluxor_rt::asset::open(s.sys(), &s.path[..len]) } {
+        Ok(fluxor_rt::asset::Asset::Fs(_)) => 0,
+        Ok(_) => {
+            log(
+                s.sys(),
+                1,
+                b"[host_asset] not a host file: ",
+                &s.path[..len],
+                b"",
+            );
+            abi::answer::INVALID
+        }
+        Err(rc) => rc,
+    }
 }
 
 #[no_mangle]

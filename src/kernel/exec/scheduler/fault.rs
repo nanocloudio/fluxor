@@ -10,7 +10,7 @@ use super::*;
 use crate::arch::atomic::{AtomicU32, Ordering};
 use crate::kernel::exec::interrupt::{self, IsrOutcome};
 use crate::kernel::exec::irq;
-use crate::kernel::exec::step_guard::PostedFault;
+use crate::kernel::exec::step_guard::{PanicSite, PostedFault};
 
 /// What went wrong with a module's step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,10 @@ pub(crate) enum FaultKind {
     Error(i32),
     /// A protection fault: an EL0 abort, or a broken stack fence.
     Protection,
+    /// The module panicked: its own trap. The site waits in the core's
+    /// panic slot ([`step_guard::panic_site`]) until the fault is recorded,
+    /// so the step path carries a flag, not the site.
+    Panic,
 }
 
 /// Where in a pass a module's fault was taken: what its log line says after
@@ -58,6 +62,7 @@ impl FaultKind {
             FaultKind::Timeout | FaultKind::ForcedOut => fault_type::TIMEOUT,
             FaultKind::Error(_) => fault_type::STEP_ERROR,
             FaultKind::Protection => fault_type::MPU_FAULT,
+            FaultKind::Panic => fault_type::PANIC,
         }
     }
 
@@ -67,6 +72,16 @@ impl FaultKind {
             FaultKind::Timeout | FaultKind::ForcedOut => crate::kernel::sys::answer::TIMED_OUT,
             FaultKind::Error(rc) => rc,
             FaultKind::Protection => crate::kernel::sys::answer::BAD_ADDRESS,
+            FaultKind::Panic => crate::kernel::sys::answer::FAILED,
+        }
+    }
+
+    /// The site of a `Panic`, read from the core's panic slot;
+    /// [`PanicSite::NONE`] for every other kind.
+    fn site(self) -> PanicSite {
+        match self {
+            FaultKind::Panic => step_guard::panic_site(),
+            _ => PanicSite::NONE,
         }
     }
 }
@@ -116,6 +131,20 @@ fn posts_to_primary(domain: usize) -> bool {
     }
 }
 
+/// The core that runs `domain`, whose posted panic site the primary takes.
+#[inline]
+fn posting_core(domain: usize) -> usize {
+    #[cfg(all(feature = "smp", not(fluxor_process)))]
+    {
+        crate::kernel::exec::domains::domain_core(domain)
+    }
+    #[cfg(not(all(feature = "smp", not(fluxor_process))))]
+    {
+        let _ = domain;
+        0
+    }
+}
+
 /// Set once a module has something posted; the primary's pass looks only
 /// then.
 static ANY_POSTED: crate::arch::atomic::AtomicBool = crate::arch::atomic::AtomicBool::new(false);
@@ -149,6 +178,11 @@ pub(crate) fn apply_posted(sched: &mut SchedulerState, modules: &mut [ModuleSlot
             PostedFault::Timeout => fault(FaultKind::Timeout, FaultSite::Step),
             PostedFault::ForcedOut => fault(FaultKind::ForcedOut, FaultSite::Step),
             PostedFault::Protection => fault(FaultKind::Protection, FaultSite::Step),
+            PostedFault::Panic => {
+                let core = posting_core(sched.domain_id[idx] as usize);
+                step_guard::stage_panic_site(step_guard::take_posted_panic(core, idx));
+                fault(FaultKind::Panic, FaultSite::Step)
+            }
             PostedFault::Error => fault(FaultKind::Error(rc), FaultSite::Step),
             PostedFault::ErrorInBurst => fault(FaultKind::Error(rc), FaultSite::Burst),
             PostedFault::ErrorInRefill => fault(FaultKind::Error(rc), FaultSite::Refill),
@@ -245,6 +279,10 @@ pub(crate) fn fault(
             (FaultKind::Timeout, _) => (PostedFault::Timeout, 0),
             (FaultKind::ForcedOut, _) => (PostedFault::ForcedOut, 0),
             (FaultKind::Protection, _) => (PostedFault::Protection, 0),
+            (FaultKind::Panic, _) => {
+                step_guard::post_panic(module_idx);
+                (PostedFault::Panic, 0)
+            }
             (FaultKind::Error(rc), FaultSite::Step) => (PostedFault::Error, rc),
             (FaultKind::Error(rc), FaultSite::Burst) => (PostedFault::ErrorInBurst, rc),
             (FaultKind::Error(rc), FaultSite::Refill) => (PostedFault::ErrorInRefill, rc),
@@ -290,6 +328,20 @@ fn fault_now(
             "[mpu] module {module_idx} ({name}) protection fault (fault #{})",
             fi.fault_count
         ),
+        FaultKind::Panic if step_guard::panic_site().is_located() => {
+            let site = step_guard::panic_site();
+            crate::warn!(
+                "[trap] module {module_idx} ({name}) panic at {}:{}:{} (fault #{})",
+                site.path(),
+                site.line,
+                site.column,
+                fi.fault_count
+            )
+        }
+        FaultKind::Panic => crate::warn!(
+            "[trap] module {module_idx} ({name}) panic (fault #{})",
+            fi.fault_count
+        ),
         FaultKind::Error(rc) if fi.can_restart() => crate::warn!(
             "[guard] module {module_idx} ({name}) error rc={rc} — will restart (fault #{})",
             fi.fault_count
@@ -303,6 +355,7 @@ fn fault_now(
         tick: pass,
         fault_count: fi.fault_count,
         restart_count: fi.restart_count,
+        site: kind.site(),
     });
 
     // `Tolerate` is for late work: a step stopped mid-run at its deadline
@@ -318,9 +371,11 @@ fn fault_now(
         let suffix = match kind {
             FaultKind::Timeout | FaultKind::ForcedOut => " (timeout terminated)",
             FaultKind::Protection => " (mpu terminated)",
+            FaultKind::Panic => " (panic terminated)",
             FaultKind::Error(_) => site.suffix(),
         };
         finalize_module(module_idx, Some(kind.rc()), name, suffix);
+        step_guard::note_terminated(module_idx);
         *active_count -= 1;
     }
     apply_quarantine(sched, modules, module_idx, active_count);
@@ -397,6 +452,7 @@ fn advance_now(
                     modules[module_idx].type_name(),
                     " (terminated)",
                 );
+                step_guard::note_terminated(module_idx);
                 *active_count -= 1;
             }
             true
@@ -537,6 +593,7 @@ pub(crate) fn apply_quarantine(
         if idx < module_slots() && !sched.finished[idx] {
             sched.fault_info[idx].state = FaultState::Terminated;
             finalize_module(idx, Some(-111), modules[idx].type_name(), " (quarantined)");
+            step_guard::note_terminated(idx);
             *active_count -= 1;
         }
     }
@@ -603,6 +660,7 @@ pub(crate) fn raise(sched: &mut SchedulerState, module_idx: usize, fault_kind: u
         tick: pass,
         fault_count: fi.fault_count,
         restart_count: fi.restart_count,
+        site: PanicSite::NONE,
     });
     if fi.state == FaultState::Running {
         fi.state = FaultState::Faulted;

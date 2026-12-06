@@ -7,7 +7,8 @@ binding says:
 
   sleep_ms   (int)   how long `on`/`cycle` take, to leave a signal time to
                      arrive while an actuator is in flight.
-  feed       (str)   a file the console double tails; `cycle` appends a
+  feed       (str)   a file the console double tails; `cycle` waits until
+                     the console has emitted all of it, then appends a
                      fresh-boot marker and a line of output to it, the way a
                      real reset makes a console reopen and the new image talk.
   diagnose   (bool)  implement `diagnose` (default: exit 64, unsupported).
@@ -23,6 +24,28 @@ import sys
 import time
 
 UNSUPPORTED = 64
+
+
+def drained(feed):
+    """Wait until the console double has emitted all of `feed`.
+
+    On a real bench the previous image's output reaches the console before
+    the reset; the doubles are separate processes, and on a loaded machine
+    the console's poll can fall behind the reset and hand the old image's
+    line to the matcher after power is done. Bounded: a test with no console
+    double reading the feed carries on after the wait.
+    """
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        size = os.path.getsize(feed) if os.path.exists(feed) else 0
+        try:
+            with open(feed + ".read") as f:
+                read = int(f.read() or 0)
+        except (OSError, ValueError):
+            read = 0
+        if read >= size:
+            return
+        time.sleep(0.01)
 
 
 def main():
@@ -43,6 +66,7 @@ def main():
             time.sleep(delay / 1000.0)
         feed = binding.get("feed")
         if feed:
+            drained(feed)
             with open(feed, "a") as f:
                 f.write("B:\n")
                 f.write("T:fresh image alive\n")

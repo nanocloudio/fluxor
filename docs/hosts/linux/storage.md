@@ -36,6 +36,43 @@ directory:
     root: /owners          # a host directory such as /var/lib/nanocloud.io/owners
 ```
 
+## Volumes: the volume provider's `fs` and device tools
+
+The volume provider (`fluxor-provider-volume`, the host provider that
+realises `linux_volume`) serves `fs` over the volume roots
+(`fluxor-linux --volume-root`, default the mount root). A path is resolved
+beneath its root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`:
+
+- a symbolic link that stays beneath the root is followed, on the way and
+  at the end. A projection (`host_mount` `PROJECT`: each name a link
+  through `..data` to a `..<timestamp>` directory, swapped by one rename)
+  is read at `<dir>/<name>`, and one open file is one projection's whole,
+  whatever swaps in after;
+- a link that leaves the root — a relative one that climbs out, any
+  absolute one, a magic link such as `/proc/<pid>/fd/<n>` — is `DENIED`,
+  as is a path outside every root or one with a `..` component;
+- a name operation (`UNLINK`, `MKDIR`, `RMDIR`, `LINK`, `RENAME`,
+  `READLINK`) resolves the parent that way and acts on the last name
+  itself, never what it links to.
+
+`host_mount`'s own directory operations (mount points, `PROJECT`,
+`REMOVE_TREE`, `GROUP_TREE`, `MKDIR_MODE`) follow no link at all.
+
+The device ops (`NBD_ATTACH`, `NBD_DETACH`, `FLUSH`, `MKFS`, `FSCK`,
+`SIGNATURE`) run host tools by their path in the tool directory
+(`fluxor-linux --volume-tool-dir`, default `/usr/sbin`). The provider
+checks it at start and refuses to serve otherwise; no flag waives the
+check. It must be a directory only the provider's user namespace's root
+may change: owned by uid 0 as the provider sees it, writable by neither
+its group nor others, and every directory above it the same or, in a user
+namespace, owned by a user the namespace does not map. Each tool is
+checked the same way before it runs (a regular file, owned by that root,
+writable by neither group nor others). In a user namespace (`unshare -U`)
+the host's `/usr/sbin` is owned by a user the namespace does not map, so
+the provider refuses it ("owned by an unmapped user"): a node run that way
+names a tool directory of its own, as
+[the runtime page](runtime.md#without-root-a-user-namespace) describes.
+
 ## Workload roots: `host_tree` and `image_unpack`
 
 A host-process workload's root is a tree the volume provider builds under

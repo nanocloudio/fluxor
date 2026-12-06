@@ -14,7 +14,7 @@ channels = [
   { input = "audio", entry = "AudioSample:mailbox:4096" },
   { output = "traits", entry = "SurfaceTraits:bytes:24" },
 ]
-args = ["mode", "path", "sample_rate", "channels"]
+args = ["mode", "path", "sample_rate", "channels", "pace"]
 # Samples are never dropped: a full lane holds the producer to the device's
 # (or the file's) pace.
 overload = "block"
@@ -63,6 +63,19 @@ tag = 13
 type = "u8"
 default = 2
 range = [1, 8]
+
+# What paces `wav`, `raw` and `null` (`playback` is paced by the device):
+# `clock` writes what is due at the rate and fills silence between streams,
+# so a file is real time long; `input` writes every sample record whole as
+# it arrives, so a file is a pure function of the stream and `STREAM_TIME`
+# counts the frames written. A producer pacing itself on this sink's
+# `STREAM_TIME` deadlocks under `input`.
+[[params]]
+name = "pace"
+tag = 14
+type = "enum"
+values = ["clock", "input"]
+default = "clock"
 
 # Module-scope observability — exempt.
 [observability]

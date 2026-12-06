@@ -262,13 +262,17 @@ boot2_src = "0x400e0000"
 # estimate overstated by half.
 #
 #   cyw43   5,632      wifi      832      ip  42,176   → 48,640  (47.5 KiB)
-#   tls    28,928  state, plus the heap its manifest's `[capacities]` charge
-#                  to the same arena at the defaults: 39,562 (one session
-#                  35,206, two anchors 2,050 each, a 256-byte arena)
+#   tls    31,560  state (24,712 in the `stream_client` variant, which holds
+#                  no RSA verify job and no datagram scratch), plus the heap
+#                  its manifest's `[capacities]` charge to the same arena at
+#                  the defaults: 42,162 (one session 37,806 — 36,198 in
+#                  `stream_client`, which holds no DTLS state — two anchors
+#                  2,050 each, a 256-byte arena), and 3,075 more where the
+#                  graph wires `identity_cert`
 #
 # in the arena's 64-byte units. So the arena has to clear ~115 KiB for the
 # wireless-plus-tls graph; a graph seating more sessions sets `sessions` and
-# pays 35,206 each. The slack is real but it is not spare: `ip` is
+# pays 37,806 each. The slack is real but it is not spare: `ip` is
 # dominated by its 8-slot TCP table at ~2.2 KiB per connection, which is what
 # a per-silicon profile should be cutting on the small parts.
 #

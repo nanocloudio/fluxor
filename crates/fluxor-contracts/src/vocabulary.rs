@@ -583,6 +583,18 @@ pub const CAPABILITY_FACTS: &[CapabilityFacts] = &[
             // what the consumer draws in its time.
             ("path_commands", FACT_NUMERIC),
             ("path_edges", FACT_NUMERIC),
+            // Deepest LAYER_BEGIN nesting (each level costs a `max_depth`
+            // level too); a consumer declaring `layer` or `mask` declares at
+            // least 1.
+            ("layer_depth", FACT_NUMERIC),
+            // Mask groups live at once, within `layer_depth`; at least 1 with
+            // `mask`.
+            ("mask_depth", FACT_NUMERIC),
+            // CLIP_PATH slots live at once; at least 1 with `clip_path`.
+            ("clip_paths", FACT_NUMERIC),
+            // The most stops of one PAINT; a consumer declaring any gradient
+            // op declares at least GRADIENT_STOPS_MIN.
+            ("gradient_stops", FACT_NUMERIC),
         ],
     ),
     (
@@ -703,7 +715,123 @@ pub const DRAW_OPS: &[&str] = &[
     "stroke_path",
     "current_color",
     "picture",
+    "transform",
+    "layer",
+    "alpha",
+    "gradient_linear",
+    "gradient_radial",
+    "gradient_sweep",
+    "pattern",
+    "clip_path",
+    "dash",
+    "shadow",
+    "mask",
+    "palette",
 ];
+
+/// The ops a consumer's `ops` must hold alongside another: `(op, needs)`.
+/// A consumer declaring `op` without `needs` cannot draw what `op` admits
+/// (a transformed path has to be filled; a pattern samples a pixmap; a
+/// dashed stroke is a stroke; a mask is a group; a picture is paths). A
+/// manifest declaring the first without the second is refused. Producers
+/// are not held to it: one may send CLIP_PATH without ever filling a path.
+pub const DRAW_OP_IMPLICATIONS: &[(&str, &str)] = &[
+    ("transform", "fill_path"),
+    ("clip_path", "fill_path"),
+    ("pattern", "pixmap"),
+    ("dash", "stroke_path"),
+    ("mask", "layer"),
+    ("picture", "fill_path"),
+];
+
+/// The `video.draw` facts a consumer's op needs a floor on: `(op, fact,
+/// floor)`. Declaring the op with the fact below the floor, or absent, is
+/// refused at manifest parse; without the op the fact is free.
+pub const DRAW_OP_FLOORS: &[(&str, &str, u32)] = &[
+    ("gradient_linear", "gradient_stops", GRADIENT_STOPS_MIN),
+    ("gradient_radial", "gradient_stops", GRADIENT_STOPS_MIN),
+    ("gradient_sweep", "gradient_stops", GRADIENT_STOPS_MIN),
+    ("layer", "layer_depth", 1),
+    ("mask", "layer_depth", 1),
+    ("mask", "mask_depth", 1),
+    ("clip_path", "clip_paths", 1),
+];
+
+/// The fewest gradient stops a consumer with a gradient op holds, so a
+/// producer's two-stop gradients always fit.
+pub const GRADIENT_STOPS_MIN: u32 = 16;
+
+/// A numeric fact as a port declares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclaredNumber {
+    /// Not declared.
+    Absent,
+    /// Bound to a parameter the build fills in; passes every floor here,
+    /// the bound value being checked where it is applied.
+    Parameter,
+    /// A literal.
+    Value(u32),
+}
+
+/// Why a consumer's `video.draw` facts are refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawFactsRefusal {
+    /// `op` is declared without `needs` ([`DRAW_OP_IMPLICATIONS`]).
+    Implication {
+        op: &'static str,
+        needs: &'static str,
+    },
+    /// `op` is declared with `fact` absent or below `floor`
+    /// ([`DRAW_OP_FLOORS`]).
+    Floor {
+        op: &'static str,
+        fact: &'static str,
+        floor: u32,
+    },
+    /// `mask_depth` exceeds `layer_depth`.
+    MaskDepth,
+}
+
+/// Whether a consumer's `video.draw` facts pass [`DRAW_OP_IMPLICATIONS`],
+/// [`DRAW_OP_FLOORS`] and `mask_depth` ≤ `layer_depth`. `ops` is what the
+/// port declares; `numeric` answers how it declares a numeric fact. The
+/// first failing rule, or `Ok`.
+pub fn draw_consumer_facts_admit(
+    ops: &[&str],
+    mut numeric: impl FnMut(&str) -> DeclaredNumber,
+) -> Result<(), DrawFactsRefusal> {
+    let has = |op: &str| ops.contains(&op);
+    for (op, needs) in DRAW_OP_IMPLICATIONS {
+        if has(op) && !has(needs) {
+            return Err(DrawFactsRefusal::Implication { op, needs });
+        }
+    }
+    for (op, fact, floor) in DRAW_OP_FLOORS {
+        if !has(op) {
+            continue;
+        }
+        let below = match numeric(fact) {
+            DeclaredNumber::Absent => true,
+            DeclaredNumber::Parameter => false,
+            DeclaredNumber::Value(v) => v < *floor,
+        };
+        if below {
+            return Err(DrawFactsRefusal::Floor {
+                op,
+                fact,
+                floor: *floor,
+            });
+        }
+    }
+    if let (DeclaredNumber::Value(m), DeclaredNumber::Value(l)) =
+        (numeric("mask_depth"), numeric("layer_depth"))
+    {
+        if m > l {
+            return Err(DrawFactsRefusal::MaskDepth);
+        }
+    }
+    Ok(())
+}
 
 /// The wire byte for a raster format, or `None` for a name outside
 /// [`RASTER_FORMATS`].
@@ -894,6 +1022,10 @@ pub const NUMERIC_FACT_RULES: &[(&str, FactRule)] = &[
     ("surfaces", FactRule::Ceiling),
     ("path_commands", FactRule::Ceiling),
     ("path_edges", FactRule::Ceiling),
+    ("layer_depth", FactRule::Ceiling),
+    ("mask_depth", FactRule::Ceiling),
+    ("clip_paths", FactRule::Ceiling),
+    ("gradient_stops", FactRule::Ceiling),
     ("width", FactRule::Ceiling),
     ("height", FactRule::Ceiling),
     ("max_nodes", FactRule::Ceiling),

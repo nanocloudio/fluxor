@@ -45,13 +45,22 @@ pub enum Source {
     /// A file, absolute.
     File(PathBuf),
     /// Built at build time by the stack bound to `binding`, from `from`
-    /// (absolute; a file or a directory), given `params` beside `input`.
+    /// (absolute; a file or a directory), given `params` beside `input`,
+    /// within `timeout_s` seconds of wall clock (`None`: the stack's own
+    /// bound, else [`DEFAULT_STEP_TIMEOUT_S`]). The bound is not part of
+    /// the step's cache key: it changes when the step may run, never what
+    /// it builds.
     Build {
         binding: String,
         from: PathBuf,
         params: BTreeMap<String, Value>,
+        timeout_s: Option<u32>,
     },
 }
+
+/// The wall-clock bound a build step runs under when neither the asset nor
+/// its stack states one, seconds.
+pub const DEFAULT_STEP_TIMEOUT_S: u32 = 600;
 
 /// One `assets:` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,6 +381,7 @@ pub fn asset_files(assets: &[Asset], project_root: &Path) -> Vec<PathBuf> {
                 binding,
                 from,
                 params,
+                ..
             } => {
                 let earlier = |name: &str| {
                     assets
@@ -493,13 +503,32 @@ fn parse_entry(entry: &Value, base: &Path) -> std::result::Result<Asset, String>
         Value::Object(m) => m,
         _ => return Err("must be a path, or a map with `path:` or `build:` and `from:`".into()),
     };
-    if let Some(k) = m
-        .keys()
-        .find(|k| !matches!(k.as_str(), "name" | "path" | "build" | "from" | "params"))
-    {
+    if let Some(k) = m.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "name" | "path" | "build" | "from" | "params" | "timeout_s"
+        )
+    }) {
         return Err(format!(
-            "unknown key `{k}` (an entry takes name, and path or build + from + params)"
+            "unknown key `{k}` (an entry takes name, and path or build + from + params + \
+             timeout_s)"
         ));
+    }
+    let timeout_s = match m.get("timeout_s") {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) if n > 0 => Some(n),
+            _ => {
+                return Err(
+                    "`timeout_s:` is the bound the build step runs under, a positive integer \
+                     of seconds"
+                        .into(),
+                )
+            }
+        },
+    };
+    if timeout_s.is_some() && m.get("build").is_none() {
+        return Err("`timeout_s:` belongs to a build step (`build: \"@<name>\"`)".into());
     }
     let params = match m.get("params") {
         None => BTreeMap::new(),
@@ -565,6 +594,7 @@ fn parse_entry(entry: &Value, base: &Path) -> std::result::Result<Asset, String>
                     binding: binding.to_string(),
                     from: absolute(&base.join(from)),
                     params,
+                    timeout_s,
                 },
             })
         }
@@ -1127,6 +1157,30 @@ pub fn build_step_graph(
     })
 }
 
+/// The bound names `config`'s build steps name (`build: "@<name>"`), in
+/// declaration order, each once.
+pub fn build_bindings(config: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let entries = config
+        .get(ASSETS_KEY)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for entry in entries {
+        let Some(b) = entry
+            .get("build")
+            .and_then(Value::as_str)
+            .and_then(crate::stack::bound_name)
+        else {
+            continue;
+        };
+        if !out.iter().any(|o| o == b) {
+            out.push(b.to_string());
+        }
+    }
+    out
+}
+
 /// Is `line` one of the runtime's own log records (`[<time> <LEVEL> …] …`)
 /// rather than a line the build step wrote to its diagnostics?
 fn is_runtime_log(line: &str) -> bool {
@@ -1154,6 +1208,42 @@ fn diagnostics(stderr: &str) -> Vec<&str> {
 /// naming the asset, the binding and the stack, with the step's
 /// diagnostics.
 pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
+    let cache = CacheUse {
+        dir: cache::root(),
+        mode: cache::mode().map_err(Error::Config)?,
+    };
+    build_steps(config, graph, verbose, &cache, &compose_step)
+}
+
+/// How a build uses the asset cache: its directory (`None` where there is
+/// none) and its mode.
+struct CacheUse {
+    dir: Option<PathBuf>,
+    mode: cache::Mode,
+}
+
+/// A build step composed: the image that runs it, the runtime that runs
+/// the image, the bound stack's name, and the wall-clock bound it runs
+/// under.
+struct Composed {
+    image: PathBuf,
+    runtime: PathBuf,
+    stack: String,
+    timeout: std::time::Duration,
+}
+
+/// How a build composes one step's image: `(step, label, graph, project
+/// root, verbose)`. A build composes through [`compose_step`].
+type Compose = dyn Fn(&BuildStep<'_>, &str, &Path, &Path, bool) -> Result<Composed> + Sync;
+
+/// [`build_all`] with the cache and the composer given.
+fn build_steps(
+    config: &Value,
+    graph: &Path,
+    verbose: bool,
+    cache: &CacheUse,
+    compose: &Compose,
+) -> Result<()> {
     let assets = parse(config, graph)?;
     if !assets
         .iter()
@@ -1171,8 +1261,6 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
         }
     }
     let files = asset_files(&assets, &project_root);
-    let mode = cache::mode().map_err(Error::Config)?;
-    let cache_dir = cache::root();
     // Each built asset's content key, for the steps whose params name it.
     let mut keys: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     for asset in &assets {
@@ -1180,6 +1268,7 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
             binding,
             from,
             params,
+            timeout_s,
         } = &asset.source
         else {
             continue;
@@ -1234,16 +1323,108 @@ pub fn build_all(config: &Value, graph: &Path, verbose: bool) -> Result<()> {
                 output: &output_path(&project_root, &key, &asset.name),
                 work_dir: &work_dir(&project_root, &key, &asset.name),
                 named: &named,
-                cache: cache_dir.as_deref(),
-                mode,
+                cache: cache.dir.as_deref(),
+                mode: cache.mode,
+                timeout_s: *timeout_s,
             },
             graph,
             &project_root,
             verbose,
+            compose,
         )?;
         keys.insert(asset.name.clone(), content_key);
     }
     Ok(())
+}
+
+/// The bound a step runs under: the asset's own, else its stack's, else
+/// [`DEFAULT_STEP_TIMEOUT_S`].
+fn step_timeout(asset: Option<u32>, stack: Option<u32>) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(asset.or(stack).unwrap_or(DEFAULT_STEP_TIMEOUT_S)))
+}
+
+/// Why a build step did not produce an output.
+enum StepFailure {
+    /// The runtime could not be started.
+    Spawn(std::io::Error),
+    /// The step ran past its bound and was killed with every process in its
+    /// group; what it had written to stderr.
+    TimedOut(String),
+}
+
+/// Run a build step's `cmd` to completion within `timeout`, its stdout and
+/// stderr captured, its stdin closed.
+///
+/// The step is tied to this process (`cli::commands_c::tie_to_parent`: it
+/// dies with `fluxor build`, so a killed build leaves no runtime behind)
+/// and runs in a process group of its own, so that at the bound it is
+/// killed together with every process it spawned: a runtime forks a spawner
+/// and its host providers, and each of those is tied to its parent in turn.
+/// `run_tied` is not used here: it waits with no bound and leaves the step's
+/// streams on the terminal, and a step's stdout is the asset's bytes.
+fn run_step(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> std::result::Result<std::process::Output, StepFailure> {
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = crate::tie_to_parent(&mut cmd)
+        .and_then(|c| c.spawn())
+        .map_err(StepFailure::Spawn)?;
+    let pid = child.id() as i32;
+    // Both pipes drained as they fill, so a step that writes more than a
+    // pipe holds to either is never stalled on the other.
+    let drain = |mut r: Option<std::process::ChildStdout>,
+                 mut e: Option<std::process::ChildStderr>| {
+        let out = std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(r) = r.as_mut() {
+                let _ = std::io::Read::read_to_end(r, &mut v);
+            }
+            v
+        });
+        let err = std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(e) = e.as_mut() {
+                let _ = std::io::Read::read_to_end(e, &mut v);
+            }
+            v
+        });
+        (out, err)
+    };
+    let (out, err) = drain(child.stdout.take(), child.stderr.take());
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(StepFailure::Spawn)? {
+            break Some(status);
+        }
+        if started.elapsed() >= timeout {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let Some(status) = status else {
+        // SAFETY: the group is the step's own (`process_group(0)`), led by
+        // a child this process spawned and has not reaped.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = child.wait();
+        let _ = out.join();
+        let stderr = err.join().unwrap_or_default();
+        return Err(StepFailure::TimedOut(
+            String::from_utf8_lossy(&stderr).into_owned(),
+        ));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
 }
 
 /// How a refusal names one build step.
@@ -1269,33 +1450,28 @@ struct BuildStep<'a> {
     /// The asset cache's directory, `None` where there is none.
     cache: Option<&'a Path>,
     mode: cache::Mode,
+    /// The asset's own wall-clock bound, seconds.
+    timeout_s: Option<u32>,
 }
 
-fn build_one_asset(
+/// Compose a build step's image around the stack its binding names,
+/// against the runtime of the build host, under the step's work directory.
+fn compose_step(
     step: &BuildStep<'_>,
+    what: &str,
     graph: &Path,
     project_root: &Path,
     verbose: bool,
-) -> Result<[u8; 32]> {
+) -> Result<Composed> {
     let BuildStep {
         name,
         binding,
         from,
         params,
-        output: target,
         work_dir: dir,
-        named,
-        cache: cache_dir,
-        mode,
+        timeout_s,
+        ..
     } = *step;
-    let what = step_label(graph, name, binding);
-    if !from.exists() {
-        return Err(Error::Config(format!(
-            "{what}: `from:` {} does not exist",
-            from.display()
-        )));
-    }
-    std::fs::create_dir_all(dir)?;
     let stack = crate::stack::load_bound(
         binding,
         &crate::stack::IncludeContext {
@@ -1307,6 +1483,7 @@ fn build_one_asset(
     )
     .map_err(|e| Error::Config(format!("{what}: {e}")))?;
     let what = format!("{what}, stack '{}'", stack.name);
+    let timeout = step_timeout(timeout_s, stack.timeout_s);
     let exports: BTreeSet<String> = stack.exports.keys().cloned().collect();
     if !exports.contains("output") {
         return Err(Error::Config(format!(
@@ -1352,10 +1529,51 @@ fn build_one_asset(
             runtime.display()
         )));
     }
+    Ok(Composed {
+        image: built.output_path,
+        runtime,
+        stack: stack.name,
+        timeout,
+    })
+}
+
+fn build_one_asset(
+    step: &BuildStep<'_>,
+    graph: &Path,
+    project_root: &Path,
+    verbose: bool,
+    compose: &Compose,
+) -> Result<[u8; 32]> {
+    let BuildStep {
+        name,
+        binding,
+        from,
+        output: target,
+        work_dir: dir,
+        named,
+        cache: cache_dir,
+        mode,
+        ..
+    } = *step;
+    let what = step_label(graph, name, binding);
+    if !from.exists() {
+        return Err(Error::Config(format!(
+            "{what}: `from:` {} does not exist",
+            from.display()
+        )));
+    }
+    std::fs::create_dir_all(dir)?;
+    let Composed {
+        image: image_path,
+        runtime,
+        stack,
+        timeout,
+    } = compose(step, &what, graph, project_root, verbose)?;
+    let what = format!("{what}, stack '{stack}'");
     // The step's content key: what runs (the composed image), what runs it,
     // and what it reads.
-    let image = cache::file_digest(&built.output_path)
-        .map_err(|e| Error::Config(format!("{what}: {}: {e}", built.output_path.display())))?;
+    let image = cache::file_digest(&image_path)
+        .map_err(|e| Error::Config(format!("{what}: {}: {e}", image_path.display())))?;
     let runtime_digest = cache::runtime_digest(&runtime)
         .map_err(|e| Error::Config(format!("{what}: {}: {e}", runtime.display())))?;
     let source = cache::source_digest(from).map_err(|e| Error::Config(format!("{what}: {e}")))?;
@@ -1369,19 +1587,34 @@ fn build_one_asset(
         crate::store_sync::write_file_atomic(target, bytes, false)
             .map_err(|e| Error::Config(format!("{what}: {e}")))?;
         eprintln!(
-            "  asset '{name}': {} bytes from cache (@{binding}, stack '{}', key {short}) → {}",
+            "  asset '{name}': {} bytes from cache (@{binding}, stack '{stack}', key {short}) → {}",
             bytes.len(),
-            stack.name,
             target.display()
         );
         return Ok(key);
     }
-    let output = std::process::Command::new(&runtime)
-        .arg("--image")
-        .arg(&built.output_path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::Config(format!("{what}: running {}: {e}", runtime.display())))?;
+    let mut cmd = std::process::Command::new(&runtime);
+    cmd.arg("--image").arg(&image_path);
+    let output = match run_step(cmd, timeout) {
+        Ok(o) => o,
+        Err(StepFailure::Spawn(e)) => {
+            return Err(Error::Config(format!(
+                "{what}: running {}: {e}",
+                runtime.display()
+            )))
+        }
+        Err(StepFailure::TimedOut(stderr)) => {
+            let _ = std::fs::remove_file(target);
+            if verbose {
+                eprint!("{stderr}");
+            }
+            return Err(Error::Config(format!(
+                "build step {name} exceeded {} s ({what}, building from {})",
+                timeout.as_secs(),
+                from.display()
+            )));
+        }
+    };
     let stderr = String::from_utf8_lossy(&output.stderr);
     if verbose {
         eprint!("{stderr}");
@@ -1417,7 +1650,9 @@ fn build_one_asset(
         if *was != output.stdout {
             let _ = std::fs::remove_file(target);
             return Err(Error::Config(format!(
-                "{what}: the step is not deterministic — the same inputs (key {short}) built                  {} bytes before and {} different bytes now; a build step reads only its                  `input` and the assets its params name, and writes the same bytes for them",
+                "{what}: the step is not deterministic — the same inputs (key {short}) built \
+                 {} bytes before and {} different bytes now; a build step reads only its \
+                 `input` and the assets its params name, and writes the same bytes for them",
                 was.len(),
                 output.stdout.len()
             )));
@@ -1430,9 +1665,8 @@ fn build_one_asset(
             .map_err(|e| Error::Config(format!("{what}: the asset cache: {e}")))?;
     }
     eprintln!(
-        "  asset '{name}': {} bytes built by @{binding} (stack '{}', key {short}) → {}",
+        "  asset '{name}': {} bytes built by @{binding} (stack '{stack}', key {short}) → {}",
         output.stdout.len(),
-        stack.name,
         target.display()
     );
     // A step that succeeds may still have something to say (a glyph a font
@@ -1473,6 +1707,7 @@ mod tests {
                         binding: "compiler".into(),
                         from: "/p/examples/docs/page.html".into(),
                         params: BTreeMap::new(),
+                        timeout_s: None,
                     },
                 },
                 Asset {
@@ -2215,5 +2450,544 @@ mod tests {
             "{e}"
         );
         assert!(!root.join("target/assets").exists());
+    }
+
+    #[test]
+    fn timeout_s_is_a_build_steps_bound_outside_its_key() {
+        let g = Path::new("/p/g.yaml");
+        let one = parse(
+            &graph("assets:\n  - { name: a, build: \"@c\", from: x, timeout_s: 5 }\n"),
+            g,
+        )
+        .unwrap();
+        let Source::Build {
+            timeout_s, params, ..
+        } = &one[0].source
+        else {
+            panic!("a build step");
+        };
+        assert_eq!(*timeout_s, Some(5));
+        // Not part of the key: the same inputs name the same file whatever
+        // the bound.
+        let none = parse(
+            &graph("assets:\n  - { name: a, build: \"@c\", from: x }\n"),
+            g,
+        )
+        .unwrap();
+        assert_eq!(
+            asset_files(&one, Path::new("/p")),
+            asset_files(&none, Path::new("/p"))
+        );
+        assert!(params.is_empty());
+        assert_eq!(step_timeout(Some(5), Some(9)).as_secs(), 5);
+        assert_eq!(step_timeout(None, Some(9)).as_secs(), 9);
+        assert_eq!(
+            step_timeout(None, None).as_secs(),
+            u64::from(DEFAULT_STEP_TIMEOUT_S)
+        );
+        let refuse = |entry: &str| {
+            parse(&graph(&format!("assets:\n  - {entry}\n")), g)
+                .unwrap_err()
+                .to_string()
+        };
+        for (entry, want) in [
+            (
+                "{ name: a, path: x, timeout_s: 5 }",
+                "`timeout_s:` belongs to a build step",
+            ),
+            (
+                "{ name: a, build: \"@c\", from: x, timeout_s: 0 }",
+                "a positive integer of seconds",
+            ),
+            (
+                "{ name: a, build: \"@c\", from: x, timeout_s: soon }",
+                "a positive integer of seconds",
+            ),
+        ] {
+            let e = refuse(entry);
+            assert!(e.contains(want), "{entry}: {e}");
+        }
+        let stack = crate::stack::Stack::parse(
+            "stack: s\ntimeout_s: 30\nexports:\n  output: m.out\nmodules:\n  - name: m\n    \
+             type: debug\nwiring: []\n",
+        )
+        .unwrap();
+        assert_eq!(stack.timeout_s, Some(30));
+        let e = crate::stack::Stack::parse(
+            "stack: s\ntimeout_s: -1\nmodules:\n  - name: m\n    type: debug\nwiring: []\n",
+        )
+        .unwrap_err();
+        assert!(e.contains("`timeout_s:` is the bound"), "{e}");
+    }
+
+    /// The parent of `pid` from `/proc/<pid>/stat`, `None` when it is gone.
+    fn parent_of(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = stat.rsplit(") ").next()?;
+        after.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// Every live process whose chain of parents reaches `ancestor`, by
+    /// walking `/proc/*/stat`, and every live process whose command line
+    /// carries `token` (a descendant the kill orphaned has been given a new
+    /// parent, so the chain alone would not find it).
+    fn survivors(ancestor: u32, token: &str) -> Vec<u32> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == ancestor || pid == std::process::id() {
+                continue;
+            }
+            let mut p = pid;
+            let mut descends = false;
+            // `ancestor` 0 asks for the token alone: every chain ends at 0.
+            for _ in 0..if ancestor > 1 { 64 } else { 0 } {
+                match parent_of(p) {
+                    Some(pp) if pp == ancestor => {
+                        descends = true;
+                        break;
+                    }
+                    Some(pp) if pp > 1 => p = pp,
+                    _ => break,
+                }
+            }
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let carries = !token.is_empty() && String::from_utf8_lossy(&cmdline).contains(token);
+            if descends || carries {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    /// Whether some live process's command line carries `token`.
+    fn any_with(token: &str) -> bool {
+        !survivors(0, token).is_empty()
+    }
+
+    #[test]
+    fn the_proc_walk_finds_descendants_by_chain_and_by_token() {
+        let token = format!("{}", token().parse::<u32>().unwrap() + 3);
+        let mut sh = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("sleep {token} & wait"))
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while survivors(sh.id(), "").is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            survivors(sh.id(), "").len(),
+            1,
+            "the sleep descends from sh"
+        );
+        assert!(any_with(&token), "found by its token");
+        // Made at run time, so no other process's command line (a shell
+        // holding this file's text, say) can carry it.
+        assert!(!any_with(&format!("absent-{}-{token}", std::process::id())));
+        let pids = survivors(sh.id(), &token);
+        let _ = sh.kill();
+        for p in pids {
+            // SAFETY: a signal to a pid this test found under its own child;
+            // `kill` has no memory-safety precondition.
+            unsafe {
+                libc::kill(p as i32, libc::SIGKILL);
+            }
+        }
+        let _ = sh.wait();
+    }
+
+    const HELPER_ENV: &str = "FLUXOR_BUILD_STEP_HELPER";
+
+    /// This test binary re-run as `name` with `token`, as the step or the
+    /// build under test.
+    fn helper(name: &str, token: &str) -> std::process::Command {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env(HELPER_ENV, token)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        c
+    }
+
+    /// Stands in for a runtime: a process tied to its parent that spawns a
+    /// provider tied to it (`sleep <token>`) and waits. Returns at once
+    /// unless run as a helper.
+    #[test]
+    fn helper_runtime_with_a_tied_provider() {
+        let Ok(token) = std::env::var(HELPER_ENV) else {
+            return;
+        };
+        let mut sleep = std::process::Command::new("sleep");
+        sleep.arg(&token);
+        let mut child = crate::tie_to_parent(&mut sleep).unwrap().spawn().unwrap();
+        let _ = child.wait();
+    }
+
+    /// Stands in for `fluxor build`: runs the runtime helper as a step with
+    /// a long bound. Returns at once unless run as a helper.
+    #[test]
+    fn helper_build_running_a_step() {
+        let Ok(token) = std::env::var(HELPER_ENV) else {
+            return;
+        };
+        let _ = run_step(
+            helper(
+                "graph_assets::tests::helper_runtime_with_a_tied_provider",
+                &token,
+            ),
+            std::time::Duration::from_secs(600),
+        );
+    }
+
+    /// A seconds value no other process sleeps for: a token the test finds
+    /// its descendants by.
+    fn token() -> String {
+        format!("{}", 100_000 + (std::process::id() % 50_000) * 7)
+    }
+
+    /// A step that never returns fails at its bound, naming it, and nothing
+    /// it spawned survives: the runtime stand-in, the provider it tied, and a
+    /// process in its group that nothing tied.
+    #[test]
+    fn a_step_past_its_bound_is_killed_with_everything_it_spawned() {
+        let token = format!("{}", token().parse::<u32>().unwrap() + 1);
+        let runtime = helper(
+            "graph_assets::tests::helper_runtime_with_a_tied_provider",
+            &token,
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("sleep {token} & exec \"$0\" \"$@\""))
+            .arg(runtime.get_program())
+            .args(runtime.get_args())
+            .env(HELPER_ENV, &token);
+        let started = std::time::Instant::now();
+        let r = run_step(cmd, std::time::Duration::from_secs(1));
+        assert!(
+            matches!(r, Err(StepFailure::TimedOut(_))),
+            "a never-returning step times out"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        // Everything in the group was killed with the step; the kill is
+        // asynchronous, so a moment is allowed for the kernel to reap.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while any_with(&token) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let left: Vec<String> = survivors(0, &token)
+            .into_iter()
+            .map(|pid| {
+                let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                format!("{pid}: {} [{}]", String::from_utf8_lossy(&cmd), stat.trim())
+            })
+            .collect();
+        assert!(
+            left.is_empty(),
+            "no process of the step survives its bound: {left:?}"
+        );
+    }
+
+    /// A killed build leaves no descendant: the step dies with it, and the
+    /// provider the step tied dies with the step, checked by walking the
+    /// parent chains in `/proc` and by the token on every command line.
+    #[test]
+    fn a_killed_build_leaves_no_descendant() {
+        let token = format!("{}", token().parse::<u32>().unwrap() + 2);
+        let mut build = helper("graph_assets::tests::helper_build_running_a_step", &token)
+            .spawn()
+            .unwrap();
+        let pid = build.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !any_with(&token) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(any_with(&token), "the build's step started its provider");
+        assert!(
+            !survivors(pid, &token).is_empty(),
+            "the provider descends from the build"
+        );
+        // SAFETY: our own child, not yet reaped.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        let _ = build.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !survivors(pid, &token).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            survivors(pid, &token).is_empty(),
+            "nothing the build spawned survives it"
+        );
+    }
+
+    /// A project whose graph builds through `@copy`, composed by a stand-in
+    /// for the composer: a step's "image" is its `input` and params as shell
+    /// assignments, and its "runtime" a script that reads them, counts its
+    /// run in `runs` and writes `body`'s output. Everything else — the key,
+    /// the cache, the run, the checks — is the build's own.
+    struct Bench {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        graph: PathBuf,
+        cache: PathBuf,
+        runs: PathBuf,
+        script: PathBuf,
+    }
+
+    impl Bench {
+        fn new(body: &str) -> Bench {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::write(
+                root.join("fluxor.toml"),
+                "[project]\nname = \"p\"\nversion = \"0.0.1\"\n\n[uses.stacks]\ncopy = \"copy\"\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(root.join("examples")).unwrap();
+            let graph = root.join("examples/g.yaml");
+            std::fs::write(&graph, "# the graph under test\n").unwrap();
+            let runs = root.join("runs");
+            let script = root.join("runtime.sh");
+            // Written by another process, so no descriptor of this one ever
+            // holds the script open for writing when it is run.
+            let text = format!(
+                "#!/bin/sh\n. \"$2\"\necho run >> '{}'\n{body}\n",
+                runs.display()
+            );
+            let mut w = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("cat > \"$0\" && chmod +x \"$0\"")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut w.stdin.take().unwrap(), text.as_bytes()).unwrap();
+            assert!(w.wait().unwrap().success());
+            Bench {
+                cache: root.join("cache"),
+                _dir: dir,
+                root,
+                graph,
+                runs,
+                script,
+            }
+        }
+
+        fn write(&self, name: &str, text: &str) {
+            std::fs::write(self.root.join(name), text).unwrap();
+        }
+
+        /// How many times a step process has run.
+        fn runs(&self) -> usize {
+            std::fs::read_to_string(&self.runs)
+                .map(|t| t.lines().count())
+                .unwrap_or(0)
+        }
+
+        /// The cache's entries: every file not being written.
+        fn entries(&self) -> usize {
+            std::fs::read_dir(&self.cache)
+                .map(|d| {
+                    d.flatten()
+                        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+
+        fn build(&self, yaml: &str, mode: cache::Mode) -> Result<()> {
+            let script = self.script.clone();
+            let compose = move |step: &BuildStep<'_>,
+                                _: &str,
+                                _: &Path,
+                                _: &Path,
+                                _: bool|
+                  -> Result<Composed> {
+                let mut image = format!("INPUT='{}'\n", step.from.display());
+                for (k, v) in step.params {
+                    image.push_str(&format!("P_{k}='{}'\n", v.as_str().unwrap_or_default()));
+                }
+                let path = step.work_dir.join("node.img");
+                crate::store_sync::write_file_atomic(&path, image.as_bytes(), false)?;
+                Ok(Composed {
+                    image: path,
+                    runtime: script.clone(),
+                    stack: "copy".into(),
+                    timeout: step_timeout(step.timeout_s, None),
+                })
+            };
+            build_steps(
+                &graph(yaml),
+                &self.graph,
+                false,
+                &CacheUse {
+                    dir: Some(self.cache.clone()),
+                    mode,
+                },
+                &compose,
+            )
+        }
+
+        /// The bytes asset `name` of `yaml` holds.
+        fn asset(&self, yaml: &str, name: &str) -> Vec<u8> {
+            let assets = parse(&graph(yaml), &self.graph).unwrap();
+            let files = asset_files(&assets, &self.root);
+            let (_, file) = assets
+                .iter()
+                .zip(&files)
+                .find(|(a, _)| a.name == name)
+                .unwrap();
+            std::fs::read(file).unwrap()
+        }
+    }
+
+    const COPY: &str = "cat \"$INPUT\"\nif [ -n \"$P_with\" ]; then cat \"$P_with\"; fi";
+
+    const ONE: &str = "assets:\n  - { name: a, build: \"@copy\", from: ../x.txt }\n";
+
+    /// A second build of unchanged inputs takes the asset from the cache
+    /// and starts no step process; rewriting `from` with the same bytes
+    /// changes nothing.
+    #[test]
+    fn a_second_build_is_a_hit_and_runs_no_step_process() {
+        let b = Bench::new(COPY);
+        b.write("x.txt", "one\n");
+        b.build(ONE, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 1);
+        assert_eq!(b.asset(ONE, "a"), b"one\n");
+        assert_eq!(b.entries(), 1);
+        // The output removed: only the cache can give it back.
+        let assets = parse(&graph(ONE), &b.graph).unwrap();
+        std::fs::remove_file(&asset_files(&assets, &b.root)[0]).unwrap();
+        b.build(ONE, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 1, "a hit runs no step");
+        assert_eq!(b.asset(ONE, "a"), b"one\n");
+        b.write("x.txt", "one\n");
+        b.build(ONE, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 1, "the same bytes rewritten are still a hit");
+        b.write("x.txt", "two\n");
+        b.build(ONE, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 2, "other bytes miss");
+        assert_eq!(b.asset(ONE, "a"), b"two\n");
+        assert_eq!(b.entries(), 2);
+    }
+
+    /// A step whose params name an earlier built asset is keyed by that
+    /// asset's key, not its path (which does not move): a change upstream
+    /// misses downstream too, and a change downstream alone reruns only it.
+    #[test]
+    fn an_asset_chain_misses_downstream_when_upstream_changes() {
+        let chain = "assets:\n  - { name: a, build: \"@copy\", from: ../x.txt }\n  - { name: b, \
+                     build: \"@copy\", from: ../y.txt, params: { with: \"${asset:a}\" } }\n";
+        let b = Bench::new(COPY);
+        b.write("x.txt", "x1\n");
+        b.write("y.txt", "y1\n");
+        b.build(chain, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 2);
+        assert_eq!(b.asset(chain, "b"), b"y1\nx1\n");
+        b.build(chain, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 2, "nothing changed: both hit");
+        b.write("x.txt", "x2\n");
+        b.build(chain, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 4, "upstream changed: both run");
+        assert_eq!(b.asset(chain, "b"), b"y1\nx2\n");
+        b.write("y.txt", "y2\n");
+        b.build(chain, cache::Mode::Use).unwrap();
+        assert_eq!(b.runs(), 5, "downstream changed: it alone runs");
+        assert_eq!(b.asset(chain, "b"), b"y2\nx2\n");
+    }
+
+    /// A step that fails, and one killed at its bound, leave no cache entry
+    /// and no asset: the next build runs them again.
+    #[test]
+    fn a_failed_or_timed_out_step_is_not_cached() {
+        let failing = Bench::new("echo broken >&2\nexit 3");
+        failing.write("x.txt", "x\n");
+        let e = failing
+            .build(ONE, cache::Mode::Use)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("exited with status 3") && e.contains("broken"),
+            "{e}"
+        );
+        assert_eq!(failing.entries(), 0);
+        let _ = failing.build(ONE, cache::Mode::Use);
+        assert_eq!(failing.runs(), 2, "a failure is run again");
+
+        let slow = Bench::new("cat \"$INPUT\"\nsleep 30");
+        slow.write("x.txt", "x\n");
+        let bounded = "assets:\n  - { name: a, build: \"@copy\", from: ../x.txt, timeout_s: 1 }\n";
+        let e = slow
+            .build(bounded, cache::Mode::Use)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("build step a exceeded 1 s"), "{e}");
+        assert_eq!(slow.entries(), 0);
+        let assets = parse(&graph(bounded), &slow.graph).unwrap();
+        assert!(!asset_files(&assets, &slow.root)[0].exists());
+    }
+
+    /// `verify` (what `fluxor ci` runs with) reruns every step and refuses
+    /// one whose bytes differ from its entry: a step that writes its clock.
+    /// A step that writes the same bytes passes.
+    #[test]
+    fn the_determinism_check_refuses_a_step_that_writes_its_clock() {
+        let clock = Bench::new("date +%s%N");
+        clock.write("x.txt", "x\n");
+        clock.build(ONE, cache::Mode::Use).unwrap();
+        let e = clock
+            .build(ONE, cache::Mode::Verify)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("asset 'a'")
+                && e.contains("stack 'copy'")
+                && e.contains("not deterministic"),
+            "{e}"
+        );
+        assert_eq!(clock.runs(), 2);
+        let assets = parse(&graph(ONE), &clock.graph).unwrap();
+        assert!(
+            !asset_files(&assets, &clock.root)[0].exists(),
+            "a refused step leaves no asset"
+        );
+
+        let same = Bench::new(COPY);
+        same.write("x.txt", "x\n");
+        same.build(ONE, cache::Mode::Use).unwrap();
+        same.build(ONE, cache::Mode::Verify).unwrap();
+        assert_eq!(same.runs(), 2, "verify runs the step");
+    }
+
+    /// Two builds of one key at once both succeed with the same bytes, and
+    /// the cache holds one entry for it.
+    #[test]
+    fn two_concurrent_builds_of_one_key_both_succeed() {
+        let b = Bench::new("sleep 1\ncat \"$INPUT\"");
+        b.write("x.txt", "same\n");
+        let (one, two) = std::thread::scope(|s| {
+            let one = s.spawn(|| b.build(ONE, cache::Mode::Use));
+            let two = s.spawn(|| b.build(ONE, cache::Mode::Use));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        one.unwrap();
+        two.unwrap();
+        assert_eq!(b.runs(), 2, "both missed and ran");
+        assert_eq!(b.asset(ONE, "a"), b"same\n");
+        assert_eq!(b.entries(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(&b.cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

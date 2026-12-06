@@ -1428,11 +1428,18 @@ fn cmd_run(
             drop(images);
             exit_if_signalled(&status);
 
-            if !status.success() {
-                return Err(Error::Config(format!(
-                    "{} exited with status {status}",
-                    runtime.display()
-                )));
+            // The run's status is the program's: the runtime has said why it
+            // ended (a module its fault policy terminated exits 70,
+            // `EX_SOFTWARE`), and a caller tells the reasons apart by code.
+            match status.code() {
+                Some(0) => {}
+                Some(code) => std::process::exit(code),
+                None => {
+                    return Err(Error::Config(format!(
+                        "{} exited with status {status}",
+                        runtime.display()
+                    )))
+                }
             }
         }
         "bcm" => {

@@ -23,12 +23,16 @@ Builds for: `rp2350`. [manifest.toml](manifest.toml) is the declaration.
 - `band_rows`
 - `bl_pin`
 - `cache_bytes`
+- `clip_paths` (`full`)
 - `cs_pin`
 - `data0_pin`
+- `dither`
 - `de_pin`
 - `frame_bytes`
 - `height`
 - `hsync_pin`
+- `layer_depth` (`full`)
+- `mask_depth` (`full`)
 - `mirror_x`
 - `pack0`
 - `pack1`

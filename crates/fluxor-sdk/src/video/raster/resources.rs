@@ -11,15 +11,15 @@ pub fn picture_scale(ppem: u16, units_per_em: u16) -> Option<i32> {
     if units_per_em == 0 {
         return None;
     }
-    i32::try_from((i64::from(ppem) << 16) / i64::from(units_per_em)).ok()
+    i32::try_from((i64::from(ppem) << 16).checked_div(i64::from(units_per_em))?).ok()
 }
 use crate::crypto::sha256::Sha256;
 use fluxor_abi::contracts::glyph_pack as gp;
 use fluxor_abi::contracts::picture_pack::{self as pp, Summary};
 use fluxor_abi::contracts::video_draw::path::{self, Header, Path};
 use fluxor_abi::contracts::video_draw::{
-    ResDef, ResRef, GLYPH_PICTURE, MATRIX_MAX, RES_GLYPH_PACK, RES_GLYPH_STRIKE, RES_PATH,
-    RES_PATH_PACK, RES_PICTURE_PACK, RES_PIXMAP,
+    ResDef, ResRef, GLYPH_PICTURE, MATRIX_MAX, PATH_FX, PATH_PACK_GLYPHS, PATH_PACK_PICTURE,
+    RES_GLYPH_PACK, RES_GLYPH_STRIKE, RES_PATH, RES_PATH_PACK, RES_PICTURE_PACK, RES_PIXMAP,
 };
 
 /// A byte string the consumer holds in place (a glyph pack or a strike in
@@ -294,16 +294,32 @@ impl<'m> Store<'m> {
     /// Resolve a RES_REF of a path or a path pack against the held byte
     /// strings, for `Sequence::resolve_path`: the path's header when one
     /// hashes to its digest and is a valid path (kind PATH) or a pack
-    /// holding a valid path at `selector` (kind PATH_PACK).
+    /// holding a valid path at `selector` (kind PATH_PACK). A path pack's
+    /// `format` says where its body is: the bytes themselves
+    /// (`PATH_FX`), the `path` section of a picture pack
+    /// (`PATH_PACK_PICTURE`) or of a picture glyph pack's `pict` section
+    /// (`PATH_PACK_GLYPHS`); bytes that are not such a pack resolve to
+    /// nothing.
     pub fn reference_path(&mut self, r: &ResRef) -> Option<Header> {
         let index = self
             .held
             .iter()
             .position(|h| h.digest.as_ref() == Some(&r.digest))?;
         let bytes = self.held[index].bytes;
-        let entry = match r.kind {
-            RES_PATH => bytes,
-            RES_PATH_PACK => path::pack_entry(bytes, r.selector)?,
+        let entry = match (r.kind, r.format) {
+            (RES_PATH, PATH_FX) => bytes,
+            (RES_PATH_PACK, PATH_FX) => path::pack_entry(bytes, r.selector)?,
+            (RES_PATH_PACK, PATH_PACK_PICTURE) => {
+                path::pack_entry(pp::Pack::parse(bytes).ok()?.path_section(), r.selector)?
+            }
+            (RES_PATH_PACK, PATH_PACK_GLYPHS) => {
+                let pack = gp::Pack::parse(bytes)?;
+                if pack.format != GLYPH_PICTURE {
+                    return None;
+                }
+                let pictures = pp::Pack::parse(pack.pictures()?).ok()?;
+                path::pack_entry(pictures.path_section(), r.selector)?
+            }
             _ => return None,
         };
         let header = Path::check(entry).ok()?.header;

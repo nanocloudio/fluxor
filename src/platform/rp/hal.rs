@@ -378,4 +378,5 @@ pub(super) static RP_HAL_OPS: HalOps = HalOps {
     protection: Some(&PROTECTION),
     metal_device: None,
     host_provider: None,
+    step_seam: None,
 };

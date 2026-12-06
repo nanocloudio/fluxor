@@ -203,18 +203,37 @@ rustup target add aarch64-unknown-linux-gnu   # host tools
 make build
 ```
 
-This is `fluxor build`, the default goal (a bare `make` does the same):
-it builds the cargo workspace (debug, every target of every crate) and the
-PIC modules for every silicon `fluxor.toml`'s `[ci].targets` names.
-Kernel images are built per board (below). On a machine whose store is
-empty, `make install` builds the release `fluxor` CLI, the `fluxor-linux`
-runtime and the wasm kernel, publishes them into the local store, and puts
-the resolving `fluxor` launcher on `PATH`.
+This is `fluxor build`, the default goal (a bare `make` does the same).
+In this checkout it builds everything a publish ships: it regenerates the
+ABI-surface pin when the sources moved it (rebuilding the CLI and carrying
+on under it), builds the cargo workspace (debug, every target of every
+crate) and the PIC modules for every silicon `fluxor.toml`'s `[ci].targets`
+names, then every runtime: the release CLI and launcher, `fluxor-linux`,
+the host providers, the wasm kernel with its browser host files and every
+board's kernel image. It records the sources the runtimes were built from
+in `target/fluxor/.runtimes.toml`; `make publish` refuses a runtime that
+is missing or was built from other sources.
+
+The sequence, from any state (an ABI-surface change included):
+
+```bash
+make install   # once per machine: build, publish, put the launcher on PATH
+make           # build everything
+make ci        # the gate
+make publish   # publish it all into the local store
+```
+
+On `PATH`, `fluxor` is a launcher. Outside a fluxor checkout it runs the
+CLI published in the local store; inside one it builds the checkout's own
+CLI (an incremental `cargo build --release -p fluxor-tools`) and runs that,
+so the make targets always run the CLI of the tree they build.
+`FLUXOR_TREE_CLI=0` runs the store's CLI inside a checkout instead.
 
 ### 3. Build one piece at a time
 
-A single board's kernel image (the Makefile selector is `TARGET`, and it
-takes a **board** id — firmware is built per board, modules per silicon):
+A single board's kernel image, while working on it (the Makefile selector
+is `TARGET`, and it takes a **board** id — firmware is built per board,
+modules per silicon); `make` builds them all:
 
 ```bash
 make firmware TARGET=pico2w    # any board id under targets/boards/

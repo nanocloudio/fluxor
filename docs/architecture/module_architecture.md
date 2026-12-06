@@ -322,17 +322,22 @@ What is not safe is data that *contains* an address: a `const` array of
 `&[u8]` or function pointers, and a `static` holding a reference — including a
 single `&str`. Each reads a wrong address at run time, on every target.
 
-A `match` that returns literals differs by machine. On 32-bit Arm (both RP
-dies) LLVM lowers it to a switch lookup table of absolute pointers, so it
-has the same defect. On aarch64 LLVM emits a table of PC-relative offsets
-instead, which needs no relocation — so the same source is correct on
-bcm2712 and wrong on an RP die, and a module that targets both has to be
-written for the RP case.
+A `match` that returns literals (`&str`, `&[u8]`, a `fn` pointer) is not
+such data: LLVM would lower a dense one to a lookup table of the arms'
+addresses — on 32-bit Arm at every optimisation level, on aarch64 at
+`opt_level = "z"` — so `fluxor modules build` compiles every PIC module and
+the crates it links with that conversion off
+(`-C llvm-args=-switch-to-lookup=false`, `modules_build::PIC_LLVM_ARGS`).
+The switch stays a switch: a jump table of PC-relative offsets or a run of
+compares, with each arm forming its address in code. A module may name its
+`[build] opt_level = "z"` for the size and keep such a `match`
+(`modules/fixtures/switch_probe` holds that on every PIC ABI).
 
-Hold names in a `name_table!` (`crates/fluxor-rt/src/names.rs`): the strings are one run
-of bytes with integer end offsets, built at compile time, so the only
-address in play is the table's own. Otherwise act in each arm rather than
-returning the literal from it.
+Hold tables of names in a `name_table!` (`crates/fluxor-rt/src/names.rs`):
+the strings are one run of bytes with integer end offsets, built at compile
+time, so the only address in play is the table's own. What the build still
+refuses is named by symbol and section (`absolute pointers in TABLE in
+.rodata.TABLE`).
 
 **Writable statics are not supported, by design.** `static mut`, a static
 with interior mutability (`AtomicU32`, `Cell`, `UnsafeCell`), and a
@@ -375,29 +380,34 @@ module holding an allocated section the image does not carry (anything but
 #### Image size
 
 `crates/fluxor-rt/module.ld` links a module's `.text`, `.rodata`, `.data` and
-`.param_schema` into one region of 512 KiB (524288 bytes), on every PIC ABI:
-`thumbv6m`, `thumbv8m` and `aarch64` share the script. Code and read-only
-data draw on the same 512 KiB, so the room for tables is what the module's
-code, and the SDK code it links, leave: a module with 30 KiB of code has
-about 480 KiB for `.rodata`.
+`.param_schema` into one region, whose length is the ABI's: `thumbv6m`,
+`thumbv8m` and `aarch64` share the script, and `fluxor modules build`
+defines its `LENGTH` (`--defsym=__fluxor_module_image_length=…`,
+`modules_build::module_image_region_bytes`) as the largest
+`MAX_MODULE_CODE_SIZE` (`src/kernel/config.rs`) of any target of the
+catalog that loads the ABI — 1 MiB on aarch64 and thumbv8m, 384 KiB on
+thumbv6m, whose one die is the RP2040. Code and read-only data draw on the
+same region, so the room for tables is what the module's code, and the SDK
+code it links, leave.
 
-The region is a statement that modules are small, not an addressing limit
-of any target. An image that fits links on every ABI whatever its mix of
-code and data; one that does not is refused by `fluxor modules build`,
-which names the module, its size against the region, and where data of
-that size goes:
+The region is what some runtime of the ABI can load, not an addressing
+limit of any target. An image that fits links whatever its mix of code and
+data; one that does not is refused by `fluxor modules build`, which names
+the module, its size against the region, and where data of that size goes:
 
 ```text
-module 'glyph_atlas': its image (code and constant data) is 530056 B, 5768 B past the 512 KiB (524288 B) module image region, the most one module may link. ...
+module 'glyph_atlas': its image (code and constant data) is 1054344 B, 5768 B past the 1024 KiB (1048576 B) module image region, the most one module may link. ...
 ```
 
 A module directory that carries its own `module.ld` is linked with that
-script in place of the runtime's, and so with that script's region.
+script in place of the runtime's, and so with that script's region (the
+symbol above, or a literal of its own).
 
 Past the link, the loader refuses a module whose code segment (`.text` and
-`.rodata` as packed) is over `MAX_MODULE_CODE_SIZE` (`src/kernel/config.rs`):
-1 MiB, and 384 KiB on RP2040. `fluxor build` refuses the same module first,
-on every target with a kernel.
+`.rodata` as packed) is over the target's `MAX_MODULE_CODE_SIZE`; `fluxor
+build` refuses the same module first, on every target with a kernel
+(`check_code_ceiling`), so a module within its ABI's region and past one
+target's ceiling is refused at pack, for that target, by name.
 
 Large data does not belong in the image. Every byte of it is linked into
 each build of the module, hashed at admission, and the same for every
@@ -406,7 +416,7 @@ region goes in a **program** instead (see [Programs](#programs)): the graph
 names the file on the instance (`program:` / `programs:`), the packer places
 it page-aligned in the node image beside the modules, and the module asks
 `PROGRAM_INFO` where it is and reads it in place — no copy into module
-state, no share of the 512 KiB, and a different file per instance if the
+state, no share of the image region, and a different file per instance if the
 graph says so. Where `PROGRAM_INFO` answers address 0 (wasm), the module
 reads the same bytes through `PROGRAM_READ`.
 
