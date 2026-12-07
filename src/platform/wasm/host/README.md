@@ -14,8 +14,8 @@ bundle.
   beside the page to learn what to render, composes a DOM layout from
   the `presentation:` block (canvas / player / terminal surfaces),
   loads `fluxor.wasm`, instantiates with the shim, and drives
-  `kernel_init` + `kernel_step` in a `requestAnimationFrame`
-  loop. Per-role navigation is built into the shell: a display
+  `kernel_init` + `kernel_step` through the step pump
+  (`fluxor.makePump`), which sleeps while the graph is idle. Per-role navigation is built into the shell: a display
   surface advances on click and steps back on double-click; a player
   surface toggles play/pause on click and advances on double-click.
 

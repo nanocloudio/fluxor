@@ -21,6 +21,10 @@ pub fn replay_caps() -> [u8; CAPS_LEN] {
     let mut fences = [FenceSlot::EMPTY; REPLAY_MAX_FENCES];
     let mut surfaces = [SurfaceSlot::EMPTY; REPLAY_MAX_SURFACES];
     let mut ring = [0u8; MIN_RING_BYTES];
+    let mut fence_refs = [FenceRef::EMPTY; REPLAY_MAX_FENCES * REPLAY_REFS_PER_FENCE];
+    let mut plan = [PlanEntry::EMPTY; REPLAY_REFS_PER_FENCE];
+    let mut lists = [ItemListSlot::EMPTY; REPLAY_MAX_ITEM_LISTS];
+    let mut list_refs = [ListRef::EMPTY; REPLAY_MAX_ITEM_LISTS * REPLAY_REFS_PER_LIST];
     let dev = GpuDevice::restore(
         GpuTables {
             resources: &mut resources,
@@ -30,6 +34,11 @@ pub fn replay_caps() -> [u8; CAPS_LEN] {
             fences: &mut fences,
             surfaces: &mut surfaces,
             outcomes: &mut ring,
+            fence_refs: &mut fence_refs,
+            plan: &mut plan,
+            lists: &mut lists,
+            list_refs: &mut list_refs,
+            catalogue: &REPLAY_CATALOGUE,
         },
         replay_limits(REPLAY_ARENA_BYTES as u64),
         BACKEND_REPLAY,

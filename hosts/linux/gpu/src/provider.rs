@@ -1,19 +1,19 @@
-//! Native GPU compute over wgpu/Vulkan, headless — the device behind a
-//! graph's `linux_gpu`.
+//! Native GPU compute and raster over wgpu/Vulkan, headless — the device
+//! behind a graph's `linux_gpu`.
 //!
 //! The generic GPU contract on a real device, with no display, no swapchain
-//! and no window: a compute graph builds and runs here on a Pi 5's V3D exactly
-//! as it does on a workstation's discrete card, because nothing in the path
-//! touches presentation.
+//! and no window: a graph builds and runs here on a Pi 5's V3D exactly as it
+//! does on a workstation's discrete card, because nothing in the path touches
+//! presentation.
 //!
 //! ## The split
 //!
 //! Validation, handles, views, sealing, residency, fences, dependency order,
-//! candidate-output commit and epochs are the shared cores
-//! (`crates/fluxor-sdk/src/gpu/`) — the same code the `gpu_replay` provider runs,
-//! so both are held to one lifetime corpus. This file owns exactly what wgpu
-//! owns: adapters, buffers, shader modules, pipelines, encoders and mapped
-//! memory.
+//! candidate-output commit, retained item lists and epochs are the shared
+//! cores (`crates/fluxor-sdk/src/gpu/`) — the same code the `gpu_replay`
+//! provider runs, so both are held to one lifetime corpus. This file owns
+//! exactly what wgpu owns: adapters, buffers, textures, samplers, shader
+//! modules, bind-group layouts, pipelines, encoders and mapped memory.
 //!
 //! ## Why a worker thread
 //!
@@ -37,12 +37,17 @@
 //!
 //! ## What it advertises
 //!
-//! Only what has been demonstrated on the adapter it actually opened. WGSL is
-//! the one accepted program target: SPIR-V passthrough needs an exact-version
-//! validation story this provider does not have, so it is refused rather than
-//! half-supported. Raster, shared surfaces and device reset are not advertised,
-//! because none of them is implemented here — a union of what wgpu could do
-//! would make the capability record worthless.
+//! Only what is executed here and demonstrated on the adapter it actually
+//! opened. WGSL is the one accepted program target: SPIR-V passthrough needs
+//! an exact-version validation story this provider does not have, so it is
+//! refused rather than half-supported. The per-format table is the
+//! intersection of what the device was created to guarantee and what the
+//! adapter reports, narrowed further to the questions this provider answers:
+//! a format whose bytes cannot be copied is not offered at all, depth formats
+//! are offered as attachments only, and stencil, multisampling, timestamps,
+//! subgroups and shared surfaces stay absent because none of them is
+//! executed here — a union of what wgpu could do would make the capability
+//! record worthless.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -58,6 +63,14 @@ const MAX_PROGRAMS: usize = 64;
 const MAX_PIPELINES: usize = 64;
 const MAX_FENCES: usize = 256;
 const MAX_SURFACES: usize = 4;
+/// References one fence may hold: every resource and object a submission
+/// reaches, including through the lists it executes.
+const REFS_PER_FENCE: usize = 64;
+/// Retained item lists, and the references each may hold.
+const MAX_ITEM_LISTS: usize = 64;
+const REFS_PER_LIST: usize = 64;
+/// Largest retained item list, in bytes.
+const ITEM_LIST_BYTES: u32 = 256 * 1024;
 /// Command bytes buffered from the input channel; one whole record must fit.
 const CMD_BUF: usize = gpu_wire::MAX_RECORD + 64 * 1024;
 /// Outcome ring, sized to hold several maximal readback chunks so a consumer
@@ -65,6 +78,9 @@ const CMD_BUF: usize = gpu_wire::MAX_RECORD + 64 * 1024;
 const RING_BYTES: usize = 512 * 1024;
 /// Assembly buffer for one chunked program pack at a time.
 const PACK_BUF: usize = 1024 * 1024;
+/// Row pitch a buffer side of a texture copy is laid out with. wgpu's copy
+/// alignment, published rather than hidden behind a staging copy.
+const ROW_PITCH_ALIGN: u32 = 256;
 
 const OWNER: u16 = 0;
 
@@ -74,13 +90,122 @@ const OWNER: u16 = 0;
 // a table or a device object, so neither side can be blocked by the other's
 // lifetimes.
 
-/// One validated dispatch or copy, in terms of table slots.
+/// The subresource range a texture view names, as a wgpu view needs it.
+#[derive(Clone, Copy, Debug)]
+struct ViewShape {
+    dimension: u8,
+    aspect: u8,
+    base_mip: u8,
+    mip_count: u8,
+    base_layer: u32,
+    layer_count: u32,
+}
+
+impl ViewShape {
+    fn of(v: &gpu_wire::ViewSlot) -> Self {
+        Self {
+            dimension: v.dimension,
+            aspect: v.aspect,
+            base_mip: v.base_mip,
+            mip_count: v.mip_count,
+            base_layer: v.base_layer,
+            layer_count: v.layer_count,
+        }
+    }
+}
+
+/// One binding of a bind group, in terms of table slots. The binding number
+/// is the pack's slot: one number, declared once in the manifest and used
+/// unchanged as the shader's `@binding`.
+enum Bind {
+    Buffer {
+        binding: u32,
+        slot: u16,
+        offset: u64,
+        size: u64,
+    },
+    Texture {
+        binding: u32,
+        slot: u16,
+        shape: ViewShape,
+    },
+    Sampler {
+        binding: u32,
+        slot: u16,
+    },
+}
+
+impl Bind {
+    fn binding(&self) -> u32 {
+        match self {
+            Self::Buffer { binding, .. }
+            | Self::Texture { binding, .. }
+            | Self::Sampler { binding, .. } => *binding,
+        }
+    }
+}
+
+/// A pipeline and everything bound to it for one item.
+struct Bound {
+    pipeline: u16,
+    binds: Vec<Bind>,
+    /// Dynamic offsets in ascending binding order, which is the order wgpu
+    /// applies them in.
+    dynamic: Vec<u32>,
+}
+
+/// `(buffer slot, absolute byte offset, byte length)`.
+type Range = (u16, u64, u64);
+
+/// The buffer side of a texture copy.
+#[derive(Clone, Copy)]
+struct BufferLoc {
+    slot: u16,
+    offset: u64,
+    bytes_per_row: u32,
+    rows_per_image: u32,
+}
+
+/// The texture side of a texture copy, with the view already resolved to an
+/// absolute mip level and layer.
+#[derive(Clone, Copy)]
+struct TextureLoc {
+    slot: u16,
+    mip: u32,
+    origin: [u32; 3],
+    aspect: u8,
+}
+
+/// One colour attachment of an explicit pass.
+struct ColourOut {
+    slot: u16,
+    shape: ViewShape,
+    resolve: Option<(u16, ViewShape)>,
+    /// `Some` to clear to this colour, `None` to load.
+    clear: Option<[f32; 4]>,
+    store: bool,
+}
+
+/// The depth attachment of an explicit pass.
+struct DepthOut {
+    slot: u16,
+    shape: ViewShape,
+    depth_clear: Option<f32>,
+    depth_store: bool,
+    stencil_clear: Option<u32>,
+    stencil_store: bool,
+}
+
+/// One validated item, in terms of table slots.
 enum ExecItem {
     Dispatch {
-        pipeline: u16,
-        /// `(binding index, buffer slot, byte offset, byte size)`.
-        binds: Vec<(u32, u16, u64, u64)>,
+        bound: Bound,
         groups: [u32; 3],
+    },
+    DispatchIndirect {
+        bound: Bound,
+        /// `(buffer slot, absolute byte offset)` of the argument record.
+        args: (u16, u64),
     },
     Copy {
         src: u16,
@@ -89,22 +214,52 @@ enum ExecItem {
         dst_offset: u64,
         len: u64,
     },
+    BufferToTexture {
+        src: BufferLoc,
+        dst: TextureLoc,
+        extent: [u32; 3],
+    },
+    TextureToBuffer {
+        src: TextureLoc,
+        dst: BufferLoc,
+        extent: [u32; 3],
+    },
+    TextureToTexture {
+        src: TextureLoc,
+        dst: TextureLoc,
+        extent: [u32; 3],
+    },
     BeginPass {
         /// Texture slot of the colour attachment.
         target: u16,
         flags: u32,
         clear: u32,
     },
+    BeginPassExt {
+        colour: Vec<ColourOut>,
+        depth: Option<DepthOut>,
+        viewport: Option<[f32; 6]>,
+        scissor: Option<[u32; 4]>,
+    },
     Draw {
-        pipeline: u16,
-        binds: Vec<(u32, u16, u64, u64)>,
-        /// `(buffer slot, byte offset, byte length)` of the vertex buffer.
-        vertex: (u16, u64, u64),
-        /// The same for the index buffer, or `None` for a non-indexed draw.
-        index: Option<(u16, u64, u64)>,
+        bound: Bound,
+        /// One range per vertex buffer, in buffer order.
+        vertex: Vec<Range>,
+        /// The index buffer and its `INDEX_*` width, or `None`.
+        index: Option<(Range, u8)>,
         first: u32,
         count: u32,
+        base_vertex: i32,
+        first_instance: u32,
         instances: u32,
+    },
+    DrawIndirect {
+        bound: Bound,
+        vertex: Vec<Range>,
+        index: Option<(Range, u8)>,
+        args: (u16, u64),
+        draw_count: u32,
+        stride: u32,
     },
     EndPass,
 }
@@ -113,14 +268,15 @@ enum Job {
     CreateResource {
         fence: u16,
         slot: u16,
-        /// `KIND_BUFFER` or `KIND_TEXTURE`. A texture is a texture here, not
-        /// a buffer, which could be neither a render target nor sampled.
-        kind: u8,
-        size: u64,
-        usage: u32,
-        width: u32,
-        height: u32,
-        format: u32,
+        /// The slot the core filled: kind, size, usage and, for a texture,
+        /// its whole shape. A texture is a texture here, not a buffer, which
+        /// could be neither a render target nor sampled.
+        res: gpu_wire::ResourceSlot,
+    },
+    CreateSampler {
+        fence: u16,
+        slot: u16,
+        desc: gpu_wire::SamplerDesc,
     },
     DestroyResource {
         fence: u16,
@@ -136,6 +292,9 @@ enum Job {
         fence: u16,
         slot: u16,
         program: u16,
+        /// The program's binding declarations, which the bind-group layout
+        /// is built from rather than inferred from the shader.
+        bindings: Vec<gpu_wire::PackBinding>,
         /// `Some` for a raster pipeline, carrying everything a draw needs
         /// that the program pack and the submission do not.
         raster: Option<Box<gpu_wire::RasterState>>,
@@ -232,9 +391,14 @@ pub struct GpuProvider {
     pipelines: Vec<gpu_wire::PipelineSlot>,
     fences: Vec<gpu_wire::FenceSlot>,
     surfaces: Vec<gpu_wire::SurfaceSlot>,
+    fence_refs: Vec<gpu_wire::FenceRef>,
+    plan: Vec<gpu_wire::PlanEntry>,
+    lists: Vec<gpu_wire::ItemListSlot>,
+    list_refs: Vec<gpu_wire::ListRef>,
     saved: gpu_wire::DeviceScalars,
 
     packs: ProgramPacks,
+    items: ItemLists,
     out: gpu_wire::OutCursor,
     faulted: bool,
 
@@ -260,13 +424,27 @@ struct ProgramPacks {
     source: HashMap<u16, (String, String)>,
 }
 
+/// Retained item lists, by list slot: those still arriving in chunks, and
+/// those the core has validated whole. A ready list is kept as its bytes and
+/// walked again every time a submission executes it, so its handles resolve
+/// against the tables as they stand at that submission.
+#[derive(Default)]
+struct ItemLists {
+    assembling: HashMap<u16, Vec<u8>>,
+    ready: HashMap<u16, Vec<u8>>,
+}
+
 // ── The worker ──────────────────────────────────────────────────────────
 
 mod worker {
-    use super::{AdapterFacts, Done, ExecItem, Job};
+    use super::{
+        AdapterFacts, Bind, Bound, BufferLoc, ColourOut, Done, ExecItem, Job, TextureLoc,
+        ViewShape, ITEM_LIST_BYTES, ROW_PITCH_ALIGN,
+    };
     use std::collections::HashMap;
     use std::sync::mpsc::{Receiver, Sender};
 
+    use fluxor_abi::wire::le;
     use fluxor_sdk::gpu as w;
 
     /// Open an adapter and serve jobs until the channel closes.
@@ -277,10 +455,19 @@ mod worker {
     pub fn run(jobs: Receiver<Job>, out: Sender<Done>, resident_bytes: u64, staging_bytes: u64) {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
+            // wgpu's indirect-call validation rewrites each indirect record
+            // with a compute dispatch recorded into the same command buffer as
+            // the draw or dispatch that reads it, which is the in-buffer
+            // compute-to-consumer ordering some drivers do not honour. The
+            // contract leaves out-of-range record contents to the hardware,
+            // and Vulkan's robust buffer access, which wgpu enables wherever the
+            // adapter has it, keeps the reads they drive in bounds.
+            flags: wgpu::InstanceFlags::from_build_config()
+                .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
             ..Default::default()
         });
         // Headless: no compatible surface is requested, and none is needed.
-        // A compute graph must build where no display server exists.
+        // A graph must build where no display server exists.
         let adapter =
             match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -294,28 +481,47 @@ mod worker {
                 }
             };
         let info = adapter.get_info();
-        let adapter_limits = adapter.limits();
-        let features = adapter.features();
+        let a = adapter.limits();
+        let downlevel = adapter.get_downlevel_capabilities().flags;
 
-        // Request only what a compute profile needs. Asking for the adapter's
-        // full limit set is how a device creation fails on the one machine
-        // that has a smaller ceiling for something nothing uses.
-        let mut wanted =
-            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
-        wanted.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
-        wanted.max_buffer_size = adapter_limits.max_buffer_size;
-        wanted.max_compute_workgroup_size_x = adapter_limits.max_compute_workgroup_size_x;
-        wanted.max_compute_workgroup_size_y = adapter_limits.max_compute_workgroup_size_y;
-        wanted.max_compute_workgroup_size_z = adapter_limits.max_compute_workgroup_size_z;
-        wanted.max_compute_invocations_per_workgroup =
-            adapter_limits.max_compute_invocations_per_workgroup;
-        wanted.max_compute_workgroups_per_dimension =
-            adapter_limits.max_compute_workgroups_per_dimension;
-        let timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY);
+        // Request what the contract publishes and nothing more. Each raised
+        // limit is one the capability record reports, so a consumer is told
+        // the number the device was created to enforce.
+        let mut wanted = wgpu::Limits::downlevel_defaults().using_resolution(a.clone());
+        wanted.max_storage_buffer_binding_size = a.max_storage_buffer_binding_size;
+        wanted.max_uniform_buffer_binding_size = a.max_uniform_buffer_binding_size;
+        wanted.max_buffer_size = a.max_buffer_size;
+        wanted.max_compute_workgroup_size_x = a.max_compute_workgroup_size_x;
+        wanted.max_compute_workgroup_size_y = a.max_compute_workgroup_size_y;
+        wanted.max_compute_workgroup_size_z = a.max_compute_workgroup_size_z;
+        wanted.max_compute_invocations_per_workgroup = a.max_compute_invocations_per_workgroup;
+        wanted.max_compute_workgroups_per_dimension = a.max_compute_workgroups_per_dimension;
+        wanted.max_compute_workgroup_storage_size = a.max_compute_workgroup_storage_size;
+        wanted.max_texture_array_layers = a.max_texture_array_layers;
+        wanted.max_storage_buffers_per_shader_stage = a.max_storage_buffers_per_shader_stage;
+        wanted.max_uniform_buffers_per_shader_stage = a.max_uniform_buffers_per_shader_stage;
+        wanted.max_storage_textures_per_shader_stage = a.max_storage_textures_per_shader_stage;
+        wanted.max_sampled_textures_per_shader_stage = a.max_sampled_textures_per_shader_stage;
+        wanted.max_samplers_per_shader_stage = a.max_samplers_per_shader_stage;
+        wanted.max_dynamic_uniform_buffers_per_pipeline_layout =
+            a.max_dynamic_uniform_buffers_per_pipeline_layout;
+        wanted.max_dynamic_storage_buffers_per_pipeline_layout =
+            a.max_dynamic_storage_buffers_per_pipeline_layout;
+        wanted.max_vertex_buffers = a.max_vertex_buffers;
+        wanted.max_vertex_attributes = a.max_vertex_attributes;
+        wanted.max_vertex_buffer_array_stride = a.max_vertex_buffer_array_stride;
+        wanted.max_color_attachments = a.max_color_attachments;
+        wanted.max_color_attachment_bytes_per_sample = a.max_color_attachment_bytes_per_sample;
+        // A non-zero first instance in a device-written draw record is one
+        // optional feature requested, and only where the adapter has it.
+        // Clearing a texture at creation is the other, so that no resource is
+        // first initialised inside the submission that uses it.
+        let required_features = adapter.features()
+            & (wgpu::Features::INDIRECT_FIRST_INSTANCE | wgpu::Features::CLEAR_TEXTURE);
         let (device, queue) =
             match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("fluxor-gpu"),
-                required_features: wgpu::Features::empty(),
+                required_features,
                 required_limits: wanted,
                 memory_hints: Default::default(),
                 trace: wgpu::Trace::Off,
@@ -334,92 +540,58 @@ mod worker {
             fluxor_host_lane::error!("wgpu: {e}");
         }));
 
-        // The DEVICE's limits, not the adapter's. They are not the same
-        // thing: the adapter says what it could do, and the device says what
-        // it was created to enforce — asking for `downlevel_defaults` raises
+        // The DEVICE's limits and features, not the adapter's. The adapter
+        // says what it could do; the device says what it was created to
+        // enforce — asking for `downlevel_defaults` raises
         // `min_uniform_buffer_offset_alignment` to 256 on hardware whose
-        // adapter reports 32. Publishing the adapter's number told consumers
-        // an alignment the device then refused, which is the union-of-
-        // backends mistake in miniature: a capability record has to describe
-        // the thing that will answer the requests.
-        let device_limits = device.limits();
-        let limits = facts_from(&device_limits, features, resident_bytes, staging_bytes);
+        // adapter reports 32, and a capability record has to describe the
+        // thing that will answer the requests.
+        let facts = Facts {
+            adapter: &adapter,
+            limits: device.limits(),
+            features: device.features(),
+            downlevel,
+        };
+        let mut limits = facts.device_limits(resident_bytes, staging_bytes);
+        // A copy fact is a claim about bytes, which no format query answers:
+        // each copyable colour format is round-tripped once, and a format
+        // whose texels do not come back exactly is withdrawn whole, since
+        // every other fact about it is put to use through copies.
+        for (id, fact) in limits.formats.iter_mut().enumerate() {
+            if *fact & w::FMT_COPY != 0 && !copies_exactly(&device, &queue, id as u32) {
+                fluxor_host_lane::warn!("format {id}: copies are not exact; withdrawn");
+                *fact = 0;
+            }
+        }
         let _ = out.send(Done::Ready(Box::new(AdapterFacts {
             name: info.name.clone(),
             driver: format!("{} ({})", info.driver, info.driver_info),
             limits,
         })));
 
+        let ctx = Ctx {
+            device: &device,
+            queue: &queue,
+            vertex_storage: downlevel.contains(wgpu::DownlevelFlags::VERTEX_STORAGE),
+        };
         let mut modules: HashMap<u16, (wgpu::ShaderModule, String)> = HashMap::new();
         let mut objects = DeviceObjects::default();
 
         while let Ok(job) = jobs.recv() {
-            match job {
-                Job::CreateResource {
+            let answer = match job {
+                Job::CreateResource { fence, slot, res } => settle(
                     fence,
-                    slot,
-                    kind,
-                    size,
-                    usage,
-                    width,
-                    height,
-                    format,
-                } => {
-                    if kind == w::KIND_TEXTURE {
-                        match texture_format(format) {
-                            Some(fmt) => {
-                                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                                    label: None,
-                                    size: wgpu::Extent3d {
-                                        width,
-                                        height,
-                                        depth_or_array_layers: 1,
-                                    },
-                                    mip_level_count: 1,
-                                    sample_count: 1,
-                                    dimension: wgpu::TextureDimension::D2,
-                                    format: fmt,
-                                    usage: texture_usage(usage),
-                                    view_formats: &[],
-                                });
-                                objects.textures.insert(
-                                    slot,
-                                    Target {
-                                        texture: tex,
-                                        format: fmt,
-                                        width,
-                                        height,
-                                    },
-                                );
-                                let _ = out.send(Done::Completed {
-                                    fence,
-                                    gpu_nanos: 0,
-                                });
-                            }
-                            // A format outside the contract's enumeration is
-                            // refused with the fact rather than substituted.
-                            None => {
-                                let _ = out.send(Done::Failed {
-                                    fence,
-                                    reason: w::REASON_UNSUPPORTED_FEATURE,
-                                    detail: format,
-                                });
-                            }
-                        }
-                        continue;
-                    }
-                    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: None,
-                        size: size.max(4),
-                        usage: buffer_usage(usage),
-                        mapped_at_creation: false,
-                    });
-                    objects.buffers.insert(slot, buf);
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
-                }
+                    ctx.scoped(|| create_resource(&ctx, &mut objects, slot, &res)),
+                ),
+
+                Job::CreateSampler { fence, slot, desc } => settle(
+                    fence,
+                    ctx.scoped(|| {
+                        let s = create_sampler(&device, &desc)?;
+                        objects.samplers.insert(slot, s);
+                        Ok(())
+                    }),
+                ),
 
                 Job::DestroyResource { fence, slot } => {
                     if let Some(b) = objects.buffers.remove(&slot) {
@@ -428,10 +600,8 @@ mod worker {
                     if let Some(t) = objects.textures.remove(&slot) {
                         t.texture.destroy();
                     }
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
+                    objects.samplers.remove(&slot);
+                    settle(fence, Ok(()))
                 }
 
                 Job::LoadProgram {
@@ -441,97 +611,66 @@ mod worker {
                     entry,
                 } => {
                     // Parsing happens here, off the cooperative step, and its
-                    // errors become the fence's failure rather than a log line
-                    // nobody correlates.
+                    // errors become the pipeline's failure rather than a log
+                    // line nobody correlates.
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: None,
                         source: wgpu::ShaderSource::Wgsl(wgsl.into()),
                     });
                     modules.insert(slot, (module, entry));
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
+                    settle(fence, Ok(()))
                 }
 
                 Job::CreatePipeline {
                     fence,
                     slot,
                     program,
+                    bindings,
                     raster,
                 } => {
                     let Some((module, entry)) = modules.get(&program) else {
+                        let _ = out.send(Done::PipelineReady { slot, ok: false });
                         let _ = out.send(Done::Failed {
                             fence,
                             reason: w::REASON_BAD_HANDLE,
-                            detail: program as u32,
+                            detail: u32::from(program),
                         });
-                        let _ = out.send(Done::PipelineReady { slot, ok: false });
                         continue;
                     };
                     // Compilation errors arrive asynchronously, so the scope
                     // is what turns them into this fence's failure instead of
                     // a log line nobody correlates.
                     device.push_error_scope(wgpu::ErrorFilter::Validation);
-                    let built = match raster.as_deref() {
-                        Some(st) => {
-                            build_raster(&device, module, entry, st).map(|pipeline| Pipe::Raster {
-                                pipeline,
-                                colour: texture_format(st.colour_format)
-                                    .unwrap_or(wgpu::TextureFormat::Rgba8Unorm),
-                                depth: st.depth_format != w::FORMAT_NONE,
-                            })
-                        }
-                        None => Some(Pipe::Compute(device.create_compute_pipeline(
-                            &wgpu::ComputePipelineDescriptor {
-                                label: None,
-                                layout: None,
-                                module,
-                                entry_point: Some(entry.as_str()),
-                                compilation_options: Default::default(),
-                                cache: None,
-                            },
-                        ))),
-                    };
+                    let built = build_pipeline(&ctx, module, entry, &bindings, raster.as_deref());
                     let err = pollster::block_on(device.pop_error_scope());
-                    let Some(pipeline) = built.filter(|_| err.is_none()) else {
-                        // A shader that does not compile is a graph-visible
-                        // outcome, never a silently skipped dispatch or draw.
-                        if let Some(e) = err {
-                            fluxor_host_lane::warn!("pipeline {slot}: {e}");
+                    match built.filter(|_| err.is_none()) {
+                        Some(pipe) => {
+                            objects.pipelines.insert(slot, pipe);
+                            let _ = out.send(Done::PipelineReady { slot, ok: true });
+                            settle(fence, Ok(()))
                         }
-                        let _ = out.send(Done::Failed {
-                            fence,
-                            reason: w::REASON_BAD_PROGRAM,
-                            detail: 0,
-                        });
-                        let _ = out.send(Done::PipelineReady { slot, ok: false });
-                        continue;
-                    };
-                    objects.pipelines.insert(slot, pipeline);
-                    let _ = out.send(Done::PipelineReady { slot, ok: true });
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
+                        None => {
+                            // A shader that does not compile is a graph-visible
+                            // outcome, never a silently skipped dispatch or draw.
+                            if let Some(e) = err {
+                                fluxor_host_lane::warn!("pipeline {slot}: {e}");
+                            }
+                            let _ = out.send(Done::PipelineReady { slot, ok: false });
+                            settle(fence, Err((w::REASON_BAD_PROGRAM, 0)))
+                        }
+                    }
                 }
 
                 Job::ReleaseProgram { fence, slot } => {
                     // A shader module the graph can no longer name is a leak
                     // that grows for the life of the process.
                     modules.remove(&slot);
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
+                    settle(fence, Ok(()))
                 }
 
                 Job::ReleasePipeline { fence, slot } => {
                     objects.pipelines.remove(&slot);
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
+                    settle(fence, Ok(()))
                 }
 
                 Job::Upload {
@@ -539,27 +678,10 @@ mod worker {
                     slot,
                     offset,
                     bytes,
-                } => {
-                    let Some(buf) = objects.buffers.get(&slot) else {
-                        let _ = out.send(Done::Failed {
-                            fence,
-                            reason: w::REASON_BAD_HANDLE,
-                            detail: slot as u32,
-                        });
-                        continue;
-                    };
-                    queue.write_buffer(buf, offset, &bytes);
-                    // Flush it. A queued write sits in a staging belt until
-                    // some submission carries it, and a belt entry is not what
-                    // this fence promises: the empty submit hands the copy to
-                    // the queue now, so the completion reported below is true
-                    // of the device and not just of the staging buffer.
-                    queue.submit([]);
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
-                }
+                } => settle(
+                    fence,
+                    ctx.scoped(|| upload(&ctx, &objects, slot, offset, &bytes)),
+                ),
 
                 Job::Submit { fence, items } => {
                     // Scoped, because wgpu reports encoder and bind-group
@@ -567,40 +689,15 @@ mod worker {
                     // bindings the device refused completes successfully and
                     // draws nothing — the consumer is told its frame was
                     // rendered and reads back an empty target.
-                    device.push_error_scope(wgpu::ErrorFilter::Validation);
-                    match record_and_submit(&device, &queue, &mut objects, &items) {
-                        Ok(()) => {
-                            // Conservative queue completion: the whole queue
-                            // is drained before the fence is reported. Not a
-                            // per-submit GPU timestamp, and the outcome says
-                            // so rather than reporting a CPU reading as one.
-                            let _ = device.poll(wgpu::PollType::Wait);
-                            match pollster::block_on(device.pop_error_scope()) {
-                                None => {
-                                    let _ = out.send(Done::Completed {
-                                        fence,
-                                        gpu_nanos: 0,
-                                    });
-                                }
-                                Some(e) => {
-                                    fluxor_host_lane::warn!("submission {fence}: {e}");
-                                    let _ = out.send(Done::Failed {
-                                        fence,
-                                        reason: w::REASON_MALFORMED,
-                                        detail: 0,
-                                    });
-                                }
-                            }
-                        }
-                        Err((reason, detail)) => {
-                            let _ = pollster::block_on(device.pop_error_scope());
-                            let _ = out.send(Done::Failed {
-                                fence,
-                                reason,
-                                detail,
-                            });
-                        }
+                    // Conservative queue completion: every segment is waited
+                    // on before the fence is reported. Not a per-submit GPU
+                    // timestamp, and the outcome says so rather than
+                    // reporting a CPU reading as one.
+                    let r = ctx.scoped(|| record_and_submit(&ctx, &mut objects, &items));
+                    if let Err((reason, _)) = r {
+                        fluxor_host_lane::warn!("submission {fence}: reason {reason}");
                     }
+                    settle(fence, r)
                 }
 
                 Job::Readback {
@@ -608,45 +705,24 @@ mod worker {
                     slot,
                     offset,
                     len,
-                } => {
-                    match readback(
-                        &device,
-                        &queue,
-                        &objects.buffers,
-                        &objects.textures,
-                        slot,
+                } => match readback(&ctx, &objects, slot, offset, len) {
+                    // Bytes only. The fence completes when they have all
+                    // reached the outcome ring, which the step decides —
+                    // completing here would report a result the consumer has
+                    // no way to read.
+                    Ok(bytes) => Done::Bytes {
+                        fence,
                         offset,
-                        len,
-                    ) {
-                        // Bytes only. The fence completes when they have all
-                        // reached the outcome ring, which the step decides —
-                        // completing here would report a result the consumer
-                        // has no way to read.
-                        Ok(bytes) => {
-                            let _ = out.send(Done::Bytes {
-                                fence,
-                                offset,
-                                bytes,
-                            });
-                        }
-                        Err((reason, detail)) => {
-                            let _ = out.send(Done::Failed {
-                                fence,
-                                reason,
-                                detail,
-                            });
-                        }
-                    }
-                }
+                        bytes,
+                    },
+                    Err(e) => settle(fence, Err(e)),
+                },
 
                 Job::Drain { fence } => {
                     // Physical quiescence, not "the channel is empty": the
                     // device is polled to completion before the fence answers.
                     let _ = device.poll(wgpu::PollType::Wait);
-                    let _ = out.send(Done::Completed {
-                        fence,
-                        gpu_nanos: 0,
-                    });
+                    settle(fence, Ok(()))
                 }
 
                 Job::Reset { fence } => {
@@ -666,95 +742,201 @@ mod worker {
                     for (_, t) in objects.depths.drain() {
                         t.destroy();
                     }
+                    objects.samplers.clear();
                     // Pipelines and shader modules hold compiled code and a
                     // pipeline cache keyed on the old epoch's identities.
                     objects.pipelines.clear();
                     modules.clear();
-                    if quiesced {
-                        let _ = out.send(Done::Completed {
-                            fence,
-                            gpu_nanos: 0,
-                        });
-                    } else {
-                        // The device would not drain. Its memory stays
-                        // quarantined in the driver rather than being handed
-                        // back for reuse, and the caller is told the reset
-                        // did not happen.
-                        let _ = out.send(Done::Failed {
-                            fence,
-                            reason: w::REASON_DEVICE_LOST,
-                            detail: 0,
-                        });
-                    }
+                    // The device would not drain: its memory stays
+                    // quarantined in the driver rather than being handed back
+                    // for reuse, and the caller is told the reset did not
+                    // happen.
+                    settle(
+                        fence,
+                        if quiesced {
+                            Ok(())
+                        } else {
+                            Err((w::REASON_DEVICE_LOST, 0))
+                        },
+                    )
+                }
+            };
+            let _ = out.send(answer);
+        }
+    }
+
+    /// A fence's answer from an operation's result.
+    fn settle(fence: u16, r: Result<(), (u16, u32)>) -> Done {
+        match r {
+            Ok(()) => Done::Completed {
+                fence,
+                gpu_nanos: 0,
+            },
+            Err((reason, detail)) => Done::Failed {
+                fence,
+                reason,
+                detail,
+            },
+        }
+    }
+
+    /// The device and its queue, and the one adapter fact recording needs.
+    struct Ctx<'a> {
+        device: &'a wgpu::Device,
+        queue: &'a wgpu::Queue,
+        /// Whether read-only storage buffers may be visible to the vertex
+        /// stage of a raster pipeline.
+        vertex_storage: bool,
+    }
+
+    impl Ctx<'_> {
+        /// Run `f` inside a validation scope, so an error wgpu raises
+        /// asynchronously becomes this operation's failure rather than a log
+        /// line after the caller was told it succeeded.
+        /// Wait for everything submitted so far. A device that does not
+        /// finish within wgpu's bound has not run the work, and the fence
+        /// that waited says so rather than completing.
+        fn quiesce(&self) -> Result<(), (u16, u32)> {
+            self.device
+                .poll(wgpu::PollType::Wait)
+                .map(|_| ())
+                .map_err(|_| (w::REASON_TIMEOUT, 0))
+        }
+
+        fn scoped(&self, f: impl FnOnce() -> Result<(), (u16, u32)>) -> Result<(), (u16, u32)> {
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let r = f();
+            let err = pollster::block_on(self.device.pop_error_scope());
+            match (r, err) {
+                (Err(e), _) => Err(e),
+                (Ok(()), None) => Ok(()),
+                (Ok(()), Some(e)) => {
+                    fluxor_host_lane::warn!("wgpu refused: {e}");
+                    Err((w::REASON_MALFORMED, 0))
                 }
             }
         }
-        let _ = timestamps;
     }
 
     /// The device objects the worker holds for the graph, by slot.
     #[derive(Default)]
     pub struct DeviceObjects {
         pub buffers: HashMap<u16, wgpu::Buffer>,
-        pub textures: HashMap<u16, Target>,
+        pub textures: HashMap<u16, Texture>,
+        pub samplers: HashMap<u16, wgpu::Sampler>,
         pub pipelines: HashMap<u16, Pipe>,
-        /// Depth attachments are pass-local and nothing outside a pass can
-        /// name one, so they are kept here keyed by extent and format and
-        /// reused rather than allocated per pass.
-        pub depths: HashMap<(u32, u32, u32), wgpu::Texture>,
+        /// Depth attachments of passes that ask the provider for one. Such
+        /// an attachment is pass-local and nothing outside a pass can name
+        /// it, so it is kept here keyed by extent and reused rather than
+        /// allocated per pass.
+        pub depths: HashMap<(u32, u32), wgpu::Texture>,
     }
 
-    /// A colour attachment or sampled texture, with the facts a pass needs
-    /// about it. The extent is kept because a render pass has to size its
-    /// depth attachment and its viewport from the target, and asking wgpu for
-    /// them per draw would be a call per draw.
-    pub struct Target {
+    /// A texture, with the shape the contract created it with.
+    pub struct Texture {
         pub texture: wgpu::Texture,
         pub format: wgpu::TextureFormat,
+        /// The contract's `FORMAT_*`, for its byte layout.
+        pub format_id: u32,
         pub width: u32,
         pub height: u32,
+        pub depth_or_layers: u32,
+        pub dimension: u8,
+        pub mip_levels: u8,
+        pub sample_count: u8,
     }
 
     /// One built pipeline. The two kinds cannot be interchanged: a draw
     /// against a compute pipeline is a caller error the contract already
     /// refuses, and this makes it unrepresentable here too.
     pub enum Pipe {
-        Compute(wgpu::ComputePipeline),
+        Compute {
+            pipeline: wgpu::ComputePipeline,
+            layout: wgpu::BindGroupLayout,
+        },
         Raster {
             pipeline: wgpu::RenderPipeline,
-            /// The colour format the pipeline was built for, kept so a draw
-            /// into a target of a different format is refused with a reason
-            /// instead of becoming an asynchronous driver validation error
-            /// after the caller was told its pipeline was ready.
-            colour: wgpu::TextureFormat,
-            /// Whether it was built with a depth attachment. A pass that does
-            /// not provide one is refused for the same reason.
+            layout: wgpu::BindGroupLayout,
+            /// The colour format a pipeline without an extension block was
+            /// built for, kept so a draw into a provider-attached target of
+            /// another format is refused with a reason instead of becoming
+            /// an asynchronous driver error after the pipeline was reported
+            /// ready.
+            colour: Option<wgpu::TextureFormat>,
+            /// Whether it was built with a depth attachment.
             depth: bool,
+            stencil_reference: u32,
         },
+    }
+
+    impl Pipe {
+        fn layout(&self) -> &wgpu::BindGroupLayout {
+            match self {
+                Self::Compute { layout, .. } | Self::Raster { layout, .. } => layout,
+            }
+        }
     }
 
     /// Translate the contract's format enumeration into wgpu's.
     ///
-    /// `None` for anything the contract does not allocate — refused with the
-    /// number rather than substituted, because a target silently created in
-    /// another format draws the wrong colours and reads back the wrong bytes.
-    fn texture_format(format: u32) -> Option<wgpu::TextureFormat> {
+    /// `None` for anything with no wgpu equivalent this provider creates —
+    /// refused with the number rather than substituted, because a texture
+    /// silently created in another format draws the wrong colours and reads
+    /// back the wrong bytes.
+    pub fn texture_format(format: u32) -> Option<wgpu::TextureFormat> {
+        use wgpu::TextureFormat as F;
         Some(match format {
-            w::FORMAT_RGBA8_UNORM => wgpu::TextureFormat::Rgba8Unorm,
-            w::FORMAT_RGBA8_UNORM_SRGB => wgpu::TextureFormat::Rgba8UnormSrgb,
-            w::FORMAT_BGRA8_UNORM => wgpu::TextureFormat::Bgra8Unorm,
-            w::FORMAT_BGRA8_UNORM_SRGB => wgpu::TextureFormat::Bgra8UnormSrgb,
-            w::FORMAT_DEPTH32_FLOAT => wgpu::TextureFormat::Depth32Float,
-            w::FORMAT_R32_UINT => wgpu::TextureFormat::R32Uint,
+            w::FORMAT_RGBA8_UNORM => F::Rgba8Unorm,
+            w::FORMAT_RGBA8_UNORM_SRGB => F::Rgba8UnormSrgb,
+            w::FORMAT_BGRA8_UNORM => F::Bgra8Unorm,
+            w::FORMAT_BGRA8_UNORM_SRGB => F::Bgra8UnormSrgb,
+            w::FORMAT_DEPTH32_FLOAT => F::Depth32Float,
+            w::FORMAT_R32_UINT => F::R32Uint,
+            w::FORMAT_R8_UNORM => F::R8Unorm,
+            w::FORMAT_R8_SNORM => F::R8Snorm,
+            w::FORMAT_R8_UINT => F::R8Uint,
+            w::FORMAT_R8_SINT => F::R8Sint,
+            w::FORMAT_R16_UINT => F::R16Uint,
+            w::FORMAT_R16_SINT => F::R16Sint,
+            w::FORMAT_R16_FLOAT => F::R16Float,
+            w::FORMAT_RG8_UNORM => F::Rg8Unorm,
+            w::FORMAT_RG8_SNORM => F::Rg8Snorm,
+            w::FORMAT_RG8_UINT => F::Rg8Uint,
+            w::FORMAT_RG8_SINT => F::Rg8Sint,
+            w::FORMAT_R32_SINT => F::R32Sint,
+            w::FORMAT_R32_FLOAT => F::R32Float,
+            w::FORMAT_RG16_UINT => F::Rg16Uint,
+            w::FORMAT_RG16_SINT => F::Rg16Sint,
+            w::FORMAT_RG16_FLOAT => F::Rg16Float,
+            w::FORMAT_RGBA8_SNORM => F::Rgba8Snorm,
+            w::FORMAT_RGBA8_UINT => F::Rgba8Uint,
+            w::FORMAT_RGBA8_SINT => F::Rgba8Sint,
+            w::FORMAT_RGB10A2_UNORM => F::Rgb10a2Unorm,
+            w::FORMAT_RG11B10_UFLOAT => F::Rg11b10Ufloat,
+            w::FORMAT_RG32_UINT => F::Rg32Uint,
+            w::FORMAT_RG32_SINT => F::Rg32Sint,
+            w::FORMAT_RG32_FLOAT => F::Rg32Float,
+            w::FORMAT_RGBA16_UINT => F::Rgba16Uint,
+            w::FORMAT_RGBA16_SINT => F::Rgba16Sint,
+            w::FORMAT_RGBA16_FLOAT => F::Rgba16Float,
+            w::FORMAT_RGBA32_UINT => F::Rgba32Uint,
+            w::FORMAT_RGBA32_SINT => F::Rgba32Sint,
+            w::FORMAT_RGBA32_FLOAT => F::Rgba32Float,
+            w::FORMAT_DEPTH16_UNORM => F::Depth16Unorm,
+            w::FORMAT_DEPTH24_PLUS => F::Depth24Plus,
+            w::FORMAT_DEPTH24_PLUS_STENCIL8 => F::Depth24PlusStencil8,
+            w::FORMAT_STENCIL8 => F::Stencil8,
             _ => return None,
         })
     }
 
-    /// Translate the contract's usage mask into wgpu's texture usages.
+    /// Translate the contract's usage mask into wgpu's texture usages,
+    /// within what the format allows.
     ///
-    /// `COPY_DST` is unconditional for the same reason it is on a buffer: a
-    /// texture nothing can put bytes into is not a resource any graph wants.
-    fn texture_usage(usage: u32) -> wgpu::TextureUsages {
+    /// `COPY_DST` is added wherever the format permits it: an upload is a
+    /// queue write, and a texture nothing can put bytes into is not a
+    /// resource any graph wants.
+    fn texture_usage(usage: u32, allowed: wgpu::TextureUsages) -> wgpu::TextureUsages {
         let mut u = wgpu::TextureUsages::COPY_DST;
         if usage & w::USAGE_TEXTURE_SAMPLE != 0 {
             u |= wgpu::TextureUsages::TEXTURE_BINDING;
@@ -768,125 +950,7 @@ mod worker {
         if usage & (w::USAGE_COPY_SRC | w::USAGE_MAP_READ) != 0 {
             u |= wgpu::TextureUsages::COPY_SRC;
         }
-        u
-    }
-
-    fn vertex_format(format: u16) -> Option<wgpu::VertexFormat> {
-        Some(match format {
-            w::VATTR_F32 => wgpu::VertexFormat::Float32,
-            w::VATTR_F32X2 => wgpu::VertexFormat::Float32x2,
-            w::VATTR_F32X3 => wgpu::VertexFormat::Float32x3,
-            w::VATTR_F32X4 => wgpu::VertexFormat::Float32x4,
-            w::VATTR_U32 => wgpu::VertexFormat::Uint32,
-            w::VATTR_U32X2 => wgpu::VertexFormat::Uint32x2,
-            w::VATTR_U32X4 => wgpu::VertexFormat::Uint32x4,
-            w::VATTR_U8X4_UNORM => wgpu::VertexFormat::Unorm8x4,
-            _ => return None,
-        })
-    }
-
-    /// Build a render pipeline from the contract's state descriptor.
-    ///
-    /// The descriptor was validated by the wire decoder before it reached
-    /// here — formats allocated, attributes inside the stride, no duplicate
-    /// locations, depth state consistent with the attachment — so this is a
-    /// translation. `None` means a field the contract allocates has no wgpu
-    /// equivalent, which is a gap in this provider rather than a caller error.
-    fn build_raster(
-        device: &wgpu::Device,
-        module: &wgpu::ShaderModule,
-        entry: &str,
-        st: &w::RasterState,
-    ) -> Option<wgpu::RenderPipeline> {
-        let mut attrs: Vec<wgpu::VertexAttribute> = Vec::with_capacity(st.attrs().len());
-        for a in st.attrs() {
-            attrs.push(wgpu::VertexAttribute {
-                format: vertex_format(a.format)?,
-                offset: a.offset as u64,
-                shader_location: a.location as u32,
-            });
-        }
-        let colour = texture_format(st.colour_format)?;
-        let buffers: &[wgpu::VertexBufferLayout<'_>] = &[wgpu::VertexBufferLayout {
-            array_stride: st.vertex_stride as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &attrs,
-        }];
-        // A pipeline with no attributes declares no vertex buffer at all,
-        // rather than one of stride zero, so a shader that generates its own
-        // positions needs no dummy geometry bound.
-        let empty: &[wgpu::VertexBufferLayout<'_>] = &[];
-        let blend = match st.blend {
-            w::BLEND_ALPHA => Some(wgpu::BlendState::ALPHA_BLENDING),
-            _ => None,
-        };
-        let depth = if st.depth_format == w::FORMAT_NONE {
-            None
-        } else {
-            Some(wgpu::DepthStencilState {
-                format: texture_format(st.depth_format)?,
-                depth_write_enabled: st.depth_write,
-                depth_compare: match st.depth_compare {
-                    w::DEPTH_LESS => wgpu::CompareFunction::Less,
-                    w::DEPTH_LESS_EQUAL => wgpu::CompareFunction::LessEqual,
-                    w::DEPTH_GREATER => wgpu::CompareFunction::Greater,
-                    _ => wgpu::CompareFunction::Always,
-                },
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            })
-        };
-        Some(
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: None,
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    buffers: if attrs.is_empty() { empty } else { buffers },
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: match st.topology {
-                        w::TOPOLOGY_TRIANGLE_STRIP => wgpu::PrimitiveTopology::TriangleStrip,
-                        w::TOPOLOGY_LINE_LIST => wgpu::PrimitiveTopology::LineList,
-                        w::TOPOLOGY_POINT_LIST => wgpu::PrimitiveTopology::PointList,
-                        _ => wgpu::PrimitiveTopology::TriangleList,
-                    },
-                    strip_index_format: None,
-                    front_face: match st.front_face {
-                        w::FRONT_FACE_CW => wgpu::FrontFace::Cw,
-                        _ => wgpu::FrontFace::Ccw,
-                    },
-                    cull_mode: match st.cull {
-                        w::CULL_BACK => Some(wgpu::Face::Back),
-                        w::CULL_FRONT => Some(wgpu::Face::Front),
-                        _ => None,
-                    },
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: depth,
-                multisample: wgpu::MultisampleState::default(),
-                // The program envelope names one entry, the vertex stage's.
-                // A raster module carries exactly one `@fragment` function, and
-                // `None` selects it: WGSL needs distinct names for the two
-                // stages, so reusing the vertex name could never resolve.
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: None,
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: colour,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-                cache: None,
-            }),
-        )
+        u & allowed
     }
 
     /// Translate the contract's usage mask into wgpu's.
@@ -911,148 +975,757 @@ mod worker {
         if usage & w::USAGE_INDIRECT != 0 {
             u |= wgpu::BufferUsages::INDIRECT;
         }
-        if usage & (w::USAGE_COPY_SRC | w::USAGE_MAP_READ) != 0 {
+        // An indirect buffer is a copy source too: a dispatch's grid record
+        // is read off the device before the dispatch is recorded.
+        if usage & (w::USAGE_COPY_SRC | w::USAGE_MAP_READ | w::USAGE_INDIRECT) != 0 {
             u |= wgpu::BufferUsages::COPY_SRC;
         }
         u
     }
 
-    /// Record one submission's items in the caller's declared order and hand
-    /// it to the queue.
+    /// Create a resource and zero it before the fence answers.
+    ///
+    /// Zeroed here, in a submission of its own that completes, rather than
+    /// left for wgpu to clear on first use: that clear would be recorded
+    /// into the submission that reads the resource, ordered before the read
+    /// only by a barrier, and a fresh resource's bytes are then whatever the
+    /// driver's ordering makes of the memory's last owner. A buffer is
+    /// zeroed by mapping it at creation — zero bytes written from the CPU —
+    /// not by a device fill, which on some drivers does not reach the
+    /// buffer at all.
+    fn create_resource(
+        ctx: &Ctx<'_>,
+        objects: &mut DeviceObjects,
+        slot: u16,
+        r: &w::ResourceSlot,
+    ) -> Result<(), (u16, u32)> {
+        if r.kind != w::KIND_TEXTURE {
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: r.size.max(4).next_multiple_of(4),
+                usage: buffer_usage(r.usage),
+                mapped_at_creation: true,
+            });
+            buf.unmap();
+            ctx.queue.submit([]);
+            objects.buffers.insert(slot, buf);
+            return ctx.quiesce();
+        }
+        // A format outside the ones this provider creates is refused with
+        // the fact rather than substituted.
+        let format = texture_format(r.format).ok_or((w::REASON_UNSUPPORTED_FEATURE, r.format))?;
+        let allowed = format
+            .guaranteed_format_features(ctx.device.features())
+            .allowed_usages;
+        let depth_or_layers = r.depth_or_layers.max(1);
+        let texture = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: r.width,
+                height: r.height,
+                depth_or_array_layers: depth_or_layers,
+            },
+            mip_level_count: u32::from(r.mip_levels.max(1)),
+            sample_count: u32::from(r.sample_count.max(1)),
+            dimension: if r.dimension == w::TEXTURE_DIM_3D {
+                wgpu::TextureDimension::D3
+            } else {
+                wgpu::TextureDimension::D2
+            },
+            format,
+            usage: texture_usage(r.usage, allowed),
+            view_formats: &[],
+        });
+        if ctx
+            .device
+            .features()
+            .contains(wgpu::Features::CLEAR_TEXTURE)
+        {
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            enc.clear_texture(&texture, &wgpu::ImageSubresourceRange::default());
+            ctx.queue.submit([enc.finish()]);
+        }
+        objects.textures.insert(
+            slot,
+            Texture {
+                texture,
+                format,
+                format_id: r.format,
+                width: r.width,
+                height: r.height,
+                depth_or_layers,
+                dimension: r.dimension,
+                mip_levels: r.mip_levels.max(1),
+                sample_count: r.sample_count.max(1),
+            },
+        );
+        ctx.quiesce()
+    }
+
+    fn address(mode: u8) -> wgpu::AddressMode {
+        match mode {
+            w::ADDRESS_REPEAT => wgpu::AddressMode::Repeat,
+            w::ADDRESS_MIRROR_REPEAT => wgpu::AddressMode::MirrorRepeat,
+            _ => wgpu::AddressMode::ClampToEdge,
+        }
+    }
+
+    fn filter(f: u8) -> wgpu::FilterMode {
+        if f == w::FILTER_LINEAR {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
+        }
+    }
+
+    fn compare(c: u8) -> Option<wgpu::CompareFunction> {
+        use wgpu::CompareFunction as C;
+        Some(match c {
+            w::COMPARE_ALWAYS => C::Always,
+            w::COMPARE_LESS => C::Less,
+            w::COMPARE_LESS_EQUAL => C::LessEqual,
+            w::COMPARE_GREATER => C::Greater,
+            w::COMPARE_GREATER_EQUAL => C::GreaterEqual,
+            w::COMPARE_EQUAL => C::Equal,
+            w::COMPARE_NOT_EQUAL => C::NotEqual,
+            w::COMPARE_NEVER => C::Never,
+            _ => return None,
+        })
+    }
+
+    fn create_sampler(
+        device: &wgpu::Device,
+        d: &w::SamplerDesc,
+    ) -> Result<wgpu::Sampler, (u16, u32)> {
+        let compare_fn = if d.compare == w::COMPARE_NONE {
+            None
+        } else {
+            Some(compare(d.compare).ok_or((w::REASON_MALFORMED, u32::from(d.compare)))?)
+        };
+        Ok(device.create_sampler(&wgpu::SamplerDescriptor {
+            label: None,
+            address_mode_u: address(d.address_u),
+            address_mode_v: address(d.address_v),
+            address_mode_w: address(d.address_w),
+            mag_filter: filter(d.mag_filter),
+            min_filter: filter(d.min_filter),
+            mipmap_filter: filter(d.mip_filter),
+            lod_min_clamp: f32::from_bits(d.lod_min_bits),
+            lod_max_clamp: f32::from_bits(d.lod_max_bits),
+            compare: compare_fn,
+            anisotropy_clamp: u16::from(d.max_anisotropy.max(1)),
+            border_color: None,
+        }))
+    }
+
+    fn view_dimension(dim: u8) -> wgpu::TextureViewDimension {
+        match dim {
+            w::TEXTURE_DIM_2D_ARRAY => wgpu::TextureViewDimension::D2Array,
+            w::TEXTURE_DIM_CUBE => wgpu::TextureViewDimension::Cube,
+            w::TEXTURE_DIM_CUBE_ARRAY => wgpu::TextureViewDimension::CubeArray,
+            w::TEXTURE_DIM_3D => wgpu::TextureViewDimension::D3,
+            _ => wgpu::TextureViewDimension::D2,
+        }
+    }
+
+    fn aspect(a: u8) -> wgpu::TextureAspect {
+        match a {
+            w::ASPECT_DEPTH => wgpu::TextureAspect::DepthOnly,
+            w::ASPECT_STENCIL => wgpu::TextureAspect::StencilOnly,
+            _ => wgpu::TextureAspect::All,
+        }
+    }
+
+    /// A wgpu view over the subresources a contract view names.
+    fn view_of(t: &Texture, s: ViewShape) -> wgpu::TextureView {
+        t.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            format: None,
+            dimension: Some(view_dimension(s.dimension)),
+            usage: None,
+            aspect: aspect(s.aspect),
+            base_mip_level: u32::from(s.base_mip),
+            mip_level_count: Some(u32::from(s.mip_count.max(1))),
+            base_array_layer: s.base_layer,
+            array_layer_count: Some(s.layer_count.max(1)),
+        })
+    }
+
+    /// An attachment view: one mip, one layer, every aspect the format has —
+    /// a pass loads and stores the whole of what it is given.
+    fn attachment_of(t: &Texture, s: ViewShape) -> wgpu::TextureView {
+        t.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: None,
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: None,
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: u32::from(s.base_mip),
+            mip_level_count: Some(1),
+            base_array_layer: s.base_layer,
+            array_layer_count: Some(1),
+        })
+    }
+
+    // ── Pipelines ───────────────────────────────────────────────────────
+
+    /// The bind-group layout a program's binding declarations describe.
+    ///
+    /// Built from the manifest rather than inferred from the shader, so a
+    /// dynamic offset, a filtering sampler or a storage texture's format is
+    /// what the pack declared and the core admitted against, and a shader
+    /// that disagrees fails its pipeline instead of binding something else.
+    fn bind_layout(
+        ctx: &Ctx<'_>,
+        bindings: &[w::PackBinding],
+        raster: bool,
+    ) -> Option<wgpu::BindGroupLayout> {
+        let mut entries = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            let dynamic = b.access & w::BIND_FLAG_DYNAMIC != 0;
+            let writes = b.access & w::BIND_ACCESS_WRITE != 0;
+            let ty = match b.kind {
+                w::BIND_STORAGE | w::BIND_VERTEX | w::BIND_INDEX => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: !writes },
+                    has_dynamic_offset: dynamic,
+                    min_binding_size: None,
+                },
+                w::BIND_UNIFORM => wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: dynamic,
+                    min_binding_size: None,
+                },
+                w::BIND_TEXTURE => {
+                    let (dim, sample, multisampled) = w::texture_decl(b);
+                    wgpu::BindingType::Texture {
+                        sample_type: match sample {
+                            w::SAMPLE_FLOAT => wgpu::TextureSampleType::Float { filterable: true },
+                            w::SAMPLE_UNFILTERABLE_FLOAT => {
+                                wgpu::TextureSampleType::Float { filterable: false }
+                            }
+                            w::SAMPLE_UINT => wgpu::TextureSampleType::Uint,
+                            w::SAMPLE_SINT => wgpu::TextureSampleType::Sint,
+                            _ => wgpu::TextureSampleType::Depth,
+                        },
+                        view_dimension: view_dimension(dim),
+                        multisampled,
+                    }
+                }
+                w::BIND_STORAGE_TEXTURE => {
+                    let (dim, _, _) = w::texture_decl(b);
+                    wgpu::BindingType::StorageTexture {
+                        access: if b.access & w::BIND_ACCESS_READ != 0 {
+                            wgpu::StorageTextureAccess::ReadWrite
+                        } else {
+                            wgpu::StorageTextureAccess::WriteOnly
+                        },
+                        format: texture_format(b.align)?,
+                        view_dimension: view_dimension(dim),
+                    }
+                }
+                w::BIND_SAMPLER => wgpu::BindingType::Sampler(match b.min_size.to_le_bytes()[0] {
+                    w::SAMPLER_BIND_FILTERING => wgpu::SamplerBindingType::Filtering,
+                    w::SAMPLER_BIND_NON_FILTERING => wgpu::SamplerBindingType::NonFiltering,
+                    _ => wgpu::SamplerBindingType::Comparison,
+                }),
+                _ => return None,
+            };
+            // A compute binding is the compute stage's. A raster binding is
+            // visible to both stages, except what only a fragment stage may
+            // reach: writable storage, and read-only storage on a device
+            // whose vertex stage has none.
+            let visibility = if !raster {
+                wgpu::ShaderStages::COMPUTE
+            } else {
+                let storage_buffer =
+                    matches!(b.kind, w::BIND_STORAGE | w::BIND_VERTEX | w::BIND_INDEX);
+                let fragment_only = b.kind == w::BIND_STORAGE_TEXTURE
+                    || (storage_buffer && (writes || !ctx.vertex_storage));
+                if fragment_only {
+                    wgpu::ShaderStages::FRAGMENT
+                } else {
+                    wgpu::ShaderStages::VERTEX_FRAGMENT
+                }
+            };
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding: u32::from(b.slot),
+                visibility,
+                ty,
+                count: None,
+            });
+        }
+        Some(
+            ctx.device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries: &entries,
+                }),
+        )
+    }
+
+    fn build_pipeline(
+        ctx: &Ctx<'_>,
+        module: &wgpu::ShaderModule,
+        entry: &str,
+        bindings: &[w::PackBinding],
+        raster: Option<&w::RasterState>,
+    ) -> Option<Pipe> {
+        let layout = bind_layout(ctx, bindings, raster.is_some())?;
+        let pipeline_layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        Some(match raster {
+            Some(st) => Pipe::Raster {
+                pipeline: build_raster(ctx.device, module, entry, st, &pipeline_layout)?,
+                layout,
+                colour: if st.ext.present {
+                    None
+                } else {
+                    texture_format(st.colour_format)
+                },
+                depth: st.depth_format != w::FORMAT_NONE,
+                stencil_reference: if st.ext.present {
+                    u32::from(st.ext.stencil_reference)
+                } else {
+                    0
+                },
+            },
+            None => Pipe::Compute {
+                pipeline: ctx
+                    .device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: None,
+                        layout: Some(&pipeline_layout),
+                        module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    }),
+                layout,
+            },
+        })
+    }
+
+    fn vertex_format(format: u16) -> Option<wgpu::VertexFormat> {
+        use wgpu::VertexFormat as V;
+        Some(match format {
+            w::VATTR_F32 => V::Float32,
+            w::VATTR_F32X2 => V::Float32x2,
+            w::VATTR_F32X3 => V::Float32x3,
+            w::VATTR_F32X4 => V::Float32x4,
+            w::VATTR_U32 => V::Uint32,
+            w::VATTR_U32X2 => V::Uint32x2,
+            w::VATTR_U32X3 => V::Uint32x3,
+            w::VATTR_U32X4 => V::Uint32x4,
+            w::VATTR_U8X4_UNORM => V::Unorm8x4,
+            w::VATTR_S32 => V::Sint32,
+            w::VATTR_S32X2 => V::Sint32x2,
+            w::VATTR_S32X3 => V::Sint32x3,
+            w::VATTR_S32X4 => V::Sint32x4,
+            w::VATTR_U8X2 => V::Uint8x2,
+            w::VATTR_U8X4 => V::Uint8x4,
+            w::VATTR_S8X2 => V::Sint8x2,
+            w::VATTR_S8X4 => V::Sint8x4,
+            w::VATTR_U8X2_UNORM => V::Unorm8x2,
+            w::VATTR_S8X2_SNORM => V::Snorm8x2,
+            w::VATTR_S8X4_SNORM => V::Snorm8x4,
+            w::VATTR_U16X2 => V::Uint16x2,
+            w::VATTR_U16X4 => V::Uint16x4,
+            w::VATTR_S16X2 => V::Sint16x2,
+            w::VATTR_S16X4 => V::Sint16x4,
+            w::VATTR_U16X2_UNORM => V::Unorm16x2,
+            w::VATTR_U16X4_UNORM => V::Unorm16x4,
+            w::VATTR_S16X2_SNORM => V::Snorm16x2,
+            w::VATTR_S16X4_SNORM => V::Snorm16x4,
+            w::VATTR_F16X2 => V::Float16x2,
+            w::VATTR_F16X4 => V::Float16x4,
+            w::VATTR_UNORM10_10_10_2 => V::Unorm10_10_10_2,
+            _ => return None,
+        })
+    }
+
+    fn blend_factor(f: u8) -> Option<wgpu::BlendFactor> {
+        use wgpu::BlendFactor as B;
+        Some(match f {
+            w::BLEND_FACTOR_ZERO => B::Zero,
+            w::BLEND_FACTOR_ONE => B::One,
+            w::BLEND_FACTOR_SRC => B::Src,
+            w::BLEND_FACTOR_ONE_MINUS_SRC => B::OneMinusSrc,
+            w::BLEND_FACTOR_SRC_ALPHA => B::SrcAlpha,
+            w::BLEND_FACTOR_ONE_MINUS_SRC_ALPHA => B::OneMinusSrcAlpha,
+            w::BLEND_FACTOR_DST => B::Dst,
+            w::BLEND_FACTOR_ONE_MINUS_DST => B::OneMinusDst,
+            w::BLEND_FACTOR_DST_ALPHA => B::DstAlpha,
+            w::BLEND_FACTOR_ONE_MINUS_DST_ALPHA => B::OneMinusDstAlpha,
+            w::BLEND_FACTOR_SRC_ALPHA_SATURATED => B::SrcAlphaSaturated,
+            _ => return None,
+        })
+    }
+
+    fn blend_component(src: u8, dst: u8, op: u8) -> Option<wgpu::BlendComponent> {
+        use wgpu::BlendOperation as O;
+        Some(wgpu::BlendComponent {
+            src_factor: blend_factor(src)?,
+            dst_factor: blend_factor(dst)?,
+            operation: match op {
+                w::BLEND_OP_ADD => O::Add,
+                w::BLEND_OP_SUBTRACT => O::Subtract,
+                w::BLEND_OP_REVERSE_SUBTRACT => O::ReverseSubtract,
+                w::BLEND_OP_MIN => O::Min,
+                w::BLEND_OP_MAX => O::Max,
+                _ => return None,
+            },
+        })
+    }
+
+    fn stencil_op(op: u8) -> Option<wgpu::StencilOperation> {
+        use wgpu::StencilOperation as S;
+        Some(match op {
+            w::STENCIL_KEEP => S::Keep,
+            w::STENCIL_ZERO => S::Zero,
+            w::STENCIL_REPLACE => S::Replace,
+            w::STENCIL_INVERT => S::Invert,
+            w::STENCIL_INCREMENT_CLAMP => S::IncrementClamp,
+            w::STENCIL_DECREMENT_CLAMP => S::DecrementClamp,
+            w::STENCIL_INCREMENT_WRAP => S::IncrementWrap,
+            w::STENCIL_DECREMENT_WRAP => S::DecrementWrap,
+            _ => return None,
+        })
+    }
+
+    fn stencil_face(f: w::StencilFace) -> Option<wgpu::StencilFaceState> {
+        Some(wgpu::StencilFaceState {
+            compare: compare(f.compare)?,
+            fail_op: stencil_op(f.fail)?,
+            depth_fail_op: stencil_op(f.depth_fail)?,
+            pass_op: stencil_op(f.pass)?,
+        })
+    }
+
+    /// Build a render pipeline from the contract's state descriptor.
+    ///
+    /// The descriptor was validated by the wire decoder and admitted by the
+    /// core before it reached here — formats allocated and renderable,
+    /// attributes inside their stride, buffers owning the attributes in
+    /// order, depth state consistent with the attachment — so this is a
+    /// translation. `None` means a field the contract allocates has no wgpu
+    /// equivalent, which is a gap in this provider rather than a caller
+    /// error.
+    fn build_raster(
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+        entry: &str,
+        st: &w::RasterState,
+        layout: &wgpu::PipelineLayout,
+    ) -> Option<wgpu::RenderPipeline> {
+        let ext = &st.ext;
+        let mut attrs: Vec<wgpu::VertexAttribute> = Vec::with_capacity(st.attrs().len());
+        for a in st.attrs() {
+            attrs.push(wgpu::VertexAttribute {
+                format: vertex_format(a.format)?,
+                offset: u64::from(a.offset),
+                shader_location: u32::from(a.location),
+            });
+        }
+        // Buffers own the attributes in order. A state with no buffer
+        // layouts has one stream of `vertex_stride` when it declares any
+        // attribute, and none otherwise, so a shader that generates its own
+        // positions needs no dummy geometry bound.
+        let mut buffers: Vec<wgpu::VertexBufferLayout<'_>> = Vec::new();
+        if ext.present && ext.vb_count > 0 {
+            let mut at = 0usize;
+            for b in ext.buffers() {
+                let n = usize::from(b.attr_count);
+                buffers.push(wgpu::VertexBufferLayout {
+                    array_stride: u64::from(b.stride),
+                    step_mode: if b.step == w::STEP_INSTANCE {
+                        wgpu::VertexStepMode::Instance
+                    } else {
+                        wgpu::VertexStepMode::Vertex
+                    },
+                    attributes: attrs.get(at..at + n)?,
+                });
+                at += n;
+            }
+        } else if !attrs.is_empty() {
+            buffers.push(wgpu::VertexBufferLayout {
+                array_stride: u64::from(st.vertex_stride),
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &attrs,
+            });
+        }
+
+        let mut targets: Vec<Option<wgpu::ColorTargetState>> = Vec::new();
+        if ext.present {
+            for t in ext.targets() {
+                let blend = if t.blend_enable {
+                    Some(wgpu::BlendState {
+                        color: blend_component(t.colour_src, t.colour_dst, t.colour_op)?,
+                        alpha: blend_component(t.alpha_src, t.alpha_dst, t.alpha_op)?,
+                    })
+                } else {
+                    None
+                };
+                targets.push(Some(wgpu::ColorTargetState {
+                    format: texture_format(t.format)?,
+                    blend,
+                    write_mask: wgpu::ColorWrites::from_bits_truncate(u32::from(t.write_mask)),
+                }));
+            }
+        } else {
+            targets.push(Some(wgpu::ColorTargetState {
+                format: texture_format(st.colour_format)?,
+                blend: match st.blend {
+                    w::BLEND_ALPHA => Some(wgpu::BlendState::ALPHA_BLENDING),
+                    _ => None,
+                },
+                write_mask: wgpu::ColorWrites::ALL,
+            }));
+        }
+
+        let depth_stencil = if st.depth_format == w::FORMAT_NONE {
+            None
+        } else {
+            let stencil = if ext.present && ext.flags & w::RASTER_EXT_STENCIL != 0 {
+                wgpu::StencilState {
+                    front: stencil_face(ext.stencil_front)?,
+                    back: stencil_face(ext.stencil_back)?,
+                    read_mask: u32::from(ext.stencil_read_mask),
+                    write_mask: u32::from(ext.stencil_write_mask),
+                }
+            } else {
+                wgpu::StencilState::default()
+            };
+            let bias = if ext.present {
+                wgpu::DepthBiasState {
+                    constant: ext.depth_bias,
+                    slope_scale: f32::from_bits(ext.depth_bias_slope_bits),
+                    clamp: f32::from_bits(ext.depth_bias_clamp_bits),
+                }
+            } else {
+                wgpu::DepthBiasState::default()
+            };
+            Some(wgpu::DepthStencilState {
+                format: texture_format(st.depth_format)?,
+                depth_write_enabled: st.depth_write,
+                depth_compare: compare(st.depth_compare)?,
+                stencil,
+                bias,
+            })
+        };
+
+        let strip_index_format = match ext.strip_index_format {
+            w::INDEX_U16 if ext.present => Some(wgpu::IndexFormat::Uint16),
+            w::INDEX_U32 if ext.present => Some(wgpu::IndexFormat::Uint32),
+            _ => None,
+        };
+        Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: match st.topology {
+                        w::TOPOLOGY_TRIANGLE_STRIP => wgpu::PrimitiveTopology::TriangleStrip,
+                        w::TOPOLOGY_LINE_LIST => wgpu::PrimitiveTopology::LineList,
+                        w::TOPOLOGY_LINE_STRIP => wgpu::PrimitiveTopology::LineStrip,
+                        w::TOPOLOGY_POINT_LIST => wgpu::PrimitiveTopology::PointList,
+                        _ => wgpu::PrimitiveTopology::TriangleList,
+                    },
+                    strip_index_format,
+                    front_face: match st.front_face {
+                        w::FRONT_FACE_CW => wgpu::FrontFace::Cw,
+                        _ => wgpu::FrontFace::Ccw,
+                    },
+                    cull_mode: match st.cull {
+                        w::CULL_BACK => Some(wgpu::Face::Back),
+                        w::CULL_FRONT => Some(wgpu::Face::Front),
+                        _ => None,
+                    },
+                    unclipped_depth: ext.present && ext.flags & w::RASTER_EXT_DEPTH_CLAMP != 0,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil,
+                multisample: wgpu::MultisampleState {
+                    count: if ext.present {
+                        u32::from(ext.sample_count.max(1))
+                    } else {
+                        1
+                    },
+                    mask: !0,
+                    alpha_to_coverage_enabled: ext.present
+                        && ext.flags & w::RASTER_EXT_ALPHA_TO_COVERAGE != 0,
+                },
+                // The program envelope names one entry, the vertex stage's.
+                // A raster module carries exactly one `@fragment` function, and
+                // `None` selects it: WGSL needs distinct names for the two
+                // stages, so reusing the vertex name could never resolve.
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: None,
+                    compilation_options: Default::default(),
+                    targets: &targets,
+                }),
+                multiview: None,
+                cache: None,
+            }),
+        )
+    }
+
+    // ── Recording ───────────────────────────────────────────────────────
+
+    /// The bind group one item binds. A program that declares no bindings
+    /// still has a group 0 in its layout — empty — and wgpu requires every
+    /// group a layout names to be set before a draw or dispatch.
+    fn bind_group(
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
+        bound: &Bound,
+    ) -> Result<Option<wgpu::BindGroup>, (u16, u32)> {
+        let pipe = objects
+            .pipelines
+            .get(&bound.pipeline)
+            .ok_or((w::REASON_BAD_HANDLE, u32::from(bound.pipeline)))?;
+        // Texture views first: a bind group entry borrows its view, so every
+        // view has to exist before the first entry naming one.
+        let mut views = Vec::new();
+        for b in &bound.binds {
+            if let Bind::Texture { slot, shape, .. } = b {
+                let t = objects
+                    .textures
+                    .get(slot)
+                    .ok_or((w::REASON_BAD_HANDLE, u32::from(*slot)))?;
+                views.push(view_of(t, *shape));
+            }
+        }
+        let mut next_view = views.iter();
+        let mut entries = Vec::with_capacity(bound.binds.len());
+        for b in &bound.binds {
+            let resource = match b {
+                Bind::Buffer {
+                    slot, offset, size, ..
+                } => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: objects
+                        .buffers
+                        .get(slot)
+                        .ok_or((w::REASON_BAD_HANDLE, u32::from(*slot)))?,
+                    offset: *offset,
+                    size: std::num::NonZeroU64::new(*size),
+                }),
+                Bind::Texture { .. } => wgpu::BindingResource::TextureView(
+                    next_view.next().ok_or((w::REASON_MALFORMED, 0))?,
+                ),
+                Bind::Sampler { slot, .. } => wgpu::BindingResource::Sampler(
+                    objects
+                        .samplers
+                        .get(slot)
+                        .ok_or((w::REASON_BAD_HANDLE, u32::from(*slot)))?,
+                ),
+            };
+            entries.push(wgpu::BindGroupEntry {
+                binding: b.binding(),
+                resource,
+            });
+        }
+        Ok(Some(ctx.device.create_bind_group(
+            &wgpu::BindGroupDescriptor {
+                label: None,
+                layout: pipe.layout(),
+                entries: &entries,
+            },
+        )))
+    }
+
+    fn buffer(objects: &DeviceObjects, slot: u16) -> Result<&wgpu::Buffer, (u16, u32)> {
+        objects
+            .buffers
+            .get(&slot)
+            .ok_or((w::REASON_BAD_HANDLE, u32::from(slot)))
+    }
+
+    fn texture(objects: &DeviceObjects, slot: u16) -> Result<&Texture, (u16, u32)> {
+        objects
+            .textures
+            .get(&slot)
+            .ok_or((w::REASON_BAD_HANDLE, u32::from(slot)))
+    }
+
+    fn extent(e: [u32; 3]) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: e[0],
+            height: e[1],
+            depth_or_array_layers: e[2],
+        }
+    }
+
+    fn texel_copy<'o>(
+        objects: &'o DeviceObjects,
+        loc: TextureLoc,
+    ) -> Result<wgpu::TexelCopyTextureInfo<'o>, (u16, u32)> {
+        Ok(wgpu::TexelCopyTextureInfo {
+            texture: &texture(objects, loc.slot)?.texture,
+            mip_level: loc.mip,
+            origin: wgpu::Origin3d {
+                x: loc.origin[0],
+                y: loc.origin[1],
+                z: loc.origin[2],
+            },
+            aspect: aspect(loc.aspect),
+        })
+    }
+
+    fn buffer_copy<'o>(
+        objects: &'o DeviceObjects,
+        loc: BufferLoc,
+    ) -> Result<wgpu::TexelCopyBufferInfo<'o>, (u16, u32)> {
+        Ok(wgpu::TexelCopyBufferInfo {
+            buffer: buffer(objects, loc.slot)?,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: loc.offset,
+                // Zero is the contract's "one row" or "one image", which is
+                // wgpu's "not needed".
+                bytes_per_row: (loc.bytes_per_row != 0).then_some(loc.bytes_per_row),
+                rows_per_image: (loc.rows_per_image != 0).then_some(loc.rows_per_image),
+            },
+        })
+    }
+
+    /// Record one submission's items in the caller's declared order and run
+    /// them to completion.
     ///
     /// Order is the caller's, not an optimiser's: a provider that hoisted
     /// every copy to the end would silently change what the work computes.
-    /// Compute passes open for each run of dispatches and close before a copy
-    /// or a render pass; a render pass is opened by its `BeginPass` and
-    /// closed by its `EndPass`, both of which the device core has already
-    /// checked are balanced and on the raster queue.
+    /// The items are cut into segments — a run of dispatches, one copy, one
+    /// render pass — and each segment is its own queue submission, waited on
+    /// before the next is recorded. Barriers inside one command buffer are
+    /// what Vulkan promises orders a dispatch's writes before a later draw's
+    /// vertex fetch or an indirect read; drivers that schedule compute and
+    /// render jobs on separate hardware queues do not all honour them, and a
+    /// completed submission is an ordering no driver can get wrong. A
+    /// dispatch that reads its grid from a buffer starts a segment of its
+    /// own for the same reason: its record may be what the dispatch before
+    /// it wrote.
     fn record_and_submit(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        ctx: &Ctx<'_>,
         objects: &mut DeviceObjects,
         items: &[ExecItem],
     ) -> Result<(), (u16, u32)> {
-        let DeviceObjects {
-            buffers,
-            textures,
-            pipelines,
-            depths,
-        } = objects;
-        // Everything a pass borrows has to be created before any pass is
-        // open: a bind group, a texture view or a depth attachment made
-        // inside the pass would not outlive it.
-        let mut groups = Vec::with_capacity(items.len());
-        for item in items {
-            let (pipeline, binds) = match item {
-                ExecItem::Dispatch {
-                    pipeline, binds, ..
-                }
-                | ExecItem::Draw {
-                    pipeline, binds, ..
-                } => (pipeline, binds),
-                _ => {
-                    groups.push(None);
-                    continue;
-                }
-            };
-            // A program that declares no bindings has no group 0, so asking
-            // for its layout is itself a validation error — the question has
-            // to be skipped, not merely its answer discarded.
-            if binds.is_empty() {
-                groups.push(None);
-                continue;
-            }
-            let layout = match pipelines
-                .get(pipeline)
-                .ok_or((w::REASON_BAD_HANDLE, *pipeline as u32))?
-            {
-                Pipe::Compute(p) => p.get_bind_group_layout(0),
-                Pipe::Raster { pipeline, .. } => pipeline.get_bind_group_layout(0),
-            };
-            let mut entries = Vec::with_capacity(binds.len());
-            for (binding, slot, offset, size) in binds {
-                let b = buffers
-                    .get(slot)
-                    .ok_or((w::REASON_BAD_HANDLE, *slot as u32))?;
-                entries.push(wgpu::BindGroupEntry {
-                    binding: *binding,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: b,
-                        offset: *offset,
-                        size: std::num::NonZeroU64::new(*size),
-                    }),
-                });
-            }
-            groups.push(Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &layout,
-                entries: &entries,
-            })));
-        }
-
-        // Colour and depth attachment views, in the same index space.
-        let mut colour_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(items.len());
-        let mut depth_views: Vec<Option<wgpu::TextureView>> = Vec::with_capacity(items.len());
-        for item in items {
-            let ExecItem::BeginPass { target, flags, .. } = item else {
-                colour_views.push(None);
-                depth_views.push(None);
-                continue;
-            };
-            let t = textures
-                .get(target)
-                .ok_or((w::REASON_BAD_HANDLE, *target as u32))?;
-            colour_views.push(Some(t.texture.create_view(&Default::default())));
-            if flags & w::PASS_DEPTH == 0 {
-                depth_views.push(None);
-                continue;
-            }
-            // Pass-local, so the provider owns it: nothing outside the pass
-            // can name, bind, copy or read it back. Keyed by extent and
-            // format and reused, because a depth texture per pass would
-            // allocate every frame.
-            let key = (t.width, t.height, w::FORMAT_DEPTH32_FLOAT);
-            let tex = depths.entry(key).or_insert_with(|| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("fluxor-gpu-depth"),
-                    size: wgpu::Extent3d {
-                        width: t.width,
-                        height: t.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Depth32Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-            });
-            depth_views.push(Some(tex.create_view(&Default::default())));
-        }
-
-        let mut enc = device.create_command_encoder(&Default::default());
         let mut i = 0usize;
         while i < items.len() {
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
             match &items[i] {
-                ExecItem::Dispatch { .. } => {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    while let Some(ExecItem::Dispatch {
-                        pipeline,
-                        groups: g,
-                        ..
-                    }) = items.get(i)
-                    {
-                        let Some(Pipe::Compute(p)) = pipelines.get(pipeline) else {
-                            return Err((w::REASON_BAD_HANDLE, *pipeline as u32));
-                        };
-                        pass.set_pipeline(p);
-                        if let Some(bg) = groups[i].as_ref() {
-                            pass.set_bind_group(0, bg, &[]);
-                        }
-                        pass.dispatch_workgroups(g[0], g[1], g[2]);
-                        i += 1;
-                    }
+                ExecItem::Dispatch { .. } | ExecItem::DispatchIndirect { .. } => {
+                    i = record_compute(ctx, objects, &mut enc, items, i)?;
                 }
                 ExecItem::Copy {
                     src,
@@ -1061,143 +1734,424 @@ mod worker {
                     dst_offset,
                     len,
                 } => {
-                    let s = buffers
-                        .get(src)
-                        .ok_or((w::REASON_BAD_HANDLE, *src as u32))?;
-                    let d = buffers
-                        .get(dst)
-                        .ok_or((w::REASON_BAD_HANDLE, *dst as u32))?;
+                    let s = buffer(objects, *src)?;
+                    let d = buffer(objects, *dst)?;
                     enc.copy_buffer_to_buffer(s, *src_offset, d, *dst_offset, *len);
                     i += 1;
                 }
-                ExecItem::BeginPass {
-                    target,
-                    flags,
-                    clear,
+                ExecItem::BufferToTexture {
+                    src,
+                    dst,
+                    extent: e,
                 } => {
-                    let colour = colour_views[i].as_ref().ok_or((w::REASON_BAD_HANDLE, 0))?;
-                    let depth = depth_views[i].as_ref();
-                    let has_depth = depth.is_some();
-                    let target_format = textures
-                        .get(target)
-                        .ok_or((w::REASON_BAD_HANDLE, *target as u32))?
-                        .format;
-                    let load = if flags & w::PASS_CLEAR_COLOUR != 0 {
-                        wgpu::LoadOp::Clear(clear_colour(*clear))
-                    } else {
-                        wgpu::LoadOp::Load
-                    };
-                    let depth_attachment = depth.map(|v| wgpu::RenderPassDepthStencilAttachment {
-                        view: v,
-                        depth_ops: Some(wgpu::Operations {
-                            load: if flags & w::PASS_CLEAR_DEPTH != 0 {
-                                // Far plane. A reversed-Z consumer asks
-                                // for `DEPTH_GREATER` and clears to the
-                                // same value; the comparison is the
-                                // caller's, the clear value is not.
-                                wgpu::LoadOp::Clear(1.0)
-                            } else {
-                                wgpu::LoadOp::Load
-                            },
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    });
-                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: None,
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: colour,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: depth_attachment,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
+                    enc.copy_buffer_to_texture(
+                        buffer_copy(objects, *src)?,
+                        texel_copy(objects, *dst)?,
+                        extent(*e),
+                    );
                     i += 1;
-                    while let Some(item) = items.get(i) {
-                        let ExecItem::Draw {
-                            pipeline,
-                            vertex,
-                            index,
-                            first,
-                            count,
-                            instances,
-                            ..
-                        } = item
-                        else {
-                            break;
-                        };
-                        let Some(Pipe::Raster {
-                            pipeline: p,
-                            colour: want,
-                            depth: wants_depth,
-                        }) = pipelines.get(pipeline)
-                        else {
-                            return Err((w::REASON_BAD_HANDLE, *pipeline as u32));
-                        };
-                        // Attachment agreement, checked rather than assumed.
-                        // wgpu would raise this asynchronously, long after
-                        // this pipeline was reported ready.
-                        if *want != target_format {
-                            return Err((w::REASON_UNSUPPORTED_FEATURE, 0));
-                        }
-                        if *wants_depth != has_depth {
-                            return Err((w::REASON_MALFORMED, w::PASS_DEPTH));
-                        }
-                        pass.set_pipeline(p);
-                        if let Some(bg) = groups[i].as_ref() {
-                            pass.set_bind_group(0, bg, &[]);
-                        }
-                        let (vslot, voff, vlen) = *vertex;
-                        // Geometry a compute dispatch in this same submission
-                        // wrote is bound here directly. That is the whole
-                        // point of the usage mask: no CPU detour, no readback,
-                        // and the dependency is the submission's own order.
-                        let vb = buffers
-                            .get(&vslot)
-                            .ok_or((w::REASON_BAD_HANDLE, vslot as u32))?;
-                        pass.set_vertex_buffer(0, vb.slice(voff..voff + vlen));
-                        match index {
-                            Some((islot, ioff, ilen)) => {
-                                let ib = buffers
-                                    .get(islot)
-                                    .ok_or((w::REASON_BAD_HANDLE, *islot as u32))?;
-                                pass.set_index_buffer(
-                                    ib.slice(*ioff..*ioff + *ilen),
-                                    wgpu::IndexFormat::Uint32,
-                                );
-                                pass.draw_indexed(*first..*first + *count, 0, 0..*instances);
-                            }
-                            None => pass.draw(*first..*first + *count, 0..*instances),
-                        }
-                        i += 1;
-                    }
-                    // The device core already proved the pass is closed; a
-                    // submission that ended inside one would not have been
-                    // admitted.
-                    if matches!(items.get(i), Some(ExecItem::EndPass)) {
-                        i += 1;
-                    }
+                }
+                ExecItem::TextureToBuffer {
+                    src,
+                    dst,
+                    extent: e,
+                } => {
+                    enc.copy_texture_to_buffer(
+                        texel_copy(objects, *src)?,
+                        buffer_copy(objects, *dst)?,
+                        extent(*e),
+                    );
+                    i += 1;
+                }
+                ExecItem::TextureToTexture {
+                    src,
+                    dst,
+                    extent: e,
+                } => {
+                    enc.copy_texture_to_texture(
+                        texel_copy(objects, *src)?,
+                        texel_copy(objects, *dst)?,
+                        extent(*e),
+                    );
+                    i += 1;
+                }
+                ExecItem::BeginPass { .. } | ExecItem::BeginPassExt { .. } => {
+                    i = record_pass(ctx, objects, &mut enc, items, i)?;
                 }
                 // Reached only if a draw or an end-pass arrived outside a
                 // pass, which admission refuses. Failing here rather than
                 // ignoring it keeps the two layers' views of the submission
                 // from drifting apart silently.
-                ExecItem::Draw { .. } | ExecItem::EndPass => {
+                ExecItem::Draw { .. } | ExecItem::DrawIndirect { .. } | ExecItem::EndPass => {
                     return Err((w::REASON_MALFORMED, 0));
                 }
             }
+            ctx.queue.submit([enc.finish()]);
+            ctx.quiesce()?;
         }
-        queue.submit([enc.finish()]);
         Ok(())
     }
 
-    /// Unpack a pass's `clear_rgba` word into wgpu's linear clear colour.
+    /// Record a run of dispatches in one compute pass, answering the index
+    /// after the run.
+    fn record_compute(
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
+        enc: &mut wgpu::CommandEncoder,
+        items: &[ExecItem],
+        mut i: usize,
+    ) -> Result<usize, (u16, u32)> {
+        let first = i;
+        let mut pass = enc.begin_compute_pass(&Default::default());
+        while let Some(item) = items.get(i) {
+            let bound = match item {
+                ExecItem::DispatchIndirect { .. } if i > first => break,
+                ExecItem::Dispatch { bound, .. } | ExecItem::DispatchIndirect { bound, .. } => {
+                    bound
+                }
+                _ => break,
+            };
+            let Some(Pipe::Compute { pipeline, .. }) = objects.pipelines.get(&bound.pipeline)
+            else {
+                return Err((w::REASON_BAD_HANDLE, u32::from(bound.pipeline)));
+            };
+            pass.set_pipeline(pipeline);
+            if let Some(bg) = bind_group(ctx, objects, bound)? {
+                pass.set_bind_group(0, &bg, &bound.dynamic);
+            }
+            match item {
+                ExecItem::Dispatch { groups: g, .. } => pass.dispatch_workgroups(g[0], g[1], g[2]),
+                ExecItem::DispatchIndirect {
+                    args: (slot, offset),
+                    ..
+                } => {
+                    // A zero dimension dispatches nothing, and a dimension
+                    // past the device's limit is a record the hardware could
+                    // not run either.
+                    let g = grid(ctx, objects, *slot, *offset)?;
+                    let max = ctx.device.limits().max_compute_workgroups_per_dimension;
+                    if g.iter().all(|&n| n != 0 && n <= max) {
+                        pass.dispatch_workgroups(g[0], g[1], g[2]);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(i)
+    }
+
+    /// The grid record an indirect dispatch reads, as the buffer holds it
+    /// now.
+    ///
+    /// Read rather than handed to the driver: the dispatch that reads it
+    /// opens its own segment, so every earlier write has completed and the
+    /// record is final, and a direct dispatch of the counts read is the
+    /// same work on every driver — including those whose indirect compute
+    /// path waits on the record's memory and never returns.
+    fn grid(
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
+        slot: u16,
+        offset: u64,
+    ) -> Result<[u32; 3], (u16, u32)> {
+        let src = buffer(objects, slot)?;
+        let len = w::INDIRECT_DISPATCH_LEN as u64;
+        let (staging, bytes) = map_staging(ctx, len, |enc, staging| {
+            enc.copy_buffer_to_buffer(src, offset, staging, 0, len);
+        })?;
+        staging.destroy();
+        let at = |k: usize| le::u32_at(&bytes, k * 4).ok_or((w::REASON_MALFORMED, 0));
+        Ok([at(0)?, at(1)?, at(2)?])
+    }
+
+    /// Record one render pass — its begin item, its draws and its end item —
+    /// answering the index after it.
+    fn record_pass(
+        ctx: &Ctx<'_>,
+        objects: &mut DeviceObjects,
+        enc: &mut wgpu::CommandEncoder,
+        items: &[ExecItem],
+        i: usize,
+    ) -> Result<usize, (u16, u32)> {
+        // Views a pass attaches must exist for the descriptor that names
+        // them; they are made here and live until the pass is begun.
+        let mut colour_views: Vec<wgpu::TextureView> = Vec::new();
+        let mut resolve_views: Vec<Option<wgpu::TextureView>> = Vec::new();
+        let mut depth_view: Option<wgpu::TextureView> = None;
+        // `Some` for a provider-attached pass: the colour format and whether
+        // a provider-owned depth attachment is present, which every draw's
+        // pipeline must agree with.
+        let mut provider_attached: Option<(wgpu::TextureFormat, bool)> = None;
+        let mut colour_ops: Vec<wgpu::Operations<wgpu::Color>> = Vec::new();
+        let mut depth_ops: Option<wgpu::Operations<f32>> = None;
+        let mut stencil_ops: Option<wgpu::Operations<u32>> = None;
+        let mut viewport = None;
+        let mut scissor = None;
+
+        match &items[i] {
+            ExecItem::BeginPass {
+                target,
+                flags,
+                clear,
+            } => {
+                let t = texture(objects, *target)?;
+                colour_views.push(t.texture.create_view(&Default::default()));
+                resolve_views.push(None);
+                colour_ops.push(wgpu::Operations {
+                    load: if flags & w::PASS_CLEAR_COLOUR != 0 {
+                        wgpu::LoadOp::Clear(clear_colour(*clear))
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                });
+                let want_depth = flags & w::PASS_DEPTH != 0;
+                provider_attached = Some((t.format, want_depth));
+                if want_depth {
+                    let (width, height) = (t.width, t.height);
+                    // Pass-local, so the provider owns it: nothing outside the
+                    // pass can name, bind, copy or read it back.
+                    let tex = objects.depths.entry((width, height)).or_insert_with(|| {
+                        ctx.device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("fluxor-gpu-depth"),
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Depth32Float,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[],
+                        })
+                    });
+                    depth_view = Some(tex.create_view(&Default::default()));
+                    depth_ops = Some(wgpu::Operations {
+                        // Far plane. A reversed-Z consumer asks for
+                        // `DEPTH_GREATER` and clears through an explicit
+                        // attachment; the comparison is the caller's.
+                        load: if flags & w::PASS_CLEAR_DEPTH != 0 {
+                            wgpu::LoadOp::Clear(1.0)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    });
+                }
+            }
+            ExecItem::BeginPassExt {
+                colour,
+                depth,
+                viewport: vp,
+                scissor: sc,
+            } => {
+                for c in colour {
+                    colour_views.push(attachment_of(texture(objects, c.slot)?, c.shape));
+                    resolve_views.push(match c.resolve {
+                        Some((slot, shape)) => Some(attachment_of(texture(objects, slot)?, shape)),
+                        None => None,
+                    });
+                    colour_ops.push(colour_operations(c));
+                }
+                if let Some(d) = depth {
+                    let t = texture(objects, d.slot)?;
+                    depth_view = Some(attachment_of(t, d.shape));
+                    if t.format.has_depth_aspect() {
+                        depth_ops = Some(wgpu::Operations {
+                            load: d
+                                .depth_clear
+                                .map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                            store: store(d.depth_store),
+                        });
+                    }
+                    if t.format.has_stencil_aspect() {
+                        stencil_ops = Some(wgpu::Operations {
+                            load: d
+                                .stencil_clear
+                                .map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear),
+                            store: store(d.stencil_store),
+                        });
+                    }
+                }
+                viewport = *vp;
+                scissor = *sc;
+            }
+            _ => return Err((w::REASON_MALFORMED, 0)),
+        }
+
+        let attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> = colour_views
+            .iter()
+            .zip(&resolve_views)
+            .zip(&colour_ops)
+            .map(|((view, resolve), ops)| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: resolve.as_ref(),
+                    ops: *ops,
+                })
+            })
+            .collect();
+        let objects: &DeviceObjects = objects;
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &attachments,
+            depth_stencil_attachment: depth_view.as_ref().map(|view| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops,
+                    stencil_ops,
+                }
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        if let Some(v) = viewport {
+            pass.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
+        }
+        if let Some(s) = scissor {
+            pass.set_scissor_rect(s[0], s[1], s[2], s[3]);
+        }
+
+        let mut i = i + 1;
+        while let Some(item) = items.get(i) {
+            match item {
+                ExecItem::Draw { bound, .. } | ExecItem::DrawIndirect { bound, .. } => {
+                    let Some(Pipe::Raster {
+                        pipeline,
+                        colour,
+                        depth,
+                        stencil_reference,
+                        ..
+                    }) = objects.pipelines.get(&bound.pipeline)
+                    else {
+                        return Err((w::REASON_BAD_HANDLE, u32::from(bound.pipeline)));
+                    };
+                    // Attachment agreement on a provider-attached pass,
+                    // checked rather than assumed: wgpu would raise it
+                    // asynchronously, long after this pipeline was reported
+                    // ready.
+                    if let Some((format, has_depth)) = provider_attached {
+                        if *colour != Some(format) {
+                            return Err((w::REASON_UNSUPPORTED_FEATURE, 0));
+                        }
+                        if *depth != has_depth {
+                            return Err((w::REASON_MALFORMED, w::PASS_DEPTH));
+                        }
+                    }
+                    pass.set_pipeline(pipeline);
+                    pass.set_stencil_reference(*stencil_reference);
+                    if let Some(bg) = bind_group(ctx, objects, bound)? {
+                        pass.set_bind_group(0, &bg, &bound.dynamic);
+                    }
+                    record_draw(objects, &mut pass, item)?;
+                }
+                ExecItem::EndPass => return Ok(i + 1),
+                _ => break,
+            }
+            i += 1;
+        }
+        // The core proves every pass is closed; a submission that ended
+        // inside one would not have been admitted.
+        Err((w::REASON_MALFORMED, 0))
+    }
+
+    /// Bind one draw's geometry and issue it.
+    fn record_draw(
+        objects: &DeviceObjects,
+        pass: &mut wgpu::RenderPass<'_>,
+        item: &ExecItem,
+    ) -> Result<(), (u16, u32)> {
+        let (vertex, index) = match item {
+            ExecItem::Draw { vertex, index, .. } | ExecItem::DrawIndirect { vertex, index, .. } => {
+                (vertex, index)
+            }
+            _ => return Err((w::REASON_MALFORMED, 0)),
+        };
+        // Geometry a compute dispatch in this same submission, or a fence
+        // this one waited on, wrote is bound here directly: no CPU detour,
+        // no readback, and the dependency is the submission's own order.
+        for (n, (slot, offset, len)) in vertex.iter().enumerate() {
+            let vb = buffer(objects, *slot)?;
+            pass.set_vertex_buffer(n as u32, vb.slice(*offset..*offset + *len));
+        }
+        if let Some(((slot, offset, len), fmt)) = index {
+            let ib = buffer(objects, *slot)?;
+            let format = if *fmt == w::INDEX_U16 {
+                wgpu::IndexFormat::Uint16
+            } else {
+                wgpu::IndexFormat::Uint32
+            };
+            pass.set_index_buffer(ib.slice(*offset..*offset + *len), format);
+        }
+        match item {
+            ExecItem::Draw {
+                first,
+                count,
+                base_vertex,
+                first_instance,
+                instances,
+                ..
+            } => {
+                let vertices = *first..first.saturating_add(*count);
+                let inst = *first_instance..first_instance.saturating_add(*instances);
+                if index.is_some() {
+                    pass.draw_indexed(vertices, *base_vertex, inst);
+                } else {
+                    pass.draw(vertices, inst);
+                }
+            }
+            ExecItem::DrawIndirect {
+                args: (slot, offset),
+                draw_count,
+                stride,
+                ..
+            } => {
+                // The repeated form: `draw_count` records at `stride`, each
+                // one draw. Admission reserved against exactly this count.
+                let args = buffer(objects, *slot)?;
+                for k in 0..u64::from(*draw_count) {
+                    let at = offset + k * u64::from(*stride);
+                    if index.is_some() {
+                        pass.draw_indexed_indirect(args, at);
+                    } else {
+                        pass.draw_indirect(args, at);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn store(s: bool) -> wgpu::StoreOp {
+        if s {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        }
+    }
+
+    fn colour_operations(c: &ColourOut) -> wgpu::Operations<wgpu::Color> {
+        wgpu::Operations {
+            load: match c.clear {
+                Some(v) => wgpu::LoadOp::Clear(wgpu::Color {
+                    r: f64::from(v[0]),
+                    g: f64::from(v[1]),
+                    b: f64::from(v[2]),
+                    a: f64::from(v[3]),
+                }),
+                None => wgpu::LoadOp::Load,
+            },
+            store: store(c.store),
+        }
+    }
+
+    /// Unpack a provider-attached pass's `clear_rgba` word into wgpu's linear
+    /// clear colour.
     ///
     /// The word is one RGBA8 texel, low byte red, which is the order the
     /// contract's `FORMAT_RGBA8_UNORM` names. No sRGB conversion: the target
@@ -1212,230 +2166,603 @@ mod worker {
         }
     }
 
+    // ── Bytes in and out ────────────────────────────────────────────────
+
+    /// One subresource of a texture in the contract's byte layout: mip-major,
+    /// then layer or depth slice, rows of whole blocks packed tight.
+    struct Subresource {
+        mip: u32,
+        slice: u32,
+        width: u32,
+        height: u32,
+        /// Absolute byte offset of the subresource within the layout.
+        start: u64,
+        row: u64,
+        rows: u64,
+    }
+
+    impl Subresource {
+        fn bytes(&self) -> u64 {
+            self.row * self.rows
+        }
+
+        /// Row pitch of this subresource in a staging copy.
+        fn pitch(&self) -> u64 {
+            self.row.next_multiple_of(u64::from(ROW_PITCH_ALIGN))
+        }
+    }
+
+    /// Every subresource of `t`, in layout order. `None` for a texture whose
+    /// bytes have no layout this provider moves: multisampled contents and
+    /// depth or stencil aspects never cross the boundary as bytes here.
+    fn subresources(t: &Texture) -> Option<Vec<Subresource>> {
+        let info = w::format_info(t.format_id)?;
+        if t.sample_count != 1 || info.aspect != w::ASPECT_COLOUR {
+            return None;
+        }
+        let (bw, bh, bb) = (
+            u32::from(info.block_w),
+            u32::from(info.block_h),
+            u64::from(info.block_bytes),
+        );
+        let mut out = Vec::new();
+        let mut start = 0u64;
+        for mip in 0..u32::from(t.mip_levels) {
+            let width = (t.width >> mip).max(1);
+            let height = (t.height >> mip).max(1);
+            let slices = if t.dimension == w::TEXTURE_DIM_3D {
+                (t.depth_or_layers >> mip).max(1)
+            } else {
+                t.depth_or_layers
+            };
+            let row = u64::from(width.div_ceil(bw)) * bb;
+            let rows = u64::from(height.div_ceil(bh));
+            for slice in 0..slices {
+                let s = Subresource {
+                    mip,
+                    slice,
+                    width,
+                    height,
+                    start,
+                    row,
+                    rows,
+                };
+                start += s.bytes();
+                out.push(s);
+            }
+        }
+        Some(out)
+    }
+
+    /// Write bytes at an absolute offset into a buffer, or into a texture in
+    /// the contract's layout.
+    fn upload(
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
+        slot: u16,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), (u16, u32)> {
+        if let Some(t) = objects.textures.get(&slot) {
+            upload_texture(ctx, t, offset, bytes)?;
+        } else {
+            ctx.queue
+                .write_buffer(buffer(objects, slot)?, offset, bytes);
+        }
+        // Flush it and wait. A queued write sits in a staging belt until some
+        // submission carries it, and a belt entry is not what this fence
+        // promises: the empty submit hands the copy to the queue now, and
+        // the wait makes the completion reported true of the device — and
+        // the bytes final before any later submission reads them.
+        ctx.queue.submit([]);
+        ctx.quiesce()
+    }
+
+    /// A texture upload, split at subresource boundaries. Each piece must
+    /// start and end on a whole row: a partial row has no texel copy, and
+    /// writing it would mean reading the rest of the row back first.
+    fn upload_texture(
+        ctx: &Ctx<'_>,
+        t: &Texture,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), (u16, u32)> {
+        let subs = subresources(t).ok_or((w::REASON_UNSUPPORTED_FEATURE, t.format_id))?;
+        let end = offset + bytes.len() as u64;
+        let bh = w::format_info(t.format_id).map_or(1, |i| u32::from(i.block_h));
+        for s in subs
+            .iter()
+            .filter(|s| s.start < end && offset < s.start + s.bytes())
+        {
+            let lo = offset.max(s.start) - s.start;
+            let hi = end.min(s.start + s.bytes()) - s.start;
+            if lo % s.row != 0 || hi % s.row != 0 {
+                return Err((w::REASON_BAD_ALIGNMENT, s.row as u32));
+            }
+            let first_row = (lo / s.row) as u32;
+            let rows = ((hi - lo) / s.row) as u32;
+            let src = (s.start + lo - offset) as usize;
+            let len = (hi - lo) as usize;
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &t.texture,
+                    mip_level: s.mip,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: first_row * bh,
+                        z: s.slice,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes[src..src + len],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(s.row as u32),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: s.width,
+                    height: (rows * bh).min(s.height - first_row * bh),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Copy into a mappable staging buffer, wait for it and map it.
+    fn map_staging(
+        ctx: &Ctx<'_>,
+        size: u64,
+        record: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::Buffer),
+    ) -> Result<(wgpu::Buffer, Vec<u8>), (u16, u32)> {
+        let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size.max(4),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        record(&mut enc, &staging);
+        ctx.queue.submit([enc.finish()]);
+        if let Some(e) = pollster::block_on(ctx.device.pop_error_scope()) {
+            fluxor_host_lane::warn!("readback refused: {e}");
+            staging.destroy();
+            return Err((w::REASON_MALFORMED, 0));
+        }
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        if ctx.device.poll(wgpu::PollType::Wait).is_err() {
+            return Err((w::REASON_DEVICE_LOST, 0));
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            _ => return Err((w::REASON_TIMEOUT, 0)),
+        }
+        let bytes = slice.get_mapped_range().to_vec();
+        staging.unmap();
+        Ok((staging, bytes))
+    }
+
     fn readback(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        buffers: &HashMap<u16, wgpu::Buffer>,
-        textures: &HashMap<u16, Target>,
+        ctx: &Ctx<'_>,
+        objects: &DeviceObjects,
         slot: u16,
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, (u16, u32)> {
-        if let Some(t) = textures.get(&slot) {
-            return readback_texture(device, queue, t, offset, len);
+        if let Some(t) = objects.textures.get(&slot) {
+            return readback_texture(ctx, t, offset, len);
         }
-        let src = buffers
-            .get(&slot)
-            .ok_or((w::REASON_BAD_HANDLE, slot as u32))?;
+        let src = buffer(objects, slot)?;
         // Copy sizes and offsets must be 4-aligned for wgpu; round the window
         // out and trim, so a caller's byte-granular request still works.
         let start = offset & !3;
         let lead = (offset - start) as usize;
         let span = ((lead + len as usize) as u64).div_ceil(4) * 4;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: span,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(src, start, &staging, 0, span);
-        queue.submit([enc.finish()]);
-
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        if device.poll(wgpu::PollType::Wait).is_err() {
-            return Err((w::REASON_DEVICE_LOST, 0));
-        }
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            _ => return Err((w::REASON_TIMEOUT, 0)),
-        }
-        let view = slice.get_mapped_range();
-        let bytes = view[lead..lead + len as usize].to_vec();
-        drop(view);
-        staging.unmap();
+        let (staging, bytes) = map_staging(ctx, span, |enc, staging| {
+            enc.copy_buffer_to_buffer(src, start, staging, 0, span);
+        })?;
         staging.destroy();
-        Ok(bytes)
+        Ok(bytes[lead..lead + len as usize].to_vec())
     }
 
-    /// Read a rendered texture back, in the tightly packed layout the
-    /// contract's size accounting describes.
+    /// Read a texture back in the tightly packed layout the contract's size
+    /// accounting describes.
     ///
     /// wgpu requires a copy's rows to be 256-byte aligned, which the
-    /// contract's layout is not. The copy is made into a padded staging
-    /// buffer and the rows are compacted here, so a consumer sees
-    /// `width × 4` bytes per row and the padding never reaches the wire.
+    /// contract's layout is not. Each subresource the window touches is
+    /// copied into a padded staging region and its rows are compacted here,
+    /// so a consumer sees packed rows and the padding never reaches the wire.
     fn readback_texture(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target: &Target,
+        ctx: &Ctx<'_>,
+        t: &Texture,
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, (u16, u32)> {
-        let texel = 4u32;
-        let row = target.width * texel;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = row.div_ceil(align) * align;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(padded) * u64::from(target.height),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(target.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: target.width,
-                height: target.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit([enc.finish()]);
-
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        if device.poll(wgpu::PollType::Wait).is_err() {
-            return Err((w::REASON_DEVICE_LOST, 0));
+        let subs = subresources(t).ok_or((w::REASON_UNSUPPORTED_FEATURE, t.format_id))?;
+        let end = offset + u64::from(len);
+        let touched: Vec<&Subresource> = subs
+            .iter()
+            .filter(|s| s.start < end && offset < s.start + s.bytes())
+            .collect();
+        let total: u64 = subs.last().map_or(0, |s| s.start + s.bytes());
+        if end > total {
+            return Err((w::REASON_BAD_RANGE, 0));
         }
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            _ => return Err((w::REASON_TIMEOUT, 0)),
+        let mut at = 0u64;
+        let mut regions = Vec::with_capacity(touched.len());
+        for s in &touched {
+            regions.push(at);
+            at += s.pitch() * s.rows;
         }
-        let view = slice.get_mapped_range();
-        let mut packed = Vec::with_capacity((row as usize) * target.height as usize);
-        for y in 0..target.height as usize {
-            let at = y * padded as usize;
-            packed.extend_from_slice(&view[at..at + row as usize]);
-        }
-        drop(view);
-        staging.unmap();
+        let (staging, mapped) = map_staging(ctx, at, |enc, staging| {
+            for (s, region) in touched.iter().zip(&regions) {
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &t.texture,
+                        mip_level: s.mip,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: s.slice,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: *region,
+                            bytes_per_row: Some(s.pitch() as u32),
+                            rows_per_image: Some(s.rows as u32),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: s.width,
+                        height: s.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        })?;
         staging.destroy();
-
-        let start = offset as usize;
-        let end = start.saturating_add(len as usize);
-        packed
-            .get(start..end)
-            .map(<[u8]>::to_vec)
-            .ok_or((w::REASON_BAD_RANGE, 0))
+        let mut out = Vec::with_capacity(len as usize);
+        for (s, region) in touched.iter().zip(&regions) {
+            let lo = offset.max(s.start) - s.start;
+            let hi = end.min(s.start + s.bytes()) - s.start;
+            let mut pos = lo;
+            while pos < hi {
+                let row = pos / s.row;
+                let within = pos % s.row;
+                let take = (s.row - within).min(hi - pos);
+                let src = (region + row * s.pitch() + within) as usize;
+                out.extend_from_slice(&mapped[src..src + take as usize]);
+                pos += take;
+            }
+        }
+        Ok(out)
     }
 
-    /// Build the contract's device facts from the adapter's own limits.
-    ///
-    /// Every entry is either read off the adapter or is a decision this
-    /// provider stands behind. Nothing is inherited from what another backend
-    /// can do, and the arithmetic table in particular is filled from the
-    /// adapter's declared features rather than from what WGSL can spell.
-    fn facts_from(
-        limits: &wgpu::Limits,
-        features: wgpu::Features,
-        resident_bytes: u64,
-        staging_bytes: u64,
-    ) -> w::DeviceLimits {
-        let mut l = w::DeviceLimits::baseline();
+    // ── Capability facts ────────────────────────────────────────────────
 
-        let mut arith = [0u8; w::ARITH_TYPE_COUNT];
-        let native = w::ARITH_STORAGE | w::ARITH_COMPUTE | w::ARITH_ACCUM | w::ARITH_NATIVE;
-        // WGSL's scalar types on any conformant device.
-        arith[w::ARITH_I32] = native;
-        arith[w::ARITH_U32] = native;
-        arith[w::ARITH_F32] = native;
-        // Storable in a buffer, not computable as a type: a packed i8 tensor
-        // is bytes, and calling that "i8 arithmetic" is the exact confusion
-        // the four independent fact bits exist to prevent.
-        arith[w::ARITH_I8] = w::ARITH_STORAGE;
-        arith[w::ARITH_U8] = w::ARITH_STORAGE;
-        arith[w::ARITH_I16] = w::ARITH_STORAGE;
-        arith[w::ARITH_U16] = w::ARITH_STORAGE;
-        // f16 only where the adapter says so. On a Pi 5's V3D it does not,
-        // and advertising it because "some Vulkan device has it" would be the
-        // union-of-backends claim this contract forbids.
-        if features.contains(wgpu::Features::SHADER_F16) {
-            arith[w::ARITH_F16] = native;
+    /// Whether a 16×16 texture of `id` returns, through a buffer-to-texture
+    /// and a texture-to-buffer copy at the published row pitch, exactly the
+    /// bytes it was given. The bytes are pseudo-random, so the texels reach
+    /// encodings — packed-float NaNs among them — that a driver copying
+    /// through a format conversion rewrites.
+    fn copies_exactly(device: &wgpu::Device, queue: &wgpu::Queue, id: u32) -> bool {
+        const SIDE: u32 = 16;
+        let (Some(format), Some(info)) = (texture_format(id), w::format_info(id)) else {
+            return false;
+        };
+        let row = u64::from(info.block_bytes) * u64::from(SIDE);
+        let pitch = u64::from(ROW_PITCH_ALIGN);
+        let size = pitch * u64::from(SIDE);
+        let mut seed = 0x9E37_79B9_u32;
+        let pattern: Vec<u8> = (0..size)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let usage = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
+        let src = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage,
+            mapped_at_creation: true,
+        });
+        src.slice(..)
+            .get_mapped_range_mut()
+            .copy_from_slice(&pattern);
+        src.unmap();
+        // The mapped bytes reach the buffer through a queued write; it is
+        // complete before anything reads it.
+        queue.submit([]);
+        if device.poll(wgpu::PollType::Wait).is_err() {
+            return false;
         }
-        // BF16, packed INT4 and ternary have no path here — native or
-        // emulated — so they stay declared absent.
-        l.arith_types = arith;
-        l.arith_ops = w::AOP_FMA_F32 | w::AOP_ATOMIC_I32;
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let extent = wgpu::Extent3d {
+            width: SIDE,
+            height: SIDE,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let layout = |buffer| wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ROW_PITCH_ALIGN),
+                rows_per_image: Some(SIDE),
+            },
+        };
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        // One copy per submission, each waited on: the second reads what the
+        // first wrote.
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_texture(layout(&src), texture.as_image_copy(), extent);
+        queue.submit([enc.finish()]);
+        let mut waited = device.poll(wgpu::PollType::Wait).is_ok();
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(texture.as_image_copy(), layout(&dst), extent);
+        queue.submit([enc.finish()]);
+        let refused = pollster::block_on(device.pop_error_scope()).is_some();
+        let (tx, rx) = std::sync::mpsc::channel();
+        dst.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        waited &= device.poll(wgpu::PollType::Wait).is_ok();
+        let exact = !refused && waited && matches!(rx.recv(), Ok(Ok(()))) && {
+            let got = dst.slice(..).get_mapped_range();
+            (0..u64::from(SIDE)).all(|y| {
+                let at = (y * pitch) as usize;
+                got[at..at + row as usize] == pattern[at..at + row as usize]
+            })
+        };
+        src.destroy();
+        dst.destroy();
+        texture.destroy();
+        exact
+    }
 
-        // Raster is advertised because it is implemented: pipelines built
-        // from the contract's state descriptor, passes with a colour and an
-        // optional depth attachment, and indexed and non-indexed draws.
-        //
-        // `COMPUTE_TO_RASTER` goes with it. A buffer created with both
-        // `USAGE_STORAGE` and `USAGE_VERTEX` is one wgpu buffer with both
-        // usages, so a dispatch writes the geometry a later draw in the same
-        // submission reads, with no CPU detour and no readback — which is the
-        // fact the bit names rather than an aspiration.
-        let features_out = w::FEATURE_COMPUTE
-            | w::FEATURE_RASTER
-            | w::FEATURE_COMPUTE_TO_RASTER
-            | w::FEATURE_READBACK;
-        // Device reset is advertised because quiescence is demonstrated
-        // rather than hoped for: the reset polls the device to completion
-        // before it destroys anything, and only then is the old epoch's
-        // memory reclaimed. Recreating an adapter would not be a proof;
-        // `PollType::Wait` returning is.
-        let features_out = features_out | w::FEATURE_DEVICE_RESET;
-        // Still not advertised, because still not implemented here: shared
-        // surfaces, indirect dispatch, subgroups, preemption, timestamps —
-        // the adapter may carry `TIMESTAMP_QUERY`, but this provider places
-        // no query and every completion reports `gpu_nanos` of zero, and a
-        // capability record that reports what a backend could manage rather
-        // than what this one does is worth nothing to the consumer reading
-        // it — and device
-        // reset, which needs demonstrated quiescence rather than a hope that
-        // recreating an adapter is enough.
-        l.features = features_out;
+    /// What the facts are read from: the adapter for format support, the
+    /// device for limits and features, and the adapter's downlevel flags for
+    /// the indirect and vertex-storage questions.
+    struct Facts<'a> {
+        adapter: &'a wgpu::Adapter,
+        limits: wgpu::Limits,
+        features: wgpu::Features,
+        downlevel: wgpu::DownlevelFlags,
+    }
 
-        l.targets = [
-            w::TARGET_WGSL,
-            w::TARGET_NONE,
-            w::TARGET_NONE,
-            w::TARGET_NONE,
-        ];
-        l.min_align = limits
-            .min_storage_buffer_offset_alignment
-            .max(limits.min_uniform_buffer_offset_alignment);
-        l.max_bindings = (w::MAX_PROGRAM_BINDINGS as u32).min(limits.max_bindings_per_bind_group);
-        l.max_workgroup = [
-            limits.max_compute_workgroup_size_x,
-            limits.max_compute_workgroup_size_y,
-            limits.max_compute_workgroup_size_z,
-        ];
-        l.max_workgroup_invocations = limits.max_compute_invocations_per_workgroup;
-        let grid = limits.max_compute_workgroups_per_dimension;
-        l.max_grid = [grid, grid, grid];
-        l.max_alloc_bytes = limits
-            .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size as u64);
-        // Memory budgets are a deployment decision, not an adapter fact: the
-        // adapter will happily let a graph allocate until the system dies.
-        l.max_resident_bytes = resident_bytes.min(l.max_alloc_bytes.saturating_mul(64));
-        l.max_staging_bytes = staging_bytes;
-        l.max_scratch_bytes = l.max_resident_bytes;
-        l.max_queue_depth = 64;
-        l
+    impl Facts<'_> {
+        /// One format's `FMT_*` byte.
+        ///
+        /// The intersection of what the device guarantees and what the
+        /// adapter reports, narrowed to what this provider executes: a
+        /// colour format is offered only when its bytes can be copied both
+        /// ways, because uploads, readbacks and texture copies are how every
+        /// other fact is put to use; storage only where a program may write
+        /// it; and a depth format only as an attachment, with no stencil
+        /// aspect, since stencil is not executed here. Multisampling and
+        /// resolve are never offered — passes and textures here have one
+        /// sample.
+        fn format(&self, id: u32) -> u8 {
+            let Some(format) = texture_format(id) else {
+                return 0;
+            };
+            let guaranteed = format.guaranteed_format_features(self.features);
+            let reported = self.adapter.get_texture_format_features(format);
+            let usages = guaranteed.allowed_usages & reported.allowed_usages;
+            let flags = guaranteed.flags & reported.flags;
+            if format.has_stencil_aspect() {
+                return 0;
+            }
+            if format.has_depth_aspect() {
+                return if usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+                    w::FMT_RENDER
+                } else {
+                    0
+                };
+            }
+            let copy = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+            if !usages.contains(copy) {
+                return 0;
+            }
+            let mut f = w::FMT_COPY;
+            if usages.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+                f |= w::FMT_SAMPLE;
+                if flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE) {
+                    f |= w::FMT_FILTER;
+                }
+            }
+            if usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+                f |= w::FMT_RENDER;
+                if flags.contains(wgpu::TextureFormatFeatureFlags::BLENDABLE) {
+                    f |= w::FMT_BLEND;
+                }
+            }
+            if usages.contains(wgpu::TextureUsages::STORAGE_BINDING)
+                && flags.contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+            {
+                f |= w::FMT_STORAGE;
+            }
+            f
+        }
+
+        /// Build the contract's device facts.
+        ///
+        /// Every entry is either read off the device and adapter or is a
+        /// decision this provider stands behind. Nothing is inherited from
+        /// what another backend can do, and the arithmetic table in
+        /// particular is filled from the device's declared features rather
+        /// than from what WGSL can spell.
+        fn device_limits(&self, resident_bytes: u64, staging_bytes: u64) -> w::DeviceLimits {
+            let limits = &self.limits;
+            let mut l = w::DeviceLimits::baseline();
+
+            let mut arith = [0u8; w::ARITH_TYPE_COUNT];
+            let native = w::ARITH_STORAGE | w::ARITH_COMPUTE | w::ARITH_ACCUM | w::ARITH_NATIVE;
+            // WGSL's scalar types on any conformant device.
+            arith[w::ARITH_I32] = native;
+            arith[w::ARITH_U32] = native;
+            arith[w::ARITH_F32] = native;
+            // Storable in a buffer, not computable as a type: a packed i8
+            // tensor is bytes, and calling that "i8 arithmetic" is the exact
+            // confusion the four independent fact bits exist to prevent.
+            arith[w::ARITH_I8] = w::ARITH_STORAGE;
+            arith[w::ARITH_U8] = w::ARITH_STORAGE;
+            arith[w::ARITH_I16] = w::ARITH_STORAGE;
+            arith[w::ARITH_U16] = w::ARITH_STORAGE;
+            // f16 only where the device says so. On a Pi 5's V3D it does not,
+            // and advertising it because "some Vulkan device has it" would be
+            // the union-of-backends claim this contract forbids.
+            if self.features.contains(wgpu::Features::SHADER_F16) {
+                arith[w::ARITH_F16] = native;
+            }
+            // BF16, packed INT4 and ternary have no path here — native or
+            // emulated — so they stay declared absent.
+            l.arith_types = arith;
+            l.arith_ops = w::AOP_FMA_F32 | w::AOP_ATOMIC_I32;
+
+            // Executed here, so advertised:
+            //   - compute and raster, from the contract's pack and state
+            //     descriptor, with bind-group layouts built from the pack's
+            //     declarations: buffers with dynamic offsets, sampled
+            //     textures, samplers and write-only storage textures;
+            //   - compute output bound as geometry with no CPU detour: a
+            //     buffer created with both usages is one wgpu buffer;
+            //   - device reset, because quiescence is demonstrated — the
+            //     reset polls the device to completion before it destroys
+            //     anything;
+            //   - texture copies, explicit attachments and the raster
+            //     extension block, several vertex streams with instance
+            //     stepping, retained item lists re-walked per submission,
+            //     and general submissions run in item order, each segment
+            //     completing before the next.
+            let mut features = w::FEATURE_COMPUTE
+                | w::FEATURE_RASTER
+                | w::FEATURE_COMPUTE_TO_RASTER
+                | w::FEATURE_READBACK
+                | w::FEATURE_DEVICE_RESET
+                | w::FEATURE_TEXTURE_COPY
+                | w::FEATURE_TEXTURE_BINDING
+                | w::FEATURE_STORAGE_TEXTURE
+                | w::FEATURE_DYNAMIC_OFFSET
+                | w::FEATURE_MIXED_SUBMIT
+                | w::FEATURE_ITEM_LIST
+                | w::FEATURE_RASTER_EXT
+                | w::FEATURE_EXPLICIT_ATTACHMENTS
+                | w::FEATURE_VERTEX_STREAMS
+                // An indirect dispatch reads its grid record off the device
+                // and dispatches it directly, so it needs nothing of the
+                // adapter beyond compute.
+                | w::FEATURE_INDIRECT_DISPATCH;
+            // Indirect draws are a downlevel fact of the adapter, and a
+            // device-written first instance an optional feature of them.
+            if self
+                .downlevel
+                .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
+            {
+                features |= w::FEATURE_INDIRECT_DRAW | w::FEATURE_INDIRECT_DRAW_INDEXED;
+                if self
+                    .features
+                    .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+                {
+                    features |= w::FEATURE_FIRST_INSTANCE;
+                }
+            }
+            // Still not advertised, because still not executed here: shared
+            // surfaces, subgroups, preemption, stencil, depth clamp,
+            // multisampling, read-write storage textures, compressed
+            // families — and timestamps: the adapter may carry
+            // `TIMESTAMP_QUERY`, but this provider places no query and every
+            // completion reports `gpu_nanos` of zero.
+            l.features = features;
+            l.features2 = 0;
+
+            for (id, fact) in l.formats.iter_mut().enumerate() {
+                *fact = self.format(id as u32);
+            }
+
+            l.targets = [
+                w::TARGET_WGSL,
+                w::TARGET_NONE,
+                w::TARGET_NONE,
+                w::TARGET_NONE,
+            ];
+            l.min_align = limits
+                .min_storage_buffer_offset_alignment
+                .max(limits.min_uniform_buffer_offset_alignment);
+            l.storage_align = limits.min_storage_buffer_offset_alignment;
+            l.uniform_align = limits.min_uniform_buffer_offset_alignment;
+            l.max_bindings =
+                (w::MAX_PROGRAM_BINDINGS as u32).min(limits.max_bindings_per_bind_group);
+            l.max_workgroup = [
+                limits.max_compute_workgroup_size_x,
+                limits.max_compute_workgroup_size_y,
+                limits.max_compute_workgroup_size_z,
+            ];
+            l.max_workgroup_invocations = limits.max_compute_invocations_per_workgroup;
+            let grid = limits.max_compute_workgroups_per_dimension;
+            l.max_grid = [grid, grid, grid];
+            l.max_alloc_bytes = limits
+                .max_buffer_size
+                .min(u64::from(limits.max_storage_buffer_binding_size));
+            // Memory budgets are a deployment decision, not an adapter fact:
+            // the adapter will happily let a graph allocate until the system
+            // dies.
+            l.max_resident_bytes = resident_bytes.min(l.max_alloc_bytes.saturating_mul(64));
+            l.max_staging_bytes = staging_bytes;
+            l.max_scratch_bytes = l.max_resident_bytes;
+            l.max_queue_depth = 64;
+
+            l.max_item_list_bytes = ITEM_LIST_BYTES;
+            l.max_vertex_buffers = (w::MAX_VERTEX_BUFFERS as u32).min(limits.max_vertex_buffers);
+            l.max_vertex_attrs = (w::MAX_VERTEX_ATTRS as u32).min(limits.max_vertex_attributes);
+            l.max_vertex_stride = limits.max_vertex_buffer_array_stride;
+            l.max_colour_attachments =
+                (w::MAX_COLOUR_ATTACHMENTS as u32).min(limits.max_color_attachments);
+            l.storage_buffers_per_stage = limits.max_storage_buffers_per_shader_stage;
+            l.uniform_buffers_per_stage = limits.max_uniform_buffers_per_shader_stage;
+            l.storage_textures_per_stage = limits.max_storage_textures_per_shader_stage;
+            l.sampled_textures_per_stage = limits.max_sampled_textures_per_shader_stage;
+            l.samplers_per_stage = limits.max_samplers_per_shader_stage;
+            l.workgroup_memory = limits.max_compute_workgroup_storage_size;
+            l.max_texture_2d = limits.max_texture_dimension_2d;
+            l.max_texture_3d = limits.max_texture_dimension_3d;
+            l.max_texture_layers = limits.max_texture_array_layers;
+            // One sample, no anisotropy and no subgroup facts: none of them
+            // is executed here.
+            l.sample_counts = 1;
+            l.max_anisotropy = 1;
+            l.subgroup_min = 0;
+            l.subgroup_max = 0;
+            l.subgroup_ops = 0;
+            l.row_pitch_align = ROW_PITCH_ALIGN;
+            l.max_storage_binding = u64::from(limits.max_storage_buffer_binding_size);
+            l.max_uniform_binding = u64::from(limits.max_uniform_buffer_binding_size);
+            l
+        }
     }
 }
 
@@ -1477,12 +2804,17 @@ impl GpuProvider {
             pipelines: vec![gpu_wire::PipelineSlot::EMPTY; MAX_PIPELINES],
             fences: vec![gpu_wire::FenceSlot::EMPTY; MAX_FENCES],
             surfaces: vec![gpu_wire::SurfaceSlot::EMPTY; MAX_SURFACES],
+            fence_refs: vec![gpu_wire::FenceRef::EMPTY; MAX_FENCES * REFS_PER_FENCE],
+            plan: vec![gpu_wire::PlanEntry::EMPTY; REFS_PER_FENCE],
+            lists: vec![gpu_wire::ItemListSlot::EMPTY; MAX_ITEM_LISTS],
+            list_refs: vec![gpu_wire::ListRef::EMPTY; MAX_ITEM_LISTS * REFS_PER_LIST],
             saved: gpu_wire::DeviceScalars::initial(),
             packs: ProgramPacks {
                 cursor: gpu_wire::PackCursor::idle(),
                 buf: vec![0u8; PACK_BUF],
                 source: HashMap::new(),
             },
+            items: ItemLists::default(),
             out: gpu_wire::OutCursor::default(),
             faulted: false,
             deferred: HashMap::new(),
@@ -1566,6 +2898,29 @@ impl GpuProvider {
     }
 }
 
+/// The device's tables, borrowed for one step.
+macro_rules! tables {
+    ($resources:expr, $views:expr, $programs:expr, $pipelines:expr, $fences:expr,
+     $surfaces:expr, $ring:expr, $fence_refs:expr, $plan:expr, $lists:expr,
+     $list_refs:expr) => {
+        gpu_wire::GpuTables {
+            resources: $resources,
+            views: $views,
+            programs: $programs,
+            pipelines: $pipelines,
+            fences: $fences,
+            surfaces: $surfaces,
+            outcomes: $ring,
+            fence_refs: $fence_refs,
+            plan: $plan,
+            lists: $lists,
+            list_refs: $list_refs,
+            // No catalogue programs are executed here.
+            catalogue: &[],
+        }
+    };
+}
+
 impl GpuProvider {
     /// Drain the worker's answers and apply them to the device.
     fn apply_worker_results(&mut self) {
@@ -1576,7 +2931,7 @@ impl GpuProvider {
                 Ok(Done::Ready(facts)) => {
                     fluxor_host_lane::info!(
                         "{} via {} — align {} B, workgroup {}x{}x{}, {} \
-                         bindings, f16 {}, timestamps {}",
+                         bindings, f16 {}, features {:#010x}",
                         facts.name,
                         facts.driver,
                         facts.limits.min_align,
@@ -1585,7 +2940,7 @@ impl GpuProvider {
                         facts.limits.max_workgroup[2],
                         facts.limits.max_bindings,
                         facts.limits.arith_types[gpu_wire::ARITH_F16] & gpu_wire::ARITH_NATIVE != 0,
-                        facts.limits.features & gpu_wire::FEATURE_TIMESTAMP != 0,
+                        facts.limits.features,
                     );
                     st.limits = facts.limits;
                     st.live = true;
@@ -1621,20 +2976,19 @@ impl GpuProvider {
             pipelines,
             fences,
             surfaces,
+            fence_refs,
+            plan,
+            lists,
+            list_refs,
             saved,
             pending_bytes,
             ..
         } = st;
         let mut dev = gpu_wire::GpuDevice::restore(
-            gpu_wire::GpuTables {
-                resources,
-                views,
-                programs,
-                pipelines,
-                fences,
-                surfaces,
-                outcomes: ring,
-            },
+            tables!(
+                resources, views, programs, pipelines, fences, surfaces, ring, fence_refs, plan,
+                lists, list_refs
+            ),
             *limits,
             gpu_wire::BACKEND_WGPU_NATIVE,
             1,
@@ -1682,8 +3036,13 @@ impl GpuProvider {
             pipelines,
             fences,
             surfaces,
+            fence_refs,
+            plan,
+            lists,
+            list_refs,
             saved,
             packs,
+            items,
             out,
             faulted,
             deferred,
@@ -1692,15 +3051,10 @@ impl GpuProvider {
         } = self;
 
         let mut dev = gpu_wire::GpuDevice::restore(
-            gpu_wire::GpuTables {
-                resources,
-                views,
-                programs,
-                pipelines,
-                fences,
-                surfaces,
-                outcomes: ring,
-            },
+            tables!(
+                resources, views, programs, pipelines, fences, surfaces, ring, fence_refs, plan,
+                lists, list_refs
+            ),
             *limits,
             gpu_wire::BACKEND_WGPU_NATIVE,
             1,
@@ -1718,13 +3072,19 @@ impl GpuProvider {
         drain_pending_bytes(&mut dev, pending_bytes);
         gpu_wire::flush_outcomes(&mut dev, out_buf, out, &mut write);
 
+        let mut state = Translate {
+            to_worker,
+            packs,
+            items,
+            deferred,
+        };
         gpu_wire::pump_admit(
             &mut dev,
             OWNER,
             cmd,
             cmd_len,
             faulted,
-            |dev, record, work| translate(dev, to_worker, packs, deferred, record, work),
+            |dev, record, work| translate(dev, &mut state, record, work),
         );
 
         // Dependencies settle, then anything now runnable goes to the device.
@@ -1803,6 +3163,15 @@ fn drain_pending_bytes(
     }
 }
 
+/// What translation needs beside the device: the worker, the pack and list
+/// assembly, and the plans waiting on their dependencies.
+struct Translate<'a> {
+    to_worker: &'a Sender<Job>,
+    packs: &'a mut ProgramPacks,
+    items: &'a mut ItemLists,
+    deferred: &'a mut HashMap<u16, Vec<ExecItem>>,
+}
+
 /// Turn one admitted request into an owned job for the worker.
 ///
 /// Everything crossing the thread boundary is copied here, because the record
@@ -1811,18 +3180,17 @@ fn drain_pending_bytes(
 /// hiding. Answers whether admission may continue past this record.
 fn translate(
     dev: &mut gpu_wire::GpuDevice<'_>,
-    to_worker: &Sender<Job>,
-    packs: &mut ProgramPacks,
-    deferred: &mut HashMap<u16, Vec<ExecItem>>,
+    st: &mut Translate<'_>,
     record: &[u8],
     work: gpu_wire::Work,
 ) -> bool {
+    use gpu_wire::Work;
     let ProgramPacks {
         cursor: pack,
         buf: pack_buf,
         source: program_source,
-    } = packs;
-    use gpu_wire::Work;
+    } = &mut *st.packs;
+    let to_worker = st.to_worker;
     // A fence slot is reused as soon as it is released, and a plan left
     // under its index outlives it: the fence that never reached
     // `next_ready` — cancelled, or poisoned by a dependency — left one
@@ -1830,12 +3198,20 @@ fn translate(
     // another request's work. So the index is cleared the moment it names
     // something new, before the arms below put anything under it.
     if let Some(fence) = work.fence() {
-        deferred.remove(&fence);
+        st.deferred.remove(&fence);
     }
     let send = |dev: &mut gpu_wire::GpuDevice<'_>, fence: u16, job: Job| {
         dev.mark_running(fence);
         if to_worker.send(job).is_err() {
             dev.fail(fence, gpu_wire::REASON_DEVICE_LOST, 0);
+        }
+    };
+    // Settled here, with nothing for the device to do.
+    let settle = |dev: &mut gpu_wire::GpuDevice<'_>, fence: u16, r: Result<(), (u16, u32)>| {
+        dev.mark_running(fence);
+        match r {
+            Ok(()) => dev.complete(fence, 0),
+            Err((reason, detail)) => dev.fail(fence, reason, detail),
         }
     };
 
@@ -1846,21 +3222,16 @@ fn translate(
             // The kind comes from the slot the core filled, not from which
             // arm matched: a texture has to become a texture, because a
             // buffer cannot be a render attachment or be sampled.
-            let Some(r) = dev.resource(slot) else {
-                dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, slot as u32);
+            let Some(res) = dev.resource(slot).copied() else {
+                dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, u32::from(slot));
                 return true;
             };
-            let job = Job::CreateResource {
-                fence,
-                slot,
-                kind: r.kind,
-                size: r.size,
-                usage: r.usage,
-                width: r.width,
-                height: r.height,
-                format: r.format,
-            };
-            send(dev, fence, job);
+            send(dev, fence, Job::CreateResource { fence, slot, res });
+            true
+        }
+
+        Work::CreateSampler { fence, slot, desc } => {
+            send(dev, fence, Job::CreateSampler { fence, slot, desc });
             true
         }
 
@@ -1870,8 +3241,7 @@ fn translate(
             if dev.resource_free_pending(slot) || dev.resource(slot).is_none_or(|r| !r.live) {
                 send(dev, fence, Job::DestroyResource { fence, slot });
             } else {
-                dev.mark_running(fence);
-                dev.complete(fence, 0);
+                settle(dev, fence, Ok(()));
             }
             true
         }
@@ -1925,7 +3295,7 @@ fn translate(
                         dev.fail(fence, gpu_wire::REASON_BAD_PROGRAM, 0);
                     }
                 },
-                Err(e) => dev.fail(fence, gpu_wire::REASON_BAD_PROGRAM, e as u32),
+                Err(e) => dev.fail(fence, gpu_wire::REASON_BAD_PROGRAM, u32::from(e)),
             }
             true
         }
@@ -1936,9 +3306,12 @@ fn translate(
             program,
         } => {
             if !program_source.contains_key(&program) {
-                dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, program as u32);
+                dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, u32::from(program));
                 return true;
             }
+            let bindings = dev.program(program).map_or_else(Vec::new, |p| {
+                p.bindings[..usize::from(p.binding_count)].to_vec()
+            });
             // The pipeline kind and its state blob are read back out of the
             // record. The core validated both and does not carry the state
             // forward, because only a backend has any use for it.
@@ -1968,6 +3341,7 @@ fn translate(
                     fence,
                     slot,
                     program,
+                    bindings,
                     raster,
                 },
             );
@@ -2034,15 +3408,39 @@ fn translate(
             items_len,
             ..
         } => {
-            match plan_submission(dev, record, items_offset, items_len) {
+            match plan_submission(dev, st.items, record, items_offset, items_len) {
+                // Held until its dependencies settle: the record it was
+                // decoded from is gone by then, so the plan has to outlive it.
                 Some(items) => {
-                    // Held until its dependencies settle: the record it was
-                    // decoded from is gone by then, so the plan has to outlive
-                    // it.
-                    deferred.insert(fence, items);
+                    st.deferred.insert(fence, items);
                 }
                 None => dev.fail(fence, gpu_wire::REASON_BAD_HANDLE, 0),
             }
+            true
+        }
+
+        Work::LoadItemList {
+            fence,
+            slot,
+            chunk_offset,
+            payload_offset,
+            chunk_len,
+        } => {
+            let r = load_list_chunk(
+                dev,
+                st.items,
+                slot,
+                chunk_offset,
+                record.get(payload_offset..payload_offset + chunk_len),
+            );
+            settle(dev, fence, r);
+            true
+        }
+
+        Work::ReleaseItemList { fence, slot } => {
+            st.items.ready.remove(&slot);
+            st.items.assembling.remove(&slot);
+            settle(dev, fence, Ok(()));
             true
         }
 
@@ -2052,26 +3450,26 @@ fn translate(
             // No preemption is advertised, so there is nothing to ask the
             // device for. The disposition the core already reported is the
             // truth: the work runs, only its publication is suppressed.
-            dev.mark_running(fence);
-            dev.complete(fence, 0);
+            settle(dev, fence, Ok(()));
             true
         }
 
-        Work::Reset { fence, .. } => {
+        Work::Reset { .. } => {
             // The core has already terminated every other outstanding request
             // with `DEVICE_LOST`, bumped the epoch and retired every handle.
             // What is left is the physical half: drain the device and drop the
-            // objects the old epoch's handles named. Plans held for fences
-            // that will never run go with them — a fence slot reused in the
-            // new epoch must not find the old epoch's work under its index.
+            // objects the old epoch's handles named. Plans and lists held for
+            // the old epoch go with them — a slot reused in the new epoch
+            // must not find the old epoch's work under its index.
             //
             // Dispatched from the step's ready loop like a drain, not sent
             // from here, so one place decides when a fence's work reaches the
             // device. Admission stops at this record: anything admitted after
             // it belongs to the new epoch, and its objects would reach the
             // worker ahead of the reset job and be destroyed by it.
-            let _ = fence;
-            deferred.clear();
+            st.deferred.clear();
+            st.items.ready.clear();
+            st.items.assembling.clear();
             program_source.clear();
             false
         }
@@ -2087,6 +3485,43 @@ fn translate(
     }
 }
 
+/// Absorb one chunk of a retained list and, once every declared byte is in,
+/// have the core validate the whole. The list's bytes are kept only once the
+/// core has made it executable.
+fn load_list_chunk(
+    dev: &mut gpu_wire::GpuDevice<'_>,
+    lists: &mut ItemLists,
+    slot: u16,
+    chunk_offset: u32,
+    chunk: Option<&[u8]>,
+) -> Result<(), (u16, u32)> {
+    let chunk = chunk.ok_or((gpu_wire::REASON_MALFORMED, 0))?;
+    let declared = dev.list(slot).map_or(0, |l| l.declared);
+    let at = chunk_offset as usize;
+    let end = at + chunk.len();
+    if end > declared as usize || declared > ITEM_LIST_BYTES {
+        lists.assembling.remove(&slot);
+        return Err((gpu_wire::REASON_RESOURCE_EXHAUSTED, declared));
+    }
+    let buf = lists.assembling.entry(slot).or_default();
+    if at == 0 {
+        // The first chunk of a list; whatever a failed earlier assembly at
+        // this slot left behind is not part of it.
+        buf.clear();
+    }
+    if buf.len() < end {
+        buf.resize(end, 0);
+    }
+    buf[at..end].copy_from_slice(chunk);
+    if dev.list_outstanding(slot) != 0 {
+        return Ok(());
+    }
+    let bytes = lists.assembling.remove(&slot).unwrap_or_default();
+    dev.finish_item_list(slot, &bytes)?;
+    lists.ready.insert(slot, bytes);
+    Ok(())
+}
+
 /// Resolve a validated submission into slot-addressed work.
 ///
 /// Admission already proved every handle, range, alignment, usage and right;
@@ -2095,115 +3530,417 @@ fn translate(
 /// caller error.
 fn plan_submission(
     dev: &gpu_wire::GpuDevice<'_>,
+    lists: &ItemLists,
     record: &[u8],
     items_offset: usize,
     items_len: usize,
 ) -> Option<Vec<ExecItem>> {
     let walk = dev.items(record, items_offset, items_len);
-    let bytes = walk.bytes();
     let mut out = Vec::new();
-    for item in dev.items(record, items_offset, items_len) {
-        match item {
-            gpu_wire::SubmitItem::Dispatch {
+    plan_items(dev, lists, walk.bytes(), &mut out, true)?;
+    Some(out)
+}
+
+/// Resolve one item stream — a submission's, or a retained list's executed
+/// from it — appending to `out`. A list is walked in place every time it is
+/// executed, so its handles resolve against the tables as they stand now.
+fn plan_items(
+    dev: &gpu_wire::GpuDevice<'_>,
+    lists: &ItemLists,
+    bytes: &[u8],
+    out: &mut Vec<ExecItem>,
+    top: bool,
+) -> Option<()> {
+    use gpu_wire::SubmitItem as S;
+    let acc = gpu_wire::ItemWalk::over(bytes);
+    for item in gpu_wire::ItemWalk::over(bytes) {
+        let planned = match item {
+            S::Dispatch {
                 pipeline,
                 binds_offset,
                 bind_count,
+                dyn_offset,
+                dyn_count,
                 groups,
-            } => {
-                let pslot = dev.slot_of(pipeline, gpu_wire::KIND_PIPELINE, OWNER)?;
-                let binds = resolve_binds(dev, bytes, binds_offset, bind_count)?;
-                out.push(ExecItem::Dispatch {
-                    pipeline: pslot,
-                    binds,
-                    groups,
-                });
+            } => ExecItem::Dispatch {
+                bound: bound(
+                    dev,
+                    &acc,
+                    pipeline,
+                    (binds_offset, bind_count),
+                    (dyn_offset, dyn_count),
+                )?,
+                groups,
+            },
+            S::DispatchIndirect {
+                pipeline,
+                binds_offset,
+                bind_count,
+                dyn_offset,
+                dyn_count,
+                args,
+                offset,
+            } => ExecItem::DispatchIndirect {
+                bound: bound(
+                    dev,
+                    &acc,
+                    pipeline,
+                    (binds_offset, bind_count),
+                    (dyn_offset, dyn_count),
+                )?,
+                args: args_at(dev, args, offset)?,
+            },
+            S::Copy { src, dst, len } => {
+                let (src, src_offset, _) = view_range(dev, src)?;
+                let (dst, dst_offset, _) = view_range(dev, dst)?;
+                ExecItem::Copy {
+                    src,
+                    src_offset,
+                    dst,
+                    dst_offset,
+                    len,
+                }
             }
-            gpu_wire::SubmitItem::BeginPass {
+            S::CopyBufferTexture { src, dst, extent } => ExecItem::BufferToTexture {
+                src: buffer_loc(dev, &src)?,
+                dst: texture_loc(dev, &dst)?,
+                extent: [extent.width, extent.height, extent.depth_or_layers],
+            },
+            S::CopyTextureBuffer { src, dst, extent } => ExecItem::TextureToBuffer {
+                src: texture_loc(dev, &src)?,
+                dst: buffer_loc(dev, &dst)?,
+                extent: [extent.width, extent.height, extent.depth_or_layers],
+            },
+            S::CopyTextureTexture { src, dst, extent } => ExecItem::TextureToTexture {
+                src: texture_loc(dev, &src)?,
+                dst: texture_loc(dev, &dst)?,
+                extent: [extent.width, extent.height, extent.depth_or_layers],
+            },
+            S::BeginPass {
                 target,
                 flags,
                 clear,
-            } => {
-                // The pass target is a resource handle, not a view: a render
-                // attachment is the whole texture.
-                let slot = dev.slot_of(target, gpu_wire::KIND_TEXTURE, OWNER)?;
-                out.push(ExecItem::BeginPass {
-                    target: slot,
-                    flags,
-                    clear,
-                });
-            }
-            gpu_wire::SubmitItem::Draw {
+            } => ExecItem::BeginPass {
+                // The pass target is a resource handle, not a view: a
+                // provider-attached pass renders into the whole texture.
+                target: dev.slot_of(target, gpu_wire::KIND_TEXTURE, OWNER)?,
+                flags,
+                clear,
+            },
+            S::BeginPassExt {
+                at,
+                colour_count,
+                flags,
+                ..
+            } => begin_pass_ext(dev, &acc, at, colour_count, flags)?,
+            S::Draw {
                 pipeline,
                 binds_offset,
                 bind_count,
+                dyn_offset,
+                dyn_count,
                 vertex,
                 index,
                 first,
                 count,
                 instances,
-            } => {
-                let pslot = dev.slot_of(pipeline, gpu_wire::KIND_PIPELINE, OWNER)?;
-                let binds = resolve_binds(dev, bytes, binds_offset, bind_count)?;
-                let geometry = |h: u64| -> Option<(u16, u64, u64)> {
-                    let v = dev.slot_of(h, gpu_wire::KIND_VIEW, OWNER)?;
-                    dev.view_range(v)
-                };
-                let vertex = geometry(vertex)?;
-                // A draw with no index buffer names the null handle, which is
-                // not a handle that failed to resolve.
-                let index = if index == gpu_wire::HANDLE_NONE {
+            } => ExecItem::Draw {
+                bound: bound(
+                    dev,
+                    &acc,
+                    pipeline,
+                    (binds_offset, bind_count),
+                    (dyn_offset, dyn_count),
+                )?,
+                vertex: vec![view_range(dev, vertex)?],
+                // A draw with no index buffer names the null handle, which
+                // is not a handle that failed to resolve.
+                index: if index == gpu_wire::HANDLE_NONE {
                     None
                 } else {
-                    Some(geometry(index)?)
-                };
-                out.push(ExecItem::Draw {
-                    pipeline: pslot,
-                    binds,
-                    vertex,
-                    index,
-                    first,
-                    count,
-                    instances,
-                });
+                    Some((view_range(dev, index)?, gpu_wire::INDEX_U32))
+                },
+                first,
+                count,
+                base_vertex: 0,
+                first_instance: 0,
+                instances,
+            },
+            S::DrawExt {
+                pipeline,
+                binds_offset,
+                bind_count,
+                dyn_offset,
+                dyn_count,
+                index_format,
+                vb_offset,
+                vb_count,
+                index,
+                first,
+                count,
+                base_vertex,
+                first_instance,
+                instances,
+            } => ExecItem::Draw {
+                bound: bound(
+                    dev,
+                    &acc,
+                    pipeline,
+                    (binds_offset, bind_count),
+                    (dyn_offset, dyn_count),
+                )?,
+                vertex: streams(dev, &acc, vb_offset, vb_count)?,
+                index: index_stream(dev, index, index_format).ok()?,
+                first,
+                count,
+                base_vertex,
+                first_instance,
+                instances,
+            },
+            S::DrawIndirect {
+                pipeline,
+                binds_offset,
+                bind_count,
+                dyn_offset,
+                dyn_count,
+                index_format,
+                vb_offset,
+                vb_count,
+                index,
+                args,
+                offset,
+                draw_count,
+                stride,
+            } => ExecItem::DrawIndirect {
+                bound: bound(
+                    dev,
+                    &acc,
+                    pipeline,
+                    (binds_offset, bind_count),
+                    (dyn_offset, dyn_count),
+                )?,
+                vertex: streams(dev, &acc, vb_offset, vb_count)?,
+                index: index_stream(dev, index, index_format).ok()?,
+                args: args_at(dev, args, offset)?,
+                draw_count,
+                stride,
+            },
+            S::ExecuteList { list } => {
+                // The core refuses a list inside a list; a nested one here
+                // would be the two layers disagreeing.
+                if !top {
+                    return None;
+                }
+                let slot = dev.slot_of(list, gpu_wire::KIND_ITEM_LIST, OWNER)?;
+                plan_items(dev, lists, lists.ready.get(&slot)?, out, false)?;
+                continue;
             }
-            gpu_wire::SubmitItem::EndPass => out.push(ExecItem::EndPass),
-            gpu_wire::SubmitItem::Copy { src, dst, len } => {
-                let s = dev.slot_of(src, gpu_wire::KIND_VIEW, OWNER)?;
-                let d = dev.slot_of(dst, gpu_wire::KIND_VIEW, OWNER)?;
-                let (src_slot, src_offset, _) = dev.view_range(s)?;
-                let (dst_slot, dst_offset, _) = dev.view_range(d)?;
-                out.push(ExecItem::Copy {
-                    src: src_slot,
-                    src_offset,
-                    dst: dst_slot,
-                    dst_offset,
-                    len,
-                });
-            }
-        }
+            S::EndPass => ExecItem::EndPass,
+        };
+        out.push(planned);
     }
-    Some(out)
+    Some(())
 }
 
-/// Resolve a submission item's bindings into slot-addressed buffer ranges.
-///
-/// The pack's binding slot IS the shader's `@binding` index: one number,
-/// declared once in the manifest and used unchanged here. Dispatches and
-/// draws bind identically, which is why they share this.
-fn resolve_binds(
+/// A view's resource slot and absolute byte range.
+fn view_range(dev: &gpu_wire::GpuDevice<'_>, view: u64) -> Option<Range> {
+    let v = dev.slot_of(view, gpu_wire::KIND_VIEW, OWNER)?;
+    dev.view_range(v)
+}
+
+/// The argument record of an indirect item: its buffer slot and absolute
+/// byte offset.
+fn args_at(dev: &gpu_wire::GpuDevice<'_>, view: u64, offset: u64) -> Option<(u16, u64)> {
+    let (slot, base, _) = view_range(dev, view)?;
+    Some((slot, base + offset))
+}
+
+/// A texture view's slot table entry.
+fn texture_view(dev: &gpu_wire::GpuDevice<'_>, view: u64) -> Option<gpu_wire::ViewSlot> {
+    let v = dev.slot_of(view, gpu_wire::KIND_VIEW, OWNER)?;
+    dev.t
+        .views
+        .get(usize::from(v))
+        .copied()
+        .filter(|v| v.live && v.texture)
+}
+
+fn buffer_loc(dev: &gpu_wire::GpuDevice<'_>, bc: &gpu_wire::BufferCopy) -> Option<BufferLoc> {
+    let (slot, base, _) = view_range(dev, bc.view)?;
+    Some(BufferLoc {
+        slot,
+        offset: base + bc.offset,
+        bytes_per_row: bc.bytes_per_row,
+        rows_per_image: bc.rows_per_image,
+    })
+}
+
+/// The texture side of a copy, with the view's base mip and layer applied:
+/// the item's mip and layer are relative to its view.
+fn texture_loc(dev: &gpu_wire::GpuDevice<'_>, tc: &gpu_wire::TextureCopy) -> Option<TextureLoc> {
+    let v = texture_view(dev, tc.view)?;
+    let res = dev.resource(v.resource)?;
+    let z = if res.dimension == gpu_wire::TEXTURE_DIM_3D {
+        tc.z
+    } else {
+        v.base_layer + tc.z
+    };
+    Some(TextureLoc {
+        slot: v.resource,
+        mip: u32::from(v.base_mip) + tc.mip,
+        origin: [tc.x, tc.y, z],
+        aspect: tc.aspect,
+    })
+}
+
+/// The vertex buffers of an extended or indirect draw, in buffer order.
+fn streams(
     dev: &gpu_wire::GpuDevice<'_>,
-    bytes: &[u8],
-    binds_offset: usize,
-    bind_count: usize,
-) -> Option<Vec<(u32, u16, u64, u64)>> {
+    acc: &gpu_wire::ItemWalk<'_>,
+    vb_offset: usize,
+    vb_count: usize,
+) -> Option<Vec<Range>> {
+    (0..vb_count)
+        .map(|i| view_range(dev, acc.vertex_view(vb_offset, i)?))
+        .collect()
+}
+
+/// A draw's index stream: absent with `INDEX_NONE`, otherwise the range its
+/// view names, or `Err` when that view no longer resolves.
+fn index_stream(
+    dev: &gpu_wire::GpuDevice<'_>,
+    index: u64,
+    format: u8,
+) -> Result<Option<(Range, u8)>, Unresolved> {
+    if format == gpu_wire::INDEX_NONE {
+        return Ok(None);
+    }
+    let range = view_range(dev, index).ok_or(Unresolved)?;
+    Ok(Some((range, format)))
+}
+
+/// A handle an admitted item named no longer resolves.
+struct Unresolved;
+
+/// Resolve an item's pipeline, bindings and dynamic offsets.
+///
+/// Each binding is resolved by what the program declared for its slot: a
+/// buffer is a byte range — the dynamic window of `min_size` bytes from the
+/// view's start for a dynamic binding, the whole view otherwise — a texture
+/// is the subresource range its view names, and a sampler is a sampler.
+fn bound(
+    dev: &gpu_wire::GpuDevice<'_>,
+    acc: &gpu_wire::ItemWalk<'_>,
+    pipeline: u64,
+    (binds_offset, bind_count): (usize, usize),
+    (dyn_offset, dyn_count): (usize, usize),
+) -> Option<Bound> {
+    let pslot = dev.slot_of(pipeline, gpu_wire::KIND_PIPELINE, OWNER)?;
+    let program = dev.pipeline(pslot)?.program;
+    let p = dev.program(program)?;
+    let decls = &p.bindings[..usize::from(p.binding_count)];
     let mut binds = Vec::with_capacity(bind_count);
     for i in 0..bind_count {
-        let e = binds_offset + i * gpu_wire::BIND_ENTRY_LEN;
-        let slot = le::u16_at(bytes, e)?;
-        let view = le::u64_at(bytes, e + 4)?;
-        let vslot = dev.slot_of(view, gpu_wire::KIND_VIEW, OWNER)?;
-        let (res, offset, len) = dev.view_range(vslot)?;
-        binds.push((slot as u32, res, offset, len));
+        let (slot, handle) = acc.binding(binds_offset, i)?;
+        let decl = decls.iter().find(|b| b.slot == slot)?;
+        let binding = u32::from(slot);
+        binds.push(match decl.kind {
+            gpu_wire::BIND_TEXTURE | gpu_wire::BIND_STORAGE_TEXTURE => {
+                let v = texture_view(dev, handle)?;
+                Bind::Texture {
+                    binding,
+                    slot: v.resource,
+                    shape: ViewShape::of(&v),
+                }
+            }
+            gpu_wire::BIND_SAMPLER => Bind::Sampler {
+                binding,
+                slot: dev.slot_of(handle, gpu_wire::KIND_SAMPLER, OWNER)?,
+            },
+            _ => {
+                let (res, offset, len) = view_range(dev, handle)?;
+                let size = if decl.access & gpu_wire::BIND_FLAG_DYNAMIC != 0 {
+                    u64::from(decl.min_size)
+                } else {
+                    len
+                };
+                Bind::Buffer {
+                    binding,
+                    slot: res,
+                    offset,
+                    size,
+                }
+            }
+        });
     }
-    Some(binds)
+    // wgpu wants the bind group's entries in any order but its dynamic
+    // offsets in binding order, which is the order the contract carries.
+    binds.sort_by_key(Bind::binding);
+    let dynamic = (0..dyn_count)
+        .map(|i| acc.dynamic(dyn_offset, i))
+        .collect::<Option<Vec<u32>>>()?;
+    Some(Bound {
+        pipeline: pslot,
+        binds,
+        dynamic,
+    })
+}
+
+/// Resolve an explicit pass's attachments, viewport and scissor.
+fn begin_pass_ext(
+    dev: &gpu_wire::GpuDevice<'_>,
+    acc: &gpu_wire::ItemWalk<'_>,
+    at: usize,
+    colour_count: usize,
+    flags: u8,
+) -> Option<ExecItem> {
+    let mut colour = Vec::with_capacity(colour_count);
+    for i in 0..colour_count {
+        let c = acc.pass_colour(at, i)?;
+        let v = texture_view(dev, c.view)?;
+        let resolve = if c.resolve == gpu_wire::HANDLE_NONE {
+            None
+        } else {
+            let r = texture_view(dev, c.resolve)?;
+            Some((r.resource, ViewShape::of(&r)))
+        };
+        colour.push(ColourOut {
+            slot: v.resource,
+            shape: ViewShape::of(&v),
+            resolve,
+            clear: (c.load == gpu_wire::LOAD_CLEAR).then(|| c.clear.map(f32::from_bits)),
+            store: c.store == gpu_wire::STORE_STORE,
+        });
+    }
+    let d = acc.pass_depth(at, colour_count)?;
+    let depth = if d.view == gpu_wire::HANDLE_NONE {
+        None
+    } else {
+        let v = texture_view(dev, d.view)?;
+        Some(DepthOut {
+            slot: v.resource,
+            shape: ViewShape::of(&v),
+            depth_clear: (d.depth_load == gpu_wire::LOAD_CLEAR)
+                .then(|| f32::from_bits(d.depth_clear)),
+            depth_store: d.depth_store == gpu_wire::STORE_STORE,
+            stencil_clear: (d.stencil_load == gpu_wire::LOAD_CLEAR).then_some(d.stencil_clear),
+            stencil_store: d.stencil_store == gpu_wire::STORE_STORE,
+        })
+    };
+    let viewport = if flags & gpu_wire::PASS_EXT_VIEWPORT != 0 {
+        Some(acc.pass_viewport(at, colour_count)?)
+    } else {
+        None
+    };
+    let scissor = if flags & gpu_wire::PASS_EXT_SCISSOR != 0 {
+        Some(acc.pass_scissor(at, colour_count)?)
+    } else {
+        None
+    };
+    Some(ExecItem::BeginPassExt {
+        colour,
+        depth,
+        viewport,
+        scissor,
+    })
 }

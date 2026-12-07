@@ -375,8 +375,10 @@ files = [
     "tests/harness/tests/common/object_exchange_rig.rs",
     "tests/harness/tests/font_bake.rs",
     "tests/harness/tests/font_bake_chars.rs",
+    "tests/harness/tests/font_bake_cmap.rs",
     "tests/harness/tests/font_bake_colour.rs",
     "tests/harness/tests/font_bake_outlines.rs",
+    "tests/harness/tests/font_bake_variations.rs",
     "tests/harness/tests/rescue_tunnel_core.rs",
     "tests/harness/tests/tls_label_identity.rs",
 ]

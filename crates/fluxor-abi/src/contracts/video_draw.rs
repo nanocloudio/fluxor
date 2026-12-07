@@ -348,12 +348,14 @@
 // deviation `sigma`, painted in `colour` by the solid rule. `inset` 0
 // paints the blurred shape; 1 paints `rect` (with `radii`) minus the
 // blurred shape inset by `spread`; other values are BadValue. The coverage
-// is the reference `coverage::shadow`, evaluated per pixel (no buffer, so
-// it bands; 0 beyond 4 sigma of the shape's edge). `sigma` is
-// 0..=SHADOW_SIGMA_MAX (256 pixels) and `spread` within ±PATH_COORD_MAX
-// (BadGeometry). sigma = spread = inset = 0 is byte-identical to
-// FILL_RRECT. Faults UnderTransform under a non-translation matrix. Needs
-// `shadow`.
+// is the reference `coverage::shadow`, evaluated per pixel with no buffer:
+// the rectangle's blur is the Gaussian's product exactly, and the corners'
+// cut is integrated over 16 strips of each corner band within 4 sigma
+// (within about a level of the exact convolution); 0 beyond 4 sigma of
+// the shape's edge. `sigma` is 0..=SHADOW_SIGMA_MAX (256 pixels) and
+// `spread` within ±PATH_COORD_MAX (BadGeometry). sigma = spread = inset
+// = 0 is byte-identical to FILL_RRECT. Faults UnderTransform under a
+// non-translation matrix. Needs `shadow`.
 //
 // DASHES. STROKE_PATH_DASHED strokes as STROKE_PATH does, cut into dashes:
 // `count` is even and 2..=DASH_MAX (BadValue; a producer doubles an odd SVG

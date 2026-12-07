@@ -26,6 +26,7 @@
 //       onPanic: (msg) => stopLoop(),            // optional
 //       onCanvasFrame: (w, h) => {},             // optional
 //       onAccessibility: (m) => mirror.handle(m), // required for the mirror
+//       onNavigate: (m) => worker-side relay,      // optional; on the page it follows
 //       canvasContainer: stage,                   // required for canvas
 //     });
 //     const { instance } = await WebAssembly.instantiate(bytes, imports);
@@ -256,6 +257,79 @@ registerProcessor('pcm-ring', PcmRing);
   // on the main thread. `onLog(level, msg)` surfaces once-per-second stats. Do
   // NOT reintroduce a block scheduler or a deep buffer — the ring is shallow
   // (~40ms) and clock-locked, so it's low-latency AND drift-free.
+  // The kernel step pump, shared by the Worker and the main-thread page.
+  // `kernel_step` returns the scheduler's sleep in µs: 0 while work is
+  // pending (a module bursting, a wake latched), else the pass engine's
+  // deadline, which a graph's adaptive idle (`adaptive_flags` bit 0) relaxes
+  // to its `tick_max_us`. A burst steps until `budgetMs` or `stepMax`, or
+  // until a step asks to sleep `IDLE_SLEEP_MIN_US` or longer; then the pump
+  // sleeps on a timer for that long, and `wake()` (input, a message from the
+  // page) ends the sleep at once. A shorter sleep yields through a
+  // MessageChannel and steps again, as a tick faster than the browser's timer
+  // clamp needs. Host completions (a fetch, a decode, a GPU map) are seen at
+  // the next step, within one deadline.
+  //   o.step()          one kernel_step; returns its sleep, µs
+  //   o.budgetMs        most time one burst holds the thread
+  //   o.stepMax         most steps one burst runs
+  //   o.onTrap(err)     a step threw; the pump stops
+  //   o.onPerf(stats)   every ~2 s: { ticksPerSec, bursts, budgetBound, sleeps }
+  const IDLE_SLEEP_MIN_US = 4000;
+  function makePump(o) {
+    const ch = new MessageChannel();
+    let timer = 0, sleeping = false, stopped = false, posted = false;
+    let diagTicks = 0, diagBursts = 0, diagBudgetBound = 0, diagSleeps = 0;
+    let diagLast = performance.now();
+    function post() {
+      if (posted) return;
+      posted = true;
+      ch.port2.postMessage(0);
+    }
+    function burst() {
+      posted = false;
+      sleeping = false;
+      timer = 0;
+      if (stopped) return;
+      const start = performance.now();
+      let i = 0, sleepUs = 0, bound = true;
+      for (; i < o.stepMax; i++) {
+        try { sleepUs = o.step() >>> 0; diagTicks++; }
+        catch (err) { stopped = true; o.onTrap(err); return; }
+        if (sleepUs >= IDLE_SLEEP_MIN_US) { bound = false; break; }
+        if (performance.now() - start >= o.budgetMs) break;
+      }
+      diagBursts++;
+      if (bound) diagBudgetBound++;
+      const now = performance.now();
+      if (o.onPerf && now - diagLast >= 2000) {
+        const dt = (now - diagLast) / 1000;
+        o.onPerf({ ticksPerSec: Math.round(diagTicks / dt), bursts: diagBursts,
+                   budgetBound: diagBudgetBound, sleeps: diagSleeps });
+        diagTicks = 0; diagBursts = 0; diagBudgetBound = 0; diagSleeps = 0; diagLast = now;
+      }
+      if (sleepUs >= IDLE_SLEEP_MIN_US) {
+        sleeping = true;
+        diagSleeps++;
+        timer = setTimeout(burst, sleepUs / 1000);
+      } else {
+        post();
+      }
+    }
+    ch.port1.onmessage = burst;
+    return {
+      start: post,
+      // End a sleep now: something the kernel reads has arrived.
+      wake() {
+        if (!sleeping || stopped) return;
+        clearTimeout(timer);
+        sleeping = false;
+        timer = 0;
+        post();
+      },
+      stop() { stopped = true; if (timer) clearTimeout(timer); },
+      sleeping: () => sleeping,
+    };
+  }
+
   function createAudioScheduler(onLog) {
     onLog = onLog || (() => {});
     let audioCtx = null;
@@ -414,18 +488,23 @@ registerProcessor('pcm-ring', PcmRing);
         if (ctx.state === 'running') { removeUnlockListeners(); flushPending(); }
       }).catch(() => {});
     }
-    installUnlockListeners();
-    // Eager bring-up: create the context + worklet NOW and try to resume. With
-    // autoplay allowed (desktop with sound permission, kiosk, headless) the resume
-    // succeeds without any gesture; where it's blocked the context just stays
-    // suspended until the unlock listeners fire. This must NOT be lazy:
-    // host_audio_ready() backpressures PCM upstream until ready()==true, so a
-    // lazy "create the context on first host_audio_play" never fires. Without
-    // this eager kick, ready() could never become true and the producer would
-    // hold at the boot logo forever.
-    if (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) {
-      try { const ctx = ensureAudio(44100); ensureWorklet(ctx); ctx.resume().catch(() => {}); }
-      catch (e) { onLog(3, '[audio] eager init failed: ' + ((e && e.message) || e)); }
+    // Bring-up when a graph wires the sink (`wire`): create the context +
+    // worklet and try to resume. With autoplay allowed (desktop with sound
+    // permission, kiosk, headless) the resume succeeds without any gesture;
+    // where it's blocked the context stays suspended until the unlock
+    // listeners fire. It runs when the sink is bound, not on first PCM:
+    // host_audio_ready() backpressures PCM upstream until ready()==true, so
+    // "create the context on first host_audio_play" would never fire. A page
+    // whose graph has no audio sink creates no AudioContext.
+    let wired = false;
+    function wire() {
+      if (wired) return;
+      wired = true;
+      installUnlockListeners();
+      if (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) {
+        try { const ctx = ensureAudio(44100); ensureWorklet(ctx); ctx.resume().catch(() => {}); }
+        catch (e) { onLog(3, '[audio] eager init failed: ' + ((e && e.message) || e)); }
+      }
     }
     let audioPlayCalls = 0, audioPlayBytesAccepted = 0, audioPlayLastSurfaced = 0, audioPeakAbs = 0;
     function surfaceAudioStats() {
@@ -465,6 +544,10 @@ registerProcessor('pcm-ring', PcmRing);
       audioPeakAbs = 0;
     }
     return {
+      // The graph has an audio sink: bring the context up (once).
+      wire,
+      // Whether `wire` has run.
+      wired: () => wired,
       // Schedule a block of interleaved Int16 PCM. `bytes` = the source byte count
       // for the stats (the in-process path passes the wasm byte length; the Worker
       // bridge can omit it). Converts to stereo-interleaved Float32 and hands it to
@@ -2131,6 +2214,49 @@ registerProcessor('pcm-ring', PcmRing);
   }
   // ── End of the accessibility mirror ───────────────────────────────
 
+  // ── Navigation (wasm_browser_navigate) ───────────────────────────────
+  //
+  // The kernel may step in a Worker, where no module reaches the page's
+  // location, so a module's navigation request is followed here, on the
+  // page. `m` is `{ type: 'navigate', target, url }`: target 0 opens the
+  // URL in this tab, 1 in a new tab. The URL is resolved against the
+  // document's; only an http or https result is followed, anything else is
+  // dropped and logged. A new tab is opened `noopener`, and only while the
+  // page holds a user activation (the pointer or key event that caused the
+  // request, forwarded to the kernel moments before); without one, where
+  // the browser would block the tab, the URL opens in this tab. `env`
+  // replaces the page's own `document.baseURI`, `navigator.userActivation`,
+  // `window.open`, `location.assign` and log for a test. Answers what it
+  // did: 'same', 'new' or 'dropped'.
+  function followNavigation(m, env) {
+    const e = env || {};
+    const log = e.log || ((_lvl, msg) => console.warn(msg));
+    const base = e.baseURI !== undefined ? e.baseURI
+      : (typeof document !== 'undefined' ? document.baseURI : undefined);
+    let url;
+    try {
+      url = new URL(String(m && m.url), base);
+    } catch (_) {
+      log(2, 'navigate: dropped a URL that does not parse');
+      return 'dropped';
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      log(2, `navigate: dropped a ${url.protocol} URL; only http and https are followed`);
+      return 'dropped';
+    }
+    const activation = e.userActivation !== undefined ? e.userActivation
+      : (typeof navigator !== 'undefined' ? navigator.userActivation : undefined);
+    // A browser without the User Activation API is asked; it blocks the tab
+    // itself when it holds no activation.
+    const active = !activation || activation.isActive;
+    if (m.target === 1 && active) {
+      (e.open || ((href) => window.open(href, '_blank', 'noopener')))(url.href);
+      return 'new';
+    }
+    (e.assign || ((href) => window.location.assign(href)))(url.href);
+    return 'same';
+  }
+
   function buildHostImports(opts) {
     const o = opts || {};
     const getKernel = o.getKernel || (() => null);
@@ -3215,6 +3341,22 @@ registerProcessor('pcm-ring', PcmRing);
       },
     };
 
+    // ── Navigation bridge (wasm_browser_navigate) ───────────────────
+    //
+    // The module hands over each request it checked (target 0 or 1, a
+    // UTF-8 URL within its bound). `onNavigate({ type: 'navigate', target,
+    // url })` carries it to the page: a `postMessage` from a Worker, which
+    // the page passes to `followNavigation`; on the page the default
+    // follows it directly.
+    const onNavigate = o.onNavigate
+      || ((m) => followNavigation(m, { log: onLog }));
+    const navigateShim = {
+      host_navigate: (target, ptr, len) => {
+        const url = new TextDecoder('utf-8', { fatal: false }).decode(cview(ptr, len));
+        onNavigate({ type: 'navigate', target: target >>> 0, url });
+      },
+    };
+
     // ── Accessibility mirror bridge (wasm_browser_accessibility) ─────
     //
     // The module checks tree batches where the kernel steps; the
@@ -3599,7 +3741,8 @@ registerProcessor('pcm-ring', PcmRing);
 
     // ── Audio sink (wasm_browser_audio) — delegates to the shared fixed-rate
     //    scheduler (createAudioScheduler, top of file), or to `o.audioOut`, an
-    //    object of the same shape (`schedule`, `ready`, `leadUs`, `played`): the
+    //    object of the same shape (`wire`, `schedule`, `ready`, `leadUs`,
+    //    `played`): the
     //    Worker's, which forwards PCM to the page's scheduler, so pacing never
     //    drifts between paths.
     const audioSched = o.audioOut || createAudioScheduler(onLog);
@@ -4412,7 +4555,11 @@ registerProcessor('pcm-ring', PcmRing);
           try {
             this.adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
             if (!this.adapter) throw new Error('no adapter');
-            const device = await this.adapter.requestDevice();
+            // Optional features are requested only where the adapter has
+            // them; the GPU service reports what the device then carries.
+            const requiredFeatures = ['indirect-first-instance']
+              .filter((f) => this.adapter.features && this.adapter.features.has(f));
+            const device = await this.adapter.requestDevice({ requiredFeatures });
             this.device = device;
             device.lost.then((info) => {
               // A lost device invalidates every object made from it. Bumping
@@ -5112,15 +5259,16 @@ registerProcessor('pcm-ring', PcmRing);
     // That is why it is short. A backend that re-checked the contract would be
     // a second implementation of it, and the two would disagree.
     const svcBuffers = new Map();   // slot -> GPUBuffer
-    const svcTextures = new Map();  // slot -> { texture, format, width, height }
-    // Depth attachments are pass-local: nothing outside a pass names, binds,
-    // copies or reads one back, so they are kept here by extent and reused
-    // rather than allocated per pass.
+    const svcTextures = new Map();  // slot -> { texture, format, bpp, width, height, layers, is3d, mips }
+    const svcSamplers = new Map();  // slot -> GPUSampler
+    // Depth attachments of the baseline pass are pass-local: nothing outside
+    // a pass names, binds, copies or reads one back, so they are kept here by
+    // extent and reused rather than allocated per pass.
     const svcDepths = new Map();    // "w,h" -> GPUTexture
     const svcModules = new Map();   // slot -> { module, entry }
-    const svcPipelines = new Map(); // slot -> { pipeline | null, state, raster }
+    const svcPipelines = new Map(); // slot -> { pipeline | null, state, raster, stencilRef }
     const svcTickets = new Map();   // ticket -> { state, error }
-    const svcReads = new Map();     // ticket -> { staging, span, lead, len, state }
+    const svcReads = new Map();     // ticket -> { staging, span, lead, len, state, levels }
     // 0 pending, 1 done, <0 failed — the same three answers everywhere here,
     // so a poller has one thing to understand.
     //
@@ -5130,11 +5278,214 @@ registerProcessor('pcm-ring', PcmRing);
     // occupant.
     const SVC_PENDING = 0, SVC_DONE = 1;
 
+    // The hand-off's numbers and the contract's, as literals: JavaScript
+    // cannot include Rust. Each is held equal to
+    // crates/fluxor-abi/src/wire/gpu_exec_wire.rs or
+    // crates/fluxor-abi/src/contracts/gpu.rs by
+    // tests/harness/tests/gpu_backend_wire.rs.
+    const EXEC_BIND_BUFFER = 0, EXEC_BIND_TEXTURE = 1, EXEC_BIND_STORAGE_TEXTURE = 2, EXEC_BIND_SAMPLER = 3;
+    const EXEC_BIND_LEN = 24, EXEC_STREAM_LEN = 20, EXEC_COLOUR_LEN = 60, EXEC_DEPTH_LEN = 32;
+    const EXEC_NO_SLOT = 0xFFFF;
+    const FMT_SAMPLE = 1, FMT_FILTER = 2, FMT_RENDER = 4, FMT_BLEND = 8, FMT_STORAGE = 16, FMT_COPY = 128;
+    const FACT_FORMATS = 104, FACT_LEN = 200;
+    const SVC_SFRB = FMT_SAMPLE | FMT_FILTER | FMT_RENDER | FMT_BLEND;
+    const SVC_SR = FMT_SAMPLE | FMT_RENDER;
+    // FORMAT_* -> [WebGPU name, FMT_* facts, bytes per texel in a buffer
+    // copy]. The facts are what WebGPU guarantees of the format on every
+    // device without an optional feature, so they need no adapter query; a
+    // format absent here is absent from the capability record. Bytes per
+    // texel of zero: the format has no buffer layout a readback can use.
+    const SVC_FORMATS = {
+      1: ['rgba8unorm', SVC_SFRB | FMT_STORAGE | FMT_COPY, 4],
+      2: ['rgba8unorm-srgb', SVC_SFRB | FMT_COPY, 4],
+      3: ['bgra8unorm', SVC_SFRB | FMT_COPY, 4],
+      4: ['bgra8unorm-srgb', SVC_SFRB | FMT_COPY, 4],
+      5: ['depth32float', SVC_SR, 4],
+      6: ['r32uint', SVC_SR | FMT_STORAGE | FMT_COPY, 4],
+      7: ['r8unorm', SVC_SFRB | FMT_COPY, 1],
+      8: ['r8snorm', FMT_SAMPLE | FMT_FILTER | FMT_COPY, 1],
+      9: ['r8uint', SVC_SR | FMT_COPY, 1],
+      10: ['r8sint', SVC_SR | FMT_COPY, 1],
+      11: ['r16uint', SVC_SR | FMT_COPY, 2],
+      12: ['r16sint', SVC_SR | FMT_COPY, 2],
+      13: ['r16float', SVC_SFRB | FMT_COPY, 2],
+      14: ['rg8unorm', SVC_SFRB | FMT_COPY, 2],
+      15: ['rg8snorm', FMT_SAMPLE | FMT_FILTER | FMT_COPY, 2],
+      16: ['rg8uint', SVC_SR | FMT_COPY, 2],
+      17: ['rg8sint', SVC_SR | FMT_COPY, 2],
+      18: ['r32sint', SVC_SR | FMT_STORAGE | FMT_COPY, 4],
+      19: ['r32float', SVC_SR | FMT_STORAGE | FMT_COPY, 4],
+      20: ['rg16uint', SVC_SR | FMT_COPY, 4],
+      21: ['rg16sint', SVC_SR | FMT_COPY, 4],
+      22: ['rg16float', SVC_SFRB | FMT_COPY, 4],
+      23: ['rgba8snorm', FMT_SAMPLE | FMT_FILTER | FMT_STORAGE | FMT_COPY, 4],
+      24: ['rgba8uint', SVC_SR | FMT_STORAGE | FMT_COPY, 4],
+      25: ['rgba8sint', SVC_SR | FMT_STORAGE | FMT_COPY, 4],
+      26: ['rgb10a2unorm', SVC_SFRB | FMT_COPY, 4],
+      27: ['rg11b10ufloat', FMT_SAMPLE | FMT_FILTER | FMT_COPY, 4],
+      28: ['rg32uint', SVC_SR | FMT_STORAGE | FMT_COPY, 8],
+      29: ['rg32sint', SVC_SR | FMT_STORAGE | FMT_COPY, 8],
+      30: ['rg32float', SVC_SR | FMT_STORAGE | FMT_COPY, 8],
+      31: ['rgba16uint', SVC_SR | FMT_STORAGE | FMT_COPY, 8],
+      32: ['rgba16sint', SVC_SR | FMT_STORAGE | FMT_COPY, 8],
+      33: ['rgba16float', SVC_SFRB | FMT_STORAGE | FMT_COPY, 8],
+      34: ['rgba32uint', SVC_SR | FMT_STORAGE | FMT_COPY, 16],
+      35: ['rgba32sint', SVC_SR | FMT_STORAGE | FMT_COPY, 16],
+      36: ['rgba32float', SVC_SR | FMT_STORAGE | FMT_COPY, 16],
+      37: ['depth16unorm', SVC_SR | FMT_COPY, 2],
+      38: ['depth24plus', SVC_SR, 0],
+      39: ['depth24plus-stencil8', SVC_SR, 0],
+      41: ['stencil8', SVC_SR, 1],
+    };
+    const svcFormatName = (id) => (SVC_FORMATS[id >>> 0] || [])[0];
+    // TEXTURE_DIM_* -> view dimension.
+    const SVC_VIEW_DIMS = ['2d', '2d-array', 'cube', 'cube-array', '3d'];
+    // INDEX_* -> index format; INDEX_NONE has none.
+    const SVC_INDEX = [undefined, 'uint16', 'uint32'];
+    // DEPTH_* / COMPARE_*.
+    const SVC_COMPARE = ['always', 'less', 'less-equal', 'greater', 'greater-equal', 'equal', 'not-equal', 'never'];
+    // LOAD_* and STORE_*.
+    const SVC_LOAD = ['load', 'clear'], SVC_STORE = ['store', 'discard'];
+
+    // ASPECT_COLOUR = 1, ASPECT_DEPTH = 2, ASPECT_STENCIL = 4. A view or copy
+    // naming one aspect of a depth-stencil format names only that aspect.
+    function svcAspect(bits) {
+      return bits === 2 ? 'depth-only' : bits === 4 ? 'stencil-only' : 'all';
+    }
+
+    // A texture view of the shape the hand-off carries at `at`:
+    // [base_mip u8][mip_count u8][dimension u8][aspect u8][base_layer u32]
+    // [layer_count u32][format u32].
+    function svcView(t, dv, at) {
+      return t.texture.createView({
+        format: svcFormatName(dv.getUint32(at + 12, true)),
+        dimension: SVC_VIEW_DIMS[dv.getUint8(at + 2)],
+        aspect: svcAspect(dv.getUint8(at + 3)),
+        baseMipLevel: dv.getUint8(at),
+        mipLevelCount: dv.getUint8(at + 1),
+        baseArrayLayer: dv.getUint32(at + 4, true),
+        arrayLayerCount: dv.getUint32(at + 8, true),
+      });
+    }
+
+    // `n` binding entries from `off`: [binding u32][slot u16][kind u8][pad u8]
+    // [body 16], typed by `kind`. A buffer range arrives final — any dynamic
+    // offset is already in it — so every bind group here is static.
+    function svcBindings(dv, off, n) {
+      const entries = [];
+      for (let i = 0; i < n; i++, off += EXEC_BIND_LEN) {
+        const binding = dv.getUint32(off, true);
+        const slot = dv.getUint16(off + 4, true);
+        const kind = dv.getUint8(off + 6);
+        if (kind === EXEC_BIND_BUFFER) {
+          const b = svcBuffers.get(slot);
+          if (!b) throw new Error('unknown buffer slot ' + slot);
+          entries.push({ binding, resource: {
+            buffer: b,
+            offset: Number(dv.getBigUint64(off + 8, true)),
+            size: Number(dv.getBigUint64(off + 16, true)),
+          } });
+        } else if (kind === EXEC_BIND_TEXTURE || kind === EXEC_BIND_STORAGE_TEXTURE) {
+          const t = svcTextures.get(slot);
+          if (!t) throw new Error('unknown texture slot ' + slot);
+          entries.push({ binding, resource: svcView(t, dv, off + 8) });
+        } else if (kind === EXEC_BIND_SAMPLER) {
+          const s = svcSamplers.get(slot);
+          if (!s) throw new Error('unknown sampler slot ' + slot);
+          entries.push({ binding, resource: s });
+        } else {
+          throw new Error('bad binding kind ' + kind);
+        }
+      }
+      return { entries, off };
+    }
+
+    // The bound item's header and bindings — [pipeline u16][bind_count u16]
+    // [bindings…] — set on `pass`. A program declaring no bindings has no
+    // group 0, and asking for its layout is itself an error rather than a
+    // no-op, so an empty binding list sets no group.
+    function svcBind(d, dv, off, pass) {
+      const pipeSlot = dv.getUint16(off, true);
+      const nbind = dv.getUint16(off + 2, true);
+      const { entries, off: next } = svcBindings(dv, off + 4, nbind);
+      const pe = svcPipelines.get(pipeSlot);
+      if (!pe || !pe.pipeline) throw new Error('pipeline ' + pipeSlot + ' not ready');
+      pass.setPipeline(pe.pipeline);
+      if (pe.raster && pe.stencilRef !== undefined) pass.setStencilReference(pe.stencilRef);
+      if (entries.length) {
+        pass.setBindGroup(0, d.createBindGroup({ layout: pe.pipeline.getBindGroupLayout(0), entries }));
+      }
+      return next;
+    }
+
+    // One stream cell: [slot u16][pad u16][offset u64][size u64].
+    function svcStream(dv, at) {
+      return {
+        slot: dv.getUint16(at, true),
+        offset: Number(dv.getBigUint64(at + 4, true)),
+        size: Number(dv.getBigUint64(at + 12, true)),
+      };
+    }
+
+    // A draw's streams — [index_format u8][vb_count u8][pad u16][vertex
+    // stream × vb_count][index stream] — set on `pass`. Vertex stream `i`
+    // binds at slot `i`. Answers the index format and the offset after them.
+    function svcStreams(dv, off, pass) {
+      const indexFormat = SVC_INDEX[dv.getUint8(off)];
+      const vbCount = dv.getUint8(off + 1);
+      let at = off + 4;
+      for (let i = 0; i < vbCount; i++, at += EXEC_STREAM_LEN) {
+        const s = svcStream(dv, at);
+        const b = svcBuffers.get(s.slot);
+        if (!b) throw new Error('unknown vertex slot ' + s.slot);
+        pass.setVertexBuffer(i, b, s.offset, s.size);
+      }
+      const ix = svcStream(dv, at);
+      if (indexFormat) {
+        const ib = svcBuffers.get(ix.slot);
+        if (!ib) throw new Error('unknown index slot ' + ix.slot);
+        pass.setIndexBuffer(ib, indexFormat, ix.offset, ix.size);
+      }
+      return { indexed: !!indexFormat, off: at + EXEC_STREAM_LEN };
+    }
+
+    // One side of a texture copy: a buffer layout or a texture location.
+    function svcCopySide(dv, at, texture) {
+      const slot = dv.getUint16(at, true);
+      if (texture) {
+        const t = svcTextures.get(slot);
+        if (!t) throw new Error('unknown copy texture ' + slot);
+        return {
+          texture: t.texture,
+          aspect: svcAspect(dv.getUint8(at + 2)),
+          mipLevel: dv.getUint32(at + 4, true),
+          origin: {
+            x: dv.getUint32(at + 8, true),
+            y: dv.getUint32(at + 12, true),
+            z: dv.getUint32(at + 16, true),
+          },
+        };
+      }
+      const b = svcBuffers.get(slot);
+      if (!b) throw new Error('unknown copy buffer ' + slot);
+      // Zero leaves a field unstated: a single row needs no pitch and a
+      // single image no image height.
+      const bytesPerRow = dv.getUint32(at + 12, true);
+      const rowsPerImage = dv.getUint32(at + 16, true);
+      return {
+        buffer: b,
+        offset: Number(dv.getBigUint64(at + 4, true)),
+        bytesPerRow: bytesPerRow || undefined,
+        rowsPerImage: rowsPerImage || undefined,
+      };
+    }
+
     // Every object here belongs to the device that just ended. Nothing of it
     // may be found under a slot in the next epoch.
     function svcReset() {
       svcBuffers.clear();
       svcTextures.clear();
+      svcSamplers.clear();
       svcDepths.clear();
       svcModules.clear();
       svcPipelines.clear();
@@ -5166,7 +5517,7 @@ registerProcessor('pcm-ring', PcmRing);
         const d = gpuService.device;
         if (!d) return ANSWER.NO_DEVICE;
         const l = d.limits;
-        const dv = new DataView(cbuf(), outPtr, 40);
+        const dv = new DataView(cbuf(), outPtr, FACT_LEN);
         const align = Math.max(
           l.minStorageBufferOffsetAlignment || 256,
           l.minUniformBufferOffsetAlignment || 256);
@@ -5181,11 +5532,33 @@ registerProcessor('pcm-ring', PcmRing);
         if (d.features && d.features.has('shader-f16')) flags |= 1;
         // Bit 1 is unassigned: no provider here implements timestamp queries,
         // so the adapter's support for them has no reader.
+        if (d.features && d.features.has('indirect-first-instance')) flags |= 4;
         dv.setUint32(28, flags, true);
         const maxBuf = Math.min(
           Number(l.maxBufferSize || 0x10000000),
           Number(l.maxStorageBufferBindingSize || 0x8000000));
         dv.setBigUint64(32, BigInt(maxBuf), true);
+        // WebGPU's guaranteed minimum where the device reports nothing.
+        dv.setUint32(40, l.maxTextureDimension2D || 8192, true);
+        dv.setUint32(44, l.maxTextureDimension3D || 2048, true);
+        dv.setUint32(48, l.maxTextureArrayLayers || 256, true);
+        dv.setUint32(52, l.maxVertexBuffers || 8, true);
+        dv.setUint32(56, l.maxVertexAttributes || 16, true);
+        dv.setUint32(60, l.maxVertexBufferArrayStride || 2048, true);
+        dv.setUint32(64, l.maxColorAttachments || 8, true);
+        dv.setUint32(68, l.maxStorageBuffersPerShaderStage || 8, true);
+        dv.setUint32(72, l.maxUniformBuffersPerShaderStage || 12, true);
+        dv.setUint32(76, l.maxStorageTexturesPerShaderStage || 4, true);
+        dv.setUint32(80, l.maxSampledTexturesPerShaderStage || 16, true);
+        dv.setUint32(84, l.maxSamplersPerShaderStage || 16, true);
+        dv.setUint32(88, l.maxComputeWorkgroupStorageSize || 16384, true);
+        dv.setUint32(92, l.minStorageBufferOffsetAlignment || 256, true);
+        dv.setUint32(96, l.minUniformBufferOffsetAlignment || 256, true);
+        dv.setUint32(100, Math.min(Number(l.maxUniformBufferBindingSize || 65536), 0xFFFFFFFF), true);
+        for (let id = 0; FACT_FORMATS + id < FACT_LEN; id++) {
+          const f = SVC_FORMATS[id];
+          dv.setUint8(FACT_FORMATS + id, f ? f[1] : 0);
+        }
         return 0;
       },
 
@@ -5216,23 +5589,31 @@ registerProcessor('pcm-ring', PcmRing);
       // A texture is a texture: a buffer can be neither a render attachment
       // nor sampled, so a resource of texture kind gets a GPUTexture.
       //
-      // The format numbers are the contract's FORMAT_* enumeration, not
-      // WebGPU's names: one allocation, so a consumer can target this backend
-      // and the native one with the same request.
-      host_gpu_service_create_texture: (slot, width, height, format, usage) => {
+      // The descriptor is the contract's own OP_CREATE_TEXTURE payload —
+      // [width u32][height u32][depth_or_layers u32][format u32][usage u32]
+      // [rights u32][dimension u8][mip_levels u8][sample_count u8] — and the
+      // format numbers are the contract's FORMAT_* enumeration, not WebGPU's
+      // names: one allocation, so a consumer can target this backend and the
+      // native one with the same request.
+      host_gpu_service_create_texture: (slot, descPtr, descLen) => {
         const d = gpuService.device;
         if (!d) return ANSWER.NO_DEVICE;
-        const FORMATS = {
-          1: 'rgba8unorm', 2: 'rgba8unorm-srgb', 3: 'bgra8unorm',
-          4: 'bgra8unorm-srgb', 5: 'depth32float', 6: 'r32uint',
-        };
-        const fmt = FORMATS[format >>> 0];
+        if (descLen < 27) return ANSWER.INVALID;
+        const b = cview(descPtr, descLen);
+        const dv = new DataView(b.buffer, b.byteOffset, descLen);
+        const width = dv.getUint32(0, true), height = dv.getUint32(4, true);
+        const layers = dv.getUint32(8, true), format = dv.getUint32(12, true);
+        const usage = dv.getUint32(16, true);
+        const is3d = dv.getUint8(24) === 4; // TEXTURE_DIM_3D
+        const mips = dv.getUint8(25), samples = dv.getUint8(26);
+        const f = SVC_FORMATS[format];
         // A format outside the contract's enumeration is refused with the
         // number rather than substituted: a target silently created in
         // another format draws the wrong colours and reads back wrong bytes.
-        if (!fmt) { console.error('[gpu.service] texture', slot, 'bad format', format); return ANSWER.INVALID; }
+        if (!f) { console.error('[gpu.service] texture', slot, 'bad format', format); return ANSWER.INVALID; }
         try {
-          let u = GPUTextureUsage.COPY_DST;
+          let u = 0;
+          if (usage & 64) u |= GPUTextureUsage.COPY_DST;
           if (usage & 256) u |= GPUTextureUsage.TEXTURE_BINDING;
           if (usage & 512) u |= GPUTextureUsage.RENDER_ATTACHMENT;
           if (usage & 1) u |= GPUTextureUsage.STORAGE_BINDING;
@@ -5240,14 +5621,47 @@ registerProcessor('pcm-ring', PcmRing);
           const existing = svcTextures.get(slot >>> 0);
           if (existing) existing.texture.destroy();
           const texture = d.createTexture({
-            size: { width: width >>> 0, height: height >>> 0, depthOrArrayLayers: 1 },
-            format: fmt, usage: u,
+            size: { width, height, depthOrArrayLayers: layers },
+            dimension: is3d ? '3d' : '2d',
+            mipLevelCount: mips,
+            sampleCount: samples,
+            format: f[0], usage: u,
           });
           svcTextures.set(slot >>> 0, {
-            texture, format: fmt, width: width >>> 0, height: height >>> 0,
+            texture, format: f[0], bpp: f[2], width, height, layers, is3d, mips,
           });
           return 0;
         } catch (e) { console.error('[gpu.service] texture', slot, e.message); return ANSWER.IO_FAILED; }
+      },
+
+      // A sampler, from the contract's own OP_CREATE_SAMPLER payload:
+      // [min u8][mag u8][mip u8][compare u8][address u, v, w u8][max_aniso u8]
+      // [lod_min f32][lod_max f32][rights u32]. COMPARE_NONE (0xFF) makes an
+      // ordinary sampler.
+      host_gpu_service_create_sampler: (slot, descPtr, descLen) => {
+        const d = gpuService.device;
+        if (!d) return ANSWER.NO_DEVICE;
+        if (descLen < 16) return ANSWER.INVALID;
+        const b = cview(descPtr, descLen);
+        const dv = new DataView(b.buffer, b.byteOffset, descLen);
+        const FILTER = ['nearest', 'linear'];
+        const ADDRESS = ['clamp-to-edge', 'repeat', 'mirror-repeat'];
+        const compare = dv.getUint8(3);
+        try {
+          svcSamplers.set(slot >>> 0, d.createSampler({
+            minFilter: FILTER[dv.getUint8(0)],
+            magFilter: FILTER[dv.getUint8(1)],
+            mipmapFilter: FILTER[dv.getUint8(2)],
+            compare: compare === 0xFF ? undefined : SVC_COMPARE[compare],
+            addressModeU: ADDRESS[dv.getUint8(4)],
+            addressModeV: ADDRESS[dv.getUint8(5)],
+            addressModeW: ADDRESS[dv.getUint8(6)],
+            maxAnisotropy: dv.getUint8(7),
+            lodMinClamp: dv.getFloat32(8, true),
+            lodMaxClamp: dv.getFloat32(12, true),
+          }));
+          return 0;
+        } catch (e) { console.error('[gpu.service] sampler', slot, e.message); return ANSWER.IO_FAILED; }
       },
 
       host_gpu_service_destroy: (slot) => {
@@ -5255,6 +5669,8 @@ registerProcessor('pcm-ring', PcmRing);
         if (b) { b.destroy(); svcBuffers.delete(slot >>> 0); }
         const t = svcTextures.get(slot >>> 0);
         if (t) { t.texture.destroy(); svcTextures.delete(slot >>> 0); }
+        // A sampler has no destroy; dropping the last reference releases it.
+        svcSamplers.delete(slot >>> 0);
         return 0;
       },
 
@@ -5306,8 +5722,9 @@ registerProcessor('pcm-ring', PcmRing);
       // A raster pipeline, from the contract's RasterState blob. The wire
       // decoded and validated it before it got here — formats allocated,
       // attributes inside the stride, no duplicate locations, depth state
-      // consistent with its attachment — so this reads it and does not
-      // re-check it. A second validator would be a second thing to get wrong.
+      // consistent with its attachment, the extension block's lists and
+      // counts — so this reads it and does not re-check it. A second
+      // validator would be a second thing to get wrong.
       host_gpu_service_raster_pipeline: (slot, programSlot, statePtr, stateLen) => {
         const d = gpuService.device;
         const m = svcModules.get(programSlot >>> 0);
@@ -5316,27 +5733,28 @@ registerProcessor('pcm-ring', PcmRing);
         try {
           const b = cview(statePtr, stateLen);
           const dv = new DataView(b.buffer, b.byteOffset, stateLen);
-          const FORMATS = {
-            0: null, 1: 'rgba8unorm', 2: 'rgba8unorm-srgb', 3: 'bgra8unorm',
-            4: 'bgra8unorm-srgb', 5: 'depth32float', 6: 'r32uint',
-          };
-          const VATTR = {
-            1: 'float32', 2: 'float32x2', 3: 'float32x3', 4: 'float32x4',
-            5: 'uint32', 6: 'uint32x2', 7: 'uint32x4', 8: 'unorm8x4',
-          };
-          const colour = FORMATS[dv.getUint32(0, true)];
-          const depthFmt = FORMATS[dv.getUint32(4, true)];
+          const VATTR = [undefined,
+            'float32', 'float32x2', 'float32x3', 'float32x4', 'uint32', 'uint32x2', 'uint32x4',
+            'unorm8x4', 'uint32x3', 'sint32', 'sint32x2', 'sint32x3', 'sint32x4', 'uint8x2',
+            'uint8x4', 'sint8x2', 'sint8x4', 'unorm8x2', 'snorm8x2', 'snorm8x4', 'uint16x2',
+            'uint16x4', 'sint16x2', 'sint16x4', 'unorm16x2', 'unorm16x4', 'snorm16x2',
+            'snorm16x4', 'float16x2', 'float16x4', 'unorm10-10-10-2'];
+          const FACTOR = ['zero', 'one', 'src', 'one-minus-src', 'src-alpha', 'one-minus-src-alpha',
+            'dst', 'one-minus-dst', 'dst-alpha', 'one-minus-dst-alpha', 'src-alpha-saturated'];
+          const OP = ['add', 'subtract', 'reverse-subtract', 'min', 'max'];
+          const STENCIL_OP = ['keep', 'zero', 'replace', 'invert', 'increment-clamp',
+            'decrement-clamp', 'increment-wrap', 'decrement-wrap'];
+          const colour = svcFormatName(dv.getUint32(0, true));
+          const depthFmt = svcFormatName(dv.getUint32(4, true));
           const stride = dv.getUint32(8, true);
-          const topology = ['', 'triangle-list', 'triangle-strip', 'line-list', 'point-list'][dv.getUint8(12)];
+          const topology = ['', 'triangle-list', 'triangle-strip', 'line-list', 'point-list', 'line-strip'][dv.getUint8(12)];
+          const strip = topology === 'triangle-strip' || topology === 'line-strip';
           const cull = ['none', 'back', 'front'][dv.getUint8(13)];
           const front = dv.getUint8(14) === 1 ? 'cw' : 'ccw';
-          const blend = dv.getUint8(15) === 1 ? {
-            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
-          } : undefined;
-          const compare = ['always', 'less', 'less-equal', 'greater'][dv.getUint8(16)];
+          const compare = SVC_COMPARE[dv.getUint8(16)];
           const depthWrite = dv.getUint8(17) === 1;
           const nattr = dv.getUint16(18, true);
+          const extLen = dv.getUint32(20, true);
           const attributes = [];
           for (let i = 0; i < nattr; i++) {
             const at = 24 + i * 8;
@@ -5346,24 +5764,94 @@ registerProcessor('pcm-ring', PcmRing);
               offset: dv.getUint32(at + 4, true),
             });
           }
-          // A pipeline with no attributes declares no vertex buffer at all,
-          // rather than one of stride zero, so a shader generating its own
-          // positions needs no dummy geometry bound.
-          const buffers = attributes.length
-            ? [{ arrayStride: stride, stepMode: 'vertex', attributes }] : [];
-          const entry = { pipeline: null, state: SVC_PENDING, raster: true };
+          let targets, buffers, stripIndexFormat, depthStencil, stencilRef;
+          if (extLen === 0) {
+            // The baseline: one colour target blended by the head, one
+            // stream of the head's stride. A pipeline with no attributes
+            // declares no vertex buffer at all, rather than one of stride
+            // zero, so a shader generating its own positions needs no dummy
+            // geometry bound.
+            const blend = dv.getUint8(15) === 1 ? {
+              color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            } : undefined;
+            targets = [{ format: colour, blend }];
+            buffers = attributes.length
+              ? [{ arrayStride: stride, stepMode: 'vertex', attributes }] : [];
+            // The baseline draw's indices are u32.
+            stripIndexFormat = strip ? 'uint32' : undefined;
+            depthStencil = depthFmt
+              ? { format: depthFmt, depthWriteEnabled: depthWrite, depthCompare: compare }
+              : undefined;
+          } else {
+            // The extension block: explicit targets, streams, bias, stencil.
+            const e = 24 + nattr * 8;
+            const ncol = dv.getUint8(e), nvb = dv.getUint8(e + 1);
+            const flags = dv.getUint8(e + 4);
+            targets = [];
+            let at = e + 32;
+            for (let i = 0; i < ncol; i++, at += 16) {
+              const blend = dv.getUint8(at + 4) === 1 ? {
+                color: { srcFactor: FACTOR[dv.getUint8(at + 8)], dstFactor: FACTOR[dv.getUint8(at + 9)], operation: OP[dv.getUint8(at + 10)] },
+                alpha: { srcFactor: FACTOR[dv.getUint8(at + 12)], dstFactor: FACTOR[dv.getUint8(at + 13)], operation: OP[dv.getUint8(at + 14)] },
+              } : undefined;
+              // WRITE_* bits are WebGPU's colour-write bits, one for one.
+              targets.push({ format: svcFormatName(dv.getUint32(at, true)), blend, writeMask: dv.getUint8(at + 5) });
+            }
+            if (nvb === 0) {
+              buffers = attributes.length
+                ? [{ arrayStride: stride, stepMode: 'vertex', attributes }] : [];
+            } else {
+              // Each buffer owns the next `attr_count` attributes, in order.
+              buffers = [];
+              let next = 0;
+              for (let i = 0; i < nvb; i++, at += 8) {
+                const n = dv.getUint8(at + 5);
+                buffers.push({
+                  arrayStride: dv.getUint32(at, true),
+                  stepMode: dv.getUint8(at + 4) === 1 ? 'instance' : 'vertex',
+                  attributes: attributes.slice(next, next + n),
+                });
+                next += n;
+              }
+            }
+            stripIndexFormat = strip ? SVC_INDEX[dv.getUint8(e + 2)] : undefined;
+            if (depthFmt) {
+              depthStencil = {
+                format: depthFmt, depthWriteEnabled: depthWrite, depthCompare: compare,
+                depthBias: dv.getInt32(e + 8, true),
+                depthBiasSlopeScale: dv.getFloat32(e + 12, true),
+                depthBiasClamp: dv.getFloat32(e + 16, true),
+              };
+              if (flags & 0x2) { // RASTER_EXT_STENCIL
+                const face = (o) => ({
+                  compare: SVC_COMPARE[dv.getUint8(o)],
+                  failOp: STENCIL_OP[dv.getUint8(o + 1)],
+                  depthFailOp: STENCIL_OP[dv.getUint8(o + 2)],
+                  passOp: STENCIL_OP[dv.getUint8(o + 3)],
+                });
+                depthStencil.stencilFront = face(e + 20);
+                depthStencil.stencilBack = face(e + 24);
+                depthStencil.stencilReadMask = dv.getUint8(e + 5);
+                depthStencil.stencilWriteMask = dv.getUint8(e + 6);
+                // The reference is pass state in WebGPU; every draw with
+                // this pipeline sets it.
+                stencilRef = dv.getUint8(e + 7);
+              }
+            }
+          }
+          const entry = { pipeline: null, state: SVC_PENDING, raster: true, stencilRef };
           svcPipelines.set(key, entry);
           d.createRenderPipelineAsync({
             layout: 'auto',
             vertex: { module: m.module, entryPoint: m.entry, buffers },
-            primitive: { topology, cullMode: cull, frontFace: front },
-            depthStencil: depthFmt
-              ? { format: depthFmt, depthWriteEnabled: depthWrite, depthCompare: compare }
-              : undefined,
+            primitive: { topology, stripIndexFormat, cullMode: cull, frontFace: front },
+            depthStencil,
             // The program envelope names one entry, the vertex stage's. A
             // raster module carries exactly one `@fragment` function, and an
-            // absent entry point selects it, as on the native provider.
-            fragment: { module: m.module, targets: [{ format: colour, blend }] },
+            // absent entry point selects it, as on the native provider. A
+            // depth-only pipeline has no colour target and no fragment stage.
+            fragment: targets.length ? { module: m.module, targets: targets } : undefined,
           }).then((pipeline) => {
             entry.pipeline = pipeline;
             entry.state = SVC_DONE;
@@ -5384,43 +5872,56 @@ registerProcessor('pcm-ring', PcmRing);
       host_gpu_service_release_pipeline: (slot) => { svcPipelines.delete(slot >>> 0); return 0; },
       host_gpu_service_release_program: (slot) => { svcModules.delete(slot >>> 0); return 0; },
 
-      // Record and submit one already-validated item list. Sub-opcodes and
-      // field offsets are pinned against crates/fluxor-abi/src/wire/gpu_exec_wire.rs by
+      // Record one already-validated item list into ONE command encoder and
+      // submit it. Items of every class run in the order they arrive, so a
+      // dispatch that writes indirect records or geometry precedes, within
+      // the same submission, the draw that reads them; WebGPU orders the
+      // passes of one encoder. Sub-opcodes and field offsets are pinned
+      // against crates/fluxor-abi/src/wire/gpu_exec_wire.rs by
       // tests/harness/tests/gpu_backend_wire.rs.
+      //
+      // Validation errors the device raises while this list is recorded and
+      // submitted are captured in an error scope and fail the ticket. An
+      // uncaptured error followed by a completed fence would report work
+      // that never ran.
       host_gpu_service_submit: (ticket, listPtr, listLen) => {
         const d = gpuService.device;
         if (!d) return ANSWER.NO_DEVICE;
         const view = cview(listPtr, listLen);
         const dv = new DataView(view.buffer, view.byteOffset, listLen);
-        const enc = d.createCommandEncoder();
+        d.pushErrorScope('validation');
         let off = 0, pass = null;
+        const close = () => { if (pass) { pass.end(); pass = null; } };
+        const computePass = () => {
+          if (pass && pass.__raster) throw new Error('compute inside a render pass');
+          if (!pass) pass = enc.beginComputePass();
+          return pass;
+        };
+        const rasterPass = () => {
+          if (!pass || !pass.__raster) throw new Error('draw outside a render pass');
+          return pass;
+        };
+        const enc = d.createCommandEncoder();
         try {
           while (off < listLen) {
             const op = dv.getUint8(off); off += 1;
             if (op === 0x01) { // DISPATCH
-              const pipeSlot = dv.getUint16(off, true); off += 2;
-              const nbind = dv.getUint16(off, true); off += 2;
-              const entries = [];
-              for (let i = 0; i < nbind; i++) {
-                const binding = dv.getUint32(off, true); off += 4;
-                const bufSlot = dv.getUint16(off, true); off += 2;
-                off += 2; // pad
-                const boff = Number(dv.getBigUint64(off, true)); off += 8;
-                const bsize = Number(dv.getBigUint64(off, true)); off += 8;
-                const b = svcBuffers.get(bufSlot);
-                if (!b) throw new Error('unknown buffer slot ' + bufSlot);
-                entries.push({ binding, resource: { buffer: b, offset: boff, size: bsize } });
-              }
-              const gx = dv.getUint32(off, true); off += 4;
-              const gy = dv.getUint32(off, true); off += 4;
-              const gz = dv.getUint32(off, true); off += 4;
-              const pe = svcPipelines.get(pipeSlot);
-              if (!pe || !pe.pipeline) throw new Error('pipeline ' + pipeSlot + ' not ready');
-              const bg = d.createBindGroup({ layout: pe.pipeline.getBindGroupLayout(0), entries });
-              if (!pass) pass = enc.beginComputePass();
-              pass.setPipeline(pe.pipeline);
-              pass.setBindGroup(0, bg);
-              pass.dispatchWorkgroups(gx, gy, gz);
+              const p = computePass();
+              off = svcBind(d, dv, off, p);
+              const gx = dv.getUint32(off, true);
+              const gy = dv.getUint32(off + 4, true);
+              const gz = dv.getUint32(off + 8, true);
+              off += 12;
+              p.dispatchWorkgroups(gx, gy, gz);
+            } else if (op === 0x09) { // DISPATCH_INDIRECT
+              const p = computePass();
+              off = svcBind(d, dv, off, p);
+              const args = svcBuffers.get(dv.getUint16(off, true));
+              if (!args) throw new Error('unknown indirect slot');
+              // The workgroup counts are read by the device from the buffer
+              // itself — never mapped here to be looked at.
+              p.dispatchWorkgroupsIndirect(args, Number(dv.getBigUint64(off + 4, true)));
+              off += 12;
             } else if (op === 0x02) { // COPY
               const src = dv.getUint16(off, true); off += 2;
               const dst = dv.getUint16(off, true); off += 2;
@@ -5429,15 +5930,28 @@ registerProcessor('pcm-ring', PcmRing);
               const len = Number(dv.getBigUint64(off, true)); off += 8;
               // A copy is not a pass operation; close the open pass so the
               // encoder can take it, preserving the caller's item order.
-              if (pass) { pass.end(); pass = null; }
+              close();
               const s = svcBuffers.get(src), t = svcBuffers.get(dst);
               if (!s || !t) throw new Error('unknown copy slot');
               enc.copyBufferToBuffer(s, so, t, dof, len);
+            } else if (op === 0x06 || op === 0x07 || op === 0x08) { // texture copies
+              close();
+              const src = svcCopySide(dv, off, op !== 0x06);
+              const dst = svcCopySide(dv, off + 20, op !== 0x07);
+              const size = {
+                width: dv.getUint32(off + 40, true),
+                height: dv.getUint32(off + 44, true),
+                depthOrArrayLayers: dv.getUint32(off + 48, true),
+              };
+              off += 52;
+              if (op === 0x06) enc.copyBufferToTexture(src, dst, size);
+              else if (op === 0x07) enc.copyTextureToBuffer(src, dst, size);
+              else enc.copyTextureToTexture(src, dst, size);
             } else if (op === 0x03) { // BEGIN_PASS
               const target = dv.getUint16(off, true); off += 2;
               const flags = dv.getUint32(off, true); off += 4;
               const clear = dv.getUint32(off, true); off += 4;
-              if (pass) { pass.end(); pass = null; }
+              close();
               const t = svcTextures.get(target);
               if (!t) throw new Error('unknown target slot ' + target);
               // One RGBA8 texel, low byte red — the order FORMAT_RGBA8_UNORM
@@ -5468,7 +5982,12 @@ registerProcessor('pcm-ring', PcmRing);
               }
               pass = enc.beginRenderPass({
                 colorAttachments: [{
-                  view: t.texture.createView(),
+                  // The baseline attachment is the texture's first mip of
+                  // its first layer.
+                  view: t.texture.createView({
+                    dimension: '2d', baseMipLevel: 0, mipLevelCount: 1,
+                    baseArrayLayer: 0, arrayLayerCount: 1,
+                  }),
                   loadOp: (flags & 0x1) ? 'clear' : 'load',
                   clearValue: { r: ch(0), g: ch(8), b: ch(16), a: ch(24) },
                   storeOp: 'store',
@@ -5476,64 +5995,126 @@ registerProcessor('pcm-ring', PcmRing);
                 depthStencilAttachment: depthAttachment,
               });
               pass.__raster = true;
-            } else if (op === 0x04) { // DRAW
-              const pipeSlot = dv.getUint16(off, true); off += 2;
-              const nbind = dv.getUint16(off, true); off += 2;
-              const entries = [];
-              for (let i = 0; i < nbind; i++) {
-                const binding = dv.getUint32(off, true); off += 4;
-                const bufSlot = dv.getUint16(off, true); off += 2;
-                off += 2; // pad
-                const boff = Number(dv.getBigUint64(off, true)); off += 8;
-                const bsize = Number(dv.getBigUint64(off, true)); off += 8;
-                const b = svcBuffers.get(bufSlot);
-                if (!b) throw new Error('unknown buffer slot ' + bufSlot);
-                entries.push({ binding, resource: { buffer: b, offset: boff, size: bsize } });
+            } else if (op === 0x0c) { // BEGIN_PASS_EXT
+              close();
+              const ncol = dv.getUint8(off);
+              const passFlags = dv.getUint8(off + 1);
+              off += 4;
+              const colorAttachments = [];
+              for (let i = 0; i < ncol; i++, off += EXEC_COLOUR_LEN) {
+                const t = svcTextures.get(dv.getUint16(off, true));
+                if (!t) throw new Error('unknown colour attachment');
+                const rslot = dv.getUint16(off + 20, true);
+                const r = rslot === EXEC_NO_SLOT ? null : svcTextures.get(rslot);
+                colorAttachments.push({
+                  view: svcView(t, dv, off + 4),
+                  resolveTarget: r ? svcView(r, dv, off + 24) : undefined,
+                  loadOp: SVC_LOAD[dv.getUint8(off + 40)],
+                  storeOp: SVC_STORE[dv.getUint8(off + 41)],
+                  clearValue: {
+                    r: dv.getFloat32(off + 44, true), g: dv.getFloat32(off + 48, true),
+                    b: dv.getFloat32(off + 52, true), a: dv.getFloat32(off + 56, true),
+                  },
+                });
               }
-              const vSlot = dv.getUint16(off, true); off += 2; off += 2;
-              const vOff = Number(dv.getBigUint64(off, true)); off += 8;
-              const vLen = Number(dv.getBigUint64(off, true)); off += 8;
-              const iSlot = dv.getUint16(off, true); off += 2; off += 2;
-              const iOff = Number(dv.getBigUint64(off, true)); off += 8;
-              const iLen = Number(dv.getBigUint64(off, true)); off += 8;
+              let depthStencilAttachment;
+              const dslot = dv.getUint16(off, true);
+              if (dslot !== EXEC_NO_SLOT) {
+                const t = svcTextures.get(dslot);
+                if (!t) throw new Error('unknown depth attachment');
+                depthStencilAttachment = { view: svcView(t, dv, off + 4) };
+                // Load and store are stated only for the aspects the format
+                // has; WebGPU refuses them for an aspect that is absent.
+                if (t.format.startsWith('depth')) {
+                  depthStencilAttachment.depthLoadOp = SVC_LOAD[dv.getUint8(off + 20)];
+                  depthStencilAttachment.depthStoreOp = SVC_STORE[dv.getUint8(off + 21)];
+                  depthStencilAttachment.depthClearValue = dv.getFloat32(off + 24, true);
+                }
+                if (t.format.includes('stencil')) {
+                  depthStencilAttachment.stencilLoadOp = SVC_LOAD[dv.getUint8(off + 22)];
+                  depthStencilAttachment.stencilStoreOp = SVC_STORE[dv.getUint8(off + 23)];
+                  depthStencilAttachment.stencilClearValue = dv.getUint32(off + 28, true);
+                }
+              }
+              off += EXEC_DEPTH_LEN;
+              pass = enc.beginRenderPass({ colorAttachments, depthStencilAttachment });
+              pass.__raster = true;
+              if (passFlags & 0x1) { // PASS_EXT_VIEWPORT
+                const f = (i) => dv.getFloat32(off + i * 4, true);
+                pass.setViewport(f(0), f(1), f(2), f(3), f(4), f(5));
+              }
+              if (passFlags & 0x2) { // PASS_EXT_SCISSOR
+                const u = (i) => dv.getUint32(off + 24 + i * 4, true);
+                pass.setScissorRect(u(0), u(1), u(2), u(3));
+              }
+              off += 40;
+            } else if (op === 0x04) { // DRAW
+              const p = rasterPass();
+              off = svcBind(d, dv, off, p);
+              const v = svcStream(dv, off);
+              const ix = svcStream(dv, off + EXEC_STREAM_LEN);
+              off += 2 * EXEC_STREAM_LEN;
               const first = dv.getUint32(off, true); off += 4;
               const count = dv.getUint32(off, true); off += 4;
               const instances = dv.getUint32(off, true); off += 4;
-              if (!pass || !pass.__raster) throw new Error('draw outside a render pass');
-              const pe = svcPipelines.get(pipeSlot);
-              if (!pe || !pe.pipeline) throw new Error('pipeline ' + pipeSlot + ' not ready');
-              pass.setPipeline(pe.pipeline);
-              if (entries.length) {
-                // A program declaring no bindings has no group 0, and asking
-                // for its layout is itself an error rather than a no-op.
-                pass.setBindGroup(0, d.createBindGroup({
-                  layout: pe.pipeline.getBindGroupLayout(0), entries,
-                }));
-              }
-              const vb = svcBuffers.get(vSlot);
-              if (!vb) throw new Error('unknown vertex slot ' + vSlot);
+              const vb = svcBuffers.get(v.slot);
+              if (!vb) throw new Error('unknown vertex slot ' + v.slot);
               // Geometry a dispatch in an earlier submission wrote is bound
               // here directly: one buffer, both usages, no CPU detour.
-              pass.setVertexBuffer(0, vb, vOff, vLen);
-              if (iSlot !== 0xFFFF) {
-                const ib = svcBuffers.get(iSlot);
-                if (!ib) throw new Error('unknown index slot ' + iSlot);
-                pass.setIndexBuffer(ib, 'uint32', iOff, iLen);
-                pass.drawIndexed(count, instances, first, 0, 0);
+              p.setVertexBuffer(0, vb, v.offset, v.size);
+              if (ix.slot !== 0xFFFF) {
+                const ib = svcBuffers.get(ix.slot);
+                if (!ib) throw new Error('unknown index slot ' + ix.slot);
+                p.setIndexBuffer(ib, 'uint32', ix.offset, ix.size);
+                p.drawIndexed(count, instances, first, 0, 0);
               } else {
-                pass.draw(count, instances, first, 0);
+                p.draw(count, instances, first, 0);
+              }
+            } else if (op === 0x0a) { // DRAW_EXT
+              const p = rasterPass();
+              off = svcBind(d, dv, off, p);
+              const s = svcStreams(dv, off, p);
+              off = s.off;
+              const first = dv.getUint32(off, true);
+              const count = dv.getUint32(off + 4, true);
+              const baseVertex = dv.getInt32(off + 8, true);
+              const firstInstance = dv.getUint32(off + 12, true);
+              const instances = dv.getUint32(off + 16, true);
+              off += 20;
+              // Zero vertices or instances is valid and draws nothing.
+              if (count && instances) {
+                if (s.indexed) p.drawIndexed(count, instances, first, baseVertex, firstInstance);
+                else p.draw(count, instances, first, firstInstance);
+              }
+            } else if (op === 0x0b) { // DRAW_INDIRECT
+              const p = rasterPass();
+              off = svcBind(d, dv, off, p);
+              const s = svcStreams(dv, off, p);
+              off = s.off;
+              const args = svcBuffers.get(dv.getUint16(off, true));
+              if (!args) throw new Error('unknown indirect slot');
+              const at = Number(dv.getBigUint64(off + 4, true));
+              const drawCount = dv.getUint32(off + 12, true);
+              const stride = dv.getUint32(off + 16, true);
+              off += 20;
+              // The bounded repeated form: `drawCount` records at `stride`,
+              // each read by the device from the buffer itself.
+              for (let k = 0; k < drawCount; k++) {
+                if (s.indexed) p.drawIndexedIndirect(args, at + k * stride);
+                else p.drawIndirect(args, at + k * stride);
               }
             } else if (op === 0x05) { // END_PASS
-              if (pass) { pass.end(); pass = null; }
+              close();
             } else {
               throw new Error('bad exec op ' + op);
             }
           }
-          if (pass) pass.end();
+          close();
           d.queue.submit([enc.finish()]);
         } catch (e) {
           // Refused, so no ticket: the provider fails the fence on this answer
           // and never polls it.
+          d.popErrorScope().catch(() => {});
           console.error('[gpu.service] submit', ticket, 'failed:', e.message);
           return ANSWER.INVALID;
         }
@@ -5543,8 +6124,16 @@ registerProcessor('pcm-ring', PcmRing);
         // drained, which is a fact the API gives. A per-submit GPU timestamp
         // is not available here, and the provider's outcome says so rather
         // than reporting a CPU reading as one.
-        d.queue.onSubmittedWorkDone()
-          .then(() => { entry.state = SVC_DONE; })
+        const validation = d.popErrorScope();
+        Promise.all([validation, d.queue.onSubmittedWorkDone()])
+          .then(([err]) => {
+            if (err) {
+              console.error('[gpu.service] submit', ticket, 'invalid:', err.message);
+              entry.state = ANSWER.IO_FAILED;
+            } else {
+              entry.state = SVC_DONE;
+            }
+          })
           .catch(() => { entry.state = ANSWER.IO_FAILED; });
         return 0;
       },
@@ -5575,13 +6164,18 @@ registerProcessor('pcm-ring', PcmRing);
             const src = new Uint8Array(
               existing.staging.getMappedRange(0, existing.span));
             const dst = cview(outPtr, len);
-            if (existing.rowBytes) {
+            if (existing.levels) {
+              // The contract's packed bytes, taken row by row out of the
+              // padded staging layout.
               let logical = existing.logicalOffset, wrote = 0;
               while (wrote < len) {
-                const row = Math.floor(logical / existing.rowBytes);
-                const column = logical % existing.rowBytes;
-                const take = Math.min(len - wrote, existing.rowBytes - column);
-                const at = row * existing.paddedRowBytes + column;
+                let lv = existing.levels[0];
+                for (const l of existing.levels) if (l.logical <= logical) lv = l;
+                const rel = logical - lv.logical;
+                const row = Math.floor(rel / lv.rowBytes);
+                const column = rel % lv.rowBytes;
+                const take = Math.min(len - wrote, lv.rowBytes - column);
+                const at = lv.staged + row * lv.paddedRowBytes + column;
                 dst.set(src.subarray(at, at + take), wrote);
                 logical += take;
                 wrote += take;
@@ -5603,28 +6197,41 @@ registerProcessor('pcm-ring', PcmRing);
         if (!b && !t) return ANSWER.BAD_HANDLE;
         if (len === 0) return ANSWER.INVALID;
         if (t) {
-          const rowBytes = t.width * 4;
-          const total = rowBytes * t.height;
+          // A texture's bytes in the contract's packed layout: mip-major,
+          // then layer or depth slice, then rows of whole texels. WebGPU
+          // copies rows at a 256-byte pitch, so every level is staged at its
+          // padded pitch and the padding removed on the way out.
+          if (!t.bpp) return ANSWER.INVALID;
+          const levels = [];
+          let logicalTotal = 0, staged = 0;
+          for (let m = 0; m < t.mips; m++) {
+            const w = Math.max(1, t.width >> m), h = Math.max(1, t.height >> m);
+            const slices = t.is3d ? Math.max(1, t.layers >> m) : t.layers;
+            const rowBytes = w * t.bpp;
+            const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
+            levels.push({ m, w, h, slices, rowBytes, paddedRowBytes, logical: logicalTotal, staged });
+            logicalTotal += rowBytes * h * slices;
+            staged += paddedRowBytes * h * slices;
+          }
           const logicalOffset = Number(offset);
-          if (logicalOffset + len > total) return ANSWER.INVALID;
-          const paddedRowBytes = Math.ceil(rowBytes / 256) * 256;
-          const span = paddedRowBytes * t.height;
+          if (logicalOffset + len > logicalTotal) return ANSWER.INVALID;
           const staging = d.createBuffer({
-            size: span,
+            size: staged,
             usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
           });
           const enc = d.createCommandEncoder();
-          enc.copyTextureToBuffer(
-            { texture: t.texture },
-            { buffer: staging, bytesPerRow: paddedRowBytes, rowsPerImage: t.height },
-            { width: t.width, height: t.height, depthOrArrayLayers: 1 });
+          for (const lv of levels) {
+            enc.copyTextureToBuffer(
+              { texture: t.texture, mipLevel: lv.m },
+              { buffer: staging, offset: lv.staged, bytesPerRow: lv.paddedRowBytes, rowsPerImage: lv.h },
+              { width: lv.w, height: lv.h, depthOrArrayLayers: lv.slices });
+          }
           d.queue.submit([enc.finish()]);
           const entry = {
-            staging, span, lead: 0, len, state: SVC_PENDING,
-            rowBytes, paddedRowBytes, logicalOffset,
+            staging, span: staged, lead: 0, len, state: SVC_PENDING, levels, logicalOffset,
           };
           svcReads.set(key, entry);
-          staging.mapAsync(GPUMapMode.READ, 0, span)
+          staging.mapAsync(GPUMapMode.READ, 0, staged)
             .then(() => { entry.state = SVC_DONE; })
             .catch((err) => {
               console.error('[gpu.service] texture readback map:', err.message);
@@ -5700,6 +6307,7 @@ registerProcessor('pcm-ring', PcmRing);
       'wasm_browser_action': actionShim,
       'wasm_browser_surface_traits': surfaceTraitsShim,
       'wasm_browser_accessibility': accessibilityShim,
+      'wasm_browser_navigate': navigateShim,
       'wasm_browser_canvas': canvasShim,
       'wasm_browser_camera': cameraShim,
       'wasm_browser_display_capture': displayCaptureShim,
@@ -5738,6 +6346,8 @@ registerProcessor('pcm-ring', PcmRing);
     // when no binding is registered under the name.
     function bindModule(name, memory, owner) {
       const binding = bindingFor(name);
+      // The audio context exists only for a graph with an audio sink.
+      if (binding && name === 'wasm_browser_audio' && audioSched.wire) audioSched.wire();
       return binding ? bindTo(binding, memory, owner || handleOwner()) : null;
     }
     // The kernel's memory, as a binding the kernel calls is bound to.
@@ -5920,6 +6530,7 @@ registerProcessor('pcm-ring', PcmRing);
   window.fluxor.ANSWER = ANSWER;                               // the registry's statuses, for tests and pages
   window.fluxor.parseAssetBank = parseAssetBank;
   window.fluxor.createAudioScheduler = createAudioScheduler; // shared by the Worker bridge
+  window.fluxor.makePump = makePump;
   window.fluxor.installGamepadPoller = installGamepadPoller;
   window.fluxor.pushInput = pushInput;                       // every page-side producer
   window.fluxor.postInputBatch = postInputBatch;             // page → Worker
@@ -5930,4 +6541,5 @@ registerProcessor('pcm-ring', PcmRing);
   window.fluxor.installKeyboard = installKeyboard;
   window.fluxor.installWheel = installWheel;
   window.fluxor.createAccessibilityMirror = createAccessibilityMirror;
+  window.fluxor.followNavigation = followNavigation;
 })();

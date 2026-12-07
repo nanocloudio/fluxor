@@ -55,6 +55,10 @@ pub struct ReplayStore<'a> {
     pub block_count: &'a mut [u32],
     /// One bit per block; `true` is allocated.
     pub used: &'a mut [bool],
+    /// Retained item lists: one equal stripe per device list slot.
+    pub list_bytes: &'a mut [u8],
+    /// Bytes of each finished list; 0 while a list is unloaded or loading.
+    pub list_len: &'a mut [u32],
 }
 
 /// "No allocation" for a resource slot.
@@ -83,6 +87,8 @@ impl<'a> ReplayStore<'a> {
             first_block,
             block_count,
             used,
+            list_bytes: &mut [],
+            list_len: &mut [],
         })
     }
 
@@ -104,7 +110,76 @@ impl<'a> ReplayStore<'a> {
             first_block,
             block_count,
             used,
+            list_bytes: &mut [],
+            list_len: &mut [],
         })
+    }
+
+    /// Give the store room for retained item lists: `lens` has one entry per
+    /// device list slot, and `bytes` one equal stripe per slot. Clears
+    /// nothing, so it serves a fresh store (zeroed `lens`) and a restored one
+    /// alike.
+    #[must_use]
+    pub fn with_lists(mut self, bytes: &'a mut [u8], lens: &'a mut [u32]) -> Option<Self> {
+        if lens.is_empty() || !bytes.len().is_multiple_of(lens.len()) {
+            return None;
+        }
+        self.list_bytes = bytes;
+        self.list_len = lens;
+        Some(self)
+    }
+
+    /// Bytes one list may hold.
+    #[must_use]
+    pub fn list_stride(&self) -> usize {
+        if self.list_len.is_empty() {
+            return 0;
+        }
+        self.list_bytes
+            .len()
+            .checked_div(self.list_len.len())
+            .unwrap_or(0)
+    }
+
+    /// Append one chunk of list `slot` at `offset`.
+    pub fn list_write(&mut self, slot: u16, offset: u32, src: &[u8]) -> bool {
+        let stride = self.list_stride();
+        let idx = slot as usize;
+        let end = offset as usize + src.len();
+        if idx >= self.list_len.len() || end > stride {
+            return false;
+        }
+        let base = idx * stride;
+        self.list_bytes[base + offset as usize..base + end].copy_from_slice(src);
+        true
+    }
+
+    /// The first `len` bytes of list `slot`, finished or not.
+    #[must_use]
+    pub fn list_raw(&self, slot: u16, len: usize) -> Option<&[u8]> {
+        let stride = self.list_stride();
+        if slot as usize >= self.list_len.len() || len > stride {
+            return None;
+        }
+        let base = slot as usize * stride;
+        self.list_bytes.get(base..base + len)
+    }
+
+    /// A finished list's bytes.
+    #[must_use]
+    pub fn list(&self, slot: u16) -> Option<&[u8]> {
+        let len = *self.list_len.get(slot as usize)? as usize;
+        if len == 0 {
+            return None;
+        }
+        self.list_raw(slot, len)
+    }
+
+    /// Mark list `slot` finished at `len` bytes, or unloaded at 0.
+    pub fn set_list_len(&mut self, slot: u16, len: u32) {
+        if let Some(l) = self.list_len.get_mut(slot as usize) {
+            *l = len;
+        }
     }
 
     /// Total bytes the store can hold. A provider publishes this as its
@@ -180,6 +255,7 @@ impl<'a> ReplayStore<'a> {
     /// Release everything — what a device reset does, and the only moment at
     /// which wholesale reclamation is sound.
     pub fn reset(&mut self) {
+        self.list_len.fill(0);
         self.first_block.fill(NO_BLOCK);
         self.block_count.fill(0);
         self.used.fill(false);
@@ -267,6 +343,60 @@ pub const REPLAY_MAX_PROGRAMS: usize = 4;
 pub const REPLAY_MAX_PIPELINES: usize = 8;
 pub const REPLAY_MAX_FENCES: usize = 32;
 pub const REPLAY_MAX_SURFACES: usize = 2;
+/// References one fence holds: the contract's guaranteed minimum.
+pub const REPLAY_REFS_PER_FENCE: usize = MAX_SUBMISSION_RESOURCES;
+pub const REPLAY_MAX_ITEM_LISTS: usize = 4;
+/// Bytes one retained list holds; published as `max_item_list_bytes`.
+pub const REPLAY_ITEM_LIST_BYTES: usize = 4096;
+/// References one retained list holds.
+pub const REPLAY_REFS_PER_LIST: usize = MAX_SUBMISSION_RESOURCES;
+
+/// The replay catalogue's generation.
+pub const REPLAY_CATALOGUE_GENERATION: u32 = 1;
+/// The one operation the replay catalogue publishes: the fixture
+/// transformation with constant 1, reading binding 0 and writing binding 1
+/// (64-byte storage windows, workgroup 64×1×1). A catalogue program's replay
+/// constant is its catalogue id, so the oracle is
+/// `replay_expected(input, &[REPLAY_CATALOGUE_ADD_ONE as u8])`.
+pub const REPLAY_CATALOGUE_ADD_ONE: u32 = 1;
+
+/// The replay provider's catalogue: whole entries.
+pub const REPLAY_CATALOGUE: [u8; CATALOGUE_ENTRY_LEN] = replay_catalogue_entry();
+
+const fn replay_catalogue_entry() -> [u8; CATALOGUE_ENTRY_LEN] {
+    const fn put(e: &mut [u8; CATALOGUE_ENTRY_LEN], at: usize, v: u32) {
+        let b = v.to_le_bytes();
+        e[at] = b[0];
+        e[at + 1] = b[1];
+        e[at + 2] = b[2];
+        e[at + 3] = b[3];
+    }
+    let mut e = [0u8; CATALOGUE_ENTRY_LEN];
+    put(&mut e, CATALOGUE_ID, REPLAY_CATALOGUE_ADD_ONE);
+    put(&mut e, CATALOGUE_TARGET, TARGET_CATALOGUE);
+    // Kind 0: compute.
+    put(&mut e, CATALOGUE_BINDING_COUNT, 2);
+    put(&mut e, CATALOGUE_WORKGROUP, 64);
+    put(&mut e, CATALOGUE_WORKGROUP + 4, 1);
+    put(&mut e, CATALOGUE_WORKGROUP + 8, 1);
+    put(&mut e, CATALOGUE_MAX_GRID, 65535);
+    let mut i = 0;
+    while i < 2 {
+        let at = CATALOGUE_BINDINGS + i * CATALOGUE_BINDING_LEN;
+        // [slot u16][kind u8][access u8][min_size u32][align u32]
+        e[at] = i as u8;
+        e[at + 2] = BIND_STORAGE;
+        e[at + 3] = if i == 0 {
+            BIND_ACCESS_READ
+        } else {
+            BIND_ACCESS_WRITE
+        };
+        put(&mut e, at + 4, 64);
+        put(&mut e, at + 8, 64);
+        i += 1;
+    }
+    e
+}
 
 /// Blocks in the byte arena behind resources. The provider's resident-memory
 /// fact, so admission refuses before the block allocator can be asked for
@@ -284,8 +414,29 @@ pub const REPLAY_ARENA_BYTES: usize = REPLAY_ARENA_BLOCKS * BLOCK_BYTES;
 #[must_use]
 pub fn replay_limits(store_bytes: u64) -> DeviceLimits {
     let mut l = DeviceLimits::baseline();
-    l.features = FEATURE_COMPUTE | FEATURE_READBACK | FEATURE_DEVICE_RESET;
-    l.targets = [TARGET_REPLAY, TARGET_NONE, TARGET_NONE, TARGET_NONE];
+    l.features = FEATURE_COMPUTE
+        | FEATURE_READBACK
+        | FEATURE_DEVICE_RESET
+        | FEATURE_INDIRECT_DISPATCH
+        | FEATURE_DYNAMIC_OFFSET
+        | FEATURE_TEXTURE_COPY
+        | FEATURE_ITEM_LIST
+        | FEATURE_MIXED_SUBMIT
+        | FEATURE_CATALOGUE;
+    // Every uncompressed colour format copies, in the replay layout; nothing
+    // samples, renders or stores, because nothing here executes a shader.
+    for (id, facts) in l.formats.iter_mut().enumerate() {
+        if format_info(id as u32)
+            .is_some_and(|i| i.aspect == ASPECT_COLOUR && i.family == FAMILY_NONE)
+        {
+            *facts = FMT_COPY;
+        }
+    }
+    l.max_item_list_bytes = REPLAY_ITEM_LIST_BYTES as u32;
+    l.catalogue_generation = REPLAY_CATALOGUE_GENERATION;
+    // The replay layout packs rows tight; any pitch that holds a row will do.
+    l.row_pitch_align = 4;
+    l.targets = [TARGET_REPLAY, TARGET_CATALOGUE, TARGET_NONE, TARGET_NONE];
     l.max_resident_bytes = store_bytes;
     l.max_alloc_bytes = store_bytes;
     l.max_staging_bytes = 256 * 1024;
@@ -321,6 +472,35 @@ pub fn execute(
 ) -> Executed {
     match work {
         Work::None => Executed::Idle,
+
+        Work::CreateSampler { fence, .. } => {
+            // A sampler is its descriptor, which the device already holds.
+            dev.complete(fence, 0);
+            Executed::Done
+        }
+
+        Work::LoadItemList {
+            fence,
+            slot,
+            chunk_offset,
+            payload_offset,
+            chunk_len,
+        } => load_list_chunk(
+            dev,
+            store,
+            record,
+            fence,
+            slot,
+            chunk_offset,
+            payload_offset,
+            chunk_len,
+        ),
+
+        Work::ReleaseItemList { fence, slot } => {
+            store.set_list_len(slot, 0);
+            dev.complete(fence, 0);
+            Executed::Done
+        }
 
         Work::CreateBuffer { fence, slot } | Work::CreateTexture { fence, slot } => {
             let size = dev.resource(slot).map_or(0, |r| r.size);
@@ -448,6 +628,52 @@ pub fn execute(
     }
 }
 
+/// Absorb one chunk of a retained list and, once every declared byte is in,
+/// have the device validate the whole and make it executable.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per field of the work item it carries out"
+)]
+fn load_list_chunk(
+    dev: &mut GpuDevice<'_>,
+    store: &mut ReplayStore<'_>,
+    record: &[u8],
+    fence: u16,
+    slot: u16,
+    chunk_offset: u32,
+    payload_offset: usize,
+    chunk_len: usize,
+) -> Executed {
+    let Some(src) = record.get(payload_offset..payload_offset + chunk_len) else {
+        dev.fail(fence, REASON_MALFORMED, 0);
+        return Executed::Failed(REASON_MALFORMED);
+    };
+    if !store.list_write(slot, chunk_offset, src) {
+        dev.fail(fence, REASON_RESOURCE_EXHAUSTED, store.list_stride() as u32);
+        return Executed::Failed(REASON_RESOURCE_EXHAUSTED);
+    }
+    if dev.list_outstanding(slot) != 0 {
+        dev.complete(fence, 0);
+        return Executed::Done;
+    }
+    let declared = dev.t.lists.get(slot as usize).map_or(0, |l| l.declared);
+    let Some(bytes) = store.list_raw(slot, declared as usize) else {
+        dev.fail(fence, REASON_RESOURCE_EXHAUSTED, declared);
+        return Executed::Failed(REASON_RESOURCE_EXHAUSTED);
+    };
+    match dev.finish_item_list(slot, bytes) {
+        Ok(()) => {
+            store.set_list_len(slot, declared);
+            dev.complete(fence, 0);
+            Executed::Done
+        }
+        Err((reason, detail)) => {
+            dev.fail(fence, reason, detail);
+            Executed::Failed(reason)
+        }
+    }
+}
+
 /// Deliver as much of a readback as the outcome ring will take.
 ///
 /// Answers `Pending` while bytes are still owed, so the caller drains and
@@ -500,6 +726,45 @@ pub struct Submission {
     pub items_len: usize,
 }
 
+/// Items one replay submission executes, retained lists expanded in place.
+/// A submission planning past this fails `OVERSIZE` before any byte moves.
+pub const REPLAY_MAX_ITEMS: usize = 64;
+
+/// One linear run of block rows: a buffer's copy layout, or one subresource
+/// of a texture in the replay layout (mip-major, then layer or depth slice,
+/// rows of whole blocks packed tight).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub res: u16,
+    pub offset: u64,
+    pub row_pitch: u64,
+    pub image_pitch: u64,
+}
+
+/// One executable step, resolved before any byte moves so a submission
+/// either runs whole or fails untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlannedItem {
+    /// `dst[i] = src[i] + k` over `len` bytes. An indirect dispatch carries
+    /// `args`, its 12-byte grid record, read when the item runs: a zero
+    /// dimension dispatches nothing.
+    Transform {
+        src: (u16, u64),
+        dst: (u16, u64),
+        len: u64,
+        k: u8,
+        args: Option<(u16, u64)>,
+    },
+    /// `images × rows` runs of `row_bytes` between two layouts.
+    Rows {
+        src: Region,
+        dst: Region,
+        row_bytes: u64,
+        rows: u32,
+        images: u32,
+    },
+}
+
 pub fn run_submission(
     dev: &mut GpuDevice<'_>,
     store: &mut ReplayStore<'_>,
@@ -517,63 +782,18 @@ pub fn run_submission(
         dev.fail(fence, REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER);
         return Executed::Failed(REASON_UNSUPPORTED_FEATURE);
     }
-    // Binding offsets an item reports are relative to the item list, not to
-    // the record it arrived in.
+    // Offsets an item reports are relative to the item list, not to the
+    // record it arrived in.
     let end = items_offset.saturating_add(items_len).min(record.len());
     let items = &record[items_offset.min(end)..end];
-    let walk = dev.items(record, items_offset, items_len);
-    // Collect first: the walk borrows `dev`, and executing an item needs it
-    // mutably. Bounded by the submission's own item budget.
-    let mut plan = [None::<PlannedItem>; MAX_FENCE_REFS];
+    let mut plan = [None::<PlannedItem>; REPLAY_MAX_ITEMS];
     let mut n = 0usize;
-    for item in walk {
-        let planned = match item {
-            SubmitItem::Dispatch {
-                pipeline,
-                binds_offset,
-                bind_count,
-                ..
-            } => {
-                let Some(p) = plan_dispatch(dev, items, owner, pipeline, binds_offset, bind_count)
-                else {
-                    dev.fail(fence, REASON_BAD_HANDLE, 0);
-                    return Executed::Failed(REASON_BAD_HANDLE);
-                };
-                p
-            }
-            SubmitItem::Copy { src, dst, len } => {
-                let Some((s, so)) = view_target(dev, src, owner) else {
-                    dev.fail(fence, REASON_BAD_HANDLE, 0);
-                    return Executed::Failed(REASON_BAD_HANDLE);
-                };
-                let Some((d, dof)) = view_target(dev, dst, owner) else {
-                    dev.fail(fence, REASON_BAD_HANDLE, 0);
-                    return Executed::Failed(REASON_BAD_HANDLE);
-                };
-                PlannedItem {
-                    src: (s, so),
-                    dst: (d, dof),
-                    len,
-                    k: 0,
-                }
-            }
-            // Raster items cannot reach here: the queue check above refused
-            // them, and admission refuses a raster item on the compute queue.
-            _ => {
-                dev.fail(fence, REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER);
-                return Executed::Failed(REASON_UNSUPPORTED_FEATURE);
-            }
-        };
-        if n == plan.len() {
-            dev.fail(fence, REASON_OVERSIZE, plan.len() as u32);
-            return Executed::Failed(REASON_OVERSIZE);
-        }
-        plan[n] = Some(planned);
-        n += 1;
+    if let Err((reason, detail)) = plan_items(dev, store, owner, items, &mut plan, &mut n, true) {
+        dev.fail(fence, reason, detail);
+        return Executed::Failed(reason);
     }
-
     for item in plan.iter().take(n).flatten() {
-        if !store.transform(item.src, item.dst, item.len, item.k) {
+        if !run_item(store, item) {
             dev.fail(fence, REASON_BAD_RANGE, 0);
             return Executed::Failed(REASON_BAD_RANGE);
         }
@@ -582,41 +802,192 @@ pub fn run_submission(
     Executed::Done
 }
 
-#[derive(Clone, Copy)]
-pub struct PlannedItem {
-    pub src: (u16, u64),
-    pub dst: (u16, u64),
-    pub len: u64,
-    pub k: u8,
+/// Resolve every item of `items` into `plan`, expanding an executed list's
+/// items where it stands. Lists do not nest, so `top` is the only depth.
+pub fn plan_items(
+    dev: &GpuDevice<'_>,
+    store: &ReplayStore<'_>,
+    owner: u16,
+    items: &[u8],
+    plan: &mut [Option<PlannedItem>],
+    n: &mut usize,
+    top: bool,
+) -> Result<(), (u16, u32)> {
+    const BAD: (u16, u32) = (REASON_BAD_HANDLE, 0);
+    for item in ItemWalk::over(items) {
+        let planned = match item {
+            SubmitItem::Dispatch {
+                pipeline,
+                binds_offset,
+                bind_count,
+                dyn_offset,
+                dyn_count,
+                ..
+            } => {
+                let b = BindRef {
+                    pipeline,
+                    binds_offset,
+                    bind_count,
+                    dyn_offset,
+                    dyn_count,
+                };
+                plan_dispatch(dev, items, owner, &b, None).ok_or(BAD)?
+            }
+            SubmitItem::DispatchIndirect {
+                pipeline,
+                binds_offset,
+                bind_count,
+                dyn_offset,
+                dyn_count,
+                args,
+                offset,
+            } => {
+                let (res, at) = view_target(dev, args, owner).ok_or(BAD)?;
+                let b = BindRef {
+                    pipeline,
+                    binds_offset,
+                    bind_count,
+                    dyn_offset,
+                    dyn_count,
+                };
+                let grid = (res, at.checked_add(offset).ok_or((REASON_BAD_RANGE, 0))?);
+                plan_dispatch(dev, items, owner, &b, Some(grid)).ok_or(BAD)?
+            }
+            SubmitItem::Copy { src, dst, len } => PlannedItem::Transform {
+                src: view_target(dev, src, owner).ok_or(BAD)?,
+                dst: view_target(dev, dst, owner).ok_or(BAD)?,
+                len,
+                k: 0,
+                args: None,
+            },
+            SubmitItem::CopyBufferTexture { src, dst, extent } => {
+                let (d, fmt) = texture_region(dev, owner, &dst).ok_or(BAD)?;
+                let s = buffer_region(dev, owner, &src).ok_or(BAD)?;
+                rows_item(s, d, fmt, &extent).ok_or(BAD)?
+            }
+            SubmitItem::CopyTextureBuffer { src, dst, extent } => {
+                let (s, fmt) = texture_region(dev, owner, &src).ok_or(BAD)?;
+                let d = buffer_region(dev, owner, &dst).ok_or(BAD)?;
+                rows_item(s, d, fmt, &extent).ok_or(BAD)?
+            }
+            SubmitItem::CopyTextureTexture { src, dst, extent } => {
+                let (s, fmt) = texture_region(dev, owner, &src).ok_or(BAD)?;
+                let (d, _) = texture_region(dev, owner, &dst).ok_or(BAD)?;
+                rows_item(s, d, fmt, &extent).ok_or(BAD)?
+            }
+            SubmitItem::ExecuteList { list } if top => {
+                let slot = dev.slot_of(list, KIND_ITEM_LIST, owner).ok_or(BAD)?;
+                let bytes = store.list(slot).ok_or(BAD)?;
+                plan_items(dev, store, owner, bytes, plan, n, false)?;
+                continue;
+            }
+            // Raster items cannot reach here: replay advertises no raster, so
+            // admission refused them.
+            _ => return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER)),
+        };
+        if *n == plan.len() {
+            return Err((REASON_OVERSIZE, plan.len() as u32));
+        }
+        plan[*n] = Some(planned);
+        *n += 1;
+    }
+    Ok(())
+}
+
+/// Carry out one planned step.
+pub fn run_item(store: &mut ReplayStore<'_>, item: &PlannedItem) -> bool {
+    match *item {
+        PlannedItem::Transform {
+            src,
+            dst,
+            len,
+            k,
+            args,
+        } => {
+            if let Some((res, at)) = args {
+                let Some(g) = store.read(res, at, 12) else {
+                    return false;
+                };
+                if g.chunks_exact(4).any(|d| d == [0, 0, 0, 0]) {
+                    return true;
+                }
+            }
+            store.transform(src, dst, len, k)
+        }
+        PlannedItem::Rows {
+            src,
+            dst,
+            row_bytes,
+            rows,
+            images,
+        } => {
+            for img in 0..images as u64 {
+                for row in 0..rows as u64 {
+                    let s = src.offset + img * src.image_pitch + row * src.row_pitch;
+                    let d = dst.offset + img * dst.image_pitch + row * dst.row_pitch;
+                    if !store.transform((src.res, s), (dst.res, d), row_bytes, 0) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+/// A bound item's binding header, as the walk reported it.
+pub struct BindRef {
+    pub pipeline: u64,
+    pub binds_offset: usize,
+    pub bind_count: usize,
+    pub dyn_offset: usize,
+    pub dyn_count: usize,
 }
 
 /// Resolve a dispatch to the byte move it stands for: the first binding the
-/// program reads, the first it writes, and the program's replay constant.
+/// program reads, the first it writes, and the program's replay constant —
+/// the identity digest's first byte, or a catalogue program's id.
+///
+/// A dynamic binding's window is the declared `min_size` at the view's
+/// offset plus the dynamic offset of its rank among the dynamic slots.
 pub fn plan_dispatch(
     dev: &GpuDevice<'_>,
     items: &[u8],
     owner: u16,
-    pipeline: u64,
-    binds_offset: usize,
-    bind_count: usize,
+    b: &BindRef,
+    args: Option<(u16, u64)>,
 ) -> Option<PlannedItem> {
-    let pslot = dev.slot_of(pipeline, KIND_PIPELINE, owner)?;
+    let pslot = dev.slot_of(b.pipeline, KIND_PIPELINE, owner)?;
     let pipe = dev.pipeline(pslot)?;
     let prog = dev.program(pipe.program)?;
-    let k = prog.identity[0];
+    let k = if prog.catalogue_id != 0 {
+        prog.catalogue_id as u8
+    } else {
+        prog.identity[0]
+    };
+    let decls = &prog.bindings[..prog.binding_count as usize];
 
     let mut src = None;
     let mut dst = None;
     let mut len = u64::MAX;
-    for i in 0..bind_count {
-        let e = binds_offset + i * BIND_ENTRY_LEN;
+    for i in 0..b.bind_count {
+        let e = b.binds_offset + i * BIND_ENTRY_LEN;
         let slot = le::u16_at(items, e)?;
         let view = le::u64_at(items, e + 4)?;
-        let decl = (0..prog.binding_count as usize)
-            .map(|j| prog.bindings[j])
-            .find(|b| b.slot == slot)?;
-        let (res, off) = view_target(dev, view, owner)?;
-        let (_, _, view_len) = dev.view_range(dev.slot_of(view, KIND_VIEW, owner)?)?;
+        let decl = decls.iter().find(|d| d.slot == slot)?;
+        let vslot = dev.slot_of(view, KIND_VIEW, owner)?;
+        let (res, mut off, mut view_len) = dev.view_range(vslot)?;
+        if decl.access & BIND_FLAG_DYNAMIC != 0 {
+            let rank = decls
+                .iter()
+                .filter(|d| d.access & BIND_FLAG_DYNAMIC != 0 && d.slot < slot)
+                .count();
+            if rank >= b.dyn_count {
+                return None;
+            }
+            off = off.checked_add(le::u32_at(items, b.dyn_offset + rank * 4)? as u64)?;
+            view_len = decl.min_size as u64;
+        }
         len = len.min(view_len);
         if decl.access & BIND_ACCESS_WRITE != 0 {
             dst = Some((res, off));
@@ -624,11 +995,12 @@ pub fn plan_dispatch(
             src = Some((res, off));
         }
     }
-    Some(PlannedItem {
+    Some(PlannedItem::Transform {
         src: src?,
         dst: dst?,
         len: if len == u64::MAX { 0 } else { len },
         k,
+        args,
     })
 }
 
@@ -637,6 +1009,77 @@ pub fn view_target(dev: &GpuDevice<'_>, view: u64, owner: u16) -> Option<(u16, u
     let vslot = dev.slot_of(view, KIND_VIEW, owner)?;
     let (res, offset, _) = dev.view_range(vslot)?;
     Some((res, offset))
+}
+
+/// The buffer side of a texture copy.
+fn buffer_region(dev: &GpuDevice<'_>, owner: u16, bc: &BufferCopy) -> Option<Region> {
+    let (res, base) = view_target(dev, bc.view, owner)?;
+    Some(Region {
+        res,
+        offset: base.checked_add(bc.offset)?,
+        row_pitch: bc.bytes_per_row as u64,
+        image_pitch: bc.bytes_per_row as u64 * bc.rows_per_image as u64,
+    })
+}
+
+/// Width, height and slice count of `level` of a texture.
+fn level_dims(r: &ResourceSlot, level: u32) -> (u32, u32, u32) {
+    let w = (r.width >> level).max(1);
+    let h = (r.height >> level).max(1);
+    let s = if r.dimension == TEXTURE_DIM_3D {
+        (r.depth_or_layers >> level).max(1)
+    } else {
+        r.depth_or_layers
+    };
+    (w, h, s)
+}
+
+/// The texture side of a copy, located in the replay layout, and the
+/// texture's format.
+fn texture_region(dev: &GpuDevice<'_>, owner: u16, tc: &TextureCopy) -> Option<(Region, u32)> {
+    let vslot = dev.slot_of(tc.view, KIND_VIEW, owner)?;
+    let v = dev.t.views.get(vslot as usize)?;
+    let r = dev.resource(v.resource)?;
+    let info = format_info(r.format)?;
+    let level = v.base_mip as u32 + tc.mip;
+    let mut offset = 0u64;
+    for m in 0..level {
+        let (w, h, s) = level_dims(r, m);
+        offset += format_image_bytes(r.format, w, h)? * s as u64 * r.sample_count as u64;
+    }
+    let (w, h, _) = level_dims(r, level);
+    let block = info.block_bytes as u64;
+    let row_pitch = info.blocks_w(w) as u64 * block;
+    let image_pitch = format_image_bytes(r.format, w, h)?;
+    let layer = if r.dimension == TEXTURE_DIM_3D {
+        tc.z
+    } else {
+        v.base_layer + tc.z
+    };
+    offset += layer as u64 * image_pitch;
+    offset += info.block_y(tc.y) as u64 * row_pitch;
+    offset += info.block_x(tc.x) as u64 * block;
+    Some((
+        Region {
+            res: v.resource,
+            offset,
+            row_pitch,
+            image_pitch,
+        },
+        r.format,
+    ))
+}
+
+/// The rows a copy of `extent` blocks of `format` moves.
+fn rows_item(src: Region, dst: Region, format: u32, extent: &CopyExtent) -> Option<PlannedItem> {
+    let info = format_info(format)?;
+    Some(PlannedItem::Rows {
+        src,
+        dst,
+        row_bytes: info.blocks_w(extent.width) as u64 * info.block_bytes as u64,
+        rows: info.blocks_h(extent.height),
+        images: extent.depth_or_layers,
+    })
 }
 
 /// The CPU oracle for the fixture transformation.

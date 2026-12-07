@@ -11,16 +11,29 @@
 //! arguments (`seac`) draws a base and an accent, found by their Standard
 //! Encoding codes through the charset.
 //!
+//! `CFF2` (variable OpenType) reads the same way with its own framing: a
+//! fixed header and Top DICT, 32-bit INDEX counts, every font CID-keyed
+//! (`FDSelect` formats 0, 3 and 4), no widths, `endchar` or `seac`, and two
+//! more charstring operators: `vsindex` picks the item variation data of
+//! the font's `vstore`, and `blend` adds each operand's deltas times its
+//! regions' scalars at the instance (`var::Store::scalars`); the default
+//! instance blends to the operands themselves.
+//!
 //! An operator the interpreter does not run (the arithmetic and storage
 //! operators, and the reserved ones) fails the glyph with its code, never a
 //! guessed outline. So does a malformed charstring: an argument stack past
-//! 48, subroutines nested past 10, a subroutine or component that is not
-//! there.
+//! 48 (513 in CFF2), subroutines nested past 10, a subroutine or component
+//! that is not there, a `blend` past the stack or over more than
+//! `MAX_REGIONS` regions.
 
-use super::ttf::{be16, be32, bei16, FontError, Sink, T_CFF};
+use super::ttf::{be16, be32, bei16, FontError, Sink, T_CFF, T_CFF2};
+use super::var::Store;
 
 const MAX_STACK: usize = 48;
+const MAX_STACK2: usize = 513;
 const MAX_SUBR_DEPTH: usize = 10;
+/// The regions a `blend` reads.
+pub const MAX_REGIONS: usize = 128;
 
 /// Why a charstring does not draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,17 +68,26 @@ impl<'a> Index<'a> {
     }
 
     fn parse(data: &'a [u8], at: usize) -> Option<Index<'a>> {
-        let count = be16(data, at)? as usize;
+        Index::parse_counted(data, at, false)
+    }
+
+    /// An INDEX whose count is 32 bits (`wide`, CFF2) or 16.
+    fn parse_counted(data: &'a [u8], at: usize, wide: bool) -> Option<Index<'a>> {
+        let (count, at) = if wide {
+            (be32(data, at)? as usize, at + 4)
+        } else {
+            (be16(data, at)? as usize, at + 2)
+        };
         if count == 0 {
             return Some(Index {
                 data,
                 count: 0,
                 off_size: 1,
-                offsets: at + 2,
-                end: at + 2,
+                offsets: at,
+                end: at,
             });
         }
-        let off_size = *data.get(at + 2)? as usize;
+        let off_size = *data.get(at)? as usize;
         if !(1..=4).contains(&off_size) {
             return None;
         }
@@ -73,7 +95,7 @@ impl<'a> Index<'a> {
             data,
             count,
             off_size,
-            offsets: at + 3,
+            offsets: at + 1,
             end: 0,
         };
         index.end = index.base().checked_add(index.offset(count)?)?;
@@ -113,14 +135,21 @@ impl<'a> Index<'a> {
 /// Walk a DICT: `f` meets each operator (`0x0C00 | b` for the escaped
 /// `12 b`) with its operands. Real operands read as zero: none of the
 /// entries read here are reals. `None` for a malformed DICT.
-fn dict<F: FnMut(u16, &[i32])>(d: &[u8], mut f: F) -> Option<()> {
-    let mut ops = [0i32; MAX_STACK];
+fn dict<F: FnMut(u16, &[i32])>(d: &[u8], f: F) -> Option<()> {
+    dict_of(d, false, f)
+}
+
+/// `dict`, for a CFF2 DICT when `cff2`: bytes 22 to 27 are operators too
+/// (`vsindex`, `blend`, `vstore`).
+fn dict_of<F: FnMut(u16, &[i32])>(d: &[u8], cff2: bool, mut f: F) -> Option<()> {
+    let mut ops = [0i32; MAX_STACK2];
+    let limit = if cff2 { MAX_STACK2 } else { MAX_STACK };
     let mut n = 0;
     let mut i = 0;
     while let Some(&b) = d.get(i) {
         i += 1;
         let v = match b {
-            0..=21 => {
+            0..=27 if b <= 21 || cff2 => {
                 let op = if b == 12 {
                     let e = *d.get(i)?;
                     i += 1;
@@ -161,7 +190,7 @@ fn dict<F: FnMut(u16, &[i32])>(d: &[u8], mut f: F) -> Option<()> {
             }
             _ => return None,
         };
-        if n == MAX_STACK {
+        if n == limit {
             return None;
         }
         ops[n] = v;
@@ -174,26 +203,31 @@ fn offset(v: i32) -> Option<usize> {
     usize::try_from(v).ok()
 }
 
-/// The local subroutines of the Private DICT at `off`, `size` bytes long.
-fn private_subrs(data: &[u8], size: i32, off: i32) -> Option<Index<'_>> {
+/// The local subroutines of the Private DICT at `off`, `size` bytes long,
+/// and its `vsindex` (CFF2; 0 when absent).
+fn private_subrs(data: &[u8], size: i32, off: i32, cff2: bool) -> Option<(Index<'_>, u16)> {
     let (size, off) = (offset(size)?, offset(off)?);
     let p = data.get(off..off.checked_add(size)?)?;
-    let mut subrs = None;
-    dict(p, |op, a| {
-        if op == 19 {
-            subrs = a.last().copied();
-        }
+    let (mut subrs, mut vsindex) = (None, 0);
+    dict_of(p, cff2, |op, a| match op {
+        19 => subrs = a.last().copied(),
+        22 if cff2 => vsindex = a.last().copied().unwrap_or(0),
+        _ => {}
     })?;
+    let vsindex = u16::try_from(vsindex).ok()?;
     match subrs {
-        Some(s) => Index::parse(data, off.checked_add(offset(s)?)?),
-        None => Some(Index::empty()),
+        Some(s) => Some((
+            Index::parse_counted(data, off.checked_add(offset(s)?)?, cff2)?,
+            vsindex,
+        )),
+        None => Some((Index::empty(), vsindex)),
     }
 }
 
 /// The `Private` entry (size, offset) of a Top or Font DICT.
-fn private_of(d: &[u8]) -> Option<Option<(i32, i32)>> {
+fn private_of(d: &[u8], cff2: bool) -> Option<Option<(i32, i32)>> {
     let mut private = None;
-    dict(d, |op, a| {
+    dict_of(d, cff2, |op, a| {
         if op == 18 && a.len() >= 2 {
             private = Some((a[a.len() - 2], a[a.len() - 1]));
         }
@@ -242,6 +276,9 @@ pub struct Cff<'a> {
     /// A CID-keyed font's Font DICTs, and its `FDSelect` offset.
     fd_array: Option<Index<'a>>,
     fd_select: usize,
+    /// CFF2: its item variation store (`vstore`), when it has one.
+    cff2: bool,
+    vstore: Option<Store<'a>>,
 }
 
 impl<'a> Cff<'a> {
@@ -287,6 +324,8 @@ impl<'a> Cff<'a> {
             charset: offset(charset)?,
             fd_array: None,
             fd_select: 0,
+            cff2: false,
+            vstore: None,
         };
         if ros {
             let fds = Index::parse(data, offset(fd_array?)?)?;
@@ -295,15 +334,87 @@ impl<'a> Cff<'a> {
                 return None;
             }
             cff.fd_array = Some(fds);
-        } else if let Some((size, off)) = private_of(top)? {
-            cff.lsubrs = private_subrs(data, size, off)?;
+        } else if let Some((size, off)) = private_of(top, false)? {
+            cff.lsubrs = private_subrs(data, size, off, false)?.0;
         }
         Some(cff)
+    }
+
+    /// The table the outlines come from (`T_CFF` or `T_CFF2`), as errors
+    /// name it.
+    pub fn table(&self) -> u8 {
+        if self.cff2 {
+            T_CFF2
+        } else {
+            T_CFF
+        }
+    }
+
+    /// A `CFF2` table's outlines.
+    pub fn parse2(data: &'a [u8]) -> Result<Cff<'a>, FontError> {
+        Cff::read2(data).ok_or(FontError::Malformed(T_CFF2))
+    }
+
+    fn read2(data: &'a [u8]) -> Option<Cff<'a>> {
+        if *data.first()? != 2 {
+            return None;
+        }
+        let header = *data.get(2)? as usize;
+        let top_len = be16(data, 3)? as usize;
+        let top = data.get(header..header.checked_add(top_len)?)?;
+        let gsubrs = Index::parse_counted(data, header + top_len, true)?;
+        let (mut charstrings, mut fd_array, mut fd_select, mut vstore) = (None, None, None, None);
+        dict_of(top, true, |op, a| {
+            let last = a.last().copied();
+            match op {
+                17 => charstrings = last,
+                24 => vstore = last,
+                0x0C24 => fd_array = last,
+                0x0C25 => fd_select = last,
+                _ => {}
+            }
+        })?;
+        let charstrings = Index::parse_counted(data, offset(charstrings?)?, true)?;
+        let fds = Index::parse_counted(data, offset(fd_array?)?, true)?;
+        if charstrings.count == 0 || fds.count == 0 {
+            return None;
+        }
+        // One Font DICT needs no `FDSelect`.
+        let fd_select = match fd_select {
+            Some(o) => {
+                let o = offset(o)?;
+                if !matches!(data.get(o), Some(&(0 | 3 | 4))) {
+                    return None;
+                }
+                o
+            }
+            None if fds.count == 1 => 0,
+            None => return None,
+        };
+        // The store follows a 16-bit length.
+        let vstore = match vstore {
+            Some(o) => Some(Store::new(data.get(offset(o)?.checked_add(2)?..)?)),
+            None => None,
+        };
+        Some(Cff {
+            data,
+            charstrings,
+            gsubrs,
+            lsubrs: Index::empty(),
+            charset: 0,
+            fd_array: Some(fds),
+            fd_select,
+            cff2: true,
+            vstore,
+        })
     }
 
     /// The Font DICT `FDSelect` assigns `glyph`.
     fn fd_of(&self, glyph: u16) -> Option<usize> {
         let (d, at) = (self.data, self.fd_select);
+        if self.cff2 && at == 0 {
+            return Some(0);
+        }
         match *d.get(at)? {
             0 => d.get(at + 1 + glyph as usize).map(|&fd| fd as usize),
             3 => {
@@ -317,19 +428,32 @@ impl<'a> Cff<'a> {
                 }
                 None
             }
+            4 => {
+                let ranges = be32(d, at + 1)? as usize;
+                let g = u32::from(glyph);
+                for k in 0..ranges {
+                    let r = at + 5 + k * 6;
+                    let (first, next) = (be32(d, r)?, be32(d, r + 6)?);
+                    if g >= first && g < next {
+                        return be16(d, r + 4).map(usize::from);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
 
-    /// The local subroutines `glyph`'s charstring calls.
-    fn local_subrs(&self, glyph: u16) -> Option<Index<'a>> {
+    /// The local subroutines `glyph`'s charstring calls, and its Private
+    /// DICT's `vsindex`.
+    fn local_subrs(&self, glyph: u16) -> Option<(Index<'a>, u16)> {
         let Some(fds) = self.fd_array else {
-            return Some(self.lsubrs);
+            return Some((self.lsubrs, 0));
         };
         let fd = fds.get(self.fd_of(glyph)?)?;
-        match private_of(fd)? {
-            Some((size, off)) => private_subrs(self.data, size, off),
-            None => Some(Index::empty()),
+        match private_of(fd, self.cff2)? {
+            Some((size, off)) => private_subrs(self.data, size, off, self.cff2),
+            None => Some((Index::empty(), 0)),
         }
     }
 
@@ -337,7 +461,7 @@ impl<'a> Cff<'a> {
     /// the charset. A CID-keyed font has no glyph names: its codes are
     /// glyph ids.
     fn glyph_of_code(&self, code: i32) -> Option<u16> {
-        if self.fd_array.is_some() {
+        if self.fd_array.is_some() || self.cff2 {
             return u16::try_from(code).ok();
         }
         let sid = standard_sid(code);
@@ -376,21 +500,22 @@ impl<'a> Cff<'a> {
         }
     }
 
-    /// Emit `glyph`'s outline, in font units, to `sink`. A glyph past the
+    /// Emit `glyph`'s outline, in font units, to `sink`, at the instance
+    /// `coords` (CFF2's `blend`; empty is the default). A glyph past the
     /// charstrings has none.
-    pub fn outline<S: Sink>(&self, glyph: u16, sink: &mut S) -> Result<(), Fail> {
+    pub fn outline<S: Sink>(&self, glyph: u16, coords: &[i16], sink: &mut S) -> Result<(), Fail> {
         if glyph as usize >= self.charstrings.count {
             return Ok(());
         }
-        let Some(seac) = self.draw(glyph, sink, 0.0, 0.0)? else {
+        let Some(seac) = self.draw(glyph, sink, 0.0, 0.0, coords)? else {
             return Ok(());
         };
         let [adx, ady, bchar, achar] = seac;
         let base = self.glyph_of_code(bchar as i32).ok_or(Fail::Malformed)?;
         let accent = self.glyph_of_code(achar as i32).ok_or(Fail::Malformed)?;
         // A component is a plain glyph: a `seac` inside one is malformed.
-        if self.draw(base, sink, 0.0, 0.0)?.is_some()
-            || self.draw(accent, sink, adx, ady)?.is_some()
+        if self.draw(base, sink, 0.0, 0.0, coords)?.is_some()
+            || self.draw(accent, sink, adx, ady, coords)?.is_some()
         {
             return Err(Fail::Malformed);
         }
@@ -405,41 +530,57 @@ impl<'a> Cff<'a> {
         sink: &mut S,
         ox: f32,
         oy: f32,
+        coords: &[i16],
     ) -> Result<Option<[f32; 4]>, Fail> {
         let cs = self
             .charstrings
             .get(glyph as usize)
             .ok_or(Fail::Malformed)?;
-        let lsubrs = self.local_subrs(glyph).ok_or(Fail::Malformed)?;
+        let (lsubrs, vsindex) = self.local_subrs(glyph).ok_or(Fail::Malformed)?;
         let mut m = Machine {
             sink,
             ox,
             oy,
             x: 0.0,
             y: 0.0,
-            stack: [0.0; MAX_STACK],
+            stack: [0.0; MAX_STACK2],
+            limit: if self.cff2 { MAX_STACK2 } else { MAX_STACK },
             n: 0,
             stems: 0,
-            width_done: false,
+            width_done: self.cff2,
             open: false,
+            cff2: self.cff2,
+            vstore: self.vstore,
+            coords,
+            scalars: [0.0; MAX_REGIONS],
+            regions: 0,
         };
+        m.select(vsindex)?;
         m.run(cs, lsubrs, self.gsubrs)
     }
 }
 
 /// The Type 2 charstring machine: the argument stack, the current point,
-/// and the open contour.
+/// and the open contour; for CFF2, the instance and the scalars of the
+/// regions `vsindex` picked.
 struct Machine<'s, S: Sink> {
     sink: &'s mut S,
     ox: f32,
     oy: f32,
     x: f32,
     y: f32,
-    stack: [f32; MAX_STACK],
+    stack: [f32; MAX_STACK2],
+    /// The stack's depth: 48, or 513 for CFF2.
+    limit: usize,
     n: usize,
     stems: usize,
     width_done: bool,
     open: bool,
+    cff2: bool,
+    vstore: Option<Store<'s>>,
+    coords: &'s [i16],
+    scalars: [f32; MAX_REGIONS],
+    regions: usize,
 }
 
 fn abs(v: f32) -> f32 {
@@ -452,9 +593,51 @@ fn abs(v: f32) -> f32 {
 
 impl<S: Sink> Machine<'_, S> {
     fn push(&mut self, v: f32) -> Result<(), Fail> {
-        let slot = self.stack.get_mut(self.n).ok_or(Fail::Malformed)?;
-        *slot = v;
+        if self.n >= self.limit {
+            return Err(Fail::Malformed);
+        }
+        self.stack[self.n] = v;
         self.n += 1;
+        Ok(())
+    }
+
+    /// `vsindex`: the regions of item data `index` and their scalars at the
+    /// instance. A font without a store has none.
+    fn select(&mut self, index: u16) -> Result<(), Fail> {
+        self.regions = 0;
+        let Some(store) = self.vstore else {
+            return Ok(());
+        };
+        let mut all = [0.0; MAX_REGIONS + 1];
+        let n = store.scalars(index, self.coords, &mut all);
+        if n > MAX_REGIONS {
+            return Err(Fail::Malformed);
+        }
+        self.scalars[..n].copy_from_slice(&all[..n]);
+        self.regions = n;
+        Ok(())
+    }
+
+    /// `blend`: the top of the stack is `n`; under it, `n` operands then
+    /// each one's delta for every region. The operands, each plus its
+    /// deltas times their regions' scalars, are left on the stack.
+    fn blend(&mut self) -> Result<(), Fail> {
+        let top = self.n.checked_sub(1).ok_or(Fail::Malformed)?;
+        let n = self.stack[top];
+        if !(0.0..=self.limit as f32).contains(&n) {
+            return Err(Fail::Malformed);
+        }
+        let n = n as usize;
+        let k = self.regions;
+        let base = top.checked_sub(n * (k + 1)).ok_or(Fail::Malformed)?;
+        for i in 0..n {
+            let mut v = self.stack[base + i];
+            for (j, s) in self.scalars[..k].iter().enumerate() {
+                v += self.stack[base + n + i * k + j] * s;
+            }
+            self.stack[base + i] = v;
+        }
+        self.n = base + n;
         Ok(())
     }
 
@@ -627,6 +810,16 @@ impl<S: Sink> Machine<'_, S> {
                     }
                     self.n = 0;
                 }
+                15 if self.cff2 => {
+                    self.n = self.n.checked_sub(1).ok_or(M)?;
+                    let index = self.stack[self.n];
+                    if !(0.0..=65535.0).contains(&index) {
+                        return Err(M);
+                    }
+                    self.select(index as u16)?;
+                    self.n = 0;
+                }
+                16 if self.cff2 => self.blend()?,
                 _ => {
                     self.path(b, code, &mut at)?;
                     self.n = 0;

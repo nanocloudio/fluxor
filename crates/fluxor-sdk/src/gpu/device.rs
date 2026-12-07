@@ -50,13 +50,6 @@
 use super::*;
 
 pub const MAX_WAITS: usize = 8;
-/// Resources one accepted request may hold references on. Bounds both the
-/// retain/release bookkeeping and the candidate-publication list.
-/// Resources one fence remembers. The wire publishes this as
-/// [`MAX_SUBMISSION_RESOURCES`] because a producer has to batch against it;
-/// this is the same number, aliased rather than repeated so the two cannot
-/// drift apart.
-pub const MAX_FENCE_REFS: usize = MAX_SUBMISSION_RESOURCES;
 /// Bindings a loaded program may declare. Copied out of the pack at load so
 /// the program stays self-describing after the producer's bytes are gone.
 pub const MAX_PROGRAM_BINDINGS: usize = 16;
@@ -104,9 +97,23 @@ pub struct ResourceSlot {
     pub width: u32,
     pub height: u32,
     pub format: u32,
-    /// Accepted-but-not-terminal requests that can reach this resource.
+    /// A texture's layer count, or a 3D texture's depth.
+    pub depth_or_layers: u32,
+    /// `TEXTURE_DIM_*` of a texture.
+    pub dimension: u8,
+    pub mip_levels: u8,
+    pub sample_count: u8,
+    /// A sampler's [`SAMPLER_FILTERING`] / [`SAMPLER_COMPARISON`] bits.
+    pub sampler: u8,
+    /// Accepted-but-not-terminal requests — and live item lists — that can
+    /// reach this resource.
     pub in_flight: u16,
 }
+
+/// The sampler filters linearly somewhere.
+pub const SAMPLER_FILTERING: u8 = 1 << 0;
+/// The sampler compares.
+pub const SAMPLER_COMPARISON: u8 = 1 << 1;
 
 impl ResourceSlot {
     pub const EMPTY: Self = Self {
@@ -124,6 +131,11 @@ impl ResourceSlot {
         width: 0,
         height: 0,
         format: 0,
+        depth_or_layers: 0,
+        dimension: 0,
+        mip_levels: 0,
+        sample_count: 0,
+        sampler: 0,
         in_flight: 0,
     };
 }
@@ -145,6 +157,18 @@ pub struct ViewSlot {
     pub usage: u32,
     pub rights: u32,
     pub owner: u16,
+    /// The view names texture subresources, not just bytes: the fields
+    /// below are meaningful.
+    pub texture: bool,
+    pub base_mip: u8,
+    pub mip_count: u8,
+    /// `TEXTURE_DIM_*` the view presents.
+    pub dimension: u8,
+    /// `ASPECT_*`.
+    pub aspect: u8,
+    pub base_layer: u32,
+    pub layer_count: u32,
+    pub format: u32,
 }
 
 impl ViewSlot {
@@ -158,6 +182,14 @@ impl ViewSlot {
         usage: 0,
         rights: 0,
         owner: 0,
+        texture: false,
+        base_mip: 0,
+        mip_count: 0,
+        dimension: 0,
+        aspect: 0,
+        base_layer: 0,
+        layer_count: 0,
+        format: 0,
     };
 }
 
@@ -184,6 +216,11 @@ pub struct ProgramSlot {
     /// when this reaches the declared total.
     pub received: u32,
     pub declared: u32,
+    /// The catalogue identity of a [`TARGET_CATALOGUE`] program.
+    pub catalogue_id: u32,
+    /// The largest grid dimension its catalogue entry admits, or 0 for the
+    /// device's own limit.
+    pub max_grid: u32,
 }
 
 impl ProgramSlot {
@@ -207,6 +244,8 @@ impl ProgramSlot {
         artifact_len: 0,
         received: 0,
         declared: 0,
+        catalogue_id: 0,
+        max_grid: 0,
     };
 }
 
@@ -224,6 +263,22 @@ pub struct PipelineSlot {
     pub ready: bool,
     /// Fence whose completion makes this pipeline ready.
     pub build_fence: u16,
+    // Raster facts the core checks draws and passes against.
+    /// Vertex buffers a draw binds.
+    pub vertex_buffers: u8,
+    /// Strides of those buffers, and whether each steps per instance.
+    pub vb_stride: [u32; MAX_VERTEX_BUFFERS],
+    pub vb_instance: [bool; MAX_VERTEX_BUFFERS],
+    /// A strip topology, and the index format its indexed draws must use.
+    pub strip: bool,
+    pub strip_index: u8,
+    /// The pipeline has an extension block (explicit targets).
+    pub explicit: bool,
+    pub colour_count: u8,
+    /// Colour target formats, in attachment order. Format ids fit a byte.
+    pub colour_formats: [u8; MAX_COLOUR_ATTACHMENTS],
+    pub depth_format: u8,
+    pub sample_count: u8,
 }
 
 impl PipelineSlot {
@@ -236,6 +291,16 @@ impl PipelineSlot {
         kind: 0,
         ready: false,
         build_fence: NO_SLOT,
+        vertex_buffers: 0,
+        vb_stride: [0; MAX_VERTEX_BUFFERS],
+        vb_instance: [false; MAX_VERTEX_BUFFERS],
+        strip: false,
+        strip_index: INDEX_NONE,
+        explicit: false,
+        colour_count: 0,
+        colour_formats: [0; MAX_COLOUR_ATTACHMENTS],
+        depth_format: 0,
+        sample_count: 1,
     };
 }
 
@@ -263,13 +328,10 @@ pub struct FenceSlot {
     pub wait_gens: [u16; MAX_WAITS],
     pub wait_count: u8,
     /// Resources this request holds a reference on, released at terminal.
-    pub refs: [u16; MAX_FENCE_REFS],
-    pub ref_gens: [u16; MAX_FENCE_REFS],
-    pub ref_count: u8,
-    /// Candidate outputs published on success and left unpublished on any
-    /// other outcome. A subset of `refs`.
-    pub candidates: [u16; MAX_FENCE_REFS],
-    pub candidate_count: u8,
+    /// The references themselves live in the fence's stripe of
+    /// [`GpuTables::fence_refs`], whose width is the published submission
+    /// ceiling; candidate outputs are the ones flagged there.
+    pub ref_count: u16,
     /// Readback bytes owed to the consumer, and how many have been sent. The
     /// fence stays non-terminal until they are all delivered, so a full
     /// output ring stalls rather than loses bytes.
@@ -301,15 +363,100 @@ impl FenceSlot {
         waits: [NO_SLOT; MAX_WAITS],
         wait_gens: [0; MAX_WAITS],
         wait_count: 0,
-        refs: [NO_SLOT; MAX_FENCE_REFS],
-        ref_gens: [0; MAX_FENCE_REFS],
         ref_count: 0,
-        candidates: [NO_SLOT; MAX_FENCE_REFS],
-        candidate_count: 0,
         result_len: 0,
         result_sent: 0,
         staging_bytes: 0,
         ring_reserved: 0,
+    };
+}
+
+/// One resource a fence holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FenceRef {
+    /// [`REF_RESOURCE`] or [`KIND_ITEM_LIST`].
+    pub kind: u8,
+    pub res: u16,
+    pub gen: u16,
+    /// A candidate output this fence publishes on success.
+    pub candidate: bool,
+}
+
+impl FenceRef {
+    pub const EMPTY: Self = Self {
+        kind: REF_RESOURCE,
+        res: NO_SLOT,
+        gen: 0,
+        candidate: false,
+    };
+}
+
+/// A reference into the resource table, whatever the resource's kind.
+pub const REF_RESOURCE: u8 = 0;
+
+/// A retained item list: items validated once and executed by name.
+///
+/// The core holds the list's identity and what it reaches; the bytes are the
+/// backend's, exactly as a program pack's are.
+#[derive(Clone, Copy, Debug)]
+pub struct ItemListSlot {
+    pub generation: u16,
+    pub live: bool,
+    /// Whole, digest-checked and validated. Until then nothing can execute it.
+    pub ready: bool,
+    pub owner: u16,
+    /// The queue class whose item rules the list was validated under.
+    pub queue: u8,
+    pub declared: u32,
+    pub received: u32,
+    pub digest: [u8; 32],
+    /// References in this list's stripe of [`GpuTables::list_refs`].
+    pub ref_count: u16,
+    /// Distinct resources among them — what an executing submission counts.
+    pub resource_count: u16,
+    /// Indirect draw records the list can issue.
+    pub indirect_draws: u32,
+    /// Admitted submissions that execute this list and have not terminated.
+    /// A list is not released under them.
+    pub in_flight: u16,
+}
+
+impl ItemListSlot {
+    pub const EMPTY: Self = Self {
+        generation: 0,
+        live: false,
+        ready: false,
+        owner: 0,
+        queue: 0,
+        declared: 0,
+        received: 0,
+        digest: [0; 32],
+        ref_count: 0,
+        resource_count: 0,
+        indirect_draws: 0,
+        in_flight: 0,
+    };
+}
+
+/// One object a retained list reaches, with the generation it was admitted
+/// against. A list whose view or pipeline has since been released is not
+/// executable; its resources it holds against destruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListRef {
+    /// [`REF_RESOURCE`], `KIND_VIEW` or `KIND_PIPELINE`.
+    pub kind: u8,
+    /// `PLAN_READ` / `PLAN_WRITE` / `PLAN_CANDIDATE` for a resource.
+    pub role: u8,
+    pub slot: u16,
+    pub gen: u16,
+}
+
+impl ListRef {
+    pub const EMPTY: Self = Self {
+        kind: 0,
+        role: 0,
+        slot: NO_SLOT,
+        gen: 0,
     };
 }
 
@@ -361,6 +508,8 @@ impl SurfaceSlot {
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceLimits {
     pub features: u32,
+    /// The second feature word (`FEATURE2_*`).
+    pub features2: u32,
     pub arith_ops: u32,
     pub arith_types: [u8; ARITH_TYPE_COUNT],
     /// Accepted program-pack targets and the minimum revision of each.
@@ -379,6 +528,40 @@ pub struct DeviceLimits {
     pub max_scratch_bytes: u64,
     // R2 — widths.
     pub max_queue_depth: u16,
+    /// One `FMT_*` fact byte per format id. Zero is "absent".
+    pub formats: [u8; FORMAT_COUNT],
+    // R2 — the grown record.
+    pub max_item_list_bytes: u32,
+    pub max_vertex_buffers: u32,
+    pub max_vertex_attrs: u32,
+    pub max_colour_attachments: u32,
+    pub max_indirect_draws: u32,
+    // R3 — the grown record.
+    pub max_vertex_stride: u32,
+    pub storage_buffers_per_stage: u32,
+    pub uniform_buffers_per_stage: u32,
+    pub storage_textures_per_stage: u32,
+    pub sampled_textures_per_stage: u32,
+    pub samplers_per_stage: u32,
+    /// Offset alignment of a storage / uniform binding, dynamic ones included.
+    pub storage_align: u32,
+    pub uniform_align: u32,
+    pub workgroup_memory: u32,
+    pub max_texture_2d: u32,
+    pub max_texture_3d: u32,
+    pub max_texture_layers: u32,
+    /// Bit `i` set: `1 << i` samples per pixel are supported.
+    pub sample_counts: u32,
+    pub max_anisotropy: u32,
+    pub subgroup_min: u16,
+    pub subgroup_max: u16,
+    pub subgroup_ops: u32,
+    /// `bytes_per_row` alignment of a buffer↔texture copy.
+    pub row_pitch_align: u32,
+    pub max_storage_binding: u64,
+    pub max_uniform_binding: u64,
+    /// The generation of the provider's program catalogue; 0 without one.
+    pub catalogue_generation: u32,
 }
 
 impl DeviceLimits {
@@ -404,6 +587,7 @@ impl DeviceLimits {
         arith[ARITH_U16] = ARITH_STORAGE;
         Self {
             features: FEATURE_COMPUTE | FEATURE_READBACK,
+            features2: 0,
             arith_ops: AOP_FMA_F32,
             arith_types: arith,
             targets: [TARGET_NONE; CAPS_TARGET_SLOTS],
@@ -418,7 +602,48 @@ impl DeviceLimits {
             max_staging_bytes: 8 * 1024 * 1024,
             max_scratch_bytes: 16 * 1024 * 1024,
             max_queue_depth: 64,
+            formats: [0; FORMAT_COUNT],
+            max_item_list_bytes: 256 * 1024,
+            max_vertex_buffers: MAX_VERTEX_BUFFERS as u32,
+            max_vertex_attrs: MAX_VERTEX_ATTRS as u32,
+            max_colour_attachments: 1,
+            max_indirect_draws: 1024,
+            max_vertex_stride: 2048,
+            storage_buffers_per_stage: 8,
+            uniform_buffers_per_stage: 12,
+            storage_textures_per_stage: 4,
+            sampled_textures_per_stage: 16,
+            samplers_per_stage: 16,
+            storage_align: 256,
+            uniform_align: 256,
+            workgroup_memory: 16 * 1024,
+            max_texture_2d: 8192,
+            max_texture_3d: 2048,
+            max_texture_layers: 256,
+            sample_counts: 1,
+            max_anisotropy: 1,
+            subgroup_min: 0,
+            subgroup_max: 0,
+            subgroup_ops: 0,
+            row_pitch_align: 256,
+            max_storage_binding: 128 * 1024 * 1024,
+            max_uniform_binding: 64 * 1024,
+            catalogue_generation: 0,
         }
+    }
+
+    /// Whether `count` samples per pixel are supported.
+    #[must_use]
+    pub const fn sample_count_ok(&self, count: u8) -> bool {
+        count != 0
+            && count.is_power_of_two()
+            && self.sample_counts & (1 << count.trailing_zeros()) != 0
+    }
+
+    /// The fact byte of `format`, zero for an absent or unallocated one.
+    #[must_use]
+    pub fn format_facts(&self, format: u32) -> u8 {
+        self.formats.get(format as usize).copied().unwrap_or(0)
     }
 
     /// The pack validator's view of these facts.
@@ -428,8 +653,10 @@ impl DeviceLimits {
             targets: self.targets,
             target_min_rev: self.target_min_rev,
             features: self.features,
+            features2: self.features2,
             arith_ops: self.arith_ops,
             arith_types: self.arith_types,
+            formats: self.formats,
             max_bindings: self.max_bindings,
             min_align: self.min_align,
             max_workgroup: self.max_workgroup,
@@ -489,6 +716,12 @@ pub enum Work {
     CreateTexture {
         fence: u16,
         slot: u16,
+    },
+    /// Materialise a sampler from its admitted descriptor, then complete.
+    CreateSampler {
+        fence: u16,
+        slot: u16,
+        desc: SamplerDesc,
     },
     /// The handle is retired already. Free the backing object only once
     /// `resource_free_pending` reports the slot quiescent.
@@ -566,6 +799,22 @@ pub enum Work {
         fence: u16,
         slot: u16,
     },
+    /// One chunk of a retained item list. The backend appends the chunk and,
+    /// once [`GpuDevice::list_outstanding`] is zero, hands the whole list to
+    /// [`GpuDevice::finish_item_list`] and settles the fence by its answer.
+    LoadItemList {
+        fence: u16,
+        slot: u16,
+        chunk_offset: u32,
+        payload_offset: usize,
+        chunk_len: usize,
+    },
+    /// The handle is retired. Free the backend's copy of the list and any
+    /// native bundle built from it.
+    ReleaseItemList {
+        fence: u16,
+        slot: u16,
+    },
 }
 impl Work {
     /// The fence this work settles, or `None` for [`Work::None`], which
@@ -581,6 +830,7 @@ impl Work {
             Work::None => None,
             Work::CreateBuffer { fence, .. }
             | Work::CreateTexture { fence, .. }
+            | Work::CreateSampler { fence, .. }
             | Work::DestroyResource { fence, .. }
             | Work::LoadProgram { fence, .. }
             | Work::CreatePipeline { fence, .. }
@@ -592,7 +842,9 @@ impl Work {
             | Work::Cancel { fence, .. }
             | Work::Drain { fence, .. }
             | Work::Reset { fence, .. }
-            | Work::ExportSurface { fence, .. } => Some(fence),
+            | Work::ExportSurface { fence, .. }
+            | Work::LoadItemList { fence, .. }
+            | Work::ReleaseItemList { fence, .. } => Some(fence),
         }
     }
 }
@@ -628,6 +880,44 @@ pub struct GpuTables<'a> {
     pub surfaces: &'a mut [SurfaceSlot],
     /// Outcome ring: whole encoded records, oldest first.
     pub outcomes: &'a mut [u8],
+    /// Every fence's references, one equal stripe per fence. The stripe's
+    /// width is the submission ceiling this device publishes, so it is set by
+    /// how much the provider instantiates and never more than it can hold.
+    pub fence_refs: &'a mut [FenceRef],
+    /// Scratch for one submission's validation; at least one stripe wide,
+    /// which construction checks.
+    pub plan: &'a mut [PlanEntry],
+    /// Retained item lists. Empty for a provider without them.
+    pub lists: &'a mut [ItemListSlot],
+    /// Every list's references, one equal stripe per list.
+    pub list_refs: &'a mut [ListRef],
+    /// The provider's program catalogue: whole `CATALOGUE_ENTRY_LEN` entries.
+    /// Empty without one.
+    pub catalogue: &'a [u8],
+}
+
+impl GpuTables<'_> {
+    /// References one fence can hold: the published submission ceiling.
+    ///
+    /// The stripe alone, never the plan scratch's length: admission lends
+    /// that scratch out of the tables for the walk, and a ceiling read
+    /// through it then would be zero.
+    #[must_use]
+    pub fn refs_per_fence(&self) -> usize {
+        if self.fences.is_empty() {
+            return 0;
+        }
+        self.fence_refs.len() / self.fences.len()
+    }
+
+    /// References one retained list can hold.
+    #[must_use]
+    pub fn refs_per_list(&self) -> usize {
+        if self.lists.is_empty() {
+            return 0;
+        }
+        self.list_refs.len() / self.lists.len()
+    }
 }
 
 pub struct GpuDevice<'a> {
@@ -730,6 +1020,19 @@ impl<'a> GpuDevice<'a> {
         if t.outcomes.len() < MIN_RING_BYTES {
             return None;
         }
+        // The contract's guaranteed minimum is a floor every provider meets;
+        // a provider may publish more only by instantiating more.
+        if t.refs_per_fence() < MAX_SUBMISSION_RESOURCES
+            || t.plan.len() < t.refs_per_fence()
+            || t.lists.len() >= cap
+            || !t.catalogue.len().is_multiple_of(CATALOGUE_ENTRY_LEN)
+        {
+            return None;
+        }
+        t.fence_refs.fill(FenceRef::EMPTY);
+        t.plan.fill(PlanEntry::EMPTY);
+        t.lists.fill(ItemListSlot::EMPTY);
+        t.list_refs.fill(ListRef::EMPTY);
         t.resources.fill(ResourceSlot::EMPTY);
         t.views.fill(ViewSlot::EMPTY);
         t.programs.fill(ProgramSlot::EMPTY);
@@ -868,6 +1171,10 @@ impl<'a> GpuDevice<'a> {
             }
             KIND_SURFACE => {
                 let s = self.t.surfaces.get(idx as usize).ok_or(REASON_BAD_HANDLE)?;
+                (s.live, s.generation, s.owner)
+            }
+            KIND_ITEM_LIST => {
+                let s = self.t.lists.get(idx as usize).ok_or(REASON_BAD_HANDLE)?;
                 (s.live, s.generation, s.owner)
             }
             _ => return Err(REASON_BAD_KIND),
@@ -1106,6 +1413,11 @@ impl<'a> GpuDevice<'a> {
         let extra = match hdr.op {
             OP_QUERY_CAPS => HEADER_LEN + CAPS_LEN,
             OP_EXPORT_SURFACE => HEADER_LEN + SURFACE_LEN,
+            OP_QUERY_CATALOGUE => {
+                let cursor = le::u32_at(payload, 4).unwrap_or(0);
+                let max_bytes = le::u32_at(payload, 8).unwrap_or(0);
+                HEADER_LEN + CATALOGUE_PAGE_HEAD + self.catalogue_page_bytes(cursor, max_bytes)
+            }
             _ => 0,
         };
         let need = RESERVE_BASE + extra;
@@ -1150,6 +1462,10 @@ impl<'a> GpuDevice<'a> {
             OP_UPLOAD => self.op_upload(owner, hdr, payload, reserve),
             OP_READBACK => self.op_readback(owner, hdr, payload, reserve),
             OP_SUBMIT => self.op_submit(owner, hdr, payload, reserve),
+            OP_CREATE_ITEM_LIST => self.op_create_item_list(owner, hdr, payload, reserve),
+            OP_RELEASE_ITEM_LIST => self.op_release_item_list(owner, hdr, payload, reserve),
+            OP_CREATE_TEXTURE_VIEW => self.op_create_texture_view(owner, hdr, payload, reserve),
+            OP_QUERY_CATALOGUE => self.op_query_catalogue(owner, hdr, payload, reserve),
             OP_POLL_FENCE => self.op_poll_fence(owner, hdr, payload),
             OP_RELEASE_FENCE => self.op_release_fence(owner, hdr, payload, reserve),
             OP_CANCEL => self.op_cancel(owner, hdr, payload, reserve),
@@ -1272,6 +1588,71 @@ impl<'a> GpuDevice<'a> {
         }
         c[CAPS_ARITH_TABLE..CAPS_ARITH_TABLE + ARITH_TYPE_COUNT]
             .copy_from_slice(&self.limits.arith_types);
+        let l = &self.limits;
+        le::put_u32(&mut c, CAPS_FEATURES2, l.features2);
+        le::put_u32(
+            &mut c,
+            CAPS_MAX_SUBMISSION_RESOURCES,
+            self.submission_ceiling() as u32,
+        );
+        let lists = if l.features & FEATURE_ITEM_LIST != 0 {
+            self.t.lists.len() as u32
+        } else {
+            0
+        };
+        le::put_u32(
+            &mut c,
+            CAPS_MAX_ITEM_LIST_BYTES,
+            if lists == 0 { 0 } else { l.max_item_list_bytes },
+        );
+        le::put_u32(&mut c, CAPS_MAX_ITEM_LISTS, lists);
+        le::put_u32(&mut c, CAPS_MAX_VERTEX_BUFFERS, l.max_vertex_buffers);
+        le::put_u32(&mut c, CAPS_MAX_VERTEX_ATTRS, l.max_vertex_attrs);
+        le::put_u32(&mut c, CAPS_MAX_VERTEX_STRIDE, l.max_vertex_stride);
+        le::put_u32(
+            &mut c,
+            CAPS_MAX_COLOUR_ATTACHMENTS,
+            l.max_colour_attachments,
+        );
+        le::put_u32(&mut c, CAPS_MAX_INDIRECT_DRAWS, l.max_indirect_draws);
+        le::put_u32(&mut c, CAPS_INDIRECT_ALIGN, INDIRECT_ALIGN);
+        le::put_u32(
+            &mut c,
+            CAPS_STORAGE_BUFFERS_PER_STAGE,
+            l.storage_buffers_per_stage,
+        );
+        le::put_u32(
+            &mut c,
+            CAPS_UNIFORM_BUFFERS_PER_STAGE,
+            l.uniform_buffers_per_stage,
+        );
+        le::put_u32(
+            &mut c,
+            CAPS_STORAGE_TEXTURES_PER_STAGE,
+            l.storage_textures_per_stage,
+        );
+        le::put_u32(
+            &mut c,
+            CAPS_SAMPLED_TEXTURES_PER_STAGE,
+            l.sampled_textures_per_stage,
+        );
+        le::put_u32(&mut c, CAPS_SAMPLERS_PER_STAGE, l.samplers_per_stage);
+        le::put_u32(&mut c, CAPS_STORAGE_ALIGN, l.storage_align);
+        le::put_u32(&mut c, CAPS_UNIFORM_ALIGN, l.uniform_align);
+        le::put_u32(&mut c, CAPS_WORKGROUP_MEMORY, l.workgroup_memory);
+        le::put_u32(&mut c, CAPS_MAX_TEXTURE_2D, l.max_texture_2d);
+        le::put_u32(&mut c, CAPS_MAX_TEXTURE_3D, l.max_texture_3d);
+        le::put_u32(&mut c, CAPS_MAX_TEXTURE_LAYERS, l.max_texture_layers);
+        le::put_u32(&mut c, CAPS_SAMPLE_COUNTS, l.sample_counts);
+        le::put_u32(&mut c, CAPS_MAX_ANISOTROPY, l.max_anisotropy);
+        le::put_u16(&mut c, CAPS_SUBGROUP_MIN, l.subgroup_min);
+        le::put_u16(&mut c, CAPS_SUBGROUP_MAX, l.subgroup_max);
+        le::put_u32(&mut c, CAPS_SUBGROUP_OPS, l.subgroup_ops);
+        le::put_u32(&mut c, CAPS_ROW_PITCH_ALIGN, l.row_pitch_align);
+        le::put_u64(&mut c, CAPS_MAX_STORAGE_BINDING, l.max_storage_binding);
+        le::put_u64(&mut c, CAPS_MAX_UNIFORM_BINDING, l.max_uniform_binding);
+        le::put_u32(&mut c, CAPS_CATALOGUE_GENERATION, l.catalogue_generation);
+        c[CAPS_FORMAT_TABLE..CAPS_FORMAT_TABLE + FORMAT_COUNT].copy_from_slice(&l.formats);
         c
     }
 
@@ -1323,117 +1704,6 @@ impl<'a> GpuDevice<'a> {
         );
         self.emit_handle(fence, handle);
         Ok(Work::CreateBuffer { fence, slot })
-    }
-
-    pub fn op_create_texture(
-        &mut self,
-        owner: u16,
-        hdr: &Header,
-        p: &[u8],
-        reserve: usize,
-    ) -> Result<Work, (u16, u32)> {
-        let width = le::u32_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let height = le::u32_at(p, 4).ok_or((REASON_MALFORMED, 0))?;
-        let layers = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        let format = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
-        let usage = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
-        let rights = le::u32_at(p, 20).ok_or((REASON_MALFORMED, 0))?;
-        if self.limits.features & FEATURE_RASTER == 0 && usage & USAGE_RENDER_TARGET != 0 {
-            return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER));
-        }
-        if width == 0 || height == 0 || layers == 0 {
-            return Err((REASON_MALFORMED, 0));
-        }
-        // Four bytes per texel is the accounting assumption, stated rather
-        // than hidden: a provider with a narrower format still reserves this,
-        // which over-reserves but never under-reserves.
-        let size = (width as u64)
-            .checked_mul(height as u64)
-            .and_then(|v| v.checked_mul(layers as u64))
-            .and_then(|v| v.checked_mul(4))
-            .ok_or((REASON_BAD_RANGE, 0))?;
-        self.validate_new_resource(size, usage, rights, RESIDENCY_RESIDENT)?;
-        self.reserve_resident(size)?;
-        let fence = self
-            .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
-            .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
-        let slot = match self.alloc_resource() {
-            Some(s) => s,
-            None => {
-                self.release_fence_slot(fence);
-                self.resident_bytes -= size;
-                return Err((REASON_HANDLE_EXHAUSTED, 0));
-            }
-        };
-        {
-            let s = &mut self.t.resources[slot as usize];
-            s.kind = KIND_TEXTURE;
-            s.residency = RESIDENCY_RESIDENT;
-            s.usage = usage;
-            s.rights = rights;
-            s.owner = owner;
-            s.size = size;
-            s.width = width;
-            s.height = height;
-            s.format = format;
-        }
-        self.note_resource_peak();
-        self.accept(fence, reserve);
-        let handle = self.handle_for(
-            KIND_TEXTURE,
-            slot,
-            self.t.resources[slot as usize].generation,
-        );
-        self.emit_handle(fence, handle);
-        Ok(Work::CreateTexture { fence, slot })
-    }
-
-    pub fn op_create_sampler(
-        &mut self,
-        owner: u16,
-        hdr: &Header,
-        p: &[u8],
-        reserve: usize,
-    ) -> Result<Work, (u16, u32)> {
-        let filter = le::u32_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let address = le::u32_at(p, 4).ok_or((REASON_MALFORMED, 0))?;
-        let rights = le::u32_at(p, 8).ok_or((REASON_MALFORMED, 0))?;
-        if rights & !RIGHT_ALL != 0 {
-            return Err((REASON_MALFORMED, rights));
-        }
-        let fence = self
-            .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
-            .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
-        let slot = match self.alloc_resource() {
-            Some(s) => s,
-            None => {
-                self.release_fence_slot(fence);
-                return Err((REASON_HANDLE_EXHAUSTED, 0));
-            }
-        };
-        {
-            let s = &mut self.t.resources[slot as usize];
-            s.kind = KIND_SAMPLER;
-            s.residency = RESIDENCY_RESIDENT;
-            s.usage = USAGE_TEXTURE_SAMPLE;
-            s.rights = rights;
-            s.owner = owner;
-            s.size = 0;
-            s.width = filter;
-            s.height = address;
-        }
-        self.note_resource_peak();
-        self.accept(fence, reserve);
-        let handle = self.handle_for(
-            KIND_SAMPLER,
-            slot,
-            self.t.resources[slot as usize].generation,
-        );
-        self.emit_handle(fence, handle);
-        // A sampler has no device-side creation cost worth a round trip in
-        // this contract; the backend materialises it lazily at first bind.
-        self.settle_now(fence);
-        Ok(Work::None)
     }
 
     pub fn validate_new_resource(
@@ -1540,6 +1810,20 @@ impl<'a> GpuDevice<'a> {
         }
     }
 
+    /// Drop one in-flight reference on `res` taken at generation `gen`, and
+    /// free it if a destroy was waiting on exactly this.
+    pub fn release_ref(&mut self, res: u16, gen: u16) {
+        let Some(r) = self.t.resources.get_mut(res as usize) else {
+            return;
+        };
+        if r.generation == gen {
+            r.in_flight = r.in_flight.saturating_sub(1);
+        }
+        if r.live && r.retiring && r.in_flight == 0 {
+            self.free_resource(res);
+        }
+    }
+
     pub fn op_create_view(
         &mut self,
         owner: u16,
@@ -1603,7 +1887,9 @@ impl<'a> GpuDevice<'a> {
             v.usage = usage;
             v.rights = rights;
             v.owner = owner;
+            v.texture = false;
         }
+        self.texture_whole_view(vslot);
         self.accept(fence, reserve);
         let handle = self.handle_for(KIND_VIEW, vslot, self.t.views[vslot as usize].generation);
         self.emit_handle(fence, handle);
@@ -1810,6 +2096,20 @@ impl<'a> GpuDevice<'a> {
             self.t.programs[slot as usize].live = false;
             return Err(PACK_BAD_BINDING);
         }
+        // A catalogue pack names an operation the provider executes; it is
+        // loadable only if its declarations match the published entry
+        // exactly. There is no partial match.
+        let catalogue = if pack.target_isa == TARGET_CATALOGUE {
+            match self.match_catalogue(&pack) {
+                Ok(max_grid) => pack.catalogue_ref().map(|(id, _)| (id, max_grid)),
+                Err(e) => {
+                    self.t.programs[slot as usize].live = false;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let identity = pack.identity();
         let s = &mut self.t.programs[slot as usize];
         s.target_isa = pack.target_isa;
@@ -1823,6 +2123,10 @@ impl<'a> GpuDevice<'a> {
         }
         s.identity = identity;
         s.artifact_len = pack.artifact().len() as u32;
+        if let Some((id, max_grid)) = catalogue {
+            s.catalogue_id = id;
+            s.max_grid = max_grid;
+        }
         s.ready = true;
         Ok(())
     }
@@ -1891,6 +2195,23 @@ impl<'a> GpuDevice<'a> {
         if kind == QUEUE_RASTER && self.limits.features & FEATURE_RASTER == 0 {
             return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER));
         }
+        // A catalogue program is the pipeline kind its entry says.
+        let program = self.t.programs[prog as usize];
+        if program.target_isa == TARGET_CATALOGUE {
+            let entry_kind = self
+                .catalogue_entry(program.catalogue_id)
+                .and_then(|e| e.get(CATALOGUE_KIND).copied());
+            if entry_kind != Some(kind) {
+                return Err((REASON_BAD_KIND, kind as u32));
+            }
+        }
+        // Everything a draw is later checked against is decided here, from
+        // the same state the backend builds from.
+        let mut facts = PipelineSlot::EMPTY;
+        if kind == QUEUE_RASTER && program.target_isa != TARGET_CATALOGUE {
+            let st = RasterState::decode(&p[16..16 + state_len as usize]).map_err(|r| (r, 0))?;
+            self.admit_raster_state(&st, &mut facts)?;
+        }
         let fence = self
             .alloc_fence(owner, hdr.op, hdr.corr, QUEUE_TRANSFER)
             .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
@@ -1903,6 +2224,16 @@ impl<'a> GpuDevice<'a> {
         };
         {
             let s = &mut self.t.pipelines[slot as usize];
+            s.vertex_buffers = facts.vertex_buffers;
+            s.vb_stride = facts.vb_stride;
+            s.vb_instance = facts.vb_instance;
+            s.strip = facts.strip;
+            s.strip_index = facts.strip_index;
+            s.explicit = facts.explicit;
+            s.colour_count = facts.colour_count;
+            s.colour_formats = facts.colour_formats;
+            s.depth_format = facts.depth_format;
+            s.sample_count = facts.sample_count;
             s.owner = owner;
             s.program = prog;
             s.program_gen = self.t.programs[prog as usize].generation;
@@ -2124,410 +2455,93 @@ impl<'a> GpuDevice<'a> {
         Ok(())
     }
 
+    /// Width of one fence's stripe of `fence_refs`.
+    #[must_use]
+    pub fn fence_stripe(&self) -> usize {
+        if self.t.fences.is_empty() {
+            0
+        } else {
+            self.t.fence_refs.len() / self.t.fences.len()
+        }
+    }
+
+    /// Distinct resources one submission may reference on this device — the
+    /// number `CAPS_MAX_SUBMISSION_RESOURCES` publishes.
+    #[must_use]
+    pub fn submission_ceiling(&self) -> usize {
+        self.t.refs_per_fence()
+    }
+
+    /// The references `fence` holds.
+    #[must_use]
+    pub fn fence_refs(&self, fence: u16) -> &[FenceRef] {
+        let w = self.fence_stripe();
+        let Some(f) = self.t.fences.get(fence as usize) else {
+            return &[];
+        };
+        let at = fence as usize * w;
+        &self.t.fence_refs[at..at + (f.ref_count as usize).min(w)]
+    }
+
+    /// Whether `fence` publishes `res` on success.
+    #[must_use]
+    pub fn fence_publishes(&self, fence: u16, res: u16) -> bool {
+        self.fence_refs(fence)
+            .iter()
+            .any(|r| r.kind == REF_RESOURCE && r.candidate && r.res == res)
+    }
+
+    /// Hold `res` against destruction until `fence` terminates. Admission
+    /// counted the references first, so the stripe always has room; a full
+    /// stripe here is a defect and the reference is refused, not overwritten.
     pub fn retain(&mut self, fence: u16, res: u16) {
-        let f = &mut self.t.fences[fence as usize];
-        for i in 0..f.ref_count as usize {
-            if f.refs[i] == res {
-                return;
-            }
-        }
-        if (f.ref_count as usize) < MAX_FENCE_REFS {
-            let i = f.ref_count as usize;
-            f.refs[i] = res;
-            f.ref_gens[i] = self.t.resources[res as usize].generation;
-            f.ref_count += 1;
-            self.t.resources[res as usize].in_flight += 1;
-        }
+        self.retain_kind(fence, REF_RESOURCE, res);
     }
 
-    pub fn note_candidate(&mut self, fence: u16, res: u16) {
-        let f = &mut self.t.fences[fence as usize];
-        for i in 0..f.candidate_count as usize {
-            if f.candidates[i] == res {
-                return;
-            }
-        }
-        if (f.candidate_count as usize) < MAX_FENCE_REFS {
-            f.candidates[f.candidate_count as usize] = res;
-            f.candidate_count += 1;
-        }
-    }
-
-    // ── Submission ──────────────────────────────────────────────────────
-
-    pub fn op_submit(
-        &mut self,
-        owner: u16,
-        hdr: &Header,
-        p: &[u8],
-        reserve: usize,
-    ) -> Result<Work, (u16, u32)> {
-        let queue = get_u8(p, 0).ok_or((REASON_MALFORMED, 0))?;
-        let wait_count = get_u8(p, 1).ok_or((REASON_MALFORMED, 0))? as usize;
-        let _flags = le::u16_at(p, 2).ok_or((REASON_MALFORMED, 0))?;
-        let item_len = le::u32_at(p, 4).ok_or((REASON_MALFORMED, 0))? as usize;
-        if queue as usize >= QUEUE_COUNT {
-            return Err((REASON_MALFORMED, queue as u32));
-        }
-        if queue == QUEUE_RASTER && self.limits.features & FEATURE_RASTER == 0 {
-            return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_RASTER));
-        }
-        if wait_count > MAX_WAITS {
-            return Err((REASON_OVERSIZE, wait_count as u32));
-        }
-        let waits_off = 8;
-        let items_off = waits_off + wait_count * 8;
-        if p.len() < items_off + item_len {
-            return Err((REASON_MALFORMED, 0));
-        }
-        if self.queue_depth[queue as usize] >= self.limits.max_queue_depth {
-            return Err((REASON_QUEUE_FULL, queue as u32));
-        }
-
-        // Resolve waits first: every one must name a live fence of this
-        // owner. A submission cannot wait on its own fence because that fence
-        // does not exist until this validation passes — which is why the
-        // wait graph is acyclic by construction.
-        let mut waits = [NO_SLOT; MAX_WAITS];
-        let mut wait_gens = [0u16; MAX_WAITS];
-        for i in 0..wait_count {
-            let h = le::u64_at(p, waits_off + i * 8).ok_or((REASON_MALFORMED, 0))?;
-            let idx = self
-                .check_handle(h, KIND_FENCE, owner)
-                .map_err(|r| (r, 0))?;
-            waits[i] = idx;
-            wait_gens[i] = handle_generation(h);
-        }
-
-        // Walk the item list twice: once to validate everything, once (in the
-        // caller's backend) to execute it. The validating walk is the only
-        // one that decides anything, so an item the backend re-reads has
-        // already been proven safe.
-        let items = &p[items_off..items_off + item_len];
-        let plan = self.validate_items(owner, queue, items)?;
-
-        // Any uncommitted candidate this work reads must be published by a
-        // fence it actually waits on. Without that check a submission could
-        // read another's scratch mid-flight; with a blanket refusal instead,
-        // a two-stage pipeline could never be admitted at all.
-        for i in 0..plan.pending_count {
-            let res = plan.pending[i];
-            let covered = (0..wait_count).any(|w| {
-                let wf = &self.t.fences[waits[w] as usize];
-                wf.candidates[..wf.candidate_count as usize].contains(&res)
-            });
-            if !covered {
-                return Err((REASON_NOT_READY, res as u32));
-            }
-        }
-
-        let fence = self
-            .alloc_fence(owner, hdr.op, hdr.corr, queue)
-            .ok_or((REASON_FENCE_EXHAUSTED, 0))?;
+    /// Hold a resource ([`REF_RESOURCE`]) or a retained list
+    /// ([`KIND_ITEM_LIST`]) until `fence` terminates.
+    pub fn retain_kind(&mut self, fence: u16, kind: u8, slot: u16) {
+        let w = self.fence_stripe();
+        let at = fence as usize * w;
+        let n = self.t.fences[fence as usize].ref_count as usize;
+        if self.t.fence_refs[at..at + n]
+            .iter()
+            .any(|r| r.kind == kind && r.res == slot)
         {
-            let f = &mut self.t.fences[fence as usize];
-            f.waits = waits;
-            f.wait_gens = wait_gens;
-            f.wait_count = wait_count as u8;
+            return;
         }
-        for i in 0..plan.ref_count {
-            self.retain(fence, plan.refs[i]);
+        if n >= self.submission_ceiling() {
+            return;
         }
-        for i in 0..plan.candidate_count {
-            self.note_candidate(fence, plan.candidates[i]);
-        }
-        self.queue_depth[queue as usize] += 1;
-        if self.queue_depth[queue as usize] > self.stats.peak_queue_depth[queue as usize] {
-            self.stats.peak_queue_depth[queue as usize] = self.queue_depth[queue as usize];
-        }
-        self.accept(fence, reserve);
-        Ok(Work::Submit {
-            fence,
-            queue,
-            items_offset: HEADER_LEN + items_off,
-            items_len: item_len,
-        })
+        let gen = if kind == KIND_ITEM_LIST {
+            let l = &mut self.t.lists[slot as usize];
+            l.in_flight += 1;
+            l.generation
+        } else {
+            let r = &mut self.t.resources[slot as usize];
+            r.in_flight += 1;
+            r.generation
+        };
+        self.t.fence_refs[at + n] = FenceRef {
+            kind,
+            res: slot,
+            gen,
+            candidate: false,
+        };
+        self.t.fences[fence as usize].ref_count += 1;
     }
 
-    /// Everything one submission touches, gathered by the validating walk.
-    pub fn validate_items(
-        &self,
-        owner: u16,
-        queue: u8,
-        items: &[u8],
-    ) -> Result<ItemPlan, (u16, u32)> {
-        let mut plan = ItemPlan::EMPTY;
-        let mut off = 0usize;
-        let mut in_pass = false;
-        while off < items.len() {
-            let op = items[off];
-            off += 1;
-            match op {
-                ITEM_DISPATCH => {
-                    if queue != QUEUE_COMPUTE {
-                        return Err((REASON_MALFORMED, op as u32));
-                    }
-                    let binds = self.parse_binds(items, off, owner)?;
-                    let next = binds.next;
-                    let gx = le::u32_at(items, next).ok_or((REASON_MALFORMED, 0))?;
-                    let gy = le::u32_at(items, next + 4).ok_or((REASON_MALFORMED, 0))?;
-                    let gz = le::u32_at(items, next + 8).ok_or((REASON_MALFORMED, 0))?;
-                    if gx == 0 || gy == 0 || gz == 0 {
-                        return Err((REASON_MALFORMED, 0));
-                    }
-                    if gx > self.limits.max_grid[0]
-                        || gy > self.limits.max_grid[1]
-                        || gz > self.limits.max_grid[2]
-                    {
-                        return Err((REASON_OVERSIZE, gx));
-                    }
-                    self.check_bindings(items, &binds, owner, &mut plan)?;
-                    off = next + 12;
-                }
-                ITEM_COPY => {
-                    let src = le::u64_at(items, off).ok_or((REASON_MALFORMED, 0))?;
-                    let dst = le::u64_at(items, off + 8).ok_or((REASON_MALFORMED, 0))?;
-                    let len = le::u64_at(items, off + 16).ok_or((REASON_MALFORMED, 0))?;
-                    if len == 0 {
-                        return Err((REASON_MALFORMED, 0));
-                    }
-                    let (s_res, _) = self.resolve_read_range(src, owner, 0, len)?;
-                    let (d_res, _) = self.resolve_write_range(dst, owner, 0, len)?;
-                    if s_res == d_res {
-                        return Err((REASON_ALIASED_OUTPUT, 0));
-                    }
-                    if self.candidate_pending(s_res) {
-                        plan.add_pending(s_res)?;
-                    }
-                    plan.add_read(s_res)?;
-                    plan.add_write(d_res, self.t.resources[d_res as usize].usage)?;
-                    off += 24;
-                }
-                ITEM_BEGIN_PASS => {
-                    if queue != QUEUE_RASTER || in_pass {
-                        return Err((REASON_MALFORMED, op as u32));
-                    }
-                    let target = le::u64_at(items, off).ok_or((REASON_MALFORMED, 0))?;
-                    let _flags = le::u32_at(items, off + 8).ok_or((REASON_MALFORMED, 0))?;
-                    let _clear = le::u32_at(items, off + 12).ok_or((REASON_MALFORMED, 0))?;
-                    let tidx = self.check_resource(target, owner).map_err(|r| (r, 0))?;
-                    if self.t.resources[tidx as usize].usage & USAGE_RENDER_TARGET == 0 {
-                        return Err((REASON_USAGE_DENIED, USAGE_RENDER_TARGET));
-                    }
-                    plan.add_write(tidx, self.t.resources[tidx as usize].usage)?;
-                    in_pass = true;
-                    off += 16;
-                }
-                ITEM_DRAW => {
-                    if queue != QUEUE_RASTER || !in_pass {
-                        return Err((REASON_MALFORMED, op as u32));
-                    }
-                    let binds = self.parse_binds(items, off, owner)?;
-                    let next = binds.next;
-                    let vertex = le::u64_at(items, next).ok_or((REASON_MALFORMED, 0))?;
-                    let index = le::u64_at(items, next + 8).ok_or((REASON_MALFORMED, 0))?;
-                    let _first = le::u32_at(items, next + 16).ok_or((REASON_MALFORMED, 0))?;
-                    let count = le::u32_at(items, next + 20).ok_or((REASON_MALFORMED, 0))?;
-                    let instances = le::u32_at(items, next + 24).ok_or((REASON_MALFORMED, 0))?;
-                    if count == 0 || instances == 0 {
-                        return Err((REASON_MALFORMED, 0));
-                    }
-                    self.check_bindings(items, &binds, owner, &mut plan)?;
-                    // Geometry produced by a compute dispatch is read here
-                    // directly — the compute→CPU→raster detour this contract
-                    // exists to remove.
-                    let vres = self.check_geometry(vertex, owner, USAGE_VERTEX)?;
-                    if self.candidate_pending(vres) {
-                        plan.add_pending(vres)?;
-                    }
-                    plan.add_read(vres)?;
-                    if index != HANDLE_NONE {
-                        let ires = self.check_geometry(index, owner, USAGE_INDEX)?;
-                        if self.candidate_pending(ires) {
-                            plan.add_pending(ires)?;
-                        }
-                        plan.add_read(ires)?;
-                    }
-                    off = next + 28;
-                }
-                ITEM_END_PASS => {
-                    if !in_pass {
-                        return Err((REASON_MALFORMED, op as u32));
-                    }
-                    in_pass = false;
-                }
-                _ => return Err((REASON_MALFORMED, op as u32)),
-            }
+    /// Mark a retained resource as a candidate output of `fence`.
+    pub fn note_candidate(&mut self, fence: u16, res: u16) {
+        let w = self.fence_stripe();
+        let at = fence as usize * w;
+        let n = self.t.fences[fence as usize].ref_count as usize;
+        if let Some(r) = self.t.fence_refs[at..at + n]
+            .iter_mut()
+            .find(|r| r.kind == REF_RESOURCE && r.res == res)
+        {
+            r.candidate = true;
         }
-        if in_pass {
-            return Err((REASON_MALFORMED, ITEM_BEGIN_PASS as u32));
-        }
-        // Aliasing check across the whole submission: a resource written by
-        // this work may not also be read by it. Until in-place aliasing is
-        // supported safely, the honest answer is a refusal rather than a
-        // result whose correctness depends on execution order.
-        for i in 0..plan.write_count {
-            for j in 0..plan.read_count {
-                if plan.writes[i] == plan.reads[j] {
-                    return Err((REASON_ALIASED_OUTPUT, plan.writes[i] as u32));
-                }
-            }
-        }
-        Ok(plan)
-    }
-
-    /// `[pipeline u64][bind_count u16][pad u16][entries…]` — answers the
-    /// pipeline slot, the byte range of the binding entries, and the offset
-    /// just past them.
-    pub fn parse_binds(&self, items: &[u8], off: usize, owner: u16) -> Result<Binds, (u16, u32)> {
-        let ph = le::u64_at(items, off).ok_or((REASON_MALFORMED, 0))?;
-        let n = le::u16_at(items, off + 8).ok_or((REASON_MALFORMED, 0))? as usize;
-        if n > self.limits.max_bindings as usize {
-            return Err((REASON_OVERSIZE, n as u32));
-        }
-        let start = off + 12;
-        let end = start
-            .checked_add(n * BIND_ENTRY_LEN)
-            .ok_or((REASON_MALFORMED, 0))?;
-        if end > items.len() {
-            return Err((REASON_MALFORMED, 0));
-        }
-        let pipe = self
-            .check_handle(ph, KIND_PIPELINE, owner)
-            .map_err(|r| (r, 0))?;
-        if !self.t.pipelines[pipe as usize].ready {
-            // Never "skip the dispatch and report success". The caller is
-            // told the pipeline is still compiling and can retry.
-            return Err((REASON_NOT_READY, 0));
-        }
-        Ok(Binds {
-            pipeline: pipe,
-            start,
-            count: n,
-            next: end,
-        })
-    }
-
-    /// Check every binding against the program's declared layout, in both
-    /// directions: no binding the program did not declare, and none of the
-    /// program's declared bindings left unsupplied.
-    pub fn check_bindings(
-        &self,
-        items: &[u8],
-        binds: &Binds,
-        owner: u16,
-        plan: &mut ItemPlan,
-    ) -> Result<(), (u16, u32)> {
-        let Binds {
-            pipeline: pipe,
-            start,
-            count: n,
-            ..
-        } = *binds;
-        let pl = self.t.pipelines[pipe as usize];
-        let prog = &self.t.programs[pl.program as usize];
-        if !prog.live || prog.generation != pl.program_gen {
-            return Err((REASON_BAD_HANDLE, 0));
-        }
-        let mut supplied = 0usize;
-        for i in 0..n {
-            let e = start + i * BIND_ENTRY_LEN;
-            let slot = le::u16_at(items, e).ok_or((REASON_MALFORMED, 0))?;
-            let vh = le::u64_at(items, e + 4).ok_or((REASON_MALFORMED, 0))?;
-            let decl = (0..prog.binding_count as usize)
-                .map(|k| prog.bindings[k])
-                .find(|b| b.slot == slot)
-                .ok_or((REASON_MALFORMED, slot as u32))?;
-            let vidx = self
-                .check_handle(vh, KIND_VIEW, owner)
-                .map_err(|r| (r, 0))?;
-            let v = self.t.views[vidx as usize];
-            let res = &self.t.resources[v.resource as usize];
-            if !res.live || res.generation != v.resource_gen {
-                return Err((REASON_BAD_HANDLE, 0));
-            }
-            if v.rights & RIGHT_BIND == 0 {
-                return Err((REASON_ACCESS_DENIED, RIGHT_BIND));
-            }
-            if res.residency != RESIDENCY_RESIDENT {
-                return Err((REASON_RESIDENCY, res.residency as u32));
-            }
-            // The usage the program's binding kind needs must be one the
-            // resource was actually created with.
-            let need_usage = match decl.kind {
-                BIND_STORAGE => USAGE_STORAGE,
-                BIND_UNIFORM => USAGE_UNIFORM,
-                BIND_TEXTURE => USAGE_TEXTURE_SAMPLE,
-                BIND_SAMPLER => USAGE_TEXTURE_SAMPLE,
-                BIND_VERTEX => USAGE_VERTEX,
-                BIND_INDEX => USAGE_INDEX,
-                _ => return Err((REASON_BAD_KIND, decl.kind as u32)),
-            };
-            if v.usage & need_usage == 0 {
-                return Err((REASON_USAGE_DENIED, need_usage));
-            }
-            if v.length < decl.min_size as u64 {
-                return Err((REASON_BAD_RANGE, decl.min_size));
-            }
-            if decl.align == 0 || !v.offset.is_multiple_of(u64::from(decl.align)) {
-                return Err((REASON_BAD_ALIGNMENT, decl.align));
-            }
-            // Rights are checked for each access the binding declares…
-            if decl.access & BIND_ACCESS_READ != 0 && v.rights & RIGHT_READ == 0 {
-                return Err((REASON_ACCESS_DENIED, RIGHT_READ));
-            }
-            if decl.access & BIND_ACCESS_WRITE != 0 {
-                if v.rights & RIGHT_WRITE == 0 {
-                    return Err((REASON_ACCESS_DENIED, RIGHT_WRITE));
-                }
-                if res.sealed {
-                    return Err((REASON_SEALED, 0));
-                }
-            }
-            // …but the aliasing plan records ONE role per binding. A binding
-            // declared read-write is an in-place update: one binding, one
-            // range, and the program's own declaration that the input is the
-            // output. Recording it as both would make every in-place kernel
-            // alias itself and be refused, while the aliasing this check
-            // exists for — two DIFFERENT bindings naming one resource, one
-            // reading and one writing — is still caught.
-            if decl.access & BIND_ACCESS_WRITE != 0 {
-                plan.add_write(v.resource, res.usage)?;
-            } else {
-                if res.usage & USAGE_CANDIDATE != 0 && !res.published {
-                    plan.add_pending(v.resource)?;
-                }
-                plan.add_read(v.resource)?;
-            }
-            supplied += 1;
-        }
-        // A program whose binding was left unbound would read whatever the
-        // backend happened to leave in that slot.
-        if supplied != prog.binding_count as usize {
-            return Err((REASON_MALFORMED, prog.binding_count as u32));
-        }
-        Ok(())
-    }
-
-    pub fn check_geometry(&self, vh: u64, owner: u16, usage: u32) -> Result<u16, (u16, u32)> {
-        let vidx = self
-            .check_handle(vh, KIND_VIEW, owner)
-            .map_err(|r| (r, 0))?;
-        let v = self.t.views[vidx as usize];
-        if v.usage & usage == 0 {
-            return Err((REASON_USAGE_DENIED, usage));
-        }
-        if v.rights & (RIGHT_READ | RIGHT_BIND) != (RIGHT_READ | RIGHT_BIND) {
-            return Err((REASON_ACCESS_DENIED, RIGHT_READ | RIGHT_BIND));
-        }
-        let res = &self.t.resources[v.resource as usize];
-        if !res.live || res.generation != v.resource_gen {
-            return Err((REASON_BAD_HANDLE, 0));
-        }
-        if res.residency != RESIDENCY_RESIDENT {
-            return Err((REASON_RESIDENCY, res.residency as u32));
-        }
-        Ok(v.resource)
     }
 
     // ── Fence operations ────────────────────────────────────────────────
@@ -2672,7 +2686,7 @@ impl<'a> GpuDevice<'a> {
         p: &[u8],
         reserve: usize,
     ) -> Result<Work, (u16, u32)> {
-        if self.limits.features & FEATURE_SHARED_SURFACE == 0 {
+        if self.limits.features & (FEATURE_SHARED_SURFACE | FEATURE_PRESENT_HANDOFF) == 0 {
             return Err((REASON_UNSUPPORTED_FEATURE, FEATURE_SHARED_SURFACE));
         }
         let vh = le::u64_at(p, 0).ok_or((REASON_MALFORMED, 0))?;
@@ -2680,6 +2694,7 @@ impl<'a> GpuDevice<'a> {
         let height = le::u32_at(p, 12).ok_or((REASON_MALFORMED, 0))?;
         let format = le::u32_at(p, 16).ok_or((REASON_MALFORMED, 0))?;
         let colour = le::u32_at(p, 20).ok_or((REASON_MALFORMED, 0))?;
+        let producer = le::u64_at(p, 24).ok_or((REASON_MALFORMED, 0))?;
         if width == 0 || height == 0 {
             return Err((REASON_MALFORMED, 0));
         }
@@ -2687,7 +2702,11 @@ impl<'a> GpuDevice<'a> {
             .check_handle(vh, KIND_VIEW, owner)
             .map_err(|r| (r, 0))?;
         let v = self.t.views[vidx as usize];
-        if v.usage & USAGE_SCANOUT == 0 {
+        // Usage follows the hand-off: direct scanout needs scanout
+        // eligibility, a device-local copy needs only to be a copy source.
+        // Requiring the first for the second would refuse exactly the path
+        // most sinks can actually take.
+        if v.usage & (USAGE_SCANOUT | USAGE_COPY_SRC) == 0 {
             return Err((REASON_USAGE_DENIED, USAGE_SCANOUT));
         }
         if v.rights & RIGHT_GRANT == 0 {
@@ -2697,28 +2716,46 @@ impl<'a> GpuDevice<'a> {
         if !res.live || res.generation != v.resource_gen {
             return Err((REASON_BAD_HANDLE, 0));
         }
-        // A sink scans out of this memory directly, so it must actually be
-        // there. Every other path that hands a resource to hardware checks
-        // this; leaving it out here would let a lease name storage the device
-        // has evicted, and the sink would read whatever now occupies it.
+        // A sink reads this memory directly or copies from it on the device,
+        // so it must actually be there.
         if res.residency != RESIDENCY_RESIDENT {
             return Err((REASON_RESIDENCY, res.residency as u32));
         }
-        // A frame that has not been committed is not presentable, for the
-        // same reason it is not readable.
-        if res.usage & USAGE_CANDIDATE != 0 && !res.published {
-            return Err((REASON_NOT_READY, 0));
+        if v.texture && v.format != format {
+            return Err((REASON_BAD_KIND, format));
         }
+        // An uncommitted frame is presentable only behind the fence that
+        // will publish it — which lets export and the sink's wait be
+        // admitted before the render finishes, without CPU polling.
+        let producer_fence = if producer != HANDLE_NONE {
+            let fidx = self
+                .check_handle(producer, KIND_FENCE, owner)
+                .map_err(|r| (r, 0))?;
+            let f = self.t.fences[fidx as usize];
+            if f.state == FENCE_TERMINAL && f.outcome != OUT_COMPLETED {
+                return Err((REASON_DEPENDENCY_FAILED, 0));
+            }
+            let pending = res.usage & USAGE_CANDIDATE != 0 && !res.published;
+            if pending && !self.fence_publishes(fidx, v.resource) {
+                return Err((REASON_NOT_READY, 0));
+            }
+            producer
+        } else {
+            if res.usage & USAGE_CANDIDATE != 0 && !res.published {
+                return Err((REASON_NOT_READY, 0));
+            }
+            HANDLE_NONE
+        };
         // The whole span stays in `u64`. Narrowing the stride first would
         // put the overflow in the cast rather than the multiply, where no
-        // `checked_` can see it: a width of 0x4000_0000 gives a stride of
-        // zero, and a zero stride passes every length check there is.
-        let stride = (width as u64).checked_mul(4).ok_or((REASON_BAD_RANGE, 0))?;
+        // `checked_` can see it.
+        let texel = format_texel_bytes(format).ok_or((REASON_UNSUPPORTED_FEATURE, format))?;
+        let stride = (width as u64)
+            .checked_mul(texel as u64)
+            .ok_or((REASON_BAD_RANGE, 0))?;
         let need = stride
             .checked_mul(height as u64)
             .ok_or((REASON_BAD_RANGE, 0))?;
-        // Narrowed only once the span is known to fit, and refused rather
-        // than truncated if it does not.
         let stride_u32 = u32::try_from(stride).map_err(|_| (REASON_BAD_RANGE, 0))?;
         if need > v.length {
             return Err((REASON_BAD_RANGE, 0));
@@ -2735,24 +2772,21 @@ impl<'a> GpuDevice<'a> {
         };
         self.surface_sequence = self.surface_sequence.wrapping_add(1);
         let sequence = self.surface_sequence;
-        let fence_handle =
-            self.handle_for(KIND_FENCE, fence, self.t.fences[fence as usize].generation);
         {
             let s = &mut self.t.surfaces[slot as usize];
             s.owner = owner;
             s.view = vidx;
             s.view_gen = v.generation;
-            s.producer_fence = fence_handle;
+            // The fence that publishes the image — never this export's own.
+            s.producer_fence = producer_fence;
             s.width = width;
             s.height = height;
             s.stride = stride_u32;
             s.format = format;
             s.colour_space = colour;
             s.sequence = sequence;
-            // Whether the import is genuinely zero-copy is the backend's fact
-            // to set once it knows; claiming it here would be the unmeasured
-            // claim this contract refuses.
-            s.flags = 0;
+            // `unproven` until a sink measures how it consumed the lease.
+            s.flags = SURFACE_UNPROVEN;
         }
         self.retain(fence, v.resource);
         self.accept(fence, reserve);
@@ -2980,10 +3014,6 @@ impl<'a> GpuDevice<'a> {
         let queue = f.queue as usize;
         let staging = f.staging_bytes;
         let ref_count = f.ref_count as usize;
-        let cand_count = f.candidate_count as usize;
-        let refs = f.refs;
-        let ref_gens = f.ref_gens;
-        let candidates = f.candidates;
         let op = f.op;
 
         {
@@ -3003,10 +3033,17 @@ impl<'a> GpuDevice<'a> {
         // Output commit. This is the ONLY place a candidate becomes readable,
         // and it happens only on success — a failed or cancelled request
         // leaves its scratch exactly as unreadable as before it ran.
+        let at = fence as usize * self.fence_stripe();
         if outcome == OUT_COMPLETED {
-            for &cand in &candidates[..cand_count] {
-                if let Some(r) = self.t.resources.get_mut(cand as usize) {
-                    r.published = true;
+            for i in 0..ref_count {
+                let fr = self.t.fence_refs[at + i];
+                if !fr.candidate || fr.kind != REF_RESOURCE {
+                    continue;
+                }
+                if let Some(r) = self.t.resources.get_mut(fr.res as usize) {
+                    if r.generation == fr.gen {
+                        r.published = true;
+                    }
                 }
             }
         }
@@ -3014,17 +3051,19 @@ impl<'a> GpuDevice<'a> {
         // Release resource references, and free anything whose destroy was
         // waiting on exactly this.
         for i in 0..ref_count {
-            let idx = refs[i];
-            let Some(r) = self.t.resources.get_mut(idx as usize) else {
-                continue;
-            };
-            if r.generation == ref_gens[i] {
-                r.in_flight = r.in_flight.saturating_sub(1);
-            }
-            if r.live && r.retiring && r.in_flight == 0 {
-                self.free_resource(idx);
+            let fr = self.t.fence_refs[at + i];
+            self.t.fence_refs[at + i] = FenceRef::EMPTY;
+            if fr.kind == KIND_ITEM_LIST {
+                if let Some(l) = self.t.lists.get_mut(fr.res as usize) {
+                    if l.generation == fr.gen {
+                        l.in_flight = l.in_flight.saturating_sub(1);
+                    }
+                }
+            } else {
+                self.release_ref(fr.res, fr.gen);
             }
         }
+        self.t.fences[fence as usize].ref_count = 0;
 
         match outcome {
             OUT_COMPLETED => self.stats.completed += 1,
@@ -3097,6 +3136,9 @@ impl<'a> GpuDevice<'a> {
         *f = FenceSlot::EMPTY;
         f.generation = generation;
         self.out_reserved = self.out_reserved.saturating_sub(reserved);
+        let w = self.fence_stripe();
+        let at = idx as usize * w;
+        self.t.fence_refs[at..at + w].fill(FenceRef::EMPTY);
     }
 
     // ── Scheduling ──────────────────────────────────────────────────────
@@ -3283,6 +3325,15 @@ impl<'a> GpuDevice<'a> {
         for s in self.t.surfaces.iter_mut() {
             s.live = false;
         }
+        // Retained lists belong to the epoch that admitted them: stale like
+        // any other handle, rebuilt rather than replayed on the successor.
+        for l in self.t.lists.iter_mut() {
+            l.live = false;
+            l.ready = false;
+            l.in_flight = 0;
+        }
+        self.t.list_refs.fill(ListRef::EMPTY);
+        self.t.fence_refs.fill(FenceRef::EMPTY);
         // The reset IS the verified quiescence, so the memory the old epoch
         // held is genuinely reclaimable now — which is exactly why a timeout
         // alone, with no reset, does not free anything.
@@ -3380,234 +3431,5 @@ pub fn next_gen(g: u16) -> u16 {
         1
     } else {
         n
-    }
-}
-
-/// One item's binding table, located but not yet checked.
-///
-/// `next` is where the item's own fields begin, immediately after the table —
-/// the caller reads its grid or its geometry from there.
-#[derive(Clone, Copy)]
-pub struct Binds {
-    pub pipeline: u16,
-    pub start: usize,
-    pub count: usize,
-    pub next: usize,
-}
-
-/// What a submission reads and writes, gathered during validation.
-#[derive(Clone, Copy)]
-pub struct ItemPlan {
-    pub reads: [u16; MAX_FENCE_REFS],
-    pub read_count: usize,
-    pub writes: [u16; MAX_FENCE_REFS],
-    pub write_count: usize,
-    pub refs: [u16; MAX_FENCE_REFS],
-    pub ref_count: usize,
-    pub candidates: [u16; MAX_FENCE_REFS],
-    pub candidate_count: usize,
-    /// Uncommitted candidates this work reads. Each must be covered by a
-    /// declared wait on the fence that publishes it.
-    pub pending: [u16; MAX_FENCE_REFS],
-    pub pending_count: usize,
-}
-
-impl ItemPlan {
-    pub const EMPTY: Self = Self {
-        reads: [NO_SLOT; MAX_FENCE_REFS],
-        read_count: 0,
-        writes: [NO_SLOT; MAX_FENCE_REFS],
-        write_count: 0,
-        refs: [NO_SLOT; MAX_FENCE_REFS],
-        ref_count: 0,
-        candidates: [NO_SLOT; MAX_FENCE_REFS],
-        candidate_count: 0,
-        pending: [NO_SLOT; MAX_FENCE_REFS],
-        pending_count: 0,
-    };
-
-    pub fn add_pending(&mut self, res: u16) -> Result<(), (u16, u32)> {
-        if self.pending[..self.pending_count].contains(&res) {
-            return Ok(());
-        }
-        if self.pending_count == MAX_FENCE_REFS {
-            return Err((REASON_OVERSIZE, MAX_FENCE_REFS as u32));
-        }
-        self.pending[self.pending_count] = res;
-        self.pending_count += 1;
-        Ok(())
-    }
-
-    pub fn add_ref(&mut self, res: u16) -> Result<(), (u16, u32)> {
-        if self.refs[..self.ref_count].contains(&res) {
-            return Ok(());
-        }
-        if self.ref_count == MAX_FENCE_REFS {
-            return Err((REASON_OVERSIZE, MAX_FENCE_REFS as u32));
-        }
-        self.refs[self.ref_count] = res;
-        self.ref_count += 1;
-        Ok(())
-    }
-
-    pub fn add_read(&mut self, res: u16) -> Result<(), (u16, u32)> {
-        self.add_ref(res)?;
-        if !self.reads[..self.read_count].contains(&res) {
-            if self.read_count == MAX_FENCE_REFS {
-                return Err((REASON_OVERSIZE, MAX_FENCE_REFS as u32));
-            }
-            self.reads[self.read_count] = res;
-            self.read_count += 1;
-        }
-        Ok(())
-    }
-
-    pub fn add_write(&mut self, res: u16, usage: u32) -> Result<(), (u16, u32)> {
-        self.add_ref(res)?;
-        if !self.writes[..self.write_count].contains(&res) {
-            if self.write_count == MAX_FENCE_REFS {
-                return Err((REASON_OVERSIZE, MAX_FENCE_REFS as u32));
-            }
-            self.writes[self.write_count] = res;
-            self.write_count += 1;
-        }
-        if usage & USAGE_CANDIDATE != 0 && !self.candidates[..self.candidate_count].contains(&res) {
-            if self.candidate_count == MAX_FENCE_REFS {
-                return Err((REASON_OVERSIZE, MAX_FENCE_REFS as u32));
-            }
-            self.candidates[self.candidate_count] = res;
-            self.candidate_count += 1;
-        }
-        Ok(())
-    }
-}
-
-/// One item of a validated submission, as the backend sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubmitItem {
-    Dispatch {
-        pipeline: u64,
-        binds_offset: usize,
-        bind_count: usize,
-        groups: [u32; 3],
-    },
-    Copy {
-        src: u64,
-        dst: u64,
-        len: u64,
-    },
-    BeginPass {
-        target: u64,
-        flags: u32,
-        clear: u32,
-    },
-    Draw {
-        pipeline: u64,
-        binds_offset: usize,
-        bind_count: usize,
-        vertex: u64,
-        index: u64,
-        first: u32,
-        count: u32,
-        instances: u32,
-    },
-    EndPass,
-}
-
-/// Iterator over a validated item list. Offsets in the yielded items are
-/// relative to the slice this walk was built from.
-pub struct ItemWalk<'p> {
-    pub bytes: &'p [u8],
-    pub off: usize,
-}
-
-impl<'p> ItemWalk<'p> {
-    /// The bytes being walked, so a caller can read binding entries at the
-    /// offsets an item reports.
-    #[must_use]
-    pub const fn bytes(&self) -> &'p [u8] {
-        self.bytes
-    }
-
-    /// Read binding entry `i` of an item that reported `binds_offset`.
-    #[must_use]
-    pub fn binding(&self, binds_offset: usize, i: usize) -> Option<(u16, u64)> {
-        let e = binds_offset + i * BIND_ENTRY_LEN;
-        Some((le::u16_at(self.bytes, e)?, le::u64_at(self.bytes, e + 4)?))
-    }
-}
-
-impl Iterator for ItemWalk<'_> {
-    type Item = SubmitItem;
-
-    fn next(&mut self) -> Option<SubmitItem> {
-        if self.off >= self.bytes.len() {
-            return None;
-        }
-        let b = self.bytes;
-        let op = b[self.off];
-        let o = self.off + 1;
-        let item = match op {
-            ITEM_DISPATCH => {
-                let pipeline = le::u64_at(b, o)?;
-                let n = le::u16_at(b, o + 8)? as usize;
-                let binds_offset = o + 12;
-                let next = binds_offset + n * BIND_ENTRY_LEN;
-                let groups = [
-                    le::u32_at(b, next)?,
-                    le::u32_at(b, next + 4)?,
-                    le::u32_at(b, next + 8)?,
-                ];
-                self.off = next + 12;
-                SubmitItem::Dispatch {
-                    pipeline,
-                    binds_offset,
-                    bind_count: n,
-                    groups,
-                }
-            }
-            ITEM_COPY => {
-                let item = SubmitItem::Copy {
-                    src: le::u64_at(b, o)?,
-                    dst: le::u64_at(b, o + 8)?,
-                    len: le::u64_at(b, o + 16)?,
-                };
-                self.off = o + 24;
-                item
-            }
-            ITEM_BEGIN_PASS => {
-                let item = SubmitItem::BeginPass {
-                    target: le::u64_at(b, o)?,
-                    flags: le::u32_at(b, o + 8)?,
-                    clear: le::u32_at(b, o + 12)?,
-                };
-                self.off = o + 16;
-                item
-            }
-            ITEM_DRAW => {
-                let pipeline = le::u64_at(b, o)?;
-                let n = le::u16_at(b, o + 8)? as usize;
-                let binds_offset = o + 12;
-                let next = binds_offset + n * BIND_ENTRY_LEN;
-                let item = SubmitItem::Draw {
-                    pipeline,
-                    binds_offset,
-                    bind_count: n,
-                    vertex: le::u64_at(b, next)?,
-                    index: le::u64_at(b, next + 8)?,
-                    first: le::u32_at(b, next + 16)?,
-                    count: le::u32_at(b, next + 20)?,
-                    instances: le::u32_at(b, next + 24)?,
-                };
-                self.off = next + 28;
-                item
-            }
-            ITEM_END_PASS => {
-                self.off = o;
-                SubmitItem::EndPass
-            }
-            _ => return None,
-        };
-        Some(item)
     }
 }

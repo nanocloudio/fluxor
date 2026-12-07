@@ -294,15 +294,20 @@ The kernel exports its entry points:
 
 ```text
 kernel_init() -> i32      // 0, or a negative answer
-kernel_step() -> u32      // one tick pass; a wait hint in ms (16, about 60 Hz)
+kernel_step() -> u32      // one tick pass and its wakes; the sleep, µs
 ```
 
 `kernel_step` runs one pass of the pass engine, the same one RP and
 the process host run ([scheduler.md](scheduler.md#passes)), so step outcomes, fault
-transitions and step-period gating behave identically. The host calls it
-in a loop appropriate to its environment; the browser host calls it from
-`requestAnimationFrame` in bounded synchronous bursts, or from a Web
-Worker ([wasm_browser_host.md](wasm_browser_host.md#worker-mode)).
+transitions and step-period gating behave identically. It returns how
+long the host may wait before the next call, in µs: 0 while work is
+pending (a module still bursting, a wake latched), else the pass engine's
+merged deadline. On a domain with adaptive idle (`adaptive_flags` bit 0)
+an idle graph's deadline relaxes to the domain's `tick_max_us`, so an idle
+page sleeps; without it the deadline is the domain's tick. The host ends a
+wait early when it hands the kernel something (input). The browser host
+runs it in bounded synchronous bursts on the page or in a Web Worker
+([wasm_browser_host.md](wasm_browser_host.md#worker-mode)).
 
 The kernel does not assume a tick rate. Modules use monotonic time for
 timing-critical work ([timing.md](timing.md)), as on every target. The

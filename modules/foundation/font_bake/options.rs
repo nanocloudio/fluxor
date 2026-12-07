@@ -26,6 +26,19 @@
 //! background, else palette 0; an index past the font's palettes is
 //! palette 0, and an override past its entries is ignored, as CSS ignores
 //! them. Whitespace around any token is ignored; empty items are skipped.
+//!
+//! `variations` names the instance a variable font is baked at, CSS
+//! `font-variation-settings` without the quotes:
+//!
+//! ```text
+//! variations = setting ("," setting)*
+//! setting    = tag [" "] ["="] [" "] number   (an "=" or a space between)
+//! tag        = four ASCII characters, 0x20..=0x7E
+//! number     = ["-" | "+"] digits ["." digits]
+//! ```
+//!
+//! Values are user units (`wght=700,wdth=87.5`), at most 32767 either
+//! side of 0, kept as 16.16 (rounded).
 
 use super::gp;
 
@@ -39,6 +52,7 @@ pub const E_STRIKES: u8 = 3;
 pub const E_CHARS: u8 = 4;
 pub const E_CURRENT_COLOR: u8 = 5;
 pub const E_PALETTES: u8 = 6;
+pub const E_VARIATIONS: u8 = 7;
 
 /// Bytes a [`CharSet`] takes: a bit per code point through U+10FFFF.
 pub const CHAR_SET_BYTES: usize = 0x11_0000 / 8;
@@ -412,6 +426,71 @@ pub fn derived<'a>(text: &'a [u8], mut f: impl FnMut(Derived)) -> Result<u16, Re
             let c = colour(&o[eq + 1..]).ok_or(refuse)?;
             f(Derived::Colour(entry, c));
         }
+    }
+    Ok(n)
+}
+
+/// A `variations` value: a decimal number of user units, 16.16, rounded;
+/// `None` past ±32767 or not a number.
+fn fixed(s: &[u8]) -> Option<i32> {
+    let (neg, s) = match s {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, s),
+    };
+    let (whole, frac) = match s.iter().position(|&c| c == b'.') {
+        Some(at) => (&s[..at], &s[at + 1..]),
+        None => (s, &b""[..]),
+    };
+    if (whole.is_empty() && frac.is_empty())
+        || whole.len() > 5
+        || !whole.iter().chain(frac).all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let mut v = 0i64;
+    for &c in whole {
+        v = v * 10 + i64::from(c - b'0');
+    }
+    // Nine places are finer than 1/65536; the rest cannot change the
+    // rounded value.
+    let (mut f, mut scale) = (0i64, 1i64);
+    for &c in frac.iter().take(9) {
+        f = f * 10 + i64::from(c - b'0');
+        scale *= 10;
+    }
+    let v = (v << 16) + (f * 65536 * 2 + scale).checked_div(2 * scale)?;
+    if v > 32767 << 16 {
+        return None;
+    }
+    Some(if neg { -v } else { v } as i32)
+}
+
+/// Read the `variations` param, calling `f` with each setting's tag and its
+/// value (16.16) in order: the number of settings, or the item that is
+/// not one.
+pub fn variations<'a>(text: &'a [u8], mut f: impl FnMut(u32, i32)) -> Result<u16, Refusal<'a>> {
+    let mut n = 0u16;
+    for item in list(text) {
+        let refuse = Refusal {
+            code: E_VARIATIONS,
+            item,
+        };
+        let [a, b, c, d, sep, rest @ ..] = item else {
+            return Err(refuse);
+        };
+        let tag = [*a, *b, *c, *d];
+        if !tag.iter().all(|t| (0x20..=0x7E).contains(t)) || !matches!(sep, b'=' | b' ' | b'\t') {
+            return Err(refuse);
+        }
+        let rest = match (sep, trim(rest)) {
+            (b'=', r) => r,
+            (_, [b'=', r @ ..]) => trim(r),
+            (_, r) => r,
+        };
+        let value = fixed(rest).ok_or(refuse)?;
+        n = n.checked_add(1).ok_or(refuse)?;
+        f(u32::from_be_bytes(tag), value);
     }
     Ok(n)
 }

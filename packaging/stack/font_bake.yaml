@@ -1,5 +1,5 @@
 # Fluxor's font baker as a build-time stack: a font in (TrueType, OpenType
-# with CFF outlines, a bitmap-only colour font, or any wrapped in WOFF 1.0
+# with CFF or CFF2 outlines, a bitmap-only colour font, or any wrapped in WOFF 1.0
 # or WOFF 2.0), a glyph pack out (`abi::contracts::glyph_pack`,
 # docs/architecture/stacks.md, Build-time assets).
 #
@@ -16,7 +16,8 @@
 # `raster: core` bakes a8 through the core's coverage. A `COLR` font bakes
 # `rgba8` through the core too, its text-colour layers in `current_color`
 # and in palette `palette`; `palettes` appends palettes derived from the
-# font's (`light; 3:0=#ff0000`).
+# font's (`light; 3:0=#ff0000`). `variations` bakes a variable font at an
+# instance (`wght=700,wdth=87.5`), its default one without it.
 #
 #   assets:
 #     - name: page.txt
@@ -88,6 +89,9 @@ params:
     default: 255
     min: 0
     max: 255
+  variations:
+    type: string
+    default: ""
 
 exports:
   output: font_bake.output
@@ -111,3 +115,4 @@ modules:
     gradient_stops: ${param:gradient_stops}
     layer_depth: ${param:layer_depth}
     clip_paths: ${param:clip_paths}
+    variations: ${param:variations}

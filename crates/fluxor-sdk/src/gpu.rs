@@ -14,9 +14,12 @@ mod device;
 mod pack;
 mod pump;
 mod replay;
+mod submit;
+mod texture;
 
 pub use client::*;
 pub use device::*;
 pub use pack::*;
 pub use pump::*;
 pub use replay::*;
+pub use submit::*;

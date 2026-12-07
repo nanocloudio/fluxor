@@ -2164,6 +2164,37 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
         Ok(v)
     };
     let rels = rel_sections()?;
+    // The functions whose code addresses section `shndx`: where the source
+    // reads a refused table, which a table the compiler made (a promoted
+    // `&CONST`, `anon.*`) is otherwise not located by.
+    let users = |shndx: u64| -> Result<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        for rel in &rels {
+            let code = header(rel.info)?;
+            if code.flags & 0x4 == 0 {
+                continue;
+            }
+            let symtab = header(rel.link)?;
+            let mut offsets = Vec::new();
+            let mut e = 0u64;
+            while e.checked_add(rel.entsize).is_some_and(|n| n <= rel.size) {
+                let (r_off, _, sym, _) = entry(rel, e)?;
+                e += rel.entsize;
+                if sym != 0 && symbol(&symtab, sym)?.1 == shndx {
+                    offsets.push(r_off);
+                }
+            }
+            if offsets.is_empty() {
+                continue;
+            }
+            for n in symbols_holding(&symtab, rel.info, &offsets)? {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        Ok(names)
+    };
 
     // Every section some OTHER section's relocation points into. A section
     // index at or past SHN_LORESERVE (0xff00) is a special marker, not a section.
@@ -2295,10 +2326,24 @@ fn relocation_refusals_in(obj: &[u8], judged: &dyn Fn(&str) -> bool) -> Result<R
             let section = name(target.name)?;
             let offsets: Vec<u64> = absolutes.iter().map(|&(o, _, _)| o).collect();
             let holders = symbols_holding(&symtab, rel.info, &offsets)?;
-            found.absolute.push(if holders.is_empty() {
+            let held = if holders.is_empty() {
                 section
             } else {
                 format!("{} in {section}", holders.join(", "))
+            };
+            let used = if executable {
+                Vec::new()
+            } else {
+                users(rel.info)?
+            };
+            found.absolute.push(match used.len() {
+                0 => held,
+                n @ 1..=4 => format!("{held} (read by {})", used[..n].join(", ")),
+                n => format!(
+                    "{held} (read by {} and {} more)",
+                    used[..4].join(", "),
+                    n - 4
+                ),
             });
         }
     }
@@ -3006,6 +3051,44 @@ fn op(i: u8) -> fn(u32) -> u32 {
             refused_without > 0,
             "no PIC ABI builds an address table at z without the flag; the flag is inert"
         );
+    }
+
+    /// A reference to a constant the compiler promotes to a static: `&KEY`
+    /// for `KEY: &[u8]` is a `&'static &[u8]`, the `&[u8]` (an absolute
+    /// pointer) in an anonymous `.data.rel.ro` item. `black_box` keeps the
+    /// reference from folding away, as a comparison through `&&[u8]` the
+    /// optimiser does not inline keeps it.
+    const PROMOTED_CASES: &str = r#"
+#![no_std]
+#[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} }
+const KEY: &[u8] = b"viewBox";
+#[inline(never)]
+fn view_box_key() -> &'static &'static [u8] { core::hint::black_box(&KEY) }
+#[no_mangle]
+pub extern "C" fn key_len() -> usize { view_box_key().len() }
+"#;
+
+    /// A promoted constant is refused at `opt-level=z` (and every other),
+    /// and the refusal names the function that reads it, since the item it
+    /// sits in is anonymous.
+    #[test]
+    fn a_promoted_constant_is_refused_naming_the_function_that_reads_it() {
+        for target in PIC_TRIPLES {
+            let with: Vec<&str> = ["-C", "opt-level=z"]
+                .into_iter()
+                .chain(PIC_LLVM_ARGS.iter().copied())
+                .collect();
+            let found =
+                relocation_refusals(&compiled_with(target, "promoted", PROMOTED_CASES, &with))
+                    .expect("parses")
+                    .absolute;
+            assert!(
+                found
+                    .iter()
+                    .any(|s| s.contains("read by") && s.contains("view_box_key")),
+                "{target}: {found:?}"
+            );
+        }
     }
 
     /// Read-only data of every shape a module declares, each read at an index

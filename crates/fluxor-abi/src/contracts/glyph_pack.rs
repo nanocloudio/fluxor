@@ -46,7 +46,20 @@
 //         strikeout position, thickness; x-height; cap height; reserved.
 //   cmap  [ranges u32] then [first u32][last u32][glyph_of_first u32] each,
 //         sorted, disjoint: code points first..=last map to consecutive
-//         glyphs. A code point in no range has no glyph (glyph 0).
+//         glyphs. A code point in no range has no glyph (glyph 0), unless
+//         `cmsh` maps it.
+//   cmsh  [ranges u32] then [first u32][last u32][glyph u32] each, sorted,
+//         disjoint from each other and from `cmap`'s: every code point
+//         first..=last maps to the one glyph (a font's many-to-one
+//         mapping, as a last-resort font has). Present when the font maps
+//         that way.
+//   uvs   [records u32] then [selector u32][base u32][glyph u32] each,
+//         sorted by selector then base: the Unicode variation sequences
+//         the font maps (its `cmap` format 14), restricted to the kept
+//         bases. `glyph` is what the sequence draws: the base's own glyph
+//         for a default sequence. A sequence absent here draws the base's
+//         glyph, the selector ignored. Present when the font has
+//         variation sequences.
 //   hmtx  the advance of every glyph, u16 font units.
 //   srcd  the SHA-256 of the font file the pack was baked from.
 //   GDEF, GSUB, GPOS, kern
@@ -70,6 +83,15 @@
 //         sorted, and the `pict` entry each draws. A glyph absent from `ids`
 //         has no colour drawing and draws nothing. As in a strike, a glyph
 //         is named in a draw list by its position in `ids`.
+//   fvar  [axes u16][instances u16], then [tag u32][min i32][default i32]
+//         [max i32][flags u16][0 u16] an axis (FVAR_AXIS bytes; the
+//         font's own `fvar` values, 16.16, and flags), then the instance
+//         the pack was baked at: [user i32][normalised i16][0 u16] an axis
+//         (FVAR_COORD bytes; the user coordinate, 16.16, and its
+//         normalised coordinate after `avar`, F2DOT14). `instances` is the
+//         font's count of named instances. Present exactly when the font
+//         is variable: a static font's pack has none, and a pack with one
+//         draws that instance only.
 //
 // Readers skip sections whose tags they do not know.
 
@@ -99,6 +121,27 @@ pub const STYLE_OBLIQUE: u8 = 2;
 /// `mtrc` flags: the font sets `OS/2` `USE_TYPO_METRICS`.
 pub const METRIC_USE_TYPO: i16 = 1;
 
+/// The range of a `[count u32]` then `[first u32][last u32][glyph u32]`
+/// table holding `cp`: its first code point and glyph.
+fn range_of(table: &[u8], cp: u32) -> Option<(u32, u32)> {
+    let n = le::u32_at(table, 0).unwrap_or(0) as usize;
+    let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = lo.midpoint(hi);
+        let at = 4 + mid * 12;
+        let first = le::u32_at(table, at)?;
+        let last = le::u32_at(table, at + 4)?;
+        if cp < first {
+            hi = mid;
+        } else if cp > last {
+            lo = mid + 1;
+        } else {
+            return Some((first, le::u32_at(table, at + 8)?));
+        }
+    }
+    None
+}
+
 /// A section tag from its four ASCII bytes.
 pub const fn tag(b: &[u8; 4]) -> u32 {
     (b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32
@@ -116,6 +159,83 @@ pub const TAG_KERN: u32 = tag(b"kern");
 pub const TAG_STRIKES: u32 = tag(b"strk");
 pub const TAG_PICTURES: u32 = tag(b"pict");
 pub const TAG_COLOUR_GLYPHS: u32 = tag(b"cglf");
+pub const TAG_CMAP_SHARED: u32 = tag(b"cmsh");
+pub const TAG_VARIATIONS: u32 = tag(b"uvs ");
+pub const TAG_FVAR: u32 = tag(b"fvar");
+
+/// An `fvar` axis record's length, and an instance coordinate's.
+pub const FVAR_AXIS: usize = 20;
+pub const FVAR_COORD: usize = 8;
+
+/// A variable font's axis, as the pack's `fvar` records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Axis {
+    /// The axis tag, four ASCII bytes big-endian (`wght` is
+    /// `tag(b"wght")`).
+    pub tag: u32,
+    /// Minimum, default and maximum user values, 16.16.
+    pub min: i32,
+    pub default: i32,
+    pub max: i32,
+    /// The font's axis flags (bit 0: hidden from users).
+    pub flags: u16,
+}
+
+/// The `fvar` section: the font's axes and the instance baked.
+#[derive(Clone, Copy)]
+pub struct Variation<'a> {
+    bytes: &'a [u8],
+    axes: u16,
+    /// The font's count of named instances.
+    pub instances: u16,
+}
+
+impl<'a> Variation<'a> {
+    /// The section, whole: its axes and one coordinate each.
+    pub fn parse(bytes: &'a [u8]) -> Option<Variation<'a>> {
+        let axes = le::u16_at(bytes, 0)?;
+        let instances = le::u16_at(bytes, 2)?;
+        let need = 4 + usize::from(axes) * (FVAR_AXIS + FVAR_COORD);
+        (bytes.len() >= need).then_some(Variation {
+            bytes,
+            axes,
+            instances,
+        })
+    }
+
+    /// The number of axes.
+    pub fn axes(&self) -> usize {
+        usize::from(self.axes)
+    }
+
+    /// Axis `i`.
+    pub fn axis(&self, i: usize) -> Option<Axis> {
+        if i >= self.axes() {
+            return None;
+        }
+        let at = 4 + i * FVAR_AXIS;
+        Some(Axis {
+            tag: le::u32_at(self.bytes, at)?,
+            min: le::u32_at(self.bytes, at + 4)? as i32,
+            default: le::u32_at(self.bytes, at + 8)? as i32,
+            max: le::u32_at(self.bytes, at + 12)? as i32,
+            flags: le::u16_at(self.bytes, at + 16)?,
+        })
+    }
+
+    /// The baked instance on axis `i`: its user coordinate (16.16) and its
+    /// normalised coordinate (F2DOT14).
+    pub fn coordinate(&self, i: usize) -> Option<(i32, i16)> {
+        if i >= self.axes() {
+            return None;
+        }
+        let at = 4 + self.axes() * FVAR_AXIS + i * FVAR_COORD;
+        Some((
+            le::u32_at(self.bytes, at)? as i32,
+            le::u16_at(self.bytes, at + 4)? as i16,
+        ))
+    }
+}
 
 /// The face's vertical metrics and decoration positions, font units.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -204,6 +324,8 @@ pub struct Pack<'a> {
     pub glyphs: u16,
     sections: u16,
     cmap: &'a [u8],
+    cmsh: &'a [u8],
+    uvs: &'a [u8],
     hmtx: &'a [u8],
 }
 
@@ -236,6 +358,8 @@ impl<'a> Pack<'a> {
             glyphs,
             sections,
             cmap: &[],
+            cmsh: &[],
+            uvs: &[],
             hmtx: &[],
         };
         let mut last = None;
@@ -257,6 +381,22 @@ impl<'a> Pack<'a> {
         if p.cmap.len() < 4 + ranges.checked_mul(12)? {
             return None;
         }
+        // The optional tables of triples: whole when present.
+        let triples = |t: u32| -> Option<&'a [u8]> {
+            match Pack::section(&p, t) {
+                None => Some(&[][..]),
+                Some(b) => {
+                    let n = le::u32_at(b, 0)? as usize;
+                    (b.len() >= 4 + n.checked_mul(12)?).then_some(b)
+                }
+            }
+        };
+        let (cmsh, uvs) = (triples(TAG_CMAP_SHARED)?, triples(TAG_VARIATIONS)?);
+        if let Some(f) = Pack::section(&p, TAG_FVAR) {
+            Variation::parse(f)?;
+        }
+        p.cmsh = cmsh;
+        p.uvs = uvs;
         p.hmtx = p.section(TAG_HMTX)?;
         if p.hmtx.len() < glyphs as usize * 2 {
             return None;
@@ -321,23 +461,58 @@ impl<'a> Pack<'a> {
 
     /// The glyph for a code point; 0 (`.notdef`) when the face has none.
     pub fn glyph(&self, cp: u32) -> u16 {
-        let n = le::u32_at(self.cmap, 0).unwrap_or(0) as usize;
+        let g = match range_of(self.cmap, cp) {
+            Some((first, glyph)) => glyph.saturating_add(cp - first),
+            None => match range_of(self.cmsh, cp) {
+                Some((_, glyph)) => glyph,
+                None => return 0,
+            },
+        };
+        if g < self.glyphs as u32 {
+            g as u16
+        } else {
+            0
+        }
+    }
+
+    /// The font's axes and the instance baked, when the font is variable.
+    pub fn variation(&self) -> Option<Variation<'a>> {
+        Variation::parse(self.section(TAG_FVAR)?)
+    }
+
+    /// The glyph variation sequence `base` + `selector` draws: the font's
+    /// mapping of the sequence (`uvs`), else the base's own glyph, the
+    /// selector ignored, as Unicode has an unsupported sequence shown.
+    /// Whether the font maps the sequence is [`Pack::maps_sequence`].
+    pub fn variant(&self, base: u32, selector: u32) -> u16 {
+        match self.sequence(base, selector) {
+            Some(g) if g < u32::from(self.glyphs) => g as u16,
+            Some(_) => 0,
+            None => self.glyph(base),
+        }
+    }
+
+    /// Whether the font maps variation sequence `base` + `selector`.
+    pub fn maps_sequence(&self, base: u32, selector: u32) -> bool {
+        self.sequence(base, selector).is_some()
+    }
+
+    fn sequence(&self, base: u32, selector: u32) -> Option<u32> {
+        let u = self.uvs;
+        let n = le::u32_at(u, 0).unwrap_or(0) as usize;
         let (mut lo, mut hi) = (0usize, n);
+        let want = (selector, base);
         while lo < hi {
             let mid = lo.midpoint(hi);
             let at = 4 + mid * 12;
-            let first = le::u32_at(self.cmap, at).unwrap_or(0);
-            let last = le::u32_at(self.cmap, at + 4).unwrap_or(0);
-            if cp < first {
-                hi = mid;
-            } else if cp > last {
-                lo = mid + 1;
-            } else {
-                let g = le::u32_at(self.cmap, at + 8).unwrap_or(0) + (cp - first);
-                return if g < self.glyphs as u32 { g as u16 } else { 0 };
+            let key = (le::u32_at(u, at)?, le::u32_at(u, at + 4)?);
+            match key.cmp(&want) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return le::u32_at(u, at + 8),
             }
         }
-        0
+        None
     }
 
     /// Whether the face maps `cp` to a glyph.

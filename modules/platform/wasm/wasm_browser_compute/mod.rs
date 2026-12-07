@@ -44,6 +44,8 @@ use fluxor_sdk::gpu as gw;
 
 use abi::wire::gpu_exec_wire as exec;
 
+mod encode;
+
 // ── Sizing ──────────────────────────────────────────────────────────────
 //
 // R2 table widths for a browser provider: wide enough for a real consumer
@@ -56,14 +58,27 @@ const MAX_PROGRAMS: usize = 16;
 const MAX_PIPELINES: usize = 16;
 const MAX_FENCES: usize = 64;
 const MAX_SURFACES: usize = 2;
+const MAX_LISTS: usize = 8;
+/// References one fence can hold: the submission ceiling this provider
+/// publishes. Above the contract's floor because a browser renderer binds
+/// more than sixteen things in a frame's submission.
+const REFS_PER_FENCE: usize = 32;
+/// References one retained list can hold. A list is validated against the
+/// same ceiling a submission is, so it is as wide.
+const REFS_PER_LIST: usize = REFS_PER_FENCE;
+const FENCE_REFS: usize = MAX_FENCES * REFS_PER_FENCE;
+const LIST_REFS: usize = MAX_LISTS * REFS_PER_LIST;
+/// Bytes held for one retained list: the largest list this provider accepts.
+const LIST_BYTES: usize = 16 * 1024;
 
 const CMD_BUF: usize = gw::MAX_RECORD + 32 * 1024;
 const RING_BYTES: usize = 256 * 1024;
 const PACK_BUF: usize = 256 * 1024;
-/// Bytes of one hand-off item list. A submission larger than this is refused
-/// at admission by the queue-depth and reference ceilings long before it gets
-/// here, but the buffer is bounded regardless.
-const EXEC_BUF: usize = 16 * 1024;
+/// Bytes of one hand-off item list. A hand-off entry is wider than the
+/// contract item it resolves, and a retained list is expanded where it runs,
+/// so this is sized past one record; a submission whose encoding would still
+/// not fit is refused rather than truncated.
+const EXEC_BUF: usize = 96 * 1024;
 /// Readback bytes staged from the backend per step.
 const RB_BUF: usize = 64 * 1024;
 
@@ -87,13 +102,12 @@ extern "C" {
         entry_ptr: *const u8,
         entry_len: u32,
     ) -> i32;
-    fn host_gpu_service_create_texture(
-        slot: u32,
-        width: u32,
-        height: u32,
-        format: u32,
-        usage: u32,
-    ) -> i32;
+    /// A texture of the full shape, as the contract's own `OP_CREATE_TEXTURE`
+    /// payload ([`gw::TEXTURE_DESC_LEN`] bytes), which admission validated.
+    fn host_gpu_service_create_texture(slot: u32, desc_ptr: *const u8, desc_len: u32) -> i32;
+    /// A sampler, as the contract's own `OP_CREATE_SAMPLER` payload
+    /// ([`gw::SAMPLER_DESC_LEN`] bytes), which admission validated.
+    fn host_gpu_service_create_sampler(slot: u32, desc_ptr: *const u8, desc_len: u32) -> i32;
     fn host_gpu_service_pipeline(slot: u32, program_slot: u32) -> i32;
     /// A raster pipeline, built from the contract's own state descriptor.
     /// The blob is passed through unparsed: the wire decoded and validated it
@@ -154,6 +168,8 @@ pub(crate) struct GpuComputeState {
     out_buf: *mut u8,
     exec_buf: *mut u8,
     rb_buf: *mut u8,
+    /// Retained item lists' bytes, one [`LIST_BYTES`] stripe per list slot.
+    list_buf: *mut u8,
 
     resources: *mut gw::ResourceSlot,
     views: *mut gw::ViewSlot,
@@ -161,6 +177,10 @@ pub(crate) struct GpuComputeState {
     pipelines: *mut gw::PipelineSlot,
     fences: *mut gw::FenceSlot,
     surfaces: *mut gw::SurfaceSlot,
+    fence_refs: *mut gw::FenceRef,
+    plan: *mut gw::PlanEntry,
+    lists: *mut gw::ItemListSlot,
+    list_refs: *mut gw::ListRef,
     saved: gw::DeviceScalars,
     limits: gw::DeviceLimits,
 
@@ -182,12 +202,17 @@ const fn heap_need() -> usize {
         + gw::MAX_RECORD
         + EXEC_BUF
         + RB_BUF
+        + MAX_LISTS * LIST_BYTES
         + MAX_RESOURCES * core::mem::size_of::<gw::ResourceSlot>()
         + MAX_VIEWS * core::mem::size_of::<gw::ViewSlot>()
         + MAX_PROGRAMS * core::mem::size_of::<gw::ProgramSlot>()
         + MAX_PIPELINES * core::mem::size_of::<gw::PipelineSlot>()
         + MAX_FENCES * core::mem::size_of::<gw::FenceSlot>()
         + MAX_SURFACES * core::mem::size_of::<gw::SurfaceSlot>()
+        + FENCE_REFS * core::mem::size_of::<gw::FenceRef>()
+        + REFS_PER_FENCE * core::mem::size_of::<gw::PlanEntry>()
+        + MAX_LISTS * core::mem::size_of::<gw::ItemListSlot>()
+        + LIST_REFS * core::mem::size_of::<gw::ListRef>()
         + MAX_FENCES * core::mem::size_of::<Await>()
         + 4096
 }
@@ -217,6 +242,11 @@ unsafe fn sys() -> &'static SyscallTable {
 const _: () = assert!(MAX_RESOURCES < gw::NO_SLOT as usize);
 const _: () = assert!(MAX_VIEWS < gw::NO_SLOT as usize);
 const _: () = assert!(MAX_FENCES < gw::NO_SLOT as usize);
+const _: () = assert!(MAX_LISTS < gw::NO_SLOT as usize);
+// The published submission ceiling is the contract's floor or more, and the
+// validation scratch is one stripe wide.
+const _: () = assert!(REFS_PER_FENCE >= gw::MAX_SUBMISSION_RESOURCES);
+const _: () = assert!(REFS_PER_LIST >= REFS_PER_FENCE);
 const _: () = assert!(RING_BYTES >= gw::MIN_RING_BYTES);
 const _: () = assert!(CMD_BUF >= gw::MAX_RECORD);
 
@@ -238,6 +268,7 @@ unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
     let out_buf = alloc(gw::MAX_RECORD);
     let exec_buf = alloc(EXEC_BUF);
     let rb_buf = alloc(RB_BUF);
+    let list_buf = alloc(MAX_LISTS * LIST_BYTES);
     let resources =
         alloc(MAX_RESOURCES * core::mem::size_of::<gw::ResourceSlot>()) as *mut gw::ResourceSlot;
     let views = alloc(MAX_VIEWS * core::mem::size_of::<gw::ViewSlot>()) as *mut gw::ViewSlot;
@@ -248,6 +279,11 @@ unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
     let fences = alloc(MAX_FENCES * core::mem::size_of::<gw::FenceSlot>()) as *mut gw::FenceSlot;
     let surfaces =
         alloc(MAX_SURFACES * core::mem::size_of::<gw::SurfaceSlot>()) as *mut gw::SurfaceSlot;
+    let fence_refs = alloc(FENCE_REFS * core::mem::size_of::<gw::FenceRef>()) as *mut gw::FenceRef;
+    let plan = alloc(REFS_PER_FENCE * core::mem::size_of::<gw::PlanEntry>()) as *mut gw::PlanEntry;
+    let lists =
+        alloc(MAX_LISTS * core::mem::size_of::<gw::ItemListSlot>()) as *mut gw::ItemListSlot;
+    let list_refs = alloc(LIST_REFS * core::mem::size_of::<gw::ListRef>()) as *mut gw::ListRef;
     let awaiting = alloc(MAX_FENCES * core::mem::size_of::<Await>()) as *mut Await;
     if cmd.is_null()
         || ring.is_null()
@@ -255,12 +291,17 @@ unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
         || out_buf.is_null()
         || exec_buf.is_null()
         || rb_buf.is_null()
+        || list_buf.is_null()
         || resources.is_null()
         || views.is_null()
         || programs.is_null()
         || pipelines.is_null()
         || fences.is_null()
         || surfaces.is_null()
+        || fence_refs.is_null()
+        || plan.is_null()
+        || lists.is_null()
+        || list_refs.is_null()
         || awaiting.is_null()
     {
         return core::ptr::null_mut();
@@ -285,6 +326,18 @@ unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
     for i in 0..MAX_SURFACES {
         core::ptr::write(surfaces.add(i), gw::SurfaceSlot::EMPTY);
     }
+    for i in 0..FENCE_REFS {
+        core::ptr::write(fence_refs.add(i), gw::FenceRef::EMPTY);
+    }
+    for i in 0..REFS_PER_FENCE {
+        core::ptr::write(plan.add(i), gw::PlanEntry::EMPTY);
+    }
+    for i in 0..MAX_LISTS {
+        core::ptr::write(lists.add(i), gw::ItemListSlot::EMPTY);
+    }
+    for i in 0..LIST_REFS {
+        core::ptr::write(list_refs.add(i), gw::ListRef::EMPTY);
+    }
 
     core::ptr::write(
         raw,
@@ -301,12 +354,17 @@ unsafe fn alloc_state(in_chan: i32, out_chan: i32) -> *mut GpuComputeState {
             out_buf,
             exec_buf,
             rb_buf,
+            list_buf,
             resources,
             views,
             programs,
             pipelines,
             fences,
             surfaces,
+            fence_refs,
+            plan,
+            lists,
+            list_refs,
             saved: gw::DeviceScalars::initial(),
             // Replaced by the adapter's own facts the moment it opens.
             // Nothing is admitted before then.
@@ -396,87 +454,10 @@ unsafe fn acquire(st: &mut GpuComputeState) -> bool {
         st.backend_epoch = 1;
         return false;
     }
-    st.limits = limits_from(&facts);
+    st.limits = encode::limits_from(&facts, LIST_BYTES as u32);
     st.backend_epoch = host_gpu_service_epoch();
     st.live = true;
     true
-}
-
-/// Build the contract's device facts from the adapter's reported limits.
-///
-/// Only what the adapter says. f16 in particular is advertised only where the
-/// device reports it: there is no emulation path here, so the honest answer
-/// where it is missing is "unsupported", not "supported, slowly".
-fn limits_from(facts: &[u8; exec::FACT_LEN]) -> gw::DeviceLimits {
-    let u32_at = |off: usize| -> u32 {
-        u32::from_le_bytes([facts[off], facts[off + 1], facts[off + 2], facts[off + 3]])
-    };
-    let mut l = gw::DeviceLimits::baseline();
-    let native = gw::ARITH_STORAGE | gw::ARITH_COMPUTE | gw::ARITH_ACCUM | gw::ARITH_NATIVE;
-    let mut arith = [0u8; gw::ARITH_TYPE_COUNT];
-    arith[gw::ARITH_I32] = native;
-    arith[gw::ARITH_U32] = native;
-    arith[gw::ARITH_F32] = native;
-    // Storable, not computable: a packed byte tensor is bytes.
-    arith[gw::ARITH_I8] = gw::ARITH_STORAGE;
-    arith[gw::ARITH_U8] = gw::ARITH_STORAGE;
-    arith[gw::ARITH_I16] = gw::ARITH_STORAGE;
-    arith[gw::ARITH_U16] = gw::ARITH_STORAGE;
-    let flags = u32_at(exec::FACT_FLAGS);
-    if flags & exec::FACT_HAS_F16 != 0 {
-        arith[gw::ARITH_F16] = native;
-    }
-    l.arith_types = arith;
-    l.arith_ops = gw::AOP_FMA_F32 | gw::AOP_ATOMIC_I32;
-
-    // Raster is advertised because it is executed: textures, pipelines built
-    // from the contract's own state descriptor, passes with a colour and an
-    // optional depth attachment, and indexed and non-indexed draws.
-    //
-    // `COMPUTE_TO_RASTER` goes with it for the same reason it does natively:
-    // one page device owns every resource, so a buffer created with both
-    // `USAGE_STORAGE` and `USAGE_VERTEX` is one WebGPU buffer with both
-    // usages, and a dispatch writes the geometry a later draw reads with no
-    // CPU detour.
-    let features = gw::FEATURE_COMPUTE
-        | gw::FEATURE_RASTER
-        | gw::FEATURE_COMPUTE_TO_RASTER
-        | gw::FEATURE_READBACK
-        | gw::FEATURE_DEVICE_RESET;
-    // Shared surfaces, indirect dispatch, subgroups, preemption, timestamps
-    // are not implemented in this provider, so none is
-    // claimed. The host may report a timestamp capability, but this
-    // provider places no query and every completion reports `gpu_nanos` of
-    // zero — advertising what the host could manage rather than what this
-    // provider does would make the record worthless to the consumer.
-    l.features = features;
-    l.targets = [
-        gw::TARGET_WGSL,
-        gw::TARGET_NONE,
-        gw::TARGET_NONE,
-        gw::TARGET_NONE,
-    ];
-
-    l.min_align = u32_at(exec::FACT_MIN_ALIGN).max(1);
-    l.max_bindings = (gw::MAX_PROGRAM_BINDINGS as u32).min(u32_at(exec::FACT_MAX_BINDINGS));
-    l.max_workgroup = [
-        u32_at(exec::FACT_MAX_WORKGROUP_X),
-        u32_at(exec::FACT_MAX_WORKGROUP_Y),
-        u32_at(exec::FACT_MAX_WORKGROUP_Z),
-    ];
-    l.max_workgroup_invocations = u32_at(exec::FACT_MAX_INVOCATIONS);
-    let grid = u32_at(exec::FACT_MAX_GRID);
-    l.max_grid = [grid, grid, grid];
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&facts[exec::FACT_MAX_BUFFER_BYTES..exec::FACT_MAX_BUFFER_BYTES + 8]);
-    l.max_alloc_bytes = u64::from_le_bytes(buf);
-    // A browser tab's memory is not the page's to spend without limit. These
-    // are the provider's declared ceilings, not the adapter's.
-    l.max_resident_bytes = 128 * 1024 * 1024;
-    l.max_staging_bytes = 8 * 1024 * 1024;
-    l.max_scratch_bytes = l.max_resident_bytes;
-    l.max_queue_depth = 32;
-    l
 }
 
 /// One cooperative step.
@@ -492,6 +473,7 @@ unsafe fn step(st: &mut GpuComputeState) {
     let out_buf = core::slice::from_raw_parts_mut(st.out_buf, gw::MAX_RECORD);
     let exec_buf = core::slice::from_raw_parts_mut(st.exec_buf, EXEC_BUF);
     let rb_buf = core::slice::from_raw_parts_mut(st.rb_buf, RB_BUF);
+    let list_buf = core::slice::from_raw_parts_mut(st.list_buf, MAX_LISTS * LIST_BYTES);
     let awaiting = core::slice::from_raw_parts_mut(st.awaiting, MAX_FENCES);
 
     let mut dev = gw::GpuDevice::restore(
@@ -503,6 +485,11 @@ unsafe fn step(st: &mut GpuComputeState) {
             fences: core::slice::from_raw_parts_mut(st.fences, MAX_FENCES),
             surfaces: core::slice::from_raw_parts_mut(st.surfaces, MAX_SURFACES),
             outcomes: ring,
+            fence_refs: core::slice::from_raw_parts_mut(st.fence_refs, FENCE_REFS),
+            plan: core::slice::from_raw_parts_mut(st.plan, REFS_PER_FENCE),
+            lists: core::slice::from_raw_parts_mut(st.lists, MAX_LISTS),
+            list_refs: core::slice::from_raw_parts_mut(st.list_refs, LIST_REFS),
+            catalogue: &[],
         },
         st.limits,
         gw::BACKEND_WEBGPU,
@@ -568,7 +555,14 @@ unsafe fn step(st: &mut GpuComputeState) {
         cmd,
         &mut st.cmd_len,
         faulted,
-        |dev, record, work| translate(dev, awaiting, pack, pack_buf, exec_buf, record, work),
+        |dev, record, work| {
+            let bufs = Buffers {
+                pack_buf: &mut *pack_buf,
+                exec_buf: &mut *exec_buf,
+                list_buf: &mut *list_buf,
+            };
+            translate(dev, awaiting, pack, bufs, record, work)
+        },
     );
 
     dev.advance();
@@ -703,6 +697,13 @@ unsafe fn poll_backend(dev: &mut gw::GpuDevice<'_>, awaiting: &mut [Await], rb: 
     }
 }
 
+/// The byte buffers a translation writes into, each borrowed for one record.
+struct Buffers<'b> {
+    pack_buf: &'b mut [u8],
+    exec_buf: &'b mut [u8],
+    list_buf: &'b mut [u8],
+}
+
 /// Hand one admitted request to the backend. Answers whether admission may
 /// continue past this record.
 ///
@@ -712,11 +713,15 @@ unsafe fn translate(
     dev: &mut gw::GpuDevice<'_>,
     awaiting: &mut [Await],
     pack: &mut gw::PackCursor,
-    pack_buf: &mut [u8],
-    exec_buf: &mut [u8],
+    bufs: Buffers<'_>,
     record: &[u8],
     work: gw::Work,
 ) -> bool {
+    let Buffers {
+        pack_buf,
+        exec_buf,
+        list_buf,
+    } = bufs;
     match work {
         gw::Work::None => true,
 
@@ -729,10 +734,10 @@ unsafe fn translate(
                 return true;
             };
             let (size, usage, kind) = (r.size, r.usage, r.kind);
-            let (width, height, format) = (r.width, r.height, r.format);
+            let desc = encode::texture_desc(r).encode();
             dev.mark_running(fence);
             let rc = if kind == gw::KIND_TEXTURE {
-                host_gpu_service_create_texture(slot as u32, width, height, format, usage)
+                host_gpu_service_create_texture(slot as u32, desc.as_ptr(), desc.len() as u32)
             } else {
                 host_gpu_service_create_buffer(slot as u32, size as u32, usage)
             };
@@ -741,6 +746,66 @@ unsafe fn translate(
             } else {
                 dev.complete(fence, 0);
             }
+            true
+        }
+
+        gw::Work::CreateSampler { fence, slot, desc } => {
+            // A sampler is its descriptor; the backend materialises it now,
+            // and its lifetime is the resource slot's like any other object.
+            let bytes = desc.encode();
+            dev.mark_running(fence);
+            if host_gpu_service_create_sampler(slot as u32, bytes.as_ptr(), bytes.len() as u32) < 0
+            {
+                dev.fail(fence, gw::REASON_RESOURCE_EXHAUSTED, 0);
+            } else {
+                dev.complete(fence, 0);
+            }
+            true
+        }
+
+        gw::Work::LoadItemList {
+            fence,
+            slot,
+            chunk_offset,
+            payload_offset,
+            chunk_len,
+        } => {
+            let Some(src) = record.get(payload_offset..payload_offset + chunk_len) else {
+                dev.fail(fence, gw::REASON_MALFORMED, 0);
+                return true;
+            };
+            // The list's bytes are this provider's to hold, exactly as a
+            // program pack's are; the core holds what they reach.
+            let start = chunk_offset as usize;
+            let end = start + chunk_len;
+            let base = slot as usize * LIST_BYTES;
+            if slot as usize >= MAX_LISTS || end > LIST_BYTES {
+                dev.fail(fence, gw::REASON_RESOURCE_EXHAUSTED, LIST_BYTES as u32);
+                return true;
+            }
+            list_buf[base + start..base + end].copy_from_slice(src);
+            dev.mark_running(fence);
+            if dev.list_outstanding(slot) != 0 {
+                dev.complete(fence, 0);
+                return true;
+            }
+            // Every declared byte is in. Nothing is executable until the
+            // core has validated the whole, and a list that fails is retired
+            // with no prefix of it exposed.
+            let declared = dev.list(slot).map_or(0, |l| l.declared) as usize;
+            match dev.finish_item_list(slot, &list_buf[base..base + declared.min(LIST_BYTES)]) {
+                Ok(()) => dev.complete(fence, 0),
+                Err((reason, detail)) => dev.fail(fence, reason, detail),
+            }
+            true
+        }
+
+        gw::Work::ReleaseItemList { fence, .. } => {
+            // A list is expanded where it executes, so the backend holds
+            // nothing for it; the stripe is overwritten by the slot's next
+            // occupant before that occupant can be executed.
+            dev.mark_running(fence);
+            dev.complete(fence, 0);
             true
         }
 
@@ -879,7 +944,15 @@ unsafe fn translate(
             items_len,
             ..
         } => {
-            match encode_exec(dev, exec_buf, record, items_offset, items_len) {
+            let end = items_offset.saturating_add(items_len).min(record.len());
+            let items = &record[items_offset.min(end)..end];
+            let encoder = encode::Encoder {
+                dev: &*dev,
+                owner: OWNER,
+                lists: list_buf,
+                list_stride: LIST_BYTES,
+            };
+            match encoder.encode(exec_buf, items) {
                 Some(n) => {
                     dev.mark_running(fence);
                     if host_gpu_service_submit(fence as u32, exec_buf.as_ptr(), n as u32) < 0 {
@@ -913,129 +986,17 @@ unsafe fn translate(
         }
 
         gw::Work::ExportSurface { fence, .. } => {
+            // Neither a shared surface nor the presentation hand-off is
+            // advertised, so admission refuses an export before it gets
+            // here; failing loudly beats a lease nothing can honour.
             dev.fail(
                 fence,
                 gw::REASON_UNSUPPORTED_FEATURE,
-                gw::FEATURE_SHARED_SURFACE,
+                gw::FEATURE_PRESENT_HANDOFF,
             );
             true
         }
     }
-}
-
-/// Encode a validated submission for the backend, in table slots.
-///
-/// Admission already proved every handle, range, alignment, usage and right;
-/// this only translates. `None` means the item list would not fit the bounded
-/// hand-off buffer, which is a refusal rather than a truncation.
-fn encode_exec(
-    dev: &gw::GpuDevice<'_>,
-    out: &mut [u8],
-    record: &[u8],
-    items_offset: usize,
-    items_len: usize,
-) -> Option<usize> {
-    let walk = dev.items(record, items_offset, items_len);
-    let bytes = walk.bytes();
-    let mut at = 0usize;
-    for item in dev.items(record, items_offset, items_len) {
-        match item {
-            gw::SubmitItem::Dispatch {
-                pipeline,
-                binds_offset,
-                bind_count,
-                groups,
-            } => {
-                let pslot = dev.slot_of(pipeline, gw::KIND_PIPELINE, OWNER)?;
-                let mut off = at + exec::exec_put_dispatch(&mut out[at..], pslot, bind_count)?;
-                for i in 0..bind_count {
-                    let e = binds_offset + i * gw::BIND_ENTRY_LEN;
-                    let slot = abi::wire::le::u16_at(bytes, e)?;
-                    let view = abi::wire::le::u64_at(bytes, e + 4)?;
-                    let vslot = dev.slot_of(view, gw::KIND_VIEW, OWNER)?;
-                    let (res, offset, len) = dev.view_range(vslot)?;
-                    // The pack's binding slot IS the shader's `@binding`
-                    // index: one number, declared once and used unchanged.
-                    exec::exec_put_bind(out, off, u32::from(slot), res, offset, len);
-                    off += exec::EXEC_BIND_LEN;
-                }
-                exec::exec_put_groups(out, off, groups);
-                at = off + exec::EXEC_DISPATCH_GROUPS;
-            }
-            gw::SubmitItem::Copy { src, dst, len } => {
-                let s = dev.slot_of(src, gw::KIND_VIEW, OWNER)?;
-                let d = dev.slot_of(dst, gw::KIND_VIEW, OWNER)?;
-                let (src_slot, src_off, _) = dev.view_range(s)?;
-                let (dst_slot, dst_off, _) = dev.view_range(d)?;
-                at +=
-                    exec::exec_put_copy(&mut out[at..], src_slot, dst_slot, src_off, dst_off, len)?;
-            }
-            gw::SubmitItem::BeginPass {
-                target,
-                flags,
-                clear,
-            } => {
-                // The pass target is a resource handle, not a view: a render
-                // attachment is the whole texture.
-                let slot = dev.slot_of(target, gw::KIND_TEXTURE, OWNER)?;
-                at += exec::exec_put_begin_pass(&mut out[at..], slot, flags, clear)?;
-            }
-            gw::SubmitItem::Draw {
-                pipeline,
-                binds_offset,
-                bind_count,
-                vertex,
-                index,
-                first,
-                count,
-                instances,
-            } => {
-                let pslot = dev.slot_of(pipeline, gw::KIND_PIPELINE, OWNER)?;
-                let mut off = at + exec::exec_put_draw(&mut out[at..], pslot, bind_count)?;
-                for i in 0..bind_count {
-                    let e = binds_offset + i * gw::BIND_ENTRY_LEN;
-                    let slot = abi::wire::le::u16_at(bytes, e)?;
-                    let view = abi::wire::le::u64_at(bytes, e + 4)?;
-                    let vslot = dev.slot_of(view, gw::KIND_VIEW, OWNER)?;
-                    let (res, offset, len) = dev.view_range(vslot)?;
-                    exec::exec_put_bind(out, off, u32::from(slot), res, offset, len);
-                    off += exec::EXEC_BIND_LEN;
-                }
-                let geometry = |h: u64| -> Option<(u16, u64, u64)> {
-                    let v = dev.slot_of(h, gw::KIND_VIEW, OWNER)?;
-                    dev.view_range(v)
-                };
-                let (vs, vo, vl) = geometry(vertex)?;
-                // A draw with no index buffer names the null handle, which is
-                // not a handle that failed to resolve.
-                let (is, io, il) = if index == gw::HANDLE_NONE {
-                    (exec::EXEC_NO_SLOT, 0, 0)
-                } else {
-                    geometry(index)?
-                };
-                exec::exec_put_geometry(
-                    out,
-                    off,
-                    &exec::ExecGeometry {
-                        vertex: vs,
-                        vertex_offset: vo,
-                        vertex_len: vl,
-                        index: is,
-                        index_offset: io,
-                        index_len: il,
-                        first,
-                        count,
-                        instances,
-                    },
-                );
-                at = off + exec::EXEC_DRAW_TAIL;
-            }
-            gw::SubmitItem::EndPass => {
-                at += exec::exec_put_end_pass(&mut out[at..])?;
-            }
-        }
-    }
-    Some(at)
 }
 
 /// # Safety

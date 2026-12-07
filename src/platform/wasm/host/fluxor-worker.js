@@ -45,6 +45,7 @@ let cachedAudioLeadUs = 0n;   // updated from the page's audio scheduler
 let cachedAudioPlayed = null; // { frames, rate } played (the A/V present master clock)
 let cachedAudioReady = false; // page AudioContext running + worklet connected
 let booted = false;
+let pump = null;              // the kernel step pump, once booted
 
 
 function workerErrorText(e) {
@@ -79,6 +80,8 @@ self.onmessage = async (e) => {
     if (self.fluxor) {
       self.fluxor.putInputQueues(self, m.queues);
     }
+    // Input ends an idle sleep: a click is answered at once.
+    if (pump) pump.wake();
     return;
   }
   if (m.type === 'audio-lead') {
@@ -104,6 +107,9 @@ self.onmessage = async (e) => {
       // module says to it (`{ type: 'a11y', open }`, `{ type: 'a11y', bytes }`,
       // each batch already checked) crosses here.
       onAccessibility: (msg) => postMessage(msg, msg.bytes ? [msg.bytes.buffer] : []),
+      // A navigation request is followed where the location is, on the page
+      // (`followNavigation`).
+      onNavigate: (msg) => postMessage(msg),
       offscreenSurface: m.canvas,     // OffscreenCanvas the page shows: GPU present or 2D canvas
       fetchUrlOverride: (req) => m.assetUrl || req,
       assetBank: m.assetBank || new Map(),
@@ -120,6 +126,9 @@ self.onmessage = async (e) => {
       // the AudioContext), and the lead, readiness and played frames are the
       // page's last report.
       audioOut: {
+        // The graph has an audio sink: the page brings its AudioContext up
+        // and starts reporting the lead.
+        wire: () => postMessage({ type: 'audio-wire' }),
         schedule: (i16, sampleRate, channels) => {
           const copy = new Int16Array(i16); // detach for transfer
           postMessage({ type: 'audio', pcm: copy.buffer, sampleRate, channels }, [copy.buffer]);
@@ -152,36 +161,17 @@ self.onmessage = async (e) => {
   }
 };
 
-// Time-budgeted cooperative pump (same shape as the main-thread fallback). Running
-// in the Worker, a long burst no longer blocks the page; the yield between bursts
-// lets the Worker process incoming input/audio-lead messages and flush postMessages.
+// The kernel step pump (`fluxor.makePump`, host_shims.js): time-budgeted
+// bursts that yield between them, so the Worker takes input and audio-lead
+// messages and flushes its postMessages, and that sleep on a timer while the
+// scheduler has nothing due, so an idle page costs no CPU. Input wakes it.
 function runPump() {
-  const STEP_BUDGET_MS = 12; // a touch larger than main-thread: the Worker is dedicated
-  const STEP_MAX = 256;
-  const kStep = kernel.exports.kernel_step;
-  let diagTicks = 0, diagBudgetBound = 0, diagBursts = 0, diagLast = performance.now();
-  const ch = new MessageChannel();
-  function pump() {
-    const start = performance.now();
-    let i = 0;
-    for (; i < STEP_MAX; i++) {
-      try { kStep(); diagTicks++; }
-      catch (err) { postMessage({ type: 'panic', msg: '[worker] kernel_step trapped: ' + (err && err.message || err) }); return; }
-      if (performance.now() - start >= STEP_BUDGET_MS) { i++; break; }
-    }
-    diagBursts++;
-    if (i >= STEP_MAX || performance.now() - start >= STEP_BUDGET_MS) diagBudgetBound++;
-    // (Present is driven by the app graph's modules — e.g. a PRESENT command
-    // on the generic compute driver — paced on the audio clock fed here from
-    // cachedAudioPlayed; no present call needed in the pump.)
-    const now = performance.now();
-    if (now - diagLast >= 2000) {
-      const dt = (now - diagLast) / 1000;
-      postMessage({ type: 'perf', ticksPerSec: Math.round(diagTicks / dt), bursts: diagBursts, budgetBound: diagBudgetBound, budgetMs: STEP_BUDGET_MS, stepMax: STEP_MAX });
-      diagTicks = 0; diagBursts = 0; diagBudgetBound = 0; diagLast = now;
-    }
-    ch.port2.postMessage(0);
-  }
-  ch.port1.onmessage = pump;
-  ch.port2.postMessage(0);
+  pump = self.fluxor.makePump({
+    step: kernel.exports.kernel_step,
+    budgetMs: 12, // a touch larger than main-thread: the Worker is dedicated
+    stepMax: 256,
+    onTrap: (err) => postMessage({ type: 'panic', msg: '[worker] kernel_step trapped: ' + (err && err.message || err) }),
+    onPerf: (p) => postMessage({ type: 'perf', ticksPerSec: p.ticksPerSec, bursts: p.bursts, budgetBound: p.budgetBound, sleeps: p.sleeps, budgetMs: 12, stepMax: 256 }),
+  });
+  pump.start();
 }

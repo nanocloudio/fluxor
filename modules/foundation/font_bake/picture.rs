@@ -111,12 +111,14 @@ pub const R_CURRENT: u8 = 2;
 pub const R_PAINT: u8 = 3;
 pub const R_PATH: u8 = 4;
 pub const R_LIMITS: u8 = 8;
+pub const R_VARIABLE: u8 = 9;
 
 fn refusal(r: colr::Refuse) -> u8 {
     match r {
         colr::Refuse::Gradient => R_GRADIENT,
         colr::Refuse::Composite => R_COMPOSITE,
         colr::Refuse::Paint => R_PAINT,
+        colr::Refuse::Variable => R_VARIABLE,
     }
 }
 

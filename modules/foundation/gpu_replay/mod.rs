@@ -48,6 +48,11 @@ const MAX_PROGRAMS: usize = REPLAY_MAX_PROGRAMS;
 const MAX_PIPELINES: usize = REPLAY_MAX_PIPELINES;
 const MAX_FENCES: usize = REPLAY_MAX_FENCES;
 const MAX_SURFACES: usize = REPLAY_MAX_SURFACES;
+const MAX_LISTS: usize = REPLAY_MAX_ITEM_LISTS;
+const FENCE_REFS: usize = MAX_FENCES * REPLAY_REFS_PER_FENCE;
+const LIST_REFS: usize = MAX_LISTS * REPLAY_REFS_PER_LIST;
+/// Retained item lists' bytes, one stripe per list slot.
+const LIST_BYTES: usize = MAX_LISTS * REPLAY_ITEM_LIST_BYTES;
 
 /// Command bytes buffered from the input channel. One whole record must fit,
 /// so this is the contract's record ceiling plus room to keep reading while a
@@ -65,7 +70,7 @@ const PACK_BUF: usize = 128 * 1024;
 
 /// Heap the module asks the loader for: the four big buffers plus slack for
 /// the allocator's own bookkeeping.
-const HEAP_BYTES: u32 = (CMD_BUF + RING_BYTES + ARENA_BYTES + PACK_BUF + 4096) as u32;
+const HEAP_BYTES: u32 = (CMD_BUF + RING_BYTES + ARENA_BYTES + PACK_BUF + LIST_BYTES + 4096) as u32;
 
 // The widths `GpuDevice::new` would check at runtime. This module builds its
 // device with `restore`, which checks nothing, so the same invariants are
@@ -77,6 +82,9 @@ const _: () = assert!(MAX_PROGRAMS < NO_SLOT as usize);
 const _: () = assert!(MAX_PIPELINES < NO_SLOT as usize);
 const _: () = assert!(MAX_FENCES < NO_SLOT as usize);
 const _: () = assert!(MAX_SURFACES < NO_SLOT as usize);
+const _: () = assert!(MAX_LISTS < NO_SLOT as usize);
+// The published submission ceiling is the contract's floor.
+const _: () = assert!(REPLAY_REFS_PER_FENCE >= MAX_SUBMISSION_RESOURCES);
 // A ring too small to hold a capability record could not answer the first
 // question a consumer asks.
 const _: () = assert!(RING_BYTES >= MIN_RING_BYTES);
@@ -110,6 +118,8 @@ pub struct GpuNullState {
     ring: *mut u8,
     arena: *mut u8,
     pack_buf: *mut u8,
+    /// Retained item lists' bytes.
+    list_buf: *mut u8,
     /// Progress through a chunked pack, if one is being assembled.
     pack: PackCursor,
 
@@ -128,6 +138,10 @@ pub struct GpuNullState {
     pipelines: [PipelineSlot; MAX_PIPELINES],
     fences: [FenceSlot; MAX_FENCES],
     surfaces: [SurfaceSlot; MAX_SURFACES],
+    fence_refs: [FenceRef; FENCE_REFS],
+    plan: [PlanEntry; REPLAY_REFS_PER_FENCE],
+    lists: [ItemListSlot; MAX_LISTS],
+    list_refs: [ListRef; LIST_REFS],
     /// Preserved across steps: the device's own state lives in the tables
     /// above, but its scalars (epoch, budgets, ring cursors, statistics) live
     /// in the `GpuDevice` value, which is rebuilt each step. Keeping them here
@@ -138,6 +152,7 @@ pub struct GpuNullState {
     first_block: [u32; MAX_RESOURCES],
     block_count: [u32; MAX_RESOURCES],
     used_block: [bool; ARENA_BLOCKS],
+    list_len: [u32; MAX_LISTS],
 
     /// Set once the graph is wired and the tables are initialised.
     ready: bool,
@@ -197,7 +212,13 @@ pub unsafe extern "C" fn module_new(
     s.ring = unsafe { (sys.heap_alloc)(RING_BYTES as u32) };
     s.arena = unsafe { (sys.heap_alloc)(ARENA_BYTES as u32) };
     s.pack_buf = unsafe { (sys.heap_alloc)(PACK_BUF as u32) };
-    if s.cmd_buf.is_null() || s.ring.is_null() || s.arena.is_null() || s.pack_buf.is_null() {
+    s.list_buf = unsafe { (sys.heap_alloc)(LIST_BYTES as u32) };
+    if s.cmd_buf.is_null()
+        || s.ring.is_null()
+        || s.arena.is_null()
+        || s.pack_buf.is_null()
+        || s.list_buf.is_null()
+    {
         return abi::answer::INVALID;
     }
 
@@ -207,6 +228,11 @@ pub unsafe extern "C" fn module_new(
     s.pipelines = [PipelineSlot::EMPTY; MAX_PIPELINES];
     s.fences = [FenceSlot::EMPTY; MAX_FENCES];
     s.surfaces = [SurfaceSlot::EMPTY; MAX_SURFACES];
+    s.fence_refs = [FenceRef::EMPTY; FENCE_REFS];
+    s.plan = [PlanEntry::EMPTY; REPLAY_REFS_PER_FENCE];
+    s.lists = [ItemListSlot::EMPTY; MAX_LISTS];
+    s.list_refs = [ListRef::EMPTY; LIST_REFS];
+    s.list_len = [0; MAX_LISTS];
     s.first_block = [NO_BLOCK; MAX_RESOURCES];
     s.block_count = [0; MAX_RESOURCES];
     s.used_block = [false; ARENA_BLOCKS];
@@ -248,6 +274,7 @@ fn step(s: &mut GpuNullState) {
         ring,
         arena,
         pack_buf,
+        list_buf,
         pack,
         rb,
         out,
@@ -258,10 +285,15 @@ fn step(s: &mut GpuNullState) {
         pipelines,
         fences,
         surfaces,
+        fence_refs,
+        plan,
+        lists,
+        list_refs,
         saved,
         first_block,
         block_count,
         used_block,
+        list_len,
         ready: _,
         faulted,
     } = s;
@@ -274,6 +306,7 @@ fn step(s: &mut GpuNullState) {
     let ring = unsafe { core::slice::from_raw_parts_mut(*ring, RING_BYTES) };
     let arena = unsafe { core::slice::from_raw_parts_mut(*arena, ARENA_BYTES) };
     let pack_bytes = unsafe { core::slice::from_raw_parts_mut(*pack_buf, PACK_BUF) };
+    let list_bytes = unsafe { core::slice::from_raw_parts_mut(*list_buf, LIST_BYTES) };
     let out_chan = *out_chan;
 
     let mut dev = GpuDevice::restore(
@@ -285,13 +318,20 @@ fn step(s: &mut GpuNullState) {
             fences,
             surfaces,
             outcomes: ring,
+            fence_refs,
+            plan,
+            lists,
+            list_refs,
+            catalogue: &REPLAY_CATALOGUE,
         },
         replay_limits(ARENA_BYTES as u64),
         BACKEND_REPLAY,
         PROVIDER_EPOCH,
         *saved,
     );
-    let Some(mut store) = ReplayStore::restore(arena, first_block, block_count, used_block) else {
+    let Some(mut store) = ReplayStore::restore(arena, first_block, block_count, used_block)
+        .and_then(|st| st.with_lists(list_bytes, list_len))
+    else {
         return;
     };
     let write = |bytes: &[u8]| -> i32 {

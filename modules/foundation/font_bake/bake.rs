@@ -40,6 +40,7 @@ use super::picture::{self, Drawing, Limits, PathSink};
 use super::png;
 use super::raster::{ceil, floor, Bounds, Raster};
 use super::ttf::{self, be16, be32, bei16, Font, FontError, Point, Sink, IDENTITY};
+use super::var;
 
 /// `Options::raster`: the baker's exact-area rasteriser (the default), or
 /// the core's integer coverage.
@@ -100,6 +101,9 @@ pub struct Options<'a> {
     /// The palette an `rgba8` bake of a `COLR` font draws with: the font's
     /// palettes, then the derived ones; past them, palette 0.
     pub palette: u16,
+    /// The `variations` param: the instance a variable font is drawn at
+    /// (`var::Instance::new`); empty is the default instance.
+    pub variations: &'a [u8],
 }
 
 /// Working memory the caller provides.
@@ -271,17 +275,62 @@ impl Ranges {
     }
 }
 
-/// The font's `cmap`, restricted to `chars`, as pack ranges; the glyphs it
-/// maps are added to `set`.
-fn write_cmap(
-    font: &Font,
-    chars: &[(u32, u32)],
-    set: &mut GlyphSet,
-    out: &mut Out,
-) -> Result<(), BakeError> {
-    let cmap = font.table(b"cmap").ok_or(FontError::Missing(ttf::T_CMAP))?;
+/// Mac OS Roman, bytes 0x80..=0xFF as Unicode (below 0x80 it is ASCII).
+const MAC_ROMAN_HIGH: [u16; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3,
+    0x00E5, 0x00E7, 0x00E9, 0x00E8, 0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, 0x2020, 0x00B0, 0x00A2, 0x00A3,
+    0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA,
+    0x00BA, 0x03A9, 0x00E6, 0x00F8, 0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153, 0x2013, 0x2014, 0x201C, 0x201D,
+    0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE,
+    0x00CF, 0x00CC, 0x00D3, 0x00D4, 0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+];
+
+/// Mac OS Turkish: Mac OS Roman but for these bytes.
+const MAC_TURKISH: [(u8, u16); 7] = [
+    (0xDA, 0x011E),
+    (0xDB, 0x011F),
+    (0xDC, 0x0130),
+    (0xDD, 0x0131),
+    (0xDE, 0x015E),
+    (0xDF, 0x015F),
+    (0xF5, 0xF8A0),
+];
+
+/// A Macintosh `cmap` language field (Mac language code + 1) naming
+/// Turkish, which the Roman script encoding carries in the Turkish layout.
+const MAC_LANGUAGE_TURKISH: u16 = 18;
+
+/// The Unicode code point of Mac OS Roman (or, `turkish`, Turkish) byte `b`.
+fn mac_to_unicode(b: u8, turkish: bool) -> u32 {
+    if b < 0x80 {
+        return u32::from(b);
+    }
+    if turkish {
+        if let Some(&(_, u)) = MAC_TURKISH.iter().find(|(c, _)| *c == b) {
+            return u32::from(u);
+        }
+    }
+    u32::from(MAC_ROMAN_HIGH[usize::from(b - 0x80)])
+}
+
+/// The `cmap` subtable a pack is baked from: its offset and format.
+#[derive(Clone, Copy)]
+struct Subtable {
+    off: usize,
+    format: u16,
+}
+
+/// The font's best character map: a full-repertoire Unicode map (format
+/// 12), then a BMP one (format 4), then a many-to-one Unicode map (format
+/// 13), then a Macintosh Roman-script one (format 0 or 6, encoding 0).
+fn pick_cmap(cmap: &[u8]) -> Option<Subtable> {
     let n = be16(cmap, 2).unwrap_or(0) as usize;
-    let mut best: Option<(u32, usize)> = None; // (rank, offset)
+    let mut best: Option<(u32, Subtable)> = None;
     for i in 0..n {
         let r = 4 + i * 8;
         let (Some(p), Some(e), Some(off)) = (be16(cmap, r), be16(cmap, r + 2), be32(cmap, r + 4))
@@ -291,16 +340,73 @@ fn write_cmap(
         let off = off as usize;
         let format = be16(cmap, off).unwrap_or(0);
         let rank = match (p, e, format) {
-            (3, 10, 12) | (0, 4, 12) | (0, 6, 12) => 3,
-            (3, 1, 4) | (0, 3, 4) => 2,
-            (0, _, 4) => 1,
+            (3, 10, 12) | (0, 4, 12) | (0, 6, 12) => 5,
+            (3, 1, 4) | (0, 3, 4) => 4,
+            (0, _, 4) => 3,
+            (3, 10, 13) | (0, 6, 13) => 2,
+            (1, 0, 0) | (1, 0, 6) => 1,
             _ => 0,
         };
         if rank > 0 && best.is_none_or(|b| rank > b.0) {
-            best = Some((rank, off));
+            best = Some((rank, Subtable { off, format }));
         }
     }
-    let (_, sub) = best.ok_or(FontError::Malformed(ttf::T_CMAP))?;
+    best.map(|b| b.1)
+}
+
+/// The font's Unicode variation sequence subtable (format 14), if any.
+fn uvs_subtable(cmap: &[u8]) -> Option<usize> {
+    let n = be16(cmap, 2).unwrap_or(0) as usize;
+    (0..n).find_map(|i| {
+        let r = 4 + i * 8;
+        let off = be32(cmap, r + 4)? as usize;
+        (be16(cmap, r)? == 0 && be16(cmap, r + 2)? == 5 && be16(cmap, off)? == 14).then_some(off)
+    })
+}
+
+/// A variable font's axes and the instance baked (`Font::vary`: each
+/// axis's user coordinate and its normalised one), as the pack's `fvar`
+/// section. An axis past the instance's (`var::MAX_AXES`) is at its
+/// default.
+fn write_fvar(fvar: &[u8], instance: &var::Instance, out: &mut Out) {
+    let axes = var::axes(fvar);
+    out.u16(axes as u16);
+    out.u16(be16(fvar, 12).unwrap_or(0));
+    let size = be16(fvar, 10).unwrap_or(20) as usize;
+    let axes_at = be16(fvar, 4).unwrap_or(0) as usize;
+    for i in 0..axes {
+        let r = axes_at + i * size;
+        out.u32(be32(fvar, r).unwrap_or(0));
+        for k in 0..3 {
+            out.u32(be32(fvar, r + 4 + k * 4).unwrap_or(0));
+        }
+        out.u16(be16(fvar, r + 16).unwrap_or(0));
+        out.u16(0);
+    }
+    for i in 0..axes {
+        let (user, coord) = if i < instance.axes {
+            (instance.user[i], instance.coords[i])
+        } else {
+            (var::axis(fvar, i).2, 0)
+        };
+        out.u32(user as u32);
+        out.u16(coord as u16);
+        out.u16(0);
+    }
+}
+
+/// The font's `cmap`, restricted to `chars`, as pack ranges (`cmap`) and,
+/// for a many-to-one map, shared ranges (`cmsh`, when `shared` is given);
+/// the glyphs either maps are added to `set`.
+fn write_cmap(
+    font: &Font,
+    sub: Subtable,
+    chars: &[(u32, u32)],
+    set: &mut GlyphSet,
+    out: &mut Out,
+) -> Result<(), BakeError> {
+    let cmap = font.table(b"cmap").ok_or(FontError::Missing(ttf::T_CMAP))?;
+    let sub_off = sub.off;
     let count_at = out.reserve(4);
     let mut ranges = Ranges {
         count: 0,
@@ -309,11 +415,11 @@ fn write_cmap(
         glyph: 0,
         open: false,
     };
-    match be16(cmap, sub) {
-        Some(12) => {
-            let groups = be32(cmap, sub + 12).unwrap_or(0) as usize;
+    match sub.format {
+        12 => {
+            let groups = be32(cmap, sub_off + 12).unwrap_or(0) as usize;
             for k in 0..groups {
-                let g = sub + 16 + k * 12;
+                let g = sub_off + 16 + k * 12;
                 let (Some(s), Some(e), Some(g0)) =
                     (be32(cmap, g), be32(cmap, g + 4), be32(cmap, g + 8))
                 else {
@@ -330,9 +436,9 @@ fn write_cmap(
                 }
             }
         }
-        Some(4) => {
-            let segs = be16(cmap, sub + 6).unwrap_or(0) as usize / 2;
-            let ends = sub + 14;
+        4 => {
+            let segs = be16(cmap, sub_off + 6).unwrap_or(0) as usize / 2;
+            let ends = sub_off + 14;
             let starts = ends + segs * 2 + 2;
             let deltas = starts + segs * 2;
             let offsets = deltas + segs * 2;
@@ -367,10 +473,255 @@ fn write_cmap(
                 }
             }
         }
+        // Many-to-one: every code point maps through `cmsh`; `cmap` stays
+        // empty.
+        13 => {}
+        // Macintosh, one byte a character: format 0 a full 256-entry
+        // table, format 6 a trimmed run. Mapped to Unicode and sorted, the
+        // Turkish layout when the language field says so.
+        0 | 6 => {
+            let turkish = be16(cmap, sub_off + 4) == Some(MAC_LANGUAGE_TURKISH);
+            let (first, count, ids, wide) = if sub.format == 0 {
+                (0usize, 256usize, sub_off + 6, false)
+            } else {
+                (
+                    be16(cmap, sub_off + 6).unwrap_or(0) as usize,
+                    be16(cmap, sub_off + 8).unwrap_or(0) as usize,
+                    sub_off + 10,
+                    true,
+                )
+            };
+            let mut pairs = [(0u32, 0u16); 256];
+            let mut n = 0;
+            for i in 0..count {
+                let Ok(code) = u8::try_from(first + i) else {
+                    break;
+                };
+                let gid = if wide {
+                    be16(cmap, ids + i * 2)
+                } else {
+                    cmap.get(ids + i).map(|g| u16::from(*g))
+                };
+                let Some(gid) = gid else {
+                    break;
+                };
+                let cp = mac_to_unicode(code, turkish);
+                if in_ranges(chars, cp) {
+                    pairs[n] = (cp, gid);
+                    n += 1;
+                }
+            }
+            sort_by_tag(&mut pairs[..n], |p| p.0);
+            for &(cp, gid) in &pairs[..n] {
+                ranges.push(out, set, cp, gid);
+            }
+        }
         _ => return Err(FontError::Malformed(ttf::T_CMAP).into()),
     }
     ranges.flush(out);
     out.put_u32(count_at, ranges.count);
+    Ok(())
+}
+
+/// The many-to-one groups of a format-13 subtable as `cmsh` ranges,
+/// restricted to `chars` (each group cut to the code points `chars` keeps);
+/// their glyphs added to `set`.
+fn write_cmap_shared(
+    font: &Font,
+    sub: Subtable,
+    chars: &[(u32, u32)],
+    set: &mut GlyphSet,
+    out: &mut Out,
+) -> Result<(), BakeError> {
+    let cmap = font.table(b"cmap").ok_or(FontError::Missing(ttf::T_CMAP))?;
+    let count_at = out.reserve(4);
+    let mut count = 0u32;
+    let groups = be32(cmap, sub.off + 12).unwrap_or(0) as usize;
+    for k in 0..groups {
+        let g = sub.off + 16 + k * 12;
+        let (Some(s), Some(e), Some(gid)) = (be32(cmap, g), be32(cmap, g + 4), be32(cmap, g + 8))
+        else {
+            break;
+        };
+        if e < s || e > 0x10_FFFF || gid == 0 || gid >= u32::from(set.glyphs) {
+            continue;
+        }
+        // The runs of `s..=e` that `chars` keeps.
+        let before = count;
+        let mut run: Option<u32> = None;
+        let mut cp = s;
+        loop {
+            let kept = in_ranges(chars, cp);
+            match (run, kept) {
+                (None, true) => run = Some(cp),
+                (Some(first), false) => {
+                    out.u32(first);
+                    out.u32(cp - 1);
+                    out.u32(gid);
+                    count += 1;
+                    run = None;
+                }
+                _ => {}
+            }
+            if cp == e {
+                break;
+            }
+            cp += 1;
+        }
+        if let Some(first) = run {
+            out.u32(first);
+            out.u32(e);
+            out.u32(gid);
+            count += 1;
+        }
+        if count > before {
+            set.add(gid as u16);
+        }
+    }
+    out.put_u32(count_at, count);
+    Ok(())
+}
+
+/// The glyph `cp` maps to in subtable `sub` of `cmap` (0 for none).
+fn cmap_glyph(cmap: &[u8], sub: Subtable, cp: u32) -> u16 {
+    let o = sub.off;
+    let g = match sub.format {
+        12 | 13 => {
+            let groups = be32(cmap, o + 12).unwrap_or(0) as usize;
+            (0..groups).find_map(|k| {
+                let g = o + 16 + k * 12;
+                let (s, e, g0) = (be32(cmap, g)?, be32(cmap, g + 4)?, be32(cmap, g + 8)?);
+                (s..=e)
+                    .contains(&cp)
+                    .then(|| if sub.format == 12 { g0 + (cp - s) } else { g0 })
+            })
+        }
+        4 => {
+            let segs = be16(cmap, o + 6).unwrap_or(0) as usize / 2;
+            let (ends, starts) = (o + 14, o + 14 + segs * 2 + 2);
+            let (deltas, offsets) = (starts + segs * 2, starts + segs * 4);
+            let c = u16::try_from(cp).ok();
+            (0..segs).find_map(|k| {
+                let c = c?;
+                let (e, s) = (be16(cmap, ends + k * 2)?, be16(cmap, starts + k * 2)?);
+                if c < s || c > e || c == 0xFFFF {
+                    return None;
+                }
+                let (d, ro) = (be16(cmap, deltas + k * 2)?, be16(cmap, offsets + k * 2)?);
+                Some(u32::from(if ro == 0 {
+                    c.wrapping_add(d)
+                } else {
+                    match be16(cmap, offsets + k * 2 + ro as usize + (c - s) as usize * 2) {
+                        Some(0) | None => 0,
+                        Some(g) => g.wrapping_add(d),
+                    }
+                }))
+            })
+        }
+        0 | 6 => {
+            let turkish = be16(cmap, o + 4) == Some(MAC_LANGUAGE_TURKISH);
+            let code = (0..=255u8).find(|b| mac_to_unicode(*b, turkish) == cp);
+            code.and_then(|b| {
+                if sub.format == 0 {
+                    cmap.get(o + 6 + usize::from(b)).map(|g| u32::from(*g))
+                } else {
+                    let first = be16(cmap, o + 6)?;
+                    let i = u16::from(b).checked_sub(first)?;
+                    (i < be16(cmap, o + 8)?)
+                        .then(|| be16(cmap, o + 10 + usize::from(i) * 2).map(u32::from))?
+                }
+            })
+        }
+        _ => None,
+    };
+    g.and_then(|g| u16::try_from(g).ok()).unwrap_or(0)
+}
+
+/// The font's variation sequences (format 14 at `off`) whose base `chars`
+/// keeps, as `uvs` records, sorted by selector then base (the subtable's
+/// own order, each selector's default and non-default lists merged): a
+/// non-default sequence its glyph (added to `set`), a default one the
+/// base's own glyph in `sub`. A default sequence whose base has no glyph
+/// is left out.
+fn write_variations(
+    font: &Font,
+    off: usize,
+    sub: Subtable,
+    chars: &[(u32, u32)],
+    set: &mut GlyphSet,
+    out: &mut Out,
+) -> Result<(), BakeError> {
+    let cmap = font.table(b"cmap").ok_or(FontError::Missing(ttf::T_CMAP))?;
+    let be24 = |at: usize| -> Option<u32> {
+        let b = cmap.get(at..at + 3)?;
+        Some(u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]))
+    };
+    let count_at = out.reserve(4);
+    let mut count = 0u32;
+    let mut put = |out: &mut Out, rec: [u32; 3]| {
+        out.u32(rec[0]);
+        out.u32(rec[1]);
+        out.u32(rec[2]);
+        count += 1;
+    };
+    let selectors = be32(cmap, off + 6).unwrap_or(0) as usize;
+    for i in 0..selectors {
+        let r = off + 10 + i * 11;
+        let (Some(vs), Some(dflt), Some(nondflt)) = (be24(r), be32(cmap, r + 3), be32(cmap, r + 7))
+        else {
+            break;
+        };
+        // Default ranges: (start, last) by index; non-default entries.
+        let d_at = off + dflt as usize;
+        let d_count = if dflt == 0 {
+            0
+        } else {
+            be32(cmap, d_at).unwrap_or(0) as usize
+        };
+        let n_at = off + nondflt as usize;
+        let n_count = if nondflt == 0 {
+            0
+        } else {
+            be32(cmap, n_at).unwrap_or(0) as usize
+        };
+        let (mut di, mut dcp, mut ni) = (0usize, None::<(u32, u32)>, 0usize);
+        loop {
+            if dcp.is_none() && di < d_count {
+                if let (Some(start), Some(extra)) =
+                    (be24(d_at + 4 + di * 4), cmap.get(d_at + 7 + di * 4))
+                {
+                    dcp = Some((start, start + u32::from(*extra)));
+                }
+                di += 1;
+            }
+            let next_n = (ni < n_count)
+                .then(|| Some((be24(n_at + 4 + ni * 5)?, be16(cmap, n_at + 7 + ni * 5)?)))
+                .flatten();
+            match (dcp, next_n) {
+                (Some((base, last)), n) if n.is_none_or(|(nb, _)| base < nb) => {
+                    let g = cmap_glyph(cmap, sub, base);
+                    if g != 0 && g < set.glyphs && in_ranges(chars, base) {
+                        put(out, [vs, base, u32::from(g)]);
+                    }
+                    dcp = (base < last).then_some((base + 1, last));
+                }
+                (_, Some((base, g))) => {
+                    if g != 0 && g < set.glyphs && in_ranges(chars, base) {
+                        set.add(g);
+                        put(out, [vs, base, u32::from(g)]);
+                    }
+                    ni += 1;
+                }
+                // Nothing in hand: the next default range, or the end.
+                (_, None) => {
+                    if di >= d_count {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out.put_u32(count_at, count);
     Ok(())
 }
 
@@ -462,7 +813,12 @@ fn write_name(font: &Font, out: &mut Out) {
         sl = name_text(font, 2, &mut sub);
     }
     let os2 = font.table(b"OS/2");
-    let weight = os2.and_then(|t| be16(t, 4)).unwrap_or(400);
+    // At an instance, the weight is its `wght`, rounded, 1..=1000.
+    let fvar = font.table(b"fvar").unwrap_or(&[]);
+    let wght = (0..font.instance.axes)
+        .find(|&i| var::axis(fvar, i).0 == u32::from_be_bytes(*b"wght"))
+        .map(|i| var::within(i64::from((font.instance.user[i] + 0x8000) >> 16), 1, 1000) as u16);
+    let weight = wght.unwrap_or_else(|| os2.and_then(|t| be16(t, 4)).unwrap_or(400));
     let selection = os2.and_then(|t| be16(t, 62)).unwrap_or(0);
     let mac_style = font.table(b"head").and_then(|t| be16(t, 44)).unwrap_or(0);
     let style = if selection & 0x0200 != 0 {
@@ -481,33 +837,56 @@ fn write_name(font: &Font, out: &mut Out) {
     out.bytes(&sub[..sl]);
 }
 
+/// The face's metrics: `hhea`, `OS/2` and `post`, each moved at the
+/// instance by its `MVAR` delta, rounded. `hasc`, `hdsc` and `hlgp` move
+/// the `hhea` values as they move the typographic ones (as HarfBuzz reads
+/// them).
 fn metrics(font: &Font) -> gp::Metrics {
     let hhea = font.table(b"hhea").unwrap_or(&[]);
     let os2 = font.table(b"OS/2").unwrap_or(&[]);
     let post = font.table(b"post").unwrap_or(&[]);
+    let mvar = font.table(b"MVAR").filter(|_| !font.instance.is_default());
+    let coords = font.instance.coords();
+    let moved = |v: i16, tag: &[u8; 4]| match mvar {
+        Some(m) => {
+            let v = f32::from(v) + var::mvar(m, tag, coords);
+            let r = if v >= 0.0 { v + 0.5 } else { v - 0.5 };
+            // `as` saturates, so a huge delta lands at the i32 bound first.
+            var::within(i64::from(r as i32), -32768, 32767) as i16
+        }
+        None => v,
+    };
     let i = |t: &[u8], at: usize| bei16(t, at).unwrap_or(0);
     let version = be16(os2, 0).unwrap_or(0);
     let selection = be16(os2, 62).unwrap_or(0);
     gp::Metrics {
-        hhea_ascent: i(hhea, 4),
-        hhea_descent: i(hhea, 6),
-        hhea_line_gap: i(hhea, 8),
-        typo_ascent: i(os2, 68),
-        typo_descent: i(os2, 70),
-        typo_line_gap: i(os2, 72),
-        win_ascent: i(os2, 74),
-        win_descent: i(os2, 76),
+        hhea_ascent: moved(i(hhea, 4), b"hasc"),
+        hhea_descent: moved(i(hhea, 6), b"hdsc"),
+        hhea_line_gap: moved(i(hhea, 8), b"hlgp"),
+        typo_ascent: moved(i(os2, 68), b"hasc"),
+        typo_descent: moved(i(os2, 70), b"hdsc"),
+        typo_line_gap: moved(i(os2, 72), b"hlgp"),
+        win_ascent: moved(i(os2, 74), b"hcla"),
+        win_descent: moved(i(os2, 76), b"hcld"),
         flags: if selection & 0x0080 != 0 {
             gp::METRIC_USE_TYPO
         } else {
             0
         },
-        underline_position: i(post, 8),
-        underline_thickness: i(post, 10),
-        strikeout_position: i(os2, 28),
-        strikeout_thickness: i(os2, 26),
-        x_height: if version >= 2 { i(os2, 86) } else { 0 },
-        cap_height: if version >= 2 { i(os2, 88) } else { 0 },
+        underline_position: moved(i(post, 8), b"undo"),
+        underline_thickness: moved(i(post, 10), b"unds"),
+        strikeout_position: moved(i(os2, 28), b"stro"),
+        strikeout_thickness: moved(i(os2, 26), b"strs"),
+        x_height: if version >= 2 {
+            moved(i(os2, 86), b"xhgt")
+        } else {
+            0
+        },
+        cap_height: if version >= 2 {
+            moved(i(os2, 88), b"cpht")
+        } else {
+            0
+        },
     }
 }
 
@@ -1079,7 +1458,8 @@ pub fn bake(
     scratch: &mut Scratch,
     buf: &mut [u8],
 ) -> Result<usize, BakeError> {
-    let font = Font::parse(data)?;
+    let mut font = Font::parse(data)?;
+    font.vary(o.variations);
     let words = (font.glyphs as usize).div_ceil(8);
     if scratch.set.len() < words || scratch.map.len() < usize::from(font.glyphs) {
         return Err(BakeError::Scratch);
@@ -1117,8 +1497,12 @@ pub fn bake(
     };
     set.add(0);
 
+    let cmap_table = font.table(b"cmap").ok_or(FontError::Missing(ttf::T_CMAP))?;
+    let sub = pick_cmap(cmap_table).ok_or(FontError::Malformed(ttf::T_CMAP))?;
+    let shared = sub.format == 13;
+    let uvs = uvs_subtable(cmap_table);
     let picture = o.format == gp::FORMAT_PICTURE;
-    let mut tags: [(u32, Option<&[u8]>); 11] = [
+    let mut tags: [(u32, Option<&[u8]>); 14] = [
         (gp::TAG_NAME, None),
         (gp::TAG_METRICS, None),
         (gp::TAG_CMAP, None),
@@ -1137,6 +1521,9 @@ pub fn bake(
         (gp::TAG_GSUB, font.table(b"GSUB")),
         (gp::TAG_GPOS, font.table(b"GPOS")),
         (gp::TAG_KERN, font.table(b"kern")),
+        (if shared { gp::TAG_CMAP_SHARED } else { 0 }, None),
+        (if uvs.is_some() { gp::TAG_VARIATIONS } else { 0 }, None),
+        (gp::TAG_FVAR, font.table(b"fvar")),
     ];
     let n = tags
         .iter()
@@ -1145,7 +1532,7 @@ pub fn bake(
                 && (v.is_some()
                     || !matches!(
                         *t,
-                        gp::TAG_GDEF | gp::TAG_GSUB | gp::TAG_GPOS | gp::TAG_KERN
+                        gp::TAG_GDEF | gp::TAG_GSUB | gp::TAG_GPOS | gp::TAG_KERN | gp::TAG_FVAR
                     ))
         })
         .count();
@@ -1161,7 +1548,7 @@ pub fn bake(
     out.u32(0);
     let dir = out.reserve(n * gp::DIR_ENTRY);
     // cmap first: it fills the glyph set the strikes need, after the closure.
-    let mut placed: [(u32, usize, usize); 11] = [(0, 0, 0); 11];
+    let mut placed: [(u32, usize, usize); 14] = [(0, 0, 0); 14];
     let mut np = 0;
     let mut place = |out: &mut Out, tag: u32, start: usize, np: &mut usize| {
         placed[*np] = (tag, start, out.len - start);
@@ -1170,8 +1557,20 @@ pub fn bake(
 
     out.align4();
     let s = out.len;
-    write_cmap(&font, o.chars, &mut set, &mut out)?;
+    write_cmap(&font, sub, o.chars, &mut set, &mut out)?;
     place(&mut out, gp::TAG_CMAP, s, &mut np);
+    if shared {
+        out.align4();
+        let s = out.len;
+        write_cmap_shared(&font, sub, o.chars, &mut set, &mut out)?;
+        place(&mut out, gp::TAG_CMAP_SHARED, s, &mut np);
+    }
+    if let Some(off) = uvs {
+        out.align4();
+        let s = out.len;
+        write_variations(&font, off, sub, o.chars, &mut set, &mut out)?;
+        place(&mut out, gp::TAG_VARIATIONS, s, &mut np);
+    }
     if let Some(gsub) = font.table(b"GSUB") {
         closure::close(gsub, &mut set);
     }
@@ -1267,7 +1666,9 @@ pub fn bake(
         out.align4();
         let s = out.len;
         match tag {
-            gp::TAG_CMAP | gp::TAG_PICTURES | 0 => continue,
+            gp::TAG_CMAP | gp::TAG_CMAP_SHARED | gp::TAG_VARIATIONS | gp::TAG_PICTURES | 0 => {
+                continue
+            }
             gp::TAG_COLOUR_GLYPHS => {
                 picture::write_colour_glyphs(font.glyphs, scratch.map, &mut out)
             }
@@ -1279,6 +1680,10 @@ pub fn bake(
                 }
             }
             gp::TAG_SOURCE_DIGEST => out.bytes(digest),
+            gp::TAG_FVAR => match table {
+                Some(fvar) => write_fvar(fvar, &font.instance, &mut out),
+                None => continue,
+            },
             gp::TAG_STRIKES => {
                 out.u32(o.ppems.len() as u32);
                 let table = out.reserve(o.ppems.len() * 8);

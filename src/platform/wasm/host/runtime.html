@@ -1020,6 +1020,8 @@
     let kernel = null;
     let loopHandle = null;
     let stepRunning = false;   // cooperative-pump run flag (teardown clears it)
+    let mainPump = null;       // the main-thread step pump (teardown stops it)
+    let pumpWakeInstalled = false;
     let workerRef = null;      // emulation Worker (?worker=1 mode), if any
     let currentAssetUrl = null;
 
@@ -1057,6 +1059,7 @@
     function teardownKernel() {
       if (mirror) { mirror.close(); mirror = null; }
       stepRunning = false;
+      if (mainPump) { mainPump.stop(); mainPump = null; }
       if (loopHandle) { cancelAnimationFrame(loopHandle); loopHandle = null; }
       if (workerRef) { workerRef.terminate(); workerRef = null; }
       kernel = null;
@@ -1082,7 +1085,8 @@
         switch (m.type) {
           case 'log': append(`[wasm] ${m.msg}`, m.level >= 3 ? 'err' : ''); if (m.level >= 2) console.log('[wasm] ' + m.msg); break;
           case 'panic': append(`[wasm PANIC] ${m.msg}`, 'err'); break;
-          case 'perf': console.log(`[perf] ${m.ticksPerSec} ticks/s, ${m.bursts} bursts, ${m.budgetBound} budget-bound (${m.budgetMs}ms/${m.stepMax}) [worker]`); break;
+          case 'perf': console.log(`[perf] ${m.ticksPerSec} ticks/s, ${m.bursts} bursts, ${m.budgetBound} budget-bound, ${m.sleeps} idle sleeps (${m.budgetMs}ms/${m.stepMax}) [worker]`); break;
+          case 'audio-wire': audio.wire(); startLeadReports(); break;
           case 'canvas-frame':
             // The transferred canvas keeps the attributes it left with: the
             // page learns the raster's extent from the frame the Worker shows.
@@ -1091,6 +1095,7 @@
             layoutMirror();
             break;
           case 'a11y': accessibilityMessage(m, displayEl); break;
+          case 'navigate': window.fluxor.followNavigation(m, { log: (level, msg) => append(`[wasm] ${msg}`, level >= 3 ? 'err' : '') }); break;
           case 'audio': { audio.schedule(new Int16Array(m.pcm), m.sampleRate, m.channels); worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), played: audio.played(), ready: audio.ready() }); break; }
         }
       };
@@ -1111,13 +1116,20 @@
       // update leaves the cached lead stale-HIGH — the sink thinks the queue is full
       // and HOLDS, so music starts late then floods. A steady push lets the cached lead
       // drain as the clock advances, so the sink resumes promptly. ~10 ms = frame-grain.
-      const leadTimer = setInterval(() => {
-        if (!workerRef) { clearInterval(leadTimer); return; }
-        // Also push the audio frame cursor: the Worker owns the GPU present (the
-        // OffscreenCanvas is there) but the AudioContext is on the page, so the page
-        // sends the master clock; the Worker presents the cursor-selected frame.
-        worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), played: audio.played(), ready: audio.ready() });
-      }, 10);
+      // Only a graph with an audio sink has a clock to report: the Worker says
+      // so (`audio-wire`) when it binds one, and an idle page without audio is
+      // not woken every 10 ms.
+      let leadTimer = 0;
+      function startLeadReports() {
+        if (leadTimer) return;
+        leadTimer = setInterval(() => {
+          if (!workerRef) { clearInterval(leadTimer); return; }
+          // Also push the audio frame cursor: the Worker owns the GPU present (the
+          // OffscreenCanvas is there) but the AudioContext is on the page, so the page
+          // sends the master clock; the Worker presents the cursor-selected frame.
+          worker.postMessage({ type: 'audio-lead', leadUs: Number(audio.leadUs()), played: audio.played(), ready: audio.ready() });
+        }, 10);
+      }
 
       // Forward every per-class queue the page captures (keyboard, pointer,
       // button, gamepad, action, surface traits, the mirror's text edits and
@@ -1182,6 +1194,7 @@
         },
         onCanvasFrame: (w, h) => { setStatus(`rendered ${w}×${h}`); layoutMirror(); },
         onAccessibility: (m) => accessibilityMessage(m, displayEl),
+        onNavigate: (m) => window.fluxor.followNavigation(m, { log: (level, msg) => append(`[wasm] ${msg}`, level >= 3 ? 'err' : '') }),
         canvasContainer: displayEl,
         fetchUrlOverride: (req) => currentAssetUrl || req,
         assetBank: bundleAssetBank,
@@ -1212,51 +1225,32 @@
       const initRet = kInit();
       append(`[wasm] kernel_init() → ${initRet}`, 'info');
 
-      // Cooperative scheduler pump. A fixed count of synchronous kernel_step
-      // calls per requestAnimationFrame would, with a CPU-bound workload, take
-      // 100+ ms per burst and monopolise the main thread — blocking audio
-      // scheduling, GPU promise completion and presentation until it finished
-      // (jank, RAF stalls, audio underruns). Instead, run kernel_step in a
-      // TIME-BUDGETED burst and YIELD to the event loop between bursts via a
-      // MessageChannel (a macrotask) — the browser gets to paint, resolve GPU
-      // mapAsync promises and service audio every few ms. Decoupled from RAF so a
-      // fast machine is not capped at the 60 Hz paint rate. The real fix for a
-      // CPU-bound core is a Worker (so the main thread is never touched); this
-      // keeps the page responsive until then. STEP_BUDGET_MS / STEP_MAX are tunable.
-      const STEP_BUDGET_MS = 10;   // max main-thread time per burst before yielding
-      const STEP_MAX = 64;         // hard ceiling on steps per burst
-      let ticked = 0;
-      let diagTicks = 0, diagBursts = 0, diagBudgetBound = 0, diagLast = performance.now();
-      const stepCh = new MessageChannel();
+      // Cooperative scheduler pump (`fluxor.makePump`, host_shims.js), as the
+      // Worker runs it: kernel_step in TIME-BUDGETED bursts that YIELD to the
+      // event loop between them (a MessageChannel macrotask), so the browser
+      // paints, resolves GPU mapAsync promises and services audio every few
+      // ms, and that sleep on a timer while the scheduler has nothing due. Input
+      // on the page wakes it. The real fix for a CPU-bound core is the Worker.
       stepRunning = true;
-      function pump() {
-        if (!stepRunning) return;
-        const start = performance.now();
-        let i = 0;
-        for (; i < STEP_MAX; i++) {
-          try { kStep(); ticked++; diagTicks++; }
-          catch (err) {
-            append(`[wasm] kernel_step trapped after ${ticked} ticks: ${err.message || err}`, 'err');
-            stepRunning = false;
-            return;
-          }
-          if (performance.now() - start >= STEP_BUDGET_MS) { i++; break; }
+      let ticked = 0;
+      mainPump = window.fluxor.makePump({
+        step: () => { ticked++; return kStep(); },
+        budgetMs: 10,   // max main-thread time per burst before yielding
+        stepMax: 64,    // hard ceiling on steps per burst
+        onTrap: (err) => {
+          append(`[wasm] kernel_step trapped after ${ticked} ticks: ${err.message || err}`, 'err');
+          stepRunning = false;
+        },
+        // console (visible in devtools while profiling), not just the DOM overlay.
+        onPerf: (p) => console.log(`[perf] ${p.ticksPerSec} ticks/s, ${p.bursts} bursts, ${p.budgetBound} budget-bound, ${p.sleeps} idle sleeps (10ms/64)`),
+      });
+      if (!pumpWakeInstalled) {
+        pumpWakeInstalled = true;
+        for (const ev of ['pointerdown', 'pointerup', 'pointermove', 'wheel', 'keydown', 'keyup', 'input', 'focus', 'blur', 'resize']) {
+          window.addEventListener(ev, () => { if (mainPump) mainPump.wake(); }, { capture: true, passive: true });
         }
-        diagBursts++;
-        if (i >= STEP_MAX || (performance.now() - start) >= STEP_BUDGET_MS) diagBudgetBound++;
-        // Periodic perf line: ticks/s and how often a burst was budget/ceiling
-        // bound (i.e. the core is CPU-bound on the main thread — Worker territory).
-        const now = performance.now();
-        if (now - diagLast >= 2000) {
-          const dt = (now - diagLast) / 1000;
-          // console (visible in devtools while profiling), not just the DOM overlay.
-          console.log(`[perf] ${(diagTicks / dt).toFixed(0)} ticks/s, ${diagBursts} bursts, ${diagBudgetBound} budget-bound (${STEP_BUDGET_MS}ms/${STEP_MAX})`);
-          diagTicks = 0; diagBursts = 0; diagBudgetBound = 0; diagLast = now;
-        }
-        stepCh.port2.postMessage(0); // yield to the event loop, then continue
       }
-      stepCh.port1.onmessage = pump;
-      stepCh.port2.postMessage(0);   // kick off the pump
+      mainPump.start();
     }
 
     // ---------------------------------------------------------------

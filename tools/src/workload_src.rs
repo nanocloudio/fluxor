@@ -1622,11 +1622,7 @@ fn launch_package(
             assets: &scratch.dir.join("assets"),
             log: &scratch.dir.join("compose.log"),
         },
-        if applet.is_none() || verbose {
-            ComposeReport::OnStderr
-        } else {
-            ComposeReport::OnFailure
-        },
+        compose_report(is_applet, verbose, std::env::var_os("FLUXOR_LOG")),
         verbose,
     )?;
     // A changed config is re-signed with this workspace's key, as the build
@@ -1784,12 +1780,29 @@ struct LaunchComposition<'a> {
 /// program's, so the report never goes there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ComposeReport {
-    /// A `fluxor run`, or an applet run with `-v`: on stderr.
+    /// A service or CLI package's run, or an applet's with `-v` or
+    /// `FLUXOR_LOG`: on stderr.
     OnStderr,
     /// An applet run: kept in the launch's log, and printed on stderr only
     /// when the composition fails. Both of an applet's streams are the
     /// program's.
     OnFailure,
+}
+
+/// Where a launch's composer report goes: an applet's package, however it
+/// is launched (installed, `fluxor exec`, or `fluxor run` on the package),
+/// keeps it in the launch's log unless the run is verbose or `FLUXOR_LOG`
+/// asks for logs; a service or a CLI package shows it on stderr.
+fn compose_report(
+    is_applet: bool,
+    verbose: bool,
+    log: Option<std::ffi::OsString>,
+) -> ComposeReport {
+    if !is_applet || verbose || log.is_some_and(|l| !l.is_empty()) {
+        ComposeReport::OnStderr
+    } else {
+        ComposeReport::OnFailure
+    }
 }
 
 /// Compose a launch's image in a child of this CLI (`compose-launch`), so
@@ -2266,6 +2279,27 @@ fn materialize_pinned_package(name: &str, verbose: bool) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An applet's composer report stays in its launch's log, however the
+    /// package is launched, unless `-v` or a non-empty `FLUXOR_LOG` asks;
+    /// every other role reports on stderr.
+    #[test]
+    fn an_applet_launch_keeps_the_composer_report_unless_asked() {
+        use ComposeReport::{OnFailure, OnStderr};
+        let log = |v: &str| Some(std::ffi::OsString::from(v));
+        for (is_applet, verbose, env, want) in [
+            (true, false, None, OnFailure),
+            (true, false, log(""), OnFailure),
+            (true, true, None, OnStderr),
+            (true, false, log("info"), OnStderr),
+            (false, false, None, OnStderr),
+        ] {
+            assert!(
+                compose_report(is_applet, verbose, env.clone()) == want,
+                "{is_applet} {verbose} {env:?}"
+            );
+        }
+    }
 
     const MANIFEST: &str = r#"
 [workload]

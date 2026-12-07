@@ -100,9 +100,8 @@ const ATAN: [u16; 65] = [
     6815, 6917, 7018, 7117, 7214, 7310, 7405, 7498, 7589, 7679, 7768, 7856, 7942, 8026, 8110, 8192,
 ];
 
-/// The lengths a gradient's arithmetic reduces its inputs below: every
-/// product of two then stays under 2^28 and the conical quadratic's terms
-/// under 2^61.
+/// The lengths a sweep gradient's angle reduces its point below: every
+/// product of two then stays under 2^28.
 pub const REDUCED: i64 = 1 << 14;
 
 /// Shift every value of `v` right (arithmetic) by the one shift that
@@ -716,16 +715,10 @@ pub const GAUSS_CDF: [u32; 66] = [
     65536,
 ];
 
-/// The four sample rows a blurred rounded corner is integrated over: each
-/// row's offset from the pixel centre in units of σ and its weight, both
-/// in 1/65,536 (`±0.47 σ` weighing 0.30, `±1.53 σ` weighing 0.20; the
-/// weights sum to 65,536).
-pub const GAUSS_ROWS: [(i64, i64); 4] = [
-    (-100_270, 13_107),
-    (-30_802, 19_661),
-    (30_802, 19_661),
-    (100_270, 13_107),
-];
+/// The strips each corner band of a blurred rounded shape is integrated
+/// over (`shadow`); its boundaries divide by `N` and `N²` as shifts.
+pub const SHADOW_STRIPS: i64 = 16;
+const _: () = assert!(SHADOW_STRIPS == 1 << 4);
 
 /// `Φ(z / σ)` in 1/65,536 for a signed distance `z` and a blur `sigma`
 /// (both fx, `sigma > 0`): `u = (|z| << 12) / sigma` (1/256 of a table
@@ -797,6 +790,61 @@ fn row_span(s: &Shape, y: i64) -> (i64, i64) {
     (x0 + cut(0).max(cut(3)), x1 - cut(1).max(cut(2)))
 }
 
+/// What the corners of rounded shape `s` take from the rectangle's blur at
+/// `(xc, yc)`, in 1/2^32: `shadow`'s banded integral.
+fn corner_deficit(s: &Shape, sigma: i64, xc: i64, yc: i64, ex: i64) -> i64 {
+    let (x0, y0, x1, y1) = (
+        i64::from(s.x0),
+        i64::from(s.y0),
+        i64::from(s.x1),
+        i64::from(s.y1),
+    );
+    let reach = 4 * sigma;
+    let rx = |c: usize| i64::from(s.radii[c][0]).max(0);
+    let ry = |c: usize| i64::from(s.radii[c][1]).max(0);
+    if xc >= x0 + rx(0).max(rx(3)) + reach && xc <= x1 - rx(1).max(rx(2)) - reach {
+        return 0;
+    }
+    let top = (y0 + ry(0).max(ry(1))).min(y1);
+    let bottom = (y1 - ry(2).max(ry(3))).max(top);
+    let mut deficit = 0i64;
+    // (band start, band end, whether the band's outer end is its start).
+    for (lo, hi, from_lo) in [(y0, top, true), (bottom, y1, false)] {
+        let a = lo.max(yc - reach);
+        let b = hi.min(yc + reach);
+        if a >= b {
+            continue;
+        }
+        let packed = if from_lo { a == lo } else { b == hi };
+        let len = b - a;
+        let at = |k: i64| -> i64 {
+            if !packed {
+                a + ((len * k) >> 4)
+            } else if from_lo {
+                a + ((len * k * k) >> 8)
+            } else {
+                b - ((len * (SHADOW_STRIPS - k) * (SHADOW_STRIPS - k)) >> 8)
+            }
+        };
+        let mut y = at(0);
+        let mut below = cdf(y - yc, sigma);
+        for k in 1..=SHADOW_STRIPS {
+            let next = at(k);
+            let above = cdf(next - yc, sigma);
+            let weight = above - below;
+            if weight != 0 && next > y {
+                let (left, right) = row_span(s, (y + next) >> 1);
+                if left != x0 || right != x1 {
+                    deficit += weight * (blur(left, right, xc, sigma) - ex);
+                }
+            }
+            y = next;
+            below = above;
+        }
+    }
+    deficit
+}
+
 /// How much of pixel `(px, py)` the blurred shape `s` covers: `0..=255`.
 /// The reference function of SHADOW_RRECT.
 ///
@@ -805,13 +853,24 @@ fn row_span(s: &Shape, y: i64) -> (i64, i64) {
 /// yc)`, a centre 4σ or more outside an edge answers 0 without evaluating;
 /// else the plain rectangle's blur `v = (E_x(xc) × E_y(yc) + 2^15) >> 16`
 /// with `E(at) = Φ(at − lo) − Φ(at − hi)` over the shape's span on that
-/// axis (`cdf`, the `GAUSS_CDF` table), exact for a Gaussian. A rounded
-/// shape takes away what its corners cut: at each of the four
-/// `GAUSS_ROWS` rows `y_k = yc + (o_k σ >> 16)` inside the shape's rows,
-/// the row's span is the rounded shape's there (the corner's half-width by
-/// the ellipse rule, `half_width`), and `Σ w_k (E_x(span_k) − E_x(full))`,
-/// `(… + 2^15) >> 16`, is added to `v`, which is clamped to `0..=65536`.
-/// The coverage is `(v × 255 + 32768) >> 16`.
+/// axis (`cdf`, the `GAUSS_CDF` table), exact for a Gaussian.
+///
+/// A rounded shape takes away what its corners cut, integrated over the
+/// rows they cut: the top band `[y0, min(y0 + max(ry_tl, ry_tr), y1))`
+/// and the bottom band `[max(y1 − max(ry_br, ry_bl), top's end), y1)`.
+/// Each band, met with `[yc − 4σ, yc + 4σ]` as `[a, b)`, is cut into
+/// `SHADOW_STRIPS` (N) strips at `y_k = a + ((b − a) k² >> 8)` from the
+/// shape's edge when `a` is the band's outer end (the top band's `y0`; the
+/// bottom band mirrors it, `y_k = b − …` from `y1`), where the corner's
+/// ellipse turns fastest, else at `y_k = a + ((b − a) k >> 4)`. A strip
+/// `[y_k, y_k+1)` weighs its Gaussian mass `Φ(y_k+1 − yc) − Φ(y_k − yc)`
+/// and is read at its middle `m = (y_k + y_k+1) >> 1`, where the row's
+/// span is the rounded shape's (the corner's half-width by the ellipse
+/// rule, `half_width`): `Σ weight × (E_x(span(m)) − E_x(full))`, `(… +
+/// 2^15) >> 16`, is added to `v`, which is then held to `0..=65536`. A
+/// pixel 4σ or more inside both sides' widest corner cut takes nothing
+/// (its spans' blurs are the full row's). The coverage is `(v × 255 +
+/// 32768) >> 16`.
 pub fn shadow(s: &Shape, sigma: i32, px: i32, py: i32) -> u32 {
     if sigma <= 0 {
         return s.at(px, py);
@@ -836,19 +895,13 @@ pub fn shadow(s: &Shape, sigma: i32, px: i32, py: i32) -> u32 {
     let ey = blur(y0, y1, yc, sigma);
     let mut v = (ex * ey + (1 << 15)) >> 16;
     if s.rounded {
-        let mut deficit = 0i64;
-        for (offset, weight) in GAUSS_ROWS {
-            let y = yc + ((offset * sigma) >> 16);
-            if y < y0 || y >= y1 {
-                continue;
-            }
-            let (left, right) = row_span(s, y);
-            if left == x0 && right == x1 {
-                continue;
-            }
-            deficit += weight * (blur(left, right, xc, sigma) - ex);
-        }
-        v = (v + ((deficit + (1 << 15)) >> 16)).clamp(0, 65536);
+        let deficit = corner_deficit(s, sigma, xc, yc, ex);
+        #[allow(
+            clippy::manual_clamp,
+            reason = "a corner deficit can push the level past either end; `clamp` would link its panic into every module"
+        )]
+        let lit = (v + ((deficit + (1 << 15)) >> 16)).max(0).min(65536);
+        v = lit;
     }
     ((v * 255 + 32768) >> 16) as u32
 }

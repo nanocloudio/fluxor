@@ -39,7 +39,7 @@ use super::band::{
 };
 use super::coverage::{join, shadow, Reach, Shape, NEAR_PIXELS, PIXEL, WHOLE};
 use super::path::dash::{Dasher, Pattern};
-use super::path::{coverage, flatten, Cells, Fill, Pen, Place, Stroke, FULL_ROWS};
+use super::path::{coverage, flatten, flatten_dashed, Cells, Fill, Pen, Place, Stroke};
 use super::replay::intersect;
 use super::round::{div255, Euclid};
 use super::shade::{Inverse, Sample, Shader};
@@ -202,6 +202,10 @@ pub struct Painter<'s> {
 }
 
 /// Where a pixel's colour comes from.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value a draw, on the stack; the SDK has no allocator to box the shader's stop table"
+)]
 enum Source<'r> {
     /// A colour whose alpha already carries the state's alpha.
     Solid(Colour),
@@ -2363,7 +2367,7 @@ impl<'s> Painter<'s> {
                 Some((pen, Some(pattern))) => {
                     let mut stroke = Stroke::new(&mut strip_cells, pen, culled);
                     let mut dasher = Dasher::new(&mut stroke, *place, pattern, u32::MAX);
-                    flatten(path, place, FULL_ROWS, &mut dasher);
+                    flatten_dashed(path, place, &mut dasher);
                 }
             }
             for py in y..y + rows {

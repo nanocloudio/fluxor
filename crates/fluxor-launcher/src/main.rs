@@ -1,7 +1,16 @@
-//! Resolve `fluxor/run/fluxor-<triple>:latest` in the local OCI store
-//! and exec its blob. Deliberately tiny — this binary must never need
-//! to change (it too can be republished through the store, but its
-//! whole job is one index read + one exec).
+//! Resolve the CLI in the local OCI store and exec its blob. Deliberately
+//! tiny: its whole job is one lookup and one exec.
+//!
+//! Inside a project the CLI is the one the project's `fluxor.lock` pins
+//! for this host, like every other artifact the project runs: a project
+//! built against one ABI surface keeps building and running on it after a
+//! newer surface is published, until its own `fluxor update` moves it.
+//! `update` and `sync`, the verbs that move pins, run the store's
+//! `fluxor/run/fluxor-<triple>:latest`,
+//! as does any launch outside a project or in one that pins no CLI for
+//! this host; `FLUXOR_PINNED_CLI=0` runs `:latest` inside a project too.
+//! A pinned CLI missing from the store is an error, never a silent
+//! fallback to another surface.
 //!
 //! Inside a fluxor checkout (the tree that builds the CLI) the store's CLI
 //! is the wrong one: it carries the ABI-surface pin of the epoch it was
@@ -27,7 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use fluxor_launcher::{
-    cli_tree_root, digest_hex, executable_file, host_triple_from, store_root_from, tree_cli_path,
+    cli_tree_root, digest_hex, executable_file, host_triple_from, pinned_cli, project_root,
+    runs_latest, store_root_from, subcommand, tree_cli_path, ENV_PINNED_CLI, ENV_PROJECT_ROOT,
     ENV_TREE_CLI, ENV_TREE_CLI_HANDOFF,
 };
 
@@ -151,9 +161,39 @@ fn host_triple(root: &Path) -> String {
     std::process::exit(127);
 }
 
-fn main() {
-    tree_handoff();
-    let root = store_root();
+/// The manifest digest of the CLI the working directory's project pins for
+/// this host, with the lock it came from: `None` outside a project, in one
+/// whose lock pins no CLI for this host, for `update` and `sync` ([`runs_latest`]), for
+/// an applet link, and with `FLUXOR_PINNED_CLI=0`.
+fn project_pin() -> Option<(PathBuf, String)> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let is_cli = args
+        .first()
+        .map(PathBuf::from)
+        .and_then(|p| p.file_stem().map(|s| s == "fluxor"))
+        .unwrap_or(true);
+    if !is_cli
+        || std::env::var_os(ENV_PINNED_CLI).is_some_and(|v| v == "0")
+        || runs_latest(subcommand(&args))
+    {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let root = project_root(&cwd, std::env::var_os(ENV_PROJECT_ROOT))?;
+    let lock = root.join("fluxor.lock");
+    let text = std::fs::read_to_string(&lock).ok()?;
+    pinned_cli(&text, TRIPLE).map(|d| (lock, d))
+}
+
+/// Open the blob for `hex`: in `blobs/`, or where a sweep quarantined it.
+/// The launcher reads the store and never moves anything in it.
+fn open_blob(root: &Path, hex: &str) -> std::io::Result<File> {
+    File::open(root.join("blobs/sha256").join(hex))
+        .or_else(|_| File::open(root.join("quarantine").join(hex)))
+}
+
+/// The manifest digest `fluxor/run/fluxor-<triple>:latest` names.
+fn latest_cli(root: &Path) -> String {
     let index_path = root.join("index.json");
     let index: serde_json::Value = match std::fs::read(&index_path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
@@ -173,28 +213,64 @@ fn main() {
     }) else {
         die(&format!("tag {want} not found in store"));
     };
-    let blob = |d: &str| match digest_hex(d) {
-        Some(hex) => root.join("blobs/sha256").join(hex),
-        None => die(&format!("malformed digest {d:?} in store index")),
+    desc["digest"].as_str().unwrap_or_default().to_string()
+}
+
+fn main() {
+    tree_handoff();
+    let root = store_root();
+    let pin = project_pin();
+    let manifest_digest = match &pin {
+        Some((_, digest)) => digest.clone(),
+        None => latest_cli(&root),
     };
-    let manifest: serde_json::Value =
-        match std::fs::read(blob(desc["digest"].as_str().unwrap_or_default())) {
-            Ok(b) => match serde_json::from_slice(&b) {
-                Ok(v) => v,
-                Err(e) => die(&format!("CLI manifest blob unreadable ({e})")),
-            },
-            Err(e) => die(&format!("CLI manifest blob missing ({e})")),
-        };
+    // A pinned CLI the store no longer holds is not replaced by another:
+    // the project's lanes were built against the surface its pin names.
+    let fail = |what: String| -> ! {
+        match &pin {
+            Some((lock, digest)) => {
+                eprintln!(
+                    "fluxor: {what}: the CLI {} pins ({digest}) is not runnable from the store at {}",
+                    lock.display(),
+                    root.display()
+                );
+                eprintln!(
+                    "        `fluxor update` moves the project to the newest published CLI; \
+                     FLUXOR_PINNED_CLI=0 runs that CLI without moving the pins"
+                );
+                std::process::exit(127);
+            }
+            None => die(&what),
+        }
+    };
+    let Some(manifest_hex) = digest_hex(&manifest_digest) else {
+        fail(format!("malformed CLI digest {manifest_digest:?}"));
+    };
+    let manifest: serde_json::Value = match open_blob(&root, manifest_hex).and_then(|mut f| {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut b).map(|_| b)
+    }) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(v) => v,
+            Err(e) => fail(format!("CLI manifest blob unreadable ({e})")),
+        },
+        Err(e) => fail(format!("CLI manifest blob missing ({e})")),
+    };
     let Some(bin_digest) = manifest["layers"][0]["digest"].as_str() else {
-        die("CLI manifest has no binary layer");
+        fail("CLI manifest has no binary layer".to_string());
     };
-    let file = match File::open(blob(bin_digest)) {
+    let Some(bin_hex) = digest_hex(bin_digest) else {
+        fail(format!(
+            "malformed digest {bin_digest:?} in the CLI manifest"
+        ));
+    };
+    let file = match open_blob(&root, bin_hex) {
         Ok(f) => f,
-        Err(e) => die(&format!("CLI blob missing ({e})")),
+        Err(e) => fail(format!("CLI blob missing ({e})")),
     };
     let file = match executable_file(file) {
         Ok(f) => f,
-        Err(e) => die(&format!("CLI blob could not be staged for execution ({e})")),
+        Err(e) => fail(format!("CLI blob could not be staged for execution ({e})")),
     };
 
     // fexecve: exec the open descriptor — collection of a superseded

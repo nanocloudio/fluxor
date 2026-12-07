@@ -61,9 +61,9 @@ debug with one.
 
 | Provider | Where | Backend | Advertises |
 |---|---|---|---|
-| `gpu_replay` | `modules/foundation/gpu_replay` | Byte arena, fixture transformation | compute, readback, device reset |
-| the host's GPU provider | `fluxor-provider-gpu`, a host provider of a process host | wgpu on Vulkan, headless | compute, raster, compute→raster, readback, device reset |
-| `wasm_browser_compute` | `modules/platform/wasm/wasm_browser_compute/mod.rs` | WebGPU, shared page device | compute, raster, compute→raster, readback, device reset |
+| `gpu_replay` | `modules/foundation/gpu_replay` | Byte arena, fixture transformation | compute, readback, device reset, indirect dispatch, dynamic offsets, texture copies, item lists, mixed submission, catalogue |
+| the host's GPU provider | `fluxor-provider-gpu`, a host provider of a process host | wgpu on Vulkan, headless | compute, raster, compute→raster, readback, device reset, indirect dispatch, dynamic offsets, texture copies, texture and storage-texture bindings, extended raster state, vertex streams, explicit attachments, item lists, mixed submission; indirect draws and a device-written first instance where the adapter executes them. A colour format whose copies do not round-trip byte for byte on the adapter is withdrawn at device open |
+| `wasm_browser_compute` | `modules/platform/wasm/wasm_browser_compute/mod.rs` | WebGPU, shared page device | compute, raster, compute→raster, readback, device reset, indirect dispatch and draws, dynamic offsets, texture copies, texture and storage-texture bindings, extended raster state, stencil, vertex streams, explicit attachments, item lists, mixed submission; a device-written first instance where the device was opened with it |
 
 None of them advertises shared surfaces or preemption, because none implements
 them. A capability record is worth nothing if it reports the union of what some
@@ -98,6 +98,18 @@ GPU at all, so a consumer can develop and regression-test its request/result
 lifecycle before any silicon exists. It runs no shaders: a `TARGET_REPLAY`
 dispatch adds the program's identity constant to each byte it moves, which is
 deterministic, order-sensitive and trivially mirrored by a CPU oracle.
+
+Beyond plain compute, replay executes everything in the portable rung it can
+execute without a shader: an indirect dispatch reads its grid record when it
+runs and dispatches nothing on a zero dimension; a dynamic binding moves the
+declared window at the view's offset plus its dynamic offset; texture copies
+move whole block rows in the replay texture layout (mip-major, then layer or
+depth slice, rows packed tight); retained lists run in place; and the general
+queue runs compute and copies in order under one fence. Its format table marks
+every uncompressed colour format copyable and nothing else, because nothing
+here samples, renders or stores through a texture. Its catalogue has one
+entry — the fixture transformation with constant 1 — so the catalogue path is
+exercised end to end on every target.
 
 ## 4. The envelope
 
@@ -282,6 +294,14 @@ display server, swapchain, compositor or input stack, and the absence is a
 capability refusal rather than a runtime branch: `EXPORT_SURFACE` against a
 provider without `FEATURE_SHARED_SURFACE` is rejected with the missing fact.
 
+An export names the fence that produces the frame. A view that is already
+published needs none (`HANDLE_NONE`); an uncommitted candidate is exportable
+only behind a live fence that publishes it, which lets the export and the
+sink's wait be admitted before the frame is rendered, with no CPU poll. The
+descriptor's producer fence is that fence or `HANDLE_NONE` — never the
+export's own. A view exported for direct scanout needs `USAGE_SCANOUT`; one a
+sink copies on the device needs only `USAGE_COPY_SRC`.
+
 The `VideoScanout` descriptor carries provider and device epoch, the
 authorised view, a producer fence a sink must wait on, extent, stride, format,
 colour space, damage bounds, presentation sequence and time context. Its
@@ -339,7 +359,99 @@ be built at all. The numeric capability record stays a runtime
 answer to `QUERY_CAPS`; a compose-time copy of allocation limits and
 per-type arithmetic would be a second source of truth that drifts.
 
-## 16. What is not implemented
+## 16. Submissions
+
+One `SUBMIT` names a queue, the fences it waits on, and an item list. Every
+item is validated before any is executed, so a submission runs whole or not
+at all.
+
+| Queue | Items | Ordering |
+|---|---|---|
+| `QUEUE_COMPUTE` | dispatches, copies | unordered: a resource written by one item may not be read by another |
+| `QUEUE_RASTER` | passes, draws, copies | unordered, as above |
+| `QUEUE_TRANSFER` | copies | unordered, as above |
+| `QUEUE_GENERAL` | every class, in order | ordered: a read after the same submission's write sees it; needs `MIXED_SUBMIT` |
+
+**Submission ceiling.** A provider publishes the distinct resources and lists
+one submission may reach (`CAPS_MAX_SUBMISSION_RESOURCES`), never fewer than
+the contract's 16. It is set by how much reference storage the provider
+instantiates, so a larger device publishes a larger number by holding more,
+not by promising more. A submission past it is refused whole with `OVERSIZE`
+and the ceiling as detail.
+
+**Binding header.** Every bound item carries
+`[pipeline][bind_count][dyn_count][entries][dynamic offsets]`. A pack declares
+a binding dynamic with `BIND_FLAG_DYNAMIC`; the submission then supplies one
+offset per dynamic binding, in ascending slot order, aligned to the device's
+storage or uniform alignment. The bound window is the declared minimum size at
+the view's offset plus the dynamic offset, and must lie inside the view.
+
+**Extended and indirect items.** `DRAW_EXT` carries every vertex stream the
+pipeline declares, an optional index stream, base vertex and first instance;
+`DISPATCH_INDIRECT` and `DRAW_INDIRECT` read their grid or draw records from
+an indirect view at a 4-byte-aligned offset, and the repeated indirect form
+reads `draw_count` records at `stride`, bounded by `max_indirect_draws`. Zero
+counts are valid and do nothing. First instance, indirect draw and indexed
+indirect draw are separate profiles a provider advertises only once it
+executes them. Ranges are checked with checked arithmetic at admission; the
+record contents an indirect item reads are the producer's, and a provider
+treats out-of-range values in them as its hardware defines.
+
+**Explicit attachments.** `BEGIN_PASS_EXT` names up to
+`max_colour_attachments` colour views with load, store, clear and resolve, an
+optional depth/stencil view, sample count, viewport and scissor. Draws inside
+it are checked against the pipeline's declared targets.
+
+## 17. Textures, formats and samplers
+
+A texture has one shape — width, height, depth or layers, dimension, mip
+levels, sample count — and is charged exactly what every mip of every layer
+occupies, in whole blocks. Views name a mip and layer range, a dimension and
+an aspect. Copies between buffers and textures name block-aligned regions;
+the buffer side's row pitch is aligned to `row_pitch_align` and wide enough
+for a row.
+
+Formats are the portable WebGPU set. The capability record carries one fact
+byte per format — sample, filter, render, blend, storage, multisample,
+resolve, copy — and every texture use asks that table: a usage whose fact is
+absent is refused with the format as detail. Compressed families (BC, ETC2,
+ASTC) are facts in the second feature word. Samplers carry filtering, mip
+filtering, comparison, three address modes, anisotropy and LOD clamps, and a
+pack binding declares which kind of sampler and texture it expects.
+
+## 18. Retained item lists
+
+`CREATE_ITEM_LIST` loads an item list in chunks under a SHA-256 digest of the
+whole. Nothing is executable until every declared byte has arrived and the
+digest matches; a list that fails either is retired and never exposed. A list
+is validated once, against the rules for its queue with two more: no pass
+brackets (a raster list's draws run inside the pass that executes it) and no
+nested lists. It holds its resources while it lives; the views and pipelines
+it names are re-checked each time `EXECUTE_LIST` runs it, so retiring one
+makes the list refuse to run rather than reach a dead object. Releasing a list
+that in-flight work executes is refused with `IN_FLIGHT`.
+
+## 19. Program catalogue
+
+A provider that executes fixed operations rather than loading artifacts
+publishes a catalogue: `QUERY_CATALOGUE` pages its entries under a
+generation. A `TARGET_CATALOGUE` pack names an entry and the generation it was
+built against, and loads only if its binding declarations and workgroup match
+the entry exactly. Fluxor gives catalogue identities no meaning; their
+publisher documents what each computes.
+
+## 20. Portable raster conventions
+
+Every provider follows the WGSL/WebGPU conventions, or refuses the profile:
+clip-space depth in [0, 1]; homogeneous clipping; viewport origin top-left
+with pixel centres at half-integers; framebuffer rows top-down for readback
+and presentation; front face decided after the viewport transform; depth
+cleared and compared as the pipeline's comparison says; sRGB encoded on store
+and decoded on sample; texture coordinates with (0, 0) at the top-left; and
+index, indirect-record and readback bytes little-endian. These define what an
+operation means, not a camera or a projection.
+
+## 21. What is not implemented
 
 Named here so nothing above reads as more than it is.
 
@@ -350,7 +462,11 @@ Named here so nothing above reads as more than it is.
   to produce an artifact for one.
 - **HDMI and bare-metal display.** No bare-metal provider programs a Pi 5's
   display.
-- **SPIR-V ingestion, subgroups, indirect dispatch, preemption, dma-buf
-  export.** No provider advertises any of them.
+- **SPIR-V ingestion, subgroups, preemption, dma-buf export, counted
+  multi-draw, resource tables, timestamps, multisampling, depth clamp,
+  read-write storage textures, compressed formats.** No provider advertises
+  any of them.
+- **The catalogue on a device.** Only `gpu_replay` resolves catalogue
+  programs; the host and browser providers take packs only.
 
 A framebuffer is not GPU acceleration.

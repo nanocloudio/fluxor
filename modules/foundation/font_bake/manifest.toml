@@ -1,12 +1,27 @@
 version = "0.1.0"
 hardware_targets = ["bcm2712", "process"]
 
-# Font baker: a font in (TrueType, OpenType with CFF outlines, or either
-# wrapped in WOFF 1.0 or WOFF 2.0), a glyph pack out
+# Font baker: a font in (TrueType, OpenType with CFF or CFF2 outlines, or
+# either wrapped in WOFF 1.0 or WOFF 2.0), a glyph pack out
 # (`abi::contracts::glyph_pack`). A build-time module, run as the
 # `font_bake` stack, the usual provider of the `@font_baker` bound name a
 # graph's asset builds through. Fluxor ships no fonts: the project supplies
 # the file the asset's `from` names.
+#
+# Character maps read, best first: Unicode full repertoire (format 12),
+# Unicode BMP (format 4), many-to-one (format 13, the pack's `cmsh`), and a
+# font whose only map is Macintosh Roman-script (format 0 or 6; Mac OS
+# Roman, or Mac OS Turkish when its language field says Turkish). The
+# font's Unicode variation sequences (format 14) go to the pack's `uvs`,
+# with the glyphs they draw.
+#
+# A variable font bakes at the instance `variations` names (its default
+# instance without it): user values clamped to each `fvar` axis, normalised
+# and mapped through `avar`; `glyf` outlines moved by `gvar` (IUP for the
+# points a tuple leaves out), advances by `HVAR` (else `gvar`'s phantom
+# points), metrics by `MVAR`; layout tables are kept verbatim, so a shaper
+# evaluates their variations itself. The axes and the instance go to the
+# pack's `fvar`, and a `note:` line on `diagnostics` names them.
 #
 # Params (PIC schema via define_params!):
 #   input       the absolute path of the font file
@@ -66,6 +81,13 @@ hardware_targets = ["bcm2712", "process"]
 #               default 255): a `picture` glyph with a gradient of more
 #               stops, groups nested deeper or more clips live at once is
 #               left out and named
+#   variations  the instance a variable font is baked at, CSS
+#               `font-variation-settings` without quotes: comma-separated
+#               settings, a four-character axis tag and a number of user
+#               units ("wght=700,wdth=87.5"; "wght 700" also reads). An axis
+#               the font does not have is ignored, a value past its axis is
+#               clamped; malformed text is refused naming the setting. A
+#               static font ignores it
 #
 # A string param longer than the baker holds is refused, naming it.
 #
@@ -74,7 +96,9 @@ hardware_targets = ["bcm2712", "process"]
 # out (a COLR composite mode other than source-over, the text colour in an
 # "rgba8" bake without `current_color`, a bitmap that is not PNG, a path or
 # nesting past the limits),
-# `<input>: warning: glyph <id> <why>; it is left out`; `exit` the exit
+# `<input>: warning: glyph <id> <why>; it is left out`, and for a
+# variable font `<input>: note: variable font baked at its default
+# instance: <tag> <value> (<min>..<max>), ...`; `exit` the exit
 # code (i32 LE), 0 for a pack.
 
 [[resources]]

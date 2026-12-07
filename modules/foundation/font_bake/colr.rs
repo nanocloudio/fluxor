@@ -12,8 +12,10 @@
 //! transforms) is one fill; one whose paint is anything else clips that
 //! paint by its outline, inside a group of its own unless nothing follows
 //! it in the enclosing group or drawing. Variable paints are read at their
-//! default instance. Anything else refuses the glyph: it is never drawn
-//! approximately. `ClipList` boxes are not read (in a conforming font they
+//! default instance, which is exact at that instance (or when the table has
+//! no variation store); baked at another instance, a glyph that meets one
+//! is refused (`Variable`). Anything else refuses the glyph: it is never
+//! drawn approximately. `ClipList` boxes are not read (in a conforming font they
 //! bound the paint).
 //!
 //! Colours are resolved from palette 0 when the pack has one palette; when
@@ -37,6 +39,8 @@ pub enum Refuse {
     /// A paint format not read, a malformed paint, a palette index past the
     /// palette, or a graph nested past `DEPTH`.
     Paint,
+    /// A variable paint, at an instance other than the default one.
+    Variable,
 }
 
 /// How deep a paint graph is walked.
@@ -145,6 +149,9 @@ pub struct Colr<'a> {
     /// Name palette entries (paint 6, palette stops) rather than palette
     /// 0's colours: the pack holds more than one palette.
     pub indexed: bool,
+    /// The bake's instance is not the default one and the table has an
+    /// item variation store: variable paints are refused (`fixed_at`).
+    varied: bool,
 }
 
 fn f2dot14(b: &[u8], at: usize) -> Option<f32> {
@@ -294,7 +301,21 @@ impl<'a> Colr<'a> {
             base_v1,
             layers_v1,
             indexed: false,
+            varied: version >= 1
+                && !font.instance.is_default()
+                && be32(colr, 30).is_some_and(|o| o != 0),
         })
+    }
+
+    /// A paint of `format` is read at the default instance: refused when
+    /// the bake's is another and the table varies it.
+    fn fixed_at(&self, format: u8) -> Result<(), Refuse> {
+        let variable = format % 2 == 1 && (3..=31).contains(&format) && format != 11;
+        if variable && self.varied {
+            Err(Refuse::Variable)
+        } else {
+            Ok(())
+        }
     }
 
     /// The font's palettes.
@@ -498,6 +519,7 @@ impl<'a> Colr<'a> {
         }
         let c = self.colr;
         let format = *c.get(at).ok_or(BAD)?;
+        self.fixed_at(format)?;
         match format {
             2 | 3 => {
                 let index = be16(c, at + 1).ok_or(BAD)?;
@@ -529,6 +551,7 @@ impl<'a> Colr<'a> {
         }
         let c = self.colr;
         let format = *c.get(at).ok_or(BAD)?;
+        self.fixed_at(format)?;
         let child = || Some(at + be24(c, at + 1)?);
         match format {
             1 => {

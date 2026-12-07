@@ -223,11 +223,14 @@ make ci        # the gate
 make publish   # publish it all into the local store
 ```
 
-On `PATH`, `fluxor` is a launcher. Outside a fluxor checkout it runs the
-CLI published in the local store; inside one it builds the checkout's own
-CLI (an incremental `cargo build --release -p fluxor-tools`) and runs that,
-so the make targets always run the CLI of the tree they build.
-`FLUXOR_TREE_CLI=0` runs the store's CLI inside a checkout instead.
+On `PATH`, `fluxor` is a launcher. Inside a fluxor checkout it builds the
+checkout's own CLI (an incremental `cargo build --release -p fluxor-tools`)
+and runs that, so the make targets always run the CLI of the tree they
+build; `FLUXOR_TREE_CLI=0` runs the store's CLI there instead. Inside any
+other project it runs the CLI that project's `fluxor.lock` pins, so a
+newer published ABI surface leaves the project on its own until it moves;
+`fluxor update` and `fluxor sync`, which move pins, run the newest
+published CLI, as does any launch outside a project.
 
 ### 3. Build one piece at a time
 

@@ -254,24 +254,25 @@ pub extern "C" fn kernel_init() -> i32 {
     0
 }
 
-/// Drive one scheduler tick. Returns a hint (in milliseconds) for how
-/// long the host can wait before the next call. 0 means run again
-/// immediately.
+/// Drive one scheduler tick, then the wakes it latched. Returns how long the
+/// host may wait before the next call, µs: 0 while work is pending (a module
+/// still bursting, a wake latched), else the pass engine's merged deadline,
+/// which a domain's adaptive idle relaxes to its `tick_max_us`. The host
+/// ends a wait early when it hands the kernel something (input).
 ///
 /// Uses the one pass engine (`pass::tick_all`), as RP and the process hosts do, so
 /// execution order, every `StepOutcome` (including `Burst`'s cap and
 /// `Ready` propagation), fault transitions, step-period gating and
 /// diagnostics are identical across platforms.
-///
 #[no_mangle]
 pub extern "C" fn kernel_step() -> u32 {
-    let _ = scheduler::pass::tick_all();
-    // Heartbeat opt-out on wasm: the browser tab is a single-step
-    // animation-frame loop and tab-side `console.log` already
-    // surfaces liveness via the scenario shell's status updates. A
-    // `crate::info!` call from kernel_step on every frame thrashes
-    // the host-shim console handler — leave the heartbeat off here.
-    16 // ~60 Hz hint
+    let pass = scheduler::pass::tick_all();
+    scheduler::pass::wake_all();
+    if pass.burst || crate::kernel::ipc::event::wake_pending_nonzero() {
+        0
+    } else {
+        pass.deadline_us
+    }
 }
 
 /// Number of modules currently registered with the scheduler.

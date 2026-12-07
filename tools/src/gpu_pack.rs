@@ -22,8 +22,8 @@ use crate::error::{Error, Result};
 use crate::gpu_contract::{
     decode, encode, encoded_len, pack_limits_from_caps, pack_reason_name, validate, PackBinding,
     PackSpec, ARITH_TYPE_COUNT, BIND_ACCESS_READ, BIND_ACCESS_WRITE, BIND_INDEX, BIND_SAMPLER,
-    BIND_STORAGE, BIND_TEXTURE, BIND_UNIFORM, BIND_VERTEX, CAPS_LEN, MAX_BINDINGS, TARGET_NONE,
-    TARGET_REPLAY, TARGET_SPIRV, TARGET_V3D_QPU, TARGET_WGSL,
+    BIND_STORAGE, BIND_TEXTURE, BIND_UNIFORM, BIND_VERTEX, CAPS_LEN, MAX_BINDINGS,
+    TARGET_CATALOGUE, TARGET_NONE, TARGET_REPLAY, TARGET_SPIRV, TARGET_V3D_QPU, TARGET_WGSL,
 };
 
 /// One `--binding slot:kind:access:min_size:align` argument.
@@ -140,6 +140,7 @@ fn target_name(isa: u32) -> &'static str {
         TARGET_SPIRV => "spirv",
         TARGET_V3D_QPU => "v3d",
         TARGET_REPLAY => "replay",
+        TARGET_CATALOGUE => "catalogue",
         TARGET_NONE => "none",
         _ => "unknown",
     }
@@ -619,10 +620,12 @@ mod tests {
         let caps = crate::gpu_contract::replay_caps();
         assert_eq!(caps.len(), CAPS_LEN);
         let limits = pack_limits_from_caps(&caps).expect("readable");
-        // The one target it accepts, and nothing else — a validator built from
-        // this record refuses a WGSL pack for the same reason the device does.
+        // The targets it accepts, its fixture ISA and its catalogue, and
+        // nothing else — a validator built from this record refuses a WGSL
+        // pack for the same reason the device does.
         assert_eq!(limits.targets[0], TARGET_REPLAY);
-        assert_eq!(limits.targets[1], TARGET_NONE);
+        assert_eq!(limits.targets[1], TARGET_CATALOGUE);
+        assert_eq!(limits.targets[2], TARGET_NONE);
         assert!(limits.min_align > 0);
         assert!(limits.max_bindings > 0);
     }
@@ -672,7 +675,7 @@ mod tests {
         cmd_pack(&artifact, &wgsl, &wgsl_manifest).expect("packs");
         let err = cmd_validate(&wgsl, &caps_path).unwrap_err().to_string();
         assert!(err.contains("pack targets wgsl"), "{err}");
-        assert!(err.contains("device accepts [replay]"), "{err}");
+        assert!(err.contains("device accepts [replay, catalogue]"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

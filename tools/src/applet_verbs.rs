@@ -582,7 +582,11 @@ fn verb_errors(v: &Verb) -> Vec<String> {
                 a.shown()
             )
         };
-        for e in params::spec_errors(&a.shown(), &a.spec(), a.default_from.is_none()) {
+        // An optional file has no default (the file is the caller's): when
+        // absent, its param is bound by no value, so only an implementation
+        // that does not declare it may run.
+        let needs_default = a.default_from.is_none() && a.ty != ParamType::File;
+        for e in params::spec_errors(&a.shown(), &a.spec(), needs_default) {
             errors.push(at(e));
         }
         if a.param.is_none() && !a.selects {
@@ -1080,13 +1084,13 @@ pub struct Selection {
 
 /// Choose the implementation an invocation runs and the values its graph
 /// renders with. Each selecting option's value is the one argv gave, else
-/// its `default_from` (when the named option has a value, argv's or its
-/// default), else its default; the implementation is the one of the verb
-/// whose `when` every value matches (a key a `when` omits matches any). A
-/// missing combination, a selecting value nothing gives, an option given
-/// for a graph that does not declare its param, and a `file` value naming
-/// no readable file are refused. A file value is made absolute against
-/// `cwd`.
+/// its `default_from` (when argv gives the named option), else its own
+/// default; the implementation is the one of the verb whose `when` every
+/// value matches (a key a `when` omits matches any). A missing combination,
+/// a selecting value nothing gives, an option given for a graph that does
+/// not declare its param, an optional file absent for a graph that reads
+/// it, and a `file` value naming no readable file are refused. A file value
+/// is made absolute against `cwd`.
 pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selection, Usage> {
     let verb = inv.verb;
     let usage = |m: String| Usage::new(Some(verb), m);
@@ -1169,11 +1173,17 @@ pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selec
         let v = match finals.get(a.key()) {
             Some(v) => v.clone(),
             None => {
-                return Err(usage(
-                    unresolved
-                        .remove(a.key())
-                        .unwrap_or_else(|| format!("missing {}", a.shown())),
-                ))
+                return Err(usage(unresolved.remove(a.key()).unwrap_or_else(|| {
+                    if a.required || chosen.when.is_empty() {
+                        format!("missing {}", a.shown())
+                    } else {
+                        format!(
+                            "missing {}: the {} implementation reads it",
+                            a.shown(),
+                            when_label(verb, chosen.when)
+                        )
+                    }
+                })))
             }
         };
         let v = match (a.ty, v) {
@@ -1190,8 +1200,9 @@ pub fn select(s: &Surface<'_>, inv: &Invocation<'_>, cwd: &Path) -> Result<Selec
     })
 }
 
-/// `a`'s value when argv gives none: its `default_from`, else its default.
-/// `Ok(None)` when neither gives one; `Err` when `default_from` cannot.
+/// `a`'s value when argv gives none: its `default_from` when argv gives the
+/// option it names, else its own default. `Ok(None)` when neither gives
+/// one; `Err` when the named option's value has no extension `a` takes.
 fn final_value(
     verb: &Verb,
     a: &Arg,
@@ -1202,10 +1213,7 @@ fn final_value(
     }
     if let Some(d) = &a.default_from {
         let from = verb.arg(&d.option);
-        let named = given
-            .get(&d.option)
-            .or_else(|| from.and_then(|f| f.default.as_ref()));
-        if let Some(ParamValue::String(text)) = named {
+        if let Some(ParamValue::String(text)) = given.get(&d.option) {
             let flag = match &a.short {
                 Some(s) => format!("-{s}"),
                 None => a.shown(),
@@ -1366,9 +1374,15 @@ pub fn verb_help(s: &Surface<'_>, v: &Verb) -> String {
             let from = v
                 .arg(&d.option)
                 .map_or_else(|| d.option.clone(), Arg::shown);
-            parts.push(format!("default: the {} of {from}", d.by));
-        }
-        if let Some(d) = &a.default {
+            parts.push(match &a.default {
+                Some(own) => format!(
+                    "default: the {} of {from} when given, else {}",
+                    d.by,
+                    shown_value(own)
+                ),
+                None => format!("default: the {} of {from}", d.by),
+            });
+        } else if let Some(d) = &a.default {
             parts.push(format!("default {}", shown_value(d)));
         }
         if let Some(e) = &a.example {
@@ -2015,6 +2029,103 @@ forward = "all"
         assert!(
             e.contains("--crf cannot bind param 'quality'") && e.contains("0..=51"),
             "{e}"
+        );
+    }
+
+    /// An optional `file` option (no default: the file is the caller's)
+    /// binds its param only when given; a selecting option derived from it
+    /// by `default_from` falls back to its own default when it is absent,
+    /// so the implementation that reads no font runs.
+    #[test]
+    fn an_optional_file_selects_through_its_derived_option() {
+        const RENDER: &str = r#"
+[[verb]]
+name = "render"
+operand = [{ name = "page", type = "file", required = true, example = "a.html", param = "page" }]
+option = [
+  { long = "font", type = "file", param = "font" },
+  { long = "font-kind", type = "string", values = ["ttf", "otf", "none"], default = "none", default_from = { option = "font", by = "extension" }, selects = true },
+  { long = "model", type = "file", param = "model" },
+]
+"#;
+        let p = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f = Fixture {
+            verbs: verbs(RENDER),
+            whens: vec![
+                (
+                    "render",
+                    when(&[("font-kind", "none")]),
+                    p(&["page", "model"]),
+                ),
+                (
+                    "render",
+                    when(&[("font-kind", "ttf")]),
+                    p(&["page", "font"]),
+                ),
+            ],
+        };
+        let w = [
+            when(&[("font-kind", "none")]),
+            when(&[("font-kind", "ttf")]),
+        ];
+        let selectors: Vec<Selector<'_>> = w
+            .iter()
+            .map(|when| Selector {
+                label: "i".into(),
+                target: "host".into(),
+                process: true,
+                verb: Some("render"),
+                when,
+            })
+            .collect();
+        assert_eq!(
+            validate("cli", Some("render"), &f.verbs, &selectors),
+            Vec::<String>::new()
+        );
+        let s = f.surface(Some("render"));
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["a.html", "f.ttf", "m.json"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let pick = |a: &str| select(&s, &run(&s, a), dir.path());
+        let abs = |n: &str| st(&dir.path().join(n).display().to_string());
+
+        let sel = pick("a.html --font f.ttf").unwrap();
+        assert_eq!(sel.index, 1);
+        assert_eq!(sel.values["font"], abs("f.ttf"));
+
+        let sel = pick("a.html --model m.json").unwrap();
+        assert_eq!(sel.index, 0);
+        assert_eq!(sel.values["model"], abs("m.json"));
+        assert!(!sel.values.contains_key("font"));
+
+        for (a, want) in [
+            (
+                "a.html",
+                "missing --model: the --font-kind=none implementation reads it",
+            ),
+            (
+                "a.html --font f.otf --model m.json",
+                "no implementation for --font-kind=otf",
+            ),
+            (
+                "a.html --font f.woff",
+                "its extension 'woff' is not one of --font-kind",
+            ),
+            (
+                "a.html --font f.ttf --model m.json",
+                "--model applies to --font-kind=none",
+            ),
+        ] {
+            let e = pick(a).unwrap_err().message;
+            assert!(e.contains(want), "{a}: {e}");
+        }
+        let Ok(Parsed::Help(h)) = parse(&s, &argv("render --help")) else {
+            panic!()
+        };
+        assert!(
+            h.contains("default: the extension of --font when given, else none"),
+            "{h}"
         );
     }
 

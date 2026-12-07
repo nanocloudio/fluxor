@@ -373,8 +373,8 @@ fn forward(coef: [[i64; 4]; 2], n: u32, shift: u32, end: [i32; 2], out: &mut imp
     out.to(end, true);
 }
 
-fn quad(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2], out: &mut impl Outline) {
-    let k = segments(second(p0, p1, p2), 12);
+fn quad(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2], fine: u32, out: &mut impl Outline) {
+    let k = segments(second(p0, p1, p2), 12 >> fine);
     let n = 1i64 << k;
     let coef = [0, 1].map(|ax| {
         let (p0, p1, p2) = (i64::from(p0[ax]), i64::from(p1[ax]), i64::from(p2[ax]));
@@ -383,8 +383,15 @@ fn quad(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2], out: &mut impl Outline) {
     forward(coef, 1 << k, 2 * k, p2, out);
 }
 
-fn cubic(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2], p3: [i32; 2], out: &mut impl Outline) {
-    let k = segments(second(p0, p1, p2).max(second(p1, p2, p3)), 4);
+fn cubic(
+    p0: [i32; 2],
+    p1: [i32; 2],
+    p2: [i32; 2],
+    p3: [i32; 2],
+    fine: u32,
+    out: &mut impl Outline,
+) {
+    let k = segments(second(p0, p1, p2).max(second(p1, p2, p3)), 4 >> fine);
     let n = 1i64 << k;
     let coef = [0, 1].map(|ax| {
         let (p0, p1, p2, p3) = (
@@ -403,9 +410,26 @@ fn cubic(p0: [i32; 2], p1: [i32; 2], p2: [i32; 2], p3: [i32; 2], out: &mut impl 
     forward(coef, 1 << k, 3 * k, p3, out);
 }
 
+/// The extra halvings a dashed path's curves are flattened with: a dash
+/// pattern is measured along the flattening, and each halving cuts the
+/// chords' shortfall from the curve's arc length about fourfold.
+pub const DASH_FINE: u32 = 2;
+
 /// Flatten `path` through `place` into `out`. A curve whose points all lie
 /// above `rows.0` or below `rows.1` (device fx) is taken as its chord.
 pub fn flatten(path: &Path<'_>, place: &Place, rows: (i32, i32), out: &mut impl Outline) {
+    flatten_at(path, place, rows, 0, out);
+}
+
+/// Flatten `path` whole for dashing: every curve taken, each [`DASH_FINE`]
+/// halvings finer than [`flatten`] (within the same segment cap), so the
+/// pattern is laid along a flattening within a few hundredths of a percent
+/// of each curve's length.
+pub fn flatten_dashed(path: &Path<'_>, place: &Place, out: &mut impl Outline) {
+    flatten_at(path, place, FULL_ROWS, DASH_FINE, out);
+}
+
+fn flatten_at(path: &Path<'_>, place: &Place, rows: (i32, i32), fine: u32, out: &mut impl Outline) {
     let mut open = false;
     let (mut at, mut start) = ([0i32; 2], [0i32; 2]);
     let outside = |ys: &[i32]| ys.iter().all(|y| *y <= rows.0) || ys.iter().all(|y| *y >= rows.1);
@@ -437,7 +461,7 @@ pub fn flatten(path: &Path<'_>, place: &Place, rows: (i32, i32), out: &mut impl 
                 if outside(&[at[1], c[1], p[1]]) {
                     out.to(p, true);
                 } else {
-                    quad(at, c, p, out);
+                    quad(at, c, p, fine, out);
                 }
                 at = p;
             }
@@ -446,7 +470,7 @@ pub fn flatten(path: &Path<'_>, place: &Place, rows: (i32, i32), out: &mut impl 
                 if outside(&[at[1], c1[1], c2[1], p[1]]) {
                     out.to(p, true);
                 } else {
-                    cubic(at, c1, c2, p, out);
+                    cubic(at, c1, c2, p, fine, out);
                 }
                 at = p;
             }
@@ -941,12 +965,17 @@ impl Outline for Stroke<'_, '_> {
 
 /// Dashes: the reference code of STROKE_PATH_DASHED's measurement. A
 /// pattern of "on" and "off" lengths (path units) is laid along each
-/// subpath of the path's full flattening from the pattern's offset, and
-/// each "on" run is handed on as an open subpath of its own, so the
-/// stroker caps it and joins it at the vertices inside it.
+/// subpath of the path's full dashing flattening (`flatten_dashed`) from
+/// the pattern's offset, and each "on" run is handed on as an open subpath
+/// of its own, so the stroker caps it and joins it at the vertices inside
+/// it. Lengths are measured in 1/2^[`dash::SUB`] fx, so what a segment's
+/// rounding leaves over carries into the next rather than accumulating.
 pub mod dash {
-    use super::{direction, isqrt, round_div, Euclid, Outline, Path, Place};
+    use super::{direction, isqrt, Euclid, Outline, Path, Place};
     use fluxor_abi::contracts::video_draw::DASH_LENGTH;
+
+    /// The fraction bits below an fx a dash measurement keeps.
+    pub const SUB: u32 = 8;
 
     /// A dash pattern: its lengths (`DASH_LENGTH` little-endian fx bytes
     /// each, path units, none negative) and its offset into the pattern
@@ -1002,11 +1031,11 @@ pub mod dash {
             for i in 0..n {
                 let len = self.length(i);
                 if pos < len || (len == 0 && pos == 0) {
-                    return (i, len - pos);
+                    return (i, (len - pos) << SUB);
                 }
                 pos -= len;
             }
-            (0, self.length(0))
+            (0, self.length(0) << SUB)
         }
     }
 
@@ -1018,7 +1047,8 @@ pub mod dash {
         out: &'o mut O,
         place: Place,
         pattern: Pattern<'o>,
-        /// The pattern entry the position is in, and what is left of it.
+        /// The pattern entry the position is in, and what is left of it
+        /// (1/2^SUB fx).
         entry: usize,
         rem: i64,
         at: [i32; 2],
@@ -1072,22 +1102,29 @@ pub mod dash {
         /// The next entry of the pattern.
         fn advance(&mut self) {
             self.entry = (self.entry + 1) % self.pattern.count().max(1);
-            self.rem = self.pattern.length(self.entry);
+            self.rem = self.pattern.length(self.entry) << SUB;
         }
     }
 
     /// The measurement of device segment `p → q` placed by `place`:
-    /// `(ℓ_path, ℓ_dev, k)`. `u` is the segment's unit direction in path
-    /// space as the pen computes it, `k = isqrt(((a u.x + c u.y) >> 14)² +
-    /// ((b u.x + d u.y) >> 14)²)` the device fx a path fx makes along it
-    /// (16.16), `ℓ_dev = isqrt(d.x² + d.y²)` and `ℓ_path = (ℓ_dev << 16) /
-    /// k`, 0 when `k = 0`.
+    /// `(ℓ_path, ℓ_dev, k)`, both lengths in 1/2^SUB fx. `u` is the
+    /// segment's unit direction in path space as the pen computes it, `k =
+    /// isqrt(((a u.x + c u.y) >> 14)² + ((b u.x + d u.y) >> 14)²)` the
+    /// device fx a path fx makes along it (16.16), `ℓ_dev =
+    /// isqrt((d.x² + d.y²) << 2 SUB)` (for a segment of 2^23 fx or more,
+    /// `isqrt(d.x² + d.y²) << SUB`) and `ℓ_path = (ℓ_dev << 16) / k`, 0 when
+    /// `k = 0`.
     pub fn measure(place: &Place, p: [i32; 2], q: [i32; 2]) -> (i64, i64, i64) {
         let (dx, dy) = (
             i64::from(q[0]) - i64::from(p[0]),
             i64::from(q[1]) - i64::from(p[1]),
         );
-        let dev = i64::from(isqrt((dx * dx + dy * dy) as u64));
+        let sq = (dx * dx + dy * dy) as u64;
+        let dev = if sq < 1 << (63 - 2 * SUB) {
+            i64::from(isqrt(sq << (2 * SUB)))
+        } else {
+            i64::from(isqrt(sq)) << SUB
+        };
         let Some(u) = direction(place, p, q) else {
             return (0, dev, 0);
         };
@@ -1100,21 +1137,25 @@ pub mod dash {
         ((dev << 16).checked_div(k).unwrap_or(0), dev, k)
     }
 
-    /// The point `g` path units along device segment `p → q`: at device
-    /// distance `e = (g k + 2^15) >> 16`, `p + round(d e / ℓ_dev)`.
+    /// The point `g` (1/2^SUB fx of path) along device segment `p → q` of
+    /// device length `dev` (1/2^SUB fx): at device distance `e = (g k +
+    /// 2^15) >> 16`, `p + floor((2 d e + dev) / 2 dev)`, in 128 bits.
     fn along(p: [i32; 2], q: [i32; 2], g: i64, dev: i64, k: i64) -> [i32; 2] {
         if dev == 0 {
             return p;
         }
-        let e = ((g * k + (1 << 15)) >> 16).max(0).min(dev);
-        let d = [
-            i64::from(q[0]) - i64::from(p[0]),
-            i64::from(q[1]) - i64::from(p[1]),
-        ];
-        [
-            (i64::from(p[0]) + round_div(d[0] * e, dev)) as i32,
-            (i64::from(p[1]) + round_div(d[1] * e, dev)) as i32,
-        ]
+        // `max`/`min` and a checked division: no panic path in a PIC image.
+        let e = ((i128::from(g) * i128::from(k) + (1 << 15)) >> 16)
+            .max(0)
+            .min(i128::from(dev));
+        let step = |a: i32, b: i32| {
+            let d = i128::from(b) - i128::from(a);
+            let dev = i128::from(dev);
+            // `round_div`'s rounding: floor((2n + dev) / 2 dev).
+            let r = (2 * d * e + dev).checked_div_euclid(2 * dev).unwrap_or(0);
+            (i128::from(a) + r) as i32
+        };
+        [step(p[0], q[0]), step(p[1], q[1])]
     }
 
     impl<O: Outline> Outline for Dasher<'_, O> {
@@ -1207,7 +1248,7 @@ pub mod dash {
         }
         let mut nothing = Nothing;
         let mut dasher = Dasher::new(&mut nothing, *place, pattern, limit);
-        super::flatten(path, place, super::FULL_ROWS, &mut dasher);
+        super::flatten_dashed(path, place, &mut dasher);
         dasher.runs()
     }
 }

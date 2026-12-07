@@ -72,9 +72,12 @@ pub const PACK_BUDGET_RESIDENT_OFF: usize = 72; // u64
 pub const PACK_BUDGET_SCRATCH_OFF: usize = 80; // u64
 pub const PACK_ARTIFACT_DIGEST_OFF: usize = 88; // [u8; 32]
 pub const PACK_TOOLCHAIN_OFF: usize = 120; // [u8; 16]
+/// The second requirement word, against `CAPS_FEATURES2`. A pack must be
+/// able to require every fact admission can advertise.
+pub const PACK_FEATURE_REQ2_OFF: usize = 136; // u32
 /// Reserved tail of the header; must be zero, so a later field cannot be
 /// mistaken for a value an old reader silently ignored.
-pub const PACK_RESERVED_OFF: usize = 136; // [u8; 8]
+pub const PACK_RESERVED_OFF: usize = 140; // [u8; 4]
 pub const PACK_HEADER_LEN: usize = 144;
 
 /// One declared binding: `[slot u16][kind u8][access u8][min_size u32][align u32]`.
@@ -97,12 +100,36 @@ pub const BIND_TEXTURE: u8 = 3;
 pub const BIND_SAMPLER: u8 = 4;
 pub const BIND_VERTEX: u8 = 5;
 pub const BIND_INDEX: u8 = 6;
+/// A texture view a program writes (or, with `FEATURE_STORAGE_TEXTURE_RW`,
+/// reads and writes) as a storage image.
+pub const BIND_STORAGE_TEXTURE: u8 = 7;
+
+// The two u32 fields after `kind`/`access` are `min_size` and `align` for a
+// buffer kind. For the image kinds they carry the image's declaration
+// instead, so one 12-byte entry describes every kind:
+//
+//   BIND_TEXTURE          min_size = [view dimension u8][sample type u8]
+//                                    [multisampled u8][0]
+//                         align    = 0
+//   BIND_STORAGE_TEXTURE  min_size = [view dimension u8][0][0][0]
+//                         align    = FORMAT_* the program writes
+//   BIND_SAMPLER          min_size = [SAMPLER_BIND_* u8][0][0][0]
+//                         align    = 0
+
+/// Sampler binding types.
+pub const SAMPLER_BIND_FILTERING: u8 = 0;
+pub const SAMPLER_BIND_NON_FILTERING: u8 = 1;
+pub const SAMPLER_BIND_COMPARISON: u8 = 2;
 
 /// Access a binding needs, in the wire contract's `RIGHT_*` terms. Only READ
 /// and WRITE are meaningful here — the rest are grant-level rights, not
 /// something a shader can request.
 pub const BIND_ACCESS_READ: u8 = 1 << 0;
 pub const BIND_ACCESS_WRITE: u8 = 1 << 1;
+/// The binding is dynamic: each item binding it supplies a byte offset into
+/// the bound view, and the program sees `min_size` bytes from there. Uniform
+/// and storage buffers only.
+pub const BIND_FLAG_DYNAMIC: u8 = 1 << 7;
 
 // ── Reject reasons ──────────────────────────────────────────────────────
 //
@@ -169,17 +196,89 @@ pub struct PackBinding {
 /// any shading language this pack can carry writes through one.
 #[must_use]
 pub fn binding_ok(b: &PackBinding) -> bool {
-    matches!(
-        b.kind,
-        BIND_STORAGE | BIND_UNIFORM | BIND_TEXTURE | BIND_SAMPLER | BIND_VERTEX | BIND_INDEX
-    ) && b.access != 0
-        && b.access & !(BIND_ACCESS_READ | BIND_ACCESS_WRITE) == 0
-        && b.align != 0
-        && b.align.is_power_of_two()
-        && !(matches!(
-            b.kind,
-            BIND_UNIFORM | BIND_SAMPLER | BIND_VERTEX | BIND_INDEX
-        ) && b.access & BIND_ACCESS_WRITE != 0)
+    let rw = b.access & (BIND_ACCESS_READ | BIND_ACCESS_WRITE);
+    if rw == 0 || b.access & !(BIND_ACCESS_READ | BIND_ACCESS_WRITE | BIND_FLAG_DYNAMIC) != 0 {
+        return false;
+    }
+    let dynamic = b.access & BIND_FLAG_DYNAMIC != 0;
+    let writes = rw & BIND_ACCESS_WRITE != 0;
+    let a = b.min_size.to_le_bytes();
+    match b.kind {
+        BIND_STORAGE | BIND_UNIFORM | BIND_VERTEX | BIND_INDEX => {
+            b.align != 0
+                && b.align.is_power_of_two()
+                && !(b.kind != BIND_STORAGE && writes)
+                && !(dynamic && (!matches!(b.kind, BIND_STORAGE | BIND_UNIFORM) || b.min_size == 0))
+        }
+        BIND_TEXTURE => {
+            !dynamic
+                && !writes
+                && b.align == 0
+                && a[0] <= TEXTURE_DIM_3D
+                && matches!(
+                    a[1],
+                    SAMPLE_FLOAT
+                        | SAMPLE_UNFILTERABLE_FLOAT
+                        | SAMPLE_UINT
+                        | SAMPLE_SINT
+                        | SAMPLE_DEPTH
+                )
+                && a[2] <= 1
+                && a[3] == 0
+                // A multisampled binding is a 2D, non-filterable read.
+                && !(a[2] == 1 && (a[0] != TEXTURE_DIM_2D || a[1] == SAMPLE_FLOAT))
+        }
+        BIND_STORAGE_TEXTURE => {
+            !dynamic
+                && writes
+                && a[0] <= TEXTURE_DIM_3D
+                && !matches!(a[0], TEXTURE_DIM_CUBE | TEXTURE_DIM_CUBE_ARRAY)
+                && a[1..] == [0, 0, 0]
+                && format_is_colour(b.align)
+                && format_info(b.align).is_some_and(|f| f.family == FAMILY_NONE)
+        }
+        BIND_SAMPLER => {
+            !dynamic
+                && !writes
+                && b.align == 0
+                && a[0] <= SAMPLER_BIND_COMPARISON
+                && a[1..] == [0, 0, 0]
+        }
+        _ => false,
+    }
+}
+
+/// A texture binding's declaration, from its `min_size` word.
+#[must_use]
+pub const fn texture_decl(b: &PackBinding) -> (u8, u8, bool) {
+    let a = b.min_size.to_le_bytes();
+    (a[0], a[1], a[2] == 1)
+}
+
+/// The `min_size` word of a texture binding.
+#[must_use]
+pub const fn texture_binding_arg(dimension: u8, sample_type: u8, multisampled: bool) -> u32 {
+    u32::from_le_bytes([dimension, sample_type, multisampled as u8, 0])
+}
+
+/// The `FEATURE_*` bits a binding declaration needs.
+#[must_use]
+pub const fn binding_features(b: &PackBinding) -> u32 {
+    let mut f = 0;
+    if b.access & BIND_FLAG_DYNAMIC != 0 {
+        f |= FEATURE_DYNAMIC_OFFSET;
+    }
+    match b.kind {
+        BIND_TEXTURE | BIND_SAMPLER => f |= FEATURE_TEXTURE_BINDING,
+        BIND_STORAGE_TEXTURE => {
+            f |= FEATURE_STORAGE_TEXTURE;
+            if b.access & BIND_ACCESS_READ != 0 {
+                f |= FEATURE_STORAGE_TEXTURE_RW;
+            }
+        }
+        _ => {}
+    }
+    f
 }
 
 /// Whether an entry-point name is one every shading language this pack can
@@ -209,6 +308,8 @@ pub struct Pack<'a> {
     pub binding_off: usize,
     pub binding_count: usize,
     pub feature_req: u32,
+    /// Requirements against the second feature word.
+    pub feature_req2: u32,
     pub arith_ops_req: u32,
     pub arith_types_req: u32,
     pub arith_native_req: u32,
@@ -234,6 +335,16 @@ impl<'a> Pack<'a> {
     /// that hands the range straight to a host call and a hosted one that
     /// builds an owned `String`; neither wants the core to depend on
     /// `core::str`, which a PIC module does not link.
+    /// `(catalogue_id, generation)` of a [`TARGET_CATALOGUE`] pack.
+    #[must_use]
+    pub fn catalogue_ref(&self) -> Option<(u32, u32)> {
+        if self.target_isa != TARGET_CATALOGUE {
+            return None;
+        }
+        let a = self.artifact();
+        Some((le::u32_at(a, 0)?, le::u32_at(a, 4)?))
+    }
+
     #[must_use]
     pub fn entry(&self) -> &'a [u8] {
         &self.bytes[self.entry_off..self.entry_off + self.entry_len]
@@ -301,11 +412,14 @@ pub struct PackLimits {
     /// Minimum revision accepted per target slot; `0` means any.
     pub target_min_rev: [u32; 4],
     pub features: u32,
+    pub features2: u32,
     pub arith_ops: u32,
     /// Per-type facts, indexed by the wire contract's `ARITH_I8`… slots and
     /// carrying its `ARITH_STORAGE`/`COMPUTE`/`ACCUM`/`NATIVE` bits. Bit `i`
     /// of a pack's requirement masks names entry `i` of this table.
     pub arith_types: [u8; ARITH_TYPE_COUNT],
+    /// One `FMT_*` fact byte per format id.
+    pub formats: [u8; FORMAT_COUNT],
     pub max_bindings: u32,
     pub min_align: u32,
     pub max_workgroup: [u32; 3],
@@ -402,6 +516,7 @@ pub fn decode(pack: &[u8]) -> Result<Pack<'_>, u16> {
         binding_off,
         binding_count,
         feature_req: le::read_u32(pack, PACK_FEATURE_REQ_OFF),
+        feature_req2: le::read_u32(pack, PACK_FEATURE_REQ2_OFF),
         arith_ops_req: le::read_u32(pack, PACK_ARITH_OPS_REQ_OFF),
         arith_types_req: le::read_u32(pack, PACK_ARITH_TYPES_REQ_OFF),
         arith_native_req: le::read_u32(pack, PACK_ARITH_NATIVE_REQ_OFF),
@@ -440,6 +555,16 @@ pub fn decode(pack: &[u8]) -> Result<Pack<'_>, u16> {
     if decoded.min_align == 0 || !decoded.min_align.is_power_of_two() {
         return Err(PACK_MALFORMED);
     }
+    // A catalogue pack carries an identity, not code: exactly the catalogue
+    // artifact, its padding zero.
+    if decoded.target_isa == TARGET_CATALOGUE
+        && (artifact_len != CATALOGUE_ARTIFACT_LEN
+            || pack[artifact_off + 8..artifact_off + CATALOGUE_ARTIFACT_LEN]
+                .iter()
+                .any(|b| *b != 0))
+    {
+        return Err(PACK_MALFORMED);
+    }
     if decoded.workgroup.contains(&0) {
         return Err(PACK_MALFORMED);
     }
@@ -472,7 +597,10 @@ pub fn validate(pack: &Pack<'_>, limits: &PackLimits) -> Result<(), u16> {
         return Err(PACK_BAD_TARGET);
     }
 
-    if pack.feature_req & !limits.features != 0 {
+    if pack.feature_req & !limits.features != 0 || pack.feature_req2 & !limits.features2 != 0 {
+        return Err(PACK_UNSUPPORTED);
+    }
+    if pack.target_isa == TARGET_CATALOGUE && limits.features & FEATURE_CATALOGUE == 0 {
         return Err(PACK_UNSUPPORTED);
     }
     if pack.arith_ops_req & !limits.arith_ops != 0 {
@@ -519,8 +647,28 @@ pub fn validate(pack: &Pack<'_>, limits: &PackLimits) -> Result<(), u16> {
             Some(b) => b,
             None => return Err(PACK_MALFORMED),
         };
-        if b.slot as u32 >= limits.max_bindings || b.align < limits.min_align {
+        if b.slot as u32 >= limits.max_bindings {
             return Err(PACK_BAD_BINDING);
+        }
+        // Alignment is a buffer fact; the image kinds carry their
+        // declaration in that word instead.
+        if matches!(
+            b.kind,
+            BIND_STORAGE | BIND_UNIFORM | BIND_VERTEX | BIND_INDEX
+        ) && b.align < limits.min_align
+        {
+            return Err(PACK_BAD_BINDING);
+        }
+        if binding_features(&b) & !limits.features != 0 {
+            return Err(PACK_UNSUPPORTED);
+        }
+        if b.kind == BIND_STORAGE_TEXTURE
+            && limits
+                .formats
+                .get(b.align as usize)
+                .is_none_or(|f| f & FMT_STORAGE == 0)
+        {
+            return Err(PACK_UNSUPPORTED);
         }
         i += 1;
     }
@@ -564,6 +712,8 @@ pub fn pack_limits_from_caps(caps: &[u8]) -> Option<PackLimits> {
     }
     let mut arith_types = [0u8; ARITH_TYPE_COUNT];
     arith_types.copy_from_slice(&caps[CAPS_ARITH_TABLE..CAPS_ARITH_TABLE + ARITH_TYPE_COUNT]);
+    let mut formats = [0u8; FORMAT_COUNT];
+    formats.copy_from_slice(&caps[CAPS_FORMAT_TABLE..CAPS_FORMAT_TABLE + FORMAT_COUNT]);
     Some(PackLimits {
         targets,
         // A capability record carries no per-target minimum revision: a device
@@ -572,8 +722,10 @@ pub fn pack_limits_from_caps(caps: &[u8]) -> Option<PackLimits> {
         // would make it look like more of one than it is.
         target_min_rev: [0; CAPS_TARGET_SLOTS],
         features: le::u32_at(caps, CAPS_FEATURES)?,
+        features2: le::u32_at(caps, CAPS_FEATURES2)?,
         arith_ops: le::u32_at(caps, CAPS_ARITH_OPS)?,
         arith_types,
+        formats,
         max_bindings: le::u32_at(caps, CAPS_MAX_BINDINGS)?,
         min_align: le::u32_at(caps, CAPS_MIN_ALIGN)?,
         max_workgroup: [
@@ -606,6 +758,8 @@ pub struct PackSpec {
     pub target_isa: u32,
     pub target_rev: u32,
     pub feature_req: u32,
+    /// Requirements against the second feature word.
+    pub feature_req2: u32,
     pub arith_ops_req: u32,
     pub arith_types_req: u32,
     pub arith_native_req: u32,
@@ -626,6 +780,7 @@ impl PackSpec {
             target_isa: TARGET_WGSL,
             target_rev: 0,
             feature_req: 0,
+            feature_req2: 0,
             arith_ops_req: 0,
             arith_types_req: 0,
             arith_native_req: 0,
@@ -699,6 +854,7 @@ pub fn encode(
     put32(out, PACK_BINDING_OFF, binding_off as u32);
     put32(out, PACK_BINDING_COUNT_OFF, bindings.len() as u32);
     put32(out, PACK_FEATURE_REQ_OFF, spec.feature_req);
+    put32(out, PACK_FEATURE_REQ2_OFF, spec.feature_req2);
     put32(out, PACK_ARITH_OPS_REQ_OFF, spec.arith_ops_req);
     put32(out, PACK_ARITH_TYPES_REQ_OFF, spec.arith_types_req);
     put32(out, PACK_ARITH_NATIVE_REQ_OFF, spec.arith_native_req);

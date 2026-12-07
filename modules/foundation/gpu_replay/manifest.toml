@@ -21,8 +21,8 @@ hardware_targets = ["bcm2712", "process", "wasm"]
 #     before any silicon exists.
 #
 # Not shipped as a stand-in for a real device: it advertises only
-# `TARGET_REPLAY` packs, so a WGSL, SPIR-V or QPU artifact is refused rather
-# than pretended at.
+# `TARGET_REPLAY` packs and its own one-entry catalogue (`TARGET_CATALOGUE`),
+# so a WGSL, SPIR-V or QPU artifact is refused rather than pretended at.
 
 capabilities = ["gpu.compute"]
 

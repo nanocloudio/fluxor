@@ -51,9 +51,16 @@ Source: `src/platform/wasm/host/runtime.html`,
    player / terminal surfaces);
 2. loads `fluxor.wasm` and instantiates it with the import object
    built by `host_shims.js`;
-3. calls `kernel_init()`, then calls `kernel_step()` from a
-   `requestAnimationFrame` loop in bounded synchronous bursts, so a
-   busy graph cannot starve the page's own event handling.
+3. calls `kernel_init()`, then calls `kernel_step()` through the
+   step pump (`fluxor.makePump`): bounded synchronous bursts that yield
+   to the event loop between them, so a busy graph cannot starve the
+   page's own event handling. When a step returns a sleep of 4 ms or
+   more (the graph is idle under adaptive idle), the pump stops and
+   waits on a timer for that long; input on the page (in a Worker, an
+   `input` message) ends the wait at once. Host completions (a fetch, a
+   decode, a GPU map) are read at the next step, within one deadline. A
+   shorter sleep yields and steps again: a tick below the browser's
+   timer clamp.
 
 `host_shims.js` implements every `extern "C"` import the kernel
 declares (the kernel-uniform set plus the browser capability imports
@@ -144,7 +151,7 @@ With `#worker` in the page URL (or a `worker` query parameter, where the
 server answers a path with a query), the kernel runs off the main thread:
 `fluxor-worker.js` loads `host_shims.js` inside a Web Worker (with a
 minimal `window` / `document` stub) and runs `kernel_init` plus the
-`kernel_step` loop there. The page keeps the `AudioContext` and input capture;
+`kernel_step` pump there. The page keeps the `AudioContext` and input capture;
 the canvas is transferred to the worker as an `OffscreenCanvas`, so
 WebGPU present and the 2D canvas sink (§4.2) paint worker-side. The
 accessibility mirror (§4.8) is DOM and stays on the page: the worker
@@ -353,6 +360,7 @@ Media, transport, and diagnostics:
 | `wasm_browser_camera`   | `frames` out (`OctetStream`) | luma frames from `getUserMedia`, for a downstream decoder |
 | `wasm_browser_display_capture` | `pixels` out (`VideoRaster`) | RGB565 frames of a surface the person chose to share, from `getDisplayMedia`; §4.7 |
 | `wasm_browser_scan_out` | `result` in (`OctetStream`) | surfaces a decoded byte result (e.g. a scanned token) in the page |
+| `wasm_browser_navigate` | `requests` in (`FmpMessage`, accepts `navigate`) | follows a navigation request on the page; §4.10 |
 | `wasm_browser_terminal` | none | drains the kernel log ring (`LOG_RING_DRAIN`) into a DOM scrollback via `host_terminal_emit`; the wasm analogue of UART logging |
 
 ### 4.1 `wasm_browser_audio` — AudioWorklet PCM sink
@@ -755,6 +763,30 @@ text field those must type, so there the caret and focus keys are
 stopped instead (arrows, Home, End, PageUp, PageDown, Tab, Ctrl/Meta+A)
 and reach the application as plain keys.
 
+### 4.10 `wasm_browser_navigate` — following a link
+
+Source: `modules/platform/wasm/wasm_browser_navigate/mod.rs`; the page half
+is `followNavigation` in `host_shims.js`. The kernel may step in a Worker,
+where no module reaches the page's location, so a module asks the page to
+navigate. `requests` carries FMP messages; one of type `navigate`
+(FNV-1a of the name) has the payload `[target: u8][url: UTF-8]`, target 0
+for this tab and 1 for a new tab, the URL at most 2048 bytes, absolute or
+relative to the document. Other message types are ignored, so a
+producer's whole command stream can be wired in. The module drops, and
+logs, a request with another target byte, no URL, a URL that is not UTF-8
+or one past the bound; the rest go to the page (`host_navigate`), across
+the Worker boundary as one `navigate` message.
+
+The page resolves the URL against `document.baseURI` and follows only an
+`http:` or `https:` result; any other scheme (`javascript:`, `data:`,
+`file:`, `blob:`, `mailto:`) and a URL that does not parse are dropped and
+logged. This tab is `location.assign`. A new tab is
+`window.open(url, "_blank", "noopener")`, and only while the page holds a
+user activation (`navigator.userActivation.isActive`): the pointer or key
+event that caused the request reached the kernel moments before, and the
+browser keeps its activation for a few seconds. Without one, where the
+browser would block the tab, the URL opens in this tab.
+
 ---
 
 ## 5. Storage providers
@@ -852,6 +884,12 @@ than only bundle-baked `asset://` tracks.
 
 Browsers refuse to start an `AudioContext` without a user gesture.
 The shim's policy:
+
+- A page creates an `AudioContext` only for a graph with an audio
+  sink: binding `wasm_browser_audio` brings it up (in a Worker, the
+  worker posts `audio-wire` and the page brings its own up and starts
+  its 10 ms lead reports). A page without one shows no audio indicator
+  and is not woken by lead reports.
 
 - Before unlock, the audio sink's PCM stays backpressured upstream
   (`host_audio_ready` reports not-ready), rather than being consumed

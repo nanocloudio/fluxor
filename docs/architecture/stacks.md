@@ -504,8 +504,9 @@ this interface:
 
 As for any bound name, a provider may declare more params, each with a
 default, and more exports. Fluxor provides `font_bake`, the usual provider of
-`@font_baker` (a TrueType, OpenType CFF or bitmap-only colour font, bare or
-in WOFF 1.0 or WOFF 2.0, in; a glyph pack out, `abi::contracts::glyph_pack`).
+`@font_baker` (a TrueType, OpenType CFF or CFF2, or bitmap-only colour font,
+bare or in WOFF 1.0 or WOFF 2.0, in; a glyph pack out,
+`abi::contracts::glyph_pack`).
 Its params (`modules/foundation/font_bake/manifest.toml`): `sizes` and
 `scales` name the strikes; `format` the pack's variant (`a8`, `a1`,
 `rgba8`, or `picture`, a font's `COLR` drawing or else every glyph's
@@ -518,8 +519,9 @@ core rasteriser's coverage; `path_commands`, `path_edges`,
 a `picture` glyph is held to; `palettes` appends palettes derived from the
 font's (`"light; 3:0=#ff0000"`, as CSS `@font-palette-values`), and an
 `rgba8` bake of a `COLR` font draws in palette `palette`, its text-colour
-layers in `current_color`. A provider
-is usually the project's own stack
+layers in `current_color`; `variations` bakes a variable font at an
+instance (`"wght=700,wdth=87.5"`, as CSS `font-variation-settings`). A
+provider is usually the project's own stack
 (`packaging/stack/<name>.yaml`, resolved unpinned), or one it pins from
 another project. Typical providers: a document compiler that turns an
 application's HTML and CSS into a document image, a package packer, a

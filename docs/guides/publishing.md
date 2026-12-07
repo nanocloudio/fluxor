@@ -281,12 +281,12 @@ builds the CLI and the launcher, runs that CLI's `fluxor build`
 `fluxor publish` (the CLI, the runtimes, the modules and the board
 kernels, at one epoch), installs
 the launcher at `$BINDIR/fluxor` (default `$CARGO_HOME/bin`, else
-`~/.cargo/bin`; it resolves `:latest` and execs the content-addressed
-blob), and links the rig backends under
+`~/.cargo/bin`; it resolves the CLI in the store and execs the
+content-addressed blob), and links the rig backends under
 `$XDG_DATA_HOME/fluxor/backends` (else `~/.local/share/fluxor/backends`).
 After that there is no installed copy to go stale: every
 `fluxor publish` repoints `:latest`, and the next invocation outside
-a fluxor checkout is the new CLI. An empty store
+any project is the new CLI. An empty store
 reports the path back here:
 ``no fluxor CLI in store — run `make install` from a fluxor checkout``.
 
@@ -297,6 +297,23 @@ run the CLI of the tree they build, after an ABI-surface change too.
 A failed build stops there, naming the tree. The CLI makes the same
 check when it starts, so a store CLI reached any other way hands off
 as well. `FLUXOR_TREE_CLI=0` runs the store's CLI inside a checkout.
+
+Inside any other project the launcher runs the CLI the project's
+`fluxor.lock` pins for the host (`kind = "runtime"`, `name = "fluxor"`),
+as it runs every other pinned artifact: the CLI, the host runtime and the
+host providers then all speak the ABI surface the project was resolved
+against, so a publish of a newer surface leaves the project building and
+running unchanged. The project moves with `fluxor update` (or, for the
+artifacts of workspace members, `fluxor sync`); those two verbs run the
+store's `:latest` CLI, the one the new pins name, and every later launch
+runs it from the pin. The project is found as the CLI finds it
+(`$FLUXOR_PROJECT_ROOT`, else the nearest `fluxor.toml` or `.fluxor` at
+or above the working directory). A lock that pins no CLI for the host,
+and any launch outside a project, run `:latest`; `FLUXOR_PINNED_CLI=0`
+runs `:latest` inside a project too. A pinned CLI the store no longer
+holds is an error naming the lock, never a quiet fallback to another
+surface. The pin ledger (`store/pins/`) keeps every pinned blob from
+collection, and the launcher also runs a pinned CLI a sweep quarantined.
 
 ## Daily: keeping downstream projects current
 

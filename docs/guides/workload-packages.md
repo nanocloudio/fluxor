@@ -204,8 +204,12 @@ graph = "convert_webm.yaml"
   `--help` and `--print-graph` are reserved, `-h` is not; a long `no-<x>`
   is refused where `<x>` is a boolean, whose `--no-<x>` sets it false.
   `type`, `required`, `default`, `min`, `max`, `values`, `description` and
-  `example` mean what they mean for a param, with its checks; a `file` is
-  required and has no default. At most 64 options and operands per verb.
+  `example` mean what they mean for a param, with its checks; a `file` has
+  no default (the file is the caller's). An optional `file` binds its param
+  only when given: absent, the implementation chosen must not declare it
+  (`missing --font: the --font-kind=none implementation reads it`), which a
+  selecting option derived from it (`default_from`) arranges. At most 64
+  options and operands per verb.
 - **`param`** names the graph param an option binds. Every param a verb's
   graph declares is bound by exactly one option or operand of that verb,
   every binding names a param one of the verb's graphs declares, and a
@@ -226,7 +230,11 @@ graph = "convert_webm.yaml"
   option without a value on argv the extension of another option's value:
   the text after the last `.` of its final path component, lowercased,
   which must be one of the option's `values`. `-o out.mp4` chooses the mp4
-  graph; `-o -` has none, and the refusal names `-f`.
+  graph; `-o -` has none, and the refusal names `-f`. When argv does not
+  give the named option, the option takes its own `default`, so an optional
+  `--font` with `--font-kind` (`values = ["ttf", "otf", "none"]`,
+  `default = "none"`) runs the graph that reads no font when `--font` is
+  absent.
 
 **Who parses argv.** In a verb package the fluxor CLI owns every applet
 token before the first `--`, and the program's `cli_in` gets only the tokens
@@ -357,8 +365,9 @@ own, else the one it pins.
 
 An applet's graph is checked when its package is emitted, and every
 `fluxor exec` composes its image as `fluxor run` does. Both of the applet's
-streams are the program's: the composition prints nothing unless it fails,
-or `-v` asks, and then on stderr. What belongs to the operator running it is
+streams are the program's: the composition (its asset lines included)
+prints nothing unless it fails, `-v` asks or `FLUXOR_LOG` is set, and then
+on stderr; `fluxor run` of an applet's package does the same. What belongs to the operator running it is
 given to this run's copy of the image, never to the package:
 
 - **A client identity.** Every client-mode `tls` that names no identity of

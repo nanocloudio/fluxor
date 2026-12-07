@@ -129,3 +129,97 @@ pub fn host_triple_from(rustc_vv: &str) -> Option<String> {
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
 }
+
+/// Set to `0` to run the store's `:latest` CLI inside a project whose
+/// `fluxor.lock` pins another.
+pub const ENV_PINNED_CLI: &str = "FLUXOR_PINNED_CLI";
+
+/// The project root override the CLI honours, honoured here the same way.
+pub const ENV_PROJECT_ROOT: &str = "FLUXOR_PROJECT_ROOT";
+
+/// The project `start` lies in, by the CLI's discovery rule: `$FLUXOR_PROJECT_ROOT`
+/// when it names a directory, else the nearest directory at or above `start`
+/// holding a `fluxor.toml`, a `.fluxor` marker, or both `targets/` and
+/// `stacks/`.
+pub fn project_root(start: &Path, env_root: Option<OsString>) -> Option<PathBuf> {
+    if let Some(root) = env_root.map(PathBuf::from).filter(|p| p.is_dir()) {
+        return Some(root);
+    }
+    let mut dir = start.to_path_buf();
+    loop {
+        if dir.join("fluxor.toml").is_file()
+            || dir.join(".fluxor").is_file()
+            || (dir.join("targets").is_dir() && dir.join("stacks").is_dir())
+        {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// The manifest digest of the CLI a `fluxor.lock` pins for `triple`: its
+/// `[[artifact]]` of kind `runtime`, name `fluxor` and that target. The lock
+/// is generated as flat `key = "value"` lines under `[[artifact]]` headers,
+/// and the launcher carries no TOML parser, so it reads those lines.
+pub fn pinned_cli(lock: &str, triple: &str) -> Option<String> {
+    let mut found = None;
+    let mut record: Option<Vec<(String, String)>> = None;
+    let mut close = |record: Option<Vec<(String, String)>>| {
+        let Some(fields) = record else { return };
+        let get = |k: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+        };
+        if get("kind") == Some("runtime")
+            && get("name") == Some("fluxor")
+            && get("target") == Some(triple)
+        {
+            if let Some(d) = get("digest").filter(|d| digest_hex(d).is_some()) {
+                found = Some(d.to_string());
+            }
+        }
+    };
+    for line in lock.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            close(record.take());
+            if line == "[[artifact]]" {
+                record = Some(Vec::new());
+            }
+            continue;
+        }
+        let Some(fields) = record.as_mut() else {
+            continue;
+        };
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if let Some(v) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+            fields.push((key.trim().to_string(), v.to_string()));
+        }
+    }
+    close(record.take());
+    found
+}
+
+/// The subcommand an argument list names: the first argument after argv[0]
+/// that is not a flag (the CLI's one global flag, `-v`, takes no value).
+pub fn subcommand(args: &[OsString]) -> Option<&OsString> {
+    args.iter()
+        .skip(1)
+        .find(|a| !a.as_encoded_bytes().starts_with(b"-"))
+}
+
+/// Whether a launch runs the store's `:latest` CLI even inside a project
+/// that pins one: `update` and `sync` are the verbs that move a project's
+/// pins to upstream's newest state (`sync` for the artifacts of workspace
+/// members), so the CLI that writes them is the newest one, the one those
+/// pins then name. Every other verb runs on the surface the project pins.
+pub fn runs_latest(subcommand: Option<&OsString>) -> bool {
+    subcommand.is_some_and(|s| s == "update" || s == "sync")
+}

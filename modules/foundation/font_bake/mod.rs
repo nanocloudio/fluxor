@@ -3,9 +3,9 @@
 //! A build-time module: a graph's asset names it through the `@font_baker`
 //! bound name, whose stack (`packaging/stack/font_bake.yaml`) meets the
 //! build-step interface. It reads the font named by `input` through the FS
-//! contract: TrueType, OpenType with CFF outlines (`cff.rs`), or either
-//! wrapped in WOFF 1.0 or WOFF 2.0, which it unwraps (`woff.rs`, `woff2.rs`,
-//! through the SDK's DEFLATE and Brotli decoders). It bakes the font
+//! contract: TrueType, OpenType with CFF or CFF2 outlines (`cff.rs`), or
+//! either wrapped in WOFF 1.0 or WOFF 2.0, which it unwraps (`woff.rs`,
+//! `woff2.rs`, through the SDK's DEFLATE and Brotli decoders). It bakes the font
 //! (`bake.rs`) into a pack with one strike per `size × scale`, in the
 //! `format` variant, keeping the code points `chars` names and every
 //! character of the `chars_from` text file (`options.rs`); writes the pack
@@ -72,6 +72,8 @@ mod png;
 mod raster;
 #[path = "ttf.rs"]
 mod ttf;
+#[path = "var.rs"]
+mod var;
 #[path = "woff.rs"]
 mod woff;
 #[path = "woff2.rs"]
@@ -104,6 +106,8 @@ const PATH_BYTES: usize = 2 * 1024 * 1024;
 const CANVAS: usize = 32 * 1024 * 1024;
 /// `palettes` is chunked across entries.
 const PALETTES_MAX: usize = 4096;
+/// The longest `variations` text (a string param's ceiling).
+const VARIATIONS_MAX: usize = 255;
 /// Colour glyphs left out that are named one by one; the rest are counted.
 const REFUSED: usize = 64;
 
@@ -153,6 +157,8 @@ pub struct State {
     gradient_stops: u8,
     layer_depth: u8,
     clip_paths: u8,
+    variations: [u8; VARIATIONS_MAX],
+    variations_len: usize,
     /// The tag of the first string param whose value was longer than its
     /// buffer; 0 for none.
     overlong: u8,
@@ -184,6 +190,7 @@ fn copy_param(s: &mut State, tag: u8, d: *const u8, n: usize) {
         6 => (&mut s.chars_from, &mut s.chars_from_len),
         10 => (&mut s.current_color, &mut s.current_color_len),
         11 => (&mut s.palettes, &mut s.palettes_len),
+        16 => (&mut s.variations, &mut s.variations_len),
         _ => return,
     };
     let at = if tag == 5 || tag == 11 { *len } else { 0 };
@@ -235,6 +242,8 @@ mod params_def {
             => |s, d, len| { s.layer_depth = p_u8(d, len, 0, 255); };
         15, clip_paths, u8, 255
             => |s, d, len| { s.clip_paths = p_u8(d, len, 0, 255); };
+        16, variations, str, 0, max VARIATIONS_MAX
+            => |s, d, len| { copy_param(s, 16, d, len); };
     }
 }
 
@@ -252,6 +261,11 @@ fluxor_rt::name_table!(
         b"path_edges",
         b"current_color",
         b"palettes",
+        b"palette",
+        b"gradient_stops",
+        b"layer_depth",
+        b"clip_paths",
+        b"variations",
     ]
 );
 
@@ -261,6 +275,7 @@ fn param_max(tag: u8) -> usize {
         4 | 10 => 16,
         5 => CHARS_MAX,
         11 => PALETTES_MAX,
+        16 => VARIATIONS_MAX,
         _ => MAX_TEXT,
     }
 }
@@ -274,13 +289,14 @@ fluxor_rt::name_table!(
         b"`chars` is a unicode-range list: `U+0020-007E, U+2026`",
         b"`current_color` is an RGBA colour in hex: `rrggbbaa` or `rrggbb`",
         b"`palettes` is a `;`-separated list of derived palettes, each `<base>` or `<base>:<entry>=<rrggbb[aa]>,...`, `<base>` a palette index, `light` or `dark`",
+        b"`variations` is a comma-separated list of axis settings, each a four-character tag and a number of user units: `wght=700,wdth=87.5`",
     ]
 );
 
 fluxor_rt::name_table!(
     TABLES = [
         b"head", b"maxp", b"hhea", b"hmtx", b"loca", b"glyf", b"cmap", b"CFF ", b"COLR", b"CPAL",
-        b"CBLC",
+        b"CBLC", b"CFF2",
     ]
 );
 
@@ -312,6 +328,7 @@ fluxor_rt::name_table!(
         b"has a PNG the baker does not decode (interlaced, 16-bit or malformed)",
         b"has a bitmap larger than the baker takes",
         b"needs more than the consumer's `gradient_stops`, `layer_depth` or `clip_paths`",
+        b"has a variable COLR paint, which the baker reads only at the default instance",
     ]
 );
 
@@ -416,6 +433,72 @@ fn warn_refused(s: &mut State, refused: &bake::Refused) {
         );
         put(s, b" more colour glyphs are left out\n");
     }
+}
+
+/// A 16.16 value as a decimal, to two places when it has a fraction.
+fn fixed(v: i32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut d = [0u8; 10];
+    let mut n = 0;
+    if v < 0 {
+        buf[0] = b'-';
+        n = 1;
+    }
+    let m = v.unsigned_abs();
+    let hundredths = ((u64::from(m & 0xFFFF) * 100 + 0x8000) >> 16) as u32;
+    let (whole, frac) = if hundredths == 100 {
+        ((m >> 16) + 1, 0)
+    } else {
+        (m >> 16, hundredths)
+    };
+    for &c in decimal(whole, &mut d) {
+        buf[n] = c;
+        n += 1;
+    }
+    if frac != 0 {
+        buf[n] = b'.';
+        buf[n + 1] = b'0' + (frac / 10) as u8;
+        n += 2;
+        if frac % 10 != 0 {
+            buf[n] = b'0' + (frac % 10) as u8;
+            n += 1;
+        }
+    }
+    &buf[..n]
+}
+
+/// Name a variable font's axes and the instance its pack holds, one note
+/// line: `<input>: note: variable font baked at wght 400 (100..900), ...`.
+fn note_variation(s: &mut State, pack: &[u8]) {
+    let Some(v) = gp::Pack::parse(pack).and_then(|p| p.variation()) else {
+        return;
+    };
+    let mut f = [0u8; 16];
+    let input = s.input;
+    put(s, &input[..s.input_len]);
+    let default = (0..v.axes()).all(|i| v.coordinate(i).is_some_and(|(_, c)| c == 0));
+    put(
+        s,
+        if default {
+            &b": note: variable font baked at its default instance:"[..]
+        } else {
+            &b": note: variable font baked at the instance:"[..]
+        },
+    );
+    for i in 0..v.axes() {
+        let (Some(a), Some((user, _))) = (v.axis(i), v.coordinate(i)) else {
+            break;
+        };
+        put(s, if i == 0 { b" " } else { b", " });
+        put(s, &a.tag.to_be_bytes());
+        put(s, b" ");
+        put(s, fixed(user, &mut f));
+        put(s, b" (");
+        put(s, fixed(a.min, &mut f));
+        put(s, b"..");
+        put(s, fixed(a.max, &mut f));
+        put(s, b")");
+    }
+    put(s, b"\n");
 }
 
 fn end(s: &mut State) {
@@ -708,22 +791,39 @@ fn step_bake(s: &mut State) {
     } else {
         None
     };
-    // The `palettes` text, copied to the heap for the bake (the state is
-    // borrowed for its reports meanwhile).
+    // The `palettes` and `variations` texts, copied to the heap for the
+    // bake (the state is borrowed for its reports meanwhile).
     let palettes_len = s.palettes_len;
-    let palettes_copy = unsafe { (sys.heap_alloc)(palettes_len.max(1) as u32) };
+    let variations_len = s.variations_len;
+    let palettes_copy = unsafe { (sys.heap_alloc)((palettes_len + variations_len).max(1) as u32) };
     if palettes_copy.is_null() {
         error(s, b"the baker's working buffers do not fit its heap");
         s.phase = PH_WRITE;
         return;
     }
-    // SAFETY: a fresh heap block of at least `palettes_len` bytes, freed
-    // after the bake.
-    let palettes = unsafe {
+    // SAFETY: a fresh heap block of at least `palettes_len +
+    // variations_len` bytes, freed after the bake.
+    let (palettes, variations) = unsafe {
         ptr::copy_nonoverlapping(s.palettes.as_ptr(), palettes_copy, palettes_len);
-        core::slice::from_raw_parts(palettes_copy as *const u8, palettes_len)
+        ptr::copy_nonoverlapping(
+            s.variations.as_ptr(),
+            palettes_copy.add(palettes_len),
+            variations_len,
+        );
+        (
+            core::slice::from_raw_parts(palettes_copy as *const u8, palettes_len),
+            core::slice::from_raw_parts(
+                palettes_copy.add(palettes_len) as *const u8,
+                variations_len,
+            ),
+        )
     };
     if let Err(why) = options::derived(palettes, |_| {}) {
+        refuse_option(s, why);
+        s.phase = PH_WRITE;
+        return;
+    }
+    if let Err(why) = options::variations(variations, |_, _| {}) {
         refuse_option(s, why);
         s.phase = PH_WRITE;
         return;
@@ -850,6 +950,7 @@ fn step_bake(s: &mut State) {
         current,
         palettes,
         palette: s.palette,
+        variations,
     };
     let mut cap = OUT_FIRST;
     loop {
@@ -893,10 +994,6 @@ fn step_bake(s: &mut State) {
                 let mut d = [0u8; 10];
                 begin(s);
                 match e {
-                    bake::BakeError::Font(ttf::FontError::Cff2) => put(
-                        s,
-                        b"CFF2 outlines (variable OpenType) are not baked: give a TrueType or CFF font",
-                    ),
                     bake::BakeError::Font(ttf::FontError::Operator { glyph, op }) => {
                         put(s, b"glyph ");
                         put(s, decimal(glyph as u32, &mut d));
@@ -934,9 +1031,14 @@ fn step_bake(s: &mut State) {
                         put(s, TABLES.get(t as usize));
                         put(s, b"` table");
                     }
+                    bake::BakeError::Font(ttf::FontError::Points { glyph }) => {
+                        put(s, b"glyph ");
+                        put(s, decimal(glyph as u32, &mut d));
+                        put(s, b" has more points than the baker holds");
+                    }
                     bake::BakeError::Font(ttf::FontError::NoOutlines) => put(
                         s,
-                        b"font has no outlines (no `glyf` or `CFF ` table): a bitmap-only font bakes as `rgba8`",
+                        b"font has no outlines (no `glyf`, `CFF ` or `CFF2` table): a bitmap-only font bakes as `rgba8`",
                     ),
                     bake::BakeError::GlyphTooLarge { glyph, ppem } => {
                         put(s, b"glyph ");
@@ -964,6 +1066,8 @@ fn step_bake(s: &mut State) {
     if s.code == 0 {
         let refused = scratch.refused;
         warn_refused(s, &refused);
+        let pack = unsafe { core::slice::from_raw_parts(s.out, s.out_len) };
+        note_variation(s, pack);
     }
     unsafe {
         (sys.heap_free)(inflate as *mut u8);

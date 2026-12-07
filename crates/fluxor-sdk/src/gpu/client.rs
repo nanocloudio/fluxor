@@ -163,6 +163,14 @@ pub enum ClientEvent<'a> {
     /// The provider answered a capability query. `min_align` and the rest are
     /// now readable from [`GpuClient`].
     Capabilities,
+    /// One page of the provider's program catalogue. `next_cursor` is zero
+    /// on the last page.
+    Catalogue {
+        tag: u32,
+        generation: u32,
+        next_cursor: u32,
+        entries: &'a [u8],
+    },
 }
 
 /// The producer's side of a GPU conversation.
@@ -179,10 +187,40 @@ pub struct GpuClient<'a> {
     pub min_align: u32,
     pub max_bindings: u32,
     pub features: u32,
+    /// The second feature word (`FEATURE2_*`).
+    pub features2: u32,
     pub max_workgroup: [u32; 3],
+    /// Distinct resources one submission may reference on this provider.
+    pub max_submission_resources: u32,
+    /// The catalogue generation a catalogue query must name.
+    pub catalogue_generation: u32,
     /// Set when the device epoch ended. The consumer's own names survive;
     /// nothing else does.
     pub lost: bool,
+}
+
+impl<'a> GpuClient<'a> {
+    /// A client over caller-owned tables, knowing nothing yet.
+    pub fn new(
+        resources: &'a mut [ClientResource],
+        programs: &'a mut [ClientProgram],
+        pending: &'a mut [Pending],
+    ) -> Self {
+        Self {
+            resources,
+            programs,
+            pending,
+            next_corr: 1,
+            min_align: 0,
+            max_bindings: 0,
+            features: 0,
+            features2: 0,
+            max_workgroup: [0; 3],
+            max_submission_resources: 0,
+            catalogue_generation: 0,
+            lost: false,
+        }
+    }
 }
 
 impl GpuClient<'_> {
@@ -370,31 +408,50 @@ impl GpuClient<'_> {
         self.arm(corr, PEND_BUFFER, slot as u16, usage).then_some(n)
     }
 
-    /// Create a named texture. The matching whole-texture view is minted
-    /// automatically once the handle arrives, exactly as for a buffer.
-    ///
-    /// The bytes the view spans are the contract's own accounting — four per
-    /// texel, whatever the format's actual width — so a view over a narrower
-    /// format covers more bytes than its texels occupy. That is the device
-    /// model's assumption, restated here rather than a second one invented.
+    /// Create a named simple 2D texture. The matching whole-texture view is
+    /// minted automatically once the handle arrives, exactly as for a buffer.
     pub fn create_texture(
         &mut self,
         out: &mut [u8],
         name: u32,
         spec: &TextureSpec,
     ) -> Option<usize> {
-        let size = u64::from(spec.width)
-            .checked_mul(u64::from(spec.height))?
-            .checked_mul(u64::from(spec.layers))?
-            .checked_mul(4)?;
+        self.create_texture_desc(out, name, &TextureDesc::from(*spec))
+    }
+
+    /// Create a named texture of any shape. The whole-texture view spans the
+    /// texture's exact bytes — every mip, layer and sample, sized by the
+    /// contract's format table — which is the device model's accounting too.
+    pub fn create_texture_desc(
+        &mut self,
+        out: &mut [u8],
+        name: u32,
+        desc: &TextureDesc,
+    ) -> Option<usize> {
+        let size = desc.bytes()?;
         let slot = self.resource_slot(name)?;
         self.resources[slot].size = size;
         self.resources[slot].buffer = HANDLE_NONE;
         self.resources[slot].view = HANDLE_NONE;
         let corr = self.corr();
-        let n = req_create_texture(out, corr, spec)?;
-        self.arm(corr, PEND_BUFFER, slot as u16, spec.usage)
+        let n = req_create_texture_desc(out, corr, desc)?;
+        self.arm(corr, PEND_BUFFER, slot as u16, desc.usage)
             .then_some(n)
+    }
+
+    /// Ask for one page of the provider's program catalogue, starting at
+    /// `cursor` (zero for the first page). The page arrives as
+    /// [`ClientEvent::Catalogue`] carrying `tag`, then the query finishes.
+    pub fn query_catalogue(
+        &mut self,
+        out: &mut [u8],
+        cursor: u32,
+        max_bytes: u32,
+        tag: u32,
+    ) -> Option<usize> {
+        let corr = self.corr();
+        let n = req_query_catalogue(out, corr, self.catalogue_generation, cursor, max_bytes)?;
+        self.arm(corr, PEND_WORK, CLIENT_NO_SLOT, tag).then_some(n)
     }
 
     /// Retire a named resource.
@@ -652,6 +709,11 @@ impl GpuClient<'_> {
                 self.min_align = le::u32_at(caps, CAPS_MIN_ALIGN).unwrap_or(0);
                 self.max_bindings = le::u32_at(caps, CAPS_MAX_BINDINGS).unwrap_or(0);
                 self.features = le::u32_at(caps, CAPS_FEATURES).unwrap_or(0);
+                self.features2 = le::u32_at(caps, CAPS_FEATURES2).unwrap_or(0);
+                self.max_submission_resources =
+                    le::u32_at(caps, CAPS_MAX_SUBMISSION_RESOURCES).unwrap_or(0);
+                self.catalogue_generation =
+                    le::u32_at(caps, CAPS_CATALOGUE_GENERATION).unwrap_or(0);
                 self.max_workgroup = [
                     le::u32_at(caps, CAPS_MAX_WORKGROUP_X).unwrap_or(0),
                     le::u32_at(caps, CAPS_MAX_WORKGROUP_Y).unwrap_or(0),
@@ -833,6 +895,29 @@ impl GpuClient<'_> {
                     ClientEvent::Failed {
                         tag,
                         reason: REASON_NOT_READY,
+                    },
+                    0,
+                )
+            }
+
+            Outcome::Catalogue {
+                corr,
+                generation,
+                next_cursor,
+                entries,
+            } => {
+                let Some(i) = self.find(corr) else {
+                    return (ClientEvent::Quiet, 0);
+                };
+                // The page is the answer; the query's completion follows and
+                // settles the pending entry.
+                let tag = self.pending[i].tag;
+                (
+                    ClientEvent::Catalogue {
+                        tag,
+                        generation,
+                        next_cursor,
+                        entries,
                     },
                     0,
                 )

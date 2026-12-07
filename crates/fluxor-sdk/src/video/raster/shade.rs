@@ -3,11 +3,14 @@
 //! inverse of the composed chain `M · T_record · P` and the pixel's point in
 //! paint space, the gradient parameter `t` of each kind (`linear_t`,
 //! `conical_t`, `sweep_t`), the extend modes and the stop interpolation,
-//! and a pattern's tiling. Everything is i64 at most; the lengths a pixel
-//! is measured against are reduced (`coverage::reduce`) before they are
-//! squared, so no input the validator admits can overflow.
+//! and a pattern's tiling. Everything is i64, except the conical
+//! quadratic, which is i128; the lengths a pixel is measured against are
+//! reduced before they are squared, so no input the validator admits can
+//! overflow.
 
-use super::coverage::{atan2, isqrt, reduce};
+use core::cell::Cell;
+
+use super::coverage::{atan2, isqrt};
 use super::round::{div255, Euclid};
 use super::source::Texels;
 use fluxor_abi::contracts::picture_pack::Palette;
@@ -93,36 +96,74 @@ pub enum Param {
 }
 
 /// The linear gradient from `p0` to `p1` at paint-space point `(sx, sy)`:
-/// `t = ((q · d') << 16) / (d' · d')`, `q` the offset from `p0` clamped to
-/// ±2^28, `d'` the direction `p1 − p0` reduced below 2^15. `p0 = p1` is
-/// `Last`.
+/// `t = ((q · d') << 16) / ((d' · d') << n)`, `q` the offset from `p0`
+/// clamped to ±2^28, `d' = d >> n` the direction `d = p1 − p0` halved the
+/// fewest `n` times that bring both components below 2^15 (arithmetic
+/// shift). `q` keeps its full precision and the `n` halvings return in the
+/// divisor, so `t` is `(q · d) / (d · d)` to the precision of `d'` at any
+/// length. `p0 = p1` is `Last`.
 pub fn linear_t(p0: [i32; 2], p1: [i32; 2], sx: i64, sy: i64) -> Option<Param> {
-    let mut d = [
-        i64::from(p1[0]) - i64::from(p0[0]),
-        i64::from(p1[1]) - i64::from(p0[1]),
-    ];
-    if d == [0, 0] {
-        return Some(Param::Last);
+    Some(Linear::of(p0, p1).t(sx, sy))
+}
+
+/// A linear gradient's line, reduced once: `p0`, `d'` and the divisor
+/// `(d' · d') << n` (0 for `p0 = p1`). [`linear_t`] is `Linear::of` then
+/// `t`; a shader keeps the `Linear` and pays only `t` a pixel.
+#[derive(Clone, Copy)]
+struct Linear {
+    p0: [i64; 2],
+    d: [i64; 2],
+    den: i64,
+}
+
+impl Linear {
+    fn of(p0: [i32; 2], p1: [i32; 2]) -> Linear {
+        let mut d = [
+            i64::from(p1[0]) - i64::from(p0[0]),
+            i64::from(p1[1]) - i64::from(p0[1]),
+        ];
+        let p0 = [i64::from(p0[0]), i64::from(p0[1])];
+        if d == [0, 0] {
+            return Linear { p0, d, den: 0 };
+        }
+        let mut n = 0;
+        while d.iter().any(|v| v.unsigned_abs() >= LINEAR_REDUCED as u64) {
+            d = [d[0] >> 1, d[1] >> 1];
+            n += 1;
+        }
+        Linear {
+            p0,
+            d,
+            den: (d[0] * d[0] + d[1] * d[1]) << n,
+        }
     }
-    while d.iter().any(|v| v.unsigned_abs() >= LINEAR_REDUCED as u64) {
-        d = [d[0] >> 1, d[1] >> 1];
+
+    fn t(&self, sx: i64, sy: i64) -> Param {
+        if self.den == 0 {
+            return Param::Last;
+        }
+        let q = [clamp_offset(sx - self.p0[0]), clamp_offset(sy - self.p0[1])];
+        let num = q[0] * self.d[0] + q[1] * self.d[1];
+        Param::At((num << 16).div_by(self.den))
     }
-    let q = [
-        clamp_offset(sx - i64::from(p0[0])),
-        clamp_offset(sy - i64::from(p0[1])),
-    ];
-    let num = q[0] * d[0] + q[1] * d[1];
-    let den = d[0] * d[0] + d[1] * d[1];
-    Some(Param::At((num << 16).div_by(den)))
 }
 
 /// The two-point conical gradient from circle `(c0, r0)` to `(c1, r1)` at
-/// `(sx, sy)`: with `dc = c1 − c0`, `dr = r1 − r0`, `q` the offset from
-/// `c0` (clamped to ±2^28), all four reduced together below 2^14, `A = dc
-/// · dc − dr²`, `B = q · dc + r0 dr`, `Cc = q · q − r0²`; `s` solves `A s²
-/// − 2 B s + Cc = 0` (16.16, floor), the larger root with `r0 + s dr >= 0`
-/// winning, else the smaller if it qualifies, else `None`. `A = 0`: `s =
-/// Cc / 2B` (`None` when `B = 0`). Identical circles are `Last`.
+/// `(sx, sy)`, the canvas rule: `t` is the largest `s` whose circle
+/// `(c0 + s dc, r0 + s dr)` passes through the point with a radius `>= 0`;
+/// none is transparent (outside the cone of a focal point on or outside the
+/// end circle). With `dc = c1 − c0`, `dr = r1 − r0`, `q` the offset from `c0`
+/// (clamped to ±2^28), all six reduced together below 2^28 (at most a shift
+/// or two: coordinates lie within `PATH_COORD_MAX`), and in i128: `A = dc ·
+/// dc − dr²`, `B = q · dc + r0 dr`, `Cc = q · q − r0²`; `s` solves `A s² −
+/// 2 B s + Cc = 0`. The roots are taken without cancellation: `D = B² −
+/// A Cc` (`< 0`: none), `Q = B + sign(B) isqrt(D)` (sign(0) = +), the roots
+/// `Q / A` and `Cc / Q`, each 16.16 by `Euclid` division and saturated to
+/// ±2^62; so a focal point within any distance of the end circle (`A`
+/// near 0) keeps its finite root to full precision. `A = 0`: the one root
+/// `Cc / 2B` (`None` when `B = 0`); `Q = 0` (`B = D = 0`): the double root
+/// 0. The larger root with `r0 + s dr >= 0` wins, else the smaller if it
+/// qualifies, else `None`. Identical circles are `Last`.
 pub fn conical_t(c0: [i32; 2], r0: i32, c1: [i32; 2], r1: i32, sx: i64, sy: i64) -> Option<Param> {
     let dc = [
         i64::from(c1[0]) - i64::from(c0[0]),
@@ -140,26 +181,34 @@ pub fn conical_t(c0: [i32; 2], r0: i32, c1: [i32; 2], r1: i32, sx: i64, sy: i64)
         i64::from(r0),
         dr,
     ];
-    reduce(&mut v);
-    let [qx, qy, dcx, dcy, r0, dr] = v;
+    while v.iter().any(|x| x.unsigned_abs() >= CONICAL_REDUCED as u64) {
+        for x in v.iter_mut() {
+            *x >>= 1;
+        }
+    }
+    let [qx, qy, dcx, dcy, r0, dr] = v.map(i128::from);
     let a = dcx * dcx + dcy * dcy - dr * dr;
     let b = qx * dcx + qy * dcy + r0 * dr;
     let c = qx * qx + qy * qy - r0 * r0;
-    let valid = |s: i64| (r0 << 16) + s * dr >= 0;
+    let valid = |s: i64| (r0 << 16) + i128::from(s) * dr >= 0;
     if a == 0 {
         if b == 0 {
             return None;
         }
-        let s = (c << 16).div_by(2 * b);
+        let s = fixed_ratio(c, 2 * b);
         return valid(s).then_some(Param::At(s));
     }
     let disc = b * b - a * c;
     if disc < 0 {
         return None;
     }
-    let root = i64::from(isqrt(disc as u64));
-    let s1 = ((b + root) << 16).div_by(a);
-    let s2 = ((b - root) << 16).div_by(a);
+    let root = isqrt128(disc as u128) as i128;
+    let q = if b >= 0 { b + root } else { b - root };
+    let (s1, s2) = if q == 0 {
+        (0, 0)
+    } else {
+        (fixed_ratio(q, a), fixed_ratio(c, q))
+    };
     let (hi, lo) = (s1.max(s2), s1.min(s2));
     if valid(hi) {
         Some(Param::At(hi))
@@ -168,6 +217,46 @@ pub fn conical_t(c0: [i32; 2], r0: i32, c1: [i32; 2], r1: i32, sx: i64, sy: i64)
     } else {
         None
     }
+}
+
+/// The lengths a conical gradient's terms are reduced below: their products
+/// stay under 2^57 and the discriminant under 2^118.
+const CONICAL_REDUCED: i64 = 1 << 28;
+
+/// The most a conical root's `t` is, either sign: past it the root is as
+/// far as the extend modes can tell.
+const T_SATURATED: i128 = 1 << 62;
+
+/// `(n << 16) / d`, Euclidean, saturated to ±`T_SATURATED` (0 for `d =
+/// 0`, which no caller passes). Checked, so it carries no panic path.
+fn fixed_ratio(n: i128, d: i128) -> i64 {
+    let q = (n << 16).checked_div_euclid(d).unwrap_or(0);
+    #[allow(
+        clippy::manual_clamp,
+        reason = "the conical root saturates to ±T_SATURATED; `clamp` would link its panic into every module"
+    )]
+    let t = q.max(-T_SATURATED).min(T_SATURATED);
+    t as i64
+}
+
+/// The square root of `v`, rounded down.
+fn isqrt128(v: u128) -> u64 {
+    if v <= u128::from(u64::MAX) {
+        return u64::from(isqrt(v as u64));
+    }
+    let mut rem = v;
+    let mut root = 0u128;
+    let mut bit = 1u128 << 126;
+    while bit != 0 {
+        if rem >= root + bit {
+            rem -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root as u64
 }
 
 /// The sweep gradient about `c` from angle `start` to `end` (1/65,536
@@ -226,17 +315,36 @@ pub struct Sample {
     pub premultiplied: bool,
 }
 
+/// The most stops a shader tables; a paint with more reads its stops a
+/// pixel (the same values).
+const STOP_TABLE: usize = 16;
+
+/// A paint's stops resolved once: each offset and its value in the
+/// interpolation space.
+#[derive(Clone, Copy)]
+struct Stops {
+    n: usize,
+    offset: [i64; STOP_TABLE],
+    value: [[u32; 4]; STOP_TABLE],
+}
+
 /// The state's paint evaluated at device pixels: the record, the inverse
 /// of its chain into paint space, the current colour its current-colour
 /// stops take, the palette its palette stops take (a picture pack's
-/// gradient), and a pattern's texels.
-#[derive(Clone, Copy)]
+/// gradient), and a pattern's texels; with what a pixel would otherwise
+/// recompute (the stops, a linear gradient's reduced line) resolved once,
+/// and the last gradient colour by its `t` (a row of a vertical gradient
+/// has one `t`).
+#[derive(Clone)]
 pub struct Shader<'a> {
     paint: Paint<'a>,
     inverse: Inverse,
     current: Colour,
     palette: Option<Palette<'a>>,
     texels: Option<Texels<'a>>,
+    stops: Option<Stops>,
+    linear: Option<Linear>,
+    last: Cell<Option<(i64, [u32; 4])>>,
 }
 
 impl<'a> Shader<'a> {
@@ -250,20 +358,49 @@ impl<'a> Shader<'a> {
         current: Colour,
         texels: Option<Texels<'a>>,
     ) -> Option<Shader<'a>> {
-        Some(Shader {
+        let linear = match paint.geometry {
+            Geometry::Linear { x0, y0, x1, y1 } => Some(Linear::of([x0, y0], [x1, y1])),
+            _ => None,
+        };
+        let mut shader = Shader {
             paint,
             inverse: Inverse::of(chain)?,
             current,
             palette: None,
             texels,
-        })
+            stops: None,
+            linear,
+            last: Cell::new(None),
+        };
+        shader.stops = shader.table();
+        Some(shader)
     }
 
     /// This shader resolving palette stops through `palette` (the pack's
     /// palette the state's PALETTE selects).
     pub fn with_palette(mut self, palette: Option<Palette<'a>>) -> Self {
         self.palette = palette;
+        self.stops = self.table();
+        self.last.set(None);
         self
+    }
+
+    /// The stops resolved, when they fit the table.
+    fn table(&self) -> Option<Stops> {
+        let n = self.paint.count();
+        if n > STOP_TABLE {
+            return None;
+        }
+        let mut t = Stops {
+            n,
+            offset: [0; STOP_TABLE],
+            value: [[0; 4]; STOP_TABLE],
+        };
+        for i in 0..n {
+            t.offset[i] = self.read_offset(i);
+            t.value[i] = self.read_value(i);
+        }
+        Some(t)
     }
 
     /// The colour a stop resolves to, straight: an RGBA stop its own, a
@@ -295,6 +432,21 @@ impl<'a> Shader<'a> {
 
     /// A stop's value in the interpolation space.
     fn stop_value(&self, i: usize) -> [u32; 4] {
+        match &self.stops {
+            Some(t) if i < t.n => t.value[i],
+            _ => self.read_value(i),
+        }
+    }
+
+    fn offset(&self, i: usize) -> i64 {
+        match &self.stops {
+            Some(t) if i < t.n => t.offset[i],
+            _ => self.read_offset(i),
+        }
+    }
+
+    /// Stop `i`'s value, read from the record.
+    fn read_value(&self, i: usize) -> [u32; 4] {
         let Some(stop) = self.paint.stop(i) else {
             return [0; 4];
         };
@@ -311,15 +463,18 @@ impl<'a> Shader<'a> {
         }
     }
 
-    fn offset(&self, i: usize) -> i64 {
+    /// Stop `i`'s offset, read from the record.
+    fn read_offset(&self, i: usize) -> i64 {
         self.paint.stop(i).map_or(0, |s| i64::from(s.offset))
     }
 
-    /// The gradient's colour at parameter `t` (the STOPS rule): `t` is
-    /// extended over the stops' span, `t' = hi` takes the last stop, and
-    /// the segment `off_i <= t' < off_{i+1}` interpolates with `f = ((t' −
-    /// off_i) << 16) / (off_{i+1} − off_i)`, `(v_i (65536 − f) + v_{i+1} f +
-    /// 2^15) >> 16` per channel.
+    /// The gradient's colour at parameter `t` (the STOPS rule): under pad,
+    /// `t < lo` takes the first stop and `t >= hi` the last; otherwise `t`
+    /// is extended over the stops' span, `t' = hi` takes the last stop, and
+    /// the segment `off_i <= t' < off_{i+1}` (the last such `i`, so of stops
+    /// sharing an offset the later one begins there) interpolates with `f =
+    /// ((t' − off_i) << 16) / (off_{i+1} − off_i)`, `(v_i (65536 − f) +
+    /// v_{i+1} f + 2^15) >> 16` per channel.
     fn gradient(&self, t: Param) -> [u32; 4] {
         let n = self.paint.count();
         if n == 0 {
@@ -333,6 +488,9 @@ impl<'a> Shader<'a> {
         let (lo, hi) = (self.offset(0), self.offset(last));
         if hi == lo {
             return self.stop_value(if t < lo { 0 } else { last });
+        }
+        if t < lo && self.paint.extend != EXTEND_REPEAT && self.paint.extend != EXTEND_REFLECT {
+            return self.stop_value(0);
         }
         let t = extended(t, lo, hi, self.paint.extend);
         if t >= hi {
@@ -410,7 +568,10 @@ impl<'a> Shader<'a> {
     pub fn at(&self, px: i32, py: i32) -> Option<Sample> {
         let (sx, sy) = self.inverse.at(px, py);
         let t = match self.paint.geometry {
-            Geometry::Linear { x0, y0, x1, y1 } => linear_t([x0, y0], [x1, y1], sx, sy)?,
+            Geometry::Linear { x0, y0, x1, y1 } => match &self.linear {
+                Some(l) => l.t(sx, sy),
+                None => linear_t([x0, y0], [x1, y1], sx, sy)?,
+            },
             Geometry::Radial {
                 cx0,
                 cy0,
@@ -427,8 +588,19 @@ impl<'a> Shader<'a> {
                 });
             }
         };
+        let v = match t {
+            Param::At(t) => match self.last.get() {
+                Some((was, v)) if was == t => v,
+                _ => {
+                    let v = self.gradient(Param::At(t));
+                    self.last.set(Some((t, v)));
+                    v
+                }
+            },
+            Param::Last => self.gradient(t),
+        };
         Some(Sample {
-            v: self.gradient(t),
+            v,
             premultiplied: self.paint.premultiplied,
         })
     }

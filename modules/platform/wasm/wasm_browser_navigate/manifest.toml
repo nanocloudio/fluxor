@@ -1,0 +1,32 @@
+version = "1.0.0"
+hardware_targets = ["wasm"]
+
+# Browser navigation. The kernel steps in a Worker, where no module reaches
+# the page's location; this module carries a request to navigate to the
+# page, which follows it.
+#
+# `requests` takes FMP `navigate` messages, payload `[target: u8][url]`:
+# target 0 opens the URL in this tab, 1 in a new tab; the URL is UTF-8, at
+# most 2048 bytes, absolute or relative to the document. Any other message
+# type is ignored, so a producer's whole command stream may be wired here.
+# A message with another target byte, a URL that is not UTF-8 or one past
+# the bound is dropped and logged.
+#
+# The page resolves the URL against the document's and follows only an
+# http or https result, dropping and logging any other scheme. A new tab is
+# opened `noopener`, and only while the page holds the user activation of
+# the input that caused it (the pointer or key event forwarded to the
+# kernel moments before); without one the URL opens in this tab.
+
+[[ports]]
+name = "requests"
+direction = "input"
+content_type = "FmpMessage"
+required = true
+
+[commands]
+accepts = ["navigate"]
+
+# Module-scope observability — exempt.
+[observability]
+exempt = "browser-API shim (wasm) — observed via browser devtools; hands navigation requests to the page, not a measurable on-device byte stream"
