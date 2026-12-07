@@ -6442,6 +6442,75 @@ mod dynamic_capacity_tests {
         );
     }
 
+    /// A type's `[capacities] heap_cap` is its instances' default heap cap
+    /// (params tag 0xEF), in a node graph and a workload's params alike; an
+    /// explicit `heap.arena_bytes` overrides it, above or below.
+    #[test]
+    fn heap_cap_is_the_type_s_default_instance_cap() {
+        let mut m = Manifest::default();
+        m.capacities
+            .insert(crate::manifest::HEAP_CAP_KEY.into(), 16 * 1024 * 1024);
+        let plan = HeapPlan::default();
+        let module = json!({"name": "store_big"});
+        assert_eq!(
+            instance_heap_cap("store_big", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
+            Some(16 * 1024 * 1024)
+        );
+        let params = crate::config::insert_heap_tags(Vec::new(), &module, "store_big", Some(&m), &plan)
+            .expect("heap tags");
+        let cap: u32 = 16 * 1024 * 1024;
+        assert!(
+            params
+                .windows(6)
+                .any(|w| w[..2] == [0xEF, 4] && w[2..] == cap.to_le_bytes()),
+            "a workload instance carries the type's cap: {params:x?}"
+        );
+        assert!(
+            !params.windows(3).any(|w| w == [0xEE, 1, 1]),
+            "the heap grows; it is not committed whole: {params:x?}"
+        );
+        for n in [32 * 1024 * 1024u32, 65536] {
+            let explicit = json!({"name": "store_big", "heap": {"arena_bytes": n}});
+            assert_eq!(
+                instance_heap_cap("store_big", &explicit, Some(&m), &tlv_of(&[]), &plan, &[])
+                    .unwrap(),
+                Some(n),
+                "the graph's figure wins"
+            );
+        }
+        // A type without one leaves the cap to the declared arena.
+        assert_eq!(
+            instance_heap_cap("kv", &module, Some(&Manifest::default()), &tlv_of(&[]), &plan, &[])
+                .unwrap(),
+            None
+        );
+    }
+
+    /// With `heap_per_demand`, `heap_cap` is a floor for the growth room:
+    /// the larger of it and the rule's figure holds, in the counting pass's
+    /// placeholder and the final cap alike.
+    #[test]
+    fn heap_cap_and_heap_per_demand_take_the_larger() {
+        let module = json!({"name": "kv"});
+        for counting in [false, true] {
+            let plan = HeapPlan {
+                ceilings: [("store_subs".to_string(), 100u64)].into(),
+                counting,
+            };
+            let figure = if counting { 4096 } else { 4096 + 64 * 100 };
+            for (heap_cap, want) in [(16384u32, 16384u32), (5000, figure)] {
+                let mut m = per_demand_store(64, Some(4096));
+                m.capacities
+                    .insert(crate::manifest::HEAP_CAP_KEY.into(), heap_cap);
+                assert_eq!(
+                    instance_heap_cap("kv", &module, Some(&m), &tlv_of(&[]), &plan, &[]).unwrap(),
+                    Some(want.max(if counting { heap_cap } else { 0 })),
+                    "counting {counting}, heap_cap {heap_cap}"
+                );
+            }
+        }
+    }
+
     /// `heap_per_param` adds `bytes_each` × the instance's own count param to
     /// the type's figure: the param's value when the graph sets it, its
     /// schema default when not; an explicit `arena_bytes` below the derived

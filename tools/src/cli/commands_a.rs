@@ -591,7 +591,9 @@ fn check_state_budget(
     let arena = arena.saturating_sub(bridged);
     let mut total = 0u64;
     let mut unknown: Vec<&str> = Vec::new();
-    let mut rows: Vec<(String, u64)> = Vec::new();
+    // (row, bytes charged, the heap cap above the charge where the heap
+    // grows into room the budget does not hold).
+    let mut rows: Vec<(String, u64, Option<u64>)> = Vec::new();
     // A gated module on an MPU target takes its whole private region — its
     // stack, state and heap as one allocation the planner shapes — from the
     // state arena, so that is what it is charged.
@@ -627,7 +629,7 @@ fn check_state_budget(
                 fluxor_contracts::host_provider::STATE_BYTES,
             ));
             total += bytes;
-            rows.push((name_of(hash), bytes));
+            rows.push((name_of(hash), bytes, None));
             continue;
         }
         let Some(m) = by_hash.get(&hash) else {
@@ -651,7 +653,7 @@ fn check_state_budget(
             let stack_slab = 4096 + u64::from(target.isolated_stack_kb.unwrap_or(0)) * 1024;
             let bytes = iso_carve(state) + if heap > 0 { iso_carve(heap) } else { 0 } + stack_slab;
             total += bytes;
-            rows.push((format!("{} (isolated)", m.name), bytes));
+            rows.push((format!("{} (isolated)", m.name), bytes, None));
             continue;
         }
         let bytes = match mpu {
@@ -663,11 +665,13 @@ fn check_state_budget(
                 model,
             ),
             _ if state == 0 && kernel.module_host.is_none() => 0,
+            // The kernel commits a gated module's heap whole (only an
+            // ungated one grows), as it does a raw one.
             _ => kernel.module(
                 state,
                 heap,
                 m.manifest.arena_bytes as u64,
-                raw_arena(params),
+                raw_arena(params) || gated,
             ),
         };
         if bytes == 0 {
@@ -675,7 +679,10 @@ fn check_state_budget(
         } else {
             total += bytes;
         }
-        rows.push((m.name.clone(), bytes));
+        // A gated heap is committed whole, wherever it sits.
+        let grows = !gated
+            && kernel.grows_past(heap, m.manifest.arena_bytes as u64, raw_arena(params));
+        rows.push((m.name.clone(), bytes, grows.then_some(heap)));
     }
     // Elastic grants come from the state arena too, up to the plan's
     // `elastic_region` ceiling: the graph's own entry, else the kernel's
@@ -688,7 +695,7 @@ fn check_state_budget(
         .unwrap_or(0);
     if elastic > 0 {
         total += elastic;
-        rows.push(("elastic grants".to_owned(), elastic));
+        rows.push(("elastic grants".to_owned(), elastic, None));
     }
     rows.sort_by(|a, b| b.1.cmp(&a.1));
 
@@ -698,11 +705,11 @@ fn check_state_budget(
         if envelope { ", capacity envelope" } else { "" },
         arena
     );
-    for (name, bytes) in &rows {
-        if *bytes == 0 {
-            println!("  {name:<20} unknown");
-        } else {
-            println!("  {name:<20} {bytes:>9}");
+    for (name, bytes, cap) in &rows {
+        match cap {
+            _ if *bytes == 0 => println!("  {name:<20} unknown"),
+            Some(cap) => println!("  {name:<20} {bytes:>9} (cap {cap})"),
+            None => println!("  {name:<20} {bytes:>9}"),
         }
     }
     let pct = if arena > 0 { total * 100 / arena } else { 0 };
@@ -809,6 +816,13 @@ impl KernelCarves {
             None => 0,
         };
         state_carve(state) + heap_carve
+    }
+
+    /// Whether a heap of cap `heap` over a declared heap of `declared` bytes
+    /// grows past what [`Self::module`] charges: an elastic, not raw, heap
+    /// whose cap is above its declaration.
+    fn grows_past(&self, heap: u64, declared: u64, raw: bool) -> bool {
+        self.module_host.is_none() && self.elastic.is_some() && !raw && heap > declared
     }
 }
 
@@ -2044,7 +2058,7 @@ fn cmd_node_image(
 #[cfg(test)]
 mod state_budget_tests {
     use super::{
-        check_program_regions, check_stack_budget, check_state_budget, image_overflow_refusal,
+        check_program_regions, check_stack_budget, KernelCarves, check_state_budget, image_overflow_refusal,
         program_section_placements,
     };
     use crate::manifest::Manifest;
@@ -2615,6 +2629,37 @@ mod state_budget_tests {
             let short = json!({"capacity": {"state_arena": need - 1}});
             check_state_budget(&mods, &short, graph, &target).expect_err("a byte short");
         }
+    }
+
+    /// A type's `heap_cap` reaches the budget as the instance's cap (tag
+    /// 0xEF): an elastic profile charges the declared arena and grows into
+    /// the cap unbudgeted; a profile that commits heaps whole (RP) charges
+    /// the cap; a gated heap is committed whole wherever it sits.
+    #[test]
+    fn a_heap_cap_is_charged_where_the_kernel_commits_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let carves = |t: &crate::target::TargetDescriptor| KernelCarves {
+            commits_heaps: crate::capacity::kernel_commits_heaps(t.runtime()),
+            elastic: crate::capacity::kernel_elastic_heaps(t.runtime()),
+            module_host: crate::capacity::kernel_module_host(t.runtime()),
+        };
+        let (declared, cap) = (65536u64, 16u64 * 1024 * 1024);
+        let host = carves(&host_target());
+        assert_eq!(
+            host.module(128, cap, declared, false),
+            carve(128) + carve(declared as u32)
+        );
+        assert!(host.grows_past(cap, declared, false));
+        assert_eq!(host.module(128, cap, declared, true), carve(128) + carve(cap as u32));
+        assert!(!host.grows_past(cap, declared, true));
+        assert!(!host.grows_past(declared, declared, false));
+        let pico = carves(&crate::target::load_target("pico2w", &root).expect("pico2w target"));
+        let (declared, cap) = (4096u64, 65536u64);
+        assert_eq!(
+            pico.module(128, cap, declared, false),
+            carve(128) + carve(cap as u32)
+        );
+        assert!(!pico.grows_past(cap, declared, false));
     }
 
     /// A type stating both per-unit rules (a store: counted tables and a

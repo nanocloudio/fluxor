@@ -156,7 +156,8 @@ into the signed manifest:
 fluxor_rt::module_facts! { state: ModuleState, arena: 4096 } // a 4 KB heap
 ```
 
-That figure is the module TYPE's default cap. Modules without it receive no
+That figure is the module TYPE's working set, and its default cap unless the
+type states a larger one (`heap_cap`, below). Modules without it receive no
 heap, unless the graph gives an instance one (below).
 
 ### Per-instance cap: `heap.arena_bytes`
@@ -176,6 +177,54 @@ tools pack it as params tag `0xEF` (a u32 LE) beside the other per-module
 kernel tags, in a node graph's module entry and a workload module's params
 alike; the kernel reads it before it sizes the heap. It is not a node tag: a
 workload module may set it, and its owner is charged for it.
+
+### Type default cap: `[capacities] heap_cap`
+
+A type that usually holds little but occasionally one large object (a store
+that reads or stamps one object whole) states its working set as its arena
+and the room it may grow into as its default instance cap:
+
+```rust
+fluxor_rt::module_facts! { state: ModuleState, arena: 65536 } // the working set
+```
+
+```toml
+[capacities]
+heap_cap = 16777216            # per ABI like any capacity: { default = ..., thumbv6m = ... }
+```
+
+The composer writes the type's `heap_cap` as every instance's tag `0xEF`, in
+a node graph and a workload alike, so no graph repeats `heap.arena_bytes` on
+each instance. A `[[variant]]` may restate it under `[variant.capacities]`.
+
+- **Working set and cap.** The declared arena is what the kernel commits at
+  instantiation and the build charges; `heap_cap` is how far the heap may
+  grow past it.
+- **Elastic profiles** (the process hosts, bcm2712, UEFI): growth is carved on demand and
+  is not budgeted. The `State arena` report shows the cap beside the charge
+  (`store_big   69632 (cap 16777216)`). A heap that cannot grow fails
+  loudly, as any elastic growth does.
+- **Committed profiles** (RP, wasm) and gated modules: the heap is one
+  segment, the whole cap, committed and charged at instantiation. A
+  `heap_cap` there costs its full size per instance.
+- **Growth is kept.** Segments return to the state arena when the module is
+  torn down, not when an allocation is freed: an instance that once grew to
+  its cap holds that room for its life.
+- **Owners.** An owner is charged an instance's cap, not its working set.
+
+Precedence, highest first: the instance's explicit `heap.arena_bytes`; the
+larger of `heap_cap` and the figure the type's `heap_per_demand` rule
+derives (`heap_cap` is a floor for the growth room, never a ceiling on what
+the plan needs); the declared arena. An explicit `heap.arena_bytes` below
+the type's `heap_cap` holds, with a warning: the type says its instances may
+need that room.
+
+`pack` refuses a `heap_cap` at or below the declared arena (it would leave
+nothing to grow into, and below it would shrink the working set), and on a
+type that declares no arena. The manifest refuses it on a type whose heap is
+committed whole (`raw_arena`, `heap_from_params`, `heap_per_param`,
+`heap_when_wired`): such a heap would be charged the whole cap, so a default
+cap would cost more, not less.
 
 ### Derived cap: `[capacities] heap_from_params`
 

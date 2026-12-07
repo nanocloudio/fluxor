@@ -1763,6 +1763,12 @@ fn instance_heap_cap(
         .and_then(|v| heap_arena_bytes(v).ok());
     let rule = manifest.and_then(|m| m.heap_from_params.as_ref());
     let bytes = rule.map_or(0, |r| r.declared_bytes(tlv));
+    // The type's default instance cap (`[capacities] heap_cap`): a floor
+    // for the room above the declared arena, never a ceiling on what the
+    // rules derive.
+    let type_cap = manifest
+        .and_then(|m| m.capacities.get(crate::manifest::HEAP_CAP_KEY))
+        .copied();
     // The type's figure before any per-demand bytes: the heap rule's (its
     // `base` while the params fit `included`), else `heap_per_demand.base`.
     let type_figure = || {
@@ -1786,9 +1792,23 @@ fn instance_heap_cap(
     if plan.counting && manifest.is_some_and(|m| m.heap_per_demand.is_some()) {
         return match explicit {
             Some(n) => Ok(Some(n)),
-            None => type_figure().map(to_cap).transpose(),
+            None => type_figure()
+                .map(|f| f.max(type_cap.map_or(0, u64::from)))
+                .map(to_cap)
+                .transpose(),
         };
     }
+    // An explicit cap below the type's: the graph's figure holds, but the
+    // type says its instances may need that room.
+    let warn_below_type_cap = |n: u32| {
+        if let Some(cap) = type_cap.filter(|&cap| n < cap) {
+            eprintln!(
+                "warning: module '{name}': heap.arena_bytes = {n} is below the {cap} B its type \
+                 may grow to (`[capacities] heap_cap`); the instance cannot take what its type \
+                 may need. Raise it, or drop it to let the type's cap hold."
+            );
+        }
+    };
     // The bytes the per-unit rules add, and what they are for: a pool's
     // planned ceiling (`heap_per_demand`) and the instance's own count params
     // (`heap_per_param`), summed when a type states both.
@@ -1849,7 +1869,11 @@ fn instance_heap_cap(
         })
         .filter(|&(extra, ..)| extra > 0);
     if rule.is_none() && per_unit.is_none() {
-        return Ok(explicit);
+        if let Some(n) = explicit {
+            warn_below_type_cap(n);
+            return Ok(Some(n));
+        }
+        return Ok(type_cap);
     }
     // The figure the rules derive, `None` while the type's own cap holds it.
     let derived = match &per_unit {
@@ -1876,12 +1900,18 @@ fn instance_heap_cap(
                 );
             }
         }
+        warn_below_type_cap(n);
         return Ok(Some(n));
     }
-    let Some(cap) = derived else {
+    let floor = type_cap.map(u64::from).filter(|&t| derived.is_none_or(|d| t > d));
+    let Some(cap) = floor.or(derived) else {
         return Ok(None);
     };
     let cap = to_cap(cap)?;
+    if floor.is_some() {
+        eprintln!("  heap: '{name}' cap {cap} B, its type's `heap_cap`");
+        return Ok(Some(cap));
+    }
     match &per_unit {
         Some((extra, what, _)) => {
             eprintln!("  heap: '{name}' cap {cap} B, {extra} B of it for {what}")
@@ -1931,7 +1961,7 @@ fn patch_heap_cap(
 
 /// The smallest heap cap the kernel can make a heap of: one block header and
 /// one minimum allocation (`kernel::mem::heap`).
-const MIN_HEAP_ARENA_BYTES: u64 = 24;
+const MIN_HEAP_ARENA_BYTES: u64 = crate::manifest::MIN_HEAP_CAP_BYTES;
 
 /// A module entry's `heap.arena_bytes`: this instance's heap cap, in bytes,
 /// overriding the module type's declared arena. It travels as params tag

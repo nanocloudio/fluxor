@@ -4438,6 +4438,43 @@ impl Manifest {
                         .map(|v| (format!("variant.{}.capacities", v.name), &v.capacities)),
                 )
                 .collect();
+        // `heap_cap` is the growth room above a heap the kernel commits only
+        // in part. A type whose heap is committed whole (it reads its arena
+        // raw, or a rule sizes its heap from its params) would be charged
+        // the whole cap, so a default cap there costs more, not less.
+        let module_raw = capacities.get("raw_arena").is_some_and(|&v| v != 0);
+        let raw_rule = if heap_from_params.is_some() {
+            Some(HEAP_FROM_PARAMS_KEY)
+        } else if heap_per_param.is_some() {
+            Some(HEAP_PER_PARAM_KEY)
+        } else if !heap_when_wired.is_empty() {
+            Some(HEAP_WHEN_WIRED_KEY)
+        } else {
+            None
+        };
+        for (scope, table) in &scopes {
+            let Some(&cap) = table.get(HEAP_CAP_KEY) else {
+                continue;
+            };
+            if u64::from(cap) < MIN_HEAP_CAP_BYTES {
+                return Err(Error::Module(format!(
+                    "{scope}.{HEAP_CAP_KEY} = {cap} is below the {MIN_HEAP_CAP_BYTES} bytes a \
+                     heap needs for one allocation"
+                )));
+            }
+            let raw = if module_raw || table.get("raw_arena").is_some_and(|&v| v != 0) {
+                Some("raw_arena")
+            } else {
+                raw_rule
+            };
+            if let Some(key) = raw {
+                return Err(Error::Module(format!(
+                    "{scope}.{HEAP_CAP_KEY}: the module's heap is committed whole \
+                     (`[capacities] {key}`), so a default cap would be charged in full rather \
+                     than grown into; size the heap with that rule, or drop `{HEAP_CAP_KEY}`"
+                )));
+            }
+        }
         // The demand rule counts its pool per instance in place of the type's
         // constant, so one table states one figure per pool.
         for rule in &demand_from_params {
@@ -5910,6 +5947,13 @@ const HEAP_PER_DEMAND_KEY: &str = "heap_per_demand";
 const HEAP_PER_PARAM_KEY: &str = "heap_per_param";
 /// The `[capacities]` key that holds the wired-port heap rules.
 const HEAP_WHEN_WIRED_KEY: &str = "heap_when_wired";
+/// The `[capacities]` key of the module type's default instance heap cap:
+/// the room an instance's heap may grow into above the declared arena
+/// (`module_facts!`'s `arena:`), which stays its working set.
+pub const HEAP_CAP_KEY: &str = "heap_cap";
+/// The smallest heap the kernel can make: one block header and one minimum
+/// allocation (`kernel::mem::heap`).
+pub const MIN_HEAP_CAP_BYTES: u64 = 24;
 
 /// What one `[capacities]` table resolves to: its plain capacities and the
 /// rules it states (`demand_from_params` and `heap_per_demand` at module
@@ -6481,6 +6525,59 @@ mod tests {
         )
         .expect("the class parses");
         assert_eq!(m.hardware_targets, class);
+    }
+
+    /// `[capacities] heap_cap` is a plain capacity, per ABI like any other
+    /// and restatable by a variant; a type whose heap is committed whole
+    /// (raw arena use, or a rule sizing it from params or wired ports) is
+    /// refused one, naming the rule.
+    #[test]
+    fn heap_cap_is_refused_where_the_heap_is_committed_whole() {
+        let parse = |caps: &str| {
+            Manifest::from_toml_str_for_target(
+                &format!(
+                    "version = \"0.1.0\"\n[[ports]]\nname = \"rx\"\ndirection = \"input\"\n\
+                     index = 0\ncontent_type = \"OctetStream\"\n{caps}"
+                ),
+                Some("thumbv8m"),
+            )
+        };
+        let m = parse("[capacities]\nheap_cap = { default = 16777216, thumbv8m = 65536 }\n")
+            .expect("a plain capacity");
+        assert_eq!(m.capacities.get(HEAP_CAP_KEY), Some(&65536));
+        let mut m = parse(
+            "[capacities]\nheap_cap = 4194304\n\
+             [[variant]]\nname = \"big\"\nfeatures = []\ndefault = true\n\
+             [variant.capacities]\nheap_cap = 16777216\n",
+        )
+        .expect("a variant restates it");
+        m.apply_variant("big").unwrap();
+        assert_eq!(m.capacities.get(HEAP_CAP_KEY), Some(&16777216));
+        for (rule, key) in [
+            ("raw_arena = 1", "raw_arena"),
+            ("heap_from_params = { tags = [1], base = 64 }", "heap_from_params"),
+            (
+                "heap_per_param = { base = 64, params = [{ tag = 3, default = 2, bytes_each = 8 }] }",
+                "heap_per_param",
+            ),
+        ] {
+            let e = parse(&format!("[capacities]\nheap_cap = 65536\n{rule}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("capacities.heap_cap") && e.contains(key), "{e}");
+        }
+        let e = parse(
+            "[capacities]\nraw_arena = 1\n\
+             [[variant]]\nname = \"big\"\nfeatures = []\ndefault = true\n\
+             [variant.capacities]\nheap_cap = 65536\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("variant.big.capacities.heap_cap"), "{e}");
+        let e = parse("[capacities]\nheap_cap = 16\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("below the 24 bytes"), "{e}");
     }
 
     /// A `[[resources]]` claim names its provider one way: `selector`,

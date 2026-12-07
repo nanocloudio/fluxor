@@ -1014,6 +1014,32 @@ pub(crate) fn schema_params(schema: &[u8]) -> Vec<(u8, u8, String, u32)> {
     out
 }
 
+/// `[capacities] heap_cap` against the arena the build just read: the cap is
+/// room above the declared arena, so a type without one has nothing to grow
+/// from, and a cap at or below it would leave nothing to grow into (below
+/// it, the instance's cap would shrink the working set the kernel commits).
+fn check_heap_cap(name: &str, m: &Manifest) -> Result<()> {
+    let Some(&cap) = m.capacities.get(manifest::HEAP_CAP_KEY) else {
+        return Ok(());
+    };
+    let key = manifest::HEAP_CAP_KEY;
+    if m.arena_bytes == 0 {
+        return Err(Error::Module(format!(
+            "{name}: `[capacities] {key} = {cap}` but the module declares no arena \
+             (`module_facts!` `arena:`); declare the working set there, and the cap above it"
+        )));
+    }
+    if cap <= m.arena_bytes {
+        return Err(Error::Module(format!(
+            "{name}: `[capacities] {key} = {cap}` is not above the module's declared arena of \
+             {} B (`module_facts!` `arena:`); the cap is the room the heap grows into above \
+             that working set. Raise it, or drop it to keep the declared arena as the cap",
+            m.arena_bytes
+        )));
+    }
+    Ok(())
+}
+
 /// The `[capacities]` rules that read an instance's params TLV name params
 /// by tag, and a tag no param carries counts as nothing: a heap sized as if
 /// the params were empty, a demand of zero. So `pack` holds each rule's tags
@@ -1493,6 +1519,7 @@ pub fn pack_fmod(
     // Heap arena: the declared figure (0 for none), so the loader sizes the
     // arena from the manifest.
     module_manifest.arena_bytes = read_embedded_arena_bytes(&sections, &symbols).unwrap_or(0);
+    check_heap_cap(name, &module_manifest)?;
 
     // Record bounds: the figures the code sizes its frames by
     // (`module_facts!`'s `records:`) are the manifest's, port for port.
@@ -2067,6 +2094,29 @@ content_type = "NetProto"
             e.contains("heap_per_demand.base` is 4096 B") && e.contains("set `base` to 8192"),
             "{e}"
         );
+    }
+
+    /// `[capacities] heap_cap` is room above the declared arena: pack
+    /// refuses it at or below the arena, and on a type that declares none,
+    /// naming both figures.
+    #[test]
+    fn heap_cap_must_be_above_the_declared_arena() {
+        let mut m = Manifest::default();
+        m.capacities.insert(manifest::HEAP_CAP_KEY.into(), 65536);
+        m.arena_bytes = 4096;
+        check_heap_cap("store_big", &m).expect("room above the arena");
+        for arena in [65536, 131072] {
+            m.arena_bytes = arena;
+            let e = check_heap_cap("store_big", &m).unwrap_err().to_string();
+            assert!(
+                e.contains("heap_cap = 65536") && e.contains(&format!("{arena} B")),
+                "{e}"
+            );
+        }
+        m.arena_bytes = 0;
+        let e = check_heap_cap("store_big", &m).unwrap_err().to_string();
+        assert!(e.contains("declares no arena"), "{e}");
+        check_heap_cap("kv", &Manifest::default()).expect("no cap, nothing to check");
     }
 
     /// `heap_when_wired` names a declared port and adds to a figure another
